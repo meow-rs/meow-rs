@@ -226,8 +226,7 @@ impl AnytlsAdapter {
     /// Live and idle session counts `(live, idle)`. Integration tests wait
     /// for idle return after Drop before asserting sequential reuse.
     pub fn pool_counts(&self) -> (usize, usize) {
-        let pool = self.client.session_pool();
-        (pool.live_len(), pool.idle_len())
+        self.client.session_pool_counts()
     }
 }
 
@@ -574,6 +573,9 @@ impl AsyncWrite for AnytlsConn {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(pooled) = self.pooled.lock().as_mut() {
+            return pooled.poll_shutdown(cx);
+        }
         self.stream.poll_shutdown_data(cx)
     }
 }
@@ -1317,7 +1319,7 @@ mod tests {
         drop(conn);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if client.session_pool().live_len() == 1 && client.session_pool().idle_len() == 1 {
+                if client.session_pool_counts().0 == 1 && client.session_pool_counts().1 == 1 {
                     return;
                 }
                 tokio::task::yield_now().await;
@@ -1339,12 +1341,12 @@ mod tests {
             1,
             "second UoT open must reuse the idle session"
         );
-        assert_eq!(client.session_pool().live_len(), 1);
-        assert_eq!(client.session_pool().idle_len(), 0);
+        assert_eq!(client.session_pool_counts().0, 1);
+        assert_eq!(client.session_pool_counts().1, 0);
         drop(AnytlsPacketConn::from_pooled(pooled, None));
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if client.session_pool().live_len() == 1 && client.session_pool().idle_len() == 1 {
+                if client.session_pool_counts().0 == 1 && client.session_pool_counts().1 == 1 {
                     return;
                 }
                 tokio::task::yield_now().await;

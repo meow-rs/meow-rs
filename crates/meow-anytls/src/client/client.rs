@@ -8,8 +8,11 @@ use crate::util::{
     AnyTlsError, Result, TlsConnect, TransportDialer, hash_password, send_authentication,
 };
 use bytes::Bytes;
+use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 /// Client manages connections to AnyTLS servers
 ///
@@ -583,9 +586,17 @@ impl Client {
         self.session_pool.stop_cleanup_task().await;
     }
 
-    /// Session pool used by this client. Tests in other crates observe
-    /// live/idle counts through this accessor.
-    pub fn session_pool(&self) -> &SessionPool {
+    /// Live and idle session counts for cross-crate diagnostics. The pool
+    /// itself stays crate-private so callers cannot bypass checkout exclusivity.
+    pub fn session_pool_counts(&self) -> (usize, usize) {
+        (self.session_pool.live_len(), self.session_pool.idle_len())
+    }
+
+    /// In-crate test access to pool transitions. Not public: mutable pool
+    /// access would let a caller clone a checked-out `Session` and bypass
+    /// the exclusive lease.
+    #[cfg(test)]
+    pub(crate) fn session_pool(&self) -> &SessionPool {
         &self.session_pool
     }
 
@@ -614,6 +625,7 @@ pub struct PooledStream {
     /// [`close`](Self::close) can still wait for return/discard.
     state: Arc<CheckoutState>,
     guard: Option<CheckoutGuard>,
+    close_wait: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl PooledStream {
@@ -627,7 +639,21 @@ impl PooledStream {
             session,
             state: Arc::clone(&state),
             guard: Some(CheckoutGuard::new(state)),
+            close_wait: None,
         }
+    }
+
+    fn wait_for_checkout_done(
+        state: Arc<CheckoutState>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let notified = state.done().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !state.is_completed() {
+                notified.await;
+            }
+        })
     }
 
     pub fn id(&self) -> u32 {
@@ -665,6 +691,29 @@ impl PooledStream {
         release: std::sync::mpsc::Receiver<()>,
     ) {
         self.checkout_state().hold_finish_return(entered, release);
+    }
+
+    /// Shutdown this lease: queue its FIN, then wait only for this checkout's
+    /// owner-end settlement. Once that lease has already ended (for example
+    /// after a remote FIN), there is nothing left to flush on its behalf —
+    /// enqueueing a fresh session-wide barrier would couple this shutdown to
+    /// the next tenant's backpressure.
+    pub fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.state.is_completed() {
+            return Poll::Ready(Ok(()));
+        }
+        self.stream.close();
+        if self.close_wait.is_none() {
+            self.close_wait = Some(Self::wait_for_checkout_done(Arc::clone(&self.state)));
+        }
+        let wait = self.close_wait.as_mut().expect("close wait installed");
+        match wait.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(()) => {
+                self.close_wait = None;
+                Poll::Ready(Ok(()))
+            }
+        }
     }
 
     /// Enqueue FIN and keep the checkout guard alive until owner-end.
@@ -1286,6 +1335,167 @@ mod tests {
         }
         wait_pool(&client, 1, 1).await;
         drop(stream);
+        wait_pool(&client, 1, 1).await;
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn discard_interrupts_sleeping_heartbeat_and_drops_transport() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let (client_half, peer_half) = tokio::io::duplex(64 * 1024);
+        let (mut peer_read, peer_write) = tokio::io::split(peer_half);
+        let drain = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while matches!(peer_read.read(&mut buf).await, Ok(n) if n > 0) {}
+        });
+        let (reader, writer) = tokio::io::split(CountedStream {
+            inner: client_half,
+            stats: Arc::clone(&stats),
+        });
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            PaddingFactory::default().into_shared(),
+            Some(SessionHeartbeatConfig {
+                interval: Duration::from_secs(60),
+                timeout: Duration::from_secs(60),
+            }),
+        ));
+        let mut probe = session.heartbeat_wait_probe();
+        Arc::clone(&session).start_client().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match probe.recv().await {
+                    Some(1) => break,
+                    Some(_) => {}
+                    None => panic!("heartbeat task exited before its first sleep"),
+                }
+            }
+        })
+        .await
+        .expect("heartbeat must reach its first post-write sleep");
+
+        let pool = client.session_pool();
+        let checkout = pool
+            .register_checked_out(Arc::clone(&session), pool.generation())
+            .expect("register heartbeat session");
+        pool.discard_checkout(&checkout);
+        drop(checkout);
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while stats.drops.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("discard must not wait for the 60s heartbeat tick to drop the transport");
+        drop(peer_write);
+        drain.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_fin_closes_write_side_before_eof_publication() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let stream = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let sid = stream.id();
+        let entered = Arc::new(Barrier::new(2));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        stream
+            .session()
+            .hold_remote_fin(Arc::clone(&entered), release_rx);
+        {
+            let mut peers = stats.peers.lock().await;
+            let peer = peers.last_mut().expect("peer");
+            let mut fin = [0u8; 7];
+            fin[0] = u8::from(crate::protocol::Command::Fin);
+            fin[1..5].copy_from_slice(&sid.to_be_bytes());
+            tokio::io::AsyncWriteExt::write_all(peer, &fin)
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), entered.wait())
+            .await
+            .expect("remote FIN must reach the pre-EOF breakpoint");
+        assert!(
+            stream.stream().is_closed(),
+            "write side must already be terminated before EOF is published"
+        );
+        {
+            let mut reader = stream.stream().reader().try_lock().expect("reader free");
+            let mut backing = [0u8; 1];
+            let mut buf = IoReadBuf::new(&mut backing);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                Pin::new(&mut *reader)
+                    .poll_read(&mut cx, &mut buf)
+                    .is_pending(),
+                "receive sender must still be alive at the breakpoint"
+            );
+        }
+        // The application-side EOF/Drop path can now race in. Because the
+        // write side was already terminated, this close must not enqueue a
+        // self-induced FIN that `close_locally` later mistakes for a lease
+        // whose transport write is still outstanding.
+        stream.stream().close();
+        drop(release_tx);
+        wait_pool(&client, 1, 1).await;
+        drop(stream);
+        wait_pool(&client, 1, 1).await;
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn returned_stream_shutdown_does_not_wait_for_next_tenant_backpressure() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let mut first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let sid = first.id();
+        {
+            let mut peers = stats.peers.lock().await;
+            let peer = peers.last_mut().expect("peer");
+            let mut fin = [0u8; 7];
+            fin[0] = u8::from(crate::protocol::Command::Fin);
+            fin[1..5].copy_from_slice(&sid.to_be_bytes());
+            tokio::io::AsyncWriteExt::write_all(peer, &fin)
+                .await
+                .unwrap();
+        }
+        wait_pool(&client, 1, 1).await;
+
+        let second = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        assert_eq!(second.session().id(), first.session().id());
+        stats.pause_writes.store(true, Ordering::SeqCst);
+        second
+            .stream()
+            .send_data(Bytes::from_static(b"next tenant"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stats.saw_pause.notified())
+            .await
+            .expect("next tenant must backpressure the shared writer");
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(first.poll_shutdown(&mut cx), Poll::Ready(Ok(()))),
+            "returned lease shutdown must not enqueue/wait behind the new tenant"
+        );
+
+        stats.pause_writes.store(false, Ordering::SeqCst);
+        if let Some(waker) = stats.pause_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+        second.close().await;
         wait_pool(&client, 1, 1).await;
         assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
     }

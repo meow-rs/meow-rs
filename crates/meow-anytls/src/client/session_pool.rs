@@ -76,7 +76,7 @@ pub(crate) struct PoolInner {
 
 /// Identity of one exclusive checkout.
 pub struct Checkout {
-    pub session: Arc<Session>,
+    session: Arc<Session>,
     generation: Uint,
     session_id: u64,
     checkout_id: u64,
@@ -260,6 +260,7 @@ impl SessionPool {
     }
 
     /// Get the next sequence number
+    #[cfg(test)]
     pub fn next_seq(&self) -> u64 {
         let mut state = self.inner.state.lock().unwrap();
         let seq = state.next_seq;
@@ -270,6 +271,7 @@ impl SessionPool {
     /// Current pool generation. Capture it as a dial ticket when checkout
     /// misses; a session whose dial straddles a [`reset`](Self::reset) is
     /// never registered.
+    #[cfg(test)]
     pub fn generation(&self) -> Uint {
         self.inner.state.lock().unwrap().generation
     }
@@ -322,6 +324,7 @@ impl SessionPool {
 
     /// Return a matching healthy checkout to idle. Stale/duplicate calls are
     /// no-ops. A matching but unhealthy checkout is unregistered and closed.
+    #[cfg(test)]
     pub fn return_checkout(&self, checkout: &Checkout) {
         self.inner.return_checkout(
             checkout.generation,
@@ -333,6 +336,7 @@ impl SessionPool {
 
     /// Unregister a matching checkout and close that session. Stale/duplicate
     /// calls are no-ops and do not close a later checkout of the same session.
+    #[cfg(test)]
     pub fn discard_checkout(&self, checkout: &Checkout) {
         self.inner.discard_checkout(
             checkout.generation,
@@ -342,11 +346,13 @@ impl SessionPool {
     }
 
     /// Get current number of idle sessions
+    #[cfg(test)]
     pub fn idle_count(&self) -> usize {
         self.inner.idle_count()
     }
 
     /// Get current number of live (idle + checked-out) sessions
+    #[cfg(test)]
     pub fn live_count(&self) -> usize {
         self.inner.live_count()
     }
@@ -360,6 +366,7 @@ impl SessionPool {
     }
 
     /// Clean up expired idle sessions
+    #[cfg(test)]
     pub async fn cleanup_expired(&self) {
         self.inner.cleanup_expired().await;
     }

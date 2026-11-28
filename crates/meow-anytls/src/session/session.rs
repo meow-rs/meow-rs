@@ -232,6 +232,21 @@ pub struct Session {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+
+    /// Test hook: report each heartbeat tick wait with the number of
+    /// heartbeat writes already completed.
+    #[cfg(test)]
+    heartbeat_wait_probe: std::sync::Mutex<Option<mpsc::UnboundedSender<u64>>>,
+
+    /// Test hook: park remote-FIN handling after the write side is closed
+    /// but before the receive sender is dropped (the EOF publication point).
+    #[cfg(test)]
+    remote_fin_hold: std::sync::Mutex<
+        Option<(
+            Arc<tokio::sync::Barrier>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 impl Session {
@@ -313,6 +328,10 @@ impl Session {
             fail_open_stream: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             close_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            heartbeat_wait_probe: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            remote_fin_hold: std::sync::Mutex::new(None),
         }
     }
 
@@ -364,6 +383,10 @@ impl Session {
             fail_open_stream: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             close_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            heartbeat_wait_probe: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            remote_fin_hold: std::sync::Mutex::new(None),
         }
     }
 
@@ -456,6 +479,31 @@ impl Session {
         release: tokio::sync::oneshot::Receiver<()>,
     ) {
         *self.close_hold.lock().unwrap() = Some((entered, release));
+    }
+
+    /// Observe heartbeat tick waits in tests. Each report carries how many
+    /// heartbeat writes have completed, so `1` is the first post-heartbeat sleep.
+    #[cfg(test)]
+    pub(crate) fn heartbeat_wait_probe(&self) -> mpsc::UnboundedReceiver<u64> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.heartbeat_wait_probe.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    fn note_heartbeat_wait(&self, heartbeats_sent: u64) {
+        if let Some(tx) = self.heartbeat_wait_probe.lock().unwrap().as_ref() {
+            let _ = tx.send(heartbeats_sent);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_remote_fin(
+        &self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.remote_fin_hold.lock().unwrap() = Some((entered, release));
     }
 
     /// Wait until [`is_closed`](Self::is_closed) is true. Used by pooled
@@ -1113,14 +1161,32 @@ impl Session {
                 }
                 // Both locks before either mutation — same order as
                 // `open_stream`/`close` — so the two-map eviction is atomic
-                // to observers (issue #621 review).
-                let removed = {
+                // to observers (issue #621 review). Terminate the write side
+                // before dropping the receive sender: dropping that sender is
+                // what publishes EOF, and an EOF-induced Drop must not enqueue
+                // a self-inflicted local FIN ahead of `close_locally`.
+                let (removed, pending_local_fin, receive_slot) = {
                     let mut streams = self.streams.write().await;
                     let mut receive_map = self.stream_receive_tx.write().await;
                     let removed = streams.remove(&frame.stream_id);
-                    receive_map.remove(&frame.stream_id);
-                    removed
+                    let pending_local_fin = removed
+                        .as_ref()
+                        .is_some_and(|stream| stream.close_locally(AnyTlsError::StreamClosed));
+                    (
+                        removed,
+                        pending_local_fin,
+                        receive_map.remove(&frame.stream_id),
+                    )
                 };
+                #[cfg(test)]
+                {
+                    let hold = self.remote_fin_hold.lock().unwrap().take();
+                    if let Some((entered, release)) = hold {
+                        entered.wait().await;
+                        let _ = release.await;
+                    }
+                }
+                drop(receive_slot);
                 // A FIN can arrive before the SynAck — the peer refusing
                 // the stream instead of SynAck-erroring it. Mark the
                 // stream closed locally (no Fin reply — upstream
@@ -1132,10 +1198,6 @@ impl Session {
                 // immediately (issue #543). `notify_synack` no-ops once
                 // the SynAck landed.
                 if let Some(stream) = removed {
-                    // Sample `fin_sent` under the same lock as closeLocally
-                    // so a racing `Stream::close` cannot enqueue FIN after
-                    // we choose RemoteFin and the pool publishes idle.
-                    let pending_local_fin = stream.close_locally(AnyTlsError::StreamClosed);
                     stream.notify_synack(Err(AnyTlsError::StreamClosed));
                     if let Some(callback) = stream.take_owner_end() {
                         let kind = if pending_local_fin {
@@ -1899,9 +1961,26 @@ impl Session {
                 let session_id = session.id();
                 let mut ticker = time::interval(heartbeat_state.interval);
                 ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                #[cfg(test)]
+                let mut heartbeats_sent = 0u64;
 
                 loop {
-                    ticker.tick().await;
+                    let closing = session.close_notify.notified();
+                    tokio::pin!(closing);
+                    closing.as_mut().enable();
+                    #[cfg(test)]
+                    session.note_heartbeat_wait(heartbeats_sent);
+                    tokio::select! {
+                        biased;
+                        _ = &mut closing => {
+                            tracing::debug!(
+                                session_id = session_id,
+                                "[Session] Heartbeat loop exiting because session is closed"
+                            );
+                            break;
+                        }
+                        _ = ticker.tick() => {}
+                    }
 
                     if session.is_closed() {
                         tracing::debug!(
@@ -1951,6 +2030,10 @@ impl Session {
                         break;
                     }
 
+                    #[cfg(test)]
+                    {
+                        heartbeats_sent += 1;
+                    }
                     tracing::trace!(
                         session_id = session_id,
                         "[Session] Heartbeat request sent successfully"
