@@ -1132,8 +1132,10 @@ impl Session {
                 // immediately (issue #543). `notify_synack` no-ops once
                 // the SynAck landed.
                 if let Some(stream) = removed {
-                    let pending_local_fin = stream.fin_sent();
-                    stream.close_with_error(AnyTlsError::StreamClosed);
+                    // Sample `fin_sent` under the same lock as closeLocally
+                    // so a racing `Stream::close` cannot enqueue FIN after
+                    // we choose RemoteFin and the pool publishes idle.
+                    let pending_local_fin = stream.close_locally(AnyTlsError::StreamClosed);
                     stream.notify_synack(Err(AnyTlsError::StreamClosed));
                     if let Some(callback) = stream.take_owner_end() {
                         let kind = if pending_local_fin {

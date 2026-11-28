@@ -163,20 +163,27 @@ impl Stream {
 
     /// Mark the stream closed locally without emitting a `Fin` —
     /// upstream `closeLocally` semantics: the peer already ended the
-    /// stream, so no reply is owed. Synchronous for the same reason as
-    /// [`notify_synack`](Self::notify_synack).
-    pub fn close_with_error(&self, err: AnyTlsError) {
-        self.mark_closed(false);
+    /// stream, so no reply is owed. Observes `fin_sent` under the same
+    /// `write_state` lock that sets `closed`, so a concurrent [`close`]
+    /// cannot enqueue a local FIN after this returns `false`.
+    ///
+    /// Returns whether a local FIN was already enqueued. Synchronous for
+    /// the same reason as [`notify_synack`](Self::notify_synack).
+    pub(crate) fn close_locally(&self, err: AnyTlsError) -> bool {
+        let pending_local_fin = self.mark_closed(false);
         *self.close_error.lock().unwrap() = Some(err);
+        pending_local_fin
+    }
+
+    /// Mark the stream closed locally without emitting a `Fin` —
+    /// upstream `closeLocally` semantics. Callers that do not need the
+    /// pending-FIN observation use this wrapper.
+    pub fn close_with_error(&self, err: AnyTlsError) {
+        self.close_locally(err);
     }
 
     pub fn is_closed(&self) -> bool {
         self.write_state.lock().unwrap().closed
-    }
-
-    /// Whether a local FIN has been enqueued (not necessarily committed).
-    pub(crate) fn fin_sent(&self) -> bool {
-        self.write_state.lock().unwrap().fin_sent
     }
 
     pub(crate) fn set_owner_end(&self, callback: OwnerEndCallback) {
@@ -187,11 +194,14 @@ impl Stream {
         self.owner_end.lock().unwrap().take()
     }
 
-    fn mark_closed(&self, send_fin: bool) {
+    /// Returns whether a local FIN was already enqueued when this close
+    /// ran (`fin_sent` sampled under the same lock that sets `closed`).
+    fn mark_closed(&self, send_fin: bool) -> bool {
         let mut state = self.write_state.lock().unwrap();
         // Upstream `dieOnce` parity: once the stream is dead — locally or
         // by peer FIN — a later `close()` emits no FIN at all (a recycled
         // SID's new stream must not see a stale close's frame).
+        let pending_local_fin = state.fin_sent;
         let was_closed = state.closed;
         state.closed = true;
         // Drop a pending semaphore acquisition, releasing its reserved permits.
@@ -214,6 +224,7 @@ impl Stream {
             waker.wake();
         }
         self.close_notify.notify_waiters();
+        pending_local_fin
     }
 
     /// Queue exactly one FIN after all accepted writes, including from Drop.
@@ -867,5 +878,65 @@ mod tests {
         let mut buf = [0; 10];
         assert_eq!(stream.read(&mut buf).await.unwrap(), 5);
         assert_eq!(&buf[..5], b"world");
+    }
+
+    fn drain_fins(rx: &mut mpsc::UnboundedReceiver<WriteRequest>) -> usize {
+        let mut fins = 0;
+        while let Ok(request) = rx.try_recv() {
+            if frame(request).cmd == Command::Fin {
+                fins += 1;
+            }
+        }
+        fins
+    }
+
+    #[test]
+    fn close_locally_then_close_enqueues_no_fin() {
+        let (stream, mut rx) = stream();
+        assert!(!stream.close_locally(AnyTlsError::StreamClosed));
+        stream.close();
+        assert_eq!(drain_fins(&mut rx), 0);
+    }
+
+    #[test]
+    fn close_then_close_locally_enqueues_one_fin() {
+        let (stream, mut rx) = stream();
+        stream.close();
+        assert!(stream.close_locally(AnyTlsError::StreamClosed));
+        assert_eq!(drain_fins(&mut rx), 1);
+    }
+
+    #[test]
+    fn close_and_close_locally_race_enqueues_at_most_one_fin() {
+        for _ in 0..64 {
+            let (stream, mut rx) = stream();
+            let stream = Arc::new(stream);
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let closer = {
+                let stream = Arc::clone(&stream);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    stream.close();
+                })
+            };
+            let local = {
+                let stream = Arc::clone(&stream);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    stream.close_locally(AnyTlsError::StreamClosed)
+                })
+            };
+            closer.join().expect("close thread");
+            let pending = local.join().expect("close_locally thread");
+            let fins = drain_fins(&mut rx);
+            assert!(fins <= 1, "at most one FIN, got {fins}");
+            if pending {
+                assert_eq!(fins, 1, "close won: FIN was enqueued");
+            } else {
+                assert_eq!(fins, 0, "closeLocally won: FIN suppressed");
+            }
+        }
     }
 }
