@@ -56,6 +56,18 @@ struct PoolState {
     next_checkout: u64,
 }
 
+impl PoolState {
+    /// Remove `session_id` from `live` and its `seq` slot from `idle`.
+    /// O(log n) via `LiveEntry::seq`; do not scan `idle` with `retain`.
+    fn take_live(&mut self, session_id: u64) -> Option<Arc<Session>> {
+        let seq = self.live.get(&session_id).map(|e| e.seq);
+        if let Some(seq) = seq {
+            self.idle.remove(&seq);
+        }
+        self.live.remove(&session_id).map(|e| e.session)
+    }
+}
+
 pub(crate) struct PoolInner {
     state: Mutex<PoolState>,
     config: SessionPoolConfig,
@@ -505,8 +517,7 @@ impl PoolInner {
                     .get(&session_id)
                     .is_some_and(|e| e.session.is_closed())
             {
-                state.idle.retain(|_, id| *id != session_id);
-                state.live.remove(&session_id).map(|e| e.session)
+                state.take_live(session_id)
             } else {
                 let seq = state.next_seq;
                 state.next_seq = state.next_seq.wrapping_add(1);
@@ -543,8 +554,7 @@ impl PoolInner {
             if !matches {
                 return;
             }
-            state.idle.retain(|_, id| *id != session_id);
-            state.live.remove(&session_id).map(|e| e.session)
+            state.take_live(session_id)
         };
         if let Some(session) = to_close {
             spawn_close(session);
@@ -553,8 +563,7 @@ impl PoolInner {
 
     fn unregister_session(&self, session_id: u64) {
         let mut state = self.state.lock().unwrap();
-        state.idle.retain(|_, id| *id != session_id);
-        state.live.remove(&session_id);
+        state.take_live(session_id);
     }
 
     fn checkout_is_current(&self, generation: Uint, session_id: u64, checkout_id: u64) -> bool {
@@ -837,6 +846,22 @@ mod tests {
         session.close().await.unwrap();
         assert_eq!(pool.live_len(), 0);
         assert_eq!(pool.idle_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn unregister_many_idle_sessions_clears_indexes() {
+        let pool = SessionPool::new();
+        let sessions: Vec<Arc<Session>> = (0..32).map(|_| test_session()).collect();
+        for session in &sessions {
+            register_idle(&pool, Arc::clone(session));
+        }
+        assert_eq!(pool.idle_len(), 32);
+        assert_eq!(pool.live_len(), 32);
+        for session in &sessions {
+            session.close().await.unwrap();
+        }
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.live_len(), 0);
     }
 
     /// meow-rs issue #695: reset closes idle and in-use sessions, refuses a
