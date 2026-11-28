@@ -742,6 +742,7 @@ dns:
   with ordered `fake-ip` and `real-ip` actions. meow-rs rejects this mode
   during configuration loading because interpreting those entries as
   domain patterns could return synthetic addresses for excluded domains.
+  `PUT /configs` returns HTTP 400 for this mode, including with `force=true`.
   If your rules can be expressed as domain patterns, convert both the
   filter entries and the mode to `blacklist` or `whitelist`.
 - **AAAA in v4-only configs.** Returns NOERROR-empty so clients fall back

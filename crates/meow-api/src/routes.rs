@@ -5200,6 +5200,10 @@ async fn put_configs(
         }
     };
 
+    if let Err(error) = meow_config::dns_parser::validate_fake_ip_filter_mode(&raw_config) {
+        return reload_rejected(StatusCode::BAD_REQUEST, &error.to_string());
+    }
+
     // Duplicate `subscriptions:` names must never commit — not even under
     // `?force=true`: they split `applied-*` contribution bookkeeping
     // between same-named entries, and the persisted file would then fail

@@ -20,6 +20,25 @@ use tracing::warn;
 /// `enhanced-mode: fake-ip` is set but `fake-ip-range` is omitted.
 pub(crate) const DEFAULT_FAKE_IP_RANGE_V4: &str = "198.18.0.1/16";
 
+/// Validate the effective fake-IP filter mode before building or committing DNS.
+pub fn validate_fake_ip_filter_mode(raw: &RawConfig) -> anyhow::Result<()> {
+    if raw.dns.as_ref().is_some_and(|dns| {
+        dns.enable.unwrap_or(false)
+            && dns.enhanced_mode.as_deref() == Some("fake-ip")
+            && dns
+                .fake_ip_filter_mode
+                .as_deref()
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("rule"))
+    }) {
+        anyhow::bail!(
+            "dns.fake-ip-filter-mode: 'rule' is not supported; Mihomo uses ordered \
+             fake-IP rules in this mode. Convert to 'blacklist' or 'whitelist' \
+             domain patterns where equivalent"
+        );
+    }
+    Ok(())
+}
+
 /// `prior` is the resolver generation being replaced (config reload); its
 /// fake-IP pool is carried over when the configured range and store
 /// identity (in-memory vs the same backing file) are unchanged, so clients
@@ -34,6 +53,7 @@ pub async fn parse_dns(
     rule_providers: &HashMap<String, Arc<RuleProvider>>,
     prior: Option<&Resolver>,
 ) -> Result<DnsConfig, anyhow::Error> {
+    validate_fake_ip_filter_mode(raw)?;
     validate_node_policy_sources(raw)?;
     // `strict` (top-level `strict: true`, issue #533): static config defects
     // become hard errors; transient resolution failures stay lenient.
@@ -182,19 +202,6 @@ pub async fn parse_dns(
         }
         _ => DnsMode::Normal,
     };
-
-    if mode == DnsMode::FakeIp
-        && dns
-            .fake_ip_filter_mode
-            .as_deref()
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("rule"))
-    {
-        anyhow::bail!(
-            "dns.fake-ip-filter-mode: 'rule' is not supported; Mihomo uses ordered \
-             fake-IP rules in this mode. Convert to 'blacklist' or 'whitelist' \
-             domain patterns where equivalent"
-        );
-    }
 
     let listen_addr = crate::parse_optional_socket_addr("dns.listen", dns.listen.as_deref())?;
     let mut hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;

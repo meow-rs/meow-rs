@@ -12332,6 +12332,42 @@ async fn configs_sniffing_uses_resolved_sniffer() {
 }
 
 #[tokio::test]
+async fn put_configs_rejects_fake_ip_filter_rule_mode_even_when_forced() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let supported = "dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: [rcode://success]
+  fake-ip-filter-mode: blacklist
+  fake-ip-filter: ['+.example.test']
+";
+    let response = put_configs_payload(&state, supported, "").await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let live = state.tunnel.resolver();
+    let committed = state.raw_config.read().dns.clone();
+
+    let unsupported = "dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: [rcode://success]
+  fake-ip-filter-mode: rule
+  fake-ip-filter:
+    - DOMAIN-SUFFIX,example.test,real-ip
+    - MATCH,fake-ip
+";
+    for query in ["", "?force=true"] {
+        let response = put_configs_payload(&state, unsupported, query).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(body_string(response)
+            .await
+            .contains("dns.fake-ip-filter-mode"));
+        assert!(Arc::ptr_eq(&state.tunnel.resolver(), &live));
+        assert_eq!(state.raw_config.read().dns, committed);
+    }
+}
+
+#[tokio::test]
 async fn response_rules_reload_order_provider_generation_and_rejection() {
     let _globals_lane = process_globals_lane().await;
     use base64::Engine as _;

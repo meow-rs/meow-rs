@@ -43,7 +43,8 @@ the canonical, in-repo source a release is cut from.
 - Configuration validation rejects `dns.fake-ip-filter-mode: rule` when
   fake-IP DNS is enabled. It previously fell back to `blacklist`, which
   interpreted Mihomo's ordered filter entries as domain patterns and could
-  return synthetic A and AAAA records for domains marked `real-ip`.
+  return synthetic A and AAAA records for domains marked `real-ip`. The
+  reload API also rejects this configuration, including with `force=true`.
 
 - `proxy-providers.*.filter` / `exclude-filter` and the group-level fields
   of the same name now compile with `fancy-regex`, which supports the
