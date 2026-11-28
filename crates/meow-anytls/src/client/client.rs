@@ -267,7 +267,7 @@ impl Client {
     /// At most one new dial per open: a reset that lands mid-dial closes the
     /// unpublished session and fails this call rather than starting another.
     /// Internal: callers must go through [`create_proxy_stream`] so a
-    /// [`CheckoutGuard`] owns the exclusive checkout.
+    /// `CheckoutGuard` owns the exclusive checkout.
     async fn create_stream(&self) -> Result<Checkout> {
         match self.session_pool.checkout() {
             Ok(checkout) => {
@@ -315,7 +315,7 @@ impl Client {
     }
 
     /// Close every pooled session so the next stream dials a fresh
-    /// connection (see [`SessionPool::reset`]). Non-blocking.
+    /// connection (see `SessionPool::reset`). Non-blocking.
     pub fn reset_sessions(&self) {
         self.session_pool.reset();
     }
@@ -682,7 +682,7 @@ impl PooledStream {
         Arc::clone(&self.state)
     }
 
-    /// Park the next [`CheckoutState::finish_return`] after `taken` and
+    /// Park the next `CheckoutState::finish_return` after `taken` and
     /// before idle insert.
     #[cfg(test)]
     fn hold_finish_return(
