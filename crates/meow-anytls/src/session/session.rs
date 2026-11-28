@@ -238,6 +238,12 @@ pub struct Session {
     #[cfg(test)]
     heartbeat_wait_probe: std::sync::Mutex<Option<mpsc::UnboundedSender<u64>>>,
 
+    /// Test hook: park after a successful heartbeat write, before the loop
+    /// subscribes for its next close wait.
+    #[cfg(test)]
+    heartbeat_post_write_hold:
+        std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+
     /// Test hook: park remote-FIN handling after the write side is closed
     /// but before the receive sender is dropped (the EOF publication point).
     #[cfg(test)]
@@ -331,6 +337,8 @@ impl Session {
             #[cfg(test)]
             heartbeat_wait_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
+            heartbeat_post_write_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
             remote_fin_hold: std::sync::Mutex::new(None),
         }
     }
@@ -385,6 +393,8 @@ impl Session {
             close_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             heartbeat_wait_probe: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            heartbeat_post_write_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             remote_fin_hold: std::sync::Mutex::new(None),
         }
@@ -495,6 +505,17 @@ impl Session {
         if let Some(tx) = self.heartbeat_wait_probe.lock().unwrap().as_ref() {
             let _ = tx.send(heartbeats_sent);
         }
+    }
+
+    /// Park the heartbeat loop once after its write completion, before it
+    /// subscribes for the next close wait.
+    #[cfg(test)]
+    pub(crate) fn hold_heartbeat_post_write(
+        &self,
+        arrived: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    ) {
+        *self.heartbeat_post_write_hold.lock().unwrap() = Some((arrived, release));
     }
 
     #[cfg(test)]
@@ -1968,6 +1989,13 @@ impl Session {
                     let closing = session.close_notify.notified();
                     tokio::pin!(closing);
                     closing.as_mut().enable();
+                    if session.is_closed() {
+                        tracing::debug!(
+                            session_id = session_id,
+                            "[Session] Heartbeat loop exiting because session is closed"
+                        );
+                        break;
+                    }
                     #[cfg(test)]
                     session.note_heartbeat_wait(heartbeats_sent);
                     tokio::select! {
@@ -2033,6 +2061,11 @@ impl Session {
                     #[cfg(test)]
                     {
                         heartbeats_sent += 1;
+                        let hold = session.heartbeat_post_write_hold.lock().unwrap().take();
+                        if let Some((arrived, release)) = hold {
+                            let _ = arrived.send(());
+                            let _ = release.await;
+                        }
                     }
                     tracing::trace!(
                         session_id = session_id,

@@ -3,7 +3,7 @@
 use crate::session::Session;
 use meow_common::atomic::Uint;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -104,11 +104,15 @@ impl Drop for Checkout {
     }
 }
 
+const CHECKOUT_UNSETTLED: u8 = 0;
+const CHECKOUT_CLEAN: u8 = 1;
+const CHECKOUT_BROKEN: u8 = 2;
+
 /// Shared checkout identity used by the open-window guard and owner-end
 /// callback. Completing return or discard is a no-op for late duplicates.
-/// `taken` claims the one-shot; `settled` is published only after the
-/// pool transition so waiters cannot observe completion before idle
-/// insert / discard.
+/// `taken` claims the one-shot; `settled` publishes the lease shutdown
+/// outcome only after the pool transition so waiters cannot observe
+/// completion before idle insert / discard.
 pub(crate) struct CheckoutState {
     pool: Weak<PoolInner>,
     generation: Uint,
@@ -116,7 +120,7 @@ pub(crate) struct CheckoutState {
     checkout_id: u64,
     session: Arc<Session>,
     taken: AtomicBool,
-    settled: AtomicBool,
+    settled: AtomicU8,
     done: Notify,
     /// Test hook: park [`finish_return`](Self::finish_return) after `taken`
     /// and before `return_checkout`.
@@ -134,7 +138,7 @@ impl CheckoutState {
             checkout_id: checkout.checkout_id,
             session: Arc::clone(&checkout.session),
             taken: AtomicBool::new(false),
-            settled: AtomicBool::new(false),
+            settled: AtomicU8::new(CHECKOUT_UNSETTLED),
             done: Notify::new(),
             #[cfg(test)]
             return_hold: std::sync::Mutex::new(None),
@@ -161,7 +165,11 @@ impl CheckoutState {
     }
 
     pub(crate) fn is_completed(&self) -> bool {
-        self.settled.load(Ordering::SeqCst)
+        self.settled.load(Ordering::SeqCst) != CHECKOUT_UNSETTLED
+    }
+
+    pub(crate) fn lease_shutdown_succeeded(&self) -> bool {
+        self.settled.load(Ordering::SeqCst) == CHECKOUT_CLEAN
     }
 
     pub(crate) fn checkout_is_current(&self) -> bool {
@@ -190,11 +198,22 @@ impl CheckoutState {
                 &self.session,
             );
         }
-        self.settled.store(true, Ordering::SeqCst);
+        self.settled.store(CHECKOUT_CLEAN, Ordering::SeqCst);
         self.done.notify_waiters();
     }
 
     pub(crate) fn finish_discard(&self) {
+        self.finish_discard_with_outcome(CHECKOUT_BROKEN);
+    }
+
+    /// Discard the session without poisoning the lease outcome: the owner's
+    /// FIN already committed (or the peer ended first), but the session is
+    /// no longer reusable.
+    pub(crate) fn finish_discard_after_clean_end(&self) {
+        self.finish_discard_with_outcome(CHECKOUT_CLEAN);
+    }
+
+    fn finish_discard_with_outcome(&self, outcome: u8) {
         if self.taken.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -203,7 +222,7 @@ impl CheckoutState {
         } else {
             spawn_close(Arc::clone(&self.session));
         }
-        self.settled.store(true, Ordering::SeqCst);
+        self.settled.store(outcome, Ordering::SeqCst);
         self.done.notify_waiters();
     }
 }

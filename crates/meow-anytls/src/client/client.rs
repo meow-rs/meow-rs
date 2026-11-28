@@ -296,7 +296,7 @@ impl Client {
             match end {
                 OwnerEnd::LocalFinCommitted | OwnerEnd::RemoteFin => {
                     if callback_state.session().is_closed() {
-                        callback_state.finish_discard();
+                        callback_state.finish_discard_after_clean_end();
                     } else {
                         callback_state.finish_return();
                     }
@@ -700,7 +700,7 @@ impl PooledStream {
     /// the next tenant's backpressure.
     pub fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         if self.state.is_completed() {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(self.shutdown_result());
         }
         self.stream.close();
         if self.close_wait.is_none() {
@@ -711,8 +711,19 @@ impl PooledStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(()) => {
                 self.close_wait = None;
-                Poll::Ready(Ok(()))
+                Poll::Ready(self.shutdown_result())
             }
+        }
+    }
+
+    fn shutdown_result(&self) -> std::io::Result<()> {
+        if self.state.lease_shutdown_succeeded() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "session checkout discarded before shutdown completed",
+            ))
         }
     }
 
@@ -952,6 +963,7 @@ mod tests {
     struct DialStats {
         dials: AtomicUsize,
         drops: AtomicUsize,
+        drop_notify: tokio::sync::Notify,
         shutdowns: AtomicUsize,
         /// Peer write halves: tests inject remote FINs here.
         peers: TokioMutex<Vec<tokio::io::WriteHalf<tokio::io::DuplexStream>>>,
@@ -978,6 +990,7 @@ mod tests {
             Arc::new(Self {
                 dials: AtomicUsize::new(0),
                 drops: AtomicUsize::new(0),
+                drop_notify: tokio::sync::Notify::new(),
                 shutdowns: AtomicUsize::new(0),
                 peers: TokioMutex::new(Vec::new()),
                 drain_handles: TokioMutex::new(Vec::new()),
@@ -1002,6 +1015,7 @@ mod tests {
     impl Drop for CountedStream {
         fn drop(&mut self) {
             self.stats.drops.fetch_add(1, Ordering::SeqCst);
+            self.stats.drop_notify.notify_one();
         }
     }
 
@@ -1315,6 +1329,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lease_shutdown_reports_committed_fin_success() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let mut stream = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| stream.poll_shutdown(cx)),
+        )
+        .await
+        .expect("committed FIN shutdown must settle");
+        assert!(result.is_ok(), "committed FIN shutdown must succeed");
+        wait_pool(&client, 1, 1).await;
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(stream.poll_shutdown(&mut cx), Poll::Ready(Ok(()))),
+            "a settled clean shutdown must stay Ok on repoll"
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_shutdown_reports_fin_write_failure() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let mut stream = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        stats.fail_writes.store(true, Ordering::SeqCst);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| stream.poll_shutdown(cx)),
+        )
+        .await
+        .expect("failed FIN shutdown must settle");
+        let err = result.expect_err("FIN write failure must not collapse to Ok");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        wait_pool(&client, 0, 0).await;
+        let mut cx = Context::from_waker(Waker::noop());
+        match stream.poll_shutdown(&mut cx) {
+            Poll::Ready(Err(err)) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+            other => panic!("a settled failed shutdown must keep its error on repoll: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn remote_fin_returns_healthy_session() {
         let stats = DialStats::new();
         let client = pooled_client(&stats);
@@ -1390,6 +1452,84 @@ mod tests {
         })
         .await
         .expect("discard must not wait for the 60s heartbeat tick to drop the transport");
+        drop(peer_write);
+        drain.abort();
+    }
+
+    #[tokio::test]
+    async fn close_between_heartbeat_write_and_resubscribe_exits_heartbeat() {
+        let stats = DialStats::new();
+        let (client_half, peer_half) = tokio::io::duplex(64 * 1024);
+        let (mut peer_read, peer_write) = tokio::io::split(peer_half);
+        let drain = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while matches!(peer_read.read(&mut buf).await, Ok(n) if n > 0) {}
+        });
+        let (reader, writer) = tokio::io::split(CountedStream {
+            inner: client_half,
+            stats: Arc::clone(&stats),
+        });
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            PaddingFactory::default().into_shared(),
+            Some(SessionHeartbeatConfig {
+                interval: Duration::from_secs(60),
+                timeout: Duration::from_secs(60),
+            }),
+        ));
+        let mut probe = session.heartbeat_wait_probe();
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        session.hold_heartbeat_post_write(arrived_tx, release_rx);
+        Arc::clone(&session).start_client().await.unwrap();
+        // `start_client` returns without yielding after spawning the loop on
+        // this current-thread runtime, so buffering is off before the first
+        // heartbeat can be classified into the initial Settings buffer.
+        session.disable_buffering();
+        tokio::time::timeout(Duration::from_secs(5), arrived_rx)
+            .await
+            .expect("heartbeat must reach the post-write hold")
+            .expect("heartbeat post-write hold sender must stay alive");
+        assert_eq!(
+            probe.try_recv().ok(),
+            Some(0),
+            "the first heartbeat wait must be reported before its first write"
+        );
+
+        // The heartbeat is parked after consuming its write completion and
+        // before creating the next Notified. Publish close in exactly the
+        // broadcast-loss window, then let it continue.
+        session.close().await.unwrap();
+        let _ = release_tx.send(());
+        drop(session);
+
+        let drop_wait = stats.drop_notify.notified();
+        tokio::pin!(drop_wait);
+        let mut resubscribed = None;
+        tokio::select! {
+            biased;
+            event = probe.recv() => {
+                if event.is_some() {
+                    resubscribed = event;
+                }
+            }
+            _ = &mut drop_wait => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                panic!("closed session did not settle before the failure deadline")
+            }
+        }
+        if let Ok(event) = probe.try_recv() {
+            resubscribed = Some(event);
+        }
+        assert_eq!(
+            resubscribed, None,
+            "heartbeat re-entered its close wait after the close broadcast"
+        );
+        assert!(
+            stats.drops.load(Ordering::SeqCst) > 0,
+            "closed session must drop its transport promptly"
+        );
         drop(peer_write);
         drain.abort();
     }
