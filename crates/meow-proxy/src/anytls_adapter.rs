@@ -390,9 +390,10 @@ type PendingRead = Pin<Box<dyn std::future::Future<Output = (Vec<u8>, io::Result
 
 struct AnytlsConn {
     stream: Arc<AnytlsStream>,
-    // Keep the owning session alive even if the adapter is dropped while
-    // this connection is still in use.
-    session: Arc<Session>,
+    /// Owned (unpooled) session only — closed on Drop. The pooled path
+    /// must not clone `PooledStream::session()`; that handle would
+    /// outlive exclusive checkout (issue #1015).
+    session: Option<Arc<Session>>,
     /// Pooled checkout guard. Taken on FIN so Drop does not close a
     /// session that should return to idle.
     pooled: Mutex<Option<PooledStream>>,
@@ -412,7 +413,7 @@ impl AnytlsConn {
     fn new(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
         Self {
             stream,
-            session,
+            session: Some(session),
             pooled: Mutex::new(None),
             session_owned: false,
             pending_read: Mutex::new(None),
@@ -423,7 +424,7 @@ impl AnytlsConn {
     fn from_pooled(pooled: PooledStream) -> Self {
         Self {
             stream: Arc::clone(pooled.stream()),
-            session: Arc::clone(pooled.session()),
+            session: None,
             pooled: Mutex::new(Some(pooled)),
             session_owned: false,
             pending_read: Mutex::new(None),
@@ -436,7 +437,7 @@ impl AnytlsConn {
     fn new_owned(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
         Self {
             stream,
-            session,
+            session: Some(session),
             pooled: Mutex::new(None),
             session_owned: true,
             pending_read: Mutex::new(None),
@@ -598,12 +599,13 @@ impl Drop for AnytlsConn {
         // exists; acceptable because conns are dropped on runtime tasks.
         if self.session_owned {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let session = Arc::clone(&self.session);
-                handle.spawn(async move {
-                    if let Err(e) = session.close().await {
-                        tracing::debug!("anytls: owned session close failed: {e}");
-                    }
-                });
+                if let Some(session) = self.session.take() {
+                    handle.spawn(async move {
+                        if let Err(e) = session.close().await {
+                            tracing::debug!("anytls: owned session close failed: {e}");
+                        }
+                    });
+                }
             }
         }
     }
@@ -705,8 +707,9 @@ fn encode_uot_request(metadata: &Metadata) -> Vec<u8> {
 /// plain per-datagram frames.
 struct AnytlsPacketConn {
     stream: Arc<AnytlsStream>,
-    // See `AnytlsConn::session`.
-    _session: Arc<Session>,
+    /// Owned/test keep-alive only. Pooled path stores `None` so this
+    /// conn cannot retain a Session that bypasses exclusive checkout.
+    _session: Option<Arc<Session>>,
     pooled: Mutex<Option<PooledStream>>,
     /// Set once a frame read is torn by cancellation or error — the
     /// stream's framing is then unrecoverable, so every later packet op must fail
@@ -727,7 +730,7 @@ impl AnytlsPacketConn {
     ) -> Self {
         Self {
             stream,
-            _session: session,
+            _session: Some(session),
             pooled: Mutex::new(None),
             poisoned: std::sync::atomic::AtomicBool::new(false),
             write_target,
@@ -737,7 +740,7 @@ impl AnytlsPacketConn {
     fn from_pooled(pooled: PooledStream, write_target: Option<(smol_str::SmolStr, u16)>) -> Self {
         Self {
             stream: Arc::clone(pooled.stream()),
-            _session: Arc::clone(pooled.session()),
+            _session: None,
             pooled: Mutex::new(Some(pooled)),
             poisoned: std::sync::atomic::AtomicBool::new(false),
             write_target,

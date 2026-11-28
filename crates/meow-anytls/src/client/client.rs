@@ -610,6 +610,9 @@ struct PrePublishPark {
 pub struct PooledStream {
     stream: Arc<Stream>,
     session: Arc<Session>,
+    /// Survives [`start_close`](Self::start_close) taking the Drop guard so
+    /// [`close`](Self::close) can still wait for return/discard.
+    state: Arc<CheckoutState>,
     guard: Option<CheckoutGuard>,
 }
 
@@ -622,6 +625,7 @@ impl PooledStream {
         Self {
             stream,
             session,
+            state: Arc::clone(&state),
             guard: Some(CheckoutGuard::new(state)),
         }
     }
@@ -630,21 +634,26 @@ impl PooledStream {
         self.stream.id()
     }
 
+    /// IO handle. Cloning this `Arc` is the relay path after
+    /// [`start_close`](Self::start_close); it does not check out the session.
     pub fn stream(&self) -> &Arc<Stream> {
         &self.stream
     }
 
-    pub fn session(&self) -> &Arc<Session> {
+    /// In-crate session handle (socks5/http_proxy and tests).
+    ///
+    /// Not `pub`: a public `&Arc<Session>` would let a caller clone it,
+    /// return this checkout to idle, and `open_stream()` on the clone
+    /// while [`Client::create_proxy_stream`] checks out the same TLS
+    /// (issue #1015).
+    pub(crate) fn session(&self) -> &Arc<Session> {
         &self.session
     }
 
     /// Checkout state for tests that park `finish_return`.
     #[cfg(test)]
     fn checkout_state(&self) -> Arc<CheckoutState> {
-        self.guard
-            .as_ref()
-            .and_then(CheckoutGuard::state_arc)
-            .expect("pooled stream still holds the checkout")
+        Arc::clone(&self.state)
     }
 
     /// Park the next [`CheckoutState::finish_return`] after `taken` and
@@ -696,17 +705,16 @@ impl PooledStream {
     }
 
     /// FIN the stream and wait until the checkout is returned or discarded.
-    /// Cancelling this future discards the checkout (closes the session).
+    /// Cancelling this future discards the checkout (closes the session)
+    /// when the Drop guard is still armed; after [`start_close`](Self::start_close)
+    /// the spawn owns that guard, so cancel only stops waiting.
     pub async fn close(self) {
-        let state = self.guard.as_ref().and_then(CheckoutGuard::state_arc);
         self.stream.close();
-        if let Some(state) = state {
-            let notified = state.done().notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !state.is_completed() {
-                notified.await;
-            }
+        let notified = self.state.done().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.state.is_completed() {
+            notified.await;
         }
     }
 }
@@ -1770,6 +1778,48 @@ mod tests {
         assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
         assert_eq!(client.session_pool().live_len(), 1);
         assert_eq!(client.session_pool().idle_len(), 0);
+        second.close().await;
+        wait_pool(&client, 1, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_after_start_close_waits_for_return() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let mut first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let first_id = first.session().id();
+        let state = first.checkout_state();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        first.hold_finish_return(Arc::clone(&entered), release_rx);
+        first.start_close();
+        let close = tokio::spawn(async move {
+            first.close().await;
+        });
+        entered.wait();
+        assert!(
+            !state.is_completed(),
+            "finish_return must not settle before return_checkout"
+        );
+        assert!(
+            !close.is_finished(),
+            "close().await after start_close must wait for return"
+        );
+        drop(release_tx);
+        close.await.expect("close task");
+        let second = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .expect("serial open after close().await");
+        assert_eq!(
+            second.session().id(),
+            first_id,
+            "close().await after start_close must settle idle before returning"
+        );
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
         second.close().await;
         wait_pool(&client, 1, 1).await;
     }
