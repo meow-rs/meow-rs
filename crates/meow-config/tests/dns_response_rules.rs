@@ -169,6 +169,35 @@ async fn ordered_types_and_static_records_answer_without_upstream() {
 }
 
 #[tokio::test]
+async fn fake_ip_filter_rule_mode_fails_config_validation() {
+    let upstream = Upstream::start().await;
+    for (strict, filter_mode, action) in [
+        (false, "rule", "real-ip"),
+        (true, "rule", "real-ip"),
+        (false, "RULE", "fake-ip"),
+        (false, "rule", "REJECT"),
+    ] {
+        let options = format!(
+            "enhanced-mode: fake-ip
+fake-ip-range6: fdfe:dcba:9876::1/64
+fake-ip-filter-mode: {filter_mode}
+fake-ip-filter:
+  - DOMAIN-SUFFIX,example.test,real-ip
+  - MATCH,{action}"
+        );
+        let result = configuration(upstream.address, &options, &format!("strict: {strict}")).await;
+        let Err(error) = result else {
+            panic!("rule-mode filter with MATCH,{action} must fail validation (strict: {strict})");
+        };
+        let message = error.to_string();
+        assert!(message.contains("dns.fake-ip-filter-mode"), "{message}");
+        assert!(message.contains("'rule'"), "{message}");
+        assert!(message.contains("not supported"), "{message}");
+    }
+    assert_eq!(upstream.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn fake_ip_rules_override_filter_but_hosts_and_forward_win() {
     let upstream = Upstream::start().await;
     let config = configuration(

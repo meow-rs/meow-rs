@@ -738,6 +738,12 @@ dns:
   (`example.com` matches only `example.com` — same as upstream DomainSet
   semantics); use `+.example.com` for apex + any-depth subdomains, `*.` for
   exactly one label, `.` for any-depth subdomains excluding the apex.
+- **Ordered filters (ADR-0002 Class A).** Mihomo accepts `fake-ip-filter-mode: rule`
+  with ordered `fake-ip` and `real-ip` actions. meow-rs rejects this mode
+  during configuration loading because interpreting those entries as
+  domain patterns could return synthetic addresses for excluded domains.
+  If your rules can be expressed as domain patterns, convert both the
+  filter entries and the mode to `blacklist` or `whitelist`.
 - **AAAA in v4-only configs.** Returns NOERROR-empty so clients fall back
   to IPv4 cleanly. To allocate v6 fake IPs alongside the v4 pool, set
   `fake-ip-range6` (e.g. `fdfe:dcba:9876::/64`) — an IPv6 CIDR in

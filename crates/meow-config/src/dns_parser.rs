@@ -183,6 +183,19 @@ pub async fn parse_dns(
         _ => DnsMode::Normal,
     };
 
+    if mode == DnsMode::FakeIp
+        && dns
+            .fake_ip_filter_mode
+            .as_deref()
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("rule"))
+    {
+        anyhow::bail!(
+            "dns.fake-ip-filter-mode: 'rule' is not supported; Mihomo uses ordered \
+             fake-IP rules in this mode. Convert to 'blacklist' or 'whitelist' \
+             domain patterns where equivalent"
+        );
+    }
+
     let listen_addr = crate::parse_optional_socket_addr("dns.listen", dns.listen.as_deref())?;
     let mut hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
 
