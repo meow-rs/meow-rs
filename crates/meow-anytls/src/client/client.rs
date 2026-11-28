@@ -281,16 +281,25 @@ impl Client {
     }
 
     async fn install_owner_end(&self, state: &Arc<CheckoutState>, stream: &Arc<Stream>) -> bool {
-        let callback_state = Arc::clone(state);
-        let callback = Box::new(move |end: OwnerEnd| match end {
-            OwnerEnd::LocalFinCommitted | OwnerEnd::RemoteFin => {
-                if callback_state.session().is_closed() {
-                    callback_state.finish_discard();
-                } else {
-                    callback_state.finish_return();
+        // Weak: Stream's owner-end must not keep CheckoutState (and thus
+        // Session) alive after the checkout is dropped — otherwise
+        // Session → Stream → callback → CheckoutState → Session cycles
+        // and a current-thread runtime drop leaks the transport (#201).
+        let callback_state = Arc::downgrade(state);
+        let callback = Box::new(move |end: OwnerEnd| {
+            let Some(callback_state) = callback_state.upgrade() else {
+                return;
+            };
+            match end {
+                OwnerEnd::LocalFinCommitted | OwnerEnd::RemoteFin => {
+                    if callback_state.session().is_closed() {
+                        callback_state.finish_discard();
+                    } else {
+                        callback_state.finish_return();
+                    }
                 }
+                OwnerEnd::Discard => callback_state.finish_discard(),
             }
-            OwnerEnd::Discard => callback_state.finish_discard(),
         });
         let confirm_state = Arc::clone(state);
         state
@@ -1584,6 +1593,47 @@ mod tests {
         drop(stream);
         wait_pool(&client, 0, 0).await;
         assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn owner_end_callback_does_not_keep_checkout_alive() {
+        let client = Client::new(
+            "password",
+            "127.0.0.1:1".to_string(),
+            Arc::new(NoTls),
+            PaddingFactory::default(),
+        );
+        let session = Arc::new(Session::new_client(
+            tokio::io::empty(),
+            tokio::io::sink(),
+            PaddingFactory::default().into_shared(),
+            None,
+        ));
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        let pool = SessionPool::new();
+        let checkout = pool
+            .register_checked_out(Arc::clone(&session), pool.generation())
+            .expect("register");
+        let state = CheckoutState::from_checkout(Arc::downgrade(pool.inner()), checkout);
+        assert!(
+            client.install_owner_end(&state, &stream).await,
+            "owner-end must install on the live stream"
+        );
+        let weak_state = Arc::downgrade(&state);
+        let session_count = Arc::strong_count(&session);
+        drop(state);
+        assert!(
+            weak_state.upgrade().is_none(),
+            "owner-end callback must hold Weak<CheckoutState>, not Arc"
+        );
+        assert_eq!(
+            Arc::strong_count(&session),
+            session_count - 1,
+            "dropping CheckoutState must drop its Session ref"
+        );
+        if let Some(callback) = stream.take_owner_end() {
+            callback(OwnerEnd::Discard);
+        }
     }
 
     #[tokio::test]
