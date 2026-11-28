@@ -85,14 +85,6 @@ pub struct Checkout {
 }
 
 impl Checkout {
-    pub fn session_id(&self) -> u64 {
-        self.session_id
-    }
-
-    pub fn checkout_id(&self) -> u64 {
-        self.checkout_id
-    }
-
     fn disarm(&mut self) {
         self.armed = false;
     }
