@@ -2,6 +2,7 @@
 
 use crate::protocol::{Command, Frame, HEADER_OVERHEAD_SIZE};
 use crate::session::StreamReader;
+use crate::session::stream_reader::ClientRecvSlot;
 use crate::session::writer::{MAX_FRAME_PAYLOAD, QUEUED_FRAMES, StreamWriter};
 use crate::util::{AnyTlsError, Result};
 use bytes::{Bytes, BytesMut};
@@ -180,6 +181,9 @@ pub struct Stream {
     /// One-shot owner-death callback for a pooled checkout. Taken by the
     /// session eviction path after the owner leaves the stream map.
     owner_end: Mutex<Option<OwnerEndCallback>>,
+    /// Client receive slot synchronously retired by local close. Server
+    /// readers keep their metered PendingBytes channel instead.
+    client_recv_slot: Option<Arc<ClientRecvSlot>>,
 }
 
 impl Stream {
@@ -190,6 +194,7 @@ impl Stream {
     ) -> (Self, oneshot::Receiver<Result<()>>) {
         let (synack_tx, synack_rx) = oneshot::channel();
         let permits = PollSemaphore::new(Arc::clone(&writer.budget));
+        let client_recv_slot = reader.client_recv_slot();
         (
             Self {
                 id,
@@ -208,6 +213,7 @@ impl Stream {
                 close_error: Mutex::new(None),
                 pending_read: Mutex::new(None),
                 owner_end: Mutex::new(None),
+                client_recv_slot,
             },
             synack_rx,
         )
@@ -253,7 +259,7 @@ impl Stream {
     /// Returns the already-enqueued local FIN's commit state, if any.
     /// Synchronous for the same reason as [`notify_synack`](Self::notify_synack).
     pub(crate) fn close_locally(&self, err: AnyTlsError) -> Option<Arc<LocalFinCommit>> {
-        let pending_local_fin = self.mark_closed(false);
+        let pending_local_fin = self.mark_closed(false, false);
         *self.close_error.lock().unwrap() = Some(err);
         pending_local_fin
     }
@@ -265,7 +271,8 @@ impl Stream {
     /// use `close_locally` directly so they retain control over when the
     /// owner-end callback fires.
     pub fn close_with_error(&self, err: AnyTlsError) {
-        let _ = self.close_locally(err);
+        let _ = self.mark_closed(false, true);
+        *self.close_error.lock().unwrap() = Some(err);
         if let Some(callback) = self.take_owner_end() {
             callback(OwnerEnd::Discard);
         }
@@ -285,7 +292,7 @@ impl Stream {
 
     /// Returns the local FIN commit state already enqueued when this close
     /// ran, sampled under the same lock that sets `closed`.
-    fn mark_closed(&self, send_fin: bool) -> Option<Arc<LocalFinCommit>> {
+    fn mark_closed(&self, send_fin: bool, terminate_recv: bool) -> Option<Arc<LocalFinCommit>> {
         let mut state = self.write_state.lock().unwrap();
         // Upstream `dieOnce` parity: once the stream is dead — locally or
         // by peer FIN — a later `close()` emits no FIN at all (a recycled
@@ -309,6 +316,13 @@ impl Stream {
         }
         let waker = state.waker.take();
         drop(state);
+        // Local termination must not depend on a peer FIN, writer commit,
+        // or the reader's Drop. Remote-FIN eviction deliberately passes
+        // false here so receive-sender removal remains the EOF publication
+        // point.
+        if terminate_recv && let Some(slot) = &self.client_recv_slot {
+            slot.terminate();
+        }
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -318,7 +332,7 @@ impl Stream {
 
     /// Queue exactly one FIN after all accepted writes, including from Drop.
     pub fn close(&self) {
-        self.mark_closed(true);
+        self.mark_closed(true, true);
     }
 
     /// A future resolving when the stream dies — local close, peer FIN,

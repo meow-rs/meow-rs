@@ -1604,7 +1604,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fast_success_response_survives_owner_end_install_race() {
+    async fn pure_fin_owner_end_does_not_release_opening_lease() {
         let stats = DialStats::new();
         let client = Arc::new(pooled_client(&stats));
         let first = client
@@ -1615,8 +1615,6 @@ mod tests {
         first.close().await;
         wait_pool(&client, 1, 1).await;
 
-        // Park the second open after its address/flush frames are queued but
-        // before its open window closes and the lease may settle.
         let open_entered = Arc::new(Barrier::new(2));
         let (open_release_tx, open_release_rx) = tokio::sync::oneshot::channel();
         session.hold_proxy_open_tail(Arc::clone(&open_entered), open_release_rx);
@@ -1632,11 +1630,6 @@ mod tests {
             .await
             .expect("open must reach the post-enqueue breakpoint");
 
-        // The first stream used sid 1, so this checkout's open is sid 2.
-        // SYNACK + response + FIN therefore arrive in one read while the
-        // open is still inside its enqueue window — the unfixed code had not
-        // installed owner-end yet. `hold_remote_fin` plus the post-callback
-        // hold prove the callback fires before the open window closes.
         let sid = 2u32;
         let fin_entered = Arc::new(Barrier::new(2));
         let (fin_release_tx, fin_release_rx) = tokio::sync::oneshot::channel();
@@ -1644,6 +1637,79 @@ mod tests {
         let fin_done_entered = Arc::new(Barrier::new(2));
         let (fin_done_release_tx, fin_done_release_rx) = tokio::sync::oneshot::channel();
         session.hold_remote_fin_done(Arc::clone(&fin_done_entered), fin_done_release_rx);
+        {
+            let mut peers = stats.peers.lock().await;
+            let peer = peers.last_mut().expect("peer");
+            let mut wire = Vec::new();
+            let mut frame = |cmd: crate::protocol::Command, data: &[u8]| {
+                wire.push(u8::from(cmd));
+                wire.extend_from_slice(&sid.to_be_bytes());
+                wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                wire.extend_from_slice(data);
+            };
+            frame(crate::protocol::Command::SynAck, &[]);
+            frame(crate::protocol::Command::Fin, &[]);
+            tokio::io::AsyncWriteExt::write_all(peer, &wire)
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), fin_entered.wait())
+            .await
+            .expect("remote FIN must evict the opening stream");
+        let _ = fin_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), fin_done_entered.wait())
+            .await
+            .expect("owner-end must fire while the open window is still open");
+        assert_eq!(
+            client.session_pool_counts(),
+            (1, 0),
+            "owner-end during the open window must not release the lease early"
+        );
+        let _ = open_release_tx.send(());
+        let _ = fin_done_release_tx.send(());
+        let opened = tokio::time::timeout(Duration::from_secs(5), open)
+            .await
+            .expect("open must settle")
+            .expect("open task")
+            .expect("a successful fast open must still return its stream");
+        let mut reader = opened.stream().reader().lock().await;
+        let mut eof = [0u8; 1];
+        assert_eq!(reader.read(&mut eof).await.unwrap(), 0);
+        drop(reader);
+        wait_pool(&client, 1, 1).await;
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fast_success_response_survives_owner_end_install_race() {
+        let stats = DialStats::new();
+        let client = Arc::new(pooled_client(&stats));
+        let first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let session = Arc::clone(first.session());
+        first.close().await;
+        wait_pool(&client, 1, 1).await;
+
+        // Park handoff after the open write. The response below is then
+        // already inside the session, but its FIN cannot pass the unread PSH.
+        let open_entered = Arc::new(Barrier::new(2));
+        let (open_release_tx, open_release_rx) = tokio::sync::oneshot::channel();
+        session.hold_proxy_open_tail(Arc::clone(&open_entered), open_release_rx);
+        let open = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .create_proxy_stream(("example.com".into(), 443))
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), open_entered.wait())
+            .await
+            .expect("open must reach the post-enqueue breakpoint");
+
+        let sid = 2u32;
         let payload = b"fast-response";
         {
             let mut peers = stats.peers.lock().await;
@@ -1662,34 +1728,35 @@ mod tests {
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(5), fin_entered.wait())
-            .await
-            .expect("remote FIN must evict the opening stream");
 
-        let _ = fin_release_tx.send(());
-        tokio::time::timeout(Duration::from_secs(5), fin_done_entered.wait())
+        // Handoff must not wait for either payload consumption or the FIN
+        // behind it. Only after the application drains the PSH may FIN/EOF
+        // and the checkout's owner-end settlement proceed.
+        let _ = open_release_tx.send(());
+        let opened = tokio::time::timeout(Duration::from_secs(5), open)
             .await
-            .expect("owner-end must fire while the open window is still open");
+            .expect("handoff must not wait for payload consumption or FIN")
+            .expect("open task")
+            .expect("a successful fast open must still return its stream");
         assert_eq!(
             client.session_pool_counts(),
             (1, 0),
-            "owner-end during the open window must not release the lease early"
+            "the lease must not return before the unread payload's FIN is processed"
         );
-        let _ = open_release_tx.send(());
-        let _ = fin_done_release_tx.send(());
-        let opened = tokio::time::timeout(Duration::from_secs(5), open)
-            .await
-            .expect("open must settle")
-            .expect("open task")
-            .expect("a successful fast open must still return its stream");
 
         let mut reader = opened.stream().reader().lock().await;
         let mut response = vec![0u8; payload.len()];
-        reader.read_exact(&mut response).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut response))
+            .await
+            .expect("payload read stalled")
+            .unwrap();
         assert_eq!(&response, payload);
         let mut eof = [0u8; 1];
         assert_eq!(
-            reader.read(&mut eof).await.unwrap(),
+            tokio::time::timeout(Duration::from_secs(2), reader.read(&mut eof))
+                .await
+                .expect("EOF after FIN stalled")
+                .unwrap(),
             0,
             "the preserved terminal state must publish EOF after the response"
         );
@@ -1745,23 +1812,34 @@ mod tests {
                 .unwrap();
             tokio::io::AsyncWriteExt::shutdown(peer).await.unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(5), session.wait_closed())
-            .await
-            .expect("transport EOF must close the same-generation session");
 
+        // Transport EOF is behind the payload in the same ordered stream.
+        // The open handoff therefore must not wait for session close first.
         let _ = open_release_tx.send(());
         let opened = tokio::time::timeout(Duration::from_secs(5), open)
             .await
-            .expect("open must settle")
+            .expect("handoff must not wait for transport EOF behind the payload")
             .expect("open task")
             .expect("clean response already received before EOF must be delivered");
         let mut reader = opened.stream().reader().lock().await;
         let mut response = vec![0u8; payload.len()];
-        reader.read_exact(&mut response).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut response))
+            .await
+            .expect("payload read stalled")
+            .unwrap();
         assert_eq!(&response, payload);
         let mut eof = [0u8; 1];
-        assert_eq!(reader.read(&mut eof).await.unwrap(), 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), reader.read(&mut eof))
+                .await
+                .expect("EOF after transport close stalled")
+                .unwrap(),
+            0
+        );
         drop(reader);
+        tokio::time::timeout(Duration::from_secs(5), session.wait_closed())
+            .await
+            .expect("transport EOF must close the same-generation session after the payload");
         wait_pool(&client, 0, 0).await;
         assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
     }

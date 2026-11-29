@@ -4,6 +4,9 @@ use crate::padding::{PaddingFactory, SharedPaddingFactory};
 use crate::protocol::{Command, Frame, FrameCodec, HEADER_OVERHEAD_SIZE};
 use crate::session::Stream;
 use crate::session::stream::{LocalFinCommitToken, OwnerEnd, OwnerEndCallback};
+use crate::session::stream_reader::{
+    ClientDemuxMeter, ClientRecvSlot, ClientRxMark, client_receive_channel,
+};
 use crate::session::writer::{ControlTicket, StreamWriter, WriteRequest};
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
@@ -109,12 +112,34 @@ impl Drop for PendingBytes {
     }
 }
 
-/// A live stream's receive-slot: the channel plus this stream's budget.
-/// Budget presence distinguishes server sessions (admission-enforced)
-/// from client ones.
+enum StreamRxKind {
+    /// Server inbound keeps the metered payload channel: its byte/item
+    /// budgets are reclaimed by `PendingBytes::Drop` on every path.
+    Server {
+        tx: mpsc::UnboundedSender<PendingBytes>,
+        budget: Arc<PendingBudget>,
+    },
+    /// Client inbound carries marks only; the revocable payload slot is
+    /// bound to this stream instance rather than to its recyclable SID.
+    Client {
+        tx: mpsc::UnboundedSender<ClientRxMark>,
+        slot: Arc<ClientRecvSlot>,
+    },
+}
+
+/// A live stream's receive entry. Dropping a client entry retires the
+/// slot while its strong mark sender still exists, so the reader gets the
+/// single terminal mark before channel close.
 struct StreamRx {
-    tx: mpsc::UnboundedSender<PendingBytes>,
-    budget: Option<Arc<PendingBudget>>,
+    kind: StreamRxKind,
+}
+
+impl Drop for StreamRx {
+    fn drop(&mut self) {
+        if let StreamRxKind::Client { slot, .. } = &self.kind {
+            slot.terminate();
+        }
+    }
 }
 
 /// Type alias for new stream callback channel — BOUNDED: the accept
@@ -204,6 +229,10 @@ pub struct Session {
     // across every stream (the shared half of each `PendingBudget`).
     pending_in: Arc<std::sync::atomic::AtomicUsize>,
 
+    /// Client-side event-synchronous demux occupancy meter (one shared
+    /// session scope; server paths use `pending_in` instead).
+    client_demux: Arc<ClientDemuxMeter>,
+
     // Server side: the client's Settings frame arrived. A SYN ahead of
     // it is a protocol violation (upstream refuses the session), not a
     // stream to route.
@@ -272,6 +301,10 @@ pub struct Session {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+
+    /// Test hook: report each frame exactly when recv_loop dispatches it.
+    #[cfg(test)]
+    frame_probe: std::sync::Mutex<Option<mpsc::UnboundedSender<(Command, u32, usize)>>>,
 
     /// Test hook: park after a FIN batch's wire write+flush succeeds, before
     /// the writer evicts that FIN's owner from the stream map.
@@ -356,6 +389,7 @@ impl Session {
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
             pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            client_demux: Arc::new(ClientDemuxMeter::default()),
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
             pool_close_notify: std::sync::Mutex::new(None),
             runtime: tokio::runtime::Handle::try_current().ok(),
@@ -373,6 +407,8 @@ impl Session {
             remote_fin_done_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             proxy_open_tail_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            frame_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             post_fin_write_hold: std::sync::Mutex::new(None),
         }
@@ -419,6 +455,7 @@ impl Session {
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
             pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            client_demux: Arc::new(ClientDemuxMeter::default()),
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
             pool_close_notify: std::sync::Mutex::new(None),
             runtime: tokio::runtime::Handle::try_current().ok(),
@@ -436,6 +473,8 @@ impl Session {
             remote_fin_done_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             proxy_open_tail_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            frame_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             post_fin_write_hold: std::sync::Mutex::new(None),
         }
@@ -596,6 +635,13 @@ impl Session {
     }
 
     #[cfg(test)]
+    pub(crate) fn frame_probe(&self) -> mpsc::UnboundedReceiver<(Command, u32, usize)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.frame_probe.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
     pub(crate) fn hold_post_fin_write(
         &self,
         entered: Arc<tokio::sync::Barrier>,
@@ -640,6 +686,13 @@ impl Session {
     /// Whether the session currently carries any open streams.
     pub async fn has_active_streams(&self) -> bool {
         !self.streams.read().await.is_empty()
+    }
+
+    /// `(current bytes, current items, high-water bytes, high-water items)`
+    /// for client demux payloads, updated synchronously at slot transitions.
+    #[doc(hidden)]
+    pub fn client_demux_snapshot(&self) -> (usize, usize, usize, usize) {
+        self.client_demux.snapshot()
     }
 
     /// Close the session.
@@ -882,9 +935,167 @@ impl Session {
         Ok(())
     }
 
+    /// Server-side inbound PSH admission — the pre-existing byte/item
+    /// budget and `PendingBytes` Drop reclamation stay unchanged.
+    async fn handle_server_push(&self, frame: Frame) -> Result<()> {
+        let session_id = self.id();
+        let stream_id = frame.stream_id;
+        let len = frame.data.len();
+        let receive_map = self.stream_receive_tx.read().await;
+
+        let Some(rx) = receive_map.get(&stream_id) else {
+            tracing::trace!(
+                session_id = session_id,
+                "[Session] handle_frame: No receiver found for stream {} (available streams: {:?})",
+                stream_id,
+                receive_map.keys().collect::<Vec<_>>()
+            );
+            return Ok(());
+        };
+        let StreamRxKind::Server { tx, budget } = &rx.kind else {
+            tracing::error!(
+                session_id = session_id,
+                "[Session] server receive-entry kind mismatch for stream {}",
+                stream_id
+            );
+            return Ok(());
+        };
+
+        // Only recv_loop mutates the counters upward, so the
+        // check-then-add is race-free; `PendingBytes::Drop` gives the
+        // counts back on every downstream path.
+        let pending_stream = budget.stream.load(std::sync::atomic::Ordering::Relaxed) + len;
+        let pending_frames = budget.frames.load(std::sync::atomic::Ordering::Relaxed) + 1;
+        let pending_session = self.pending_in.load(std::sync::atomic::Ordering::Relaxed) + len;
+        if pending_stream > MAX_STREAM_PENDING || pending_frames > MAX_STREAM_PENDING_FRAMES {
+            drop(receive_map);
+            tracing::warn!(
+                session_id = session_id,
+                "[Session] stream {} exceeded {} B pending — evicting",
+                stream_id,
+                MAX_STREAM_PENDING
+            );
+            let victim = self.streams.read().await.get(&stream_id).cloned();
+            if let Some(victim) = victim {
+                let owner = victim.owner();
+                let _ = self
+                    .write_control_frame_owned(Frame::control(Command::Fin, stream_id), owner)
+                    .await;
+                self.evict_stream_if_same(stream_id, &victim, AnyTlsError::StreamClosed)
+                    .await;
+            }
+            return Ok(());
+        }
+        if pending_session > MAX_SESSION_PENDING {
+            drop(receive_map);
+            tracing::warn!(
+                session_id = session_id,
+                "[Session] session pending data exceeded {} B — closing",
+                MAX_SESSION_PENDING
+            );
+            let _ = self.close().await;
+            return Err(AnyTlsError::Protocol(
+                "session pending data limit exceeded".into(),
+            ));
+        }
+        budget
+            .stream
+            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        budget
+            .frames
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.pending_in
+            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = tx.send(PendingBytes {
+            bytes: frame.data,
+            budget: Some(Arc::clone(budget)),
+        }) {
+            tracing::error!(
+                session_id = session_id,
+                "[Session] handle_frame: Failed to send {} bytes to stream {} via channel: {}",
+                e.0.len(),
+                stream_id,
+                e
+            );
+        }
+        Ok(())
+    }
+
+    /// Client strict rendezvous: one decoded non-empty PSH occupies its
+    /// stream slot until the reader's final byte commit or a synchronous
+    /// revocation. While this waits, recv_loop neither reads TLS nor
+    /// decodes an already coalesced successor frame.
+    async fn handle_client_push(&self, frame: Frame) -> Result<()> {
+        let session_id = self.id();
+        let stream_id = frame.stream_id;
+        let len = frame.data.len();
+        let delivery = {
+            let receive_map = self.stream_receive_tx.read().await;
+            let Some(rx) = receive_map.get(&stream_id) else {
+                tracing::trace!(
+                    session_id = session_id,
+                    "[Session] handle_frame: No receiver found for stream {} (available streams: {:?})",
+                    stream_id,
+                    receive_map.keys().collect::<Vec<_>>()
+                );
+                return Ok(());
+            };
+            let StreamRxKind::Client { tx, slot } = &rx.kind else {
+                tracing::error!(
+                    session_id = session_id,
+                    "[Session] client receive-entry kind mismatch for stream {}",
+                    stream_id
+                );
+                return Ok(());
+            };
+            slot.offer_and_mark(frame.data, tx)
+        };
+
+        let Some(mut delivery) = delivery else {
+            tracing::trace!(
+                session_id = session_id,
+                stream_id,
+                bytes = len,
+                "[Session] client PSH discarded before delivery"
+            );
+            return Ok(());
+        };
+
+        let wait_closed = self.wait_closed();
+        tokio::pin!(wait_closed);
+        let outcome = tokio::select! {
+            _ = &mut wait_closed => None,
+            outcome = delivery.wait() => Some(outcome),
+        };
+        if let Some(outcome) = outcome {
+            delivery.disarm();
+            tracing::trace!(
+                session_id = session_id,
+                stream_id,
+                bytes = len,
+                ?outcome,
+                "[Session] client PSH delivery settled"
+            );
+            if self.is_closed() {
+                return Err(AnyTlsError::SessionClosed);
+            }
+            return Ok(());
+        }
+
+        // Session close won the race. Dropping the armed guard retires the
+        // still-undelivered tail before recv_loop exits; buffered successor
+        // frames are intentionally left undecoded.
+        drop(delivery);
+        Err(AnyTlsError::SessionClosed)
+    }
+
     /// Handle an incoming frame from connection
     async fn handle_frame(&self, frame: Frame) -> Result<()> {
         let session_id = self.id();
+        #[cfg(test)]
+        if let Some(tx) = self.frame_probe.lock().unwrap().as_ref() {
+            let _ = tx.send((frame.cmd, frame.stream_id, frame.data.len()));
+        }
         tracing::trace!(
             session_id = session_id,
             "[Session] handle_frame: Processing frame cmd={:?}, stream_id={}, data_len={}",
@@ -901,113 +1112,10 @@ impl Session {
                 if frame.data.is_empty() {
                     return Ok(());
                 }
-                // Data frame — forward to the stream. `frame.data` MOVES
-                // into the channel (no `Bytes` refcount clone), which is
-                // what lets `StreamReader` hand the caller slices of the
-                // very allocation the codec decoded.
-                let receive_map = self.stream_receive_tx.read().await;
-
-                if let Some(rx) = receive_map.get(&frame.stream_id) {
-                    // Server-side admission: count the bytes AND the
-                    // queue entry against the stream and session budgets
-                    // BEFORE enqueueing. Only recv_loop mutates the
-                    // counters upward, so the check-then-add is
-                    // race-free; `PendingBytes::Drop` gives the counts
-                    // back on every downstream path.
-                    let budget = if self.is_client {
-                        None
-                    } else {
-                        let len = frame.data.len();
-                        let pending_stream = rx
-                            .budget
-                            .as_ref()
-                            .map(|b| b.stream.load(std::sync::atomic::Ordering::Relaxed))
-                            .unwrap_or(0)
-                            + len;
-                        let pending_frames = rx
-                            .budget
-                            .as_ref()
-                            .map(|b| b.frames.load(std::sync::atomic::Ordering::Relaxed))
-                            .unwrap_or(0)
-                            + 1;
-                        let pending_session =
-                            self.pending_in.load(std::sync::atomic::Ordering::Relaxed) + len;
-                        if pending_stream > MAX_STREAM_PENDING
-                            || pending_frames > MAX_STREAM_PENDING_FRAMES
-                        {
-                            drop(receive_map);
-                            tracing::warn!(
-                                session_id = session_id,
-                                "[Session] stream {} exceeded {} B pending — evicting",
-                                frame.stream_id,
-                                MAX_STREAM_PENDING
-                            );
-                            let victim = self.streams.read().await.get(&frame.stream_id).cloned();
-                            if let Some(victim) = victim {
-                                let owner = victim.owner();
-                                let _ = self
-                                    .write_control_frame_owned(
-                                        Frame::control(Command::Fin, frame.stream_id),
-                                        owner,
-                                    )
-                                    .await;
-                                self.evict_stream_if_same(
-                                    frame.stream_id,
-                                    &victim,
-                                    AnyTlsError::StreamClosed,
-                                )
-                                .await;
-                            }
-                            return Ok(());
-                        }
-                        if pending_session > MAX_SESSION_PENDING {
-                            drop(receive_map);
-                            tracing::warn!(
-                                session_id = session_id,
-                                "[Session] session pending data exceeded {} B — closing",
-                                MAX_SESSION_PENDING
-                            );
-                            let _ = self.close().await;
-                            return Err(AnyTlsError::Protocol(
-                                "session pending data limit exceeded".into(),
-                            ));
-                        }
-                        let budget = rx.budget.as_ref().expect("server slots are metered");
-                        budget
-                            .stream
-                            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-                        budget
-                            .frames
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        self.pending_in
-                            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
-                        Some(Arc::clone(budget))
-                    };
-                    if let Err(e) = rx.tx.send(PendingBytes {
-                        bytes: frame.data,
-                        budget,
-                    }) {
-                        tracing::error!(
-                            session_id = session_id,
-                            "[Session] handle_frame: Failed to send {} bytes to stream {} via channel: {}",
-                            e.0.len(),
-                            frame.stream_id,
-                            e
-                        );
-                    }
+                if self.is_client {
+                    self.handle_client_push(frame).await?;
                 } else {
-                    // Not an anomaly: a local FIN evicts the stream (see the
-                    // writer loop's Fin eviction) while the peer's in-flight
-                    // PSH frames are still on the wire, so every stream that
-                    // closes while the peer is sending lands here. Keep it
-                    // off the default `info` filter (one line per late frame
-                    // otherwise).
-                    tracing::trace!(
-                        session_id = session_id,
-                        "[Session] handle_frame: No receiver found for stream {} (available streams: {:?})",
-                        frame.stream_id,
-                        receive_map.keys().collect::<Vec<_>>()
-                    );
+                    self.handle_server_push(frame).await?;
                 }
             }
             Command::Syn => {
@@ -1116,8 +1224,10 @@ impl Session {
                         receive_map.insert(
                             stream_id,
                             StreamRx {
-                                tx: receive_tx,
-                                budget: Some(budget),
+                                kind: StreamRxKind::Server {
+                                    tx: receive_tx,
+                                    budget,
+                                },
                             },
                         );
                         streams.insert(stream_id, stream.clone());
@@ -1569,11 +1679,35 @@ impl Session {
             self.is_client
         );
 
-        // Create channels for this stream
-        let (receive_tx, receive_rx) = mpsc::unbounded_channel();
-
-        // 创建 StreamReader
-        let reader = crate::session::StreamReader::new(stream_id, receive_rx);
+        // Client streams receive marks plus a revocable slot; server
+        // streams keep the metered payload channel unchanged.
+        let (reader, rx_kind) = if self.is_client {
+            let (receive_tx, receive_rx, slot) =
+                client_receive_channel(Arc::clone(&self.client_demux));
+            let reader =
+                crate::session::StreamReader::new_client(stream_id, receive_rx, Arc::clone(&slot));
+            (
+                reader,
+                StreamRxKind::Client {
+                    tx: receive_tx,
+                    slot,
+                },
+            )
+        } else {
+            let (receive_tx, receive_rx) = mpsc::unbounded_channel();
+            let reader = crate::session::StreamReader::new(stream_id, receive_rx);
+            (
+                reader,
+                StreamRxKind::Server {
+                    tx: receive_tx,
+                    budget: Arc::new(PendingBudget {
+                        stream: std::sync::atomic::AtomicUsize::new(0),
+                        frames: std::sync::atomic::AtomicUsize::new(0),
+                        session: Arc::clone(&self.pending_in),
+                    }),
+                },
+            )
+        };
 
         let (stream, synack_rx) = Stream::new(stream_id, reader, self.stream_data_tx.clone());
 
@@ -1587,23 +1721,7 @@ impl Session {
             if self.is_closed() {
                 return Err(AnyTlsError::SessionClosed);
             }
-            receive_map.insert(
-                stream_id,
-                StreamRx {
-                    tx: receive_tx,
-                    // A server session that opens streams itself (the dev
-                    // fixture does) must meter inbound data on them too —
-                    // the Push path's `expect` assumes every server slot
-                    // carries a budget. Client sessions stay unmetered.
-                    budget: (!self.is_client).then(|| {
-                        Arc::new(PendingBudget {
-                            stream: std::sync::atomic::AtomicUsize::new(0),
-                            frames: std::sync::atomic::AtomicUsize::new(0),
-                            session: Arc::clone(&self.pending_in),
-                        })
-                    }),
-                },
-            );
+            receive_map.insert(stream_id, StreamRx { kind: rx_kind });
             streams.insert(stream_id, stream.clone());
         }
         let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
@@ -3207,10 +3325,20 @@ mod tests {
             // The success arm really ran: the waiter resolved `Ok`.
             assert!(synack.await.unwrap().is_ok());
 
-            session
-                .handle_frame(Frame::data(stream_id, Bytes::from_static(b"data")))
-                .await
-                .unwrap();
+            {
+                let reader_stream = Arc::clone(&stream);
+                let reading = tokio::spawn(async move {
+                    let mut reader = reader_stream.reader().lock().await;
+                    let mut buf = [0u8; 4];
+                    reader.read_exact(&mut buf).await.unwrap();
+                    buf
+                });
+                session
+                    .handle_frame(Frame::data(stream_id, Bytes::from_static(b"data")))
+                    .await
+                    .unwrap();
+                assert_eq!(&reading.await.unwrap(), b"data");
+            }
             session
                 .handle_frame(Frame::control(Command::Fin, stream_id))
                 .await
@@ -4822,5 +4950,779 @@ mod server_protocol_tests {
             .await
             .expect("recv loop must end on mid-frame EOF")
             .unwrap();
+    }
+}
+
+/// Client strict-rendezvous tests. They intentionally use raw duplex
+/// wire frames: the observable events are TLS-read invocations, frame
+/// dispatch order, and read-commit boundaries rather than timing guesses.
+#[cfg(test)]
+mod client_backpressure_tests {
+    use super::*;
+    use crate::session::writer::MAX_FRAME_PAYLOAD;
+    use bytes::BytesMut;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
+    use tokio::time::{Duration, timeout};
+
+    fn test_padding() -> Arc<crate::padding::PaddingFactory> {
+        Arc::new(
+            crate::padding::PaddingFactory::new(crate::padding::DEFAULT_PADDING_SCHEME.as_bytes())
+                .unwrap(),
+        )
+    }
+
+    async fn write_wire(peer: &mut DuplexStream, frames: &[(Command, u32, Bytes)]) {
+        let mut wire = BytesMut::new();
+        for (cmd, sid, data) in frames {
+            wire.extend_from_slice(&[u8::from(*cmd)]);
+            wire.extend_from_slice(&sid.to_be_bytes());
+            wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            wire.extend_from_slice(data);
+        }
+        peer.write_all(&wire).await.unwrap();
+    }
+
+    async fn read_wire_frame(peer: &mut DuplexStream) -> (Command, u32, Bytes) {
+        let mut header = [0u8; HEADER_OVERHEAD_SIZE];
+        peer.read_exact(&mut header).await.unwrap();
+        let len = u16::from_be_bytes([header[5], header[6]]) as usize;
+        let mut data = vec![0u8; len];
+        peer.read_exact(&mut data).await.unwrap();
+        (
+            Command::from(header[0]),
+            u32::from_be_bytes([header[1], header[2], header[3], header[4]]),
+            Bytes::from(data),
+        )
+    }
+
+    async fn read_wire_until(peer: &mut DuplexStream, wanted: Command) -> (Command, u32, Bytes) {
+        loop {
+            let frame = read_wire_frame(peer).await;
+            if frame.0 == wanted {
+                return frame;
+            }
+            assert_eq!(
+                frame.0,
+                Command::Waste,
+                "unexpected outbound frame while waiting for {wanted:?}: {frame:?}"
+            );
+        }
+    }
+
+    async fn yield_turns(n: usize) {
+        for _ in 0..n {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        polls: Arc<AtomicUsize>,
+        data_events: mpsc::UnboundedSender<usize>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            let before = buf.filled().len();
+            let out = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if let Poll::Ready(Ok(())) = &out {
+                let n = buf.filled().len() - before;
+                if n > 0 {
+                    let _ = self.data_events.send(n);
+                }
+            }
+            out
+        }
+    }
+
+    async fn wait_probe<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
+        timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("probe event stalled")
+            .expect("probe channel closed")
+    }
+
+    #[tokio::test]
+    async fn max_frame_short_reads_hold_tls_until_final_byte_commit() {
+        let (io, mut peer) = duplex(1 << 20);
+        let (reader, writer) = tokio::io::split(io);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (data_tx, mut data_rx) = mpsc::unbounded_channel();
+        let counting = CountingReader {
+            inner: reader,
+            polls: Arc::clone(&polls),
+            data_events: data_tx,
+        };
+        let session = Arc::new(Session::new_client(
+            counting,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let mut frames = session.frame_probe();
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+
+        let mut payload = vec![0u8; MAX_FRAME_PAYLOAD];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        write_wire(
+            &mut peer,
+            &[(Command::Push, sid, Bytes::from(payload.clone()))],
+        )
+        .await;
+        let first_read = timeout(Duration::from_secs(2), data_rx.recv())
+            .await
+            .expect("max frame TLS read stalled")
+            .unwrap();
+        assert_eq!(first_read, MAX_FRAME_PAYLOAD + HEADER_OVERHEAD_SIZE);
+        assert_eq!(
+            wait_probe(&mut frames).await,
+            (Command::Push, sid, MAX_FRAME_PAYLOAD)
+        );
+        let stable_polls = polls.load(Ordering::SeqCst);
+        assert_eq!(
+            session.client_demux_snapshot(),
+            (MAX_FRAME_PAYLOAD, 1, MAX_FRAME_PAYLOAD, 1)
+        );
+
+        let mut reader = stream.reader().lock().await;
+        let mut gathered = Vec::with_capacity(MAX_FRAME_PAYLOAD);
+        let mut zero = [];
+        assert_eq!(reader.read(&mut zero).await.unwrap(), 0);
+        let mut first = vec![0u8; 32 * 1024];
+        reader.read_exact(&mut first).await.unwrap();
+        gathered.extend_from_slice(&first);
+        // Eight one-byte reads plus another short read are all partial
+        // commits; none may release the rendezvous producer.
+        for _ in 0..8 {
+            let mut one = [0u8; 1];
+            reader.read_exact(&mut one).await.unwrap();
+            gathered.extend_from_slice(&one);
+        }
+        let mut short = vec![0u8; 100];
+        reader.read_exact(&mut short).await.unwrap();
+        gathered.extend_from_slice(&short);
+        yield_turns(20).await;
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            stable_polls,
+            "partial reads must not release the producer into another TLS read"
+        );
+        assert!(
+            matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "no successor may be dispatched before the final byte"
+        );
+        assert_eq!(
+            session.client_demux_snapshot(),
+            (MAX_FRAME_PAYLOAD, 1, MAX_FRAME_PAYLOAD, 1)
+        );
+
+        let remaining = MAX_FRAME_PAYLOAD - gathered.len();
+        let mut tail = vec![0u8; remaining];
+        reader.read_exact(&mut tail).await.unwrap();
+        gathered.extend_from_slice(&tail);
+        assert_eq!(gathered, payload);
+        drop(reader);
+
+        let mut saw_next_poll = false;
+        for _ in 0..100 {
+            yield_turns(1).await;
+            if polls.load(Ordering::SeqCst) > stable_polls {
+                saw_next_poll = true;
+                break;
+            }
+        }
+        assert!(
+            saw_next_poll,
+            "final-byte commit must release recv_loop into its next TLS read"
+        );
+        assert_eq!(session.client_demux_snapshot().0, 0);
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn coalesced_control_and_fin_cannot_overtake_blocked_payload() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let mut frames = session.frame_probe();
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let writer_task = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.process_stream_data().await })
+        };
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        let payload = Bytes::from_static(b"ordered-payload");
+        write_wire(
+            &mut peer,
+            &[
+                (Command::Push, sid, payload.clone()),
+                (Command::HeartRequest, 0, Bytes::new()),
+                (Command::Fin, sid, Bytes::new()),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            wait_probe(&mut frames).await,
+            (Command::Push, sid, payload.len())
+        );
+        yield_turns(20).await;
+        assert!(
+            matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "coalesced HeartRequest/FIN overtook the blocked PSH"
+        );
+
+        {
+            let mut reader = stream.reader().lock().await;
+            let mut buf = vec![0u8; payload.len()];
+            reader.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, payload);
+        }
+        assert_eq!(wait_probe(&mut frames).await, (Command::HeartRequest, 0, 0));
+        assert_eq!(wait_probe(&mut frames).await, (Command::Fin, sid, 0));
+        let mut reader = stream.reader().lock().await;
+        let mut eof = [0u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), reader.read(&mut eof))
+                .await
+                .expect("EOF after ordered FIN stalled")
+                .unwrap(),
+            0
+        );
+        drop(reader);
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+        writer_task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_close_revokes_while_reader_mutex_is_held() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let mut frames = session.frame_probe();
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        write_wire(
+            &mut peer,
+            &[
+                (
+                    Command::Push,
+                    sid,
+                    Bytes::from(vec![0x5A; MAX_FRAME_PAYLOAD]),
+                ),
+                (Command::HeartRequest, 0, Bytes::new()),
+            ],
+        )
+        .await;
+        assert_eq!(wait_probe(&mut frames).await.0, Command::Push);
+        yield_turns(10).await;
+        assert!(matches!(
+            frames.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // The mutex is deliberately held across a partial max-frame read
+        // and close: revocation is in the synchronous close path and must
+        // not depend on the reader task.
+        let mut guard = stream.reader().lock().await;
+        let mut first = vec![0u8; 32 * 1024];
+        guard.read_exact(&mut first).await.unwrap();
+        assert_eq!(
+            session.client_demux_snapshot(),
+            (MAX_FRAME_PAYLOAD, 1, MAX_FRAME_PAYLOAD, 1)
+        );
+        stream.close();
+        assert_eq!(
+            timeout(Duration::from_secs(2), frames.recv())
+                .await
+                .expect("successor frame did not resume after local close")
+                .unwrap()
+                .0,
+            Command::HeartRequest
+        );
+        let mut reader = guard;
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), reader.read(&mut byte))
+                .await
+                .expect("locally revoked read stalled")
+                .unwrap(),
+            0
+        );
+        drop(reader);
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn close_and_recv_cancellation_both_release_delivery_waiters() {
+        for cancel in [false, true] {
+            let (io, mut peer) = duplex(1 << 16);
+            let (reader, writer) = tokio::io::split(io);
+            let session = Arc::new(Session::new_client(
+                reader,
+                writer,
+                test_padding().into_shared(),
+                None,
+            ));
+            let mut frames = session.frame_probe();
+            let recv = {
+                let session = Arc::clone(&session);
+                tokio::spawn(async move { session.recv_loop().await })
+            };
+            let (stream, _synack) = session.open_stream().await.unwrap();
+            let sid = stream.id();
+            write_wire(
+                &mut peer,
+                &[(Command::Push, sid, Bytes::from_static(b"terminal"))],
+            )
+            .await;
+            assert_eq!(wait_probe(&mut frames).await.0, Command::Push);
+            yield_turns(5).await;
+
+            if cancel {
+                recv.abort();
+                let err = recv.await.expect_err("recv task must be cancelled");
+                assert!(err.is_cancelled());
+            } else {
+                let _ = timeout(Duration::from_secs(2), session.close())
+                    .await
+                    .expect("session close blocked behind payload delivery");
+                let _ = timeout(Duration::from_secs(2), recv)
+                    .await
+                    .expect("recv loop did not wake on close")
+                    .expect("recv task panicked");
+            }
+
+            let mut reader = stream.reader().lock().await;
+            let mut byte = [0u8; 1];
+            assert_eq!(
+                timeout(Duration::from_secs(2), reader.read(&mut byte))
+                    .await
+                    .expect("revoked reader wake stalled")
+                    .unwrap(),
+                0,
+                "close/cancel must synchronously retire the undelivered payload"
+            );
+            drop(reader);
+            if cancel {
+                let _ = session.close().await;
+            }
+            assert_eq!(session.client_demux_snapshot().0, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_unknown_and_retired_payloads_do_not_occupy_the_slot() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let mut frames = session.frame_probe();
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        // Unknown SID, empty live PSH, then a live payload and a second
+        // payload coalesced behind it. Only the live nonempty payload may
+        // serialize the stream.
+        write_wire(
+            &mut peer,
+            &[
+                (Command::Push, 999, Bytes::from_static(b"unknown")),
+                (Command::Push, sid, Bytes::new()),
+                (Command::Push, sid, Bytes::from_static(b"live")),
+                (Command::Push, sid, Bytes::from_static(b"behind")),
+            ],
+        )
+        .await;
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, 999, 7));
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 0));
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 4));
+        yield_turns(10).await;
+        assert!(
+            matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "the coalesced second live payload overtook the first"
+        );
+        assert_eq!(session.client_demux_snapshot(), (4, 1, 4, 1));
+
+        {
+            let mut reader = stream.reader().lock().await;
+            let mut first = [0u8; 4];
+            reader.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first, b"live");
+        }
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 6));
+        assert_eq!(session.client_demux_snapshot(), (6, 1, 6, 1));
+
+        // Local close retires the stream before the second payload is read;
+        // its late bytes are dropped without a stale-SID leak.
+        stream.close();
+        yield_turns(10).await;
+        assert_eq!(session.client_demux_snapshot().0, 0);
+
+        // The receive entry is still mapped (no writer task commits the local
+        // FIN), but the instance-bound slot is retired. A newly arriving PSH
+        // for that stale generation must be dropped without occupying it.
+        write_wire(
+            &mut peer,
+            &[(Command::Push, sid, Bytes::from_static(b"too-late"))],
+        )
+        .await;
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 8));
+        yield_turns(10).await;
+        assert_eq!(session.client_demux_snapshot().0, 0);
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn fragmented_payload_reassembles_before_fin_and_transport_eof() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let mut frames = session.frame_probe();
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        let payload = Bytes::from_static(b"fragmented-client-payload");
+        let mut wire = BytesMut::new();
+        wire.extend_from_slice(&[u8::from(Command::Push)]);
+        wire.extend_from_slice(&sid.to_be_bytes());
+        wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&payload);
+        wire.extend_from_slice(&[u8::from(Command::Fin)]);
+        wire.extend_from_slice(&sid.to_be_bytes());
+        wire.extend_from_slice(&0u16.to_be_bytes());
+
+        // Half a header, then a payload split, then the rest of the payload
+        // and FIN in one write. TCP EOF is behind all of it.
+        peer.write_all(&wire[..3]).await.unwrap();
+        yield_turns(3).await;
+        peer.write_all(&wire[3..HEADER_OVERHEAD_SIZE + 5])
+            .await
+            .unwrap();
+        yield_turns(3).await;
+        peer.write_all(&wire[HEADER_OVERHEAD_SIZE + 5..])
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap();
+
+        assert_eq!(
+            wait_probe(&mut frames).await,
+            (Command::Push, sid, payload.len())
+        );
+        yield_turns(10).await;
+        assert!(!session.is_closed());
+        assert!(matches!(
+            frames.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        {
+            let mut reader = stream.reader().lock().await;
+            let mut got = vec![0u8; payload.len()];
+            reader.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, payload);
+            assert_eq!(wait_probe(&mut frames).await, (Command::Fin, sid, 0));
+            let mut eof = [0u8; 1];
+            assert_eq!(
+                timeout(Duration::from_secs(2), reader.read(&mut eof))
+                    .await
+                    .expect("ordered transport EOF stalled")
+                    .unwrap(),
+                0
+            );
+        }
+        timeout(Duration::from_secs(2), session.wait_closed())
+            .await
+            .expect("transport EOF did not close the session after consumption");
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn recv_cancel_revokes_a_partially_read_max_frame() {
+        let (io, mut peer) = duplex(1 << 20);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let mut frames = session.frame_probe();
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        write_wire(
+            &mut peer,
+            &[(
+                Command::Push,
+                sid,
+                Bytes::from(vec![0xA5; MAX_FRAME_PAYLOAD]),
+            )],
+        )
+        .await;
+        assert_eq!(
+            wait_probe(&mut frames).await,
+            (Command::Push, sid, MAX_FRAME_PAYLOAD)
+        );
+        {
+            let mut reader = stream.reader().lock().await;
+            let mut first = vec![0u8; 32 * 1024];
+            reader.read_exact(&mut first).await.unwrap();
+        }
+        assert_eq!(
+            session.client_demux_snapshot(),
+            (MAX_FRAME_PAYLOAD, 1, MAX_FRAME_PAYLOAD, 1)
+        );
+        recv.abort();
+        let err = recv.await.expect_err("recv task must be cancelled");
+        assert!(err.is_cancelled());
+        assert_eq!(session.client_demux_snapshot().0, 0);
+        let mut reader = stream.reader().lock().await;
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), reader.read(&mut byte))
+                .await
+                .expect("partially read frame revocation wake stalled")
+                .unwrap(),
+            0
+        );
+        drop(reader);
+        let _ = session.close().await;
+    }
+
+    #[tokio::test]
+    async fn eight_sessions_event_hwm_is_one_frame_each_and_terminates_to_zero() {
+        let mut sessions = Vec::new();
+        let mut streams = Vec::new();
+        let mut peers = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let (io, peer) = duplex(1 << 20);
+            let (reader, writer) = tokio::io::split(io);
+            let session = Arc::new(Session::new_client(
+                reader,
+                writer,
+                test_padding().into_shared(),
+                None,
+            ));
+            let task = {
+                let session = Arc::clone(&session);
+                tokio::spawn(async move { session.recv_loop().await })
+            };
+            let (stream, _synack) = session.open_stream().await.unwrap();
+            sessions.push(session);
+            streams.push(stream);
+            peers.push(peer);
+            tasks.push(task);
+        }
+        for (i, peer) in peers.iter_mut().enumerate() {
+            let sid = streams[i].id();
+            write_wire(
+                peer,
+                &[(
+                    Command::Push,
+                    sid,
+                    Bytes::from(vec![i as u8; MAX_FRAME_PAYLOAD]),
+                )],
+            )
+            .await;
+        }
+        let mut total_current = 0;
+        let mut total_hwm = 0;
+        for (i, session) in sessions.iter().enumerate() {
+            let mut saw = false;
+            for _ in 0..100 {
+                yield_turns(1).await;
+                if session.client_demux_snapshot().0 == MAX_FRAME_PAYLOAD {
+                    saw = true;
+                    break;
+                }
+            }
+            assert!(saw, "session {i} did not publish its frame occupancy");
+            let snap = session.client_demux_snapshot();
+            assert_eq!(
+                snap,
+                (MAX_FRAME_PAYLOAD, 1, MAX_FRAME_PAYLOAD, 1),
+                "strict per-session event HWM"
+            );
+            total_current += snap.0;
+            total_hwm += snap.2;
+        }
+        assert_eq!(total_current, 8 * MAX_FRAME_PAYLOAD);
+        assert_eq!(total_hwm, 8 * MAX_FRAME_PAYLOAD);
+
+        streams[0].close();
+        for _ in 0..100 {
+            yield_turns(1).await;
+            if sessions[0].client_demux_snapshot().0 == 0 {
+                break;
+            }
+        }
+        assert_eq!(sessions[0].client_demux_snapshot().0, 0);
+        for (session, task) in sessions.iter().zip(tasks) {
+            let _ = session.close().await;
+            let _ = timeout(Duration::from_secs(2), task).await;
+        }
+    }
+
+    async fn heartbeat_response_blocked_scenario(pause: Duration) -> (bool, bool) {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            crate::padding::PaddingFactory::default().into_shared(),
+            Some(SessionHeartbeatConfig {
+                interval: Duration::from_millis(50),
+                timeout: Duration::from_millis(150),
+            }),
+        ));
+        let mut inbound_frames = session.frame_probe();
+        Arc::clone(&session).start_client().await.unwrap();
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        session.disable_buffering();
+        session
+            .write_frame(Frame::control(Command::Waste, 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_wire_until(&mut peer, Command::Settings).await.0,
+            Command::Settings
+        );
+        assert_eq!(
+            read_wire_until(&mut peer, Command::Syn).await.0,
+            Command::Syn
+        );
+
+        tokio::time::advance(Duration::from_millis(60)).await;
+        yield_turns(10).await;
+        assert_eq!(
+            read_wire_until(&mut peer, Command::HeartRequest).await.0,
+            Command::HeartRequest
+        );
+        write_wire(
+            &mut peer,
+            &[
+                (
+                    Command::Push,
+                    stream.id(),
+                    Bytes::from_static(b"hold-heart"),
+                ),
+                (Command::HeartResponse, 0, Bytes::new()),
+            ],
+        )
+        .await;
+        yield_turns(10).await;
+        assert_eq!(wait_probe(&mut inbound_frames).await.0, Command::Push);
+        assert!(
+            matches!(
+                inbound_frames.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "HeartResponse overtook the blocked payload"
+        );
+
+        tokio::time::advance(pause).await;
+        yield_turns(20).await;
+        if pause < Duration::from_millis(150) {
+            assert!(
+                !session.is_closed(),
+                "short ordered heartbeat backlog must not close the session"
+            );
+            let mut reader = stream.reader().lock().await;
+            let mut got = [0u8; 10];
+            reader.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"hold-heart");
+            drop(reader);
+            assert_eq!(
+                wait_probe(&mut inbound_frames).await.0,
+                Command::HeartResponse,
+                "HeartResponse must dispatch only after the final payload byte"
+            );
+            // The response is stamped at virtual t=140. At t=200 the
+            // pre-response session would have crossed its 150ms deadline;
+            // with the ordered response it is only 60ms old.
+            tokio::time::advance(Duration::from_millis(60)).await;
+            yield_turns(20).await;
+            let survived = !session.is_closed();
+            let _ = session.close().await;
+            (survived, session.client_demux_snapshot().0 == 0)
+        } else {
+            tokio::time::advance(Duration::from_millis(200)).await;
+            yield_turns(30).await;
+            let closed = session.is_closed();
+            let mut reader = stream.reader().lock().await;
+            let mut byte = [0u8; 1];
+            let eof = reader.read(&mut byte).await.unwrap() == 0;
+            drop(reader);
+            (closed && eof, session.client_demux_snapshot().0 == 0)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_backlog_short_pause_survives_and_long_pause_closes() {
+        let (short_survived, short_zero) =
+            heartbeat_response_blocked_scenario(Duration::from_millis(80)).await;
+        assert!(short_survived);
+        assert!(short_zero);
+        let (long_closed, long_zero) =
+            heartbeat_response_blocked_scenario(Duration::from_millis(160)).await;
+        assert!(long_closed);
+        assert!(long_zero);
     }
 }

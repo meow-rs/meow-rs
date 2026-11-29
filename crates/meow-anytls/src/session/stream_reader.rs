@@ -4,8 +4,328 @@
 //! 与 Stream 的写入操作完全分离
 
 use crate::session::session::PendingBytes;
+use bytes::Bytes;
 use std::io;
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{Notify, mpsc};
+
+/// Client receive-channel marks. Payload bytes never ride this channel:
+/// a data mark only says the stream's single slot was filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientRxMark {
+    Data,
+    End,
+}
+
+#[derive(Debug)]
+enum ClientRecvCargo {
+    Empty,
+    Offered(Bytes),
+    Reading(Bytes, usize),
+    Retired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientDeliveryOutcome {
+    Consumed,
+    Revoked,
+}
+
+struct ClientRecvSlotInner {
+    cargo: ClientRecvCargo,
+    completion: Option<ClientDeliveryOutcome>,
+}
+
+/// Event-synchronous client demux occupancy. Bytes/items enter at slot
+/// insertion and leave only at final consumption or revocation — never at
+/// channel dequeue.
+#[derive(Debug, Default)]
+pub(crate) struct ClientDemuxMeter {
+    current_bytes: std::sync::atomic::AtomicUsize,
+    current_items: std::sync::atomic::AtomicUsize,
+    hwm_bytes: std::sync::atomic::AtomicUsize,
+    hwm_items: std::sync::atomic::AtomicUsize,
+}
+
+impl ClientDemuxMeter {
+    fn add(&self, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bytes_now = self.current_bytes.fetch_add(bytes, Relaxed) + bytes;
+        let items_now = self.current_items.fetch_add(1, Relaxed) + 1;
+        self.hwm_bytes.fetch_max(bytes_now, Relaxed);
+        self.hwm_items.fetch_max(items_now, Relaxed);
+    }
+
+    fn remove(&self, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if bytes != 0 {
+            self.current_bytes.fetch_sub(bytes, Relaxed);
+            self.current_items.fetch_sub(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> (usize, usize, usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.current_bytes.load(Relaxed),
+            self.current_items.load(Relaxed),
+            self.hwm_bytes.load(Relaxed),
+            self.hwm_items.load(Relaxed),
+        )
+    }
+}
+
+/// One client stream's revocable receive slot. The producer owns delivery
+/// exclusion (it waits for every accepted frame before decoding the next);
+/// the slot itself only has to make close/revoke races synchronous.
+pub(crate) struct ClientRecvSlot {
+    inner: StdMutex<ClientRecvSlotInner>,
+    notify: Notify,
+    tx: StdMutex<Option<mpsc::WeakUnboundedSender<ClientRxMark>>>,
+    meter: Arc<ClientDemuxMeter>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientOfferState {
+    Ready,
+    Empty,
+    Retired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientSlotRead {
+    Copied(usize),
+    NoData,
+    Retired,
+}
+
+impl ClientRecvSlot {
+    fn new(meter: Arc<ClientDemuxMeter>) -> Self {
+        Self {
+            inner: StdMutex::new(ClientRecvSlotInner {
+                cargo: ClientRecvCargo::Empty,
+                completion: None,
+            }),
+            notify: Notify::new(),
+            tx: StdMutex::new(None),
+            meter,
+        }
+    }
+
+    fn bind_sender(&self, tx: &mpsc::UnboundedSender<ClientRxMark>) {
+        *self.tx.lock().unwrap() = Some(tx.downgrade());
+    }
+
+    /// Move a decoded payload into the slot and publish its data mark in
+    /// the same synchronous section. The returned guard owns revocation if
+    /// the producer future is cancelled before observing the outcome.
+    pub(crate) fn offer_and_mark(
+        self: &Arc<Self>,
+        bytes: Bytes,
+        tx: &mpsc::UnboundedSender<ClientRxMark>,
+    ) -> Option<ClientDeliveryGuard> {
+        let mut inner = self.inner.lock().unwrap();
+        if !matches!(&inner.cargo, ClientRecvCargo::Empty) {
+            return None;
+        }
+        inner.completion = None;
+        let len = bytes.len();
+        inner.cargo = ClientRecvCargo::Offered(bytes);
+        self.meter.add(len);
+        if tx.send(ClientRxMark::Data).is_err() {
+            inner.cargo = ClientRecvCargo::Retired;
+            inner.completion = Some(ClientDeliveryOutcome::Revoked);
+            self.meter.remove(len);
+            drop(inner);
+            self.notify.notify_waiters();
+            return None;
+        }
+        drop(inner);
+        Some(ClientDeliveryGuard {
+            slot: Arc::clone(self),
+            armed: true,
+        })
+    }
+
+    /// Promote an offered payload after its data mark is consumed. The
+    /// payload itself never leaves the slot until it is fully read or
+    /// synchronously revoked.
+    pub(crate) fn begin_read(&self) -> ClientOfferState {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(&inner.cargo, ClientRecvCargo::Offered(_)) {
+            let cargo = std::mem::replace(&mut inner.cargo, ClientRecvCargo::Empty);
+            let ClientRecvCargo::Offered(bytes) = cargo else {
+                unreachable!("checked offered cargo");
+            };
+            inner.cargo = ClientRecvCargo::Reading(bytes, 0);
+        }
+        match &inner.cargo {
+            ClientRecvCargo::Reading(_, _) => ClientOfferState::Ready,
+            ClientRecvCargo::Retired => ClientOfferState::Retired,
+            ClientRecvCargo::Empty | ClientRecvCargo::Offered(_) => ClientOfferState::Empty,
+        }
+    }
+
+    pub(crate) fn read_slice(&self, dst: &mut [u8]) -> ClientSlotRead {
+        let mut inner = self.inner.lock().unwrap();
+        let (n, finished) = match &mut inner.cargo {
+            ClientRecvCargo::Reading(bytes, offset) => {
+                let n = (bytes.len() - *offset).min(dst.len());
+                dst[..n].copy_from_slice(&bytes[*offset..*offset + n]);
+                *offset += n;
+                (n, *offset == bytes.len())
+            }
+            ClientRecvCargo::Retired => return ClientSlotRead::Retired,
+            ClientRecvCargo::Empty | ClientRecvCargo::Offered(_) => {
+                return ClientSlotRead::NoData;
+            }
+        };
+        if finished {
+            let len = match &inner.cargo {
+                ClientRecvCargo::Reading(bytes, _) => bytes.len(),
+                _ => 0,
+            };
+            inner.cargo = ClientRecvCargo::Empty;
+            inner.completion = Some(ClientDeliveryOutcome::Consumed);
+            self.meter.remove(len);
+            drop(inner);
+            self.notify.notify_waiters();
+        }
+        ClientSlotRead::Copied(n)
+    }
+
+    pub(crate) fn read_readbuf(&self, buf: &mut tokio::io::ReadBuf<'_>) -> ClientSlotRead {
+        let mut inner = self.inner.lock().unwrap();
+        let (n, finished) = match &mut inner.cargo {
+            ClientRecvCargo::Reading(bytes, offset) => {
+                let n = (bytes.len() - *offset).min(buf.remaining());
+                let dst = buf.initialize_unfilled_to(n);
+                dst.copy_from_slice(&bytes[*offset..*offset + n]);
+                // ReadBuf progress is the consumer-visible commit point;
+                // only after it may the slot release the frame.
+                buf.advance(n);
+                *offset += n;
+                (n, *offset == bytes.len())
+            }
+            ClientRecvCargo::Retired => return ClientSlotRead::Retired,
+            ClientRecvCargo::Empty | ClientRecvCargo::Offered(_) => {
+                return ClientSlotRead::NoData;
+            }
+        };
+        if finished {
+            let len = match &inner.cargo {
+                ClientRecvCargo::Reading(bytes, _) => bytes.len(),
+                _ => 0,
+            };
+            inner.cargo = ClientRecvCargo::Empty;
+            inner.completion = Some(ClientDeliveryOutcome::Consumed);
+            self.meter.remove(len);
+            drop(inner);
+            self.notify.notify_waiters();
+        }
+        ClientSlotRead::Copied(n)
+    }
+
+    pub(crate) fn unread_len(&self) -> usize {
+        match &self.inner.lock().unwrap().cargo {
+            ClientRecvCargo::Offered(bytes) => bytes.len(),
+            ClientRecvCargo::Reading(bytes, offset) => bytes.len() - offset,
+            ClientRecvCargo::Empty | ClientRecvCargo::Retired => 0,
+        }
+    }
+
+    fn delivery_outcome(&self) -> Option<ClientDeliveryOutcome> {
+        self.inner.lock().unwrap().completion
+    }
+
+    /// Terminate this stream's receive side. The first caller wins and is
+    /// the only one allowed to emit the end mark; later close/removal/drop
+    /// paths remain idempotent.
+    pub(crate) fn terminate(&self) {
+        let first = {
+            let mut inner = self.inner.lock().unwrap();
+            if matches!(&inner.cargo, ClientRecvCargo::Retired) {
+                false
+            } else {
+                let cargo = std::mem::replace(&mut inner.cargo, ClientRecvCargo::Retired);
+                let len = match &cargo {
+                    ClientRecvCargo::Offered(bytes) => bytes.len(),
+                    ClientRecvCargo::Reading(bytes, _) => bytes.len(),
+                    ClientRecvCargo::Empty | ClientRecvCargo::Retired => 0,
+                };
+                drop(cargo);
+                self.meter.remove(len);
+                if inner.completion.is_none() {
+                    inner.completion = Some(ClientDeliveryOutcome::Revoked);
+                }
+                true
+            }
+        };
+        if !first {
+            return;
+        }
+        let tx = self.tx.lock().unwrap();
+        if let Some(tx) = tx.as_ref().and_then(|weak| weak.upgrade()) {
+            let _ = tx.send(ClientRxMark::End);
+        }
+        drop(tx);
+        self.notify.notify_waiters();
+    }
+}
+
+pub(crate) struct ClientDeliveryGuard {
+    slot: Arc<ClientRecvSlot>,
+    armed: bool,
+}
+
+impl ClientDeliveryGuard {
+    pub(crate) async fn wait(&self) -> ClientDeliveryOutcome {
+        loop {
+            let notified = self.slot.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(outcome) = self.slot.delivery_outcome() {
+                return outcome;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClientDeliveryGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.slot.terminate();
+        }
+    }
+}
+
+pub(crate) fn client_receive_channel(
+    meter: Arc<ClientDemuxMeter>,
+) -> (
+    mpsc::UnboundedSender<ClientRxMark>,
+    mpsc::UnboundedReceiver<ClientRxMark>,
+    Arc<ClientRecvSlot>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let slot = Arc::new(ClientRecvSlot::new(meter));
+    slot.bind_sender(&tx);
+    (tx, rx, slot)
+}
+
+enum ReaderBackend {
+    Server {
+        rx: mpsc::UnboundedReceiver<PendingBytes>,
+    },
+    Client {
+        events: mpsc::UnboundedReceiver<ClientRxMark>,
+        slot: Arc<ClientRecvSlot>,
+    },
+}
 
 /// StreamReader 管理单个流的读取状态
 ///
@@ -17,16 +337,10 @@ pub struct StreamReader {
     /// 流 ID（用于日志）
     id: u32,
 
-    /// 从 Session 接收数据的 channel
-    /// 注意：recv() 是 async 方法，需要 &mut self
-    reader_rx: mpsc::UnboundedReceiver<PendingBytes>,
+    backend: ReaderBackend,
 
-    /// 缓冲不完整的数据 — the unread remainder of the last `Bytes`
-    /// chunk, kept as the chunk itself plus a read offset. Compared to
-    /// the old `Vec<u8>` this is zero-copy on deposit (the remainder
-    /// shares the channel item's allocation instead of
-    /// `extend_from_slice` copying it) and O(1) per read (an offset bump
-    /// instead of a `drain(..n)` memmove).
+    /// Server-side unread remainder of the last `PendingBytes` chunk. The
+    /// client receive slot carries its own `Bytes,offset` state instead.
     reader_buffer: Option<(PendingBytes, usize)>,
 
     /// EOF 标志
@@ -38,22 +352,42 @@ impl StreamReader {
     pub fn new(id: u32, reader_rx: mpsc::UnboundedReceiver<PendingBytes>) -> Self {
         Self {
             id,
-            reader_rx,
+            backend: ReaderBackend::Server { rx: reader_rx },
             reader_buffer: None,
             eof: false,
         }
     }
 
-    /// Bytes still unread in the buffered remainder.
-    fn buffered_len(&self) -> usize {
+    pub(crate) fn new_client(
+        id: u32,
+        events: mpsc::UnboundedReceiver<ClientRxMark>,
+        slot: Arc<ClientRecvSlot>,
+    ) -> Self {
+        Self {
+            id,
+            backend: ReaderBackend::Client { events, slot },
+            reader_buffer: None,
+            eof: false,
+        }
+    }
+
+    pub(crate) fn client_recv_slot(&self) -> Option<Arc<ClientRecvSlot>> {
+        match &self.backend {
+            ReaderBackend::Client { slot, .. } => Some(Arc::clone(slot)),
+            ReaderBackend::Server { .. } => None,
+        }
+    }
+
+    /// Bytes still unread in the server-side buffered remainder.
+    fn server_buffered_len(&self) -> usize {
         self.reader_buffer
             .as_ref()
             .map_or(0, |(b, off)| b.len() - off)
     }
 
-    /// Copy out of the buffered remainder, advancing its offset and
-    /// releasing the `Bytes` once fully consumed.
-    fn read_buffered(&mut self, buf: &mut [u8]) -> usize {
+    /// Copy out of the server-side buffered remainder, advancing its
+    /// offset and releasing the `Bytes` once fully consumed.
+    fn read_server_buffered(&mut self, buf: &mut [u8]) -> usize {
         let Some((b, off)) = self.reader_buffer.as_mut() else {
             return 0;
         };
@@ -68,32 +402,23 @@ impl StreamReader {
         n
     }
 
-    /// 读取数据到 buffer
-    ///
-    /// 实现逻辑：
-    /// 1. 优先从 reader_buffer 读取
-    /// 2. buffer 为空时从 channel 接收
-    /// 3. 处理 EOF 情况
-    pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // 1. 先检查 EOF
-        if self.eof && self.buffered_len() == 0 {
+    async fn read_server(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.eof && self.server_buffered_len() == 0 {
             return Ok(0);
         }
 
-        // 2. 从 buffer 读取（如果有数据）
-        if self.buffered_len() > 0 {
-            return Ok(self.read_buffered(buf));
+        if self.server_buffered_len() > 0 {
+            return Ok(self.read_server_buffered(buf));
         }
 
-        // 3. buffer 为空，从 channel 接收新数据
-        match self.reader_rx.recv().await {
+        let ReaderBackend::Server { rx } = &mut self.backend else {
+            unreachable!("server read on client reader");
+        };
+        match rx.recv().await {
             Some(data) => {
-                // 直接填充到 buf
                 let n = std::cmp::min(data.len(), buf.len());
                 buf[..n].copy_from_slice(&data[..n]);
 
-                // 剩余数据放入 buffer — the same `Bytes` allocation at
-                // offset `n`; no copy.
                 if n < data.len() {
                     self.reader_buffer = Some((data, n));
                 }
@@ -101,7 +426,6 @@ impl StreamReader {
                 Ok(n)
             }
             None => {
-                // Channel 关闭，表示 EOF
                 tracing::debug!(
                     "[StreamReader] Channel closed (EOF) for stream_id={}",
                     self.id
@@ -110,6 +434,60 @@ impl StreamReader {
                 Ok(0)
             }
         }
+    }
+
+    async fn read_client(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.eof {
+            return Ok(0);
+        }
+        let ReaderBackend::Client { events, slot } = &mut self.backend else {
+            unreachable!("client read on server reader");
+        };
+        loop {
+            match slot.read_slice(buf) {
+                ClientSlotRead::Copied(n) => return Ok(n),
+                ClientSlotRead::Retired => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                ClientSlotRead::NoData => {}
+            }
+            match events.recv().await {
+                Some(ClientRxMark::Data) => match slot.begin_read() {
+                    ClientOfferState::Ready => match slot.read_slice(buf) {
+                        ClientSlotRead::Copied(n) => return Ok(n),
+                        ClientSlotRead::Retired => {
+                            self.eof = true;
+                            return Ok(0);
+                        }
+                        ClientSlotRead::NoData => {}
+                    },
+                    ClientOfferState::Retired => {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    ClientOfferState::Empty => {}
+                },
+                Some(ClientRxMark::End) | None => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+            }
+        }
+    }
+
+    /// 读取数据到 buffer
+    pub async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if matches!(&self.backend, ReaderBackend::Server { .. }) {
+            return self.read_server(buf).await;
+        }
+        // Client zero-length reads are not data probes: they neither
+        // consume a ready mark nor publish a spurious EOF-sized result.
+        // The server branch keeps its historical channel semantics.
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.read_client(buf).await
     }
 
     /// 获取流 ID
@@ -124,7 +502,10 @@ impl StreamReader {
 
     /// 获取缓冲区大小（用于诊断）
     pub fn buffer_len(&self) -> usize {
-        self.buffered_len()
+        match &self.backend {
+            ReaderBackend::Server { .. } => self.server_buffered_len(),
+            ReaderBackend::Client { slot, .. } => slot.unread_len(),
+        }
     }
 
     /// 精确读取指定数量的字节（辅助方法）
@@ -149,6 +530,14 @@ impl StreamReader {
     }
 }
 
+impl Drop for StreamReader {
+    fn drop(&mut self) {
+        if let ReaderBackend::Client { slot, .. } = &self.backend {
+            slot.terminate();
+        }
+    }
+}
+
 // StreamReader 不需要实现 Clone
 // 因为它包含 UnboundedReceiver（不可 Clone）
 
@@ -163,32 +552,90 @@ impl tokio::io::AsyncRead for StreamReader {
     ) -> std::task::Poll<io::Result<()>> {
         use std::task::Poll;
 
-        if self.eof && self.buffered_len() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        if self.buffered_len() > 0 {
-            let take = buf.remaining().min(self.buffered_len());
-            let dst = buf.initialize_unfilled_to(take);
-            let n = self.read_buffered(dst);
-            // `read_buffered` wrote `n` bytes into the initialised
-            // prefix of `dst`.
-            buf.advance(n);
-            return Poll::Ready(Ok(()));
-        }
-        match self.reader_rx.poll_recv(cx) {
-            Poll::Ready(Some(data)) => {
-                let n = std::cmp::min(data.len(), buf.remaining());
-                buf.put_slice(&data[..n]);
-                if n < data.len() {
-                    self.reader_buffer = Some((data, n));
+        let this = self.as_mut().get_mut();
+
+        if matches!(&this.backend, ReaderBackend::Server { .. }) {
+            if this.eof && this.server_buffered_len() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            if this.server_buffered_len() > 0 {
+                let take = buf.remaining().min(this.server_buffered_len());
+                let dst = buf.initialize_unfilled_to(take);
+                let n = this.read_server_buffered(dst);
+                // `read_server_buffered` wrote `n` bytes into the
+                // initialised prefix of `dst`.
+                buf.advance(n);
+                return Poll::Ready(Ok(()));
+            }
+            let ReaderBackend::Server { rx } = &mut this.backend else {
+                unreachable!();
+            };
+            let mut leftover = None;
+            let mut eof = false;
+            let result = match rx.poll_recv(cx) {
+                Poll::Ready(Some(data)) => {
+                    let n = std::cmp::min(data.len(), buf.remaining());
+                    buf.put_slice(&data[..n]);
+                    if n < data.len() {
+                        leftover = Some((data, n));
+                    }
+                    Poll::Ready(Ok(()))
                 }
-                Poll::Ready(Ok(()))
+                Poll::Ready(None) => {
+                    eof = true;
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Pending => Poll::Pending,
+            };
+            if let Some(leftover) = leftover {
+                this.reader_buffer = Some(leftover);
             }
-            Poll::Ready(None) => {
-                self.eof = true;
-                Poll::Ready(Ok(()))
+            if eof {
+                this.eof = true;
             }
-            Poll::Pending => Poll::Pending,
+            return result;
+        }
+
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.eof {
+            return Poll::Ready(Ok(()));
+        }
+        let ReaderBackend::Client { events, slot } = &mut this.backend else {
+            unreachable!();
+        };
+        loop {
+            match slot.read_readbuf(buf) {
+                ClientSlotRead::Copied(_) => return Poll::Ready(Ok(())),
+                ClientSlotRead::Retired => {
+                    this.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                ClientSlotRead::NoData => {}
+            }
+            match events.poll_recv(cx) {
+                Poll::Ready(Some(ClientRxMark::Data)) => match slot.begin_read() {
+                    ClientOfferState::Ready => match slot.read_readbuf(buf) {
+                        ClientSlotRead::Copied(_) => return Poll::Ready(Ok(())),
+                        ClientSlotRead::Retired => {
+                            this.eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        ClientSlotRead::NoData => {}
+                    },
+                    ClientOfferState::Retired => {
+                        this.eof = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    ClientOfferState::Empty => {}
+                },
+                Poll::Ready(Some(ClientRxMark::End)) | Poll::Ready(None) => {
+                    this.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
         }
     }
 }
@@ -197,6 +644,7 @@ impl tokio::io::AsyncRead for StreamReader {
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn test_stream_reader_basic() {
@@ -338,5 +786,38 @@ mod tests {
         }
 
         assert_eq!(total, b"chunk1chunk2chunk3");
+    }
+
+    #[tokio::test]
+    async fn client_poll_read_commits_completion_only_at_final_byte() {
+        let meter = Arc::new(ClientDemuxMeter::default());
+        let (tx, rx, slot) = client_receive_channel(Arc::clone(&meter));
+        let mut reader = StreamReader::new_client(7, rx, Arc::clone(&slot));
+        let payload = Bytes::from_static(b"poll-read-client-frame");
+        let mut delivery = slot
+            .offer_and_mark(payload.clone(), &tx)
+            .expect("initial offer accepted");
+
+        let mut first = [0u8; 5];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut first)
+            .await
+            .unwrap();
+        assert_eq!(&first, b"poll-");
+        assert_eq!(meter.snapshot().0, payload.len());
+        assert_eq!(meter.snapshot().1, 1);
+
+        let mut rest = vec![0u8; payload.len() - first.len()];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut rest)
+            .await
+            .unwrap();
+        assert_eq!(rest, payload[5..]);
+        assert_eq!(meter.snapshot().0, 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), delivery.wait())
+                .await
+                .unwrap(),
+            ClientDeliveryOutcome::Consumed
+        );
+        delivery.disarm();
     }
 }
