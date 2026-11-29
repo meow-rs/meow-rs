@@ -155,69 +155,66 @@ impl ClientRecvSlot {
         *self.tx.lock().unwrap() = Some(tx.downgrade());
     }
 
-    /// Move a decoded payload into the slot and publish its data mark in
-    /// the same synchronous section. The returned guard owns revocation if
-    /// the producer future is cancelled before observing the outcome.
+    #[cfg(test)]
+    pub(crate) fn inner_is_unlocked_for_test(&self) -> bool {
+        self.inner.try_lock().is_ok()
+    }
+
+    /// Move a decoded payload into the slot, then publish its data mark
+    /// after the slot lock has been released. The returned guard owns
+    /// revocation if the producer future is cancelled before observing the
+    /// outcome.
     pub(crate) fn offer_and_mark(
         self: &Arc<Self>,
         bytes: Bytes,
         tx: &mpsc::UnboundedSender<ClientRxMark>,
     ) -> Option<ClientDeliveryGuard> {
-        self.offer_and_mark_inner(bytes, tx, true)
+        self.offer_and_mark_inner(bytes, tx, None)
     }
 
     /// Offer a payload whose decode-side occupancy charge is already held
-    /// by the caller. On success the slot owns terminal removal; on failure
-    /// the caller's charge drops and removes it.
-    pub(crate) fn offer_and_mark_charged(
+    /// by the caller. Successful insertion disarms that charge: terminal
+    /// removal is slot-owned from that point, including a send failure.
+    pub(crate) fn offer_and_mark_charged<'a>(
         self: &Arc<Self>,
         bytes: Bytes,
         tx: &mpsc::UnboundedSender<ClientRxMark>,
+        charge: &mut ClientDemuxCharge<'a>,
     ) -> Option<ClientDeliveryGuard> {
-        self.offer_and_mark_inner(bytes, tx, false)
+        self.offer_and_mark_inner(bytes, tx, Some(charge))
     }
 
-    fn offer_and_mark_inner(
+    fn offer_and_mark_inner<'a>(
         self: &Arc<Self>,
         bytes: Bytes,
         tx: &mpsc::UnboundedSender<ClientRxMark>,
-        charge_here: bool,
+        charge: Option<&mut ClientDemuxCharge<'a>>,
     ) -> Option<ClientDeliveryGuard> {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.retired || inner.queue.len() >= CLIENT_RECV_WINDOW_FRAMES {
-            return None;
-        }
-        let seq = inner.next_seq;
-        inner.next_seq += 1;
-        let len = bytes.len();
-        inner.queue.push_back(ClientRecvItem {
-            seq,
-            bytes,
-            offset: 0,
-            reading: false,
-        });
-        if charge_here {
-            self.meter.add(len);
-        }
-        if tx.send(ClientRxMark::Data).is_err() {
-            let lens: Vec<(u64, usize)> = inner
-                .queue
-                .drain(..)
-                .map(|item| (item.seq, item.bytes.len()))
-                .collect();
-            inner.retired = true;
-            for (item_seq, item_len) in lens {
-                // An externally charged new frame is still owned by the
-                // caller on this failure path; older frames are slot-owned.
-                if charge_here || item_seq != seq {
-                    self.meter.remove(item_len);
-                }
+        let seq = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.retired || inner.queue.len() >= CLIENT_RECV_WINDOW_FRAMES {
+                return None;
             }
-            drop(inner);
-            self.notify.notify_waiters();
+            let seq = inner.next_seq;
+            inner.next_seq += 1;
+            let len = bytes.len();
+            inner.queue.push_back(ClientRecvItem {
+                seq,
+                bytes,
+                offset: 0,
+                reading: false,
+            });
+            if let Some(charge) = charge {
+                charge.disarm();
+            } else {
+                self.meter.add(len);
+            }
+            seq
+        };
+        if tx.send(ClientRxMark::Data).is_err() {
+            self.terminate();
             return None;
         }
-        drop(inner);
         Some(ClientDeliveryGuard {
             slot: Arc::clone(self),
             seq,
@@ -343,11 +340,13 @@ impl ClientRecvSlot {
         if !first {
             return;
         }
-        let tx = self.tx.lock().unwrap();
-        if let Some(tx) = tx.as_ref().and_then(|weak| weak.upgrade()) {
+        let tx = {
+            let tx = self.tx.lock().unwrap();
+            tx.as_ref().and_then(|weak| weak.upgrade())
+        };
+        if let Some(tx) = tx {
             let _ = tx.send(ClientRxMark::End);
         }
-        drop(tx);
         self.notify.notify_waiters();
     }
 }
@@ -723,6 +722,55 @@ impl tokio::io::AsyncRead for StreamReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+    use tokio::io::AsyncRead;
+
+    struct EndLockProbe {
+        slot: Arc<ClientRecvSlot>,
+        state: AtomicUsize,
+    }
+
+    impl Wake for EndLockProbe {
+        fn wake(self: Arc<Self>) {
+            self.state.store(
+                if self.slot.tx.try_lock().is_ok() {
+                    1
+                } else {
+                    2
+                },
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn end_mark_waker_runs_after_sender_mutex_is_released() {
+        let meter = Arc::new(ClientDemuxMeter::default());
+        let (_tx, events, slot) = client_receive_channel(meter);
+        let mut reader = StreamReader::new_client(1, events, Arc::clone(&slot));
+        let probe = Arc::new(EndLockProbe {
+            slot: Arc::clone(&slot),
+            state: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        let mut storage = [0u8; 1];
+        let mut buf = tokio::io::ReadBuf::new(&mut storage);
+        assert!(
+            Pin::new(&mut reader)
+                .poll_read(&mut cx, &mut buf)
+                .is_pending()
+        );
+
+        slot.terminate();
+        assert_eq!(
+            probe.state.load(Ordering::SeqCst),
+            1,
+            "End wake ran while the weak sender mutex was still held"
+        );
+    }
     use bytes::Bytes;
     use std::time::Duration;
 

@@ -535,7 +535,8 @@ impl Session {
     }
 
     fn fire_pool_close_notify(&self) {
-        if let Some(callback) = self.pool_close_notify.lock().unwrap().take() {
+        let callback = self.pool_close_notify.lock().unwrap().take();
+        if let Some(callback) = callback {
             callback();
         }
     }
@@ -1083,7 +1084,9 @@ impl Session {
                 );
                 return Ok(None);
             };
-            slot.offer_and_mark(frame.data, tx)
+            let (tx, slot) = (tx.clone(), Arc::clone(slot));
+            drop(receive_map);
+            slot.offer_and_mark(frame.data, &tx)
         } else {
             let meter = self
                 .client_demux
@@ -1108,11 +1111,9 @@ impl Session {
                 );
                 return Ok(None);
             };
-            let out = slot.offer_and_mark_charged(frame.data, tx);
-            if out.is_some() {
-                charge.disarm();
-            }
-            out
+            let (tx, slot) = (tx.clone(), Arc::clone(slot));
+            drop(receive_map);
+            slot.offer_and_mark_charged(frame.data, &tx, &mut charge)
         };
 
         if delivery.is_none() {
@@ -5598,6 +5599,97 @@ mod client_backpressure_tests {
             "SYNACK wake ran while synack_tx was still held"
         );
         synack.await.unwrap().unwrap_err();
+    }
+
+    struct ClientDataLockProbe {
+        session: Arc<Session>,
+        slot: Arc<ClientRecvSlot>,
+        state: AtomicUsize,
+    }
+
+    impl Wake for ClientDataLockProbe {
+        fn wake(self: Arc<Self>) {
+            let mut state = 0;
+            if self.slot.inner_is_unlocked_for_test() {
+                state |= 1;
+            }
+            if let Ok(guard) = self.session.stream_receive_tx.try_write() {
+                drop(guard);
+                state |= 2;
+            }
+            self.state.store(state, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn psh_waker_runs_after_slot_and_receive_map_are_released() {
+        let (io, _peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        let slot = {
+            let receive_map = session.stream_receive_tx.read().await;
+            let StreamRxKind::Client { slot, .. } = &receive_map
+                .get(&stream.id())
+                .expect("client receive entry")
+                .kind
+            else {
+                panic!("client receive-entry kind mismatch");
+            };
+            Arc::clone(slot)
+        };
+        let probe = Arc::new(ClientDataLockProbe {
+            session: Arc::clone(&session),
+            slot: Arc::clone(&slot),
+            state: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut reader = stream.reader().lock().await;
+            let mut storage = [0u8; 1];
+            let mut buf = tokio::io::ReadBuf::new(&mut storage);
+            assert!(
+                Pin::new(&mut *reader)
+                    .poll_read(&mut cx, &mut buf)
+                    .is_pending()
+            );
+        }
+
+        let write_gate = session.stream_receive_tx.write().await;
+        let push = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                session
+                    .handle_client_push(Frame::data(stream.id(), Bytes::from_static(b"x")))
+                    .await
+            })
+        };
+        yield_turns(2).await;
+        drop(write_gate);
+        let delivery = timeout(Duration::from_secs(2), push)
+            .await
+            .expect("PSH delivery task stalled")
+            .unwrap()
+            .unwrap();
+        assert!(delivery.is_some());
+        for _ in 0..100 {
+            if probe.state.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            yield_turns(1).await;
+        }
+        assert_eq!(
+            probe.state.load(Ordering::SeqCst),
+            3,
+            "PSH wake ran while the slot lock or receive-map guard was still held"
+        );
+        let _ = session.close().await;
     }
 
     #[tokio::test]
