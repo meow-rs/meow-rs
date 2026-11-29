@@ -184,6 +184,10 @@ pub struct Stream {
     /// Client receive slot synchronously retired by local close. Server
     /// readers keep their metered PendingBytes channel instead.
     client_recv_slot: Option<Arc<ClientRecvSlot>>,
+    /// Test hook: pause `close_with_error` immediately after revoking the
+    /// receive slot, before its owner-end settlement can run.
+    #[cfg(test)]
+    close_error_revoke_hold: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
 }
 
 impl Stream {
@@ -214,6 +218,8 @@ impl Stream {
                 pending_read: Mutex::new(None),
                 owner_end: Mutex::new(None),
                 client_recv_slot,
+                #[cfg(test)]
+                close_error_revoke_hold: Mutex::new(None),
             },
             synack_rx,
         )
@@ -226,6 +232,9 @@ impl Stream {
     /// evicting the stream from the session maps, and an await between
     /// removal and wakeup would be a cancellation gap (issue #621).
     pub fn notify_synack(&self, result: Result<()>) {
+        if let Some(slot) = &self.client_recv_slot {
+            slot.note_synack_resolved();
+        }
         if let Some(tx) = self.synack_tx.lock().unwrap().take() {
             let _ = tx.send(result);
         }
@@ -271,9 +280,13 @@ impl Stream {
     /// use `close_locally` directly so they retain control over when the
     /// owner-end callback fires.
     pub fn close_with_error(&self, err: AnyTlsError) {
+        // Lock the terminal lease outcome before revoking the receive slot:
+        // revocation can release recv_loop into an already buffered FIN, and
+        // that FIN must not be able to report a clean RemoteFin first.
+        let owner_end = self.take_owner_end();
         let _ = self.mark_closed(false, true);
         *self.close_error.lock().unwrap() = Some(err);
-        if let Some(callback) = self.take_owner_end() {
+        if let Some(callback) = owner_end {
             callback(OwnerEnd::Discard);
         }
     }
@@ -288,6 +301,15 @@ impl Stream {
 
     pub(crate) fn take_owner_end(&self) -> Option<OwnerEndCallback> {
         self.owner_end.lock().unwrap().take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_close_with_error_after_revoke(
+        &self,
+        entered: Arc<std::sync::Barrier>,
+        release: Arc<std::sync::Barrier>,
+    ) {
+        *self.close_error_revoke_hold.lock().unwrap() = Some((entered, release));
     }
 
     /// Returns the local FIN commit state already enqueued when this close
@@ -322,6 +344,14 @@ impl Stream {
         // point.
         if terminate_recv && let Some(slot) = &self.client_recv_slot {
             slot.terminate();
+        }
+        #[cfg(test)]
+        if terminate_recv {
+            let hold = self.close_error_revoke_hold.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                entered.wait();
+                release.wait();
+            }
         }
         if let Some(waker) = waker {
             waker.wake();

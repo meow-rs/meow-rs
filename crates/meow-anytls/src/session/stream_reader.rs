@@ -34,6 +34,7 @@ pub(crate) enum ClientDeliveryOutcome {
 struct ClientRecvSlotInner {
     cargo: ClientRecvCargo,
     completion: Option<ClientDeliveryOutcome>,
+    synack_pending: bool,
 }
 
 /// Event-synchronous client demux occupancy. Bytes/items enter at slot
@@ -75,6 +76,38 @@ impl ClientDemuxMeter {
     }
 }
 
+/// Temporary decode-side occupancy charge. Production moves it into the
+/// receiving slot by disarming after a successful offer; every early exit
+/// drops it and releases the byte/item counts.
+pub(crate) struct ClientDemuxCharge<'a> {
+    meter: &'a Arc<ClientDemuxMeter>,
+    len: usize,
+    active: bool,
+}
+
+impl<'a> ClientDemuxCharge<'a> {
+    pub(crate) fn new(meter: &'a Arc<ClientDemuxMeter>, len: usize) -> Self {
+        meter.add(len);
+        Self {
+            meter,
+            len,
+            active: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ClientDemuxCharge<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.meter.remove(self.len);
+        }
+    }
+}
+
 /// One client stream's revocable receive slot. The producer owns delivery
 /// exclusion (it waits for every accepted frame before decoding the next);
 /// the slot itself only has to make close/revoke races synchronous.
@@ -105,11 +138,16 @@ impl ClientRecvSlot {
             inner: StdMutex::new(ClientRecvSlotInner {
                 cargo: ClientRecvCargo::Empty,
                 completion: None,
+                synack_pending: true,
             }),
             notify: Notify::new(),
             tx: StdMutex::new(None),
             meter,
         }
+    }
+
+    pub(crate) fn note_synack_resolved(&self) {
+        self.inner.lock().unwrap().synack_pending = false;
     }
 
     fn bind_sender(&self, tx: &mpsc::UnboundedSender<ClientRxMark>) {
@@ -119,32 +157,70 @@ impl ClientRecvSlot {
     /// Move a decoded payload into the slot and publish its data mark in
     /// the same synchronous section. The returned guard owns revocation if
     /// the producer future is cancelled before observing the outcome.
+    #[cfg(test)]
     pub(crate) fn offer_and_mark(
         self: &Arc<Self>,
         bytes: Bytes,
         tx: &mpsc::UnboundedSender<ClientRxMark>,
     ) -> Option<ClientDeliveryGuard> {
+        self.offer_and_mark_inner(bytes, tx, true).0
+    }
+
+    pub(crate) fn offer_and_mark_with_state(
+        self: &Arc<Self>,
+        bytes: Bytes,
+        tx: &mpsc::UnboundedSender<ClientRxMark>,
+    ) -> (Option<ClientDeliveryGuard>, bool) {
+        self.offer_and_mark_inner(bytes, tx, true)
+    }
+
+    /// Offer a payload whose decode-side occupancy charge is already held
+    /// Offer a payload whose decode-side occupancy charge is already held
+    /// by the caller. On success the slot owns terminal removal; on failure
+    /// the caller's charge drops and removes it.
+    pub(crate) fn offer_and_mark_charged_with_state(
+        self: &Arc<Self>,
+        bytes: Bytes,
+        tx: &mpsc::UnboundedSender<ClientRxMark>,
+    ) -> (Option<ClientDeliveryGuard>, bool) {
+        self.offer_and_mark_inner(bytes, tx, false)
+    }
+
+    fn offer_and_mark_inner(
+        self: &Arc<Self>,
+        bytes: Bytes,
+        tx: &mpsc::UnboundedSender<ClientRxMark>,
+        charge_here: bool,
+    ) -> (Option<ClientDeliveryGuard>, bool) {
         let mut inner = self.inner.lock().unwrap();
+        let synack_pending = inner.synack_pending;
         if !matches!(&inner.cargo, ClientRecvCargo::Empty) {
-            return None;
+            return (None, synack_pending);
         }
         inner.completion = None;
         let len = bytes.len();
         inner.cargo = ClientRecvCargo::Offered(bytes);
-        self.meter.add(len);
+        if charge_here {
+            self.meter.add(len);
+        }
         if tx.send(ClientRxMark::Data).is_err() {
             inner.cargo = ClientRecvCargo::Retired;
             inner.completion = Some(ClientDeliveryOutcome::Revoked);
-            self.meter.remove(len);
+            if charge_here {
+                self.meter.remove(len);
+            }
             drop(inner);
             self.notify.notify_waiters();
-            return None;
+            return (None, synack_pending);
         }
         drop(inner);
-        Some(ClientDeliveryGuard {
-            slot: Arc::clone(self),
-            armed: true,
-        })
+        (
+            Some(ClientDeliveryGuard {
+                slot: Arc::clone(self),
+                armed: true,
+            }),
+            synack_pending,
+        )
     }
 
     /// Promote an offered payload after its data mark is consumed. The
@@ -818,6 +894,86 @@ mod tests {
                 .unwrap(),
             ClientDeliveryOutcome::Consumed
         );
+        delivery.disarm();
+    }
+
+    #[tokio::test]
+    async fn client_reader_drop_while_reading_revokes_delivery() {
+        let meter = Arc::new(ClientDemuxMeter::default());
+        let (tx, rx, slot) = client_receive_channel(Arc::clone(&meter));
+        let mut reader = StreamReader::new_client(7, rx, Arc::clone(&slot));
+        let payload = Bytes::from_static(b"reader-drop-mid-frame");
+        let mut delivery = slot
+            .offer_and_mark(payload.clone(), &tx)
+            .expect("initial offer accepted");
+
+        let mut first = [0u8; 6];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut first)
+            .await
+            .unwrap();
+        assert_eq!(&first, b"reader");
+        assert_eq!(meter.snapshot(), (payload.len(), 1, payload.len(), 1));
+        drop(reader);
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), delivery.wait())
+                .await
+                .unwrap(),
+            ClientDeliveryOutcome::Revoked
+        );
+        assert_eq!(meter.snapshot().0, 0);
+        delivery.disarm();
+    }
+
+    #[tokio::test]
+    async fn client_final_byte_before_terminate_keeps_consumed_outcome() {
+        let meter = Arc::new(ClientDemuxMeter::default());
+        let (tx, rx, slot) = client_receive_channel(Arc::clone(&meter));
+        let mut reader = StreamReader::new_client(7, rx, Arc::clone(&slot));
+        let mut delivery = slot
+            .offer_and_mark(Bytes::from_static(b"abc"), &tx)
+            .expect("initial offer accepted");
+        let mut all = [0u8; 3];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut all)
+            .await
+            .unwrap();
+
+        slot.terminate();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), delivery.wait())
+                .await
+                .unwrap(),
+            ClientDeliveryOutcome::Consumed,
+            "the terminal outcome is linearized at the final-byte commit"
+        );
+        assert_eq!(meter.snapshot().0, 0);
+        delivery.disarm();
+    }
+
+    #[tokio::test]
+    async fn client_terminate_before_final_byte_keeps_revoked_outcome() {
+        let meter = Arc::new(ClientDemuxMeter::default());
+        let (tx, rx, slot) = client_receive_channel(Arc::clone(&meter));
+        let mut reader = StreamReader::new_client(7, rx, Arc::clone(&slot));
+        let mut delivery = slot
+            .offer_and_mark(Bytes::from_static(b"abc"), &tx)
+            .expect("initial offer accepted");
+        let mut first = [0u8; 1];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut first)
+            .await
+            .unwrap();
+
+        slot.terminate();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), delivery.wait())
+                .await
+                .unwrap(),
+            ClientDeliveryOutcome::Revoked,
+            "the terminal outcome is linearized at close/revocation"
+        );
+        let mut byte = [0u8; 1];
+        assert_eq!(reader.read(&mut byte).await.unwrap(), 0);
+        assert_eq!(meter.snapshot().0, 0);
         delivery.disarm();
     }
 }

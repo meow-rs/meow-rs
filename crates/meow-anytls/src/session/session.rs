@@ -5,7 +5,7 @@ use crate::protocol::{Command, Frame, FrameCodec, HEADER_OVERHEAD_SIZE};
 use crate::session::Stream;
 use crate::session::stream::{LocalFinCommitToken, OwnerEnd, OwnerEndCallback};
 use crate::session::stream_reader::{
-    ClientDemuxMeter, ClientRecvSlot, ClientRxMark, client_receive_channel,
+    ClientDemuxCharge, ClientDemuxMeter, ClientRecvSlot, ClientRxMark, client_receive_channel,
 };
 use crate::session::writer::{ControlTicket, StreamWriter, WriteRequest};
 use crate::util::{AnyTlsError, Result, StringMap};
@@ -231,7 +231,7 @@ pub struct Session {
 
     /// Client-side event-synchronous demux occupancy meter (one shared
     /// session scope; server paths use `pending_in` instead).
-    client_demux: Arc<ClientDemuxMeter>,
+    client_demux: Option<Arc<ClientDemuxMeter>>,
 
     // Server side: the client's Settings frame arrived. A SYN ahead of
     // it is a protocol violation (upstream refuses the session), not a
@@ -389,7 +389,7 @@ impl Session {
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
             pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            client_demux: Arc::new(ClientDemuxMeter::default()),
+            client_demux: Some(Arc::new(ClientDemuxMeter::default())),
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
             pool_close_notify: std::sync::Mutex::new(None),
             runtime: tokio::runtime::Handle::try_current().ok(),
@@ -455,7 +455,7 @@ impl Session {
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
             pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            client_demux: Arc::new(ClientDemuxMeter::default()),
+            client_demux: None,
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
             pool_close_notify: std::sync::Mutex::new(None),
             runtime: tokio::runtime::Handle::try_current().ok(),
@@ -692,7 +692,10 @@ impl Session {
     /// for client demux payloads, updated synchronously at slot transitions.
     #[doc(hidden)]
     pub fn client_demux_snapshot(&self) -> (usize, usize, usize, usize) {
-        self.client_demux.snapshot()
+        self.client_demux
+            .as_ref()
+            .expect("server sessions do not allocate a client demux meter")
+            .snapshot()
     }
 
     /// Close the session.
@@ -1025,11 +1028,40 @@ impl Session {
     /// stream slot until the reader's final byte commit or a synchronous
     /// revocation. While this waits, recv_loop neither reads TLS nor
     /// decodes an already coalesced successor frame.
+    ///
+    /// A valid pre-SYNACK payload is itself proof that the peer accepted
+    /// the stream: waking the bare-open waiter from that payload does not
+    /// reorder the SYNACK frame, but lets the waiter start reading so strict
+    /// rendezvous cannot deadlock against the ACK behind the payload.
     async fn handle_client_push(&self, frame: Frame) -> Result<()> {
         let session_id = self.id();
         let stream_id = frame.stream_id;
         let len = frame.data.len();
-        let delivery = {
+        let (delivery, pre_synack) = if let Ok(receive_map) = self.stream_receive_tx.try_read() {
+            let Some(rx) = receive_map.get(&stream_id) else {
+                tracing::trace!(
+                    session_id = session_id,
+                    "[Session] handle_frame: No receiver found for stream {} (available streams: {:?})",
+                    stream_id,
+                    receive_map.keys().collect::<Vec<_>>()
+                );
+                return Ok(());
+            };
+            let StreamRxKind::Client { tx, slot } = &rx.kind else {
+                tracing::error!(
+                    session_id = session_id,
+                    "[Session] client receive-entry kind mismatch for stream {}",
+                    stream_id
+                );
+                return Ok(());
+            };
+            slot.offer_and_mark_with_state(frame.data, tx)
+        } else {
+            let meter = self
+                .client_demux
+                .as_ref()
+                .expect("server sessions do not allocate a client demux meter");
+            let mut charge = ClientDemuxCharge::new(meter, len);
             let receive_map = self.stream_receive_tx.read().await;
             let Some(rx) = receive_map.get(&stream_id) else {
                 tracing::trace!(
@@ -1048,7 +1080,11 @@ impl Session {
                 );
                 return Ok(());
             };
-            slot.offer_and_mark(frame.data, tx)
+            let out = slot.offer_and_mark_charged_with_state(frame.data, tx);
+            if out.0.is_some() {
+                charge.disarm();
+            }
+            out
         };
 
         let Some(mut delivery) = delivery else {
@@ -1060,6 +1096,16 @@ impl Session {
             );
             return Ok(());
         };
+
+        if pre_synack {
+            // This cold bootstrap branch is the only one that needs the
+            // stream map; keeping the lookup out of the established hot path
+            // avoids adding a second map traversal to every PSH.
+            let stream = self.streams.read().await.get(&stream_id).cloned();
+            if let Some(stream) = stream {
+                stream.notify_synack(Ok(()));
+            }
+        }
 
         let wait_closed = self.wait_closed();
         tokio::pin!(wait_closed);
@@ -1338,14 +1384,15 @@ impl Session {
                             );
                         }
                     } else {
-                        let streams = self.streams.read().await;
-                        if let Some(stream) = streams.get(&frame.stream_id) {
+                        let stream = self.streams.read().await.get(&frame.stream_id).cloned();
+                        if let Some(stream) = stream {
                             tracing::debug!(
                                 session_id = session_id,
                                 "[Session] Stream {} SYNACK received (success) - stream is ready",
                                 frame.stream_id
                             );
-                            // Notify stream about success
+                            // A pre-SYNACK payload may already have proved
+                            // acceptance; this send is one-shot either way.
                             stream.notify_synack(Ok(()));
                         } else {
                             tracing::warn!(
@@ -1682,8 +1729,11 @@ impl Session {
         // Client streams receive marks plus a revocable slot; server
         // streams keep the metered payload channel unchanged.
         let (reader, rx_kind) = if self.is_client {
-            let (receive_tx, receive_rx, slot) =
-                client_receive_channel(Arc::clone(&self.client_demux));
+            let (receive_tx, receive_rx, slot) = client_receive_channel(Arc::clone(
+                self.client_demux
+                    .as_ref()
+                    .expect("server sessions do not allocate a client demux meter"),
+            ));
             let reader =
                 crate::session::StreamReader::new_client(stream_id, receive_rx, Arc::clone(&slot));
             (
@@ -4570,6 +4620,14 @@ mod server_protocol_tests {
     }
 
     #[tokio::test]
+    async fn server_session_does_not_allocate_client_demux_meter() {
+        let (io, _peer) = duplex(64);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Session::new_server(reader, writer, test_padding());
+        assert!(session.client_demux.is_none());
+    }
+
+    #[tokio::test]
     async fn v2_stream_limit_refuses_with_fin() {
         let (io, mut peer) = duplex(1 << 16);
         let padding = test_padding();
@@ -5051,6 +5109,109 @@ mod client_backpressure_tests {
             .expect("probe channel closed")
     }
 
+    async fn open_established_client_stream(
+        session: &Arc<Session>,
+        _peer: &mut DuplexStream,
+    ) -> Arc<Stream> {
+        let (stream, synack) = session.open_stream().await.unwrap();
+        // These rendezvous tests exercise post-establishment ordering. Mark
+        // establishment directly so the test-only control frame neither
+        // perturbs the wire-byte probes nor triggers the bootstrap exception.
+        stream.notify_synack(Ok(()));
+        timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("test SYNACK stalled")
+            .expect("test SYNACK channel closed")
+            .expect("test SYNACK must succeed");
+        stream
+    }
+
+    #[tokio::test]
+    async fn psh_before_synack_does_not_deadlock_bare_open() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        let payload = Bytes::from_static(b"early-response-before-ack");
+        write_wire(
+            &mut peer,
+            &[
+                (Command::Push, sid, payload.clone()),
+                (Command::SynAck, sid, Bytes::new()),
+                (Command::Fin, sid, Bytes::new()),
+            ],
+        )
+        .await;
+
+        timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("SYNACK behind one early PSH must not deadlock a bare open")
+            .expect("synack channel closed")
+            .expect("SYNACK must succeed");
+
+        let mut reader = stream.reader().lock().await;
+        let mut got = vec![0u8; payload.len()];
+        reader.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+        let mut eof = [0u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), reader.read(&mut eof))
+                .await
+                .expect("ordered FIN must publish EOF after the early payload")
+                .unwrap(),
+            0
+        );
+        drop(reader);
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn decoded_push_counts_before_receive_map_lookup() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let mut frames = session.frame_probe();
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let stream = open_established_client_stream(&session, &mut peer).await;
+        let sid = stream.id();
+        let payload = Bytes::from_static(b"count-before-slot-lookup");
+
+        let receive_gate = session.stream_receive_tx.write().await;
+        write_wire(&mut peer, &[(Command::Push, sid, payload.clone())]).await;
+        assert_eq!(
+            wait_probe(&mut frames).await,
+            (Command::Push, sid, payload.len())
+        );
+        assert_eq!(
+            session.client_demux_snapshot(),
+            (payload.len(), 1, payload.len(), 1),
+            "a decoded valid PSH is demux-held even while stream lookup is blocked"
+        );
+        drop(receive_gate);
+
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
     #[tokio::test]
     async fn max_frame_short_reads_hold_tls_until_final_byte_commit() {
         let (io, mut peer) = duplex(1 << 20);
@@ -5073,7 +5234,7 @@ mod client_backpressure_tests {
             let session = Arc::clone(&session);
             tokio::spawn(async move { session.recv_loop().await })
         };
-        let (stream, _synack) = session.open_stream().await.unwrap();
+        let stream = open_established_client_stream(&session, &mut peer).await;
         let sid = stream.id();
 
         let mut payload = vec![0u8; MAX_FRAME_PAYLOAD];
@@ -5175,7 +5336,7 @@ mod client_backpressure_tests {
             let session = Arc::clone(&session);
             tokio::spawn(async move { session.process_stream_data().await })
         };
-        let (stream, _synack) = session.open_stream().await.unwrap();
+        let stream = open_established_client_stream(&session, &mut peer).await;
         let sid = stream.id();
         let payload = Bytes::from_static(b"ordered-payload");
         write_wire(
@@ -5236,7 +5397,7 @@ mod client_backpressure_tests {
             let session = Arc::clone(&session);
             tokio::spawn(async move { session.recv_loop().await })
         };
-        let (stream, _synack) = session.open_stream().await.unwrap();
+        let stream = open_established_client_stream(&session, &mut peer).await;
         let sid = stream.id();
         write_wire(
             &mut peer,
@@ -5306,7 +5467,7 @@ mod client_backpressure_tests {
                 let session = Arc::clone(&session);
                 tokio::spawn(async move { session.recv_loop().await })
             };
-            let (stream, _synack) = session.open_stream().await.unwrap();
+            let stream = open_established_client_stream(&session, &mut peer).await;
             let sid = stream.id();
             write_wire(
                 &mut peer,
@@ -5363,7 +5524,7 @@ mod client_backpressure_tests {
             let session = Arc::clone(&session);
             tokio::spawn(async move { session.recv_loop().await })
         };
-        let (stream, _synack) = session.open_stream().await.unwrap();
+        let stream = open_established_client_stream(&session, &mut peer).await;
         let sid = stream.id();
         // Unknown SID, empty live PSH, then a live payload and a second
         // payload coalesced behind it. Only the live nonempty payload may
@@ -5433,7 +5594,7 @@ mod client_backpressure_tests {
             let session = Arc::clone(&session);
             tokio::spawn(async move { session.recv_loop().await })
         };
-        let (stream, _synack) = session.open_stream().await.unwrap();
+        let stream = open_established_client_stream(&session, &mut peer).await;
         let sid = stream.id();
         let payload = Bytes::from_static(b"fragmented-client-payload");
         let mut wire = BytesMut::new();
@@ -5490,6 +5651,167 @@ mod client_backpressure_tests {
     }
 
     #[tokio::test]
+    async fn coalesced_pre_synack_pushes_stay_ordered_after_acceptance_wake() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let mut frames = session.frame_probe();
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        write_wire(
+            &mut peer,
+            &[
+                (Command::Push, sid, Bytes::from_static(b"first")),
+                (Command::Push, sid, Bytes::from_static(b"second")),
+                (Command::SynAck, sid, Bytes::new()),
+            ],
+        )
+        .await;
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 5));
+        yield_turns(10).await;
+        assert!(
+            matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "the second pre-SYNACK payload overtook the first"
+        );
+        timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("payload acceptance wake stalled")
+            .expect("SYNACK channel closed")
+            .expect("payload acceptance must prove stream establishment");
+
+        let mut reader = stream.reader().lock().await;
+        let mut first = [0u8; 5];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"first");
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 6));
+        let mut second = [0u8; 6];
+        reader.read_exact(&mut second).await.unwrap();
+        assert_eq!(&second, b"second");
+        assert_eq!(wait_probe(&mut frames).await, (Command::SynAck, sid, 0));
+        assert_eq!(session.client_demux_snapshot().0, 0);
+        drop(reader);
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn recv_cancel_revokes_pre_synack_bootstrap_payload() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let mut frames = session.frame_probe();
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        write_wire(
+            &mut peer,
+            &[(Command::Push, sid, Bytes::from_static(b"bootstrap"))],
+        )
+        .await;
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 9));
+        assert_eq!(session.client_demux_snapshot().0, 9);
+        recv.abort();
+        let err = recv.await.expect_err("recv task must be cancelled");
+        assert!(err.is_cancelled());
+        assert_eq!(session.client_demux_snapshot().0, 0);
+        let mut reader = stream.reader().lock().await;
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), reader.read(&mut byte))
+                .await
+                .expect("bootstrap cancellation wake stalled")
+                .unwrap(),
+            0
+        );
+        drop(reader);
+        let _ = session.close().await;
+    }
+
+    #[tokio::test]
+    async fn writer_fatal_revokes_a_partially_read_occupied_slot() {
+        let (inbound_session, mut inbound_peer) = duplex(1 << 16);
+        let (outbound_session, outbound_peer) = duplex(1 << 16);
+        let (reader, _unused_inbound_write) = tokio::io::split(inbound_session);
+        let (_unused_outbound_read, writer) = tokio::io::split(outbound_session);
+        drop(outbound_peer);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let stream = open_established_client_stream(&session, &mut inbound_peer).await;
+        let sid = stream.id();
+        write_wire(
+            &mut inbound_peer,
+            &[(
+                Command::Push,
+                sid,
+                Bytes::from(vec![0x5A; MAX_FRAME_PAYLOAD]),
+            )],
+        )
+        .await;
+        for _ in 0..100 {
+            yield_turns(1).await;
+            if session.client_demux_snapshot().0 == MAX_FRAME_PAYLOAD {
+                break;
+            }
+        }
+        let mut reader = stream.reader().lock().await;
+        let mut first = vec![0u8; 32 * 1024];
+        reader.read_exact(&mut first).await.unwrap();
+
+        // The queued SYN is still in the writer channel. Starting the writer
+        // now makes its first write fail while the receive slot is occupied.
+        let writer_task = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.process_stream_data().await })
+        };
+        timeout(Duration::from_secs(2), session.wait_closed())
+            .await
+            .expect("writer fatal did not close the session");
+        assert_eq!(session.client_demux_snapshot().0, 0);
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), reader.read(&mut byte))
+                .await
+                .expect("writer-fatal revocation wake stalled")
+                .unwrap(),
+            0
+        );
+        drop(reader);
+        assert!(
+            timeout(Duration::from_secs(2), writer_task)
+                .await
+                .expect("writer task stalled")
+                .expect("writer task panicked")
+                .is_err()
+        );
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
     async fn recv_cancel_revokes_a_partially_read_max_frame() {
         let (io, mut peer) = duplex(1 << 20);
         let (reader, writer) = tokio::io::split(io);
@@ -5504,7 +5826,7 @@ mod client_backpressure_tests {
             let session = Arc::clone(&session);
             tokio::spawn(async move { session.recv_loop().await })
         };
-        let (stream, _synack) = session.open_stream().await.unwrap();
+        let stream = open_established_client_stream(&session, &mut peer).await;
         let sid = stream.id();
         write_wire(
             &mut peer,
@@ -5552,7 +5874,7 @@ mod client_backpressure_tests {
         let mut peers = Vec::new();
         let mut tasks = Vec::new();
         for _ in 0..8 {
-            let (io, peer) = duplex(1 << 20);
+            let (io, mut peer) = duplex(1 << 20);
             let (reader, writer) = tokio::io::split(io);
             let session = Arc::new(Session::new_client(
                 reader,
@@ -5564,7 +5886,7 @@ mod client_backpressure_tests {
                 let session = Arc::clone(&session);
                 tokio::spawn(async move { session.recv_loop().await })
             };
-            let (stream, _synack) = session.open_stream().await.unwrap();
+            let stream = open_established_client_stream(&session, &mut peer).await;
             sessions.push(session);
             streams.push(stream);
             peers.push(peer);
@@ -5634,7 +5956,7 @@ mod client_backpressure_tests {
         ));
         let mut inbound_frames = session.frame_probe();
         Arc::clone(&session).start_client().await.unwrap();
-        let (stream, _synack) = session.open_stream().await.unwrap();
+        let stream = open_established_client_stream(&session, &mut peer).await;
         session.disable_buffering();
         session
             .write_frame(Frame::control(Command::Waste, 0))
