@@ -361,7 +361,7 @@ impl Client {
         if handoff_state.is_some_and(|state| {
             !state
                 .upgrade()
-                .is_some_and(|state| state.checkout_is_current())
+                .is_some_and(|state| state.checkout_generation_is_current())
         }) {
             return Err(AnyTlsError::SessionClosed);
         }
@@ -1695,6 +1695,74 @@ mod tests {
         );
         drop(reader);
         wait_pool(&client, 1, 1).await;
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fast_response_survives_session_eof_before_handoff() {
+        let stats = DialStats::new();
+        let client = Arc::new(pooled_client(&stats));
+        let first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let session = Arc::clone(first.session());
+        first.close().await;
+        wait_pool(&client, 1, 1).await;
+
+        let open_entered = Arc::new(Barrier::new(2));
+        let (open_release_tx, open_release_rx) = tokio::sync::oneshot::channel();
+        session.hold_proxy_open_tail(Arc::clone(&open_entered), open_release_rx);
+        let open = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .create_proxy_stream(("example.com".into(), 443))
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), open_entered.wait())
+            .await
+            .expect("open must reach the post-enqueue breakpoint");
+
+        let sid = 2u32;
+        let payload = b"fast-response-before-eof";
+        {
+            let mut peers = stats.peers.lock().await;
+            let peer = peers.last_mut().expect("peer");
+            let mut wire = Vec::new();
+            let mut frame = |cmd: crate::protocol::Command, data: &[u8]| {
+                wire.push(u8::from(cmd));
+                wire.extend_from_slice(&sid.to_be_bytes());
+                wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                wire.extend_from_slice(data);
+            };
+            frame(crate::protocol::Command::SynAck, &[]);
+            frame(crate::protocol::Command::Push, payload);
+            frame(crate::protocol::Command::Fin, &[]);
+            tokio::io::AsyncWriteExt::write_all(peer, &wire)
+                .await
+                .unwrap();
+            tokio::io::AsyncWriteExt::shutdown(peer).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), session.wait_closed())
+            .await
+            .expect("transport EOF must close the same-generation session");
+
+        let _ = open_release_tx.send(());
+        let opened = tokio::time::timeout(Duration::from_secs(5), open)
+            .await
+            .expect("open must settle")
+            .expect("open task")
+            .expect("clean response already received before EOF must be delivered");
+        let mut reader = opened.stream().reader().lock().await;
+        let mut response = vec![0u8; payload.len()];
+        reader.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, payload);
+        let mut eof = [0u8; 1];
+        assert_eq!(reader.read(&mut eof).await.unwrap(), 0);
+        drop(reader);
+        wait_pool(&client, 0, 0).await;
         assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
     }
 

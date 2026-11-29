@@ -178,6 +178,15 @@ impl CheckoutState {
         })
     }
 
+    /// Whether this checkout belongs to the pool generation that owned it.
+    /// Session-close unregisters the live entry before a deferred handoff can
+    /// run; reset, by contrast, linearizes by bumping the generation.
+    pub(crate) fn checkout_generation_is_current(&self) -> bool {
+        self.pool
+            .upgrade()
+            .is_some_and(|pool| pool.generation_is_current(self.generation))
+    }
+
     pub(crate) fn finish_return(&self) {
         if self.taken.swap(true, Ordering::SeqCst) {
             return;
@@ -596,6 +605,10 @@ impl PoolInner {
             }
             None => false,
         }
+    }
+
+    fn generation_is_current(&self, generation: Uint) -> bool {
+        self.state.lock().unwrap().generation == generation
     }
 
     fn take_all(&self, bump_generation: bool) -> Vec<Arc<Session>> {
