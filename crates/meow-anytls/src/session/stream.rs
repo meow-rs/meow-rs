@@ -232,11 +232,23 @@ impl Stream {
     /// evicting the stream from the session maps, and an await between
     /// removal and wakeup would be a cancellation gap (issue #621).
     pub fn notify_synack(&self, result: Result<()>) {
-        if let Some(slot) = &self.client_recv_slot {
-            slot.note_synack_resolved();
-        }
-        if let Some(tx) = self.synack_tx.lock().unwrap().take() {
+        if let Some(tx) = self.take_synack_sender() {
             let _ = tx.send(result);
+        }
+    }
+
+    pub(crate) fn take_synack_sender(&self) -> Option<oneshot::Sender<Result<()>>> {
+        self.synack_tx.lock().unwrap().take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synack_tx_is_unlocked_for_test(&self) -> bool {
+        match self.synack_tx.try_lock() {
+            Ok(guard) => {
+                drop(guard);
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -280,12 +292,19 @@ impl Stream {
     /// use `close_locally` directly so they retain control over when the
     /// owner-end callback fires.
     pub fn close_with_error(&self, err: AnyTlsError) {
+        // Claim the waiter before publishing termination. Otherwise a normal
+        // SYNACK can arrive after slot revocation but before the terminal
+        // error send and incorrectly report establishment success.
+        let pending_synack = self.take_synack_sender();
         // Lock the terminal lease outcome before revoking the receive slot:
         // revocation can release recv_loop into an already buffered FIN, and
         // that FIN must not be able to report a clean RemoteFin first.
         let owner_end = self.take_owner_end();
         let _ = self.mark_closed(false, true);
         *self.close_error.lock().unwrap() = Some(err);
+        if let Some(tx) = pending_synack {
+            let _ = tx.send(Err(AnyTlsError::StreamClosed));
+        }
         if let Some(callback) = owner_end {
             callback(OwnerEnd::Discard);
         }

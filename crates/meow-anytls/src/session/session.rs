@@ -181,6 +181,10 @@ pub struct Session {
 
     // Session state
     is_closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes cancellation publication with successful-SYNACK delivery:
+    /// once the flag store wins this gate, no ACK success can be sent ahead
+    /// of the close teardown's terminal error.
+    close_publish_gate: std::sync::Mutex<()>,
 
     // Teardown supervision (F07): `is_closed` is the persistent cancel
     // signal; `close_lock` serializes the destructive half so exactly
@@ -373,6 +377,7 @@ impl Session {
             stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            close_publish_gate: std::sync::Mutex::new(()),
             close_lock: tokio::sync::Mutex::new(()),
             teardown_done: std::sync::atomic::AtomicBool::new(false),
             padding,
@@ -439,6 +444,7 @@ impl Session {
             stream_data_rx: Arc::new(tokio::sync::Mutex::new(Some(stream_data_rx))),
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            close_publish_gate: std::sync::Mutex::new(()),
             close_lock: tokio::sync::Mutex::new(()),
             teardown_done: std::sync::atomic::AtomicBool::new(false),
             padding: padding.into_shared(),
@@ -511,8 +517,11 @@ impl Session {
     }
 
     fn initiate_close(&self) {
-        self.is_closed
-            .store(true, std::sync::atomic::Ordering::Release);
+        {
+            let _gate = self.close_publish_gate.lock().unwrap();
+            self.is_closed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.stream_data_tx.close();
         self.close_notify.notify_waiters();
         // Publish termination before notifying the pool so a concurrent
@@ -694,8 +703,7 @@ impl Session {
     pub fn client_demux_snapshot(&self) -> (usize, usize, usize, usize) {
         self.client_demux
             .as_ref()
-            .expect("server sessions do not allocate a client demux meter")
-            .snapshot()
+            .map_or((0, 0, 0, 0), |meter| meter.snapshot())
     }
 
     /// Close the session.
@@ -1029,15 +1037,14 @@ impl Session {
     /// revocation. While this waits, recv_loop neither reads TLS nor
     /// decodes an already coalesced successor frame.
     ///
-    /// A valid pre-SYNACK payload is itself proof that the peer accepted
-    /// the stream: waking the bare-open waiter from that payload does not
-    /// reorder the SYNACK frame, but lets the waiter start reading so strict
-    /// rendezvous cannot deadlock against the ACK behind the payload.
+    /// A pre-SYNACK payload is data, not proof that a real ACK arrived.
+    /// Bare-open callers waiting for establishment must keep consuming any
+    /// frames ahead of that ACK; v1 peers may never send one at all.
     async fn handle_client_push(&self, frame: Frame) -> Result<()> {
         let session_id = self.id();
         let stream_id = frame.stream_id;
         let len = frame.data.len();
-        let (delivery, pre_synack) = if let Ok(receive_map) = self.stream_receive_tx.try_read() {
+        let delivery = if let Ok(receive_map) = self.stream_receive_tx.try_read() {
             let Some(rx) = receive_map.get(&stream_id) else {
                 tracing::trace!(
                     session_id = session_id,
@@ -1055,7 +1062,7 @@ impl Session {
                 );
                 return Ok(());
             };
-            slot.offer_and_mark_with_state(frame.data, tx)
+            slot.offer_and_mark(frame.data, tx)
         } else {
             let meter = self
                 .client_demux
@@ -1080,8 +1087,8 @@ impl Session {
                 );
                 return Ok(());
             };
-            let out = slot.offer_and_mark_charged_with_state(frame.data, tx);
-            if out.0.is_some() {
+            let out = slot.offer_and_mark_charged(frame.data, tx);
+            if out.is_some() {
                 charge.disarm();
             }
             out
@@ -1096,16 +1103,6 @@ impl Session {
             );
             return Ok(());
         };
-
-        if pre_synack {
-            // This cold bootstrap branch is the only one that needs the
-            // stream map; keeping the lookup out of the established hot path
-            // avoids adding a second map traversal to every PSH.
-            let stream = self.streams.read().await.get(&stream_id).cloned();
-            if let Some(stream) = stream {
-                stream.notify_synack(Ok(()));
-            }
-        }
 
         let wait_closed = self.wait_closed();
         tokio::pin!(wait_closed);
@@ -1391,9 +1388,23 @@ impl Session {
                                 "[Session] Stream {} SYNACK received (success) - stream is ready",
                                 frame.stream_id
                             );
-                            // A pre-SYNACK payload may already have proved
-                            // acceptance; this send is one-shot either way.
-                            stream.notify_synack(Ok(()));
+                            // Cancellation publication and this one-shot send
+                            // use the same gate, so a success observed after
+                            // `is_closed` cannot have overtaken the close.
+                            let completion = {
+                                let _gate = self.close_publish_gate.lock().unwrap();
+                                let result = if self.is_closed() {
+                                    Err(AnyTlsError::SessionClosed)
+                                } else {
+                                    Ok(())
+                                };
+                                stream.take_synack_sender().map(|tx| (tx, result))
+                            };
+                            // `send` synchronously runs the receiver's waker;
+                            // it must stay outside the non-reentrant gate.
+                            if let Some((tx, result)) = completion {
+                                let _ = tx.send(result);
+                            }
                         } else {
                             tracing::warn!(
                                 session_id = session_id,
@@ -1701,7 +1712,10 @@ impl Session {
     /// `Err(..)` on a SynAck error payload, an inbound/outbound `Fin`
     /// eviction, or session close — every eviction path resolves it, so
     /// a caller may hold it across a local `stream.close()` without
-    /// needing its own timeout (issue #543).
+    /// needing its own timeout (issue #543). Strict frame order means a
+    /// caller waiting for the ACK must keep draining every data frame ahead
+    /// of it; v1 peers are not required to send an ACK, and a bare session
+    /// can additionally head-of-line block one stream behind another.
     pub async fn open_stream(
         self: &Arc<Self>,
     ) -> Result<(Arc<Stream>, tokio::sync::oneshot::Receiver<Result<()>>)> {
@@ -4625,6 +4639,7 @@ mod server_protocol_tests {
         let (reader, writer) = tokio::io::split(io);
         let session = Session::new_server(reader, writer, test_padding());
         assert!(session.client_demux.is_none());
+        assert_eq!(session.client_demux_snapshot(), (0, 0, 0, 0));
     }
 
     #[tokio::test]
@@ -5022,7 +5037,7 @@ mod client_backpressure_tests {
     use std::io;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Context, Poll};
+    use std::task::{Context, Poll, Wake, Waker};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
     use tokio::time::{Duration, timeout};
 
@@ -5127,7 +5142,7 @@ mod client_backpressure_tests {
     }
 
     #[tokio::test]
-    async fn psh_before_synack_does_not_deadlock_bare_open() {
+    async fn psh_before_synack_is_ordered_when_caller_reads() {
         let (io, mut peer) = duplex(1 << 16);
         let (reader, writer) = tokio::io::split(io);
         let session = Arc::new(Session::new_client(
@@ -5153,16 +5168,15 @@ mod client_backpressure_tests {
         )
         .await;
 
-        timeout(Duration::from_secs(2), synack)
-            .await
-            .expect("SYNACK behind one early PSH must not deadlock a bare open")
-            .expect("synack channel closed")
-            .expect("SYNACK must succeed");
-
         let mut reader = stream.reader().lock().await;
         let mut got = vec![0u8; payload.len()];
         reader.read_exact(&mut got).await.unwrap();
         assert_eq!(got, payload);
+        timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("SYNACK behind one consumed early PSH stalled")
+            .expect("synack channel closed")
+            .expect("SYNACK must succeed");
         let mut eof = [0u8; 1];
         assert_eq!(
             timeout(Duration::from_secs(2), reader.read(&mut eof))
@@ -5174,6 +5188,348 @@ mod client_backpressure_tests {
         drop(reader);
         let _ = session.close().await;
         let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn pre_synack_push_never_completes_ack_and_refusal_arrives_after_read() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, mut synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        write_wire(
+            &mut peer,
+            &[
+                (Command::Push, sid, Bytes::from_static(b"banner")),
+                (Command::SynAck, sid, Bytes::from_static(b"refused")),
+            ],
+        )
+        .await;
+        yield_turns(10).await;
+        assert!(
+            synack.try_recv().is_err(),
+            "PSH must not synthesize ACK success"
+        );
+        {
+            let mut reader = stream.reader().lock().await;
+            let mut got = [0u8; 6];
+            reader.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"banner");
+        }
+        let err = timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("refused ACK stalled")
+            .unwrap()
+            .expect_err("refusal must reach the real ACK waiter");
+        assert!(err.to_string().contains("refused"));
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn pre_synack_fin_without_ack_reports_error_after_data() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        write_wire(
+            &mut peer,
+            &[
+                (Command::Push, sid, Bytes::from_static(b"banner")),
+                (Command::Fin, sid, Bytes::new()),
+            ],
+        )
+        .await;
+        {
+            let mut reader = stream.reader().lock().await;
+            let mut got = [0u8; 6];
+            reader.read_exact(&mut got).await.unwrap();
+        }
+        timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("FIN termination stalled")
+            .unwrap()
+            .expect_err("FIN before ACK must be an error");
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn local_error_close_terminates_pending_ack_without_fake_success() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, synack) = session.open_stream().await.unwrap();
+        write_wire(
+            &mut peer,
+            &[(Command::Push, stream.id(), Bytes::from_static(b"banner"))],
+        )
+        .await;
+        for _ in 0..100 {
+            yield_turns(1).await;
+            if session.client_demux_snapshot().0 == 6 {
+                break;
+            }
+        }
+        stream.close_with_error(AnyTlsError::StreamClosed);
+        timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("local-close ACK termination stalled")
+            .unwrap()
+            .expect_err("local close must not report success");
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn racing_success_synack_cannot_override_published_local_error_close() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (stream, synack) = session.open_stream().await.unwrap();
+        let sid = stream.id();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        stream.hold_close_with_error_after_revoke(Arc::clone(&entered), Arc::clone(&release));
+        let close_task = {
+            let stream = Arc::clone(&stream);
+            tokio::task::spawn_blocking(move || {
+                stream.close_with_error(AnyTlsError::StreamClosed);
+            })
+        };
+        let entered_task = {
+            let entered = Arc::clone(&entered);
+            tokio::task::spawn_blocking(move || entered.wait())
+        };
+        timeout(Duration::from_secs(2), entered_task)
+            .await
+            .expect("close did not reach the post-revoke hold")
+            .unwrap();
+
+        let mut frames = session.frame_probe();
+        let gate = session.streams.write().await;
+        write_wire(&mut peer, &[(Command::SynAck, sid, Bytes::new())]).await;
+        assert_eq!(wait_probe(&mut frames).await, (Command::SynAck, sid, 0));
+        drop(gate);
+        // Reacquiring the write lock is ordered behind the SYNACK handler's
+        // read-lock lookup; the send to the one-shot waiter is synchronous
+        // after that lookup, so the wire-side race has now been resolved.
+        drop(session.streams.write().await);
+
+        let release_task = {
+            let release = Arc::clone(&release);
+            tokio::task::spawn_blocking(move || release.wait())
+        };
+        timeout(Duration::from_secs(2), release_task)
+            .await
+            .expect("release barrier stalled")
+            .unwrap();
+        timeout(Duration::from_secs(2), close_task)
+            .await
+            .expect("close task stalled")
+            .unwrap();
+        timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("local-close ACK termination stalled")
+            .unwrap()
+            .expect_err("a racing wire SYNACK must not override published local termination");
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    #[tokio::test]
+    async fn success_synack_after_session_close_publish_is_not_reported_as_established() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (_stream, synack) = session.open_stream().await.unwrap();
+        let sid = _stream.id();
+        let mut frames = session.frame_probe();
+
+        let stream_gate = session.streams.write().await;
+        write_wire(&mut peer, &[(Command::SynAck, sid, Bytes::new())]).await;
+        assert_eq!(wait_probe(&mut frames).await, (Command::SynAck, sid, 0));
+        yield_turns(2).await;
+
+        let close_gate = session.close_lock.lock().await;
+        let close_task = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.close().await })
+        };
+        for _ in 0..100 {
+            yield_turns(1).await;
+            if session.is_closed() {
+                break;
+            }
+        }
+        assert!(session.is_closed(), "close must publish cancellation first");
+
+        drop(stream_gate);
+        // The SYNACK handler's read-lock lookup is ordered before this write
+        // lock; its waiter send is synchronous after that lookup.
+        drop(session.streams.write().await);
+        timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("session-close ACK termination stalled")
+            .unwrap()
+            .expect_err("session cancellation must beat a late successful SYNACK");
+
+        drop(close_gate);
+        timeout(Duration::from_secs(2), close_task)
+            .await
+            .expect("close task stalled")
+            .unwrap()
+            .unwrap();
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    struct CloseGateProbe {
+        session: Arc<Session>,
+        state: AtomicUsize,
+    }
+
+    impl Wake for CloseGateProbe {
+        fn wake(self: Arc<Self>) {
+            let state = match self.session.close_publish_gate.try_lock() {
+                Ok(gate) => {
+                    drop(gate);
+                    1
+                }
+                Err(_) => 2,
+            };
+            self.state.store(state, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn synack_waker_runs_after_close_publish_gate_is_released() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let (_stream, mut synack) = session.open_stream().await.unwrap();
+        let probe = Arc::new(CloseGateProbe {
+            session: Arc::clone(&session),
+            state: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut synack).poll(&mut cx).is_pending());
+
+        write_wire(&mut peer, &[(Command::SynAck, _stream.id(), Bytes::new())]).await;
+        for _ in 0..100 {
+            yield_turns(1).await;
+            if probe.state.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            probe.state.load(Ordering::SeqCst),
+            1,
+            "SYNACK wake ran while the close-publish gate was still held"
+        );
+        synack.await.unwrap().unwrap();
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
+    }
+
+    struct SynackLockProbe {
+        stream: Arc<Stream>,
+        state: AtomicUsize,
+    }
+
+    impl Wake for SynackLockProbe {
+        fn wake(self: Arc<Self>) {
+            self.state.store(
+                if self.stream.synack_tx_is_unlocked_for_test() {
+                    1
+                } else {
+                    2
+                },
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn synack_waker_runs_after_sender_mutex_is_released() {
+        let (io, _peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let (stream, mut synack) = session.open_stream().await.unwrap();
+        let probe = Arc::new(SynackLockProbe {
+            stream: Arc::clone(&stream),
+            state: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut synack).poll(&mut cx).is_pending());
+        stream.notify_synack(Err(AnyTlsError::StreamClosed));
+        assert_eq!(
+            probe.state.load(Ordering::SeqCst),
+            1,
+            "SYNACK wake ran while synack_tx was still held"
+        );
+        synack.await.unwrap().unwrap_err();
     }
 
     #[tokio::test]
@@ -5207,6 +5563,17 @@ mod client_backpressure_tests {
             "a decoded valid PSH is demux-held even while stream lookup is blocked"
         );
         drop(receive_gate);
+        for _ in 0..100 {
+            yield_turns(1).await;
+            if session.client_demux_snapshot().0 == payload.len() {
+                break;
+            }
+        }
+        assert_eq!(
+            session.client_demux_snapshot(),
+            (payload.len(), 1, payload.len(), 1),
+            "successful handoff must transfer the charge exactly once"
+        );
 
         let _ = session.close().await;
         let _ = timeout(Duration::from_secs(2), recv).await;
@@ -5651,7 +6018,7 @@ mod client_backpressure_tests {
     }
 
     #[tokio::test]
-    async fn coalesced_pre_synack_pushes_stay_ordered_after_acceptance_wake() {
+    async fn coalesced_pre_synack_pushes_stay_ordered_before_real_ack() {
         let (io, mut peer) = duplex(1 << 16);
         let (reader, writer) = tokio::io::split(io);
         let session = Arc::new(Session::new_client(
@@ -5665,7 +6032,7 @@ mod client_backpressure_tests {
             let session = Arc::clone(&session);
             tokio::spawn(async move { session.recv_loop().await })
         };
-        let (stream, synack) = session.open_stream().await.unwrap();
+        let (stream, mut synack) = session.open_stream().await.unwrap();
         let sid = stream.id();
         write_wire(
             &mut peer,
@@ -5682,12 +6049,10 @@ mod client_backpressure_tests {
             matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
             "the second pre-SYNACK payload overtook the first"
         );
-        timeout(Duration::from_secs(2), synack)
-            .await
-            .expect("payload acceptance wake stalled")
-            .expect("SYNACK channel closed")
-            .expect("payload acceptance must prove stream establishment");
-
+        assert!(
+            synack.try_recv().is_err(),
+            "pre-SYNACK data must not synthesize establishment"
+        );
         let mut reader = stream.reader().lock().await;
         let mut first = [0u8; 5];
         reader.read_exact(&mut first).await.unwrap();
@@ -5697,6 +6062,11 @@ mod client_backpressure_tests {
         reader.read_exact(&mut second).await.unwrap();
         assert_eq!(&second, b"second");
         assert_eq!(wait_probe(&mut frames).await, (Command::SynAck, sid, 0));
+        timeout(Duration::from_secs(2), synack)
+            .await
+            .expect("real SYNACK stalled")
+            .expect("SYNACK channel closed")
+            .expect("real SYNACK must succeed");
         assert_eq!(session.client_demux_snapshot().0, 0);
         drop(reader);
         let _ = session.close().await;
@@ -5808,7 +6178,11 @@ mod client_backpressure_tests {
                 .expect("writer task panicked")
                 .is_err()
         );
-        let _ = timeout(Duration::from_secs(2), recv).await;
+        timeout(Duration::from_secs(2), recv)
+            .await
+            .expect("recv task must exit after writer fatal")
+            .expect("recv task panicked")
+            .expect_err("writer-fatal session close must end recv_loop with an error");
     }
 
     #[tokio::test]

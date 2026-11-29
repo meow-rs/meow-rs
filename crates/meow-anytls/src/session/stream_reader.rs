@@ -34,7 +34,6 @@ pub(crate) enum ClientDeliveryOutcome {
 struct ClientRecvSlotInner {
     cargo: ClientRecvCargo,
     completion: Option<ClientDeliveryOutcome>,
-    synack_pending: bool,
 }
 
 /// Event-synchronous client demux occupancy. Bytes/items enter at slot
@@ -138,16 +137,11 @@ impl ClientRecvSlot {
             inner: StdMutex::new(ClientRecvSlotInner {
                 cargo: ClientRecvCargo::Empty,
                 completion: None,
-                synack_pending: true,
             }),
             notify: Notify::new(),
             tx: StdMutex::new(None),
             meter,
         }
-    }
-
-    pub(crate) fn note_synack_resolved(&self) {
-        self.inner.lock().unwrap().synack_pending = false;
     }
 
     fn bind_sender(&self, tx: &mpsc::UnboundedSender<ClientRxMark>) {
@@ -157,32 +151,22 @@ impl ClientRecvSlot {
     /// Move a decoded payload into the slot and publish its data mark in
     /// the same synchronous section. The returned guard owns revocation if
     /// the producer future is cancelled before observing the outcome.
-    #[cfg(test)]
     pub(crate) fn offer_and_mark(
         self: &Arc<Self>,
         bytes: Bytes,
         tx: &mpsc::UnboundedSender<ClientRxMark>,
     ) -> Option<ClientDeliveryGuard> {
-        self.offer_and_mark_inner(bytes, tx, true).0
-    }
-
-    pub(crate) fn offer_and_mark_with_state(
-        self: &Arc<Self>,
-        bytes: Bytes,
-        tx: &mpsc::UnboundedSender<ClientRxMark>,
-    ) -> (Option<ClientDeliveryGuard>, bool) {
         self.offer_and_mark_inner(bytes, tx, true)
     }
 
     /// Offer a payload whose decode-side occupancy charge is already held
-    /// Offer a payload whose decode-side occupancy charge is already held
     /// by the caller. On success the slot owns terminal removal; on failure
     /// the caller's charge drops and removes it.
-    pub(crate) fn offer_and_mark_charged_with_state(
+    pub(crate) fn offer_and_mark_charged(
         self: &Arc<Self>,
         bytes: Bytes,
         tx: &mpsc::UnboundedSender<ClientRxMark>,
-    ) -> (Option<ClientDeliveryGuard>, bool) {
+    ) -> Option<ClientDeliveryGuard> {
         self.offer_and_mark_inner(bytes, tx, false)
     }
 
@@ -191,11 +175,10 @@ impl ClientRecvSlot {
         bytes: Bytes,
         tx: &mpsc::UnboundedSender<ClientRxMark>,
         charge_here: bool,
-    ) -> (Option<ClientDeliveryGuard>, bool) {
+    ) -> Option<ClientDeliveryGuard> {
         let mut inner = self.inner.lock().unwrap();
-        let synack_pending = inner.synack_pending;
         if !matches!(&inner.cargo, ClientRecvCargo::Empty) {
-            return (None, synack_pending);
+            return None;
         }
         inner.completion = None;
         let len = bytes.len();
@@ -211,16 +194,13 @@ impl ClientRecvSlot {
             }
             drop(inner);
             self.notify.notify_waiters();
-            return (None, synack_pending);
+            return None;
         }
         drop(inner);
-        (
-            Some(ClientDeliveryGuard {
-                slot: Arc::clone(self),
-                armed: true,
-            }),
-            synack_pending,
-        )
+        Some(ClientDeliveryGuard {
+            slot: Arc::clone(self),
+            armed: true,
+        })
     }
 
     /// Promote an offered payload after its data mark is consumed. The
