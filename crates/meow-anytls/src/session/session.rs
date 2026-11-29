@@ -772,11 +772,18 @@ impl Session {
                 break;
             }
 
-            // Keep enough spare capacity to fit at least a full TLS record
-            // without triggering a per-frame grow-and-copy when `decode`
-            // reserves a max-sized frame.
-            if buffer.capacity() - buffer.len() < 16 * 1024 {
-                buffer.reserve(RECV_BUF_CHUNK);
+            // Codec-aware reserve: size the reserve to what the incomplete
+            // frame actually needs instead of unconditionally charging a
+            // whole new frame — see `pre_read_reserve_additional`.
+            let spare = buffer.capacity() - buffer.len();
+            let frame_data_len = if buffer.len() >= HEADER_OVERHEAD_SIZE {
+                Some(u16::from_be_bytes([buffer[5], buffer[6]]) as usize)
+            } else {
+                None
+            };
+            let additional = pre_read_reserve_additional(buffer.len(), spare, frame_data_len);
+            if additional > 0 {
+                buffer.reserve(additional);
             }
 
             // Race the read against session closure: a writer-side fatal
@@ -2727,6 +2734,47 @@ fn fire_owner_ends(ends: Vec<(OwnerEndCallback, OwnerEnd)>) {
     }
 }
 
+/// Spare capacity the recv loop must guarantee before the next read,
+/// expressed as the `additional` argument for `BytesMut::reserve` — or 0
+/// when the current spare already suffices.
+///
+/// The decode loop drains every complete frame after each read, so the
+/// reassembly buffer only ever holds bytes of the first incomplete frame.
+/// Once its header is complete, the exact number of missing bytes is known
+/// and there is nothing to gain by reserving beyond them: bytes are read
+/// back one TLS record at a time regardless, and an oversized reserve
+/// forces `BytesMut` to grow or abandon the backing while it is still full
+/// of partial-frame bytes — a copy whose volume scales with how much of
+/// the frame has already arrived. Sizing the reserve to exactly the
+/// frame's missing bytes instead defers the backing transition until the
+/// frame completes and `len` collapses, so the copy cost collapses with
+/// it. While the header itself is incomplete the frame size is unknown,
+/// but `len` is at most 6 there — backing transitions copy almost nothing
+/// — so reserve a whole max-frame chunk up front, which also keeps reads
+/// from fragmenting below one TLS record.
+pub(crate) fn pre_read_reserve_additional(
+    len: usize,
+    spare: usize,
+    frame_data_len: Option<usize>,
+) -> usize {
+    /// One TLS record of plaintext — the most a single read can deliver.
+    const TLS_RECORD: usize = 16 * 1024;
+    const MAX_FRAME_WIRE: usize = 64 * 1024 + HEADER_OVERHEAD_SIZE;
+    match frame_data_len {
+        Some(data_len) => {
+            let missing = (HEADER_OVERHEAD_SIZE + data_len).saturating_sub(len);
+            if spare < missing { missing } else { 0 }
+        }
+        None => {
+            if spare < TLS_RECORD {
+                MAX_FRAME_WIRE
+            } else {
+                0
+            }
+        }
+    }
+}
+
 /// A queued frame mid-drain. The budget permit rides inside so it is
 /// held through the physical write.
 enum WireFrame {
@@ -4622,5 +4670,157 @@ mod server_protocol_tests {
 
         drop(peer);
         task.await.unwrap();
+    }
+
+    #[test]
+    fn pre_read_reserve_defers_to_frame_tail() {
+        // Header incomplete: frame size unknown — charge a full max-frame
+        // chunk when spare can't hold one TLS record, nothing otherwise.
+        assert_eq!(
+            pre_read_reserve_additional(0, 16 * 1024 - 1, None),
+            64 * 1024 + HEADER_OVERHEAD_SIZE
+        );
+        assert_eq!(pre_read_reserve_additional(6, 16 * 1024, None), 0);
+
+        // Header complete, frame nearly done: spare already covers the
+        // missing tail — no reserve even though spare is far below one
+        // TLS record. This is the deferral the whole mechanism exists for:
+        // the frame completes, len collapses, and the backing transition
+        // happens at near-zero copy cost instead of copying the partial.
+        assert_eq!(pre_read_reserve_additional(65536, 6, Some(65535)), 0);
+        assert_eq!(pre_read_reserve_additional(65536, 7, Some(65535)), 0);
+        // One byte short of the tail: reserve exactly the missing count.
+        assert_eq!(pre_read_reserve_additional(65536, 5, Some(65535)), 6);
+
+        // Young frame, backing too small for it: exact missing bytes, not
+        // a byte more — len is still small, so the transition is cheap.
+        assert_eq!(
+            pre_read_reserve_additional(100, 20_000, Some(65535)),
+            HEADER_OVERHEAD_SIZE + 65535 - 100
+        );
+        // Young frame, backing already fits it: nothing to do.
+        assert_eq!(pre_read_reserve_additional(100, 65_500, Some(65535)), 0);
+
+        // Boundary: spare == missing is sufficient (strict less-than).
+        // len 7 + data_len 100 → missing is exactly 100.
+        assert_eq!(pre_read_reserve_additional(7, 100, Some(100)), 0);
+        assert_eq!(pre_read_reserve_additional(7, 99, Some(100)), 100);
+
+        // Defensive: len covering the whole frame can't persist past the
+        // decode drain, but must never panic or reserve.
+        assert_eq!(pre_read_reserve_additional(8, 0, Some(0)), 0);
+        assert_eq!(pre_read_reserve_additional(20, 0, Some(10)), 0);
+    }
+
+    /// Encode frames to their wire image so the feed can fragment the byte
+    /// stream at positions that ignore frame boundaries entirely.
+    fn wire_bytes(frames: &[Frame]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for frame in frames {
+            out.push(u8::from(frame.cmd));
+            out.extend_from_slice(&frame.stream_id.to_be_bytes());
+            out.extend_from_slice(&(frame.data.len() as u16).to_be_bytes());
+            out.extend_from_slice(&frame.data);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn fragmented_feed_reassembles_frames_byte_exact() {
+        let (io, mut peer) = duplex(1 << 16);
+        let padding = test_padding();
+        let (_session, mut accept, task) = spawn_server(io);
+
+        write_frame(
+            &mut peer,
+            &settings_frame(&[("v", "1"), ("padding-md5", padding.md5())]),
+        )
+        .await;
+        write_frame(&mut peer, &Frame::control(Command::Syn, 3)).await;
+        let stream = time::timeout(Duration::from_secs(2), accept.recv())
+            .await
+            .expect("stream accept stalled")
+            .expect("accept channel closed");
+
+        // Two payloads with distinct content: a max-sized one and an odd
+        // sized one, pushed back to back so one write can straddle the
+        // frame boundary.
+        let payload_a: Vec<u8> = (0..MAX_FRAME_PAYLOAD).map(|i| (i % 251) as u8).collect();
+        let payload_b: Vec<u8> = (0..40_001).map(|i| (i % 239) as u8).collect();
+        let wire = wire_bytes(&[
+            Frame::data(3, Bytes::copy_from_slice(&payload_a)),
+            Frame::data(3, Bytes::copy_from_slice(&payload_b)),
+        ]);
+
+        // Fragment the wire image with an irregular chunk-size cycle that
+        // hits single-byte writes, header-splitting writes, record-scale
+        // writes and boundary-straddling writes.
+        let chunk_cycle = [1usize, 2, 3, 5, 7, 16384, 6, 997, 65536, 11, 4, 4096];
+        let mut pos = 0usize;
+        let mut step = 0usize;
+        while pos < wire.len() {
+            let n = chunk_cycle[step % chunk_cycle.len()].min(wire.len() - pos);
+            time::timeout(Duration::from_secs(5), peer.write_all(&wire[pos..pos + n]))
+                .await
+                .expect("feed stalled")
+                .unwrap();
+            pos += n;
+            step += 1;
+        }
+
+        let mut io_stream = StreamIo(stream);
+        let mut got_a = vec![0u8; payload_a.len()];
+        let mut got_b = vec![0u8; payload_b.len()];
+        time::timeout(Duration::from_secs(10), io_stream.read_exact(&mut got_a))
+            .await
+            .expect("payload a read stalled")
+            .expect("payload a read failed");
+        time::timeout(Duration::from_secs(10), io_stream.read_exact(&mut got_b))
+            .await
+            .expect("payload b read stalled")
+            .expect("payload b read failed");
+        assert_eq!(
+            got_a, payload_a,
+            "first frame payload must survive reassembly byte-exact"
+        );
+        assert_eq!(
+            got_b, payload_b,
+            "second frame payload must survive reassembly byte-exact"
+        );
+
+        drop(peer);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_frame_then_peer_eof_shuts_down_cleanly() {
+        let (io, mut peer) = duplex(1 << 16);
+        let padding = test_padding();
+        let (_session, mut accept, task) = spawn_server(io);
+
+        write_frame(
+            &mut peer,
+            &settings_frame(&[("v", "1"), ("padding-md5", padding.md5())]),
+        )
+        .await;
+        write_frame(&mut peer, &Frame::control(Command::Syn, 5)).await;
+        let _stream = time::timeout(Duration::from_secs(2), accept.recv())
+            .await
+            .expect("stream accept stalled")
+            .expect("accept channel closed");
+
+        // A header promising 1,000 payload bytes, then only 100 — the
+        // partial frame sits in the reassembly buffer when the peer
+        // vanishes. EOF mid-frame must end the loop, not hang it.
+        peer.write_u8(u8::from(Command::Push)).await.unwrap();
+        peer.write_u32(5).await.unwrap();
+        peer.write_u16(1000).await.unwrap();
+        peer.write_all(&[0xAB; 100]).await.unwrap();
+        drop(peer);
+
+        time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("recv loop must end on mid-frame EOF")
+            .unwrap();
     }
 }
