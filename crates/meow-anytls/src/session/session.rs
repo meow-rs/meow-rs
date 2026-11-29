@@ -5,13 +5,14 @@ use crate::protocol::{Command, Frame, FrameCodec, HEADER_OVERHEAD_SIZE};
 use crate::session::Stream;
 use crate::session::stream::{LocalFinCommitToken, OwnerEnd, OwnerEndCallback};
 use crate::session::stream_reader::{
-    ClientDemuxCharge, ClientDemuxMeter, ClientRecvSlot, ClientRxMark, client_receive_channel,
+    CLIENT_RECV_WINDOW_FRAMES, ClientDeliveryGuard, ClientDemuxCharge, ClientDemuxMeter,
+    ClientRecvSlot, ClientRxMark, client_receive_channel,
 };
 use crate::session::writer::{ControlTicket, StreamWriter, WriteRequest};
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
 use md5;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, mpsc, oneshot};
@@ -811,6 +812,7 @@ impl Session {
         );
         let mut codec = FrameCodec;
         let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
+        let mut client_deliveries = VecDeque::new();
         let mut iteration = 0u64;
         let mut total_bytes_in: usize = 0;
 
@@ -835,6 +837,9 @@ impl Session {
                 );
                 break;
             }
+
+            self.wait_client_delivery_window(&mut client_deliveries)
+                .await?;
 
             // Codec-aware reserve: size the reserve to what the incomplete
             // frame actually needs instead of unconditionally charging a
@@ -864,6 +869,9 @@ impl Session {
                         "[Session] recv_loop: Session closed while read pending (iteration {})",
                         iteration
                     );
+                    if !client_deliveries.is_empty() {
+                        return Err(AnyTlsError::SessionClosed);
+                    }
                     break;
                 }
                 Some(Err(e)) => {
@@ -874,6 +882,7 @@ impl Session {
                         || e.kind() == std::io::ErrorKind::UnexpectedEof;
 
                     if is_close_notify_error {
+                        self.drain_client_deliveries(&mut client_deliveries).await?;
                         // This is a normal connection close without TLS close_notify
                         // Many clients (especially HTTP clients) do this
                         tracing::debug!(
@@ -884,7 +893,9 @@ impl Session {
                         let _ = self.close().await;
                         break;
                     } else {
-                        // This is a real error
+                        self.drain_client_deliveries(&mut client_deliveries).await?;
+                        // This is a real error, ordered behind every payload
+                        // already decoded from the transport.
                         let err = self.handle_io_error("recv_loop_read", e).await;
                         return Err(err);
                     }
@@ -892,6 +903,7 @@ impl Session {
             };
 
             if n == 0 {
+                self.drain_client_deliveries(&mut client_deliveries).await?;
                 // Connection closed
                 tracing::debug!(
                     session_id = session_id,
@@ -915,9 +927,19 @@ impl Session {
             // Decode frames — `handle_frame` traces each frame's
             // cmd/stream_id/len, so no per-frame trace here.
             let mut frame_count = 0u32;
-            while let Some(frame) = codec.decode(&mut buffer)? {
+            loop {
+                self.wait_client_delivery_window(&mut client_deliveries)
+                    .await?;
+                let Some(frame) = codec.decode(&mut buffer)? else {
+                    break;
+                };
                 frame_count += 1;
-                self.handle_frame(frame).await?;
+                if frame.cmd != Command::Push {
+                    self.drain_client_deliveries(&mut client_deliveries).await?;
+                }
+                if let Some(delivery) = self.handle_frame(frame).await? {
+                    client_deliveries.push_back(delivery);
+                }
             }
             if frame_count == 0 && n > 0 {
                 tracing::trace!(
@@ -1032,15 +1054,14 @@ impl Session {
         Ok(())
     }
 
-    /// Client strict rendezvous: one decoded non-empty PSH occupies its
-    /// stream slot until the reader's final byte commit or a synchronous
-    /// revocation. While this waits, recv_loop neither reads TLS nor
-    /// decodes an already coalesced successor frame.
+    /// Client two-frame rendezvous: decoded PSH frames enter their stream
+    /// queue immediately; `recv_loop` admits at most two unresolved frames
+    /// per session and waits for the oldest before another decode/read.
     ///
     /// A pre-SYNACK payload is data, not proof that a real ACK arrived.
     /// Bare-open callers waiting for establishment must keep consuming any
     /// frames ahead of that ACK; v1 peers may never send one at all.
-    async fn handle_client_push(&self, frame: Frame) -> Result<()> {
+    async fn handle_client_push(&self, frame: Frame) -> Result<Option<ClientDeliveryGuard>> {
         let session_id = self.id();
         let stream_id = frame.stream_id;
         let len = frame.data.len();
@@ -1052,7 +1073,7 @@ impl Session {
                     stream_id,
                     receive_map.keys().collect::<Vec<_>>()
                 );
-                return Ok(());
+                return Ok(None);
             };
             let StreamRxKind::Client { tx, slot } = &rx.kind else {
                 tracing::error!(
@@ -1060,7 +1081,7 @@ impl Session {
                     "[Session] client receive-entry kind mismatch for stream {}",
                     stream_id
                 );
-                return Ok(());
+                return Ok(None);
             };
             slot.offer_and_mark(frame.data, tx)
         } else {
@@ -1077,7 +1098,7 @@ impl Session {
                     stream_id,
                     receive_map.keys().collect::<Vec<_>>()
                 );
-                return Ok(());
+                return Ok(None);
             };
             let StreamRxKind::Client { tx, slot } = &rx.kind else {
                 tracing::error!(
@@ -1085,7 +1106,7 @@ impl Session {
                     "[Session] client receive-entry kind mismatch for stream {}",
                     stream_id
                 );
-                return Ok(());
+                return Ok(None);
             };
             let out = slot.offer_and_mark_charged(frame.data, tx);
             if out.is_some() {
@@ -1094,46 +1115,70 @@ impl Session {
             out
         };
 
-        let Some(mut delivery) = delivery else {
+        if delivery.is_none() {
             tracing::trace!(
                 session_id = session_id,
                 stream_id,
                 bytes = len,
                 "[Session] client PSH discarded before delivery"
             );
+        }
+        Ok(delivery)
+    }
+
+    /// Wait for the oldest outstanding client delivery whenever the
+    /// two-frame session window is full. Guards stay in wire order even
+    /// across bare streams, preserving strict session frame ordering.
+    async fn wait_client_delivery_window(
+        &self,
+        deliveries: &mut VecDeque<ClientDeliveryGuard>,
+    ) -> Result<()> {
+        while deliveries.len() >= CLIENT_RECV_WINDOW_FRAMES {
+            self.wait_oldest_client_delivery(deliveries).await?;
+        }
+        Ok(())
+    }
+
+    /// Non-PSH frames and transport EOF are ordered behind every payload
+    /// already admitted from the wire, even though one PSH lookahead is
+    /// allowed. Drain the window completely before handling either.
+    async fn drain_client_deliveries(
+        &self,
+        deliveries: &mut VecDeque<ClientDeliveryGuard>,
+    ) -> Result<()> {
+        while !deliveries.is_empty() {
+            self.wait_oldest_client_delivery(deliveries).await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_oldest_client_delivery(
+        &self,
+        deliveries: &mut VecDeque<ClientDeliveryGuard>,
+    ) -> Result<()> {
+        let Some(mut delivery) = deliveries.pop_front() else {
             return Ok(());
         };
-
         let wait_closed = self.wait_closed();
         tokio::pin!(wait_closed);
         let outcome = tokio::select! {
             _ = &mut wait_closed => None,
             outcome = delivery.wait() => Some(outcome),
         };
-        if let Some(outcome) = outcome {
-            delivery.disarm();
-            tracing::trace!(
-                session_id = session_id,
-                stream_id,
-                bytes = len,
-                ?outcome,
-                "[Session] client PSH delivery settled"
-            );
-            if self.is_closed() {
-                return Err(AnyTlsError::SessionClosed);
-            }
-            return Ok(());
+        let Some(outcome) = outcome else {
+            drop(delivery);
+            return Err(AnyTlsError::SessionClosed);
+        };
+        delivery.disarm();
+        tracing::trace!(?outcome, "[Session] client delivery window advanced");
+        if self.is_closed() {
+            return Err(AnyTlsError::SessionClosed);
         }
-
-        // Session close won the race. Dropping the armed guard retires the
-        // still-undelivered tail before recv_loop exits; buffered successor
-        // frames are intentionally left undecoded.
-        drop(delivery);
-        Err(AnyTlsError::SessionClosed)
+        Ok(())
     }
 
     /// Handle an incoming frame from connection
-    async fn handle_frame(&self, frame: Frame) -> Result<()> {
+    async fn handle_frame(&self, frame: Frame) -> Result<Option<ClientDeliveryGuard>> {
         let session_id = self.id();
         #[cfg(test)]
         if let Some(tx) = self.frame_probe.lock().unwrap().as_ref() {
@@ -1153,13 +1198,12 @@ impl Session {
                 // it would both bypass the byte budget (0 bytes) and
                 // surface a spurious 0-length read == EOF downstream.
                 if frame.data.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if self.is_client {
-                    self.handle_client_push(frame).await?;
-                } else {
-                    self.handle_server_push(frame).await?;
+                    return self.handle_client_push(frame).await;
                 }
+                self.handle_server_push(frame).await?;
             }
             Command::Syn => {
                 // Stream open (server side)
@@ -1231,7 +1275,7 @@ impl Session {
                         let mut streams = self.streams.write().await;
                         let mut receive_map = self.stream_receive_tx.write().await;
                         if self.is_closed() {
-                            return Ok(());
+                            return Ok(None);
                         }
                         // A duplicate SID on a LIVE stream is ignored
                         // upstream (`streams.LoadOrStore` keeps the
@@ -1243,7 +1287,7 @@ impl Session {
                                 "[Session] duplicate SYN for live stream {} — ignored",
                                 stream_id
                             );
-                            return Ok(());
+                            return Ok(None);
                         }
                         // Stream-count bound: a SYN flood must not grow
                         // the maps without limit. Refuse ONLY this stream
@@ -1262,7 +1306,7 @@ impl Session {
                             );
                             self.write_control_frame(Frame::control(Command::Fin, stream_id))
                                 .await?;
-                            return Ok(());
+                            return Ok(None);
                         }
                         receive_map.insert(
                             stream_id,
@@ -1515,7 +1559,7 @@ impl Session {
                 // no `v`/client info and upstream leaves `hasSettings`
                 // unset for it, so it must not unlock SYN.
                 if self.is_client || frame.data.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 {
                     self.client_settings_received
@@ -1623,7 +1667,7 @@ impl Session {
                 // EMPTY alert is ignored upstream (the handler only acts
                 // on a non-empty payload), so it cannot kill the session.
                 if frame.data.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let alert_msg = String::from_utf8_lossy(&frame.data).to_string();
                 tracing::error!("[Session] Received Alert frame (fatal): {}", alert_msg);
@@ -1675,7 +1719,7 @@ impl Session {
                 // scheme already spent them, so discard without a log.
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Evict a specific `Stream` generation from both maps (two-lock order
@@ -3397,11 +3441,14 @@ mod tests {
                     reader.read_exact(&mut buf).await.unwrap();
                     buf
                 });
-                session
+                let mut delivery = session
                     .handle_frame(Frame::data(stream_id, Bytes::from_static(b"data")))
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .expect("live client PSH must be admitted");
                 assert_eq!(&reading.await.unwrap(), b"data");
+                delivery.wait().await;
+                delivery.disarm();
             }
             session
                 .handle_frame(Frame::control(Command::Fin, stream_id))
@@ -5036,7 +5083,7 @@ mod client_backpressure_tests {
     use bytes::BytesMut;
     use std::io;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll, Wake, Waker};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
     use tokio::time::{Duration, timeout};
@@ -5114,6 +5161,27 @@ mod client_backpressure_tests {
                 }
             }
             out
+        }
+    }
+
+    struct FailingReader<R> {
+        inner: R,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for FailingReader<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "injected reset",
+                )));
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
         }
     }
 
@@ -5608,11 +5676,8 @@ mod client_backpressure_tests {
         for (i, b) in payload.iter_mut().enumerate() {
             *b = (i % 251) as u8;
         }
-        write_wire(
-            &mut peer,
-            &[(Command::Push, sid, Bytes::from(payload.clone()))],
-        )
-        .await;
+        let payload = Bytes::from(payload);
+        write_wire(&mut peer, &[(Command::Push, sid, payload.clone())]).await;
         let first_read = timeout(Duration::from_secs(2), data_rx.recv())
             .await
             .expect("max frame TLS read stalled")
@@ -5622,10 +5687,31 @@ mod client_backpressure_tests {
             wait_probe(&mut frames).await,
             (Command::Push, sid, MAX_FRAME_PAYLOAD)
         );
+        write_wire(
+            &mut peer,
+            &[
+                (Command::Push, sid, payload.clone()),
+                (Command::Push, sid, payload.clone()),
+                (Command::Push, sid, payload.clone()),
+                (Command::Push, sid, payload.clone()),
+            ],
+        )
+        .await;
+        for _ in 0..3 {
+            assert_eq!(
+                wait_probe(&mut frames).await,
+                (Command::Push, sid, MAX_FRAME_PAYLOAD)
+            );
+        }
+        yield_turns(10).await;
+        assert!(
+            matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "the fifth max frame overtook the four-frame window"
+        );
         let stable_polls = polls.load(Ordering::SeqCst);
         assert_eq!(
             session.client_demux_snapshot(),
-            (MAX_FRAME_PAYLOAD, 1, MAX_FRAME_PAYLOAD, 1)
+            (4 * MAX_FRAME_PAYLOAD, 4, 4 * MAX_FRAME_PAYLOAD, 4)
         );
 
         let mut reader = stream.reader().lock().await;
@@ -5635,8 +5721,6 @@ mod client_backpressure_tests {
         let mut first = vec![0u8; 32 * 1024];
         reader.read_exact(&mut first).await.unwrap();
         gathered.extend_from_slice(&first);
-        // Eight one-byte reads plus another short read are all partial
-        // commits; none may release the rendezvous producer.
         for _ in 0..8 {
             let mut one = [0u8; 1];
             reader.read_exact(&mut one).await.unwrap();
@@ -5649,36 +5733,38 @@ mod client_backpressure_tests {
         assert_eq!(
             polls.load(Ordering::SeqCst),
             stable_polls,
-            "partial reads must not release the producer into another TLS read"
+            "partial reads must not reopen a full four-frame window"
         );
         assert!(
             matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
-            "no successor may be dispatched before the final byte"
+            "the fifth frame must stay undecoded before the oldest final byte"
         );
         assert_eq!(
             session.client_demux_snapshot(),
-            (MAX_FRAME_PAYLOAD, 1, MAX_FRAME_PAYLOAD, 1)
+            (4 * MAX_FRAME_PAYLOAD, 4, 4 * MAX_FRAME_PAYLOAD, 4)
         );
 
         let remaining = MAX_FRAME_PAYLOAD - gathered.len();
         let mut tail = vec![0u8; remaining];
         reader.read_exact(&mut tail).await.unwrap();
         gathered.extend_from_slice(&tail);
-        assert_eq!(gathered, payload);
-        drop(reader);
-
-        let mut saw_next_poll = false;
-        for _ in 0..100 {
-            yield_turns(1).await;
-            if polls.load(Ordering::SeqCst) > stable_polls {
-                saw_next_poll = true;
-                break;
-            }
-        }
-        assert!(
-            saw_next_poll,
-            "final-byte commit must release recv_loop into its next TLS read"
+        assert_eq!(gathered, payload.as_ref());
+        assert_eq!(
+            wait_probe(&mut frames).await,
+            (Command::Push, sid, MAX_FRAME_PAYLOAD),
+            "oldest final-byte commit must admit exactly one replacement frame"
         );
+        assert_eq!(
+            session.client_demux_snapshot(),
+            (4 * MAX_FRAME_PAYLOAD, 4, 4 * MAX_FRAME_PAYLOAD, 4)
+        );
+
+        for _ in 0..4 {
+            let mut got = vec![0u8; MAX_FRAME_PAYLOAD];
+            reader.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, payload.as_ref());
+        }
+        drop(reader);
         assert_eq!(session.client_demux_snapshot().0, 0);
         let _ = session.close().await;
         let _ = timeout(Duration::from_secs(2), recv).await;
@@ -5838,10 +5924,15 @@ mod client_backpressure_tests {
             let sid = stream.id();
             write_wire(
                 &mut peer,
-                &[(Command::Push, sid, Bytes::from_static(b"terminal"))],
+                &[
+                    (Command::Push, sid, Bytes::from_static(b"terminal")),
+                    (Command::Push, sid, Bytes::from_static(b"lookahead")),
+                ],
             )
             .await;
             assert_eq!(wait_probe(&mut frames).await.0, Command::Push);
+            assert_eq!(wait_probe(&mut frames).await.0, Command::Push);
+            assert_eq!(session.client_demux_snapshot(), (17, 2, 17, 2));
             yield_turns(5).await;
 
             if cancel {
@@ -5866,7 +5957,7 @@ mod client_backpressure_tests {
                     .expect("revoked reader wake stalled")
                     .unwrap(),
                 0,
-                "close/cancel must synchronously retire the undelivered payload"
+                "close/cancel must synchronously retire both undelivered payloads"
             );
             drop(reader);
             if cancel {
@@ -5894,8 +5985,8 @@ mod client_backpressure_tests {
         let stream = open_established_client_stream(&session, &mut peer).await;
         let sid = stream.id();
         // Unknown SID, empty live PSH, then a live payload and a second
-        // payload coalesced behind it. Only the live nonempty payload may
-        // serialize the stream.
+        // payload coalesced behind it. Unknown and empty frames do not occupy
+        // either window credit; both live nonempty frames do.
         write_wire(
             &mut peer,
             &[
@@ -5909,12 +6000,8 @@ mod client_backpressure_tests {
         assert_eq!(wait_probe(&mut frames).await, (Command::Push, 999, 7));
         assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 0));
         assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 4));
-        yield_turns(10).await;
-        assert!(
-            matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
-            "the coalesced second live payload overtook the first"
-        );
-        assert_eq!(session.client_demux_snapshot(), (4, 1, 4, 1));
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 6));
+        assert_eq!(session.client_demux_snapshot(), (10, 2, 10, 2));
 
         {
             let mut reader = stream.reader().lock().await;
@@ -5922,8 +6009,7 @@ mod client_backpressure_tests {
             reader.read_exact(&mut first).await.unwrap();
             assert_eq!(&first, b"live");
         }
-        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 6));
-        assert_eq!(session.client_demux_snapshot(), (6, 1, 6, 1));
+        assert_eq!(session.client_demux_snapshot(), (6, 1, 10, 2));
 
         // Local close retires the stream before the second payload is read;
         // its late bytes are dropped without a stale-SID leak.
@@ -6044,20 +6130,20 @@ mod client_backpressure_tests {
         )
         .await;
         assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 5));
-        yield_turns(10).await;
-        assert!(
-            matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
-            "the second pre-SYNACK payload overtook the first"
-        );
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 6));
         assert!(
             synack.try_recv().is_err(),
             "pre-SYNACK data must not synthesize establishment"
         );
+        assert_eq!(session.client_demux_snapshot(), (11, 2, 11, 2));
         let mut reader = stream.reader().lock().await;
         let mut first = [0u8; 5];
         reader.read_exact(&mut first).await.unwrap();
         assert_eq!(&first, b"first");
-        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 6));
+        assert!(
+            synack.try_recv().is_err(),
+            "the second payload still precedes the real ACK"
+        );
         let mut second = [0u8; 6];
         reader.read_exact(&mut second).await.unwrap();
         assert_eq!(&second, b"second");
@@ -6112,6 +6198,129 @@ mod client_backpressure_tests {
         );
         drop(reader);
         let _ = session.close().await;
+    }
+
+    #[tokio::test]
+    async fn transport_reset_stays_behind_decoded_payload() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let fail = Arc::new(AtomicBool::new(false));
+        let failing = FailingReader {
+            inner: reader,
+            fail: Arc::clone(&fail),
+        };
+        let session = Arc::new(Session::new_client(
+            failing,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let stream = open_established_client_stream(&session, &mut peer).await;
+        let sid = stream.id();
+        let payload = Bytes::from_static(b"payload-before-reset");
+        write_wire(&mut peer, &[(Command::Push, sid, payload.clone())]).await;
+        for _ in 0..100 {
+            yield_turns(1).await;
+            if session.client_demux_snapshot().0 == payload.len() {
+                break;
+            }
+        }
+        assert_eq!(session.client_demux_snapshot().0, payload.len());
+        fail.store(true, Ordering::SeqCst);
+        drop(peer);
+        yield_turns(10).await;
+        assert!(
+            !session.is_closed(),
+            "reset must not truncate the already decoded payload"
+        );
+
+        let mut reader = stream.reader().lock().await;
+        let mut got = vec![0u8; payload.len()];
+        timeout(Duration::from_secs(2), reader.read_exact(&mut got))
+            .await
+            .expect("payload read after reset stalled")
+            .unwrap();
+        assert_eq!(got, payload.as_ref());
+        timeout(Duration::from_secs(2), session.wait_closed())
+            .await
+            .expect("injected reset did not close the session after delivery");
+        let mut eof = [0u8; 1];
+        assert_eq!(
+            timeout(Duration::from_secs(2), reader.read(&mut eof))
+                .await
+                .expect("EOF after reset delivery stalled")
+                .unwrap(),
+            0
+        );
+        drop(reader);
+        let err = timeout(Duration::from_secs(2), recv)
+            .await
+            .expect("recv task stalled after reset")
+            .expect("recv task panicked")
+            .expect_err("reset must remain the recv_loop error after ordered delivery");
+        assert!(err.to_string().contains("injected reset"));
+    }
+
+    #[tokio::test]
+    async fn four_frame_window_admits_lookahead_and_blocks_overflow() {
+        let (io, mut peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let mut frames = session.frame_probe();
+        let recv = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.recv_loop().await })
+        };
+        let stream = open_established_client_stream(&session, &mut peer).await;
+        let sid = stream.id();
+        write_wire(
+            &mut peer,
+            &[
+                (Command::Push, sid, Bytes::from_static(b"1")),
+                (Command::Push, sid, Bytes::from_static(b"22")),
+                (Command::Push, sid, Bytes::from_static(b"333")),
+                (Command::Push, sid, Bytes::from_static(b"4444")),
+                (Command::Push, sid, Bytes::from_static(b"55555")),
+            ],
+        )
+        .await;
+        for len in [1, 2, 3, 4] {
+            assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, len));
+        }
+        yield_turns(10).await;
+        assert!(
+            matches!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "the fifth decoded frame exceeded the four-item session window"
+        );
+        assert_eq!(session.client_demux_snapshot(), (10, 4, 10, 4));
+
+        let mut reader = stream.reader().lock().await;
+        let mut first = [0u8; 1];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"1");
+        assert_eq!(wait_probe(&mut frames).await, (Command::Push, sid, 5));
+        let mut rest = [0u8; 14];
+        reader.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"22333444455555");
+        for _ in 0..100 {
+            yield_turns(1).await;
+            if session.client_demux_snapshot().0 == 0 {
+                break;
+            }
+        }
+        assert_eq!(session.client_demux_snapshot().0, 0);
+        drop(reader);
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), recv).await;
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@
 
 use crate::session::session::PendingBytes;
 use bytes::Bytes;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Notify, mpsc};
@@ -17,12 +18,14 @@ pub(crate) enum ClientRxMark {
     End,
 }
 
+pub(crate) const CLIENT_RECV_WINDOW_FRAMES: usize = 4;
+
 #[derive(Debug)]
-enum ClientRecvCargo {
-    Empty,
-    Offered(Bytes),
-    Reading(Bytes, usize),
-    Retired,
+struct ClientRecvItem {
+    seq: u64,
+    bytes: Bytes,
+    offset: usize,
+    reading: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,8 +35,10 @@ pub(crate) enum ClientDeliveryOutcome {
 }
 
 struct ClientRecvSlotInner {
-    cargo: ClientRecvCargo,
-    completion: Option<ClientDeliveryOutcome>,
+    queue: VecDeque<ClientRecvItem>,
+    next_seq: u64,
+    completed_through: u64,
+    retired: bool,
 }
 
 /// Event-synchronous client demux occupancy. Bytes/items enter at slot
@@ -60,8 +65,8 @@ impl ClientDemuxMeter {
         use std::sync::atomic::Ordering::Relaxed;
         if bytes != 0 {
             self.current_bytes.fetch_sub(bytes, Relaxed);
-            self.current_items.fetch_sub(1, Relaxed);
         }
+        self.current_items.fetch_sub(1, Relaxed);
     }
 
     pub(crate) fn snapshot(&self) -> (usize, usize, usize, usize) {
@@ -107,9 +112,9 @@ impl Drop for ClientDemuxCharge<'_> {
     }
 }
 
-/// One client stream's revocable receive slot. The producer owns delivery
-/// exclusion (it waits for every accepted frame before decoding the next);
-/// the slot itself only has to make close/revoke races synchronous.
+/// One client stream's revocable receive queue. `recv_loop` owns delivery
+/// exclusion through a small FIFO of per-frame guards; the slot preserves
+/// wire order, partial-read offsets, and synchronous close/revoke races.
 pub(crate) struct ClientRecvSlot {
     inner: StdMutex<ClientRecvSlotInner>,
     notify: Notify,
@@ -135,8 +140,10 @@ impl ClientRecvSlot {
     fn new(meter: Arc<ClientDemuxMeter>) -> Self {
         Self {
             inner: StdMutex::new(ClientRecvSlotInner {
-                cargo: ClientRecvCargo::Empty,
-                completion: None,
+                queue: VecDeque::new(),
+                next_seq: 1,
+                completed_through: 0,
+                retired: false,
             }),
             notify: Notify::new(),
             tx: StdMutex::new(None),
@@ -177,20 +184,34 @@ impl ClientRecvSlot {
         charge_here: bool,
     ) -> Option<ClientDeliveryGuard> {
         let mut inner = self.inner.lock().unwrap();
-        if !matches!(&inner.cargo, ClientRecvCargo::Empty) {
+        if inner.retired || inner.queue.len() >= CLIENT_RECV_WINDOW_FRAMES {
             return None;
         }
-        inner.completion = None;
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
         let len = bytes.len();
-        inner.cargo = ClientRecvCargo::Offered(bytes);
+        inner.queue.push_back(ClientRecvItem {
+            seq,
+            bytes,
+            offset: 0,
+            reading: false,
+        });
         if charge_here {
             self.meter.add(len);
         }
         if tx.send(ClientRxMark::Data).is_err() {
-            inner.cargo = ClientRecvCargo::Retired;
-            inner.completion = Some(ClientDeliveryOutcome::Revoked);
-            if charge_here {
-                self.meter.remove(len);
+            let lens: Vec<(u64, usize)> = inner
+                .queue
+                .drain(..)
+                .map(|item| (item.seq, item.bytes.len()))
+                .collect();
+            inner.retired = true;
+            for (item_seq, item_len) in lens {
+                // An externally charged new frame is still owned by the
+                // caller on this failure path; older frames are slot-owned.
+                if charge_here || item_seq != seq {
+                    self.meter.remove(item_len);
+                }
             }
             drop(inner);
             self.notify.notify_waiters();
@@ -199,99 +220,103 @@ impl ClientRecvSlot {
         drop(inner);
         Some(ClientDeliveryGuard {
             slot: Arc::clone(self),
+            seq,
             armed: true,
         })
     }
 
-    /// Promote an offered payload after its data mark is consumed. The
-    /// payload itself never leaves the slot until it is fully read or
-    /// synchronously revoked.
+    /// Promote the oldest offered payload after its data mark is consumed.
+    /// Bytes never leave the queue until final consumption or revocation.
     pub(crate) fn begin_read(&self) -> ClientOfferState {
         let mut inner = self.inner.lock().unwrap();
-        if matches!(&inner.cargo, ClientRecvCargo::Offered(_)) {
-            let cargo = std::mem::replace(&mut inner.cargo, ClientRecvCargo::Empty);
-            let ClientRecvCargo::Offered(bytes) = cargo else {
-                unreachable!("checked offered cargo");
-            };
-            inner.cargo = ClientRecvCargo::Reading(bytes, 0);
+        if inner.retired {
+            return ClientOfferState::Retired;
         }
-        match &inner.cargo {
-            ClientRecvCargo::Reading(_, _) => ClientOfferState::Ready,
-            ClientRecvCargo::Retired => ClientOfferState::Retired,
-            ClientRecvCargo::Empty | ClientRecvCargo::Offered(_) => ClientOfferState::Empty,
+        if let Some(item) = inner.queue.front_mut() {
+            item.reading = true;
+            ClientOfferState::Ready
+        } else {
+            ClientOfferState::Empty
         }
     }
 
     pub(crate) fn read_slice(&self, dst: &mut [u8]) -> ClientSlotRead {
         let mut inner = self.inner.lock().unwrap();
-        let (n, finished) = match &mut inner.cargo {
-            ClientRecvCargo::Reading(bytes, offset) => {
-                let n = (bytes.len() - *offset).min(dst.len());
-                dst[..n].copy_from_slice(&bytes[*offset..*offset + n]);
-                *offset += n;
-                (n, *offset == bytes.len())
-            }
-            ClientRecvCargo::Retired => return ClientSlotRead::Retired,
-            ClientRecvCargo::Empty | ClientRecvCargo::Offered(_) => {
-                return ClientSlotRead::NoData;
-            }
-        };
-        if finished {
-            let len = match &inner.cargo {
-                ClientRecvCargo::Reading(bytes, _) => bytes.len(),
-                _ => 0,
-            };
-            inner.cargo = ClientRecvCargo::Empty;
-            inner.completion = Some(ClientDeliveryOutcome::Consumed);
-            self.meter.remove(len);
-            drop(inner);
-            self.notify.notify_waiters();
+        if inner.retired {
+            return ClientSlotRead::Retired;
         }
+        let Some(item) = inner.queue.front_mut() else {
+            return ClientSlotRead::NoData;
+        };
+        if !item.reading {
+            return ClientSlotRead::NoData;
+        }
+        let n = (item.bytes.len() - item.offset).min(dst.len());
+        dst[..n].copy_from_slice(&item.bytes[item.offset..item.offset + n]);
+        item.offset += n;
+        if item.offset != item.bytes.len() {
+            return ClientSlotRead::Copied(n);
+        }
+        let item = inner.queue.pop_front().expect("front item exists");
+        inner.completed_through = item.seq;
+        self.meter.remove(item.bytes.len());
+        drop(item);
+        drop(inner);
+        self.notify.notify_waiters();
         ClientSlotRead::Copied(n)
     }
 
     pub(crate) fn read_readbuf(&self, buf: &mut tokio::io::ReadBuf<'_>) -> ClientSlotRead {
         let mut inner = self.inner.lock().unwrap();
-        let (n, finished) = match &mut inner.cargo {
-            ClientRecvCargo::Reading(bytes, offset) => {
-                let n = (bytes.len() - *offset).min(buf.remaining());
-                let dst = buf.initialize_unfilled_to(n);
-                dst.copy_from_slice(&bytes[*offset..*offset + n]);
-                // ReadBuf progress is the consumer-visible commit point;
-                // only after it may the slot release the frame.
-                buf.advance(n);
-                *offset += n;
-                (n, *offset == bytes.len())
-            }
-            ClientRecvCargo::Retired => return ClientSlotRead::Retired,
-            ClientRecvCargo::Empty | ClientRecvCargo::Offered(_) => {
-                return ClientSlotRead::NoData;
-            }
-        };
-        if finished {
-            let len = match &inner.cargo {
-                ClientRecvCargo::Reading(bytes, _) => bytes.len(),
-                _ => 0,
-            };
-            inner.cargo = ClientRecvCargo::Empty;
-            inner.completion = Some(ClientDeliveryOutcome::Consumed);
-            self.meter.remove(len);
-            drop(inner);
-            self.notify.notify_waiters();
+        if inner.retired {
+            return ClientSlotRead::Retired;
         }
+        let Some(item) = inner.queue.front_mut() else {
+            return ClientSlotRead::NoData;
+        };
+        if !item.reading {
+            return ClientSlotRead::NoData;
+        }
+        let n = (item.bytes.len() - item.offset).min(buf.remaining());
+        let dst = buf.initialize_unfilled_to(n);
+        dst.copy_from_slice(&item.bytes[item.offset..item.offset + n]);
+        // ReadBuf progress is the consumer-visible commit point; only
+        // after it may the slot release the frame.
+        buf.advance(n);
+        item.offset += n;
+        if item.offset != item.bytes.len() {
+            return ClientSlotRead::Copied(n);
+        }
+        let item = inner.queue.pop_front().expect("front item exists");
+        inner.completed_through = item.seq;
+        self.meter.remove(item.bytes.len());
+        drop(item);
+        drop(inner);
+        self.notify.notify_waiters();
         ClientSlotRead::Copied(n)
     }
 
     pub(crate) fn unread_len(&self) -> usize {
-        match &self.inner.lock().unwrap().cargo {
-            ClientRecvCargo::Offered(bytes) => bytes.len(),
-            ClientRecvCargo::Reading(bytes, offset) => bytes.len() - offset,
-            ClientRecvCargo::Empty | ClientRecvCargo::Retired => 0,
+        let inner = self.inner.lock().unwrap();
+        if inner.retired {
+            return 0;
         }
+        inner
+            .queue
+            .iter()
+            .map(|item| item.bytes.len() - item.offset)
+            .sum()
     }
 
-    fn delivery_outcome(&self) -> Option<ClientDeliveryOutcome> {
-        self.inner.lock().unwrap().completion
+    fn delivery_outcome(&self, seq: u64) -> Option<ClientDeliveryOutcome> {
+        let inner = self.inner.lock().unwrap();
+        if seq <= inner.completed_through {
+            Some(ClientDeliveryOutcome::Consumed)
+        } else if inner.retired {
+            Some(ClientDeliveryOutcome::Revoked)
+        } else {
+            None
+        }
     }
 
     /// Terminate this stream's receive side. The first caller wins and is
@@ -300,19 +325,17 @@ impl ClientRecvSlot {
     pub(crate) fn terminate(&self) {
         let first = {
             let mut inner = self.inner.lock().unwrap();
-            if matches!(&inner.cargo, ClientRecvCargo::Retired) {
+            if inner.retired {
                 false
             } else {
-                let cargo = std::mem::replace(&mut inner.cargo, ClientRecvCargo::Retired);
-                let len = match &cargo {
-                    ClientRecvCargo::Offered(bytes) => bytes.len(),
-                    ClientRecvCargo::Reading(bytes, _) => bytes.len(),
-                    ClientRecvCargo::Empty | ClientRecvCargo::Retired => 0,
-                };
-                drop(cargo);
-                self.meter.remove(len);
-                if inner.completion.is_none() {
-                    inner.completion = Some(ClientDeliveryOutcome::Revoked);
+                inner.retired = true;
+                let lens = inner
+                    .queue
+                    .drain(..)
+                    .map(|item| item.bytes.len())
+                    .collect::<Vec<_>>();
+                for len in lens {
+                    self.meter.remove(len);
                 }
                 true
             }
@@ -331,6 +354,7 @@ impl ClientRecvSlot {
 
 pub(crate) struct ClientDeliveryGuard {
     slot: Arc<ClientRecvSlot>,
+    seq: u64,
     armed: bool,
 }
 
@@ -340,7 +364,7 @@ impl ClientDeliveryGuard {
             let notified = self.slot.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(outcome) = self.slot.delivery_outcome() {
+            if let Some(outcome) = self.slot.delivery_outcome(self.seq) {
                 return outcome;
             }
             notified.await;
@@ -875,6 +899,121 @@ mod tests {
             ClientDeliveryOutcome::Consumed
         );
         delivery.disarm();
+    }
+
+    #[tokio::test]
+    async fn client_two_queued_frames_complete_in_order() {
+        let meter = Arc::new(ClientDemuxMeter::default());
+        let (tx, rx, slot) = client_receive_channel(Arc::clone(&meter));
+        let mut reader = StreamReader::new_client(7, rx, Arc::clone(&slot));
+        let mut first_delivery = slot
+            .offer_and_mark(Bytes::from_static(b"first"), &tx)
+            .expect("first offer accepted");
+        let mut second_delivery = slot
+            .offer_and_mark(Bytes::from_static(b"second"), &tx)
+            .expect("second offer accepted");
+        assert_eq!(meter.snapshot(), (11, 2, 11, 2));
+
+        let mut first = [0u8; 5];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut first)
+            .await
+            .unwrap();
+        assert_eq!(&first, b"first");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), first_delivery.wait())
+                .await
+                .unwrap(),
+            ClientDeliveryOutcome::Consumed
+        );
+        first_delivery.disarm();
+        assert_eq!(meter.snapshot(), (6, 1, 11, 2));
+
+        let mut second = [0u8; 6];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut second)
+            .await
+            .unwrap();
+        assert_eq!(&second, b"second");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), second_delivery.wait())
+                .await
+                .unwrap(),
+            ClientDeliveryOutcome::Consumed
+        );
+        second_delivery.disarm();
+        assert_eq!(meter.snapshot().0, 0);
+    }
+
+    #[tokio::test]
+    async fn client_revocation_after_first_completion_is_per_frame() {
+        let meter = Arc::new(ClientDemuxMeter::default());
+        let (tx, rx, slot) = client_receive_channel(Arc::clone(&meter));
+        let mut reader = StreamReader::new_client(7, rx, Arc::clone(&slot));
+        let mut first_delivery = slot
+            .offer_and_mark(Bytes::from_static(b"done"), &tx)
+            .expect("first offer accepted");
+        let mut second_delivery = slot
+            .offer_and_mark(Bytes::from_static(b"revoked"), &tx)
+            .expect("second offer accepted");
+
+        let mut first = [0u8; 4];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut first)
+            .await
+            .unwrap();
+        slot.terminate();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), first_delivery.wait())
+                .await
+                .unwrap(),
+            ClientDeliveryOutcome::Consumed,
+            "completion of the first frame must survive later revocation"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), second_delivery.wait())
+                .await
+                .unwrap(),
+            ClientDeliveryOutcome::Revoked
+        );
+        assert_eq!(meter.snapshot().0, 0);
+        let mut byte = [0u8; 1];
+        assert_eq!(reader.read(&mut byte).await.unwrap(), 0);
+        first_delivery.disarm();
+        second_delivery.disarm();
+    }
+
+    #[tokio::test]
+    async fn client_partial_first_read_revokes_both_credits_exactly_once() {
+        let meter = Arc::new(ClientDemuxMeter::default());
+        let (tx, rx, slot) = client_receive_channel(Arc::clone(&meter));
+        let mut reader = StreamReader::new_client(7, rx, Arc::clone(&slot));
+        let mut first_delivery = slot
+            .offer_and_mark(Bytes::from_static(b"partial"), &tx)
+            .expect("first offer accepted");
+        let mut second_delivery = slot
+            .offer_and_mark(Bytes::from_static(b"queued"), &tx)
+            .expect("second offer accepted");
+        assert_eq!(meter.snapshot(), (13, 2, 13, 2));
+
+        let mut prefix = [0u8; 3];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut prefix)
+            .await
+            .unwrap();
+        assert_eq!(meter.snapshot(), (13, 2, 13, 2));
+        slot.terminate();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), first_delivery.wait())
+                .await
+                .unwrap(),
+            ClientDeliveryOutcome::Revoked
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), second_delivery.wait())
+                .await
+                .unwrap(),
+            ClientDeliveryOutcome::Revoked
+        );
+        assert_eq!(meter.snapshot(), (0, 0, 13, 2));
+        first_delivery.disarm();
+        second_delivery.disarm();
     }
 
     #[tokio::test]
