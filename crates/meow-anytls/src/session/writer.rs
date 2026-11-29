@@ -1,6 +1,7 @@
 //! Cancellation-safe admission to the session's single wire writer.
 
 use crate::protocol::{Command, Frame, HEADER_OVERHEAD_SIZE};
+use crate::session::stream::LocalFinCommitToken;
 use crate::util::{AnyTlsError, Result};
 use bytes::Bytes;
 use std::sync::Arc;
@@ -62,6 +63,9 @@ pub(crate) enum WriteRequest {
         /// or was cancelled before commit — strands the queued frame at
         /// the wire-commit gate so it cannot fire late (F06).
         abandoned: Option<Arc<AtomicBool>>,
+        /// Completion half of a local FIN's wire-commit state. Dropping the
+        /// frame before the writer publishes a result fails that state.
+        fin_commit: Option<LocalFinCommitToken>,
     },
     /// A pre-encoded contiguous wire image — `[header | payload]` in ONE
     /// `Bytes` — produced by `Stream::poll_write_bytes_data` when the
@@ -114,7 +118,16 @@ impl StreamWriter {
         completion: Option<oneshot::Sender<Result<()>>>,
         owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
     ) -> Result<()> {
-        self.enqueue_with_abandon(frame, permit, completion, owner, None)
+        self.enqueue_inner(frame, permit, completion, owner, None, None)
+    }
+
+    pub(crate) fn enqueue_fin(
+        &self,
+        frame: Frame,
+        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
+        fin_commit: LocalFinCommitToken,
+    ) -> Result<()> {
+        self.enqueue_inner(frame, None, None, owner, None, Some(fin_commit))
     }
 
     fn enqueue_with_abandon(
@@ -124,6 +137,18 @@ impl StreamWriter {
         completion: Option<oneshot::Sender<Result<()>>>,
         owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
         abandoned: Option<Arc<AtomicBool>>,
+    ) -> Result<()> {
+        self.enqueue_inner(frame, permit, completion, owner, abandoned, None)
+    }
+
+    fn enqueue_inner(
+        &self,
+        frame: Frame,
+        permit: Option<OwnedSemaphorePermit>,
+        completion: Option<oneshot::Sender<Result<()>>>,
+        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
+        abandoned: Option<Arc<AtomicBool>>,
+        fin_commit: Option<LocalFinCommitToken>,
     ) -> Result<()> {
         if self.budget.is_closed() {
             return Err(AnyTlsError::SessionClosed);
@@ -143,6 +168,7 @@ impl StreamWriter {
                 completion,
                 owner,
                 abandoned,
+                fin_commit,
             })
             .map_err(|_| AnyTlsError::SessionClosed)?;
         if is_control {

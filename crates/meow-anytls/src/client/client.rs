@@ -2,7 +2,7 @@
 
 use crate::client::session_pool::{Checkout, CheckoutState, SessionPool, SessionPoolConfig};
 use crate::padding::{PaddingFactory, SharedPaddingFactory};
-use crate::session::stream::OwnerEnd;
+use crate::session::stream::{OwnerEnd, OwnerEndCallback};
 use crate::session::{Session, SessionHeartbeatConfig, Stream};
 use crate::util::{
     AnyTlsError, Result, TlsConnect, TransportDialer, hash_password, send_authentication,
@@ -13,6 +13,88 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+
+/// Serializes owner-end settlement with the fixed frame-enqueue sequence of
+/// one proxy open. A fast remote FIN may evict the stream while that sequence
+/// is still running; the lease must not become reusable until the opening
+/// caller cannot enqueue another frame for the retired owner.
+struct OwnerEndGate {
+    state: std::sync::Weak<CheckoutState>,
+    inner: std::sync::Mutex<OwnerEndGateInner>,
+}
+
+struct OwnerEndGateInner {
+    open: bool,
+    pending: Option<OwnerEnd>,
+}
+
+impl OwnerEndGate {
+    fn new_open(state: &Arc<CheckoutState>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Arc::downgrade(state),
+            inner: std::sync::Mutex::new(OwnerEndGateInner {
+                open: true,
+                pending: None,
+            }),
+        })
+    }
+
+    fn fire(&self, end: OwnerEnd) {
+        let settle = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.open {
+                inner.pending = Some(end);
+                None
+            } else {
+                Some(end)
+            }
+        };
+        if let Some(end) = settle {
+            self.settle(end);
+        }
+    }
+
+    fn close_open_window(&self) {
+        let pending = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.open = false;
+            inner.pending.take()
+        };
+        if let Some(end) = pending {
+            self.settle(end);
+        }
+    }
+
+    fn settle(&self, end: OwnerEnd) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        match end {
+            OwnerEnd::LocalFinCommitted | OwnerEnd::RemoteFin => {
+                if state.session().is_closed() {
+                    state.finish_discard_after_clean_end();
+                } else {
+                    state.finish_return();
+                }
+            }
+            OwnerEnd::Discard => state.finish_discard(),
+        }
+    }
+}
+
+struct OwnerEndOpenWindow(Arc<OwnerEndGate>);
+
+impl Drop for OwnerEndOpenWindow {
+    fn drop(&mut self) {
+        self.0.close_open_window();
+    }
+}
+
+struct OwnerEndInstall {
+    callback: OwnerEndCallback,
+    confirm: Box<dyn FnOnce() -> bool + Send>,
+    gate: Arc<OwnerEndGate>,
+}
 
 /// Client manages connections to AnyTLS servers
 ///
@@ -134,10 +216,9 @@ impl Client {
             CheckoutState::from_checkout(Arc::downgrade(self.session_pool.inner()), checkout);
         let mut open_guard = CheckoutGuard::new(Arc::clone(&state));
         let session = Arc::clone(state.session());
-        let stream = Self::open_proxy_stream(&session, destination, payload).await?;
-        if !self.install_owner_end(&state, &stream).await {
-            return Err(AnyTlsError::SessionClosed);
-        }
+        let owner_end = Self::owner_end_install(&state);
+        let stream =
+            Self::open_proxy_stream_inner(&session, destination, payload, Some(owner_end)).await?;
         open_guard.disarm();
         Ok(PooledStream::from_checkout(stream, session, state))
     }
@@ -150,8 +231,20 @@ impl Client {
         destination: (String, u16),
         payload: Option<Bytes>,
     ) -> Result<Arc<crate::session::Stream>> {
+        Self::open_proxy_stream_inner(session, destination, payload, None).await
+    }
+
+    async fn open_proxy_stream_inner(
+        session: &Arc<Session>,
+        destination: (String, u16),
+        payload: Option<Bytes>,
+        owner_end: Option<OwnerEndInstall>,
+    ) -> Result<Arc<crate::session::Stream>> {
         // Open a new stream in the session
         let (stream, synack_rx) = session.open_stream().await?;
+        let _open_window = owner_end
+            .as_ref()
+            .map(|install| OwnerEndOpenWindow(Arc::clone(&install.gate)));
         let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
         tracing::debug!("[Client] Opened stream {} in session", stream.id());
 
@@ -193,6 +286,18 @@ impl Client {
         // Write port (2 bytes, big-endian)
         tracing::trace!("[Client] Writing port: {}", port);
         addr_bytes.extend_from_slice(&port.to_be_bytes());
+
+        // Install before the first post-SYN open frame: the peer cannot
+        // answer the open before the address, so the owner-end callback is
+        // in place before SYNACK/data/FIN can evict the stream. Local input
+        // validation above still discards the checkout without racing a
+        // callback-mediated return.
+        if let Some(install) = owner_end {
+            session
+                .try_install_owner_end(&stream, install.callback, install.confirm)
+                .await
+                .map_err(|_| AnyTlsError::SessionClosed)?;
+        }
 
         // Queue the address bytes through the session's single FIFO
         // writer — fire-and-forget like upstream anytls-go (`streamWrite`
@@ -242,6 +347,8 @@ impl Client {
             );
             session.enqueue_data_frame(stream_id, payload).await?;
         }
+        #[cfg(test)]
+        session.wait_proxy_open_tail_if_armed().await;
         // Hand the stream back now rather than after SYNACK, as the
         // reference clients do (anytls-go / sing-anytls / mihomo
         // `CreateProxy`: write the address, return the conn). Waiting here
@@ -283,35 +390,20 @@ impl Client {
         }
     }
 
-    async fn install_owner_end(&self, state: &Arc<CheckoutState>, stream: &Arc<Stream>) -> bool {
+    fn owner_end_install(state: &Arc<CheckoutState>) -> OwnerEndInstall {
         // Weak: Stream's owner-end must not keep CheckoutState (and thus
         // Session) alive after the checkout is dropped — otherwise
         // Session → Stream → callback → CheckoutState → Session cycles
         // and a current-thread runtime drop leaks the transport (#201).
-        let callback_state = Arc::downgrade(state);
-        let callback = Box::new(move |end: OwnerEnd| {
-            let Some(callback_state) = callback_state.upgrade() else {
-                return;
-            };
-            match end {
-                OwnerEnd::LocalFinCommitted | OwnerEnd::RemoteFin => {
-                    if callback_state.session().is_closed() {
-                        callback_state.finish_discard_after_clean_end();
-                    } else {
-                        callback_state.finish_return();
-                    }
-                }
-                OwnerEnd::Discard => callback_state.finish_discard(),
-            }
-        });
+        let gate = OwnerEndGate::new_open(state);
+        let callback_gate = Arc::clone(&gate);
+        let callback = Box::new(move |end: OwnerEnd| callback_gate.fire(end));
         let confirm_state = Arc::clone(state);
-        state
-            .session()
-            .try_install_owner_end(stream, callback, move || {
-                confirm_state.checkout_is_current()
-            })
-            .await
-            .is_ok()
+        OwnerEndInstall {
+            callback,
+            confirm: Box::new(move || confirm_state.checkout_is_current()),
+            gate,
+        }
     }
 
     /// Close every pooled session so the next stream dials a fresh
@@ -1263,6 +1355,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn close_with_error_discards_pooled_checkout() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let mut stream = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let state = stream.checkout_state();
+
+        // This is the public error-teardown path a relay can reach through
+        // `PooledStream::stream()`. It bypasses FIN by design, so the lease
+        // must be discarded explicitly rather than left for a FIN that will
+        // never be emitted.
+        stream.stream().close_with_error(AnyTlsError::StreamClosed);
+        assert!(
+            state.is_completed(),
+            "local error teardown must settle the checkout lease"
+        );
+        assert!(
+            !state.lease_shutdown_succeeded(),
+            "error teardown is a discard, not a clean FIN shutdown"
+        );
+
+        stream.start_close();
+        drop(stream);
+        wait_pool(&client, 0, 0).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stats.drops.load(Ordering::SeqCst) == 0
+                && stats.shutdowns.load(Ordering::SeqCst) == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("local error teardown must close the session transport");
+    }
+
+    #[tokio::test]
     async fn late_drop_after_return_does_not_close_next_checkout() {
         let stats = DialStats::new();
         let client = pooled_client(&stats);
@@ -1377,6 +1507,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn crossing_remote_fin_after_committed_local_fin_shutdown_succeeds() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let mut stream = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let sid = stream.id();
+        let session = Arc::clone(stream.session());
+
+        // Stop the session writer after the local FIN's write+flush has
+        // succeeded but before the writer can evict the owner.
+        let write_entered = Arc::new(Barrier::new(2));
+        let (write_release_tx, write_release_rx) = tokio::sync::oneshot::channel();
+        session.hold_post_fin_write(Arc::clone(&write_entered), write_release_rx);
+        let shutdown =
+            tokio::spawn(async move { std::future::poll_fn(|cx| stream.poll_shutdown(cx)).await });
+        tokio::time::timeout(Duration::from_secs(5), write_entered.wait())
+            .await
+            .expect("local FIN must reach the post-write/pre-evict breakpoint");
+
+        // Inject the crossing FIN in exactly that window. `hold_remote_fin`
+        // proves the peer FIN evicted the owner before the writer resumes.
+        let fin_entered = Arc::new(Barrier::new(2));
+        let (fin_release_tx, fin_release_rx) = tokio::sync::oneshot::channel();
+        session.hold_remote_fin(Arc::clone(&fin_entered), fin_release_rx);
+        {
+            let mut peers = stats.peers.lock().await;
+            let peer = peers.last_mut().expect("peer");
+            let mut fin = [0u8; 7];
+            fin[0] = u8::from(crate::protocol::Command::Fin);
+            fin[1..5].copy_from_slice(&sid.to_be_bytes());
+            tokio::io::AsyncWriteExt::write_all(peer, &fin)
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), fin_entered.wait())
+            .await
+            .expect("remote FIN must evict the owner before the writer resumes");
+
+        let _ = write_release_tx.send(());
+        let _ = fin_release_tx.send(());
+        let result = tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("crossing shutdown must settle")
+            .expect("shutdown task");
+        assert!(
+            result.is_ok(),
+            "a FIN already committed to the wire must not be reclassified as a failed shutdown: {result:?}"
+        );
+        wait_pool(&client, 1, 1).await;
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn remote_fin_returns_healthy_session() {
         let stats = DialStats::new();
         let client = pooled_client(&stats);
@@ -1397,6 +1582,89 @@ mod tests {
         }
         wait_pool(&client, 1, 1).await;
         drop(stream);
+        wait_pool(&client, 1, 1).await;
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fast_success_response_survives_owner_end_install_race() {
+        let stats = DialStats::new();
+        let client = Arc::new(pooled_client(&stats));
+        let first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let session = Arc::clone(first.session());
+        first.close().await;
+        wait_pool(&client, 1, 1).await;
+
+        // Park the second open after its address/flush frames are queued but
+        // before its open window closes and the lease may settle.
+        let open_entered = Arc::new(Barrier::new(2));
+        let (open_release_tx, open_release_rx) = tokio::sync::oneshot::channel();
+        session.hold_proxy_open_tail(Arc::clone(&open_entered), open_release_rx);
+        let open = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .create_proxy_stream(("example.com".into(), 443))
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), open_entered.wait())
+            .await
+            .expect("open must reach the post-enqueue breakpoint");
+
+        // The first stream used sid 1, so this checkout's open is sid 2.
+        // SYNACK + response + FIN therefore arrive in one read while the
+        // open is still inside its enqueue window — the unfixed code had not
+        // installed owner-end yet. `hold_remote_fin` proves the FIN eviction
+        // has already removed the stream before the open resumes.
+        let sid = 2u32;
+        let fin_entered = Arc::new(Barrier::new(2));
+        let (fin_release_tx, fin_release_rx) = tokio::sync::oneshot::channel();
+        session.hold_remote_fin(Arc::clone(&fin_entered), fin_release_rx);
+        let payload = b"fast-response";
+        {
+            let mut peers = stats.peers.lock().await;
+            let peer = peers.last_mut().expect("peer");
+            let mut wire = Vec::new();
+            let mut frame = |cmd: crate::protocol::Command, data: &[u8]| {
+                wire.push(u8::from(cmd));
+                wire.extend_from_slice(&sid.to_be_bytes());
+                wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                wire.extend_from_slice(data);
+            };
+            frame(crate::protocol::Command::SynAck, &[]);
+            frame(crate::protocol::Command::Push, payload);
+            frame(crate::protocol::Command::Fin, &[]);
+            tokio::io::AsyncWriteExt::write_all(peer, &wire)
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), fin_entered.wait())
+            .await
+            .expect("remote FIN must evict the opening stream");
+
+        let _ = open_release_tx.send(());
+        let _ = fin_release_tx.send(());
+        let opened = tokio::time::timeout(Duration::from_secs(5), open)
+            .await
+            .expect("open must settle")
+            .expect("open task")
+            .expect("a successful fast open must still return its stream");
+
+        let mut reader = opened.stream().reader().lock().await;
+        let mut response = vec![0u8; payload.len()];
+        reader.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, payload);
+        let mut eof = [0u8; 1];
+        assert_eq!(
+            reader.read(&mut eof).await.unwrap(),
+            0,
+            "the preserved terminal state must publish EOF after the response"
+        );
+        drop(reader);
         wait_pool(&client, 1, 1).await;
         assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
     }
@@ -1954,13 +2222,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_end_callback_does_not_keep_checkout_alive() {
-        let client = Client::new(
-            "password",
-            "127.0.0.1:1".to_string(),
-            Arc::new(NoTls),
-            PaddingFactory::default(),
+    async fn owner_end_defers_lease_return_until_open_window_closes() {
+        let session = Arc::new(Session::new_client(
+            tokio::io::empty(),
+            tokio::io::sink(),
+            PaddingFactory::default().into_shared(),
+            None,
+        ));
+        let pool = SessionPool::new();
+        let checkout = pool
+            .register_checked_out(Arc::clone(&session), pool.generation())
+            .expect("register");
+        let state = CheckoutState::from_checkout(Arc::downgrade(pool.inner()), checkout);
+        let gate = OwnerEndGate::new_open(&state);
+        let window = OwnerEndOpenWindow(Arc::clone(&gate));
+
+        gate.fire(OwnerEnd::RemoteFin);
+        assert!(
+            !state.is_completed(),
+            "owner-end during the open window must not settle the lease"
         );
+        assert_eq!(pool.idle_len(), 0);
+        drop(window);
+        assert!(
+            state.is_completed(),
+            "closing the open window must release the deferred owner-end"
+        );
+        assert!(state.lease_shutdown_succeeded());
+        assert_eq!(pool.idle_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn owner_end_callback_does_not_keep_checkout_alive() {
         let session = Arc::new(Session::new_client(
             tokio::io::empty(),
             tokio::io::sink(),
@@ -1973,10 +2266,17 @@ mod tests {
             .register_checked_out(Arc::clone(&session), pool.generation())
             .expect("register");
         let state = CheckoutState::from_checkout(Arc::downgrade(pool.inner()), checkout);
+        let install = Client::owner_end_install(&state);
+        let gate = Arc::clone(&install.gate);
         assert!(
-            client.install_owner_end(&state, &stream).await,
+            state
+                .session()
+                .try_install_owner_end(&stream, install.callback, install.confirm)
+                .await
+                .is_ok(),
             "owner-end must install on the live stream"
         );
+        gate.close_open_window();
         let weak_state = Arc::downgrade(&state);
         let session_count = Arc::strong_count(&session);
         drop(state);

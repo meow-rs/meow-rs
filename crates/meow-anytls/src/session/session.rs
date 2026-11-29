@@ -3,7 +3,7 @@
 use crate::padding::{PaddingFactory, SharedPaddingFactory};
 use crate::protocol::{Command, Frame, FrameCodec, HEADER_OVERHEAD_SIZE};
 use crate::session::Stream;
-use crate::session::stream::{OwnerEnd, OwnerEndCallback};
+use crate::session::stream::{LocalFinCommitToken, OwnerEnd, OwnerEndCallback};
 use crate::session::writer::{ControlTicket, StreamWriter, WriteRequest};
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
@@ -253,6 +253,26 @@ pub struct Session {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+
+    /// Test hook: park a proxy-open after its final open frame is queued,
+    /// before the stream is handed back to the caller.
+    #[cfg(test)]
+    proxy_open_tail_hold: std::sync::Mutex<
+        Option<(
+            Arc<tokio::sync::Barrier>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+
+    /// Test hook: park after a FIN batch's wire write+flush succeeds, before
+    /// the writer evicts that FIN's owner from the stream map.
+    #[cfg(test)]
+    post_fin_write_hold: std::sync::Mutex<
+        Option<(
+            Arc<tokio::sync::Barrier>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 impl Session {
@@ -340,6 +360,10 @@ impl Session {
             heartbeat_post_write_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             remote_fin_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            proxy_open_tail_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            post_fin_write_hold: std::sync::Mutex::new(None),
         }
     }
 
@@ -397,6 +421,10 @@ impl Session {
             heartbeat_post_write_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             remote_fin_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            proxy_open_tail_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            post_fin_write_hold: std::sync::Mutex::new(None),
         }
     }
 
@@ -527,6 +555,33 @@ impl Session {
         *self.remote_fin_hold.lock().unwrap() = Some((entered, release));
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_proxy_open_tail(
+        &self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.proxy_open_tail_hold.lock().unwrap() = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_proxy_open_tail_if_armed(&self) {
+        let hold = self.proxy_open_tail_hold.lock().unwrap().take();
+        if let Some((entered, release)) = hold {
+            entered.wait().await;
+            let _ = release.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_post_fin_write(
+        &self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.post_fin_write_hold.lock().unwrap() = Some((entered, release));
+    }
+
     /// Wait until [`is_closed`](Self::is_closed) is true. Used by pooled
     /// checkout waiters.
     pub async fn wait_closed(&self) {
@@ -619,7 +674,7 @@ impl Session {
             let mut streams = self.streams.write().await;
             let mut receive_map = self.stream_receive_tx.write().await;
             for (stream_id, stream) in streams.drain() {
-                stream.close_with_error(AnyTlsError::SessionClosed);
+                let _ = stream.close_locally(AnyTlsError::SessionClosed);
                 stream.notify_synack(Err(AnyTlsError::SessionClosed));
                 receive_map.remove(&stream_id);
                 if let Some(callback) = stream.take_owner_end() {
@@ -1131,7 +1186,7 @@ impl Session {
                         if let Some(stream) = removed {
                             let error =
                                 AnyTlsError::Protocol(format!("Server error: {}", error_msg));
-                            stream.close_with_error(AnyTlsError::StreamClosed);
+                            let _ = stream.close_locally(AnyTlsError::StreamClosed);
                             stream.notify_synack(Err(error));
                             if let Some(callback) = stream.take_owner_end() {
                                 callback(OwnerEnd::Discard);
@@ -1186,16 +1241,16 @@ impl Session {
                 // before dropping the receive sender: dropping that sender is
                 // what publishes EOF, and an EOF-induced Drop must not enqueue
                 // a self-inflicted local FIN ahead of `close_locally`.
-                let (removed, pending_local_fin, receive_slot) = {
+                let (removed, local_fin_commit, receive_slot) = {
                     let mut streams = self.streams.write().await;
                     let mut receive_map = self.stream_receive_tx.write().await;
                     let removed = streams.remove(&frame.stream_id);
-                    let pending_local_fin = removed
+                    let local_fin_commit = removed
                         .as_ref()
-                        .is_some_and(|stream| stream.close_locally(AnyTlsError::StreamClosed));
+                        .and_then(|stream| stream.close_locally(AnyTlsError::StreamClosed));
                     (
                         removed,
-                        pending_local_fin,
+                        local_fin_commit,
                         receive_map.remove(&frame.stream_id),
                     )
                 };
@@ -1221,12 +1276,31 @@ impl Session {
                 if let Some(stream) = removed {
                     stream.notify_synack(Err(AnyTlsError::StreamClosed));
                     if let Some(callback) = stream.take_owner_end() {
-                        let kind = if pending_local_fin {
-                            OwnerEnd::Discard
+                        if let Some(commit) = local_fin_commit {
+                            // A crossing FIN does not prove the already queued
+                            // local FIN failed or committed. Its frame token
+                            // publishes that wire outcome exactly once; settle
+                            // this lease from that outcome rather than from
+                            // which eviction happened to run first.
+                            if let Some(committed) = commit.result() {
+                                callback(if committed {
+                                    OwnerEnd::LocalFinCommitted
+                                } else {
+                                    OwnerEnd::Discard
+                                });
+                            } else {
+                                tokio::spawn(async move {
+                                    let committed = commit.wait().await;
+                                    callback(if committed {
+                                        OwnerEnd::LocalFinCommitted
+                                    } else {
+                                        OwnerEnd::Discard
+                                    });
+                                });
+                            }
                         } else {
-                            OwnerEnd::RemoteFin
-                        };
-                        callback(kind);
+                            callback(OwnerEnd::RemoteFin);
+                        }
                     }
                 }
             }
@@ -1418,7 +1492,7 @@ impl Session {
             }
         };
         if let Some(stream) = removed {
-            stream.close_with_error(AnyTlsError::StreamClosed);
+            let _ = stream.close_locally(AnyTlsError::StreamClosed);
             stream.notify_synack(Err(err));
             if let Some(callback) = stream.take_owner_end() {
                 callback(OwnerEnd::Discard);
@@ -2161,6 +2235,7 @@ impl Session {
                     completion,
                     owner,
                     abandoned,
+                    fin_commit,
                 } => {
                     if frame.cmd == Command::Fin {
                         // A cancelled initial dial must not leave its
@@ -2207,6 +2282,7 @@ impl Session {
                             completion,
                             owner,
                             abandoned,
+                            fin_commit,
                         });
                     }
                 }
@@ -2285,6 +2361,7 @@ impl Session {
                             completion,
                             owner,
                             abandoned,
+                            fin_commit,
                         } => {
                             if abandoned
                                 .as_ref()
@@ -2321,6 +2398,7 @@ impl Session {
                                 completion,
                                 owner,
                                 abandoned,
+                                fin_commit,
                             });
                         }
                         other => kept.push(other),
@@ -2375,6 +2453,32 @@ impl Session {
             }
         };
 
+        // Publish each FIN's wire outcome before any owner eviction or test
+        // breakpoint. A peer FIN that already evicted the owner waits on this
+        // state, so the crossing order cannot rewrite a committed shutdown
+        // into a failure.
+        let fin_committed = result.is_ok();
+        for frame in frames.iter_mut() {
+            if let WireFrame::Split {
+                cmd: Command::Fin,
+                fin_commit,
+                ..
+            } = frame
+                && let Some(token) = fin_commit.take()
+            {
+                token.complete(fin_committed);
+            }
+        }
+
+        #[cfg(test)]
+        if result.is_ok() && !fin_streams.is_empty() {
+            let hold = self.post_fin_write_hold.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                entered.wait().await;
+                let _ = release.await;
+            }
+        }
+
         let mut owner_ends = Vec::new();
         if !fin_streams.is_empty() {
             let mut streams = self.streams.write().await;
@@ -2391,7 +2495,7 @@ impl Session {
                 }
                 if let Some(stream) = streams.remove(&stream_id) {
                     receive_map.remove(&stream_id);
-                    stream.close_with_error(AnyTlsError::StreamClosed);
+                    let _ = stream.close_locally(AnyTlsError::StreamClosed);
                     stream.notify_synack(Err(AnyTlsError::StreamClosed));
                     if let Some(callback) = stream.take_owner_end() {
                         let kind = if result.is_ok() {
@@ -2608,6 +2712,7 @@ enum WireFrame {
         completion: Option<oneshot::Sender<Result<()>>>,
         owner: Option<std::sync::Weak<Stream>>,
         abandoned: Option<Arc<std::sync::atomic::AtomicBool>>,
+        fin_commit: Option<LocalFinCommitToken>,
     },
     /// `[header | payload]` already contiguous in one `Bytes` — the
     /// headroom path from `Stream::poll_write_bytes_data`. The wire

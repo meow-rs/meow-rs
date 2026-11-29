@@ -7,15 +7,98 @@ use crate::util::{AnyTlsError, Result};
 use bytes::{Bytes, BytesMut};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::PollSemaphore;
 
+const FIN_PENDING: u8 = 0;
+const FIN_COMMITTED: u8 = 1;
+const FIN_FAILED: u8 = 2;
+
+/// Shared outcome of one queued local FIN. The wire writer owns the
+/// completing token; a peer-FIN eviction may wait on this state after the
+/// stream has already left the session map.
+pub(crate) struct LocalFinCommit {
+    state: AtomicU8,
+    notify: Notify,
+}
+
+impl LocalFinCommit {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: AtomicU8::new(FIN_PENDING),
+            notify: Notify::new(),
+        })
+    }
+
+    fn complete(&self, committed: bool) {
+        let outcome = if committed { FIN_COMMITTED } else { FIN_FAILED };
+        if self
+            .state
+            .compare_exchange(FIN_PENDING, outcome, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn result(&self) -> Option<bool> {
+        match self.state.load(Ordering::Acquire) {
+            FIN_COMMITTED => Some(true),
+            FIN_FAILED => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn wait(&self) -> bool {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(result) = self.result() {
+            return result;
+        }
+        notified.await;
+        self.result()
+            .expect("FIN completion publishes before notify")
+    }
+}
+
+/// The frame-owned half of [`LocalFinCommit`]. Dropping an uncompleted
+/// token — queue shutdown, owner-gate suppression, or writer cancellation —
+/// fails the commit instead of leaving a peer-FIN waiter parked.
+pub(crate) struct LocalFinCommitToken {
+    commit: Arc<LocalFinCommit>,
+    completed: bool,
+}
+
+impl LocalFinCommitToken {
+    fn new(commit: Arc<LocalFinCommit>) -> Self {
+        Self {
+            commit,
+            completed: false,
+        }
+    }
+
+    pub(crate) fn complete(mut self, committed: bool) {
+        self.completed = true;
+        self.commit.complete(committed);
+    }
+}
+
+impl Drop for LocalFinCommitToken {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.commit.complete(false);
+        }
+    }
+}
+
 struct WriteState {
     closed: bool,
-    fin_sent: bool,
+    fin_commit: Option<Arc<LocalFinCommit>>,
     permits: PollSemaphore,
     flush: Option<oneshot::Receiver<Result<()>>>,
     waker: Option<Waker>,
@@ -115,7 +198,7 @@ impl Stream {
                 writer,
                 write_state: Mutex::new(WriteState {
                     closed: false,
-                    fin_sent: false,
+                    fin_commit: None,
                     permits,
                     flush: None,
                     waker: None,
@@ -163,23 +246,29 @@ impl Stream {
 
     /// Mark the stream closed locally without emitting a `Fin` —
     /// upstream `closeLocally` semantics: the peer already ended the
-    /// stream, so no reply is owed. Observes `fin_sent` under the same
-    /// `write_state` lock that sets `closed`, so a concurrent [`close`]
-    /// cannot enqueue a local FIN after this returns `false`.
+    /// stream, so no reply is owed. Observes the local-FIN commit state
+    /// under the same `write_state` lock that sets `closed`, so a concurrent
+    /// [`close`] cannot enqueue a local FIN after this returns `None`.
     ///
-    /// Returns whether a local FIN was already enqueued. Synchronous for
-    /// the same reason as [`notify_synack`](Self::notify_synack).
-    pub(crate) fn close_locally(&self, err: AnyTlsError) -> bool {
+    /// Returns the already-enqueued local FIN's commit state, if any.
+    /// Synchronous for the same reason as [`notify_synack`](Self::notify_synack).
+    pub(crate) fn close_locally(&self, err: AnyTlsError) -> Option<Arc<LocalFinCommit>> {
         let pending_local_fin = self.mark_closed(false);
         *self.close_error.lock().unwrap() = Some(err);
         pending_local_fin
     }
 
     /// Mark the stream closed locally without emitting a `Fin` —
-    /// upstream `closeLocally` semantics. Callers that do not need the
-    /// pending-FIN observation use this wrapper.
+    /// upstream `closeLocally` semantics. Because this public teardown can
+    /// bypass every FIN/commit path, a pooled owner lease cannot wait for
+    /// one: terminate it as a discard here. Session-internal eviction paths
+    /// use `close_locally` directly so they retain control over when the
+    /// owner-end callback fires.
     pub fn close_with_error(&self, err: AnyTlsError) {
-        self.close_locally(err);
+        let _ = self.close_locally(err);
+        if let Some(callback) = self.take_owner_end() {
+            callback(OwnerEnd::Discard);
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -194,28 +283,28 @@ impl Stream {
         self.owner_end.lock().unwrap().take()
     }
 
-    /// Returns whether a local FIN was already enqueued when this close
-    /// ran (`fin_sent` sampled under the same lock that sets `closed`).
-    fn mark_closed(&self, send_fin: bool) -> bool {
+    /// Returns the local FIN commit state already enqueued when this close
+    /// ran, sampled under the same lock that sets `closed`.
+    fn mark_closed(&self, send_fin: bool) -> Option<Arc<LocalFinCommit>> {
         let mut state = self.write_state.lock().unwrap();
         // Upstream `dieOnce` parity: once the stream is dead — locally or
         // by peer FIN — a later `close()` emits no FIN at all (a recycled
         // SID's new stream must not see a stale close's frame).
-        let pending_local_fin = state.fin_sent;
+        let pending_local_fin = state.fin_commit.clone();
         let was_closed = state.closed;
         state.closed = true;
         // Drop a pending semaphore acquisition, releasing its reserved permits.
         state.permits = PollSemaphore::new(Arc::clone(&self.writer.budget));
-        if send_fin && !state.fin_sent && !was_closed {
-            state.fin_sent = true;
+        if send_fin && state.fin_commit.is_none() && !was_closed {
+            let commit = LocalFinCommit::new();
+            state.fin_commit = Some(Arc::clone(&commit));
             // A pending flush may precede FIN. Shutdown must acknowledge a
             // fresh barrier after it, even if an earlier flush was cancelled.
             state.flush = None;
-            let _ = self.writer.enqueue(
+            let _ = self.writer.enqueue_fin(
                 Frame::control(Command::Fin, self.id),
-                None,
-                None,
                 self.owner(),
+                LocalFinCommitToken::new(commit),
             );
         }
         let waker = state.waker.take();
@@ -893,7 +982,7 @@ mod tests {
     #[test]
     fn close_locally_then_close_enqueues_no_fin() {
         let (stream, mut rx) = stream();
-        assert!(!stream.close_locally(AnyTlsError::StreamClosed));
+        assert!(stream.close_locally(AnyTlsError::StreamClosed).is_none());
         stream.close();
         assert_eq!(drain_fins(&mut rx), 0);
     }
@@ -902,7 +991,7 @@ mod tests {
     fn close_then_close_locally_enqueues_one_fin() {
         let (stream, mut rx) = stream();
         stream.close();
-        assert!(stream.close_locally(AnyTlsError::StreamClosed));
+        assert!(stream.close_locally(AnyTlsError::StreamClosed).is_some());
         assert_eq!(drain_fins(&mut rx), 1);
     }
 
@@ -932,7 +1021,7 @@ mod tests {
             let pending = local.join().expect("close_locally thread");
             let fins = drain_fins(&mut rx);
             assert!(fins <= 1, "at most one FIN, got {fins}");
-            if pending {
+            if pending.is_some() {
                 assert_eq!(fins, 1, "close won: FIN was enqueued");
             } else {
                 assert_eq!(fins, 0, "closeLocally won: FIN suppressed");
