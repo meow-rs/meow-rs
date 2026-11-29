@@ -128,6 +128,102 @@ async fn one_round_trip(adapter: &AnytlsAdapter, echo_addr: SocketAddr) {
     // conn dropped here -> exercises AnytlsConn teardown
 }
 
+async fn one_refused_target_dial(adapter: &AnytlsAdapter, refused_addr: SocketAddr) {
+    let metadata = Metadata {
+        network: Network::Tcp,
+        host: smol_str::SmolStr::from(refused_addr.ip().to_string()),
+        dst_port: refused_addr.port(),
+        ..Default::default()
+    };
+    let mut conn = timeout(T, adapter.dial_tcp(&metadata))
+        .await
+        .expect("refused-target dial must not stall")
+        .expect("stream admission returns before the server-side target error");
+    let _ = conn.write_all(b"discardprobe").await;
+    let _ = conn.flush().await;
+    let mut buf = [0u8; 1];
+    let read = timeout(T, conn.read(&mut buf))
+        .await
+        .expect("refused-target EOF/error must not stall");
+    assert!(
+        read.is_err() || matches!(read, Ok(0)),
+        "a refused target must fail or EOF the stream, got {read:?}"
+    );
+    drop(conn);
+}
+
+async fn wait_pool_empty(adapter: &AnytlsAdapter) {
+    timeout(T, async {
+        while adapter.pool_counts() != (0, 0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("discarded sessions must leave the pool promptly");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anytls_discard_churn_does_not_leak_fds() {
+    install_crypto_provider();
+    let (cert, key) = self_signed_cert();
+    let (server_addr, _server_h) = start_anytls_server(cert, key).await;
+    let refused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refused_addr = refused.local_addr().unwrap();
+    drop(refused);
+
+    let adapter = AnytlsAdapter::new(
+        "test-anytls-discard-leak",
+        &server_addr.ip().to_string(),
+        server_addr.port(),
+        PASSWORD,
+        Some("localhost"),
+        true,
+        true,
+    )
+    .expect("adapter must build");
+
+    for _ in 0..3 {
+        one_refused_target_dial(&adapter, refused_addr).await;
+    }
+    wait_pool_empty(&adapter).await;
+    let baseline = open_fd_count();
+    eprintln!("discard baseline fds: {baseline:?}");
+
+    const N: usize = 30;
+    for i in 0..N {
+        one_refused_target_dial(&adapter, refused_addr).await;
+        if i % 10 == 9 {
+            eprintln!("after {} discards: fds = {:?}", i + 1, open_fd_count());
+        }
+    }
+    wait_pool_empty(&adapter).await;
+
+    let mut after = open_fd_count();
+    if let Some(b) = baseline {
+        let settled = timeout(Duration::from_secs(5), async {
+            loop {
+                match after {
+                    Some(a) if a.saturating_sub(b) <= 8 => break,
+                    _ => {}
+                }
+                tokio::task::yield_now().await;
+                after = open_fd_count();
+            }
+        })
+        .await;
+        settled.expect("discard teardown must settle fds promptly");
+    }
+    eprintln!("after {N} discards: fds = {after:?} (baseline {baseline:?})");
+
+    if let (Some(b), Some(a)) = (baseline, after) {
+        let growth = a.saturating_sub(b);
+        assert!(
+            growth <= 8,
+            "fd leak: {N} discarded sessions grew open fds by {growth}              (baseline {b} -> {a}); expected a small bounded delta"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anytls_repeated_dials_do_not_leak_fds() {
     install_crypto_provider();
