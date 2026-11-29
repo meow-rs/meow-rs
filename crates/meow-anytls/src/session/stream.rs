@@ -995,6 +995,20 @@ mod tests {
         assert_eq!(drain_fins(&mut rx), 1);
     }
 
+    #[tokio::test]
+    async fn dropped_fin_commit_token_wakes_waiter_as_failure() {
+        let commit = LocalFinCommit::new();
+        let token = LocalFinCommitToken::new(Arc::clone(&commit));
+        let waiter = tokio::spawn(async move { commit.wait().await });
+        tokio::task::yield_now().await;
+        drop(token);
+        let committed = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("dropped FIN token must settle its waiter")
+            .expect("waiter task");
+        assert!(!committed, "dropping an unwritten FIN token is failure");
+    }
+
     #[test]
     fn close_and_close_locally_race_enqueues_at_most_one_fin() {
         for _ in 0..64 {

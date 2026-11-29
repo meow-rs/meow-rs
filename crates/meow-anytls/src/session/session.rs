@@ -254,6 +254,15 @@ pub struct Session {
         )>,
     >,
 
+    /// Test hook: park after remote-FIN owner-end handling has run.
+    #[cfg(test)]
+    remote_fin_done_hold: std::sync::Mutex<
+        Option<(
+            Arc<tokio::sync::Barrier>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+
     /// Test hook: park a proxy-open after its final open frame is queued,
     /// before the stream is handed back to the caller.
     #[cfg(test)]
@@ -361,6 +370,8 @@ impl Session {
             #[cfg(test)]
             remote_fin_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
+            remote_fin_done_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
             proxy_open_tail_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             post_fin_write_hold: std::sync::Mutex::new(None),
@@ -421,6 +432,8 @@ impl Session {
             heartbeat_post_write_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             remote_fin_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            remote_fin_done_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             proxy_open_tail_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -553,6 +566,15 @@ impl Session {
         release: tokio::sync::oneshot::Receiver<()>,
     ) {
         *self.remote_fin_hold.lock().unwrap() = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_remote_fin_done(
+        &self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.remote_fin_done_hold.lock().unwrap() = Some((entered, release));
     }
 
     #[cfg(test)]
@@ -1301,6 +1323,14 @@ impl Session {
                         } else {
                             callback(OwnerEnd::RemoteFin);
                         }
+                    }
+                }
+                #[cfg(test)]
+                {
+                    let hold = self.remote_fin_done_hold.lock().unwrap().take();
+                    if let Some((entered, release)) = hold {
+                        entered.wait().await;
+                        let _ = release.await;
                     }
                 }
             }

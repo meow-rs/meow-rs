@@ -94,6 +94,7 @@ struct OwnerEndInstall {
     callback: OwnerEndCallback,
     confirm: Box<dyn FnOnce() -> bool + Send>,
     gate: Arc<OwnerEndGate>,
+    handoff_state: std::sync::Weak<CheckoutState>,
 }
 
 /// Client manages connections to AnyTLS servers
@@ -245,6 +246,9 @@ impl Client {
         let _open_window = owner_end
             .as_ref()
             .map(|install| OwnerEndOpenWindow(Arc::clone(&install.gate)));
+        let handoff_state = owner_end
+            .as_ref()
+            .map(|install| install.handoff_state.clone());
         let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
         tracing::debug!("[Client] Opened stream {} in session", stream.id());
 
@@ -349,6 +353,18 @@ impl Client {
         }
         #[cfg(test)]
         session.wait_proxy_open_tail_if_armed().await;
+        // Validate while owner-end settlement is still gated. Once this
+        // function returns, a deferred clean terminal may legitimately
+        // release the lease, so checking any later would reject that fast
+        // open; checking any earlier would miss a reset after the last
+        // fixed open frame.
+        if handoff_state.is_some_and(|state| {
+            !state
+                .upgrade()
+                .is_some_and(|state| state.checkout_is_current())
+        }) {
+            return Err(AnyTlsError::SessionClosed);
+        }
         // Hand the stream back now rather than after SYNACK, as the
         // reference clients do (anytls-go / sing-anytls / mihomo
         // `CreateProxy`: write the address, return the conn). Waiting here
@@ -403,6 +419,7 @@ impl Client {
             callback,
             confirm: Box::new(move || confirm_state.checkout_is_current()),
             gate,
+            handoff_state: Arc::downgrade(state),
         }
     }
 
@@ -1618,12 +1635,15 @@ mod tests {
         // The first stream used sid 1, so this checkout's open is sid 2.
         // SYNACK + response + FIN therefore arrive in one read while the
         // open is still inside its enqueue window — the unfixed code had not
-        // installed owner-end yet. `hold_remote_fin` proves the FIN eviction
-        // has already removed the stream before the open resumes.
+        // installed owner-end yet. `hold_remote_fin` plus the post-callback
+        // hold prove the callback fires before the open window closes.
         let sid = 2u32;
         let fin_entered = Arc::new(Barrier::new(2));
         let (fin_release_tx, fin_release_rx) = tokio::sync::oneshot::channel();
         session.hold_remote_fin(Arc::clone(&fin_entered), fin_release_rx);
+        let fin_done_entered = Arc::new(Barrier::new(2));
+        let (fin_done_release_tx, fin_done_release_rx) = tokio::sync::oneshot::channel();
+        session.hold_remote_fin_done(Arc::clone(&fin_done_entered), fin_done_release_rx);
         let payload = b"fast-response";
         {
             let mut peers = stats.peers.lock().await;
@@ -1646,8 +1666,17 @@ mod tests {
             .await
             .expect("remote FIN must evict the opening stream");
 
-        let _ = open_release_tx.send(());
         let _ = fin_release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), fin_done_entered.wait())
+            .await
+            .expect("owner-end must fire while the open window is still open");
+        assert_eq!(
+            client.session_pool_counts(),
+            (1, 0),
+            "owner-end during the open window must not release the lease early"
+        );
+        let _ = open_release_tx.send(());
+        let _ = fin_done_release_tx.send(());
         let opened = tokio::time::timeout(Duration::from_secs(5), open)
             .await
             .expect("open must settle")
@@ -2053,6 +2082,54 @@ mod tests {
         wait_pool(&client, 1, 0).await;
         fresh.close().await;
         wait_pool(&client, 1, 1).await;
+    }
+
+    #[tokio::test]
+    async fn reset_during_open_rejects_stale_handoff() {
+        let stats = DialStats::new();
+        let client = Arc::new(pooled_client(&stats));
+        let first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let session = Arc::clone(first.session());
+        first.close().await;
+        wait_pool(&client, 1, 1).await;
+
+        let open_entered = Arc::new(Barrier::new(2));
+        let (open_release_tx, open_release_rx) = tokio::sync::oneshot::channel();
+        session.hold_proxy_open_tail(Arc::clone(&open_entered), open_release_rx);
+        let open = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .create_proxy_stream(("example.com".into(), 443))
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), open_entered.wait())
+            .await
+            .expect("open must reach the post-enqueue breakpoint");
+
+        client.reset_sessions();
+        tokio::time::timeout(Duration::from_secs(5), session.wait_closed())
+            .await
+            .expect("reset must close the checked-out old session");
+        let _ = open_release_tx.send(());
+        let result = tokio::time::timeout(Duration::from_secs(5), open)
+            .await
+            .expect("open must settle")
+            .expect("open task");
+        assert!(
+            matches!(&result, Err(AnyTlsError::SessionClosed)),
+            "a reset before handoff must reject the stale generation, got {}",
+            result
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "Ok(PooledStream)".to_string())
+        );
+        wait_pool(&client, 0, 0).await;
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
