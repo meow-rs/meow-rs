@@ -70,7 +70,7 @@ impl HostResolver for ResolverHostHook {
         // `raw_os_error` (e.g. EMFILE opening the resolver socket), which
         // `is_local_resource_error` needs to see to keep local resource
         // exhaustion off the proxy-member health ledger (#682).
-        match self.active().resolve_ip(host).await {
+        match self.active().resolve_ip_for_proxy_server(host).await {
             Ok(Some(ip)) => Ok(ip),
             Ok(None) => Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -81,7 +81,7 @@ impl HostResolver for ResolverHostHook {
     }
 
     async fn resolve_all(&self, host: &str) -> io::Result<Vec<IpAddr>> {
-        match self.active().resolve_ips(host).await {
+        match self.active().resolve_ips_for_proxy_server(host).await {
             Ok(Some(ips)) => Ok(ips),
             Ok(None) => Err(io::Error::new(
                 io::ErrorKind::NotFound,

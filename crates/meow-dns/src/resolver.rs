@@ -436,10 +436,7 @@ fn clamp_ttl(raw: Duration) -> Duration {
 /// unconfigured environment. This mirrors mihomo's behaviour and the helper of
 /// the same name in `meow-config::ech_dns`; the logic is duplicated rather than
 /// shared because `meow-config` depends on `meow-dns`, not the reverse.
-///
-/// Public so `meow-config` can reuse it for the `dns.respect-rules` bootstrap
-/// of hostname upstreams in a config that carries no IP-literal nameserver.
-pub async fn system_nameservers() -> Vec<SocketAddr> {
+async fn system_nameservers() -> Vec<SocketAddr> {
     let mut out = Vec::new();
     #[cfg(unix)]
     {
@@ -1381,6 +1378,12 @@ impl Resolver {
             // filtered answer is `None`, not `Some(vec![])`.
             return Ok(self.filter_enabled_ips(&ips));
         }
+        self.resolve_ips_unfenced(host).await
+    }
+
+    /// [`Self::resolve_ips`] with the DNS-via-proxy fence bypassed — the
+    /// proxy-server path only. See [`Self::resolve_ips_for_proxy_server`].
+    async fn resolve_ips_unfenced(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         let lookup_host = if self.use_hosts {
             match self.lookup_hosts_entry(host) {
                 Some(HostsLookup::Addresses(ips)) => {
@@ -1530,6 +1533,42 @@ impl Resolver {
     pub async fn resolve_ip(&self, host: &str) -> io::Result<Option<IpAddr>> {
         Ok(self
             .resolve_ips(host)
+            .await?
+            .and_then(|ips| ips.into_iter().next()))
+    }
+
+    /// Resolve a **proxy server** hostname (`meow_common::HostResolver` hook
+    /// path) with one level of fence exemption.
+    ///
+    /// A DNS-via-proxy exchange marks its whole adapter dial with
+    /// `in_dns_via_proxy_dial`. The adapter then resolves its own server
+    /// hostname through this resolver, which would fall back to the system
+    /// resolver and bypass `dns.proxy-server-nameserver` — the opposite of
+    /// what that key exists for, and on a VPN-captured device it re-opens the
+    /// bootstrap loop. Running the real pipeline is safe here: the lookup key
+    /// is the proxy's server name, not the in-flight query's name, so the
+    /// single-flight entry that issued the dial is not the one this lookup
+    /// waits on. [`meow_common::socket_protect::in_proxy_server_resolution`]
+    /// bounds it to a single level.
+    pub async fn resolve_ips_for_proxy_server(
+        &self,
+        host: &str,
+    ) -> io::Result<Option<Vec<IpAddr>>> {
+        if meow_common::socket_protect::in_dns_via_proxy_dial()
+            && !meow_common::socket_protect::in_proxy_server_resolution()
+        {
+            return meow_common::socket_protect::proxy_server_resolution_scope(
+                self.resolve_ips_unfenced(host),
+            )
+            .await;
+        }
+        self.resolve_ips(host).await
+    }
+
+    /// [`Self::resolve_ips_for_proxy_server`] first address.
+    pub async fn resolve_ip_for_proxy_server(&self, host: &str) -> io::Result<Option<IpAddr>> {
+        Ok(self
+            .resolve_ips_for_proxy_server(host)
             .await?
             .and_then(|ips| ips.into_iter().next()))
     }
@@ -4881,6 +4920,66 @@ mod tests {
             0,
             "fenced lookups must never reach proxy.dial_tcp — the \
              pipeline ran (fence bypassed) if this is nonzero"
+        );
+    }
+
+    /// A proxy-server lookup (`dns.proxy-server-nameserver`, the
+    /// `HostResolver` hook path) must reach the configured upstream even
+    /// inside a DNS-via-proxy dial: falling back to system DNS there bypasses
+    /// the key and, on a VPN-captured device, re-opens the bootstrap loop.
+    /// The exempt entry point runs the real pipeline (and therefore dials the
+    /// upstream); the plain one still answers locally.
+    #[tokio::test]
+    async fn proxy_server_lookup_bypasses_the_dns_via_proxy_fence() {
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            false,
+        );
+        let dials = Arc::new(AtomicUsize::new(0));
+        resolver.main = vec![Arc::new(
+            DnsClient::udp("203.0.113.53:53".parse().unwrap()).with_proxy(Arc::new(ErrnoProxy {
+                health: meow_common::ProxyHealth::new(),
+                gate: None,
+                dials: Arc::clone(&dials),
+            })),
+        )];
+
+        let scoped = meow_common::socket_protect::dns_via_proxy_dial_scope(async {
+            // Plain resolve: fenced, answers from hosts/cache/system — never
+            // touches the proxy client.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(15),
+                resolver.resolve_ips("proxy-node.invalid"),
+            )
+            .await
+            .expect("fenced lookup must complete");
+            assert_eq!(
+                dials.load(Ordering::SeqCst),
+                0,
+                "the plain path must stay fenced"
+            );
+
+            // Proxy-server resolve: exempt once, so the pipeline runs and
+            // dials the upstream (the stub proxy fails the dial).
+            let result = tokio::time::timeout(
+                Duration::from_secs(15),
+                resolver.resolve_ips_for_proxy_server("proxy-node.invalid"),
+            )
+            .await
+            .expect("exempt lookup must complete");
+            assert!(result.is_err(), "the stub proxy fails the dial: {result:?}");
+        });
+        tokio::time::timeout(Duration::from_secs(20), scoped)
+            .await
+            .expect("fenced proxy-server lookup must not stall");
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "the proxy-server path must reach the upstream exactly once"
         );
     }
 

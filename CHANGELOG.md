@@ -16,13 +16,15 @@ the canonical, in-repo source a release is cut from.
   (`metadata.type = inner`), exactly as mihomo's `DNSDialer` does.
   `proxy-server-nameserver` is required (mihomo parity) and is the resolver
   that keeps a rule-routed DNS dial from re-entering itself; the node policy
-  and `direct-nameserver` never use it. An explicit tag still wins, and
-  hostname upstreams are bootstrapped at build time (system resolvers when the
-  config has no IP-literal bootstrap) so rule matching sees a stable address;
-  an unresolvable name stays rule-routed and resolves per query instead of
-  failing the load. The resolver holds a forwarding cell that the application
-  fills with a weak-handle dialer, so rule/proxy edits apply per dial and a
-  `PUT /configs` rebuild keeps its usual semantics.
+  and `direct-nameserver` never use it. An explicit tag still wins; hostname
+  upstreams are resolved per dial through `proxy-server-nameserver`, keeping
+  the name for `DOMAIN` rules while the address feeds `IP-CIDR`/`GEOIP`; a
+  UDP upstream keeps its UDP associate (a hostname target rides the adapter's
+  write target) instead of silently being re-framed as TCP, and `NETWORK`
+  rules match the upstream transport. The resolver holds a forwarding cell that the
+  application fills with a weak-handle dialer *after* the route swap, so
+  rule/proxy edits apply per dial while a dial landing mid-commit fails closed
+  instead of reading the old rule table.
 - Proxy-provider payloads that are not YAML are retried as share-link
   lists: the body is base64-decoded when needed and each line is parsed as
   `ss://`, `vmess://`, `vless://`, `trojan://`, `hysteria2://`/`hy2://` or

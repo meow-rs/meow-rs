@@ -14,6 +14,10 @@ use tokio::sync::Notify;
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Valid,
+    /// One well-formed reply, no adversarial prelude — the domain-target
+    /// path cannot verify a peer (the adapter owns the destination), so it
+    /// has nothing to discriminate the decoys by.
+    ValidDomain,
     Unspecified,
     Mapped,
     MappedUnspecified,
@@ -60,6 +64,10 @@ impl ProxyPacketConn for Packet {
         response.metadata.message_type = MessageType::Response;
         response.metadata.truncation = self.0.mode == Mode::Truncated;
         let mut replies = self.0.replies.lock().unwrap();
+        if self.0.mode == Mode::ValidDomain {
+            replies.push_back((response.to_bytes().unwrap(), *addr));
+            return Ok(wire.len());
+        }
         // A wrong peer, malformed payload, wrong ID, or wrong question must
         // never finish the exchange (nor cause a TCP retry if TC is set).
         let mut bad = response.clone();
@@ -306,29 +314,39 @@ async fn udp_proxy_truncated_valid_answer_uses_same_proxy_tcp() {
     assert_eq!(state.seen.lock().unwrap().len(), 2);
 }
 
+/// An adapter without UDP still tunnels the query over TCP, but the metadata
+/// keeps the *upstream* transport: a `NETWORK,UDP` rule must match a UDP
+/// nameserver whether or not the adapter can carry datagrams. A TCP upstream
+/// over the same adapter reads `NETWORK,TCP`, as before.
 #[tokio::test]
-async fn udp_proxy_tcp_only_and_explicit_tcp_preserve_compatibility() {
-    for (udp, tcp) in [(false, false), (true, true)] {
+async fn udp_proxy_tcp_only_keeps_udp_metadata_over_tcp_framing() {
+    for (udp, tcp, expected) in [(false, false, Network::Udp), (true, true, Network::Tcp)] {
         let (client, state) = fixture(Mode::Valid, udp, tcp);
         client.query("fixture.test", RecordType::A).await.unwrap();
         assert_eq!(state.tcp.load(Ordering::SeqCst), 1);
         assert_eq!(state.sent.load(Ordering::SeqCst), 0);
         assert_eq!(state.closed.load(Ordering::SeqCst), 0);
-        assert_eq!(state.seen.lock().unwrap()[0].network, Network::Tcp);
+        assert_eq!(state.seen.lock().unwrap()[0].network, expected);
     }
 }
 
+/// A hostname upstream keeps remote resolution *and* stays UDP: the adapter
+/// receives the name as its write target (SOCKS5 / UoT domain form) and never
+/// a TCP tunnel, so the query's transport and its `NETWORK` rule outcome do
+/// not change. Adapters that cannot do UDP still fall back to TCP framing
+/// (see `udp_proxy_tcp_only_keeps_udp_metadata_over_tcp_framing`).
 #[tokio::test]
-async fn udp_proxy_hostname_keeps_remote_resolution_over_tcp() {
-    let (client, state) = fixture(Mode::Valid, true, false);
+async fn udp_proxy_hostname_uses_the_udp_associate_with_a_domain_write_target() {
+    let (client, state) = fixture(Mode::ValidDomain, true, false);
     client
         .with_proxy_target(Arc::from("resolver.example"), 5353)
         .query("fixture.test", RecordType::A)
         .await
         .unwrap();
-    assert_eq!(state.sent.load(Ordering::SeqCst), 0);
-    assert_eq!(state.tcp.load(Ordering::SeqCst), 1);
+    assert_eq!(state.sent.load(Ordering::SeqCst), 1);
+    assert_eq!(state.tcp.load(Ordering::SeqCst), 0);
     let seen = state.seen.lock().unwrap();
+    assert_eq!(seen[0].network, Network::Udp);
     assert_eq!(seen[0].host, "resolver.example");
     assert_eq!(seen[0].dst_ip, None);
     assert_eq!(seen[0].dst_port, 5353);

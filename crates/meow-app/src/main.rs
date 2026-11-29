@@ -1760,9 +1760,7 @@ async fn run(
     // route table on every upstream dial, so later commits need no republish
     // (`install_resolver_everywhere` republishes only when the DNS build
     // hands out a fresh cell).
-    if let Some(cell) = &config.dns.respect_rules_cell {
-        meow_tunnel::rules_dialer::publish(cell, &tunnel);
-    }
+    meow_api::routes::publish_respect_rules(&config.dns, &tunnel);
 
     // Spawn periodic health checks for fallback / url-test proxy groups.
     // The supervisor lives on the tunnel so config reloads can reconcile

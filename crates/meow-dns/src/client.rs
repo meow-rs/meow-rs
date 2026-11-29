@@ -1564,8 +1564,19 @@ impl DnsClient {
                 )
             }
         };
+        // The rule engine matches `NETWORK` against the *upstream transport*,
+        // not the framing this client ends up using: a UDP nameserver must
+        // read as UDP even when the adapter only offers a TCP tunnel — the
+        // same split mihomo's `DNSDialer.DialContext(ctx, network, addr)`
+        // makes.
+        let network = match &self.transport {
+            Transport::Udp { .. } => Network::Udp,
+            #[cfg(feature = "quic-dns")]
+            Transport::Doq { .. } => Network::Udp,
+            _ => Network::Tcp,
+        };
         let metadata = Metadata {
-            network: Network::Tcp,
+            network,
             conn_type: ConnType::Inner,
             host,
             dst_ip,
@@ -2086,7 +2097,12 @@ impl DnsClient {
     ) -> Result<Message, ClientError> {
         if let Some(proxy) = self.proxy.as_ref() {
             if let Transport::Udp { addr } = &self.transport {
-                if proxy.support_udp() && self.proxy_target.is_none() {
+                // A hostname upstream takes the same UDP-associate path: the
+                // adapter carries the name as its write target, exactly like a
+                // proxied TCP connect does. Falling back to TCP framing would
+                // silently change the query's transport — and its `NETWORK`
+                // rule outcome.
+                if proxy.support_udp() {
                     return proxy_udp_exchange(self, proxy, *addr, wire, expected).await;
                 }
             }
@@ -2312,26 +2328,44 @@ async fn proxy_udp_exchange(
     expected: &ExpectedResponse,
 ) -> Result<Message, ClientError> {
     use meow_common::{ConnType, Metadata, Network};
-    // Same canonicalization as proxy_dial: an adapter dialing dst_ip
-    // verbatim (DirectAdapter) fails on v4-mapped IPv6 nameservers.
-    let addr = meow_common::canonical_socket_addr(addr);
+    // A hostname upstream keeps its name: the adapter resolves it remotely
+    // and encodes the domain as the UDP write target (SOCKS5 / UoT form), so
+    // the `addr` argument is advisory and replies cannot be verified against
+    // a literal. An IP upstream keeps today's exact behaviour.
+    let (host, dst_ip, dst_port) = match &client.proxy_target {
+        Some((host, port)) => (smol_str::SmolStr::from(host.as_ref()), None, *port),
+        None => {
+            // Same canonicalization as proxy_dial: an adapter dialing dst_ip
+            // verbatim (DirectAdapter) fails on v4-mapped IPv6 nameservers.
+            let addr = meow_common::canonical_socket_addr(addr);
+            (
+                smol_str::SmolStr::from(addr.ip().to_string()),
+                Some(addr.ip()),
+                addr.port(),
+            )
+        }
+    };
     let metadata = Metadata {
         network: Network::Udp,
         conn_type: ConnType::Inner,
-        host: smol_str::SmolStr::from(addr.ip().to_string()),
-        dst_ip: Some(addr.ip()),
-        dst_port: addr.port(),
+        host,
+        dst_ip,
+        dst_port,
         internal: true,
         ..Default::default()
     };
+    // The peer argument is only consulted by adapters without a write target
+    // (IP upstreams); a domain target's peer is advisory by contract.
+    let expected_peer = dst_ip.map(|ip| SocketAddr::new(ip, dst_port));
     let packet = DnsPacket(
         meow_common::socket_protect::dns_via_proxy_dial_scope(proxy.dial_udp(&metadata))
             .await
             .map_err(|e| e.into_io_error("dns-via-proxy UDP dial"))?,
     );
+    let advisory_peer = SocketAddr::from(([0, 0, 0, 0], dst_port));
     let written = packet
         .0
-        .write_packet(wire, &addr)
+        .write_packet(wire, expected_peer.as_ref().unwrap_or(&advisory_peer))
         .await
         .map_err(|e| e.into_io_error("dns-via-proxy UDP send"))?;
     if written != wire.len() {
@@ -2348,11 +2382,15 @@ async fn proxy_udp_exchange(
             .map_err(|e| e.into_io_error("dns-via-proxy UDP receive"))?;
         // Bound transports may report an unspecified source by contract.
         // For per-packet transports verify both address and port, accepting
-        // equivalent IPv4-mapped IPv6 representations.
-        if !peer.ip().to_canonical().is_unspecified()
-            && (peer.ip().to_canonical() != addr.ip().to_canonical() || peer.port() != addr.port())
-        {
-            continue;
+        // equivalent IPv4-mapped IPv6 representations. A hostname upstream has
+        // no literal to verify against — its write target owns the peer.
+        if let Some(expected) = expected_peer {
+            if !peer.ip().to_canonical().is_unspecified()
+                && (peer.ip().to_canonical() != expected.ip().to_canonical()
+                    || peer.port() != expected.port())
+            {
+                continue;
+            }
         }
         let Some(bytes) = buf.get(..n) else {
             return Err(ClientError::Protocol("oversized DNS datagram read"));

@@ -66,12 +66,16 @@ rules:
   proxy-server hostnames for the rule-routed dial, which is what keeps that
   dial from re-entering the resolver it serves. `proxy-server-nameserver` and
   `direct-nameserver` are themselves never rule-routed.
-- Hostname upstreams (`https://dns.google/dns-query`) are resolved once at
-  config build through `default-nameserver` (falling back to the platform
-  resolvers when the config has no IP-literal bootstrap), so rule matching
-  normally sees a stable IP; mihomo resolves them per dial. An unresolvable
-  name is not a load error: the entry stays rule-routed and the dial resolves
-  it per query, which means IP/GEOIP rules will not match that upstream.
+- Hostname upstreams (`https://dns.google/dns-query`) are resolved **per
+  dial**, like mihomo's `DNSDialer`: the address is looked up through
+  `proxy-server-nameserver` (never through the rule-routed `nameserver`), the
+  query name is kept for `DOMAIN` rules while the address feeds
+  `IP-CIDR`/`GEOIP`, and the adapter receives both. A name that cannot be
+  resolved at dial time leaves IP rules unmatched for that upstream; the
+  entry stays rule-routed rather than silently going direct.
+- `DNS over QUIC` upstreams still need an IP-literal server: the QUIC peer
+  must be known before the handshake, so a proxied QUIC *hostname* is a
+  config error (the same rule `?proxy=` entries follow today).
 - The decision is made per dial against the live route table, so `rules:` /
   `proxies:` edits apply to the next query without rebuilding the resolver.
   (`PUT /configs` still rebuilds it, like any other `#PROXY` reference.)

@@ -1618,12 +1618,11 @@ pub struct RawDns {
     /// Requires `proxy-server-nameserver` to be non-empty (mihomo parity): it
     /// is the resolver used for proxy-server hostnames, so it is what keeps a
     /// rule-routed DNS dial from re-entering itself. Hostname nameserver URLs
-    /// under `respect-rules` are resolved at build time through
-    /// `default-nameserver` (falling back to the system resolvers when the
-    /// config has no IP-literal bootstrap), so rule matching normally sees a
-    /// stable IP. An unresolvable name is not fatal: the entry stays
-    /// rule-routed and the dial resolves it per query — mihomo's own
-    /// behaviour — so IP/GEOIP rules will not match that upstream.
+    /// are resolved **per dial** through that resolver (mihomo's
+    /// `DNSDialer`), keeping `Host` for domain rules while filling the
+    /// address for IP/GEOIP rules. Untagged bootstrap upstreams are never
+    /// reused for this: the config's own `nameserver` list only carries the
+    /// resolver, it is not a bootstrap source for rule-routed entries.
     pub respect_rules: Option<bool>,
     pub fake_ip_filter: Option<Vec<String>>,
     /// If false, the hosts trie lookup is skipped entirely at query time.

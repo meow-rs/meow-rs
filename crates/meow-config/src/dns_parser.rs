@@ -247,8 +247,8 @@ pub async fn parse_dns(
         respect_registry.as_ref().unwrap_or(proxy_registry);
     let (main_urls, fallback_urls) = if respect_rules {
         (
-            apply_respect_rules(main_urls, "dns.nameserver", &policy_bootstrap_clients).await?,
-            apply_respect_rules(fallback_urls, "dns.fallback", &policy_bootstrap_clients).await?,
+            apply_respect_rules(main_urls),
+            apply_respect_rules(fallback_urls),
         )
     } else {
         (main_urls, fallback_urls)
@@ -382,6 +382,12 @@ pub async fn parse_dns(
                 if !nsp_map.is_empty() && dns.direct_nameserver_follow_policy.unwrap_or(false) =>
             {
                 let bootstrap_clients = policy_bootstrap_clients.clone();
+                // `direct-nameserver-follow-policy` reuses the *main* policy,
+                // so it keeps the main policy's rule routing: the exemption
+                // covers the `direct-nameserver` list itself, not the
+                // upstreams its policy borrows (mihomo hands the direct
+                // resolver the same `[]Policy` slice under
+                // `DirectFollowPolicy`).
                 let mut policy = build_nameserver_policy(
                     nsp_map,
                     geosite.as_ref(),
@@ -389,7 +395,7 @@ pub async fn parse_dns(
                     proxy_registry,
                     rule_providers,
                     strict,
-                    false,
+                    respect_rules,
                 )
                 .await?;
                 if let Some(exclusive) = dns.nameserver_policy_exclusive {
@@ -1363,73 +1369,26 @@ async fn build_policy_resolvers(
     Ok(resolvers)
 }
 
-/// mihomo `respect-rules`, per entry: resolve a hostname upstream to the IP
-/// the bootstrap resolvers return, then tag the entry with the rule-routed
+/// mihomo `respect-rules`, per entry: tag the entry with the rule-routed
 /// sentinel so the built client dials through the resolver's cell.
 ///
-/// mihomo resolves the nameserver hostname per dial (`DNSDialer.DialContext`
-/// → `ResolveIPWithResolver`); meow-rs resolves it once here so the rule scan
-/// sees an address without re-entering the resolver it is serving. An
-/// unresolvable name is *not* fatal — the entry stays rule-routed with its
-/// hostname, and the dial degrades to per-dial resolution (mihomo's own
-/// behaviour, and the same degradation a `#DIRECT` + domain upstream already
-/// has). Untagging it instead would silently bypass the rule engine.
-async fn apply_respect_rules(
-    entries: Vec<NameServerEntry>,
-    key: &str,
-    bootstrap_clients: &[Arc<DnsClient>],
-) -> Result<Vec<NameServerEntry>, anyhow::Error> {
-    let mut out = Vec::with_capacity(entries.len());
-    // `default-nameserver`/`nameserver` may hold no IP-literal entry at all
-    // (a pure-DoH config); mihomo bootstraps such a hostname through the
-    // system resolvers, so do the same rather than dropping rule routing.
-    let mut clients = bootstrap_clients.to_vec();
-    if clients.is_empty()
-        && entries
-            .iter()
-            .any(|entry| nameserver_hostname(&entry.url).is_some())
-    {
-        clients = system_bootstrap_clients().await;
-    }
-    for mut entry in entries {
-        // An explicit tag is the operator's own route decision; `rcode://`
-        // entries never dial at all.
-        if entry.proxy.is_none() && !matches!(entry.url, NameServerUrl::RCode { .. }) {
-            if let Some(host) = nameserver_hostname(&entry.url) {
-                let url_str = entry.url.to_string();
-                match resolve_policy_hostname_url(entry.url.clone(), key, &url_str, &clients).await
-                {
-                    Some(url) => entry.url = url,
-                    None => warn!(
-                        "{key}: 'respect-rules' could not resolve upstream hostname '{host}' in \
-                         '{url_str}' at build time; keeping the name — the rule-routed dial \
-                         resolves it per query, so IP/GEOIP rules will not match it"
-                    ),
-                }
-            }
-            entry.proxy = Some(meow_dns::RESPECT_RULES_PROXY.to_string());
-        }
-        out.push(entry);
-    }
-    Ok(out)
-}
-
-/// Bootstrap clients built from the platform resolvers, for a config whose
-/// `default-nameserver`/`nameserver` holds only hostname entries
-/// (`Resolver::system_nameservers` mirrors mihomo's system-DNS bootstrap).
-async fn system_bootstrap_clients() -> Vec<Arc<DnsClient>> {
-    let resolved = HashMap::new();
-    meow_dns::system_nameservers()
-        .await
+/// No address resolution happens here. mihomo resolves the nameserver
+/// hostname **per dial** (`DNSDialer.DialContext` → `ResolveIPWithResolver`)
+/// and keeps `Host` while filling `DstIP`, so `DOMAIN,<upstream-host>,<proxy>`
+/// rules can match and IP rules see a fresh answer. Rewriting the URL to an IP
+/// here would freeze the address (ignoring TTL/rotation) and turn the metadata
+/// host into a literal — quietly changing rule outcomes, and leaving untagged
+/// bootstrap traffic on an upstream the rules were meant to route.
+fn apply_respect_rules(entries: Vec<NameServerEntry>) -> Vec<NameServerEntry> {
+    entries
         .into_iter()
-        .map(|addr| {
-            Resolver::build_single_resolver(
-                &NameServerUrl::Udp {
-                    addr: HostOrIp::Ip(addr.ip()),
-                    port: addr.port(),
-                },
-                &resolved,
-            )
+        .map(|mut entry| {
+            // An explicit tag is the operator's own route decision; `rcode://`
+            // entries never dial at all.
+            if entry.proxy.is_none() && !matches!(entry.url, NameServerUrl::RCode { .. }) {
+                entry.proxy = Some(meow_dns::RESPECT_RULES_PROXY.to_string());
+            }
+            entry
         })
         .collect()
 }
@@ -1445,25 +1404,6 @@ fn reject_reserved_proxy_tag(entries: &[NameServerEntry], key: &str) -> Result<(
         }
     }
     Ok(())
-}
-
-/// The hostname an entry dials, when it has one.
-fn nameserver_hostname(url: &NameServerUrl) -> Option<&str> {
-    let (NameServerUrl::Udp { addr, .. }
-    | NameServerUrl::Tcp { addr, .. }
-    | NameServerUrl::Tls { addr, .. }
-    | NameServerUrl::Https { addr, .. }
-    | NameServerUrl::Quic { addr, .. }) = url
-    else {
-        // `rcode://` never dials, and `NameServerUrl` is `#[non_exhaustive]`:
-        // a future transport that dials a hostname must be added above, or it
-        // would skip the build-time resolution and reach the dial as a name.
-        return None;
-    };
-    match addr {
-        HostOrIp::Host(host) => Some(host.as_str()),
-        HostOrIp::Ip(_) => None,
-    }
 }
 
 async fn resolve_policy_hostname_url(
@@ -4916,9 +4856,7 @@ mod tests {
             "rcode://success".to_string(),
         ])
         .unwrap();
-        let out = apply_respect_rules(entries, "dns.fallback", &[])
-            .await
-            .unwrap();
+        let out = apply_respect_rules(entries);
         assert_eq!(out[0].proxy.as_deref(), Some(meow_dns::RESPECT_RULES_PROXY));
         assert_eq!(out[1].proxy.as_deref(), Some("Proxy"));
         assert!(matches!(out[2].url, NameServerUrl::RCode { .. }));

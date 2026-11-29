@@ -31,6 +31,12 @@ use tracing::debug;
 /// exists" and no delay history.
 pub struct RulesDialer {
     inner: Weak<TunnelInner>,
+    /// Resolver that fills `dst_ip` for a hostname upstream before the rule
+    /// scan. mihomo resolves the nameserver with the dialer's resolver and
+    /// keeps `Host`, so both domain and IP rules can match; meow-rs passes the
+    /// proxy-server resolver (`dns.proxy-server-nameserver`), which is the
+    /// rule-free bootstrap path the key already requires.
+    resolver: Option<Arc<meow_dns::Resolver>>,
     /// Inert health cell — the router is never probed (it is not in the route
     /// table), and `ProxyAdapter::health` must return a reference that does not
     /// borrow through a lock guard.
@@ -38,9 +44,10 @@ pub struct RulesDialer {
 }
 
 impl RulesDialer {
-    pub fn new(inner: Weak<TunnelInner>) -> Self {
+    pub fn new(inner: Weak<TunnelInner>, resolver: Option<Arc<meow_dns::Resolver>>) -> Self {
         Self {
             inner,
+            resolver,
             health: ProxyHealth::new(),
         }
     }
@@ -48,25 +55,48 @@ impl RulesDialer {
     /// The tunnel's decision for `metadata`, plus the route generation it came
     /// from. The caller must keep the returned target alive across the dial —
     /// it pins the generation's dialer registry (see [`ResolvedTarget`]).
-    async fn resolve(&self, metadata: &Metadata) -> Result<ResolvedTarget> {
+    async fn resolve(&self, metadata: &Metadata) -> Result<(ResolvedTarget, Metadata)> {
         let inner = self.inner.upgrade().ok_or_else(|| {
             MeowError::Proxy("dns.respect-rules: the owning tunnel no longer exists".into())
         })?;
+        // mihomo's `DNSDialer` resolves the nameserver address before the rule
+        // scan and keeps `Host` — `DOMAIN` rules see the name, `IP-CIDR`/
+        // `GEOIP` see a fresh address, and the adapter receives both. The
+        // lookup runs on the fence-exempt proxy-server path: this dial is
+        // already inside a DNS exchange, and the proxy resolver is the
+        // bootstrap that must never be rule-routed.
+        let mut resolved = metadata.clone();
+        if resolved.dst_ip.is_none() && !resolved.host.is_empty() {
+            if let Some(resolver) = &self.resolver {
+                match resolver.resolve_ip_for_proxy_server(&resolved.host).await {
+                    Ok(Some(ip)) => resolved.dst_ip = Some(ip),
+                    Ok(None) => debug!(
+                        upstream = %resolved.host,
+                        "dns.respect-rules: upstream hostname has no address; IP rules will not match it"
+                    ),
+                    Err(error) => debug!(
+                        upstream = %resolved.host,
+                        %error,
+                        "dns.respect-rules: upstream hostname lookup failed; IP rules will not match it"
+                    ),
+                }
+            }
+        }
         // `resolve_proxy` is mihomo's `resolveMetadata`: special-proxy forward,
         // then mode dispatch (direct/global/rule), then the rule scan with lazy
         // IP/process enrichment. `metadata.type` is `inner`, so a process rule
         // never triggers an OS lookup on the DNS path.
-        let target = inner.resolve_proxy(metadata).await.ok_or_else(|| {
+        let target = inner.resolve_proxy(&resolved).await.ok_or_else(|| {
             MeowError::Proxy("dns.respect-rules: the rule engine returned no decision".into())
         })?;
         debug!(
-            upstream = %metadata.host,
-            port = metadata.dst_port,
+            upstream = %resolved.host,
+            port = resolved.dst_port,
             adapter = target.adapter.name(),
             rule = %target.rule_name,
             "dns.respect-rules: nameserver dial routed"
         );
-        Ok(target)
+        Ok((target, resolved))
     }
 }
 
@@ -77,8 +107,12 @@ impl RulesDialer {
 /// contract lives in one place. Publish *before* the resolver generation
 /// becomes reachable (`Tunnel::set_resolver`): a query that lands on the new
 /// generation while its cell is still empty fails its rule-routed dial.
-pub fn publish(cell: &meow_dns::RespectRulesCell, tunnel: &crate::Tunnel) {
-    *cell.write() = Some(Arc::new(RulesDialer::new(tunnel.weak_inner())));
+pub fn publish(
+    cell: &meow_dns::RespectRulesCell,
+    tunnel: &crate::Tunnel,
+    resolver: Option<Arc<meow_dns::Resolver>>,
+) {
+    *cell.write() = Some(Arc::new(RulesDialer::new(tunnel.weak_inner(), resolver)));
 }
 
 #[async_trait::async_trait]
@@ -107,20 +141,15 @@ impl ProxyAdapter for RulesDialer {
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         // `target` owns the pinned route generation (see `ResolvedTarget`)
-        // and stays in scope for the whole dial.
-        self.resolve(metadata)
-            .await?
-            .adapter
-            .dial_tcp(metadata)
-            .await
+        // and stays in scope for the whole dial; `resolved` carries the
+        // address the rule scan saw, so the adapter dials the same one.
+        let (target, resolved) = self.resolve(metadata).await?;
+        target.adapter.dial_tcp(&resolved).await
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        self.resolve(metadata)
-            .await?
-            .adapter
-            .dial_udp(metadata)
-            .await
+        let (target, resolved) = self.resolve(metadata).await?;
+        target.adapter.dial_udp(&resolved).await
     }
 }
 
@@ -262,7 +291,7 @@ mod tests {
     #[tokio::test]
     async fn routes_the_upstream_dial_by_rule() {
         let tunnel = tunnel_with(&["IP-CIDR,192.0.2.0/24,HIT", "MATCH,MISS"]);
-        let dialer = RulesDialer::new(tunnel.weak_inner());
+        let dialer = RulesDialer::new(tunnel.weak_inner(), None);
 
         let Err(err) = dialer.dial_tcp(&upstream_meta("192.0.2.53")).await else {
             panic!("the recording proxy always fails the dial");
@@ -280,7 +309,7 @@ mod tests {
     #[tokio::test]
     async fn rules_swap_is_seen_by_the_next_dial() {
         let tunnel = tunnel_with(&["MATCH,MISS"]);
-        let dialer = RulesDialer::new(tunnel.weak_inner());
+        let dialer = RulesDialer::new(tunnel.weak_inner(), None);
         let Err(err) = dialer.dial_tcp(&upstream_meta("192.0.2.53")).await else {
             panic!("the recording proxy always fails the dial");
         };
@@ -303,10 +332,47 @@ mod tests {
     #[tokio::test]
     async fn udp_dials_follow_the_same_decision() {
         let tunnel = tunnel_with(&["IP-CIDR,192.0.2.0/24,HIT", "MATCH,MISS"]);
-        let dialer = RulesDialer::new(tunnel.weak_inner());
+        let dialer = RulesDialer::new(tunnel.weak_inner(), None);
         let mut meta = upstream_meta("192.0.2.53");
         meta.network = Network::Udp;
         let Err(err) = dialer.dial_udp(&meta).await else {
+            panic!("the recording proxy always fails the dial");
+        };
+        assert!(err.to_string().contains("HIT dialed"), "{err}");
+    }
+
+    fn hosts_resolver(entries: &[(&str, &str)]) -> Arc<meow_dns::Resolver> {
+        let mut trie = meow_trie::DomainTrie::new();
+        for (host, ip) in entries {
+            assert!(trie.insert(
+                host,
+                meow_dns::HostEntry::Addresses(vec![ip.parse().unwrap()]),
+            ));
+        }
+        Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            trie,
+            true,
+            false,
+        ))
+    }
+
+    /// mihomo parity: a hostname upstream is resolved **before** the rule
+    /// scan — `Host` stays for `DOMAIN` rules, `DstIP` is filled for
+    /// `IP-CIDR`/`GEOIP` — and the same metadata reaches the adapter.
+    #[tokio::test]
+    async fn hostname_upstream_is_resolved_before_the_rule_scan() {
+        let tunnel = tunnel_with(&["IP-CIDR,192.0.2.0/24,HIT", "MATCH,MISS"]);
+        let dialer = RulesDialer::new(
+            tunnel.weak_inner(),
+            Some(hosts_resolver(&[("dns.example.test", "192.0.2.53")])),
+        );
+        let mut meta = upstream_meta("192.0.2.53");
+        meta.host = "dns.example.test".into();
+        meta.dst_ip = None;
+        let Err(err) = dialer.dial_tcp(&meta).await else {
             panic!("the recording proxy always fails the dial");
         };
         assert!(err.to_string().contains("HIT dialed"), "{err}");
@@ -320,7 +386,7 @@ mod tests {
             let tunnel = tunnel_with(&["MATCH,MISS"]);
             tunnel.weak_inner()
         };
-        let dialer = RulesDialer::new(weak);
+        let dialer = RulesDialer::new(weak, None);
         let Err(err) = dialer.dial_tcp(&upstream_meta("192.0.2.53")).await else {
             panic!("a dead tunnel must not dial");
         };
