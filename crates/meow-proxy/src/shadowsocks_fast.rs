@@ -115,15 +115,13 @@ struct EncState {
     /// `None` for the server role — its plaintext stream carries no header.
     pending_header: Option<Bytes>,
     /// Waker of the most recent write-side poll that returned `Pending`
-    /// while `out_buf` was undrained. Write-side waiters are released by
-    /// drain completion wherever it happens — including inside
-    /// `poll_read`, whose own drain attempt may have overwritten the
-    /// write task's waker in the inner socket's single-per-direction
-    /// slot when the stream is split across tasks (vmess/mux layering):
-    /// without this handoff the overwritten write task would never be
-    /// re-polled even though admission could proceed. A stale waker
-    /// (cancelled write future) costs at most one spurious wake, which
-    /// every task must already tolerate.
+    /// while `out_buf` was undrained. Completion releases it wherever the
+    /// drain finishes; a read-driven drain that pends or errors releases
+    /// it immediately, because that read poll may have overwritten the
+    /// write task in the inner socket's single writable slot before going
+    /// silent (vmess/mux split layering). A stale waker (cancelled write
+    /// future) costs at most one spurious wake, which every task must
+    /// already tolerate.
     parked_write_waker: Option<Waker>,
 }
 
@@ -228,14 +226,19 @@ fn flush_internal<S: AsyncWrite + Unpin>(
     enc.flush_pos = 0;
     // Drain completion is the release condition for every write-side
     // waiter (admission, flush, shutdown all unblock only on an empty
-    // `out_buf`). Wake whichever waker last parked, unless it belongs
-    // to the task completing the drain right now.
+    // `out_buf`).
+    wake_parked_write_waker(enc, cx);
+    Poll::Ready(Ok(()))
+}
+
+/// Release the most recent write-side waiter, unless it belongs to the
+/// task polling right now.
+fn wake_parked_write_waker(enc: &mut EncState, cx: &mut Context<'_>) {
     if let Some(w) = enc.parked_write_waker.take() {
         if !w.will_wake(cx.waker()) {
             w.wake();
         }
     }
-    Poll::Ready(Ok(()))
 }
 
 /// Fill `dec.stage[0..need]` from `inner`. `Ok(true)` when complete;
@@ -720,18 +723,28 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
 /// dropped for the same reason as the accepting poll's opportunistic
 /// flush: the backlog stays in `out_buf`, a sticky error resurfaces on
 /// the next write-side drain, and a dead transport independently
-/// surfaces through the read path's own EOF/error. When the drain
-/// attempt pends, the inner socket's writable registration holds this
-/// task's waker, so the re-poll continues the drain — self-sustaining
-/// for any caller that keeps reading. Cost when `out_buf` is empty: one
-/// branch, no syscall.
+/// surfaces through the read path's own EOF/error.
+///
+/// A pending or failed drain attempt leaves this read task in the inner
+/// socket's single writable slot (or offers no further writable wake at
+/// all). Release a parked writer immediately in either case: its next
+/// poll always drives the drain, and if the backlog still pends it
+/// re-parks with its own registration. Without that re-drive a split
+/// read task that goes silent after a protocol terminator — while the
+/// write side legitimately stays open — can strand both the backlog and
+/// the parked writer after the socket becomes writable. The wake is
+/// taken, so each park epoch costs at most one wake; the no-backlog
+/// cost remains one branch.
 fn drive_drain_from_read<S: AsyncWrite + Unpin>(
     enc: &mut EncState,
     inner: &mut S,
     cx: &mut Context<'_>,
 ) {
     if enc.flush_pos < enc.out_buf.len() {
-        let _ = flush_internal(enc, inner, cx);
+        match flush_internal(enc, inner, cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(_)) | Poll::Pending => wake_parked_write_waker(enc, cx),
+        }
     }
 }
 
@@ -1224,6 +1237,140 @@ mod tests {
             .unwrap();
         assert_eq!(&reply, b"done");
         server.await.unwrap();
+    }
+
+    /// Duplex wrapper counting write-side `Pending` registrations. Forwarding
+    /// the caller's `Context` preserves the real single writable-slot behavior
+    /// of `tokio::io::DuplexStream`, unlike the state-machine mocks below.
+    struct ProbeDuplex {
+        inner: tokio::io::DuplexStream,
+        write_pends: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AsyncRead for ProbeDuplex {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for ProbeDuplex {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if r.is_pending() {
+                self.write_pends
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            r
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// Real split-task interleaving: the writer parks in `flush`, one read
+    /// poll overwrites the duplex's only writable waiter, and that read task
+    /// then stays alive without ever polling the codec again (the VMess
+    /// terminator shape). Once the peer opens capacity, the parked writer
+    /// must still resume and finish the drain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn split_read_stall_rekeys_writable_slot_to_parked_writer() {
+        let kind = CipherKind::AES_128_GCM;
+        let ctx_c = Context::new_shared(ServerType::Local);
+        let addr = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
+        let mut salt = vec![0u8; kind.salt_len()];
+        ctx_c.generate_nonce(kind, &mut salt, true);
+        let (client_io, mut peer) = tokio::io::duplex(24);
+        let write_pends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream = SsFastStream::new(
+            ProbeDuplex {
+                inner: client_io,
+                write_pends: std::sync::Arc::clone(&write_pends),
+            },
+            kind,
+            KEY,
+            &salt,
+            ctx_c,
+            &addr,
+        );
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let payload = vec![0xA5u8; 256];
+
+        let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move {
+            wr.write_all(&payload).await.unwrap();
+            wr.flush().await.unwrap();
+            let _ = flush_tx.send(());
+        });
+
+        // One `Pending` belongs to the accepting write's opportunistic
+        // drain, the second to the explicit flush. Reaching the second means
+        // the writer task is parked inside the codec.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while write_pends.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writer never parked in flush");
+
+        // Task B polls the read half exactly once, then remains alive but
+        // permanently silent toward the codec. Its drain attempt overwrites
+        // the duplex writable waiter before it goes silent.
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut scratch = [0u8; 1];
+            {
+                let mut read = Box::pin(rd.read(&mut scratch));
+                assert!(
+                    futures::poll!(&mut read).is_pending(),
+                    "no inbound ciphertext: the probe read must park"
+                );
+            }
+            let _ = polled_tx.send(());
+            let _ = release_rx.await;
+            drop(rd);
+        });
+        polled_rx.await.expect("read probe never polled");
+
+        // Continuously open wire capacity. If the writable slot still belongs
+        // to silent task B, the flush future never runs again.
+        let drainer = tokio::spawn(async move {
+            let mut buf = [0u8; 13];
+            loop {
+                if peer.read(&mut buf).await.unwrap() == 0 {
+                    break;
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), flush_rx)
+            .await
+            .expect("parked split writer stayed asleep after the wire became writable")
+            .expect("flush completion signal");
+        writer.await.expect("writer task");
+        let _ = release_tx.send(());
+        reader.await.expect("reader task");
+        drainer.abort();
     }
 
     // ───────────────────────── server side ─────────────────────────
@@ -2606,12 +2753,10 @@ mod tests {
     }
 
     /// Split-task handoff: a write admission parked in task A must be
-    /// released when the drain completes inside task B's *read* poll —
-    /// B's drain attempt may have overwritten A's registration in the
-    /// inner socket's single writer slot, so the socket's writable event
-    /// alone cannot be trusted to re-poll A. Also pins the continuation
-    /// invariant: a drain that cannot complete in one read poll resumes
-    /// across later read polls, byte-exact, with no write-side activity.
+    /// re-driven as soon as task B's read-side drain pends — B may go
+    /// silent after overwriting the inner socket's single writable slot.
+    /// Completion inside B's read poll remains the second release point.
+    /// The count assertions pin both wakes exactly once per park epoch.
     #[test]
     fn drain_completion_in_read_wakes_parked_write_task() {
         let kind = CipherKind::AES_128_GCM;
@@ -2644,12 +2789,13 @@ mod tests {
         assert!(pended.is_pending(), "{pended:?}");
         assert!(stream.enc.parked_write_waker.is_some());
 
-        // Task B reads (never any ciphertext inbound). Each read poll
-        // must drive the drain one budget segment further — three
-        // partial segments, then completion.
+        // Task B reads (never any ciphertext inbound). Each partial drain
+        // releases A exactly once; A's simulated re-poll establishes the
+        // next park epoch before B drives another segment.
         let mut scratch = [0u8; 64];
         let mut sink_len = 11;
-        for segment in [20usize, 30, 40] {
+        let mut expected_wakes = 0;
+        for (round, segment) in [20usize, 30, 40].into_iter().enumerate() {
             stream.inner.budget += segment;
             let mut rb = ReadBuf::new(&mut scratch);
             let r = Pin::new(&mut stream).poll_read(&mut cx_b, &mut rb);
@@ -2660,24 +2806,51 @@ mod tests {
                 sink_len,
                 "read poll must resume the drain by one segment"
             );
+            expected_wakes += 1;
             assert_eq!(
                 count_a.0.load(std::sync::atomic::Ordering::SeqCst),
-                0,
-                "drain incomplete: the write task must not be released yet"
+                expected_wakes,
+                "each incomplete read drain must wake the parked writer once"
+            );
+            assert!(stream.enc.parked_write_waker.is_none());
+
+            if round == 0 {
+                // Before A has rerun, another pending read drain must not
+                // emit a second wake for the same park epoch.
+                let mut rb = ReadBuf::new(&mut scratch);
+                let r = Pin::new(&mut stream).poll_read(&mut cx_b, &mut rb);
+                assert!(r.is_pending(), "no inbound ciphertext: {r:?}");
+                assert_eq!(
+                    count_a.0.load(std::sync::atomic::Ordering::SeqCst),
+                    expected_wakes,
+                    "same park epoch produced an extra wake"
+                );
+            }
+
+            // Simulate A running after its wake: the backlog is still
+            // stuck, so admission pends again and re-parks exactly once.
+            let repoll = Pin::new(&mut stream).poll_write(&mut cx_a, &input2);
+            assert!(repoll.is_pending(), "{repoll:?}");
+            assert!(stream.enc.parked_write_waker.is_some());
+            assert_eq!(
+                count_a.0.load(std::sync::atomic::Ordering::SeqCst),
+                expected_wakes,
+                "the writer's own re-park must not count as a handoff wake"
             );
         }
 
         // Final segment: the drain completes inside B's read poll — the
-        // exact moment the handoff fires.
+        // exact moment the completion handoff fires.
         stream.inner.budget += 1 << 20;
         {
             let mut rb = ReadBuf::new(&mut scratch);
             let r = Pin::new(&mut stream).poll_read(&mut cx_b, &mut rb);
             assert!(r.is_pending(), "no inbound ciphertext: {r:?}");
         }
+        expected_wakes += 1;
         assert_eq!(
             count_a.0.load(std::sync::atomic::Ordering::SeqCst),
-            1,
+            expected_wakes,
             "drain completion in a read must wake the parked write task"
         );
         assert!(stream.enc.parked_write_waker.is_none());
