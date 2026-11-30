@@ -10,7 +10,9 @@ use crate::session::stream_reader::{
     CLIENT_RECV_WINDOW_FRAMES, ClientDeliveryGuard, ClientDemuxCharge, ClientDemuxMeter,
     ClientRecvSlot, ClientRxMark, client_receive_channel,
 };
-use crate::session::writer::{ControlTicket, StreamWriter, WriteReceiver, WriteRequest};
+use crate::session::writer::{
+    ControlTicket, StreamWriter, WritePermit, WriteReceiver, WriteRequest,
+};
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
 use md5;
@@ -18,7 +20,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, mpsc, oneshot};
+use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 use tokio::time::{self, Duration, Instant, MissedTickBehavior};
 use tracing::{Instrument, Span, field, info_span};
 
@@ -3144,7 +3146,7 @@ enum WireFrame {
         stream_id: u32,
         header: [u8; HEADER_OVERHEAD_SIZE],
         data: Bytes,
-        _permit: Option<OwnedSemaphorePermit>,
+        _permit: Option<WritePermit>,
         _control: Option<ControlTicket>,
         completion: Option<oneshot::Sender<Result<()>>>,
         owner: Option<std::sync::Weak<Stream>>,
@@ -3156,7 +3158,7 @@ enum WireFrame {
     /// write moves it verbatim: no header reassembly, no payload copy.
     Wire {
         wire: Bytes,
-        _permit: Option<OwnedSemaphorePermit>,
+        _permit: Option<WritePermit>,
         completion: Option<oneshot::Sender<Result<()>>>,
     },
 }
@@ -3412,18 +3414,17 @@ mod tests {
                 crate::session::StreamReader::new(1, rx),
                 session.stream_data_tx.clone(),
             );
+            let flush = stream.flush_data();
+            tokio::pin!(flush);
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(stream.poll_flush_data(&mut cx).is_pending());
+            assert!(flush.as_mut().poll(&mut cx).is_pending());
 
             let worker = Arc::clone(&session);
             let task = tokio::spawn(async move { worker.process_stream_data().await });
-            time::timeout(
-                Duration::from_secs(2),
-                std::future::poll_fn(|cx| stream.poll_flush_data(cx)),
-            )
-            .await
-            .expect("flush barrier must resolve")
-            .unwrap();
+            time::timeout(Duration::from_secs(2), flush)
+                .await
+                .expect("flush barrier must resolve")
+                .unwrap();
 
             assert_eq!(
                 writes.load(std::sync::atomic::Ordering::Relaxed),
@@ -5832,16 +5833,14 @@ mod client_backpressure_tests {
         });
         let waker = Waker::from(Arc::clone(&probe));
         let mut cx = Context::from_waker(&waker);
-        {
-            let mut reader = stream.read_guard().await;
-            let mut storage = [0u8; 1];
-            let mut buf = tokio::io::ReadBuf::new(&mut storage);
-            assert!(
-                Pin::new(&mut reader)
-                    .poll_read(&mut cx, &mut buf)
-                    .is_pending()
-            );
-        }
+        let mut active_reader = stream.read_guard().await;
+        let mut storage = [0u8; 1];
+        let mut buf = tokio::io::ReadBuf::new(&mut storage);
+        assert!(
+            Pin::new(&mut active_reader)
+                .poll_read(&mut cx, &mut buf)
+                .is_pending()
+        );
 
         let write_gate = session.stream_receive_tx.write().await;
         let push = {
@@ -5966,16 +5965,28 @@ mod client_backpressure_tests {
 
     async fn arm_eof_probe(session: &Arc<Session>, stream: &Arc<Stream>) -> Arc<TerminalMapProbe> {
         let probe = terminal_probe(session, stream);
-        let waker = Waker::from(Arc::clone(&probe));
-        let mut cx = Context::from_waker(&waker);
-        let mut reader = stream.read_guard().await;
-        let mut storage = [0u8; 1];
-        let mut buf = ReadBuf::new(&mut storage);
-        assert!(
-            Pin::new(&mut reader)
-                .poll_read(&mut cx, &mut buf)
-                .is_pending()
-        );
+        let (armed_tx, armed_rx) = oneshot::channel();
+        let task_stream = Arc::clone(stream);
+        let task_probe = Arc::clone(&probe);
+        tokio::spawn(async move {
+            let mut reader = task_stream.read_guard().await;
+            {
+                let waker = Waker::from(task_probe);
+                let mut cx = Context::from_waker(&waker);
+                let mut storage = [0u8; 1];
+                let mut buf = ReadBuf::new(&mut storage);
+                assert!(
+                    Pin::new(&mut reader)
+                        .poll_read(&mut cx, &mut buf)
+                        .is_pending()
+                );
+            }
+            let _ = armed_tx.send(());
+            // The active framed handle, not a shared stream waiter, owns the
+            // pending interest. Keep it alive exactly like a real reader task.
+            std::future::pending::<()>().await
+        });
+        armed_rx.await.expect("EOF probe task arms its read");
         probe
     }
 
@@ -6486,8 +6497,9 @@ mod client_backpressure_tests {
         );
         stream.close_write_only_for_test();
         let fin_waker = probe(2, 32, None);
+        let mut shutdown_io = crate::session::stream::StreamIo::new(Arc::clone(&stream));
         assert!(
-            stream
+            shutdown_io
                 .poll_shutdown_data(&mut Context::from_waker(&fin_waker))
                 .is_pending()
         );
@@ -6550,7 +6562,8 @@ mod client_backpressure_tests {
             Err(AnyTlsError::Protocol(_))
         ));
         assert!(matches!(
-            stream.poll_shutdown_data(&mut Context::from_waker(Waker::noop())),
+            crate::session::stream::StreamIo::new(Arc::clone(&stream))
+                .poll_shutdown_data(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Err(_))
         ));
         assert!(!session.stream_data_tx.has_pending_controls());
@@ -6938,6 +6951,7 @@ mod client_backpressure_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn local_close_revokes_while_reader_mutex_is_held() {
         let (io, mut peer) = duplex(1 << 16);
         let (reader, writer) = tokio::io::split(io);
@@ -6976,7 +6990,7 @@ mod client_backpressure_tests {
         // The mutex is deliberately held across a partial max-frame read
         // and close: revocation is in the synchronous close path and must
         // not depend on the reader task.
-        let mut guard = stream.reader().lock().await;
+        let mut guard = stream.reader().lock().unwrap();
         let mut first = vec![0u8; 32 * 1024];
         guard.read_exact(&mut first).await.unwrap();
         assert_eq!(

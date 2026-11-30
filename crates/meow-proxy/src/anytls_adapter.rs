@@ -1682,6 +1682,7 @@ mod tests {
         let worker = Arc::clone(&session);
         tokio::spawn(async move { worker.process_stream_data().await });
         let (stream, _ack) = session.open_stream().await.unwrap();
+        let mut io = StreamIo::new(Arc::clone(&stream));
         let _ = wire_frame(&mut peer).await; // SYN
 
         let total = 512 * 1024usize;
@@ -1693,12 +1694,12 @@ mod tests {
             slot.extend_from_slice(&vec![0x41u8; n]);
             sent += n;
             let mut opt = Some(slot);
-            poll_fn(|cx| stream.poll_write_bytes_data(cx, &mut opt))
+            poll_fn(|cx| io.poll_write_bytes_data(cx, &mut opt))
                 .await
                 .unwrap();
             assert!(opt.is_none(), "slot must be fully drained at <=4MiB");
         }
-        poll_fn(|cx| stream.poll_flush_data(cx)).await.unwrap();
+        poll_fn(|cx| io.poll_flush_data(cx)).await.unwrap();
         drop(stream);
         session.close().await.unwrap();
 
@@ -1802,6 +1803,7 @@ mod tests {
             let s = Arc::clone(&session);
             feeders.push(tokio::spawn(async move {
                 let (stream, _ack) = s.open_stream().await.unwrap();
+                let mut io = StreamIo::new(Arc::clone(&stream));
                 let mut sent = 0usize;
                 while sent < 1024 * 1024 {
                     let mut slot = BytesMut::with_capacity(HEADER_OVERHEAD_SIZE + 65536);
@@ -1810,7 +1812,7 @@ mod tests {
                     slot.extend_from_slice(&vec![0x41u8; n]);
                     sent += n;
                     let mut opt = Some(slot);
-                    poll_fn(|cx| stream.poll_write_bytes_data(cx, &mut opt))
+                    poll_fn(|cx| io.poll_write_bytes_data(cx, &mut opt))
                         .await
                         .unwrap();
                 }

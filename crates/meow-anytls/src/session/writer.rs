@@ -4,10 +4,13 @@ use crate::protocol::{Command, Frame, HEADER_OVERHEAD_SIZE};
 use crate::session::stream::{FlushCommitToken, LocalFinCommitToken, WriteCompletion};
 use crate::util::{AnyTlsError, Result};
 use bytes::Bytes;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
+use std::task::{Context, Poll, Waker};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot};
 
 /// Largest payload one frame carries. Chosen so a relay-sized bulk fill
 /// plus its 7-byte header fits one 64 KiB scratch exactly: the relay
@@ -35,6 +38,297 @@ fn frame_payload_cap(cmd: Command) -> usize {
     }
 }
 
+/// Shared writer-budget state. The Tokio semaphore remains the actual
+/// permit allocator; this object is the single publication point through
+/// which owned-permit release, cancelled acquisitions and close notify
+/// zero-credit write observers.
+pub(crate) type WriteBudget = Arc<WriteBudgetInner>;
+
+pub(crate) struct WriteBudgetInner {
+    semaphore: Arc<Semaphore>,
+    state: Mutex<WriteBudgetState>,
+}
+
+#[derive(Default)]
+struct WriteBudgetState {
+    epoch: usize,
+    next_observer: u64,
+    observers: BTreeMap<u64, WriteBudgetObserver>,
+}
+
+struct WriteBudgetObserver {
+    needed: u32,
+    owner: usize,
+    waker: Waker,
+}
+
+impl WriteBudgetInner {
+    fn new(permits: usize) -> WriteBudget {
+        Arc::new(Self {
+            semaphore: Arc::new(Semaphore::new(permits)),
+            state: Mutex::new(WriteBudgetState {
+                epoch: 0,
+                next_observer: 1,
+                observers: BTreeMap::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.semaphore)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.semaphore.is_closed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observer_count(&self) -> usize {
+        self.state.lock().unwrap().observers.len()
+    }
+
+    pub(crate) fn epoch(&self) -> usize {
+        self.state.lock().unwrap().epoch
+    }
+
+    pub(crate) fn try_acquire_many_owned(
+        self: &Arc<Self>,
+        count: u32,
+    ) -> std::result::Result<WritePermit, TryAcquireError> {
+        Arc::clone(&self.semaphore)
+            .try_acquire_many_owned(count)
+            .map(|permit| WritePermit::new(permit, Arc::clone(self)))
+    }
+
+    pub(crate) fn acquire_owned(self: &Arc<Self>) -> BudgetAcquire {
+        self.acquire_many_owned(1)
+    }
+
+    pub(crate) fn acquire_many_owned(self: &Arc<Self>, count: u32) -> BudgetAcquire {
+        BudgetAcquire {
+            budget: Arc::clone(self),
+            inner: Box::pin(Arc::clone(&self.semaphore).acquire_many_owned(count)),
+            complete: false,
+        }
+    }
+
+    /// Publish a possible increase in available budget. Only observers whose
+    /// full request can currently be satisfied are detached; wakeup happens
+    /// after the registry lock has been released.
+    pub(crate) fn publish_change(&self) {
+        let waiters = {
+            let mut state = self.state.lock().unwrap();
+            state.epoch = state.epoch.wrapping_add(1);
+            let available = self.semaphore.available_permits();
+            let closed = self.semaphore.is_closed();
+            let keys = state
+                .observers
+                .iter()
+                .filter(|(_, observer)| closed || observer.needed as usize <= available)
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            keys.into_iter()
+                .filter_map(|id| {
+                    state
+                        .observers
+                        .remove(&id)
+                        .map(|observer| (id, observer.waker))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (_, waker) in waiters {
+            waker.wake();
+        }
+    }
+
+    fn close(&self) {
+        self.semaphore.close();
+        let waiters = {
+            let mut state = self.state.lock().unwrap();
+            state.epoch = state.epoch.wrapping_add(1);
+            std::mem::take(&mut state.observers)
+                .into_values()
+                .map(|observer| observer.waker)
+                .collect::<Vec<_>>()
+        };
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
+    /// Register a zero-credit observer only if the budget epoch observed
+    /// before the failed try-acquire is still current. Registration never
+    /// reserves permits; a cancellation can therefore leave at most this
+    /// inert record on its live handle.
+    pub(crate) fn register_observer(
+        self: &Arc<Self>,
+        epoch: usize,
+        needed: u32,
+        owner: usize,
+        waker: Waker,
+        registration: &mut Option<WriteObserverRegistration>,
+    ) -> WriteObserverRegister {
+        let mut replaced = None;
+        let result = {
+            let mut state = self.state.lock().unwrap();
+            if self.semaphore.is_closed() {
+                WriteObserverRegister::Closed
+            } else if state.epoch != epoch {
+                WriteObserverRegister::EpochChanged
+            } else {
+                let id = if let Some(existing) = registration.as_ref() {
+                    existing.id
+                } else {
+                    let id = state.next_observer;
+                    state.next_observer = state.next_observer.wrapping_add(1);
+                    id
+                };
+                replaced = state.observers.insert(
+                    id,
+                    WriteBudgetObserver {
+                        needed,
+                        owner,
+                        waker,
+                    },
+                );
+                WriteObserverRegister::Registered(id)
+            }
+        };
+        drop(replaced);
+        if let WriteObserverRegister::Registered(id) = result
+            && registration.is_none()
+        {
+            *registration = Some(WriteObserverRegistration {
+                budget: Arc::clone(self),
+                id,
+            });
+        }
+        result
+    }
+
+    fn unregister_observer(&self, id: u64) {
+        let removed = self.state.lock().unwrap().observers.remove(&id);
+        drop(removed);
+    }
+
+    /// Stream close detaches every zero-credit observer belonging to that
+    /// stream. Their handles still exist, so this is a wakeup rather than a
+    /// budget-epoch publication.
+    pub(crate) fn remove_owner_observers(&self, owner: usize) -> Vec<Waker> {
+        {
+            let mut state = self.state.lock().unwrap();
+            let keys = state
+                .observers
+                .iter()
+                .filter(|(_, observer)| observer.owner == owner)
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>();
+            keys.into_iter()
+                .filter_map(|id| state.observers.remove(&id).map(|observer| observer.waker))
+                .collect::<Vec<_>>()
+        }
+    }
+}
+
+pub(crate) enum WriteObserverRegister {
+    Registered(u64),
+    EpochChanged,
+    Closed,
+}
+
+pub(crate) struct WriteObserverRegistration {
+    budget: WriteBudget,
+    id: u64,
+}
+
+impl Drop for WriteObserverRegistration {
+    fn drop(&mut self) {
+        self.budget.unregister_observer(self.id);
+    }
+}
+
+/// Owned writer-budget permits. Moving the Tokio permit through the queue is
+/// unchanged; this wrapper only makes its terminal Drop the single observer
+/// publication point.
+pub(crate) struct WritePermit {
+    inner: Option<OwnedSemaphorePermit>,
+    budget: WriteBudget,
+}
+
+impl WritePermit {
+    pub(crate) fn new(permit: OwnedSemaphorePermit, budget: WriteBudget) -> Self {
+        Self {
+            inner: Some(permit),
+            budget,
+        }
+    }
+
+    pub(crate) fn split(&mut self, count: usize) -> Option<Self> {
+        self.inner
+            .as_mut()?
+            .split(count)
+            .map(|permit| Self::new(permit, Arc::clone(&self.budget)))
+    }
+}
+
+impl Drop for WritePermit {
+    fn drop(&mut self) {
+        if let Some(permit) = self.inner.take() {
+            drop(permit);
+            self.budget.publish_change();
+        }
+    }
+}
+
+/// Cancellation/interruption publication for a Tokio acquisition future.
+/// Dropping it while incomplete cannot tell whether Tokio had already
+/// assigned a permit internally; publishing anyway is a harmless extra
+/// observer wake, while omitting it would lose the real handoff case.
+pub(crate) struct BudgetAcquire {
+    budget: WriteBudget,
+    inner: Pin<
+        Box<
+            dyn Future<
+                    Output = std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError>,
+                > + Send,
+        >,
+    >,
+    complete: bool,
+}
+
+impl Future for BudgetAcquire {
+    type Output = std::result::Result<WritePermit, tokio::sync::AcquireError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        match this.inner.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(permit)) => {
+                this.complete = true;
+                Poll::Ready(Ok(WritePermit::new(permit, Arc::clone(&this.budget))))
+            }
+            Poll::Ready(Err(error)) => {
+                this.complete = true;
+                Poll::Ready(Err(error))
+            }
+        }
+    }
+}
+
+impl Drop for BudgetAcquire {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.budget.publish_change();
+        }
+    }
+}
+
 /// RAII token tracking an in-flight control frame so the session writer
 /// enforces its forward-progress deadline while at least one control frame
 /// is queued or writing, without imposing that timer on data-only batches.
@@ -51,7 +345,7 @@ impl Drop for ControlTicket {
 pub(crate) enum WriteRequest {
     Frame {
         frame: Frame,
-        _permit: Option<OwnedSemaphorePermit>,
+        _permit: Option<WritePermit>,
         _control: Option<ControlTicket>,
         completion: Option<oneshot::Sender<Result<()>>>,
         /// The `Stream` instance that issued this frame, when the frame
@@ -75,7 +369,7 @@ pub(crate) enum WriteRequest {
     /// writer moves it to the wire untouched.
     Wire {
         wire: Bytes,
-        _permit: Option<OwnedSemaphorePermit>,
+        _permit: Option<WritePermit>,
         completion: Option<oneshot::Sender<Result<()>>>,
     },
     Flush(Option<FlushCommitToken>),
@@ -84,7 +378,7 @@ pub(crate) enum WriteRequest {
 impl WriteRequest {
     pub(crate) fn frame(
         frame: Frame,
-        permit: Option<OwnedSemaphorePermit>,
+        permit: Option<WritePermit>,
         owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
         fin_commit: Option<LocalFinCommitToken>,
     ) -> Self {
@@ -174,7 +468,7 @@ impl Drop for WriteReceiver {
 #[derive(Clone)]
 pub struct StreamWriter {
     queue: Arc<Queue>,
-    pub(crate) budget: Arc<Semaphore>,
+    pub(crate) budget: WriteBudget,
     pending_controls: Arc<AtomicUsize>,
     pub(crate) control_notify: Arc<Notify>,
 }
@@ -183,7 +477,7 @@ impl StreamWriter {
     pub(crate) fn channel() -> (Self, WriteReceiver) {
         let writer = Self {
             queue: Arc::new(Queue::default()),
-            budget: Arc::new(Semaphore::new(QUEUED_FRAMES)),
+            budget: WriteBudgetInner::new(QUEUED_FRAMES),
             pending_controls: Arc::new(AtomicUsize::new(0)),
             control_notify: Arc::new(Notify::new()),
         };
@@ -339,7 +633,8 @@ impl StreamWriter {
                 "frame payload exceeds u16 length".into(),
             ));
         }
-        let permit = Arc::clone(&self.budget)
+        let permit = self
+            .budget
             .acquire_owned()
             .await
             .map_err(|_| AnyTlsError::SessionClosed)?;
@@ -369,7 +664,8 @@ impl StreamWriter {
                 "frame payload exceeds u16 length".into(),
             ));
         }
-        let permit = Arc::clone(&self.budget)
+        let permit = self
+            .budget
             .acquire_owned()
             .await
             .map_err(|_| AnyTlsError::SessionClosed)?;
