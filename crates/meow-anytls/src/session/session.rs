@@ -143,6 +143,15 @@ impl Drop for StreamRx {
     }
 }
 
+type EvictedStream = (Arc<Stream>, Option<StreamRx>, Option<OwnerEndCallback>);
+
+// Claiming the callback is collection, not notification: a waker re-entering
+// close_with_error must not settle an already-evicted lease first.
+fn collect_evicted_stream(stream: Arc<Stream>, receiver: Option<StreamRx>) -> EvictedStream {
+    let owner_end = stream.take_owner_end();
+    (stream, receiver, owner_end)
+}
+
 /// Type alias for new stream callback channel — BOUNDED: the accept
 /// queue is part of the stream-admission budget, so a stalled
 /// dispatcher can't let SYNs accumulate without limit.
@@ -751,25 +760,31 @@ impl Session {
             *callback_guard.lock().await = None;
         }
 
-        // Close all streams and notify pending waiters. The two map
-        // writes are the only awaits; `close_with_error`/`notify_synack`
-        // are synchronous, so eviction + close + wakeup is one atomic
-        // step — no cancellation point can orphan a waiter on an
-        // already-evicted stream (issue #621). Owner-end callbacks run
-        // after the map lock is dropped.
+        // Both map removals stay inside the paired write critical section.
+        // Destructors and waiter notifications run after it, still in one
+        // await-free terminal sequence (issue #621); owner callbacks last.
         let mut owner_ends = Vec::new();
-        {
+        let (removed_streams, orphaned_receivers) = {
             let mut streams = self.streams.write().await;
             let mut receive_map = self.stream_receive_tx.write().await;
+            let mut removed_streams = Vec::new();
             for (stream_id, stream) in streams.drain() {
-                let _ = stream.close_locally(AnyTlsError::SessionClosed);
-                stream.notify_synack(Err(AnyTlsError::SessionClosed));
-                receive_map.remove(&stream_id);
-                if let Some(callback) = stream.take_owner_end() {
-                    owner_ends.push((callback, OwnerEnd::Discard));
-                }
+                let receiver = receive_map.remove(&stream_id);
+                removed_streams.push(collect_evicted_stream(stream, receiver));
+            }
+            let orphaned_receivers: Vec<_> =
+                receive_map.drain().map(|(_, receiver)| receiver).collect();
+            (removed_streams, orphaned_receivers)
+        };
+        for (stream, receiver, owner_end) in removed_streams {
+            let _ = stream.close_locally(AnyTlsError::SessionClosed);
+            stream.notify_synack(Err(AnyTlsError::SessionClosed));
+            drop(receiver);
+            if let Some(callback) = owner_end {
+                owner_ends.push((callback, OwnerEnd::Discard));
             }
         }
+        drop(orphaned_receivers);
         fire_owner_ends(owner_ends);
 
         // Attempt to shutdown writer gracefully
@@ -1403,22 +1418,26 @@ impl Session {
                         // the same order `open_stream`/`close` use — so no
                         // observer can see the stream evicted from one map
                         // but present in the other (issue #621 review).
-                        let removed = {
+                        let (removed, receiver, owner_end) = {
                             let mut streams = self.streams.write().await;
                             let mut receive_map = self.stream_receive_tx.write().await;
                             let removed = streams.remove(&frame.stream_id);
-                            receive_map.remove(&frame.stream_id);
-                            removed
+                            let receiver = receive_map.remove(&frame.stream_id);
+                            let owner_end =
+                                removed.as_ref().and_then(|stream| stream.take_owner_end());
+                            (removed, receiver, owner_end)
                         };
                         if let Some(stream) = removed {
                             let error =
                                 AnyTlsError::Protocol(format!("Server error: {}", error_msg));
                             let _ = stream.close_locally(AnyTlsError::StreamClosed);
+                            drop(receiver);
                             stream.notify_synack(Err(error));
-                            if let Some(callback) = stream.take_owner_end() {
+                            if let Some(callback) = owner_end {
                                 callback(OwnerEnd::Discard);
                             }
                         } else {
+                            drop(receiver);
                             tracing::warn!(
                                 session_id = session_id,
                                 "[Session] Received SYNACK for unknown stream {}",
@@ -1483,19 +1502,17 @@ impl Session {
                 // before dropping the receive sender: dropping that sender is
                 // what publishes EOF, and an EOF-induced Drop must not enqueue
                 // a self-inflicted local FIN ahead of `close_locally`.
-                let (removed, local_fin_commit, receive_slot) = {
+                let (removed, receive_slot, owner_end) = {
                     let mut streams = self.streams.write().await;
                     let mut receive_map = self.stream_receive_tx.write().await;
                     let removed = streams.remove(&frame.stream_id);
-                    let local_fin_commit = removed
-                        .as_ref()
-                        .and_then(|stream| stream.close_locally(AnyTlsError::StreamClosed));
-                    (
-                        removed,
-                        local_fin_commit,
-                        receive_map.remove(&frame.stream_id),
-                    )
+                    let receive_slot = receive_map.remove(&frame.stream_id);
+                    let owner_end = removed.as_ref().and_then(|stream| stream.take_owner_end());
+                    (removed, receive_slot, owner_end)
                 };
+                let local_fin_commit = removed
+                    .as_ref()
+                    .and_then(|stream| stream.close_locally(AnyTlsError::StreamClosed));
                 #[cfg(test)]
                 {
                     let hold = self.remote_fin_hold.lock().unwrap().take();
@@ -1517,7 +1534,7 @@ impl Session {
                 // the SynAck landed.
                 if let Some(stream) = removed {
                     stream.notify_synack(Err(AnyTlsError::StreamClosed));
-                    if let Some(callback) = stream.take_owner_end() {
+                    if let Some(callback) = owner_end {
                         if let Some(commit) = local_fin_commit {
                             // A crossing FIN does not prove the already queued
                             // local FIN failed or committed. Its frame token
@@ -1728,23 +1745,25 @@ impl Session {
     /// synack-waiter. Leaves a newer stream that recycled `stream_id`
     /// untouched (F05/F06).
     async fn evict_stream_if_same(&self, stream_id: u32, expected: &Arc<Stream>, err: AnyTlsError) {
-        let removed = {
+        let evicted = {
             let mut streams = self.streams.write().await;
             let mut receive_map = self.stream_receive_tx.write().await;
             let matches = streams
                 .get(&stream_id)
                 .is_some_and(|cur| Arc::ptr_eq(cur, expected));
             if matches {
-                receive_map.remove(&stream_id);
-                streams.remove(&stream_id)
+                let removed = streams.remove(&stream_id);
+                let receiver = receive_map.remove(&stream_id);
+                removed.map(|stream| collect_evicted_stream(stream, receiver))
             } else {
                 None
             }
         };
-        if let Some(stream) = removed {
+        if let Some((stream, receiver, owner_end)) = evicted {
             let _ = stream.close_locally(AnyTlsError::StreamClosed);
+            drop(receiver);
             stream.notify_synack(Err(err));
-            if let Some(callback) = stream.take_owner_end() {
+            if let Some(callback) = owner_end {
                 callback(OwnerEnd::Discard);
             }
         }
@@ -2744,31 +2763,37 @@ impl Session {
         }
 
         let mut owner_ends = Vec::new();
+        let mut removed = Vec::new();
         if !fin_streams.is_empty() {
-            let mut streams = self.streams.write().await;
-            let mut receive_map = self.stream_receive_tx.write().await;
-            for (stream_id, owner) in fin_streams {
-                if let Some(owner) = &owner {
-                    let live = matches!(
-                        (owner.upgrade(), streams.get(&stream_id)),
-                        (Some(o), Some(current)) if Arc::ptr_eq(&o, current)
-                    );
-                    if !live {
-                        continue;
+            {
+                let mut streams = self.streams.write().await;
+                let mut receive_map = self.stream_receive_tx.write().await;
+                for (stream_id, owner) in fin_streams {
+                    if let Some(owner) = &owner {
+                        let live = streams
+                            .get(&stream_id)
+                            .is_some_and(|current| owner.as_ptr() == Arc::as_ptr(current));
+                        if !live {
+                            continue;
+                        }
+                    }
+                    if let Some(stream) = streams.remove(&stream_id) {
+                        let receiver = receive_map.remove(&stream_id);
+                        removed.push(collect_evicted_stream(stream, receiver));
                     }
                 }
-                if let Some(stream) = streams.remove(&stream_id) {
-                    receive_map.remove(&stream_id);
-                    let _ = stream.close_locally(AnyTlsError::StreamClosed);
-                    stream.notify_synack(Err(AnyTlsError::StreamClosed));
-                    if let Some(callback) = stream.take_owner_end() {
-                        let kind = if result.is_ok() {
-                            OwnerEnd::LocalFinCommitted
-                        } else {
-                            OwnerEnd::Discard
-                        };
-                        owner_ends.push((callback, kind));
-                    }
+            }
+            for (stream, receiver, owner_end) in removed {
+                let _ = stream.close_locally(AnyTlsError::StreamClosed);
+                drop(receiver);
+                stream.notify_synack(Err(AnyTlsError::StreamClosed));
+                if let Some(callback) = owner_end {
+                    let kind = if result.is_ok() {
+                        OwnerEnd::LocalFinCommitted
+                    } else {
+                        OwnerEnd::Discard
+                    };
+                    owner_ends.push((callback, kind));
                 }
             }
         }
@@ -5690,6 +5715,250 @@ mod client_backpressure_tests {
             "PSH wake ran while the slot lock or receive-map guard was still held"
         );
         let _ = session.close().await;
+    }
+
+    struct TerminalMapProbe {
+        session: Arc<Session>,
+        stream: Arc<Stream>,
+        good: AtomicUsize,
+        bad: AtomicUsize,
+        closed_at_eof: AtomicUsize,
+    }
+
+    impl TerminalMapProbe {
+        fn woke(&self) -> bool {
+            self.good.load(Ordering::SeqCst) != 0 || self.bad.load(Ordering::SeqCst) != 0
+        }
+    }
+
+    impl Wake for TerminalMapProbe {
+        fn wake(self: Arc<Self>) {
+            let mut good = 0;
+            let mut bad = 0;
+            if let Ok(guard) = self.session.streams.try_write() {
+                drop(guard);
+                good |= 1;
+            } else {
+                bad |= 1;
+            }
+            if let Ok(guard) = self.session.stream_receive_tx.try_write() {
+                drop(guard);
+                good |= 2;
+            } else {
+                bad |= 2;
+            }
+            self.good.fetch_or(good, Ordering::SeqCst);
+            self.bad.fetch_or(bad, Ordering::SeqCst);
+            if self.stream.is_closed() {
+                self.closed_at_eof.store(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn terminal_probe(session: &Arc<Session>, stream: &Arc<Stream>) -> Arc<TerminalMapProbe> {
+        Arc::new(TerminalMapProbe {
+            session: Arc::clone(session),
+            stream: Arc::clone(stream),
+            good: AtomicUsize::new(0),
+            bad: AtomicUsize::new(0),
+            closed_at_eof: AtomicUsize::new(0),
+        })
+    }
+
+    async fn open_terminal_stream(
+        session: &Arc<Session>,
+    ) -> (Arc<Stream>, tokio::sync::oneshot::Receiver<Result<()>>) {
+        session.open_stream().await.unwrap()
+    }
+
+    async fn arm_eof_probe(session: &Arc<Session>, stream: &Arc<Stream>) -> Arc<TerminalMapProbe> {
+        let probe = terminal_probe(session, stream);
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        let mut reader = stream.reader().lock().await;
+        let mut storage = [0u8; 1];
+        let mut buf = ReadBuf::new(&mut storage);
+        assert!(
+            Pin::new(&mut *reader)
+                .poll_read(&mut cx, &mut buf)
+                .is_pending()
+        );
+        probe
+    }
+
+    macro_rules! arm_close_and_synack_probes {
+        ($stream:ident, $synack:ident, $close_probe:ident, $synack_probe:ident) => {
+            let close_waiter = $stream.close_waiter();
+            tokio::pin!(close_waiter);
+            let close_waker = Waker::from(Arc::clone(&$close_probe));
+            let mut close_cx = Context::from_waker(&close_waker);
+            assert!(close_waiter.as_mut().poll(&mut close_cx).is_pending());
+            let mut synack_waiter = Box::pin($synack);
+            let synack_waker = Waker::from(Arc::clone(&$synack_probe));
+            let mut synack_cx = Context::from_waker(&synack_waker);
+            assert!(synack_waiter.as_mut().poll(&mut synack_cx).is_pending());
+        };
+    }
+
+    fn assert_terminal_probe(probe: &TerminalMapProbe, path: &str, kind: &str) {
+        assert!(probe.woke(), "{path}: {kind} wake never ran");
+        assert_eq!(
+            probe.bad.load(Ordering::SeqCst),
+            0,
+            "{path}: {kind} wake ran while a session map write guard was held"
+        );
+        assert_eq!(
+            probe.good.load(Ordering::SeqCst) & 3,
+            3,
+            "{path}: {kind} wake could not probe both session maps"
+        );
+        assert_eq!(
+            probe.closed_at_eof.load(Ordering::SeqCst),
+            1,
+            "{path}: {kind} wake ran before the stream write side closed"
+        );
+    }
+
+    fn assert_terminal_probes(
+        path: &str,
+        eof: &TerminalMapProbe,
+        close: &TerminalMapProbe,
+        synack: &TerminalMapProbe,
+    ) {
+        assert_terminal_probe(eof, path, "EOF");
+        assert_terminal_probe(close, path, "close");
+        assert_terminal_probe(synack, path, "SYNACK");
+    }
+
+    async fn terminal_fixture(
+        session: &Arc<Session>,
+    ) -> (
+        Arc<Stream>,
+        tokio::sync::oneshot::Receiver<Result<()>>,
+        Arc<TerminalMapProbe>,
+        Arc<TerminalMapProbe>,
+        Arc<TerminalMapProbe>,
+    ) {
+        let (stream, synack) = open_terminal_stream(session).await;
+        let eof_probe = arm_eof_probe(session, &stream).await;
+        let close_probe = terminal_probe(session, &stream);
+        let synack_probe = terminal_probe(session, &stream);
+        (stream, synack, eof_probe, close_probe, synack_probe)
+    }
+
+    fn bare_client_session() -> Arc<Session> {
+        Arc::new(Session::new_client(
+            tokio::io::empty(),
+            tokio::io::sink(),
+            test_padding().into_shared(),
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn session_close_terminal_wake_runs_outside_map_guards_after_write_close() {
+        let session = bare_client_session();
+        let (stream, synack, eof_probe, close_probe, synack_probe) =
+            terminal_fixture(&session).await;
+        arm_close_and_synack_probes!(stream, synack, close_probe, synack_probe);
+        session.close().await.unwrap();
+        assert_terminal_probes("session close", &eof_probe, &close_probe, &synack_probe);
+    }
+
+    #[tokio::test]
+    async fn synack_error_terminal_wake_runs_outside_map_guards_after_write_close() {
+        let session = bare_client_session();
+        let (stream, synack, eof_probe, close_probe, synack_probe) =
+            terminal_fixture(&session).await;
+        arm_close_and_synack_probes!(stream, synack, close_probe, synack_probe);
+        session
+            .handle_frame(Frame::with_data(
+                Command::SynAck,
+                stream.id(),
+                Bytes::from_static(b"refused"),
+            ))
+            .await
+            .unwrap();
+        assert_terminal_probes(
+            "SYNACK error refusal",
+            &eof_probe,
+            &close_probe,
+            &synack_probe,
+        );
+        let _ = session.close().await;
+    }
+
+    #[tokio::test]
+    async fn remote_fin_terminal_wake_runs_outside_map_guards_after_write_close() {
+        let session = bare_client_session();
+        let (stream, synack, eof_probe, close_probe, synack_probe) =
+            terminal_fixture(&session).await;
+        arm_close_and_synack_probes!(stream, synack, close_probe, synack_probe);
+        session
+            .handle_frame(Frame::control(Command::Fin, stream.id()))
+            .await
+            .unwrap();
+        assert_terminal_probes(
+            "remote FIN eviction",
+            &eof_probe,
+            &close_probe,
+            &synack_probe,
+        );
+        let _ = session.close().await;
+    }
+
+    #[tokio::test]
+    async fn evict_stream_terminal_wake_runs_outside_map_guards_after_write_close() {
+        let session = bare_client_session();
+        let (stream, synack, eof_probe, close_probe, synack_probe) =
+            terminal_fixture(&session).await;
+        arm_close_and_synack_probes!(stream, synack, close_probe, synack_probe);
+        session
+            .evict_stream_if_same(stream.id(), &stream, AnyTlsError::StreamClosed)
+            .await;
+        assert_terminal_probes(
+            "generation eviction",
+            &eof_probe,
+            &close_probe,
+            &synack_probe,
+        );
+        let _ = session.close().await;
+    }
+
+    #[tokio::test]
+    async fn writer_fin_terminal_wake_runs_outside_map_guards_after_write_close() {
+        let (io, _peer) = duplex(1 << 16);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_client(
+            reader,
+            writer,
+            test_padding().into_shared(),
+            None,
+        ));
+        let (stream, synack) = open_terminal_stream(&session).await;
+        stream.close_write_only_for_test();
+        let eof_probe = arm_eof_probe(&session, &stream).await;
+        let close_probe = terminal_probe(&session, &stream);
+        let synack_probe = terminal_probe(&session, &stream);
+        arm_close_and_synack_probes!(stream, synack, close_probe, synack_probe);
+        let writer_task = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.process_stream_data().await })
+        };
+        for _ in 0..100 {
+            if eof_probe.woke() {
+                break;
+            }
+            yield_turns(1).await;
+        }
+        assert_terminal_probes(
+            "writer FIN eviction",
+            &eof_probe,
+            &close_probe,
+            &synack_probe,
+        );
+        let _ = session.close().await;
+        let _ = timeout(Duration::from_secs(2), writer_task).await;
     }
 
     #[tokio::test]

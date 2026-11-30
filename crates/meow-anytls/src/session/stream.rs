@@ -100,6 +100,9 @@ impl Drop for LocalFinCommitToken {
 struct WriteState {
     closed: bool,
     fin_commit: Option<Arc<LocalFinCommit>>,
+    /// Whether the reserved FIN's queue attempt has finished. Starts true:
+    /// there is no outstanding reservation on a fresh stream.
+    fin_enqueue_done: bool,
     permits: PollSemaphore,
     flush: Option<oneshot::Receiver<Result<()>>>,
     waker: Option<Waker>,
@@ -188,6 +191,10 @@ pub struct Stream {
     /// receive slot, before its owner-end settlement can run.
     #[cfg(test)]
     close_error_revoke_hold: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
+    /// Test hook: pause the first close after `write_state` is released,
+    /// before its reserved FIN enters the session queue.
+    #[cfg(test)]
+    fin_enqueue_hold: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
 }
 
 impl Stream {
@@ -208,6 +215,7 @@ impl Stream {
                 write_state: Mutex::new(WriteState {
                     closed: false,
                     fin_commit: None,
+                    fin_enqueue_done: true,
                     permits,
                     flush: None,
                     waker: None,
@@ -220,6 +228,8 @@ impl Stream {
                 client_recv_slot,
                 #[cfg(test)]
                 close_error_revoke_hold: Mutex::new(None),
+                #[cfg(test)]
+                fin_enqueue_hold: Mutex::new(None),
             },
             synack_rx,
         )
@@ -331,6 +341,15 @@ impl Stream {
         *self.close_error_revoke_hold.lock().unwrap() = Some((entered, release));
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_fin_enqueue(
+        &self,
+        entered: Arc<std::sync::Barrier>,
+        release: Arc<std::sync::Barrier>,
+    ) {
+        *self.fin_enqueue_hold.lock().unwrap() = Some((entered, release));
+    }
+
     /// Returns the local FIN commit state already enqueued when this close
     /// ran, sampled under the same lock that sets `closed`.
     fn mark_closed(&self, send_fin: bool, terminate_recv: bool) -> Option<Arc<LocalFinCommit>> {
@@ -343,20 +362,35 @@ impl Stream {
         state.closed = true;
         // Drop a pending semaphore acquisition, releasing its reserved permits.
         state.permits = PollSemaphore::new(Arc::clone(&self.writer.budget));
-        if send_fin && state.fin_commit.is_none() && !was_closed {
+        let fin_enqueue = if send_fin && state.fin_commit.is_none() && !was_closed {
             let commit = LocalFinCommit::new();
             state.fin_commit = Some(Arc::clone(&commit));
+            state.fin_enqueue_done = false;
             // A pending flush may precede FIN. Shutdown must acknowledge a
             // fresh barrier after it, even if an earlier flush was cancelled.
             state.flush = None;
-            let _ = self.writer.enqueue_fin(
-                Frame::control(Command::Fin, self.id),
-                self.owner(),
-                LocalFinCommitToken::new(commit),
-            );
-        }
+            Some((commit, self.owner()))
+        } else {
+            None
+        };
         let waker = state.waker.take();
         drop(state);
+        #[cfg(test)]
+        if fin_enqueue.is_some() {
+            let hold = self.fin_enqueue_hold.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                entered.wait();
+                release.wait();
+            }
+        }
+        if let Some((commit, owner)) = fin_enqueue {
+            let _ = self.writer.enqueue_fin(
+                Frame::control(Command::Fin, self.id),
+                owner,
+                LocalFinCommitToken::new(commit),
+            );
+            self.write_state.lock().unwrap().fin_enqueue_done = true;
+        }
         // Local termination must not depend on a peer FIN, writer commit,
         // or the reader's Drop. Remote-FIN eviction deliberately passes
         // false here so receive-sender removal remains the EOF publication
@@ -382,6 +416,11 @@ impl Stream {
     /// Queue exactly one FIN after all accepted writes, including from Drop.
     pub fn close(&self) {
         self.mark_closed(true, true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_write_only_for_test(&self) {
+        self.mark_closed(true, false);
     }
 
     /// A future resolving when the stream dies — local close, peer FIN,
@@ -618,6 +657,24 @@ impl Stream {
 
     pub fn poll_shutdown_data(&self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.close();
+        // A racing close may have reserved FIN and released `write_state`
+        // without finishing its queue attempt. Shutdown's flush barrier must
+        // not pass that reservation, or it could acknowledge before FIN.
+        loop {
+            let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let enqueue_pending = {
+                let state = self.write_state.lock().unwrap();
+                state.fin_commit.is_some() && !state.fin_enqueue_done
+            };
+            if !enqueue_pending {
+                break;
+            }
+            if notified.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+        }
         self.poll_flush_data(cx)
     }
 }
@@ -658,6 +715,7 @@ impl Stream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(mut guard) => {
                 *pending = None;
+                drop(pending);
                 Pin::new(&mut *guard).poll_read(cx, buf)
             }
         }
@@ -762,7 +820,10 @@ impl AsyncWrite for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::stream_reader::{ClientDemuxMeter, client_receive_channel};
     use crate::session::writer::WriteRequest;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::mpsc;
 
@@ -1105,5 +1166,169 @@ mod tests {
                 assert_eq!(fins, 0, "closeLocally won: FIN suppressed");
             }
         }
+    }
+
+    struct WriteStateProbe {
+        stream: Arc<Stream>,
+        state: AtomicUsize,
+    }
+
+    impl Wake for WriteStateProbe {
+        fn wake(self: Arc<Self>) {
+            let mut bits = 0;
+            if let Ok(state) = self.stream.write_state.try_lock() {
+                bits |= 1;
+                bits |= usize::from(state.closed) << 1;
+                bits |= usize::from(state.fin_commit.is_some()) << 2;
+            }
+            self.state.store(bits, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn fin_enqueue_waker_runs_after_write_state_is_released() {
+        let (writer, mut rx) = StreamWriter::channel();
+        let (_, reader_rx) = mpsc::unbounded_channel();
+        let stream = Arc::new(Stream::new(1, StreamReader::new(1, reader_rx), writer).0);
+        let probe = Arc::new(WriteStateProbe {
+            stream: Arc::clone(&stream),
+            state: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        let mut recv = Box::pin(rx.recv());
+        assert!(recv.as_mut().poll(&mut cx).is_pending());
+
+        stream.close();
+        assert_eq!(
+            probe.state.load(Ordering::SeqCst),
+            0b111,
+            "FIN queue wake ran before write_state was released, closed, or committed"
+        );
+        assert_eq!(frame(recv.await.unwrap()).cmd, Command::Fin);
+        assert!(rx.try_recv().is_err());
+    }
+
+    struct PendingReadProbe {
+        stream: Arc<Stream>,
+        state: AtomicUsize,
+    }
+
+    impl Wake for PendingReadProbe {
+        fn wake(self: Arc<Self>) {
+            self.state.store(
+                if self.stream.pending_read.try_lock().is_ok() {
+                    1
+                } else {
+                    2
+                },
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn contended_read_releases_pending_lock_before_final_byte_wake() {
+        let meter = Arc::new(ClientDemuxMeter::default());
+        let (mark_tx, events, slot) = client_receive_channel(meter);
+        let reader = StreamReader::new_client(1, events, Arc::clone(&slot));
+        let (writer, _write_rx) = StreamWriter::channel();
+        let stream = Arc::new(Stream::new(1, reader, writer).0);
+        let mut noop_cx = Context::from_waker(Waker::noop());
+
+        let held_reader = stream.reader().lock().await;
+        let mut blocked_storage = [0u8; 1];
+        let mut blocked_buf = ReadBuf::new(&mut blocked_storage);
+        assert!(
+            stream
+                .poll_read_data(&mut noop_cx, &mut blocked_buf)
+                .is_pending()
+        );
+        assert!(stream.pending_read.lock().unwrap().is_some());
+
+        let delivery = slot
+            .offer_and_mark(Bytes::from_static(b"x"), &mark_tx)
+            .expect("empty client slot accepts one frame");
+        let probe = Arc::new(PendingReadProbe {
+            stream: Arc::clone(&stream),
+            state: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut probe_cx = Context::from_waker(&waker);
+        let wait = delivery.wait();
+        tokio::pin!(wait);
+        assert!(wait.as_mut().poll(&mut probe_cx).is_pending());
+
+        drop(held_reader);
+        assert!(
+            stream.reader.try_lock().is_err(),
+            "the queued owned lock must still own the reader mutex handoff"
+        );
+        let mut storage = [0u8; 1];
+        let mut buf = ReadBuf::new(&mut storage);
+        assert!(matches!(
+            stream.poll_read_data(&mut noop_cx, &mut buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(buf.filled(), b"x");
+        assert_eq!(
+            probe.state.load(Ordering::SeqCst),
+            1,
+            "final-byte delivery wake ran while pending_read was still held"
+        );
+        assert!(stream.pending_read.lock().unwrap().is_none());
+        assert!(wait.as_mut().poll(&mut noop_cx).is_ready());
+    }
+
+    #[tokio::test]
+    async fn racing_shutdown_flush_waits_for_reserved_fin_enqueue() {
+        let (stream, mut rx) = stream();
+        let stream = Arc::new(stream);
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        stream.hold_fin_enqueue(Arc::clone(&entered), Arc::clone(&release));
+        let close_task = {
+            let stream = Arc::clone(&stream);
+            tokio::task::spawn_blocking(move || stream.close())
+        };
+        let entered_task = {
+            let entered = Arc::clone(&entered);
+            tokio::task::spawn_blocking(move || entered.wait())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered_task)
+            .await
+            .expect("close did not reach the pre-enqueue hold")
+            .unwrap();
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            stream.poll_shutdown_data(&mut cx).is_pending(),
+            "shutdown must not queue its flush ahead of the reserved FIN"
+        );
+        assert!(rx.try_recv().is_err(), "no FIN or Flush is queued yet");
+
+        let release_task = {
+            let release = Arc::clone(&release);
+            tokio::task::spawn_blocking(move || release.wait())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), release_task)
+            .await
+            .expect("release barrier stalled")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+            .await
+            .expect("close task stalled")
+            .unwrap();
+
+        assert!(stream.poll_shutdown_data(&mut cx).is_pending());
+        assert_eq!(frame(rx.recv().await.unwrap()).cmd, Command::Fin);
+        let WriteRequest::Flush(flush) = rx.recv().await.unwrap() else {
+            panic!("shutdown must queue a flush behind FIN")
+        };
+        flush.send(Ok(())).unwrap();
+        assert!(matches!(
+            stream.poll_shutdown_data(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
     }
 }
