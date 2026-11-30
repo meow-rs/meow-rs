@@ -20,6 +20,7 @@ use meow_common::{
     AdapterType, DelayHistory, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
+use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use tracing::debug;
 
@@ -67,18 +68,29 @@ impl RulesDialer {
         // bootstrap that must never be rule-routed.
         let mut resolved = metadata.clone();
         if resolved.dst_ip.is_none() && !resolved.host.is_empty() {
-            if let Some(resolver) = &self.resolver {
-                match resolver.resolve_ip_for_proxy_server(&resolved.host).await {
-                    Ok(Some(ip)) => resolved.dst_ip = Some(ip),
-                    Ok(None) => debug!(
-                        upstream = %resolved.host,
-                        "dns.respect-rules: upstream hostname has no address; IP rules will not match it"
-                    ),
-                    Err(error) => debug!(
-                        upstream = %resolved.host,
-                        %error,
-                        "dns.respect-rules: upstream hostname lookup failed; IP rules will not match it"
-                    ),
+            let Some(resolver) = &self.resolver else {
+                return Err(MeowError::Proxy(
+                    "dns.respect-rules: no resolver is installed for the upstream hostname".into(),
+                ));
+            };
+            // mihomo terminates the dial at the first address-resolution
+            // failure (`tunnel/dns_dialer.go`): continuing would hand the
+            // query to the next rule — usually `MATCH,DIRECT` — which would
+            // resolve the same name again through the system resolver, the
+            // exact leak this key exists to prevent.
+            match resolver.resolve_ip_for_proxy_server(&resolved.host).await {
+                Ok(Some(ip)) => resolved.dst_ip = Some(ip),
+                Ok(None) => {
+                    return Err(MeowError::Proxy(format!(
+                        "dns.respect-rules: no address for upstream '{}'",
+                        resolved.host
+                    )))
+                }
+                Err(error) => {
+                    return Err(MeowError::Proxy(format!(
+                        "dns.respect-rules: upstream '{}' lookup failed: {error}",
+                        resolved.host
+                    )))
                 }
             }
         }
@@ -97,6 +109,38 @@ impl RulesDialer {
             "dns.respect-rules: nameserver dial routed"
         );
         Ok((target, resolved))
+    }
+}
+
+/// A packet conn whose send path ignores the caller's advisory peer and uses
+/// the address the rules resolved.
+///
+/// A UDP nameserver with a hostname target reaches the adapter as a name only;
+/// `DIRECT` then binds an unbound socket and writes to whatever peer the DNS
+/// client passes — the advisory `0.0.0.0` placeholder. Adapters that carry a
+/// domain write target (SOCKS5/UoT) ignore that argument, so re-pinning it is
+/// a no-op for them and the difference for `DIRECT`.
+struct PeerPinnedPacketConn {
+    inner: Box<dyn ProxyPacketConn>,
+    peer: SocketAddr,
+}
+
+#[async_trait::async_trait]
+impl ProxyPacketConn for PeerPinnedPacketConn {
+    async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        self.inner.read_packet(buf).await
+    }
+
+    async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
+        self.inner.write_packet(buf, &self.peer).await
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn close(&self) -> Result<()> {
+        self.inner.close()
     }
 }
 
@@ -149,7 +193,19 @@ impl ProxyAdapter for RulesDialer {
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         let (target, resolved) = self.resolve(metadata).await?;
-        target.adapter.dial_udp(&resolved).await
+        let conn = target.adapter.dial_udp(&resolved).await?;
+        // The DNS client dials a UDP upstream with an *advisory* peer (a
+        // hostname target has no literal). Pin the address the rule scan saw
+        // so the send path uses it: a `DIRECT` match without
+        // `dns.direct-nameserver` dials an unbound socket and forwards the
+        // caller's argument verbatim — `0.0.0.0:<port>` here.
+        match (resolved.dst_ip, metadata.dst_ip) {
+            (Some(ip), None) => Ok(Box::new(PeerPinnedPacketConn {
+                inner: conn,
+                peer: SocketAddr::new(ip, resolved.dst_port),
+            })),
+            _ => Ok(conn),
+        }
     }
 }
 
@@ -325,6 +381,122 @@ mod tests {
             panic!("the recording proxy always fails the dial");
         };
         assert!(err.to_string().contains("HIT dialed"), "{err}");
+    }
+
+    /// A hostname UDP upstream arrives with an advisory peer (`0.0.0.0`); the
+    /// address the rules resolved must be the one written to, or a `DIRECT`
+    /// match on an unbound socket sends the query nowhere.
+    #[tokio::test]
+    async fn udp_hostname_upstream_pins_the_resolved_peer() {
+        struct UdpRecording {
+            health: ProxyHealth,
+            wrote: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+        }
+        struct RecordingPacket {
+            wrote: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+        }
+        #[async_trait::async_trait]
+        impl ProxyPacketConn for RecordingPacket {
+            async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+                Err(MeowError::Proxy("no reply".into()))
+            }
+            async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
+                *self.wrote.lock().unwrap() = Some(*addr);
+                Ok(buf.len())
+            }
+            fn local_addr(&self) -> Result<SocketAddr> {
+                Ok("0.0.0.0:0".parse().unwrap())
+            }
+            fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        #[async_trait::async_trait]
+        impl ProxyAdapter for UdpRecording {
+            fn name(&self) -> &str {
+                "HIT"
+            }
+            fn addr(&self) -> &str {
+                ""
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Direct
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
+                Err(MeowError::Proxy("tcp not expected".into()))
+            }
+            async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+                Ok(Box::new(RecordingPacket {
+                    wrote: Arc::clone(&self.wrote),
+                }))
+            }
+        }
+        impl Proxy for UdpRecording {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        let wrote: Arc<std::sync::Mutex<Option<SocketAddr>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mut proxies: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            smol_str::SmolStr::new("HIT"),
+            Arc::new(UdpRecording {
+                health: ProxyHealth::new(),
+                wrote: Arc::clone(&wrote),
+            }) as Arc<dyn Proxy>,
+        );
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            false,
+        ));
+        let tunnel = crate::Tunnel::new(resolver);
+        tunnel.update_routing(
+            proxies,
+            rules(&["IP-CIDR,192.0.2.0/24,HIT"]),
+            Default::default(),
+            Default::default(),
+        );
+        let dialer = RulesDialer::new(
+            tunnel.weak_inner(),
+            Some(hosts_resolver(&[("dns.example.test", "192.0.2.53")])),
+        );
+        let mut meta = upstream_meta("192.0.2.53");
+        meta.host = "dns.example.test".into();
+        meta.dst_ip = None;
+        meta.network = Network::Udp;
+        meta.dst_port = 5353;
+        let conn = dialer.dial_udp(&meta).await.expect("udp dial");
+        conn.write_packet(b"x", &"0.0.0.0:5353".parse().unwrap())
+            .await
+            .expect("write");
+        assert_eq!(
+            wrote.lock().unwrap().expect("the wrapper wrote"),
+            "192.0.2.53:5353".parse::<SocketAddr>().unwrap()
+        );
     }
 
     /// A UDP upstream goes through `dial_udp` and must honour the same rule

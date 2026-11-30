@@ -149,39 +149,17 @@ pub async fn parse_dns(
         }
     }
 
-    // QUIC needs the peer address before the handshake, so a proxied QUIC
-    // upstream cannot be resolved remotely by the adapter — refuse it at load
-    // rather than hanging every query on an unanswerable handshake.
-    for entry in main_urls
-        .iter()
-        .chain(fallback_urls.iter())
-        .chain(default_ns_urls.iter())
-        .chain(proxy_ns_urls.iter())
-        .chain(direct_ns_urls.iter())
-    {
-        reject_proxied_quic_hostname(entry)?;
-    }
-    for map in effective_policy.iter().chain(effective_proxy_policy.iter()) {
-        for value in map.values() {
-            for url in value.as_urls() {
-                if let Ok(entry) = NameServerEntry::parse(url) {
-                    reject_proxied_quic_hostname(&entry)?;
-                }
-            }
-        }
-    }
-
     // mihomo `respect-rules`: route each untagged upstream's *own dial*
     // through the tunnel's rule engine (see `RawDns::respect_rules`). The
     // rule engine lives in the tunnel, which does not exist yet at this
     // point, so the resolver carries a forwarding cell and the owning
     // application publishes the real dialer afterwards.
     //
-    // Computed below the HTTP/3 capability guard on purpose:
-    // `build_policy_bootstrap_clients` builds real clients, and
-    // `Resolver::build_single_resolver` panics on an H3 entry when the build
-    // lacks `quic-dns` — the guard above exists to turn exactly that into a
-    // config error.
+    // Tagging runs *before* the QUIC checks below on purpose: a rule-routed
+    // entry is a proxied one, and a proxied hostname `quic://`/`h3=true`
+    // upstream must be refused at load (the QUIC peer is needed before the
+    // handshake). Tagging is pure — nothing here builds clients — so this
+    // ordering carries no panic risk.
     let respect_rules = dns.respect_rules.unwrap_or(false);
     let respect_rules_cell: Option<meow_dns::RespectRulesCell> = if respect_rules {
         // mihomo parity: the bootstrap resolver for proxy server hostnames is
@@ -230,10 +208,23 @@ pub async fn parse_dns(
     } else {
         None
     };
-    // Built before any tagging: a rule-routed upstream carries a proxy tag,
-    // and `build_policy_bootstrap_clients` only takes untagged, IP-literal
-    // entries — computing it later would silently shrink the bootstrap pool.
-    let policy_bootstrap_clients = build_policy_bootstrap_clients(&default_ns_urls, &main_urls);
+    // Bootstrap roots stay outside the rule-routed set, as in mihomo: only
+    // `default-nameserver` may bootstrap a policy/proxy-server hostname.
+    // Falling back to `nameserver`/`fallback` here would send *direct*
+    // bootstrap queries to an upstream the rules exist to route — and the
+    // entries are about to be tagged, so the pool would shrink anyway.
+    let policy_bootstrap_clients: Vec<Arc<DnsClient>> = if respect_rules {
+        if default_ns_urls.is_empty() {
+            warn!(
+                "dns.respect-rules: no 'default-nameserver' — hostname upstreams in \
+                 nameserver-policy / proxy-server-nameserver / node policy cannot be \
+                 bootstrapped and are skipped; add an IP-literal default-nameserver"
+            );
+        }
+        build_policy_bootstrap_clients(&default_ns_urls, &[])
+    } else {
+        build_policy_bootstrap_clients(&default_ns_urls, &main_urls)
+    };
     let respect_registry = respect_rules_cell.as_ref().map(|cell| {
         let mut registry = proxy_registry.clone();
         registry.insert(
@@ -253,6 +244,28 @@ pub async fn parse_dns(
     } else {
         (main_urls, fallback_urls)
     };
+
+    // QUIC needs the peer address before the handshake, so a proxied QUIC
+    // upstream cannot be resolved remotely by the adapter — refuse it at load
+    // rather than hanging every query on an unanswerable handshake.
+    for entry in main_urls
+        .iter()
+        .chain(fallback_urls.iter())
+        .chain(default_ns_urls.iter())
+        .chain(proxy_ns_urls.iter())
+        .chain(direct_ns_urls.iter())
+    {
+        reject_proxied_quic_hostname(entry)?;
+    }
+    for map in effective_policy.iter().chain(effective_proxy_policy.iter()) {
+        for value in map.values() {
+            for url in value.as_urls() {
+                if let Ok(entry) = NameServerEntry::parse(url) {
+                    reject_proxied_quic_hostname(&entry)?;
+                }
+            }
+        }
+    }
 
     let mode = match dns.enhanced_mode.as_deref() {
         Some("fake-ip") => DnsMode::FakeIp,
@@ -4861,6 +4874,86 @@ mod tests {
         assert_eq!(out[1].proxy.as_deref(), Some("Proxy"));
         assert!(matches!(out[2].url, NameServerUrl::RCode { .. }));
         assert!(out[2].proxy.is_none());
+    }
+
+    /// `respect-rules` makes every untagged entry proxied, so a hostname
+    /// `quic://`/`h3=true` upstream must be refused at *load*: the QUIC peer
+    /// is needed before the handshake and a proxied hostname is resolved by
+    /// the adapter. Tagging therefore runs before the QUIC checks.
+    ///
+    /// A build without `quic-dns` refuses the same entry earlier (the
+    /// capability guard), so the assertion accepts either message — both are
+    /// load-time errors, which is the contract.
+    #[tokio::test]
+    async fn respect_rules_rejects_a_hostname_quic_upstream_at_load() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: ['quic://dns.example.test']\n  \
+             proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        let Err(err) = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        else {
+            panic!("a rule-routed hostname QUIC upstream must fail the load");
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("IP-literal") || message.contains("quic-dns"),
+            "{message}"
+        );
+    }
+
+    /// The composition that makes the load-time rejection work: tagging turns
+    /// the entry into a proxied one before the QUIC check reads it.
+    #[test]
+    fn tagging_runs_before_the_quic_hostname_check() {
+        let entry = NameServerEntry::parse("https://dns.example.test?h3=true").unwrap();
+        assert!(
+            reject_proxied_quic_hostname(&entry).is_ok(),
+            "untagged: allowed"
+        );
+        let tagged = apply_respect_rules(vec![entry]);
+        let err = reject_proxied_quic_hostname(&tagged[0])
+            .expect_err("a rule-routed hostname H3 upstream must be rejected");
+        assert!(err.to_string().contains("IP-literal"), "{err}");
+    }
+
+    /// A hostname upstream needs no build-time bootstrap any more: it stays a
+    /// name (`proxy_target`) and is resolved per dial, so a config that used
+    /// to fail on an unresolvable name now loads — the dial decides.
+    #[tokio::test]
+    async fn respect_rules_keeps_a_hostname_upstream_as_a_name() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: ['tls://dns.example.test']\n  \
+             proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("a hostname upstream must load without a build-time lookup");
+        let main = cfg.resolver.main_nameservers();
+        assert_eq!(
+            main[0].proxy().map(|proxy| proxy.name()),
+            Some(meow_dns::RESPECT_RULES_PROXY)
+        );
     }
 
     /// A bootstrap nameserver tagged with the sentinel would be pulled into

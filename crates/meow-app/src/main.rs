@@ -1760,7 +1760,14 @@ async fn run(
     // route table on every upstream dial, so later commits need no republish
     // (`install_resolver_everywhere` republishes only when the DNS build
     // hands out a fresh cell).
-    meow_api::routes::publish_respect_rules(&config.dns, &tunnel);
+    // `publish_respect_rules` asserts the `CONFIG_MUTATION` discipline the
+    // commit lanes follow; startup takes the lane for this one call so the
+    // invariant holds on every call site (nothing else can mutate config
+    // before the listeners exist).
+    {
+        let _config_lane = meow_api::routes::CONFIG_MUTATION.lock().await;
+        meow_api::routes::publish_respect_rules(&config.dns, &tunnel);
+    }
 
     // Spawn periodic health checks for fallback / url-test proxy groups.
     // The supervisor lives on the tunnel so config reloads can reconcile
