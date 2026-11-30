@@ -131,6 +131,22 @@ async fn bind_ss_listener_udp_capped(max_connections: usize) -> std::net::Socket
 /// AEAD-2022 tests need a base64 PSK rather than the suite's shared
 /// `aes-256-gcm` password.
 async fn bind_ss_listener_udp_with(cipher: &str, password: &str) -> std::net::SocketAddr {
+    bind_ss_listener_with_cipher(cipher, password, true).await
+}
+
+/// TCP-only variant of [`bind_ss_listener_udp_with`]: pins the
+/// `SsAcceptor::Upstream` accept branch — every non-v1 cipher goes through
+/// the crate's `ProxyListener`, which the shared `aes-256-gcm` tests
+/// (all FastV1) never exercise.
+async fn bind_ss_listener_tcp_with(cipher: &str, password: &str) -> std::net::SocketAddr {
+    bind_ss_listener_with_cipher(cipher, password, false).await
+}
+
+async fn bind_ss_listener_with_cipher(
+    cipher: &str,
+    password: &str,
+    udp: bool,
+) -> std::net::SocketAddr {
     let tunnel = direct_tunnel();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -140,7 +156,7 @@ async fn bind_ss_listener_udp_with(cipher: &str, password: &str) -> std::net::So
         "ss-test-2022".into(),
         cipher,
         password,
-        true,
+        udp,
         None,
     )
     .unwrap();
@@ -182,6 +198,39 @@ async fn ss_tcp_listener_relays_to_direct_echo() {
         .expect("client connect failed");
 
     let payload = b"hello through ss listener";
+    stream.write_all(payload).await.unwrap();
+
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(TIMEOUT, stream.read(&mut buf))
+        .await
+        .expect("echo read timed out")
+        .expect("echo read failed");
+    assert_eq!(&buf[..n], payload, "echoed payload must match");
+}
+
+/// A `2022-blake3-aes-256-gcm` listener is *not* AEAD v1, so its accepted
+/// TCP connections take `SsAcceptor::Upstream` → `ProxyListener` →
+/// `ProxyServerStream` — the branch the `aes-256-gcm` tests (all FastV1)
+/// never touch. Same send→echo exchange as
+/// [`ss_tcp_listener_relays_to_direct_echo`].
+#[tokio::test]
+async fn ss_tcp_listener_2022_relays_to_direct_echo() {
+    let echo = spawn_echo_server().await;
+    let ss_addr = bind_ss_listener_tcp_with(CIPHER_2022, PSK_2022).await;
+
+    let ctx = Context::new_shared(ServerType::Local);
+    let cfg = ServerConfig::new(
+        ss_addr,
+        PSK_2022,
+        CIPHER_2022.parse::<CipherKind>().unwrap(),
+    )
+    .unwrap();
+    let mut stream = tokio::time::timeout(TIMEOUT, ProxyClientStream::connect(ctx, &cfg, echo))
+        .await
+        .expect("client connect timed out")
+        .expect("client connect failed");
+
+    let payload = b"hello through ss 2022 listener";
     stream.write_all(payload).await.unwrap();
 
     let mut buf = [0u8; 64];

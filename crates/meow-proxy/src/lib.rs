@@ -61,6 +61,8 @@ pub mod restls_plugin;
 pub mod shadow_tls_plugin;
 #[cfg(feature = "ss")]
 pub mod shadowsocks_adapter;
+#[cfg(feature = "ss")]
+pub mod shadowsocks_fast;
 #[cfg(feature = "ss-v2ray-plugin")]
 pub mod v2ray_plugin;
 

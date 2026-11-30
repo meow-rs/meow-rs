@@ -186,6 +186,11 @@ aes-gcm = { workspace = true }
 chacha20poly1305 = { workspace = true }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
+# `security-replay-attack-detect` builds the AEAD-v1 replay bloom filter
+# into test binaries (the workspace ships without it), so the
+# shadowsocks_fast #442 deferred-replay-check test can observe salt
+# registration. Test-only unification — release builds are unaffected.
+shadowsocks = { workspace = true, features = ["security-replay-attack-detect"] }
 # WebSocket accept side for the gost-plugin loopback transport tests.
 tokio-tungstenite = { workspace = true }
 
