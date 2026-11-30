@@ -19,7 +19,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -360,6 +360,15 @@ struct ConnectedState {
     /// drained by `poll_read` — no copy into an intermediate Vec.
     read_buf: Bytes,
     read_pos: usize,
+    /// A sink flush has accepted bytes/control frames but not finished
+    /// handing them to the transport. Reads must keep driving it: unlike
+    /// ping/close replies, tungstenite does not flush queued data frames
+    /// from its read path.
+    flush_pending: bool,
+    /// Most recent write/flush/close waiter. A read-driven flush may occupy
+    /// the transport's single writable slot, so both completion and an
+    /// incomplete read-driven attempt must hand progress back to this waiter.
+    parked_write_waker: Option<Waker>,
 }
 
 enum WsInner {
@@ -380,6 +389,8 @@ impl WsStream {
                 ws,
                 read_buf: Bytes::new(),
                 read_pos: 0,
+                flush_pending: false,
+                parked_write_waker: None,
             })),
         }
     }
@@ -463,10 +474,48 @@ fn poll_upgrade(inner: &mut WsInner, cx: &mut Context<'_>) -> Poll<io::Result<()
                 ws,
                 read_buf: Bytes::new(),
                 read_pos: 0,
+                flush_pending: false,
+                parked_write_waker: None,
             }));
             Poll::Ready(Ok(()))
         }
         Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+    }
+}
+
+fn park_write_waker(state: &mut ConnectedState, cx: &Context<'_>) {
+    if !state
+        .parked_write_waker
+        .as_ref()
+        .is_some_and(|w| w.will_wake(cx.waker()))
+    {
+        state.parked_write_waker = Some(cx.waker().clone());
+    }
+}
+
+fn wake_parked_write_waker(state: &mut ConnectedState, cx: &Context<'_>) {
+    if let Some(w) = state.parked_write_waker.take() {
+        if !w.will_wake(cx.waker()) {
+            w.wake();
+        }
+    }
+}
+
+/// Poll the websocket sink flush while maintaining `flush_pending`.
+/// `Pending` is non-terminal for reads: they may continue consuming inbound
+/// bytes, but the flag keeps later read polls driving the queued tail.
+fn poll_connected_flush(state: &mut ConnectedState, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    match Pin::new(&mut state.ws).poll_flush(cx) {
+        Poll::Ready(Ok(())) => {
+            state.flush_pending = false;
+            wake_parked_write_waker(state, cx);
+            Poll::Ready(Ok(()))
+        }
+        Poll::Ready(Err(e)) => Poll::Ready(Err(tung_to_io(e))),
+        Poll::Pending => {
+            state.flush_pending = true;
+            Poll::Pending
+        }
     }
 }
 
@@ -494,6 +543,20 @@ impl AsyncRead for WsStream {
                     }
                 }
                 WsInner::Connected(state) => {
+                    // A write reported accepted may still own a partial
+                    // data frame inside tungstenite. Drive it from reads
+                    // without letting write backpressure gate inbound data.
+                    if state.flush_pending {
+                        match poll_connected_flush(state, cx) {
+                            Poll::Ready(Ok(())) => {}
+                            Poll::Pending => wake_parked_write_waker(state, cx),
+                            Poll::Ready(Err(e)) => {
+                                wake_parked_write_waker(state, cx);
+                                return Poll::Ready(Err(e));
+                            }
+                        }
+                    }
+
                     // Drain leftover bytes from the previous frame.
                     if state.read_pos < state.read_buf.len() {
                         let rem = &state.read_buf[state.read_pos..];
@@ -580,17 +643,23 @@ impl AsyncWrite for WsStream {
                     // Drain the previously accepted frame before queuing
                     // another. Sink readiness alone can accept small frames
                     // while the socket is blocked, filling the bounded buffer.
-                    match Pin::new(&mut state.ws).poll_flush(cx) {
+                    match poll_connected_flush(state, cx) {
                         Poll::Ready(Ok(())) => {}
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => {
+                            park_write_waker(state, cx);
+                            return Poll::Pending;
+                        }
                     }
                     match Pin::new(&mut state.ws).poll_ready(cx) {
                         Poll::Ready(Ok(())) => {}
                         Poll::Ready(Err(e)) => {
                             return Poll::Ready(Err(tung_to_io(e)));
                         }
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            park_write_waker(state, cx);
+                            return Poll::Pending;
+                        }
                     }
                     // ADR-0008 HP-3: one `Bytes::copy_from_slice` per
                     // WS-relayed chunk. With tokio-tungstenite >=0.26 the
@@ -611,9 +680,9 @@ impl AsyncWrite for WsStream {
                     // poll_flush here, a lone write (SS sends one address+payload
                     // packet then awaits a read) sits in the sink forever and
                     // both sides deadlock.
-                    match Pin::new(&mut state.ws).poll_flush(cx) {
+                    match poll_connected_flush(state, cx) {
                         Poll::Ready(Ok(())) | Poll::Pending => {}
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     }
                     return Poll::Ready(Ok(accepted));
                 }
@@ -637,7 +706,11 @@ impl AsyncWrite for WsStream {
                     }
                 }
                 WsInner::Connected(state) => {
-                    return Pin::new(&mut state.ws).poll_flush(cx).map_err(tung_to_io);
+                    let r = poll_connected_flush(state, cx);
+                    if r.is_pending() {
+                        park_write_waker(state, cx);
+                    }
+                    return r;
                 }
             }
         }
@@ -655,9 +728,18 @@ impl AsyncWrite for WsStream {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(())) => {}
                 },
-                WsInner::Connected(state) => {
-                    return Pin::new(&mut state.ws).poll_close(cx).map_err(tung_to_io);
-                }
+                WsInner::Connected(state) => match Pin::new(&mut state.ws).poll_close(cx) {
+                    Poll::Ready(Ok(())) => {
+                        state.flush_pending = false;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
+                    Poll::Pending => {
+                        state.flush_pending = true;
+                        park_write_waker(state, cx);
+                        return Poll::Pending;
+                    }
+                },
             }
         }
     }
@@ -716,6 +798,189 @@ mod tests {
         config.early_data_header_name = Some("Bad Header".into());
 
         assert_invalid_config(config, "invalid request config");
+    }
+
+    /// Count transport write registrations while preserving the real
+    /// duplex single-writable-slot behavior.
+    struct ProbeDuplex {
+        inner: tokio::io::DuplexStream,
+        write_pends: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AsyncRead for ProbeDuplex {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for ProbeDuplex {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if r.is_pending() {
+                self.write_pends
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            r
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// A single caller write is reported accepted even when socket
+    /// backpressure leaves part of its binary frame inside tungstenite.
+    /// The write-then-read handshake shape must still put that tail on
+    /// the wire: the peer starts reading only after the write has been
+    /// accepted, then answers only once the complete frame arrives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_drives_pending_binary_frame_tail() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let peer_payload = payload.clone();
+        let (client_io, peer_io) = tokio::io::duplex(8);
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(peer_io)
+                .await
+                .expect("peer accepts upgrade");
+            start_rx.await.expect("client write must be accepted first");
+            let msg = ws
+                .next()
+                .await
+                .expect("peer must receive the complete frame")
+                .expect("valid websocket frame");
+            assert_eq!(msg, Message::Binary(peer_payload.into()));
+            ws.send(Message::Binary(b"ok".to_vec().into()))
+                .await
+                .expect("peer sends reply");
+        });
+
+        let mut stream = WsLayer::new(valid_config())
+            .expect("WsLayer::new")
+            .connect(Box::new(client_io))
+            .await
+            .expect("client upgrades");
+        stream
+            .write_all(&payload)
+            .await
+            .expect("first frame is synchronously accepted");
+        start_tx
+            .send(())
+            .expect("peer is waiting for the write to be accepted");
+
+        let mut reply = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
+            .await
+            .expect("read-only wait hung: data-frame tail never left the client")
+            .expect("client reads reply");
+        assert_eq!(&reply, b"ok");
+        peer.await.expect("peer task");
+    }
+
+    /// Split cross-task shape: a writer parked in explicit `flush` can be
+    /// overwritten in the transport's single writable slot by the read-driven
+    /// flush. If that read task then goes silent, the parked writer must still
+    /// be re-driven when the peer opens capacity.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn split_read_flush_stall_rekeys_writable_slot_to_parked_writer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let (client_io, peer_io) = tokio::io::duplex(8);
+        let write_pends = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe = ProbeDuplex {
+            inner: client_io,
+            write_pends: std::sync::Arc::clone(&write_pends),
+        };
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(peer_io)
+                .await
+                .expect("peer accepts upgrade");
+            start_rx.await.expect("client read probe must finish first");
+            let mut buf = [0u8; 17];
+            loop {
+                if ws
+                    .get_mut()
+                    .read(&mut buf)
+                    .await
+                    .expect("peer drains websocket bytes")
+                    == 0
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut stream = WsLayer::new(valid_config())
+            .expect("WsLayer::new")
+            .connect(Box::new(probe))
+            .await
+            .expect("client upgrades");
+        stream
+            .write_all(&payload)
+            .await
+            .expect("first frame is synchronously accepted");
+        write_pends.store(0, std::sync::atomic::Ordering::SeqCst);
+        let (mut rd, mut wr) = tokio::io::split(stream);
+
+        let (flush_tx, flush_rx) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move {
+            wr.flush().await.expect("writer flush");
+            let _ = flush_tx.send(());
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while write_pends.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writer never parked in flush");
+
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut scratch = [0u8; 1];
+            {
+                let mut read = Box::pin(rd.read(&mut scratch));
+                let waker = futures_util::task::noop_waker_ref();
+                let mut cx = Context::from_waker(waker);
+                assert!(
+                    std::future::Future::poll(read.as_mut(), &mut cx).is_pending(),
+                    "no inbound websocket frame: the probe read must park"
+                );
+            }
+            let _ = polled_tx.send(());
+            let _ = release_rx.await;
+            drop(rd);
+        });
+        polled_rx.await.expect("read probe never polled");
+
+        start_tx.send(()).expect("peer is waiting to drain");
+        tokio::time::timeout(Duration::from_secs(2), flush_rx)
+            .await
+            .expect("parked split websocket writer stayed asleep")
+            .expect("flush completion signal");
+        writer.await.expect("writer task");
+        let _ = release_tx.send(());
+        reader.await.expect("reader task");
+        peer.abort();
     }
 }
 
