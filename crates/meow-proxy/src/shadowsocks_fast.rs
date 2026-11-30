@@ -27,11 +27,16 @@
 //!   authenticates). Deviations are limited to error-`kind` choices and
 //!   batching granularity.
 //!
-//! The write contract mirrors upstream: once `poll_write` has sealed the
-//! caller's bytes into `out_buf`, a `Pending` return means the data was
-//! *accepted*; the next call ignores its buffer, finishes flushing, and
-//! reports the previously accepted length. Callers retrying a `Pending`
-//! write must pass the same bytes.
+//! The write contract mirrors upstream's same-byte retry rule: once
+//! `poll_write` has sealed the caller's bytes into `out_buf`, a `Pending`
+//! return means the data was *accepted*; the next call ignores its buffer,
+//! finishes flushing, and reports the previously accepted length capped at
+//! the current input length. The cap preserves tokio's `n <= buf.len()`
+//! contract if a cancelled write is retried with a shorter slice. Unlike
+//! upstream, which reports the replacement slice's length even when it is
+//! longer than the record originally accepted, this codec never reports
+//! more than it accepted; retrying with different bytes remains outside
+//! the contract either way.
 //!
 //! The TCP client (`SsFastStream`) and server (`SsFastServerStream`)
 //! directions are implemented; UDP, AEAD-2022, `none`, and stream ciphers
@@ -133,10 +138,10 @@ struct DecState {
     /// first (see `fail` in `poll_decrypt`); surfaced on the next call.
     pending_err: Option<io::Error>,
     /// Ciphertext bytes a fast-path read into the caller's buffer had
-    /// collected before an inner `Pending` interrupted it, rescued into
-    /// `stage` where the record resumes through
-    /// `read_exact_into_stage`. Ranges `[0, plen + tag_len)`; zero when
-    /// no direct-decrypt was in flight.
+    /// collected before an inner `Pending` or retriable `Interrupted`
+    /// interrupted it, rescued into `stage` where the record resumes
+    /// through `read_exact_into_stage`. Ranges `[0, plen + tag_len)`;
+    /// zero when no direct-decrypt was in flight.
     stage_pending_ct_len: usize,
 }
 
@@ -259,30 +264,42 @@ fn rescue_into_stage(dec: &mut DecState, buf: &ReadBuf<'_>, k: usize) {
 }
 
 /// Shared decrypt-side `poll_read`: salt → open as many AEAD records as
-/// fit into `buf`. Any `Ready`/`Pending`/`EOF` return while `buf` already
-/// holds plaintext must surface that data as `Ready(Ok(()))` — a
-/// `Pending` return strands filled bytes and deadlocks the caller (the
-/// `down=0` real-TCP regression), and an `Err` return would discard
-/// plaintext the caller was never shown (upstream produces at most one
-/// record per call, so its errors always arrive on a clean buffer).
+/// fit into `buf`. Once this call has added plaintext to `buf`, any
+/// later `Pending`/EOF/error exit in the same call must surface as
+/// `Ready(Ok(()))` — a `Pending` return strands filled bytes and deadlocks
+/// the caller (the `down=0` real-TCP regression), and an `Err` return
+/// would discard plaintext the caller was never shown (upstream produces
+/// at most one record per call, so its errors always arrive on a clean
+/// buffer). Bytes already filled at entry do not count: returning a
+/// zero-progress `Ready` there is EOF to tokio's `read_exact`.
 fn poll_decrypt<S: AsyncRead + Unpin>(
     dec: &mut DecState,
     inner: &mut S,
     cx: &mut Context<'_>,
     buf: &mut ReadBuf<'_>,
 ) -> Poll<io::Result<()>> {
-    /// Surface a hard error without dropping already-produced plaintext:
-    /// with bytes in `buf`, park the error in `pending_err` and report
-    /// `Ready(Ok)` so this batch is delivered first; the error returns on
-    /// the next call once the buffer is clean again.
-    fn fail(dec: &mut DecState, buf: &ReadBuf<'_>, e: io::Error) -> Poll<io::Result<()>> {
-        if buf.filled().is_empty() {
-            Poll::Ready(Err(e))
-        } else {
+    /// Surface a hard error without dropping plaintext produced by this
+    /// poll: with newly filled bytes in `buf`, park the error in
+    /// `pending_err` and report `Ready(Ok)` so this batch is delivered
+    /// first; the error returns on the next call once the buffer is clean
+    /// again. Bytes already present when the poll began are the caller's
+    /// in-progress `read_exact` state, not output of this poll, so they
+    /// must not count here.
+    fn fail(
+        dec: &mut DecState,
+        buf: &ReadBuf<'_>,
+        filled_at_entry: usize,
+        e: io::Error,
+    ) -> Poll<io::Result<()>> {
+        if buf.filled().len() > filled_at_entry {
             dec.pending_err = Some(e);
             Poll::Ready(Ok(()))
+        } else {
+            Poll::Ready(Err(e))
         }
     }
+
+    let filled_at_entry = buf.filled().len();
 
     if buf.remaining() == 0 {
         return Poll::Ready(Ok(()));
@@ -311,9 +328,16 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
     if dec.cipher.is_none() {
         let salt_len = dec.kind.salt_len();
         match read_exact_into_stage(dec, inner, salt_len, cx, &mut eof) {
-            Err(e) => return fail(dec, buf, e),
+            Err(e) => return fail(dec, buf, filled_at_entry, e),
             Ok(false) => {
-                return if !buf.filled().is_empty() || eof {
+                return if eof {
+                    fail(
+                        dec,
+                        buf,
+                        filled_at_entry,
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "ss: EOF inside salt"),
+                    )
+                } else if buf.filled().len() > filled_at_entry {
                     Poll::Ready(Ok(()))
                 } else {
                     Poll::Pending
@@ -342,13 +366,13 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
             return Poll::Ready(Ok(()));
         }
         if iters >= DECRYPT_BUDGET_PER_POLL {
-            return if buf.filled().is_empty() {
+            return if buf.filled().len() > filled_at_entry {
+                Poll::Ready(Ok(()))
+            } else {
                 // No plaintext to strand: self-wake so the task is
                 // rescheduled immediately while yielding the worker.
                 cx.waker().wake_by_ref();
                 Poll::Pending
-            } else {
-                Poll::Ready(Ok(()))
             };
         }
         iters += 1;
@@ -357,9 +381,9 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         if dec.pending_plen.is_none() {
             let need = 2 + tag_len;
             match read_exact_into_stage(dec, inner, need, cx, &mut eof) {
-                Err(e) => return fail(dec, buf, e),
+                Err(e) => return fail(dec, buf, filled_at_entry, e),
                 Ok(false) => {
-                    return if !buf.filled().is_empty() || eof {
+                    return if buf.filled().len() > filled_at_entry || eof {
                         Poll::Ready(Ok(()))
                     } else {
                         Poll::Pending
@@ -372,6 +396,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
                 return fail(
                     dec,
                     buf,
+                    filled_at_entry,
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "ss: AEAD tag mismatch (length record)",
@@ -386,6 +411,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
                 return fail(
                     dec,
                     buf,
+                    filled_at_entry,
                     io::Error::new(io::ErrorKind::InvalidData, "ss: record length out of range"),
                 );
             }
@@ -409,7 +435,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
                 Done,
                 Pending(usize),
                 Eof(usize),
-                Err(io::Error),
+                Err(io::Error, usize),
                 BadTag,
             }
             let outcome = {
@@ -430,7 +456,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
                             break Direct::Eof(before);
                         }
                         Poll::Ready(Ok(())) => {}
-                        Poll::Ready(Err(e)) => break Direct::Err(e),
+                        Poll::Ready(Err(e)) => break Direct::Err(e, sub.filled().len()),
                         Poll::Pending => break Direct::Pending(before),
                     }
                 }
@@ -443,7 +469,12 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
                     // at the same point as the staged path.
                     if let Some(salt) = dec.pending_salt.take() {
                         if let Err(e) = dec.context.check_nonce_replay(dec.kind, &salt) {
-                            return fail(dec, buf, io::Error::new(io::ErrorKind::InvalidData, e));
+                            return fail(
+                                dec,
+                                buf,
+                                filled_at_entry,
+                                io::Error::new(io::ErrorKind::InvalidData, e),
+                            );
                         }
                     }
                     // The tag bytes stay behind in the unfilled region.
@@ -453,10 +484,10 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
                 Direct::Pending(k) => {
                     rescue_into_stage(dec, buf, k);
                     dec.stage_pending_ct_len = k;
-                    return if buf.filled().is_empty() {
-                        Poll::Pending
-                    } else {
+                    return if buf.filled().len() > filled_at_entry {
                         Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
                     };
                 }
                 Direct::Eof(k) => {
@@ -465,21 +496,35 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
                     // `stage_pending_ct_len` stays 0 — there is no
                     // pending resume left, the error is terminal.
                     rescue_into_stage(dec, buf, k);
-                    return if k == 0 && !buf.filled().is_empty() {
+                    return if k == 0 && buf.filled().len() > filled_at_entry {
                         Poll::Ready(Ok(()))
                     } else {
                         fail(
                             dec,
                             buf,
+                            filled_at_entry,
                             io::Error::new(io::ErrorKind::UnexpectedEof, "ss: EOF inside record"),
                         )
                     };
                 }
-                Direct::Err(e) => return fail(dec, buf, e),
+                Direct::Err(e, k) => {
+                    // The inner stream has already consumed these
+                    // ciphertext bytes. Preserve them even though the
+                    // error itself is returned: tokio retries
+                    // `Interrupted`, and the retried poll must resume
+                    // the record through `stage` rather than restarting
+                    // it at the advanced wire cursor.
+                    rescue_into_stage(dec, buf, k);
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        dec.stage_pending_ct_len = k;
+                    }
+                    return fail(dec, buf, filled_at_entry, e);
+                }
                 Direct::BadTag => {
                     return fail(
                         dec,
                         buf,
+                        filled_at_entry,
                         io::Error::new(
                             io::ErrorKind::InvalidData,
                             "ss: AEAD tag mismatch (payload record)",
@@ -490,20 +535,19 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         }
 
         match read_exact_into_stage(dec, inner, need, cx, &mut eof) {
-            Err(e) => return fail(dec, buf, e),
+            Err(e) => return fail(dec, buf, filled_at_entry, e),
             Ok(false) => {
-                return if buf.filled().is_empty() {
-                    if eof {
-                        fail(
-                            dec,
-                            buf,
-                            io::Error::new(io::ErrorKind::UnexpectedEof, "ss: EOF inside record"),
-                        )
-                    } else {
-                        Poll::Pending
-                    }
-                } else {
+                return if buf.filled().len() > filled_at_entry {
                     Poll::Ready(Ok(()))
+                } else if eof {
+                    fail(
+                        dec,
+                        buf,
+                        filled_at_entry,
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "ss: EOF inside record"),
+                    )
+                } else {
+                    Poll::Pending
                 };
             }
             Ok(true) => {}
@@ -513,6 +557,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
             return fail(
                 dec,
                 buf,
+                filled_at_entry,
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "ss: AEAD tag mismatch (payload record)",
@@ -527,7 +572,12 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         // receipt to here (upstream `poll_read_data` does the same).
         if let Some(salt) = dec.pending_salt.take() {
             if let Err(e) = dec.context.check_nonce_replay(dec.kind, &salt) {
-                return fail(dec, buf, io::Error::new(io::ErrorKind::InvalidData, e));
+                return fail(
+                    dec,
+                    buf,
+                    filled_at_entry,
+                    io::Error::new(io::ErrorKind::InvalidData, e),
+                );
             }
         }
 
@@ -554,24 +604,30 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
     cx: &mut Context<'_>,
     buf: &[u8],
 ) -> Poll<io::Result<usize>> {
-    // A previous call already took bytes while the flush pended:
-    // finish flushing, then report that accepted length regardless of
-    // what the caller hands us now (upstream-matching contract).
+    // A previous call already took bytes while the flush pended: finish
+    // flushing, then report that accepted length capped at the current
+    // input. The caller is still required to retry the same bytes, but a
+    // cancelled write can legally re-enter with a shorter slice, and tokio
+    // forbids reporting more than that slice contains.
     if let Some(accepted) = enc.accepted {
         ready!(flush_internal(enc, inner, cx))?;
         enc.accepted = None;
-        return Poll::Ready(Ok(accepted));
+        return Poll::Ready(Ok(accepted.min(buf.len())));
     }
 
     if buf.is_empty() {
         // Empty write: emit the deferred address header alone — the
-        // documented hook for server-first protocols.
+        // documented hook for server-first protocols. Once that header is
+        // gone, an explicit empty write seals a len-0 record, matching
+        // upstream's established writer.
         if let Some(hdr) = enc.pending_header.take() {
             enc.seal_record(&hdr);
-            enc.accepted = Some(0);
-            ready!(flush_internal(enc, inner, cx))?;
-            enc.accepted = None;
+        } else {
+            enc.seal_record(&[]);
         }
+        enc.accepted = Some(0);
+        ready!(flush_internal(enc, inner, cx))?;
+        enc.accepted = None;
         return Poll::Ready(Ok(0));
     }
 
@@ -773,24 +829,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsFastServerStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if !this.handshaked {
-            return Poll::Ready(Err(io::Error::other("stream is not handshaked yet")));
-        }
         ready!(flush_internal(&mut this.enc, &mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        // Same gate as poll_write/poll_flush. Upstream's `poll_shutdown`
-        // doesn't check `has_handshaked`; keeping the gate here too is a
-        // deliberate stricter-than-upstream guard — unreachable in
-        // practice (the listener handshakes before relaying) but keeps the
-        // stream's pre-handshake contract uniform across the AsyncWrite
-        // surface.
-        if !this.handshaked {
-            return Poll::Ready(Err(io::Error::other("stream is not handshaked yet")));
-        }
         ready!(flush_internal(&mut this.enc, &mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
@@ -1311,6 +1355,27 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
+    /// Server control operations are not part of the handshake-critical
+    /// data path: before `handshake()`, `flush`/`shutdown` delegate to the
+    /// inner stream just like upstream instead of failing with `Other`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_pre_handshake_flush_shutdown_delegate_to_inner() {
+        let (mut c, s) = tokio::io::duplex(64);
+        let kind = CipherKind::AES_128_GCM;
+        let ctx_s = Context::new_shared(ServerType::Server);
+        let cfg = server_cfg();
+        let mut srv = SsFastServerStream::new(s, kind, cfg.key(), ctx_s);
+
+        srv.flush().await.unwrap();
+        srv.shutdown().await.unwrap();
+        let mut one = [0u8; 1];
+        assert_eq!(
+            c.read(&mut one).await.unwrap(),
+            0,
+            "inner shutdown must reach the peer even before handshake"
+        );
+    }
+
     /// A bare flush/shutdown must send nothing on the wire: the outbound
     /// salt is injected lazily by the first `seal_record`, so a connection
     /// that never writes emits zero bytes — upstream's `poll_flush`/
@@ -1504,6 +1569,7 @@ mod tests {
         quota: usize,
         calls: usize,
         pend_at_pos: Option<u64>,
+        interrupt_at_pos: Option<u64>,
     }
 
     impl FragIo {
@@ -1513,6 +1579,7 @@ mod tests {
                 quota,
                 calls: 0,
                 pend_at_pos: None,
+                interrupt_at_pos: None,
             }
         }
     }
@@ -1525,6 +1592,16 @@ mod tests {
         ) -> Poll<io::Result<()>> {
             let this = self.get_mut();
             this.calls += 1;
+            if this
+                .interrupt_at_pos
+                .is_some_and(|p| this.r.position() >= p)
+            {
+                this.interrupt_at_pos = None;
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "injected interrupt",
+                )));
+            }
             if this.pend_at_pos.is_some_and(|p| this.r.position() >= p) {
                 this.pend_at_pos = None;
                 cx.waker().wake_by_ref();
@@ -1808,6 +1885,133 @@ mod tests {
         assert_eq!(cli.dec.stage_pending_ct_len, 0);
     }
 
+    /// Regression: `poll_read` may be re-entered with a `ReadBuf` that
+    /// already contains plaintext from earlier in the caller's
+    /// `read_exact`. Those bytes are not output of *this* poll: when the
+    /// next record is only partly on the wire and produces nothing new,
+    /// the codec must pend instead of returning a zero-progress `Ready`
+    /// (which `read_exact` interprets as EOF). Cover both assembly
+    /// points — inside the length record and inside the payload record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prefilled_readbuf_waits_for_incomplete_next_record() {
+        let kind = CipherKind::AES_128_GCM;
+        let ctx_s = Context::new_shared(ServerType::Server);
+        let wire = server_wire(&ctx_s, kind, KEY, &[b"ab", b"cd"]);
+        let tag_len = kind.tag_len();
+        let first_record_wire_len = (2 + tag_len) + (2 + tag_len);
+        let second_len_pos = kind.salt_len() + first_record_wire_len;
+        let second_payload_pos = second_len_pos + 2 + tag_len;
+
+        for cut in [
+            second_len_pos + 1,     // one byte of the second length record
+            second_payload_pos + 3, // three bytes of the second payload record
+        ] {
+            let (mut cli, mut s) = fast_client();
+            s.write_all(&wire[..cut]).await.unwrap();
+
+            let mut out = [0u8; 16];
+            let mut rb = ReadBuf::new(&mut out);
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+
+            let first = Pin::new(&mut cli).poll_read(&mut cx, &mut rb);
+            assert!(
+                matches!(first, Poll::Ready(Ok(()))),
+                "cut {cut}: first poll must deliver the complete first record"
+            );
+            assert_eq!(rb.filled(), b"ab");
+
+            let second = Pin::new(&mut cli).poll_read(&mut cx, &mut rb);
+            assert!(
+                second.is_pending(),
+                "cut {cut}: re-entered poll produced no new bytes and must pend"
+            );
+            drop(s);
+        }
+    }
+
+    /// End-to-end form of the same state-machine bug through tokio's
+    /// `read_exact`: two 2-byte plaintext fragments arrive in separate
+    /// AEAD records, with the second record initially truncated. The
+    /// first `read_exact` poll fills 2 bytes, re-enters the codec with
+    /// that prefilled `ReadBuf`, and must park on the incomplete second
+    /// record until the rest of the wire bytes arrive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_exact_cross_record_fragment_waits_for_wire() {
+        let kind = CipherKind::AES_128_GCM;
+        let ctx_s = Context::new_shared(ServerType::Server);
+        let wire = server_wire(&ctx_s, kind, KEY, &[b"ab", b"cd"]);
+        let tag_len = kind.tag_len();
+        let first_record_wire_len = (2 + tag_len) + (2 + tag_len);
+        let cut = kind.salt_len() + first_record_wire_len + (2 + tag_len) + 3;
+
+        let (mut cli, mut s) = fast_client();
+        s.write_all(&wire[..cut]).await.unwrap();
+
+        let mut out = [0u8; 4];
+        {
+            let mut read_exact = Box::pin(cli.read_exact(&mut out));
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let first = std::future::Future::poll(read_exact.as_mut(), &mut cx);
+            assert!(
+                first.is_pending(),
+                "read_exact reported {first:?} instead of waiting for the incomplete record"
+            );
+
+            s.write_all(&wire[cut..]).await.unwrap();
+            let second = std::future::Future::poll(read_exact.as_mut(), &mut cx);
+            assert!(
+                matches!(second, Poll::Ready(Ok(4))),
+                "read_exact must complete after the rest of the record arrives: {second:?}"
+            );
+        }
+        assert_eq!(&out, b"abcd");
+    }
+
+    /// Regression: a direct-decrypt payload read that is interrupted by
+    /// a retriable `Interrupted` error must rescue the ciphertext it
+    /// already consumed. Otherwise the retried read starts the record
+    /// again at the middle of the wire stream and EOFs or fails its tag.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_direct_payload_read_resumes_from_rescued_ciphertext() {
+        let kind = CipherKind::AES_128_GCM;
+        let ctx_s = Context::new_shared(ServerType::Server);
+        // The caller buffer must fit ciphertext ‖ tag for the direct
+        // path, so the read_exact target is `100 + tag_len`; the second
+        // record supplies the trailing plaintext bytes.
+        let first = vec![0x5Cu8; 100];
+        let second = vec![0x6Du8; kind.tag_len()];
+        let wire = server_wire(&ctx_s, kind, KEY, &[&first, &second]);
+        let mut payload = first.clone();
+        payload.extend_from_slice(&second);
+        let payload_ct_pos = (kind.salt_len() + 2 + kind.tag_len()) as u64;
+
+        let mut cli = fast_client_frag(wire, 7);
+        cli.inner.interrupt_at_pos = Some(payload_ct_pos + 4);
+
+        let mut out = vec![0u8; 100 + kind.tag_len()];
+        cli.read_exact(&mut out)
+            .await
+            .expect("Interrupted must not drop partial payload ciphertext");
+        assert_eq!(out, payload);
+        assert_eq!(cli.dec.stage_len, 0);
+    }
+
+    /// Before any inbound salt byte, FIN is a truncated handshake, not a
+    /// clean end of stream — upstream `poll_read_salt` reports
+    /// `UnexpectedEof` even when zero salt bytes were read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eof_before_salt_is_unexpected_eof() {
+        let mut cli = fast_client_frag(Vec::new(), usize::MAX);
+        let mut out = [0u8; 1];
+        let err = cli
+            .read(&mut out)
+            .await
+            .expect_err("zero-byte FIN before the salt must not be clean EOF");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
     /// A peer streaming back-to-back len-0 records must not spin one
     /// `poll_read` forever: after `DECRYPT_BUDGET_PER_POLL` records the
     /// call yields (self-wake → `Pending`, since no plaintext exists
@@ -1856,6 +2060,127 @@ mod tests {
     }
 
     // ─────────────── write-side seal ───────────────
+
+    /// Write-side test inner: accepts at most `max_chunk` bytes per
+    /// `poll_write` and injects one `Pending` once `pend_at_total` bytes
+    /// have been accepted. The wake keeps the mock inside tokio's
+    /// `Pending` contract even though the tests poll it manually.
+    struct LimitedWriter {
+        sink: Vec<u8>,
+        max_chunk: usize,
+        total: usize,
+        pend_at_total: Option<usize>,
+    }
+
+    impl AsyncWrite for LimitedWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.pend_at_total.is_some_and(|p| this.total >= p) {
+                this.pend_at_total = None;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let n = this.max_chunk.min(buf.len());
+            this.sink.extend_from_slice(&buf[..n]);
+            this.total += n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Regression: once a write pends mid-flush, the resumed call must
+    /// not report more caller bytes than the slice passed to *that*
+    /// call. The retry below intentionally uses a shorter slice (the
+    /// cancellation shape tokio permits callers to construct); the
+    /// wire bytes themselves still come from the originally accepted
+    /// batch and must decode exactly.
+    #[test]
+    fn resumed_write_caps_reported_len_at_current_input() {
+        let kind = CipherKind::AES_128_GCM;
+        let key = vec![0x11u8; kind.key_len()];
+        let salt = vec![0x22u8; kind.salt_len()];
+        let mut enc = test_enc(kind, &key, &salt);
+        let mut writer = LimitedWriter {
+            sink: Vec::new(),
+            max_chunk: 11,
+            total: 0,
+            pend_at_total: Some(11),
+        };
+        let input = vec![0xA5u8; 100];
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        let first = poll_encrypt(&mut enc, &mut writer, &mut cx, &input);
+        assert!(
+            first.is_pending(),
+            "test writer must suspend the first batch mid-flush: {first:?}"
+        );
+        assert_eq!(enc.accepted, Some(100));
+
+        let short_retry = [0x55u8; 10];
+        let second = poll_encrypt(&mut enc, &mut writer, &mut cx, &short_retry);
+        let n = match second {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("resumed flush must complete: {other:?}"),
+        };
+        assert_eq!(
+            n, 10,
+            "resumed write must cap the report at the current input length"
+        );
+        assert_eq!(decode_wire(kind, &key, &writer.sink), vec![input]);
+    }
+
+    /// Upstream compatibility detail: the first empty write is the
+    /// server-first-protocol hook and emits just the deferred header;
+    /// once established, an explicit empty write still seals a len-0
+    /// record (and consumes its nonce), even though the production
+    /// adapter suppresses such writes higher up.
+    #[test]
+    fn empty_write_after_header_seals_len0_record() {
+        let kind = CipherKind::AES_128_GCM;
+        let key = vec![0x11u8; kind.key_len()];
+        let salt = vec![0x22u8; kind.salt_len()];
+        let mut enc = test_enc(kind, &key, &salt);
+        enc.pending_header = Some(Bytes::from_static(b"hdr"));
+        let mut writer = LimitedWriter {
+            sink: Vec::new(),
+            max_chunk: usize::MAX,
+            total: 0,
+            pend_at_total: None,
+        };
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        for round in 0..2 {
+            let r = poll_encrypt(&mut enc, &mut writer, &mut cx, &[]);
+            assert!(
+                matches!(r, Poll::Ready(Ok(0))),
+                "empty write round {round} must complete: {r:?}"
+            );
+        }
+        assert_eq!(
+            decode_wire(kind, &key, &writer.sink),
+            vec![b"hdr".to_vec(), Vec::new()],
+            "second empty write must produce one len-0 record"
+        );
+    }
 
     /// Build a bare `EncState` for write-path tests.
     fn test_enc(kind: CipherKind, key: &[u8], salt: &[u8]) -> EncState {
