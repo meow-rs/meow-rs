@@ -3,15 +3,18 @@
 use crate::padding::{PaddingFactory, SharedPaddingFactory};
 use crate::protocol::{Command, Frame, FrameCodec, HEADER_OVERHEAD_SIZE};
 use crate::session::Stream;
-use crate::session::stream::{LocalFinCommitToken, OwnerEnd, OwnerEndCallback};
+use crate::session::stream::{
+    FlushCommitToken, LocalFinCommitToken, OwnerEnd, OwnerEndCallback, PreparedClose,
+};
 use crate::session::stream_reader::{
     CLIENT_RECV_WINDOW_FRAMES, ClientDeliveryGuard, ClientDemuxCharge, ClientDemuxMeter,
     ClientRecvSlot, ClientRxMark, client_receive_channel,
 };
-use crate::session::writer::{ControlTicket, StreamWriter, WriteRequest};
+use crate::session::writer::{ControlTicket, StreamWriter, WriteReceiver, WriteRequest};
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
 use md5;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -143,13 +146,38 @@ impl Drop for StreamRx {
     }
 }
 
-type EvictedStream = (Arc<Stream>, Option<StreamRx>, Option<OwnerEndCallback>);
+struct EvictedStream {
+    stream: Arc<Stream>,
+    receiver: Option<StreamRx>,
+    close: PreparedClose,
+}
 
-// Claiming the callback is collection, not notification: a waker re-entering
-// close_with_error must not settle an already-evicted lease first.
-fn collect_evicted_stream(stream: Arc<Stream>, receiver: Option<StreamRx>) -> EvictedStream {
-    let owner_end = stream.take_owner_end();
-    (stream, receiver, owner_end)
+impl EvictedStream {
+    fn prepare(
+        stream: Arc<Stream>,
+        receiver: Option<StreamRx>,
+        error: AnyTlsError,
+        clean_peer: bool,
+    ) -> Self {
+        let close = stream.prepare_close_locally(error, clean_peer);
+        Self {
+            stream,
+            receiver,
+            close,
+        }
+    }
+
+    fn dispatch(mut self, synack_error: AnyTlsError, synack_first: bool) -> PreparedClose {
+        self.close.dispatch_write(&self.stream);
+        if !synack_first {
+            drop(self.receiver.take());
+        }
+        if let Some(sender) = self.close.synack.take() {
+            let _ = sender.send(Err(synack_error));
+        }
+        drop(self.receiver);
+        self.close
+    }
 }
 
 /// Type alias for new stream callback channel — BOUNDED: the accept
@@ -169,9 +197,60 @@ struct HeartbeatState {
     last_received: tokio::sync::Mutex<Instant>,
 }
 
-/// Session manages multiple streams over a single TLS connection
-type StreamDataReceiver = mpsc::UnboundedReceiver<WriteRequest>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClosePhase {
+    NeedDetach,
+    Detaching,
+    Dispatching,
+    NeedIo,
+    DoingIo,
+    Done,
+}
 
+thread_local! {
+    static CLOSE_DISPATCH: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+struct CloseDispatch(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl CloseDispatch {
+    fn enter(session: &Session) -> Self {
+        CLOSE_DISPATCH.with(|stack| stack.borrow_mut().push(session.id));
+        Self(std::marker::PhantomData)
+    }
+
+    fn contains(session: &Session) -> bool {
+        CLOSE_DISPATCH.with(|stack| stack.borrow().contains(&session.id))
+    }
+}
+
+impl Drop for CloseDispatch {
+    fn drop(&mut self) {
+        CLOSE_DISPATCH.with(|stack| stack.borrow_mut().pop());
+    }
+}
+
+struct CloseClaim<'a> {
+    session: &'a Session,
+    fallback: Option<ClosePhase>,
+}
+
+impl CloseClaim<'_> {
+    fn finish(mut self, phase: ClosePhase) {
+        self.fallback = None;
+        self.session.publish_close_phase(phase);
+    }
+}
+
+impl Drop for CloseClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(phase) = self.fallback {
+            self.session.publish_close_phase(phase);
+        }
+    }
+}
+
+/// Session manages multiple streams over a single TLS connection.
 pub struct Session {
     id: u64,
     // Connection reader and writer (split TLS stream)
@@ -184,7 +263,7 @@ pub struct Session {
 
     // Channel for receiving data from streams
     stream_data_tx: StreamWriter,
-    stream_data_rx: Arc<tokio::sync::Mutex<Option<StreamDataReceiver>>>,
+    stream_data_rx: Arc<tokio::sync::Mutex<Option<WriteReceiver>>>,
 
     // Channel for sending data to streams (stream_id -> receive slot)
     stream_receive_tx: Arc<RwLock<HashMap<u32, StreamRx>>>,
@@ -196,12 +275,8 @@ pub struct Session {
     /// of the close teardown's terminal error.
     close_publish_gate: std::sync::Mutex<()>,
 
-    // Teardown supervision (F07): `is_closed` is the persistent cancel
-    // signal; `close_lock` serializes the destructive half so exactly
-    // one caller runs it — a caller cancelled mid-teardown leaves the
-    // lock for the NEXT `close()` caller, which re-checks
-    // `teardown_done` and finishes the remaining steps itself.
-    close_lock: tokio::sync::Mutex<()>,
+    close_phase: std::sync::Mutex<ClosePhase>,
+    close_progress: Notify,
     teardown_done: std::sync::atomic::AtomicBool,
 
     // Padding factory in force for this session. Client sessions share the
@@ -388,7 +463,8 @@ impl Session {
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             close_publish_gate: std::sync::Mutex::new(()),
-            close_lock: tokio::sync::Mutex::new(()),
+            close_phase: std::sync::Mutex::new(ClosePhase::NeedDetach),
+            close_progress: Notify::new(),
             teardown_done: std::sync::atomic::AtomicBool::new(false),
             padding,
             is_client: true,
@@ -455,7 +531,8 @@ impl Session {
             stream_receive_tx: Arc::new(RwLock::new(HashMap::new())),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             close_publish_gate: std::sync::Mutex::new(()),
-            close_lock: tokio::sync::Mutex::new(()),
+            close_phase: std::sync::Mutex::new(ClosePhase::NeedDetach),
+            close_progress: Notify::new(),
             teardown_done: std::sync::atomic::AtomicBool::new(false),
             padding: padding.into_shared(),
             is_client: false,
@@ -527,16 +604,36 @@ impl Session {
     }
 
     fn initiate_close(&self) {
-        {
+        let requests = {
             let _gate = self.close_publish_gate.lock().unwrap();
+            if self.is_closed() {
+                return;
+            }
+            *self.close_phase.lock().unwrap() = ClosePhase::Detaching;
+            let requests = self.stream_data_tx.prepare_close();
             self.is_closed
                 .store(true, std::sync::atomic::Ordering::Release);
+            requests
+        };
+        let claim = CloseClaim {
+            session: self,
+            fallback: Some(ClosePhase::NeedDetach),
+        };
+        let _dispatch = CloseDispatch::enter(self);
+        if let Some(requests) = requests {
+            self.stream_data_tx.dispatch_close(requests);
         }
-        self.stream_data_tx.close();
         self.close_notify.notify_waiters();
         // Publish termination before notifying the pool so a concurrent
         // register observes `is_closed` under the pool lock.
         self.fire_pool_close_notify();
+        claim.finish(ClosePhase::NeedDetach);
+    }
+
+    fn publish_close_phase(&self, phase: ClosePhase) {
+        *self.close_phase.lock().unwrap() = phase;
+        let _dispatch = CloseDispatch::enter(self);
+        self.close_progress.notify_waiters();
     }
 
     pub(crate) fn set_pool_close_notify(&self, callback: Box<dyn FnOnce() + Send + 'static>) {
@@ -719,17 +816,16 @@ impl Session {
 
     /// Close the session.
     ///
-    /// Two distinct states: `is_closed` is the persistent CANCEL signal
-    /// every waiter/loop observes, set before any await so a cancelled
-    /// caller still leaves the session stopping. The destructive
-    /// teardown — draining the stream maps, closing stream admission,
-    /// shutting the transport writer — runs under `close_lock`: every
-    /// caller queues for it, and whoever holds it runs whatever steps
-    /// remain, so a `close()` cancelled mid-teardown is RESUMED by the
-    /// next caller instead of leaving the session half-drained (F07).
-    /// `teardown_done` is the separate completion state a second caller
-    /// can trust, not merely "close was initiated".
+    /// Publishing cancellation and completing teardown are separate. A
+    /// cancelled stage owner leaves only the uncommitted stage to its successor.
     pub async fn close(&self) -> Result<()> {
+        if CloseDispatch::contains(self) {
+            return if *self.close_phase.lock().unwrap() == ClosePhase::Done {
+                Ok(())
+            } else {
+                Err(AnyTlsError::SessionClosed)
+            };
+        }
         #[cfg(test)]
         {
             let hold = self.close_hold.lock().unwrap().take();
@@ -739,55 +835,87 @@ impl Session {
             }
         }
         self.initiate_close();
-        if self
-            .teardown_done
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(());
-        }
-        let _guard = self.close_lock.lock().await;
-        if self
-            .teardown_done
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Ok(());
-        }
-
-        // Drop stream admission — the accept channel's sender hangs
-        // inside this mutex, so a dispatcher parked on `recv` ends when
-        // teardown runs rather than pinning the listener's spawn set.
-        if let Some(callback_guard) = &self.on_new_stream {
-            *callback_guard.lock().await = None;
-        }
-
-        // Both map removals stay inside the paired write critical section.
-        // Destructors and waiter notifications run after it, still in one
-        // await-free terminal sequence (issue #621); owner callbacks last.
-        let mut owner_ends = Vec::new();
-        let (removed_streams, orphaned_receivers) = {
-            let mut streams = self.streams.write().await;
-            let mut receive_map = self.stream_receive_tx.write().await;
-            let mut removed_streams = Vec::new();
-            for (stream_id, stream) in streams.drain() {
-                let receiver = receive_map.remove(&stream_id);
-                removed_streams.push(collect_evicted_stream(stream, receiver));
+        loop {
+            let phase = {
+                let progress = self.close_progress.notified();
+                tokio::pin!(progress);
+                progress.as_mut().enable();
+                let current = {
+                    let mut phase = self.close_phase.lock().unwrap();
+                    let current = *phase;
+                    match current {
+                        ClosePhase::NeedDetach => *phase = ClosePhase::Detaching,
+                        ClosePhase::NeedIo => *phase = ClosePhase::DoingIo,
+                        _ => {}
+                    }
+                    current
+                };
+                match current {
+                    ClosePhase::Detaching | ClosePhase::Dispatching | ClosePhase::DoingIo => {
+                        progress.await;
+                        continue;
+                    }
+                    _ => current,
+                }
+            };
+            match phase {
+                ClosePhase::NeedDetach => self.detach_for_close().await,
+                ClosePhase::NeedIo => {
+                    self.shutdown_for_close().await;
+                    return Ok(());
+                }
+                ClosePhase::Done => return Ok(()),
+                _ => unreachable!("close already waited on the in-flight stage"),
             }
-            let orphaned_receivers: Vec<_> =
-                receive_map.drain().map(|(_, receiver)| receiver).collect();
-            (removed_streams, orphaned_receivers)
+        }
+    }
+
+    async fn detach_for_close(&self) {
+        let mut claim = CloseClaim {
+            session: self,
+            fallback: Some(ClosePhase::NeedDetach),
         };
-        for (stream, receiver, owner_end) in removed_streams {
-            let _ = stream.close_locally(AnyTlsError::SessionClosed);
-            stream.notify_synack(Err(AnyTlsError::SessionClosed));
-            drop(receiver);
-            if let Some(callback) = owner_end {
+        let mut admission = match &self.on_new_stream {
+            Some(callback) => Some(callback.lock().await),
+            None => None,
+        };
+        let mut streams = self.streams.write().await;
+        let mut receive_map = self.stream_receive_tx.write().await;
+        let mut removed = Vec::with_capacity(streams.len());
+        for (stream_id, stream) in streams.drain() {
+            removed.push(EvictedStream::prepare(
+                stream,
+                receive_map.remove(&stream_id),
+                AnyTlsError::SessionClosed,
+                false,
+            ));
+        }
+        let orphaned = std::mem::take(&mut *receive_map);
+        let accept = admission.as_mut().and_then(|sender| sender.take());
+        *self.close_phase.lock().unwrap() = ClosePhase::Dispatching;
+        claim.fallback = Some(ClosePhase::NeedIo);
+        let _dispatch = CloseDispatch::enter(self);
+        drop(receive_map);
+        drop(streams);
+        drop(admission);
+        drop(accept);
+        let mut owner_ends = Vec::new();
+        for stream in removed {
+            let close = stream.dispatch(AnyTlsError::SessionClosed, true);
+            if let Some(callback) = close.owner_end {
                 owner_ends.push((callback, OwnerEnd::Discard));
             }
         }
-        drop(orphaned_receivers);
+        drop(orphaned);
         fire_owner_ends(owner_ends);
+        claim.finish(ClosePhase::NeedIo);
+    }
 
-        // Attempt to shutdown writer gracefully
+    async fn shutdown_for_close(&self) {
+        let claim = CloseClaim {
+            session: self,
+            fallback: Some(ClosePhase::NeedIo),
+        };
         {
             let mut writer = self.writer.lock().await;
             match time::timeout(Duration::from_secs(1), writer.shutdown()).await {
@@ -810,7 +938,7 @@ impl Session {
 
         self.teardown_done
             .store(true, std::sync::atomic::Ordering::Release);
-        Ok(())
+        claim.finish(ClosePhase::Done);
     }
 
     /// Start the receive loop (should be run in a tokio task).
@@ -1418,26 +1546,32 @@ impl Session {
                         // the same order `open_stream`/`close` use — so no
                         // observer can see the stream evicted from one map
                         // but present in the other (issue #621 review).
-                        let (removed, receiver, owner_end) = {
+                        let (evicted, orphan) = {
                             let mut streams = self.streams.write().await;
                             let mut receive_map = self.stream_receive_tx.write().await;
-                            let removed = streams.remove(&frame.stream_id);
                             let receiver = receive_map.remove(&frame.stream_id);
-                            let owner_end =
-                                removed.as_ref().and_then(|stream| stream.take_owner_end());
-                            (removed, receiver, owner_end)
+                            match streams.remove(&frame.stream_id) {
+                                Some(stream) => (
+                                    Some(EvictedStream::prepare(
+                                        stream,
+                                        receiver,
+                                        AnyTlsError::StreamClosed,
+                                        false,
+                                    )),
+                                    None,
+                                ),
+                                None => (None, receiver),
+                            }
                         };
-                        if let Some(stream) = removed {
+                        if let Some(evicted) = evicted {
                             let error =
                                 AnyTlsError::Protocol(format!("Server error: {}", error_msg));
-                            let _ = stream.close_locally(AnyTlsError::StreamClosed);
-                            drop(receiver);
-                            stream.notify_synack(Err(error));
-                            if let Some(callback) = owner_end {
+                            let close = evicted.dispatch(error, false);
+                            if let Some(callback) = close.owner_end {
                                 callback(OwnerEnd::Discard);
                             }
                         } else {
-                            drop(receiver);
+                            drop(orphan);
                             tracing::warn!(
                                 session_id = session_id,
                                 "[Session] Received SYNACK for unknown stream {}",
@@ -1500,19 +1634,25 @@ impl Session {
                 // `open_stream`/`close` — so the two-map eviction is atomic
                 // to observers (issue #621 review). Terminate the write side
                 // before dropping the receive sender: dropping that sender is
-                // what publishes EOF, and an EOF-induced Drop must not enqueue
-                // a self-inflicted local FIN ahead of `close_locally`.
-                let (removed, receive_slot, owner_end) = {
+                // what publishes EOF; neither EOF nor map absence should
+                // expose an owner that can still enqueue writes or a FIN.
+                let (evicted, orphan) = {
                     let mut streams = self.streams.write().await;
                     let mut receive_map = self.stream_receive_tx.write().await;
-                    let removed = streams.remove(&frame.stream_id);
-                    let receive_slot = receive_map.remove(&frame.stream_id);
-                    let owner_end = removed.as_ref().and_then(|stream| stream.take_owner_end());
-                    (removed, receive_slot, owner_end)
+                    let receiver = receive_map.remove(&frame.stream_id);
+                    match streams.remove(&frame.stream_id) {
+                        Some(stream) => (
+                            Some(EvictedStream::prepare(
+                                stream,
+                                receiver,
+                                AnyTlsError::StreamClosed,
+                                true,
+                            )),
+                            None,
+                        ),
+                        None => (None, receiver),
+                    }
                 };
-                let local_fin_commit = removed
-                    .as_ref()
-                    .and_then(|stream| stream.close_locally(AnyTlsError::StreamClosed));
                 #[cfg(test)]
                 {
                     let hold = self.remote_fin_hold.lock().unwrap().take();
@@ -1521,7 +1661,7 @@ impl Session {
                         let _ = release.await;
                     }
                 }
-                drop(receive_slot);
+                drop(orphan);
                 // A FIN can arrive before the SynAck — the peer refusing
                 // the stream instead of SynAck-erroring it. Mark the
                 // stream closed locally (no Fin reply — upstream
@@ -1532,10 +1672,10 @@ impl Session {
                 // the internal bound instead of failing the dial
                 // immediately (issue #543). `notify_synack` no-ops once
                 // the SynAck landed.
-                if let Some(stream) = removed {
-                    stream.notify_synack(Err(AnyTlsError::StreamClosed));
-                    if let Some(callback) = owner_end {
-                        if let Some(commit) = local_fin_commit {
+                if let Some(evicted) = evicted {
+                    let close = evicted.dispatch(AnyTlsError::StreamClosed, false);
+                    if let Some(callback) = close.owner_end {
+                        if let Some(commit) = close.local_fin {
                             // A crossing FIN does not prove the already queued
                             // local FIN failed or committed. Its frame token
                             // publishes that wire outcome exactly once; settle
@@ -1752,18 +1892,21 @@ impl Session {
                 .get(&stream_id)
                 .is_some_and(|cur| Arc::ptr_eq(cur, expected));
             if matches {
-                let removed = streams.remove(&stream_id);
+                let stream = streams.remove(&stream_id).expect("owner checked above");
                 let receiver = receive_map.remove(&stream_id);
-                removed.map(|stream| collect_evicted_stream(stream, receiver))
+                Some(EvictedStream::prepare(
+                    stream,
+                    receiver,
+                    AnyTlsError::StreamClosed,
+                    false,
+                ))
             } else {
                 None
             }
         };
-        if let Some((stream, receiver, owner_end)) = evicted {
-            let _ = stream.close_locally(AnyTlsError::StreamClosed);
-            drop(receiver);
-            stream.notify_synack(Err(err));
-            if let Some(callback) = owner_end {
+        if let Some(evicted) = evicted {
+            let close = evicted.dispatch(err, false);
+            if let Some(callback) = close.owner_end {
                 callback(OwnerEnd::Discard);
             }
         }
@@ -1950,10 +2093,8 @@ impl Session {
     /// how the writer task happened to interleave its drains (upstream
     /// `writeConn` parity).
     ///
-    /// Returns the barrier receiver; callers that only need the FIFO
-    /// position drop it.
-    pub(crate) fn enqueue_flush_marker(&self) -> Result<oneshot::Receiver<Result<()>>> {
-        self.stream_data_tx.flush()
+    pub(crate) fn enqueue_flush_marker(&self) -> Result<()> {
+        self.stream_data_tx.enqueue_flush_marker()
     }
 
     /// Write a data frame to connection
@@ -2508,7 +2649,8 @@ impl Session {
         encode_scratch: &mut BytesMut,
     ) -> Result<()> {
         frames.reserve(requests.len());
-        let mut flush_waiters: Vec<oneshot::Sender<Result<()>>> = Vec::new();
+        let mut flush_waiters: Vec<FlushCommitToken> = Vec::new();
+        let mut needs_flush = false;
         for request in requests.drain(..) {
             match request {
                 WriteRequest::Frame {
@@ -2589,7 +2731,8 @@ impl Session {
                 }
                 WriteRequest::Flush(completion) => {
                     self.disable_buffering();
-                    flush_waiters.push(completion);
+                    needs_flush = true;
+                    flush_waiters.extend(completion);
                 }
             }
         }
@@ -2599,7 +2742,7 @@ impl Session {
         } else {
             std::mem::take(&mut *self.buffer.lock().await)
         };
-        if buffered.is_empty() && frames.is_empty() && flush_waiters.is_empty() {
+        if buffered.is_empty() && frames.is_empty() && !needs_flush {
             return Ok(());
         }
         let padding_factory = if self.send_padding {
@@ -2610,11 +2753,11 @@ impl Session {
         };
         let force_deadline = !buffered.is_empty();
 
-        // Acquire the physical writer lock BEFORE checking owner/abandon
-        // state so no frame can retire or recycle a SID between validation
-        // and the wire write (F05/F06).
+        // Rejections wake arbitrary callers. Revalidate the remaining batch
+        // after dispatching them, under the same writer lock as its I/O.
         let mut fin_streams: Vec<(u32, Option<std::sync::Weak<Stream>>)> = Vec::new();
-        let result: Result<()> = {
+        let mut rejected = Vec::new();
+        let result: Result<()> = loop {
             let mut writer = self.writer.lock().await;
             let needs_commit_check = frames.iter().any(|f| {
                 matches!(
@@ -2631,64 +2774,22 @@ impl Session {
             });
             if needs_commit_check {
                 let streams = self.streams.read().await;
-                let mut kept = Vec::with_capacity(frames.len());
-                for frame in frames.drain(..) {
-                    match frame {
-                        WireFrame::Split {
-                            cmd,
-                            stream_id,
-                            header,
-                            data,
-                            _permit,
-                            _control,
-                            completion,
-                            owner,
-                            abandoned,
-                            fin_commit,
-                        } => {
-                            if abandoned
-                                .as_ref()
-                                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
-                            {
-                                if let Some(completion) = completion {
-                                    let _ = completion.send(Err(AnyTlsError::Protocol(
-                                        "control write deadline".into(),
-                                    )));
-                                }
-                                continue;
-                            }
-                            if let Some(owner_ref) = &owner
-                                && matches!(cmd, Command::Fin | Command::SynAck)
-                            {
-                                let live = matches!(
-                                    (owner_ref.upgrade(), streams.get(&stream_id)),
-                                    (Some(o), Some(current)) if Arc::ptr_eq(&o, current)
-                                );
-                                if !live {
-                                    if let Some(completion) = completion {
-                                        let _ = completion.send(Err(AnyTlsError::StreamClosed));
-                                    }
-                                    continue;
-                                }
-                            }
-                            kept.push(WireFrame::Split {
-                                cmd,
-                                stream_id,
-                                header,
-                                data,
-                                _permit,
-                                _control,
-                                completion,
-                                owner,
-                                abandoned,
-                                fin_commit,
-                            });
-                        }
-                        other => kept.push(other),
+                let reason = Cell::new(None);
+                for frame in frames.extract_if(.., |frame| {
+                    reason.set(frame.rejection(&streams));
+                    reason.get().is_some()
+                }) {
+                    rejected.push((frame, reason.take().expect("extracted a rejected frame")));
+                }
+            }
+            if !rejected.is_empty() {
+                drop(writer);
+                for (mut frame, reason) in rejected.drain(..) {
+                    if let Some(completion) = frame.completion().take() {
+                        let _ = completion.send(Err(reason.into_error()));
                     }
                 }
-                drop(streams);
-                *frames = kept;
+                continue;
             }
             for frame in frames.iter() {
                 if let WireFrame::Split {
@@ -2702,11 +2803,11 @@ impl Session {
                 }
             }
 
-            if buffered.is_empty() && frames.is_empty() {
-                if flush_waiters.is_empty() {
-                    Ok(())
-                } else {
+            break if buffered.is_empty() && frames.is_empty() {
+                if needs_flush {
                     self.drive_io(writer.flush(), force_deadline).await
+                } else {
+                    Ok(())
                 }
             } else if padding_factory.is_some() {
                 encode_scratch.clear();
@@ -2733,7 +2834,7 @@ impl Session {
                     force_deadline,
                 )
                 .await
-            }
+            };
         };
 
         // Publish each FIN's wire outcome before any owner eviction or test
@@ -2779,15 +2880,18 @@ impl Session {
                     }
                     if let Some(stream) = streams.remove(&stream_id) {
                         let receiver = receive_map.remove(&stream_id);
-                        removed.push(collect_evicted_stream(stream, receiver));
+                        removed.push(EvictedStream::prepare(
+                            stream,
+                            receiver,
+                            AnyTlsError::StreamClosed,
+                            false,
+                        ));
                     }
                 }
             }
-            for (stream, receiver, owner_end) in removed {
-                let _ = stream.close_locally(AnyTlsError::StreamClosed);
-                drop(receiver);
-                stream.notify_synack(Err(AnyTlsError::StreamClosed));
-                if let Some(callback) = owner_end {
+            for evicted in removed {
+                let close = evicted.dispatch(AnyTlsError::StreamClosed, false);
+                if let Some(callback) = close.owner_end {
                     let kind = if result.is_ok() {
                         OwnerEnd::LocalFinCommitted
                     } else {
@@ -2805,7 +2909,7 @@ impl Session {
             }
         }
         for waiter in flush_waiters {
-            let _ = waiter.send(clone_result(&result));
+            waiter.complete(clone_result(&result));
         }
         result
     }
@@ -2919,7 +3023,7 @@ impl Session {
     /// Both halves are polled IN THIS TASK rather than spawned:
     /// aborting `run_server` drops them with it, and once either half
     /// finishes the survivor is polled concurrently with `close()` so a
-    /// half holding `writer` or `close_lock` can release it instead of
+    /// half holding the physical writer can release it instead of
     /// deadlocking teardown (NEW-01 / F07).
     pub async fn run_server(self: &Arc<Self>) {
         let recv = self.recv_loop();
@@ -3054,7 +3158,50 @@ enum WireFrame {
     },
 }
 
+#[derive(Clone, Copy)]
+enum RejectedWrite {
+    Abandoned,
+    RetiredOwner,
+}
+
+impl RejectedWrite {
+    fn into_error(self) -> AnyTlsError {
+        match self {
+            Self::Abandoned => AnyTlsError::Protocol("control write deadline".into()),
+            Self::RetiredOwner => AnyTlsError::StreamClosed,
+        }
+    }
+}
+
 impl WireFrame {
+    fn rejection(&self, streams: &HashMap<u32, Arc<Stream>>) -> Option<RejectedWrite> {
+        let Self::Split {
+            cmd,
+            stream_id,
+            owner,
+            abandoned,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if abandoned
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Some(RejectedWrite::Abandoned);
+        }
+        if matches!(cmd, Command::Fin | Command::SynAck)
+            && let Some(owner) = owner
+            && !streams
+                .get(stream_id)
+                .is_some_and(|current| owner.as_ptr() == Arc::as_ptr(current))
+        {
+            return Some(RejectedWrite::RetiredOwner);
+        }
+        None
+    }
+
     /// Encoded byte length of this frame on the wire.
     fn wire_len(&self) -> usize {
         match self {
@@ -3085,7 +3232,7 @@ impl WireFrame {
 
 /// One batch outcome fans out to every waiter of the drain;
 /// `AnyTlsError` is not `Clone`, so each waiter gets an equivalent error.
-fn clone_result(result: &Result<()>) -> Result<()> {
+pub(super) fn clone_result(result: &Result<()>) -> Result<()> {
     match result {
         Ok(()) => Ok(()),
         Err(e) => Err(match e {
@@ -3256,15 +3403,24 @@ mod tests {
             }
             // The Flush marker is the barrier: it resolves once the batch
             // that carries it has been written + flushed.
-            let barrier = session.stream_data_tx.flush().unwrap();
+            let (_rx_sender, rx) = mpsc::unbounded_channel();
+            let (stream, _) = Stream::new(
+                1,
+                crate::session::StreamReader::new(1, rx),
+                session.stream_data_tx.clone(),
+            );
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(stream.poll_flush_data(&mut cx).is_pending());
 
             let worker = Arc::clone(&session);
             let task = tokio::spawn(async move { worker.process_stream_data().await });
-            time::timeout(Duration::from_secs(2), barrier)
-                .await
-                .expect("flush barrier must resolve")
-                .unwrap()
-                .unwrap();
+            time::timeout(
+                Duration::from_secs(2),
+                std::future::poll_fn(|cx| stream.poll_flush_data(cx)),
+            )
+            .await
+            .expect("flush barrier must resolve")
+            .unwrap();
 
             assert_eq!(
                 writes.load(std::sync::atomic::Ordering::Relaxed),
@@ -5491,7 +5647,6 @@ mod client_backpressure_tests {
         assert_eq!(wait_probe(&mut frames).await, (Command::SynAck, sid, 0));
         yield_turns(2).await;
 
-        let close_gate = session.close_lock.lock().await;
         let close_task = {
             let session = Arc::clone(&session);
             tokio::spawn(async move { session.close().await })
@@ -5514,7 +5669,6 @@ mod client_backpressure_tests {
             .unwrap()
             .expect_err("session cancellation must beat a late successful SYNACK");
 
-        drop(close_gate);
         timeout(Duration::from_secs(2), close_task)
             .await
             .expect("close task stalled")
@@ -5723,6 +5877,8 @@ mod client_backpressure_tests {
         good: AtomicUsize,
         bad: AtomicUsize,
         closed_at_eof: AtomicUsize,
+        reenter_close: AtomicBool,
+        reentry: AtomicUsize,
     }
 
     impl TerminalMapProbe {
@@ -5749,9 +5905,41 @@ mod client_backpressure_tests {
             }
             self.good.fetch_or(good, Ordering::SeqCst);
             self.bad.fetch_or(bad, Ordering::SeqCst);
-            if self.stream.is_closed() {
+            if self.stream.try_is_write_closed() == Some(true) {
                 self.closed_at_eof.store(1, Ordering::SeqCst);
             }
+            if self.reenter_close.load(Ordering::SeqCst) {
+                let phase = self.session.close_phase.try_lock().ok().map(|phase| *phase);
+                let result = if phase == Some(ClosePhase::Dispatching) && good == 3 {
+                    poll_reentrant_close(&self.session)
+                } else {
+                    0
+                };
+                self.reentry.store(result, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn poll_reentrant_close(session: &Session) -> usize {
+        let mut close = std::pin::pin!(session.close());
+        match close.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(Err(AnyTlsError::SessionClosed)) => 1,
+            Poll::Pending => 2,
+            Poll::Ready(result) => {
+                if result.is_ok() {
+                    3
+                } else {
+                    4
+                }
+            }
+        }
+    }
+
+    struct SyncWake<F>(F);
+
+    impl<F: Fn() + Send + Sync> Wake for SyncWake<F> {
+        fn wake(self: Arc<Self>) {
+            (self.0)();
         }
     }
 
@@ -5762,6 +5950,8 @@ mod client_backpressure_tests {
             good: AtomicUsize::new(0),
             bad: AtomicUsize::new(0),
             closed_at_eof: AtomicUsize::new(0),
+            reenter_close: AtomicBool::new(false),
+            reentry: AtomicUsize::new(0),
         })
     }
 
@@ -5856,13 +6046,225 @@ mod client_backpressure_tests {
     }
 
     #[tokio::test]
-    async fn session_close_terminal_wake_runs_outside_map_guards_after_write_close() {
+    async fn final3_session_close_terminal_wakes_allow_reentry_outside_all_guards() {
         let session = bare_client_session();
         let (stream, synack, eof_probe, close_probe, synack_probe) =
             terminal_fixture(&session).await;
+        for probe in [&eof_probe, &close_probe, &synack_probe] {
+            probe.reenter_close.store(true, Ordering::SeqCst);
+        }
         arm_close_and_synack_probes!(stream, synack, close_probe, synack_probe);
+        let (pool_tx, pool_rx) = oneshot::channel();
+        let weak = Arc::downgrade(&session);
+        session.set_pool_close_notify(Box::new(move || {
+            let session = weak.upgrade().unwrap();
+            let _ = pool_tx.send(poll_reentrant_close(&session));
+        }));
+        let (owner_tx, owner_rx) = oneshot::channel();
+        let ordinary_during_dispatch = Arc::clone(&session);
+        stream.set_owner_end(Box::new(move |end| {
+            let status =
+                std::thread::spawn(move || poll_reentrant_close(&ordinary_during_dispatch))
+                    .join()
+                    .unwrap();
+            let _ = owner_tx.send((status, end));
+        }));
         session.close().await.unwrap();
         assert_terminal_probes("session close", &eof_probe, &close_probe, &synack_probe);
+        for probe in [&close_probe, &synack_probe, &eof_probe] {
+            assert_eq!(
+                probe.reentry.load(Ordering::SeqCst),
+                1,
+                "terminal reentry must immediately return SessionClosed"
+            );
+        }
+        assert_eq!(
+            pool_rx.await.unwrap(),
+            1,
+            "initiation callback cannot wait on itself"
+        );
+        assert!(
+            matches!(owner_rx.await.unwrap(), (2, OwnerEnd::Discard)),
+            "another thread may not observe Done during terminal dispatch"
+        );
+        assert_eq!(poll_reentrant_close(&session), 3);
+    }
+
+    #[tokio::test]
+    async fn final3_cancelled_detach_releases_claim_for_waiting_closer() {
+        let session = bare_client_session();
+        let (stream, mut synack, eof_probe, close_probe, synack_probe) =
+            terminal_fixture(&session).await;
+        let (owner_tx, owner_rx) = oneshot::channel();
+        stream.set_owner_end(Box::new(move |end| {
+            let _ = owner_tx.send(end);
+        }));
+        let hold = session.stream_receive_tx.write().await;
+        let first = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.close().await }
+        });
+        timeout(Duration::from_secs(2), async {
+            while session.streams.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first close did not acquire the first map");
+        assert_eq!(*session.close_phase.lock().unwrap(), ClosePhase::Detaching);
+        assert!(stream.try_is_write_closed() == Some(false));
+        let progress = Arc::new(AtomicUsize::new(0));
+        let weak = Arc::downgrade(&session);
+        let progress_waker = Waker::from(Arc::new(SyncWake({
+            let progress = Arc::clone(&progress);
+            move || {
+                progress.store(
+                    poll_reentrant_close(&weak.upgrade().unwrap()),
+                    Ordering::SeqCst,
+                )
+            }
+        })));
+        let mut watching = std::pin::pin!(session.close());
+        assert!(
+            watching
+                .as_mut()
+                .poll(&mut Context::from_waker(&progress_waker))
+                .is_pending()
+        );
+        let second = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.close().await }
+        });
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            progress.load(Ordering::SeqCst),
+            1,
+            "rollback wake must not wait on the interrupted close"
+        );
+        assert!(!second.is_finished());
+        assert!(!eof_probe.woke());
+        assert!(matches!(
+            synack.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(hold);
+        let close_waiter = stream.close_waiter();
+        tokio::pin!(close_waiter);
+        let close_waker = Waker::from(Arc::clone(&close_probe));
+        assert!(
+            close_waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(&close_waker))
+                .is_pending()
+        );
+        let synack_waker = Waker::from(Arc::clone(&synack_probe));
+        assert!(
+            Pin::new(&mut synack)
+                .poll(&mut Context::from_waker(&synack_waker))
+                .is_pending()
+        );
+        timeout(Duration::from_secs(2), second)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            synack.await.unwrap(),
+            Err(AnyTlsError::SessionClosed)
+        ));
+        assert!(matches!(owner_rx.await.unwrap(), OwnerEnd::Discard));
+        assert_eq!(*session.close_phase.lock().unwrap(), ClosePhase::Done);
+        assert_terminal_probes("resumed detach", &eof_probe, &close_probe, &synack_probe);
+    }
+
+    struct ShutdownGateWriter {
+        entered: mpsc::UnboundedSender<()>,
+        gate: tokio_util::sync::PollSemaphore,
+    }
+
+    impl AsyncWrite for ShutdownGateWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let _ = self.entered.send(());
+            let _permit = std::task::ready!(self.gate.poll_acquire(cx));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn final3_cancelled_shutdown_resumes_only_transport() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (entered, mut shutdowns) = mpsc::unbounded_channel();
+        let session = Arc::new(Session::new_client(
+            tokio::io::empty(),
+            ShutdownGateWriter {
+                entered,
+                gate: tokio_util::sync::PollSemaphore::new(Arc::clone(&gate)),
+            },
+            test_padding().into_shared(),
+            None,
+        ));
+        let (stream, synack, eof_probe, close_probe, synack_probe) =
+            terminal_fixture(&session).await;
+        arm_close_and_synack_probes!(stream, synack, close_probe, synack_probe);
+        let owner_calls = Arc::new(AtomicUsize::new(0));
+        stream.set_owner_end(Box::new({
+            let owner_calls = Arc::clone(&owner_calls);
+            move |end| {
+                assert!(matches!(end, OwnerEnd::Discard));
+                owner_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let launch = || {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.close().await })
+        };
+        let first = launch();
+        timeout(Duration::from_secs(2), shutdowns.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*session.close_phase.lock().unwrap(), ClosePhase::DoingIo);
+        assert_eq!(
+            poll_reentrant_close(&session),
+            2,
+            "ordinary close cannot finish while physical shutdown is pending"
+        );
+        assert_terminal_probes("before transport", &eof_probe, &close_probe, &synack_probe);
+        assert_eq!(owner_calls.load(Ordering::SeqCst), 1);
+        let mut post_detach = std::pin::pin!(stream.close_waiter());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(post_detach.as_mut().poll(&mut cx).is_pending());
+        let second = launch();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        timeout(Duration::from_secs(2), shutdowns.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!second.is_finished());
+        gate.add_permits(1);
+        timeout(Duration::from_secs(2), second)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*session.close_phase.lock().unwrap(), ClosePhase::Done);
+        assert!(
+            post_detach.as_mut().poll(&mut cx).is_pending(),
+            "transport retry must not dispatch stream closure again"
+        );
     }
 
     #[tokio::test]
@@ -5905,6 +6307,286 @@ mod client_backpressure_tests {
             &synack_probe,
         );
         let _ = session.close().await;
+    }
+
+    #[tokio::test]
+    async fn final3_remote_fin_publishes_write_close_before_map_removal_is_visible() {
+        let session = bare_client_session();
+        let (stream, synack, eof_probe, close_probe, synack_probe) =
+            terminal_fixture(&session).await;
+        arm_close_and_synack_probes!(stream, synack, close_probe, synack_probe);
+        let (owners, mut owner_ends) = mpsc::unbounded_channel();
+        stream.set_owner_end(Box::new(move |end| {
+            let _ = owners.send(end);
+        }));
+        let entered = Arc::new(tokio::sync::Barrier::new(2));
+        let (release, wait) = oneshot::channel();
+        session.hold_remote_fin(Arc::clone(&entered), wait);
+        let remote = {
+            let session = Arc::clone(&session);
+            let sid = stream.id();
+            tokio::spawn(async move {
+                session
+                    .handle_frame(Frame::control(Command::Fin, sid))
+                    .await
+            })
+        };
+        timeout(Duration::from_secs(2), entered.wait())
+            .await
+            .unwrap();
+        let (active, closed, written) = {
+            let session = Arc::clone(&session);
+            let stream = Arc::clone(&stream);
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                runtime.block_on(async move {
+                    let status = (
+                        session.has_active_streams().await,
+                        stream.try_is_write_closed(),
+                        stream.send_data(Bytes::from_static(b"too late")).await,
+                    );
+                    stream.close();
+                    status
+                })
+            })
+            .await
+            .unwrap()
+        };
+        assert!(
+            !eof_probe.woke(),
+            "EOF is not dispatched while the barrier is held"
+        );
+        assert!(owner_ends.try_recv().is_err(), "owner is settled after EOF");
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(2), remote)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!active);
+        assert_eq!(closed, Some(true));
+        assert!(matches!(written, Err(AnyTlsError::StreamClosed)));
+        assert_terminal_probes("remote detach", &eof_probe, &close_probe, &synack_probe);
+        assert!(matches!(owner_ends.try_recv(), Ok(OwnerEnd::RemoteFin)));
+        assert!(owner_ends.try_recv().is_err());
+        let queue = session.stream_data_rx.lock().await;
+        let queue = queue.as_ref().unwrap();
+        assert!(
+            matches!(queue.try_recv(), Ok(WriteRequest::Frame { frame, .. }) if frame.cmd == Command::Syn)
+        );
+        assert!(
+            queue.try_recv().is_err(),
+            "retained handle must not enqueue PSH or FIN"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn final3_rejected_frames_wake_unlocked_before_retained_data_io() {
+        use crate::session::writer::QUEUED_FRAMES;
+        let (io, _peer) = duplex(64);
+        let (_, writer) = tokio::io::split(io);
+        let mut session = Session::new_client(
+            tokio::io::empty(),
+            writer,
+            test_padding().into_shared(),
+            None,
+        );
+        session.send_padding = false;
+        let session = Arc::new(session);
+        session.peer_version.store(2, Ordering::Release);
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        {
+            let receiver = session.stream_data_rx.lock().await;
+            let syn = receiver.as_ref().unwrap().try_recv();
+            assert!(
+                matches!(syn, Ok(WriteRequest::Frame { frame, .. }) if frame.cmd == Command::Syn)
+            );
+        }
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let probe = |good: usize, bad: usize, abandon: Option<Arc<AtomicBool>>| {
+            let weak = Arc::downgrade(&session);
+            let observed = Arc::clone(&observed);
+            Waker::from(Arc::new(SyncWake(move || {
+                let session = weak.upgrade().unwrap();
+                let unlocked =
+                    session.writer.try_lock().is_ok() && session.streams.try_write().is_ok();
+                observed.fetch_or(if unlocked { good } else { bad }, Ordering::SeqCst);
+                if let Some(abandon) = &abandon {
+                    abandon.store(true, Ordering::Release);
+                }
+            })))
+        };
+        let handshake_waker = probe(1, 16, Some(Arc::clone(&abandoned)));
+        let mut handshake = std::pin::pin!(session.handshake_success(&stream));
+        assert!(
+            handshake
+                .as_mut()
+                .poll(&mut Context::from_waker(&handshake_waker))
+                .is_pending()
+        );
+        stream.close_write_only_for_test();
+        let fin_waker = probe(2, 32, None);
+        assert!(
+            stream
+                .poll_shutdown_data(&mut Context::from_waker(&fin_waker))
+                .is_pending()
+        );
+        let (completion, mut response) = oneshot::channel();
+        let wake = session
+            .stream_data_tx
+            .submit(WriteRequest::Frame {
+                frame: Frame::control(Command::HeartResponse, 0),
+                _permit: None,
+                _control: None,
+                completion: Some(completion),
+                owner: None,
+                abandoned: Some(abandoned),
+                fin_commit: None,
+            })
+            .ok()
+            .unwrap();
+        session.stream_data_tx.dispatch(wake);
+        let abandoned_waker = probe(4, 64, None);
+        assert!(
+            Pin::new(&mut response)
+                .poll(&mut Context::from_waker(&abandoned_waker))
+                .is_pending()
+        );
+        session
+            .stream_data_tx
+            .enqueue_frame(Frame::data(5, Bytes::from(vec![1; 1024])))
+            .await
+            .unwrap();
+        let budget = &session.stream_data_tx.budget;
+        let _held = Arc::clone(budget)
+            .acquire_many_owned((QUEUED_FRAMES - 2) as u32)
+            .await
+            .unwrap();
+        let mut permit = std::pin::pin!(Arc::clone(budget).acquire_owned());
+        let permit_waker = probe(8, 128, None);
+        assert!(
+            permit
+                .as_mut()
+                .poll(&mut Context::from_waker(&permit_waker))
+                .is_pending()
+        );
+        session
+            .handle_frame(Frame::control(Command::Fin, stream.id()))
+            .await
+            .unwrap();
+        let writer = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.process_stream_data().await }
+        });
+        yield_turns(4).await;
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            15,
+            "SYNACK, FIN token, newly abandoned completion and budget all wake outside both guards before blocked data"
+        );
+        assert!(matches!(handshake.await, Err(AnyTlsError::StreamClosed)));
+        assert!(matches!(
+            response.await.unwrap(),
+            Err(AnyTlsError::Protocol(_))
+        ));
+        assert!(matches!(
+            stream.poll_shutdown_data(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(_))
+        ));
+        assert!(!session.stream_data_tx.has_pending_controls());
+        assert!(
+            session.writer.try_lock().is_err(),
+            "the retained PSH must be blocked in physical I/O"
+        );
+        time::advance(CONTROL_WRITE_TIMEOUT * 2).await;
+        yield_turns(4).await;
+        assert!(
+            !session.is_closed(),
+            "rejected control must not arm the retained data deadline"
+        );
+        drop(permit.await.unwrap());
+        session.close().await.unwrap();
+        writer.await.unwrap().unwrap();
+    }
+
+    struct FailingFinWriter {
+        fail_on_flush: bool,
+    }
+
+    impl AsyncWrite for FailingFinWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            assert_eq!(buf, &[u8::from(Command::Fin), 0, 0, 0, 1, 0, 0]);
+            if self.fail_on_flush {
+                Poll::Ready(Ok(buf.len()))
+            } else {
+                Poll::Ready(Err(io::Error::other("FIN write failed")))
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            assert!(
+                self.fail_on_flush,
+                "physical write failure must not reach flush"
+            );
+            Poll::Ready(Err(io::Error::other("FIN flush failed")))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn final3_physical_fin_failures_wake_both_shutdown_tasks() {
+        for fail_on_flush in [false, true] {
+            let mut session = Session::new_client(
+                tokio::io::empty(),
+                FailingFinWriter { fail_on_flush },
+                test_padding().into_shared(),
+                None,
+            );
+            session.send_padding = false;
+            let session = Arc::new(session);
+            let (stream, _synack) = session.open_stream().await.unwrap();
+            {
+                let receiver = session.stream_data_rx.lock().await;
+                assert!(
+                    matches!(receiver.as_ref().unwrap().try_recv(), Ok(WriteRequest::Frame { frame, .. }) if frame.cmd == Command::Syn)
+                );
+            }
+            let mut waiters = Vec::new();
+            for _ in 0..2 {
+                let (entered, armed) = oneshot::channel();
+                let stream = Arc::clone(&stream);
+                waiters.push(tokio::spawn(async move {
+                    let mut entered = Some(entered);
+                    std::future::poll_fn(|cx| {
+                        let result = stream.poll_shutdown_data(cx);
+                        if let Some(entered) = entered.take() {
+                            let _ = entered.send(result.is_pending());
+                        }
+                        result
+                    })
+                    .await
+                }));
+                assert!(armed.await.unwrap());
+            }
+            assert!(matches!(
+                session.process_stream_data().await,
+                Err(AnyTlsError::SessionClosed)
+            ));
+            for waiter in waiters {
+                let error = timeout(Duration::from_secs(2), waiter)
+                    .await
+                    .expect("FIN failure stranded a task")
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            }
+        }
     }
 
     #[tokio::test]

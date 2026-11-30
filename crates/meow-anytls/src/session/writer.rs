@@ -1,12 +1,13 @@
 //! Cancellation-safe admission to the session's single wire writer.
 
 use crate::protocol::{Command, Frame, HEADER_OVERHEAD_SIZE};
-use crate::session::stream::LocalFinCommitToken;
+use crate::session::stream::{FlushCommitToken, LocalFinCommitToken};
 use crate::util::{AnyTlsError, Result};
 use bytes::Bytes;
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 /// Largest payload one frame carries. Chosen so a relay-sized bulk fill
 /// plus its 7-byte header fits one 64 KiB scratch exactly: the relay
@@ -77,104 +78,190 @@ pub(crate) enum WriteRequest {
         _permit: Option<OwnedSemaphorePermit>,
         completion: Option<oneshot::Sender<Result<()>>>,
     },
-    Flush(oneshot::Sender<Result<()>>),
+    Flush(Option<FlushCommitToken>),
+}
+
+impl WriteRequest {
+    pub(crate) fn frame(
+        frame: Frame,
+        permit: Option<OwnedSemaphorePermit>,
+        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
+        fin_commit: Option<LocalFinCommitToken>,
+    ) -> Self {
+        Self::Frame {
+            frame,
+            _permit: permit,
+            _control: None,
+            completion: None,
+            owner,
+            abandoned: None,
+            fin_commit,
+        }
+    }
+}
+
+#[derive(Default)]
+struct QueueState {
+    closed: bool,
+    requests: VecDeque<WriteRequest>,
+}
+
+#[derive(Default)]
+struct Queue {
+    state: Mutex<QueueState>,
+    ready: Notify,
+}
+
+#[must_use]
+pub(crate) struct WakeBits {
+    control: bool,
+}
+
+pub(crate) struct WriteReceiver(StreamWriter);
+
+pub(crate) enum TryRecvError {
+    Empty,
+    Closed,
+}
+
+impl WriteReceiver {
+    pub(crate) fn try_recv(&self) -> std::result::Result<WriteRequest, TryRecvError> {
+        let mut state = self.0.queue.state.lock().unwrap();
+        if let Some(request) = state.requests.pop_front() {
+            Ok(request)
+        } else if state.closed {
+            Err(TryRecvError::Closed)
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<WriteRequest> {
+        loop {
+            let notified = self.0.queue.ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.try_recv() {
+                Ok(request) => return Some(request),
+                Err(TryRecvError::Closed) => return None,
+                Err(TryRecvError::Empty) => notified.await,
+            }
+        }
+    }
+}
+
+impl Drop for WriteReceiver {
+    fn drop(&mut self) {
+        if let Some(requests) = self.0.prepare_close() {
+            self.0.dispatch_close(requests);
+        }
+    }
 }
 
 /// Shared handle to a session writer. Created by `Session`, cloned into streams.
 #[derive(Clone)]
 pub struct StreamWriter {
-    tx: mpsc::UnboundedSender<WriteRequest>,
+    queue: Arc<Queue>,
     pub(crate) budget: Arc<Semaphore>,
     pending_controls: Arc<AtomicUsize>,
     pub(crate) control_notify: Arc<Notify>,
 }
 
 impl StreamWriter {
-    pub(crate) fn channel() -> (Self, mpsc::UnboundedReceiver<WriteRequest>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (
-            Self {
-                tx,
-                budget: Arc::new(Semaphore::new(QUEUED_FRAMES)),
-                pending_controls: Arc::new(AtomicUsize::new(0)),
-                control_notify: Arc::new(Notify::new()),
-            },
-            rx,
-        )
+    pub(crate) fn channel() -> (Self, WriteReceiver) {
+        let writer = Self {
+            queue: Arc::new(Queue::default()),
+            budget: Arc::new(Semaphore::new(QUEUED_FRAMES)),
+            pending_controls: Arc::new(AtomicUsize::new(0)),
+            control_notify: Arc::new(Notify::new()),
+        };
+        let receiver = WriteReceiver(writer.clone());
+        (writer, receiver)
     }
 
-    pub(crate) fn close(&self) {
+    pub(crate) fn prepare_close(&self) -> Option<VecDeque<WriteRequest>> {
+        let mut state = self.queue.state.lock().unwrap();
+        if state.closed {
+            return None;
+        }
+        state.closed = true;
+        Some(std::mem::take(&mut state.requests))
+    }
+
+    pub(crate) fn dispatch_close(&self, requests: VecDeque<WriteRequest>) {
         self.budget.close();
+        self.queue.ready.notify_one();
+        drop(requests);
     }
 
     pub(crate) fn has_pending_controls(&self) -> bool {
         self.pending_controls.load(Ordering::Acquire) > 0
     }
 
-    pub(crate) fn enqueue(
+    #[allow(
+        clippy::result_large_err,
+        reason = "return the rejected request intact without allocating"
+    )]
+    pub(crate) fn submit(
         &self,
-        frame: Frame,
-        permit: Option<OwnedSemaphorePermit>,
-        completion: Option<oneshot::Sender<Result<()>>>,
-        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
-    ) -> Result<()> {
-        self.enqueue_inner(frame, permit, completion, owner, None, None)
-    }
-
-    pub(crate) fn enqueue_fin(
-        &self,
-        frame: Frame,
-        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
-        fin_commit: LocalFinCommitToken,
-    ) -> Result<()> {
-        self.enqueue_inner(frame, None, None, owner, None, Some(fin_commit))
-    }
-
-    fn enqueue_with_abandon(
-        &self,
-        frame: Frame,
-        permit: Option<OwnedSemaphorePermit>,
-        completion: Option<oneshot::Sender<Result<()>>>,
-        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
-        abandoned: Option<Arc<AtomicBool>>,
-    ) -> Result<()> {
-        self.enqueue_inner(frame, permit, completion, owner, abandoned, None)
-    }
-
-    fn enqueue_inner(
-        &self,
-        frame: Frame,
-        permit: Option<OwnedSemaphorePermit>,
-        completion: Option<oneshot::Sender<Result<()>>>,
-        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
-        abandoned: Option<Arc<AtomicBool>>,
-        fin_commit: Option<LocalFinCommitToken>,
-    ) -> Result<()> {
-        if self.budget.is_closed() {
-            return Err(AnyTlsError::SessionClosed);
+        mut request: WriteRequest,
+    ) -> std::result::Result<WakeBits, WriteRequest> {
+        let mut state = self.queue.state.lock().unwrap();
+        if state.closed {
+            return Err(request);
         }
-        let is_control = !matches!(frame.cmd, Command::Push | Command::Waste);
-        let control = is_control.then(|| {
+        let mut control = false;
+        if let WriteRequest::Frame {
+            frame, _control, ..
+        } = &mut request
+            && !matches!(frame.cmd, Command::Push | Command::Waste)
+        {
+            control = true;
             self.pending_controls.fetch_add(1, Ordering::AcqRel);
-            ControlTicket {
+            *_control = Some(ControlTicket {
                 counter: Arc::clone(&self.pending_controls),
-            }
-        });
-        self.tx
-            .send(WriteRequest::Frame {
-                frame,
-                _permit: permit,
-                _control: control,
-                completion,
-                owner,
-                abandoned,
-                fin_commit,
-            })
-            .map_err(|_| AnyTlsError::SessionClosed)?;
-        if is_control {
+            });
+        }
+        state.requests.push_back(request);
+        Ok(WakeBits { control })
+    }
+
+    /// The producer only takes the caller's buffer and splits its permit once
+    /// the entire data-only group is guaranteed admission.
+    pub(crate) fn submit_data_batch(
+        &self,
+        append: impl FnOnce(&mut VecDeque<WriteRequest>),
+    ) -> Option<WakeBits> {
+        let mut state = self.queue.state.lock().unwrap();
+        if state.closed {
+            return None;
+        }
+        append(&mut state.requests);
+        Some(WakeBits { control: false })
+    }
+
+    pub(crate) fn dispatch(&self, wake: WakeBits) {
+        self.queue.ready.notify_one();
+        if wake.control {
             self.control_notify.notify_waiters();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_is_unlocked(&self) -> bool {
+        self.queue.state.try_lock().is_ok()
+    }
+
+    fn enqueue(&self, request: WriteRequest) -> Result<()> {
+        let wake = self
+            .submit(request)
+            .map_err(|_| AnyTlsError::SessionClosed)?;
+        self.dispatch(wake);
         Ok(())
+    }
+
+    pub(crate) fn enqueue_flush_marker(&self) -> Result<()> {
+        self.enqueue(WriteRequest::Flush(None))
     }
 
     pub(crate) async fn write_frame(&self, frame: Frame) -> Result<()> {
@@ -206,7 +293,15 @@ impl StreamWriter {
             .await
             .map_err(|_| AnyTlsError::SessionClosed)?;
         let (tx, rx) = oneshot::channel();
-        self.enqueue_with_abandon(frame, Some(permit), Some(tx), owner, abandoned)?;
+        self.enqueue(WriteRequest::Frame {
+            frame,
+            _permit: Some(permit),
+            _control: None,
+            completion: Some(tx),
+            owner,
+            abandoned,
+            fin_commit: None,
+        })?;
         rx.await.map_err(|_| AnyTlsError::SessionClosed)?
     }
 
@@ -227,39 +322,6 @@ impl StreamWriter {
             .acquire_owned()
             .await
             .map_err(|_| AnyTlsError::SessionClosed)?;
-        self.enqueue(frame, Some(permit), None, None)
-    }
-
-    /// Fire-and-forget admission of a contiguous wire image — the
-    /// [`WriteRequest::Wire`] counterpart of [`enqueue`](Self::enqueue).
-    /// The image already carries its header, so the session writer only
-    /// ever moves it.
-    pub(crate) fn enqueue_wire(
-        &self,
-        wire: Bytes,
-        permit: Option<OwnedSemaphorePermit>,
-        completion: Option<oneshot::Sender<Result<()>>>,
-    ) -> Result<()> {
-        if self.budget.is_closed() {
-            return Err(AnyTlsError::SessionClosed);
-        }
-        self.tx
-            .send(WriteRequest::Wire {
-                wire,
-                _permit: permit,
-                completion,
-            })
-            .map_err(|_| AnyTlsError::SessionClosed)
-    }
-
-    pub(crate) fn flush(&self) -> Result<oneshot::Receiver<Result<()>>> {
-        let (tx, rx) = oneshot::channel();
-        if self.budget.is_closed() {
-            return Err(AnyTlsError::SessionClosed);
-        }
-        self.tx
-            .send(WriteRequest::Flush(tx))
-            .map_err(|_| AnyTlsError::SessionClosed)?;
-        Ok(rx)
+        self.enqueue(WriteRequest::frame(frame, Some(permit), None, None))
     }
 }
