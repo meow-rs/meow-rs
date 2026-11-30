@@ -2613,12 +2613,15 @@ impl Session {
                     None => break,
                 },
             };
+            let batch_boundary =
+                |request: &WriteRequest| matches!(request, WriteRequest::Flush(Some(_)));
             requests.push(first);
-            while let Ok(request) = receiver.try_recv() {
-                let boundary = matches!(request, WriteRequest::Flush(Some(_)));
-                requests.push(request);
-                if boundary {
-                    break;
+            if !batch_boundary(requests.last().expect("first request batched")) {
+                while let Ok(request) = receiver.try_recv() {
+                    requests.push(request);
+                    if batch_boundary(requests.last().expect("drained request batched")) {
+                        break;
+                    }
                 }
             }
             let result = tokio::select! {
@@ -2845,11 +2848,13 @@ impl Session {
             };
         };
 
-        // Publish each FIN's wire outcome before any owner eviction or test
-        // breakpoint. A peer FIN that already evicted the owner waits on this
-        // state, so the crossing order cannot rewrite a committed shutdown
-        // into a failure.
+        // The physical result is final here. In this same no-await commit
+        // segment, persist FIN outcomes first and flush outcomes second,
+        // detaching both waiter sets before either one is allowed to run.
+        // Eviction, terminal callbacks, and even a later session close are
+        // therefore unable to rewrite or defer an already successful flush.
         let fin_committed = result.is_ok();
+        let mut commit_wakes = Vec::new();
         for frame in frames.iter_mut() {
             if let WireFrame::Split {
                 cmd: Command::Fin,
@@ -2858,8 +2863,14 @@ impl Session {
             } = frame
                 && let Some(token) = fin_commit.take()
             {
-                token.complete(fin_committed);
+                commit_wakes.extend(token.complete_extract(fin_committed));
             }
+        }
+        for waiter in flush_waiters.drain(..) {
+            commit_wakes.extend(waiter.complete_extract(clone_result(&result)));
+        }
+        for waiter in commit_wakes {
+            waiter.wake();
         }
 
         #[cfg(test)]
@@ -2915,9 +2926,6 @@ impl Session {
             if let Some(completion) = frame.completion().take() {
                 let _ = completion.send(clone_result(&result));
             }
-        }
-        for waiter in flush_waiters {
-            waiter.complete(clone_result(&result));
         }
         result
     }
@@ -3482,6 +3490,131 @@ mod tests {
             .expect("suffix write parked");
         state.lock().unwrap().release_suffix = true;
         waker.wake();
+        let _ = time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    struct SuffixGateState {
+        bytes: Vec<u8>,
+        release: bool,
+        waker: Option<std::task::Waker>,
+    }
+
+    struct SuffixGateWriter {
+        state: Arc<std::sync::Mutex<SuffixGateState>>,
+    }
+
+    impl tokio::io::AsyncWrite for SuffixGateWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let mut state = self.state.lock().unwrap();
+            if buf.windows(b"suffix".len()).any(|w| w == b"suffix") && !state.release {
+                state.waker = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            state.bytes.extend_from_slice(buf);
+            if buf.windows(b"suffix".len()).any(|w| w == b"suffix") {
+                return std::task::Poll::Ready(Err(std::io::Error::other("suffix failed")));
+            }
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn final7_first_flush_completion_is_also_a_batch_boundary() {
+        let state = Arc::new(std::sync::Mutex::new(SuffixGateState {
+            bytes: Vec::new(),
+            release: false,
+            waker: None,
+        }));
+        let session = Arc::new(Session::new_server(
+            tokio::io::empty(),
+            SuffixGateWriter {
+                state: Arc::clone(&state),
+            },
+            create_test_padding(),
+        ));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (stream, _) = Stream::new(
+            1,
+            crate::session::StreamReader::new(1, rx),
+            session.stream_data_tx.clone(),
+        );
+        let flush = stream.flush_data();
+        tokio::pin!(flush);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(flush.as_mut().poll(&mut cx).is_pending());
+        session
+            .stream_data_tx
+            .enqueue_frame(Frame::data(1, Bytes::from_static(b"suffix")))
+            .await
+            .unwrap();
+
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+        time::timeout(Duration::from_secs(2), flush)
+            .await
+            .expect("empty leading flush must not wait for the suffix")
+            .unwrap();
+        assert!(state.lock().unwrap().bytes.is_empty());
+        let waker = state
+            .lock()
+            .unwrap()
+            .waker
+            .take()
+            .expect("suffix write parked");
+        state.lock().unwrap().release = true;
+        waker.wake();
+        let _ = time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn final7_bootstrap_flush_none_does_not_split_batch() {
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = RecordingWriter {
+            bytes: Arc::clone(&bytes),
+            writes: Arc::clone(&writes),
+            flushes: Arc::clone(&flushes),
+            vectored: false,
+        };
+        let session = Arc::new(Session::new_server(
+            tokio::io::empty(),
+            writer,
+            create_test_padding(),
+        ));
+        session.stream_data_tx.enqueue_flush_marker().unwrap();
+        session
+            .stream_data_tx
+            .enqueue_frame(Frame::data(1, Bytes::from_static(b"after-none")))
+            .await
+            .unwrap();
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+        for _ in 0..20 {
+            if writes.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!bytes.lock().unwrap().is_empty());
+        session.initiate_close();
         let _ = time::timeout(Duration::from_secs(2), task).await;
     }
 
@@ -6690,6 +6823,214 @@ mod client_backpressure_tests {
         drop(permit.await.unwrap());
         session.close().await.unwrap();
         writer.await.unwrap().unwrap();
+    }
+
+    type FlushFuture = std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+    struct FinFlushProbe {
+        flush: std::sync::Mutex<Option<FlushFuture>>,
+        state: AtomicUsize,
+    }
+
+    impl FinFlushProbe {
+        fn new(flush: FlushFuture) -> Self {
+            Self {
+                flush: std::sync::Mutex::new(Some(flush)),
+                state: AtomicUsize::new(0),
+            }
+        }
+
+        fn poll_flush(self: &Arc<Self>) {
+            let waker = Waker::from(Arc::clone(self));
+            let mut cx = Context::from_waker(&waker);
+            let Ok(mut flush) = self.flush.try_lock() else {
+                return;
+            };
+            let Some(future) = flush.as_mut() else {
+                return;
+            };
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(())) => {
+                    self.state.store(1, Ordering::SeqCst);
+                    *flush = None;
+                }
+                Poll::Ready(Err(_)) => {
+                    self.state.store(3, Ordering::SeqCst);
+                    *flush = None;
+                }
+                Poll::Pending => {
+                    self.state.store(2, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    impl Wake for FinFlushProbe {
+        fn wake(self: Arc<Self>) {
+            self.poll_flush();
+        }
+    }
+
+    #[tokio::test]
+    async fn final7_successful_fin_flush_commits_before_eviction_and_close() {
+        let mut session = Session::new_client(
+            tokio::io::empty(),
+            tokio::io::sink(),
+            test_padding().into_shared(),
+            None,
+        );
+        session.send_padding = false;
+        let session = Arc::new(session);
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        {
+            let receiver = session.stream_data_rx.lock().await;
+            assert!(
+                matches!(receiver.as_ref().unwrap().try_recv(), Ok(WriteRequest::Frame { frame, .. }) if frame.cmd == Command::Syn)
+            );
+        }
+        stream.close_write_only_for_test();
+        let stream_static: &'static Arc<Stream> = Box::leak(Box::new(Arc::clone(&stream)));
+        let probe = Arc::new(FinFlushProbe::new(Box::pin(stream_static.flush_data())));
+        probe.poll_flush();
+        assert_eq!(probe.state.load(Ordering::SeqCst), 2);
+        let mut shutdown = Box::pin(stream_static.shutdown_data());
+        let fin_waker = Waker::from(Arc::clone(&probe));
+        assert!(
+            shutdown
+                .as_mut()
+                .poll(&mut Context::from_waker(&fin_waker))
+                .is_pending()
+        );
+
+        let entered = Arc::new(tokio::sync::Barrier::new(2));
+        let (release_tx, release_rx) = oneshot::channel();
+        session.hold_post_fin_write(Arc::clone(&entered), release_rx);
+        let worker = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.process_stream_data().await })
+        };
+        time::timeout(Duration::from_secs(2), entered.wait())
+            .await
+            .expect("writer must reach the post-commit eviction hold");
+        assert_eq!(
+            probe.state.load(Ordering::SeqCst),
+            1,
+            "synchronous FIN wakeup must already observe this batch's flush as Ok"
+        );
+
+        let close = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.close().await })
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(probe.state.load(Ordering::SeqCst), 1);
+        let _ = release_tx.send(());
+        let _ = time::timeout(Duration::from_secs(2), worker).await;
+        let _ = time::timeout(Duration::from_secs(2), close).await;
+        drop(shutdown);
+    }
+
+    #[tokio::test]
+    async fn final7_physical_fin_flush_errors_never_report_flush_success() {
+        for fail_on_flush in [false, true] {
+            let mut session = Session::new_client(
+                tokio::io::empty(),
+                FailingFinWriter { fail_on_flush },
+                test_padding().into_shared(),
+                None,
+            );
+            session.send_padding = false;
+            let session = Arc::new(session);
+            let (stream, _synack) = session.open_stream().await.unwrap();
+            {
+                let receiver = session.stream_data_rx.lock().await;
+                assert!(
+                    matches!(receiver.as_ref().unwrap().try_recv(), Ok(WriteRequest::Frame { frame, .. }) if frame.cmd == Command::Syn)
+                );
+            }
+            stream.close_write_only_for_test();
+            let flush = stream.flush_data();
+            tokio::pin!(flush);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(flush.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                session.process_stream_data().await,
+                Err(AnyTlsError::SessionClosed)
+            ));
+            assert!(
+                time::timeout(Duration::from_secs(2), flush)
+                    .await
+                    .expect("failed physical flush must still settle")
+                    .is_err()
+            );
+        }
+    }
+
+    struct ParkFlushWriter {
+        entered: Arc<Notify>,
+    }
+
+    impl AsyncWrite for ParkFlushWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.entered.notify_one();
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn final7_close_before_physical_flush_commit_uses_failure_fallback() {
+        let entered = Arc::new(Notify::new());
+        let mut session = Session::new_client(
+            tokio::io::empty(),
+            ParkFlushWriter {
+                entered: Arc::clone(&entered),
+            },
+            test_padding().into_shared(),
+            None,
+        );
+        session.send_padding = false;
+        let session = Arc::new(session);
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        {
+            let receiver = session.stream_data_rx.lock().await;
+            assert!(
+                matches!(receiver.as_ref().unwrap().try_recv(), Ok(WriteRequest::Frame { frame, .. }) if frame.cmd == Command::Syn)
+            );
+        }
+        stream.close_write_only_for_test();
+        let flush = stream.flush_data();
+        tokio::pin!(flush);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(flush.as_mut().poll(&mut cx).is_pending());
+        let worker = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.process_stream_data().await })
+        };
+        time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("physical flush must be parked");
+        let close = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.close().await })
+        };
+        assert!(
+            time::timeout(Duration::from_secs(2), flush)
+                .await
+                .expect("cancelled pre-commit flush must settle")
+                .is_err()
+        );
+        let _ = time::timeout(Duration::from_secs(2), worker).await;
+        let _ = time::timeout(Duration::from_secs(2), close).await;
     }
 
     struct FailingFinWriter {
