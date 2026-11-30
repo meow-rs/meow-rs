@@ -38,10 +38,14 @@
 //! always accounts for exactly this call's input. Accepted ciphertext is
 //! owned by the connection and drained opportunistically inside the
 //! accepting poll, then by later `poll_write`/`poll_flush`/
-//! `poll_shutdown` calls — callers that never flush or shut down may
-//! strand the tail, the documented `BufWriter` contract. Unlike
-//! upstream's resend state machine, there is no cross-poll write state
-//! to cancel out from under.
+//! `poll_shutdown` calls — and by `poll_read`: reads drive the drain
+//! first, so write-then-read callers (protocol handshakes, relay
+//! pre-writes, request/response alternation) deliver the tail without
+//! ever touching the write side again. Only a caller that writes and
+//! then never reads, writes, flushes, or shuts down may strand the
+//! tail — the documented `BufWriter` contract. Unlike upstream's resend
+//! state machine, there is no cross-poll write state to cancel out from
+//! under.
 //!
 //! The TCP client (`SsFastStream`) and server (`SsFastServerStream`)
 //! directions are implemented; UDP, AEAD-2022, `none`, and stream ciphers
@@ -49,7 +53,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{ready, Context, Poll};
+use std::task::{ready, Context, Poll, Waker};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -110,6 +114,17 @@ struct EncState {
     /// plaintext (the upstream "header coalesces first payload" write).
     /// `None` for the server role — its plaintext stream carries no header.
     pending_header: Option<Bytes>,
+    /// Waker of the most recent write-side poll that returned `Pending`
+    /// while `out_buf` was undrained. Write-side waiters are released by
+    /// drain completion wherever it happens — including inside
+    /// `poll_read`, whose own drain attempt may have overwritten the
+    /// write task's waker in the inner socket's single-per-direction
+    /// slot when the stream is split across tasks (vmess/mux layering):
+    /// without this handoff the overwritten write task would never be
+    /// re-polled even though admission could proceed. A stale waker
+    /// (cancelled write future) costs at most one spurious wake, which
+    /// every task must already tolerate.
+    parked_write_waker: Option<Waker>,
 }
 
 struct DecState {
@@ -211,6 +226,15 @@ fn flush_internal<S: AsyncWrite + Unpin>(
     }
     enc.out_buf.clear();
     enc.flush_pos = 0;
+    // Drain completion is the release condition for every write-side
+    // waiter (admission, flush, shutdown all unblock only on an empty
+    // `out_buf`). Wake whichever waker last parked, unless it belongs
+    // to the task completing the drain right now.
+    if let Some(w) = enc.parked_write_waker.take() {
+        if !w.will_wake(cx.waker()) {
+            w.wake();
+        }
+    }
     Poll::Ready(Ok(()))
 }
 
@@ -619,8 +643,18 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
 ) -> Poll<io::Result<usize>> {
     // Admission control: `out_buf` holds at most one batch, so a new
     // batch may only seal into an empty buffer. On an empty buffer this
-    // is a no-op fallthrough.
-    ready!(flush_internal(enc, inner, cx))?;
+    // is a no-op fallthrough. A task parked here is released either by
+    // its own writable wake or — if a read-side drain attempt has since
+    // overwritten its registration — by the drain-completion handoff
+    // inside `flush_internal`.
+    match flush_internal(enc, inner, cx) {
+        Poll::Ready(Ok(())) => {}
+        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+        Poll::Pending => {
+            park_write_waker(enc, cx);
+            return Poll::Pending;
+        }
+    }
 
     let consumed = if buf.is_empty() {
         // Empty write: emit the deferred address header alone — the
@@ -674,6 +708,42 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
     Poll::Ready(Ok(consumed))
 }
 
+/// Opportunistically drive the ciphertext drain at the head of a read
+/// poll — the write-then-read caller's only drain driver. Ordering is
+/// flush-first deliberately: the tail departs at the earliest poll
+/// after writability (handshake latency), and one injection point
+/// covers every decrypt exit path, including carry-full and
+/// budget-yield early returns. Deadlock freedom: drain progress depends
+/// only on socket writability (the peer reading), never on inbound
+/// progress, and the read below is never gated on the drain outcome —
+/// so neither direction can wait on the other. Errors are deliberately
+/// dropped for the same reason as the accepting poll's opportunistic
+/// flush: the backlog stays in `out_buf`, a sticky error resurfaces on
+/// the next write-side drain, and a dead transport independently
+/// surfaces through the read path's own EOF/error. When the drain
+/// attempt pends, the inner socket's writable registration holds this
+/// task's waker, so the re-poll continues the drain — self-sustaining
+/// for any caller that keeps reading. Cost when `out_buf` is empty: one
+/// branch, no syscall.
+fn drive_drain_from_read<S: AsyncWrite + Unpin>(
+    enc: &mut EncState,
+    inner: &mut S,
+    cx: &mut Context<'_>,
+) {
+    if enc.flush_pos < enc.out_buf.len() {
+        let _ = flush_internal(enc, inner, cx);
+    }
+}
+
+/// Park `cx`'s waker as the write-side waiter a drain completion must
+/// release. Only write-side polls park: a read-driven drain attempt
+/// must not overwrite a legitimately parked write waker, and the read
+/// task needs no handoff — its own re-polls are already guaranteed by
+/// the socket registrations its decrypt path makes.
+fn park_write_waker(enc: &mut EncState, cx: &mut Context<'_>) {
+    enc.parked_write_waker = Some(cx.waker().clone());
+}
+
 /// Drop-in replacement for the crate's `ProxyClientStream`: an
 /// `AsyncRead + AsyncWrite` AEAD-v1 codec over any transport `S`.
 pub(crate) struct SsFastStream<S> {
@@ -705,6 +775,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastStream<S> {
                 out_buf,
                 flush_pos: 0,
                 pending_header: Some(header.freeze()),
+                parked_write_waker: None,
             },
             dec: DecState::new(kind, key, context),
         }
@@ -718,6 +789,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsFastStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        drive_drain_from_read(&mut this.enc, &mut this.inner, cx);
         poll_decrypt(&mut this.dec, &mut this.inner, cx, buf)
     }
 }
@@ -734,13 +806,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsFastStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        ready!(flush_internal(&mut this.enc, &mut this.inner, cx))?;
+        match flush_internal(&mut this.enc, &mut this.inner, cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                park_write_waker(&mut this.enc, cx);
+                return Poll::Pending;
+            }
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        ready!(flush_internal(&mut this.enc, &mut this.inner, cx))?;
+        match flush_internal(&mut this.enc, &mut this.inner, cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                park_write_waker(&mut this.enc, cx);
+                return Poll::Pending;
+            }
+        }
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
@@ -784,6 +870,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastServerStream<S> {
                 out_buf,
                 flush_pos: 0,
                 pending_header: None,
+                parked_write_waker: None,
             },
             dec: DecState::new(kind, key, context),
             handshaked: false,
@@ -815,6 +902,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsFastServerStream<S> {
         if !this.handshaked {
             return Poll::Ready(Err(io::Error::other("stream is not handshaked yet")));
         }
+        drive_drain_from_read(&mut this.enc, &mut this.inner, cx);
         poll_decrypt(&mut this.dec, &mut this.inner, cx, buf)
     }
 }
@@ -834,13 +922,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsFastServerStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        ready!(flush_internal(&mut this.enc, &mut this.inner, cx))?;
+        match flush_internal(&mut this.enc, &mut this.inner, cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                park_write_waker(&mut this.enc, cx);
+                return Poll::Pending;
+            }
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        ready!(flush_internal(&mut this.enc, &mut this.inner, cx))?;
+        match flush_internal(&mut this.enc, &mut this.inner, cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                park_write_waker(&mut this.enc, cx);
+                return Poll::Pending;
+            }
+        }
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
@@ -930,7 +1032,18 @@ mod tests {
         SsFastStream<tokio::io::DuplexStream>,
         ProxyServerStream<tokio::io::DuplexStream>,
     ) {
-        let (c, s) = tokio::io::duplex(1 << 20);
+        stream_pair_cap(1 << 20)
+    }
+
+    /// `stream_pair` with a bounded duplex capacity, so wire bytes
+    /// backpressure the client exactly like a small kernel send buffer.
+    fn stream_pair_cap(
+        cap: usize,
+    ) -> (
+        SsFastStream<tokio::io::DuplexStream>,
+        ProxyServerStream<tokio::io::DuplexStream>,
+    ) {
+        let (c, s) = tokio::io::duplex(cap);
         let kind = CipherKind::AES_128_GCM;
         let ctx_c = Context::new_shared(ServerType::Local);
         let ctx_s = Context::new_shared(ServerType::Server);
@@ -1046,6 +1159,71 @@ mod tests {
         cli.shutdown().await.unwrap();
         let got = server.await.unwrap();
         assert_eq!(got, payload);
+    }
+
+    // ─────── read-driven drain (write-then-read callers) ───────
+
+    /// Production chain-handshake shape: `write_all` of a client greeting
+    /// completes synchronously under wire backpressure, then the caller
+    /// only ever reads the reply — no flush, no shutdown, no further
+    /// writes. The peer answers only after the complete request arrives,
+    /// so unless reads drive the drain, the ciphertext tail strands in
+    /// `out_buf` and the handshake deadlocks (the relay-group/dialer
+    /// `connect_over` P1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_drives_drain_completes_handshake_under_backpressure() {
+        // salt(16) ‖ len-rec(18) ‖ payload-rec(7+3+16) = 60 wire bytes
+        // against a 9-byte pipe: the drain needs many wake cycles.
+        let (mut cli, mut srv) = stream_pair_cap(9);
+        let server = tokio::spawn(async move {
+            let addr = srv.handshake().await.unwrap();
+            assert_eq!(
+                addr,
+                Address::SocketAddress("127.0.0.1:8080".parse().unwrap())
+            );
+            let mut greeting = [0u8; 3];
+            srv.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"\x05\x01\x00");
+            srv.write_all(b"\x05\x00").await.unwrap();
+        });
+
+        cli.write_all(b"\x05\x01\x00").await.unwrap();
+        // From here on the write side is never driven again.
+        let mut reply = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), cli.read_exact(&mut reply))
+            .await
+            .expect("handshake read hung: reads must drive the ciphertext drain")
+            .unwrap();
+        assert_eq!(&reply, b"\x05\x00");
+        server.await.unwrap();
+    }
+
+    /// Production relay pre-write shape: a bulk prefix is written before
+    /// the relay loop starts; with a bodyless request the upload side then
+    /// idles and only downloads reads happen. The full batch must still
+    /// reach the peer (the tcp.rs/http_proxy.rs pre-write P1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prewrite_then_read_only_delivers_full_batch() {
+        let (mut cli, mut srv) = stream_pair_cap(64);
+        let payload = vec![0xABu8; 4096];
+        let server = tokio::spawn(async move {
+            srv.handshake().await.unwrap();
+            let mut got = vec![0u8; 4096];
+            srv.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, vec![0xABu8; 4096]);
+            srv.write_all(b"done").await.unwrap();
+        });
+
+        cli.write_all(&payload).await.unwrap();
+        // No shutdown, no flush, no more writes — pure read waiting,
+        // exactly what a GET-without-body upload side looks like.
+        let mut reply = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), cli.read_exact(&mut reply))
+            .await
+            .expect("read-only wait hung: prewritten batch never fully drained")
+            .unwrap();
+        assert_eq!(&reply, b"done");
+        server.await.unwrap();
     }
 
     // ───────────────────────── server side ─────────────────────────
@@ -2356,6 +2534,176 @@ mod tests {
         }
     }
 
+    /// Write-gated, read-idle inner for handoff tests: the write side
+    /// accepts at most `budget` bytes (test-refilled) in `max_chunk`
+    /// pieces, the read side pends forever — isolating the drain drive
+    /// from any decrypt progress.
+    struct GatedReadIdle {
+        sink: Vec<u8>,
+        max_chunk: usize,
+        budget: usize,
+    }
+
+    impl AsyncRead for GatedReadIdle {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for GatedReadIdle {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.budget == 0 {
+                return Poll::Pending;
+            }
+            let n = this.max_chunk.min(buf.len()).min(this.budget);
+            this.sink.extend_from_slice(&buf[..n]);
+            this.budget -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A waker counting its own fires — stands in for a second task in
+    /// the split-across-tasks interleavings (vmess/mux layering splits
+    /// the chained stream with `tokio::io::split`).
+    struct CountWake(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountWake {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn counting_cx() -> (std::sync::Arc<CountWake>, Waker) {
+        let count = std::sync::Arc::new(CountWake(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(std::sync::Arc::clone(&count));
+        (count, waker)
+    }
+
+    /// Split-task handoff: a write admission parked in task A must be
+    /// released when the drain completes inside task B's *read* poll —
+    /// B's drain attempt may have overwritten A's registration in the
+    /// inner socket's single writer slot, so the socket's writable event
+    /// alone cannot be trusted to re-poll A. Also pins the continuation
+    /// invariant: a drain that cannot complete in one read poll resumes
+    /// across later read polls, byte-exact, with no write-side activity.
+    #[test]
+    fn drain_completion_in_read_wakes_parked_write_task() {
+        let kind = CipherKind::AES_128_GCM;
+        let key = vec![0x11u8; kind.key_len()];
+        let salt = vec![0x22u8; kind.salt_len()];
+        let ctx_c = Context::new_shared(ServerType::Local);
+        let addr = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
+        let inner = GatedReadIdle {
+            sink: Vec::new(),
+            max_chunk: 11,
+            budget: 11,
+        };
+        let mut stream = SsFastStream::new(inner, kind, &key, &salt, ctx_c, &addr);
+        let input1 = vec![0xA5u8; 100];
+        let input2 = [0x77u8; 6];
+
+        let (count_a, waker_a) = counting_cx();
+        let mut cx_a = std::task::Context::from_waker(&waker_a);
+        let (count_b, waker_b) = counting_cx();
+        let mut cx_b = std::task::Context::from_waker(&waker_b);
+
+        // Task A: first batch accepted synchronously, wire stalls at 11.
+        let first = Pin::new(&mut stream).poll_write(&mut cx_a, &input1);
+        assert!(matches!(first, Poll::Ready(Ok(100))), "{first:?}");
+        assert_eq!(stream.inner.sink.len(), 11);
+
+        // Task A: second write parks in admission; its waker is the one
+        // the handoff must release.
+        let pended = Pin::new(&mut stream).poll_write(&mut cx_a, &input2);
+        assert!(pended.is_pending(), "{pended:?}");
+        assert!(stream.enc.parked_write_waker.is_some());
+
+        // Task B reads (never any ciphertext inbound). Each read poll
+        // must drive the drain one budget segment further — three
+        // partial segments, then completion.
+        let mut scratch = [0u8; 64];
+        let mut sink_len = 11;
+        for segment in [20usize, 30, 40] {
+            stream.inner.budget += segment;
+            let mut rb = ReadBuf::new(&mut scratch);
+            let r = Pin::new(&mut stream).poll_read(&mut cx_b, &mut rb);
+            assert!(r.is_pending(), "no inbound ciphertext: {r:?}");
+            sink_len += segment;
+            assert_eq!(
+                stream.inner.sink.len(),
+                sink_len,
+                "read poll must resume the drain by one segment"
+            );
+            assert_eq!(
+                count_a.0.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "drain incomplete: the write task must not be released yet"
+            );
+        }
+
+        // Final segment: the drain completes inside B's read poll — the
+        // exact moment the handoff fires.
+        stream.inner.budget += 1 << 20;
+        {
+            let mut rb = ReadBuf::new(&mut scratch);
+            let r = Pin::new(&mut stream).poll_read(&mut cx_b, &mut rb);
+            assert!(r.is_pending(), "no inbound ciphertext: {r:?}");
+        }
+        assert_eq!(
+            count_a.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "drain completion in a read must wake the parked write task"
+        );
+        assert!(stream.enc.parked_write_waker.is_none());
+        assert_eq!(
+            count_b.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the completing task runs already — no self-wake noise"
+        );
+
+        // Task A re-polls: admission proceeds, the batch seals behind the
+        // drained one, and the wire decodes in order.
+        let retried = Pin::new(&mut stream).poll_write(&mut cx_a, &input2);
+        assert!(matches!(retried, Poll::Ready(Ok(6))), "{retried:?}");
+        let mut want = input1.clone();
+        want.extend_from_slice(&input2);
+        let mut hdr = BytesMut::new();
+        addr.write_to_buf(&mut hdr);
+        let mut want_with_hdr = hdr.to_vec();
+        want_with_hdr.extend_from_slice(&want);
+        assert_eq!(
+            decode_wire(kind, &key, &stream.inner.sink).concat(),
+            want_with_hdr,
+            "wire must carry input1 then input2 behind the header, exactly once"
+        );
+    }
+
     /// Build a bare `EncState` for write-path tests.
     fn test_enc(kind: CipherKind, key: &[u8], salt: &[u8]) -> EncState {
         EncState {
@@ -2366,6 +2714,7 @@ mod tests {
             out_buf: BytesMut::with_capacity(out_buf_capacity(salt.len(), kind.tag_len())),
             flush_pos: 0,
             pending_header: None,
+            parked_write_waker: None,
         }
     }
 
