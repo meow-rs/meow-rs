@@ -27,16 +27,21 @@
 //!   authenticates). Deviations are limited to error-`kind` choices and
 //!   batching granularity.
 //!
-//! The write contract mirrors upstream's same-byte retry rule: once
-//! `poll_write` has sealed the caller's bytes into `out_buf`, a `Pending`
-//! return means the data was *accepted*; the next call ignores its buffer,
-//! finishes flushing, and reports the previously accepted length capped at
-//! the current input length. The cap preserves tokio's `n <= buf.len()`
-//! contract if a cancelled write is retried with a shorter slice. Unlike
-//! upstream, which reports the replacement slice's length even when it is
-//! longer than the record originally accepted, this codec never reports
-//! more than it accepted; retrying with different bytes remains outside
-//! the contract either way.
+//! The write contract is synchronous acceptance, the same shape tokio's
+//! own `io::BufWriter` (and tokio-rustls) exposes: `poll_write` seals the
+//! caller's bytes into the bounded `out_buf` and reports the exact
+//! accepted count in the same poll, without waiting for the socket. It
+//! returns `Pending` only when the previous batch has not drained yet —
+//! and then nothing of the input was consumed, so cancelling the write
+//! and retrying it with different bytes (which tokio explicitly permits)
+//! cannot corrupt the stream: `Pending` never consumes, `Ready(Ok(n))`
+//! always accounts for exactly this call's input. Accepted ciphertext is
+//! owned by the connection and drained opportunistically inside the
+//! accepting poll, then by later `poll_write`/`poll_flush`/
+//! `poll_shutdown` calls — callers that never flush or shut down may
+//! strand the tail, the documented `BufWriter` contract. Unlike
+//! upstream's resend state machine, there is no cross-poll write state
+//! to cancel out from under.
 //!
 //! The TCP client (`SsFastStream`) and server (`SsFastServerStream`)
 //! directions are implemented; UDP, AEAD-2022, `none`, and stream ciphers
@@ -105,9 +110,6 @@ struct EncState {
     /// plaintext (the upstream "header coalesces first payload" write).
     /// `None` for the server role — its plaintext stream carries no header.
     pending_header: Option<Bytes>,
-    /// Caller bytes sealed while the write side is mid-flush. Reported
-    /// once the flush completes, mirroring the upstream contract.
-    accepted: Option<usize>,
 }
 
 struct DecState {
@@ -594,28 +596,33 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
     }
 }
 
-/// Shared encrypt-side `poll_write`: honor the `accepted` resend
-/// contract, emit `pending_header` coalesced with the first payload
-/// record when set (client role), seal `buf` into as many records as
-/// `WRITE_BATCH_MAX` allows, and flush.
+/// Shared encrypt-side `poll_write`: synchronous acceptance. Drain the
+/// previous batch first — a `Pending` there means this call consumed
+/// nothing, keeping cancellation harmless — then seal `buf` into as many
+/// records as `WRITE_BATCH_MAX` allows (emitting `pending_header`
+/// coalesced with the first payload record when set, client role) and
+/// report the exact accepted count without waiting on the wire: the
+/// ciphertext is already connection-owned, so a flush `Pending` behind
+/// it is ordinary backpressure, not unwritten input. Errors from the
+/// opportunistic post-seal flush are deliberately not reported: the
+/// bytes were accepted, and tokio's `write`/`write_all` treat an error
+/// as "nothing written" — surfacing one here would license a retry that
+/// re-seals the same input into duplicate ciphertext. Nothing is lost:
+/// the undrained backlog remains in `out_buf`, so a sticky error
+/// resurfaces on the next write/flush/shutdown's drain, while a
+/// transient one (`Interrupted`) is exactly what the retry there cures.
 fn poll_encrypt<S: AsyncWrite + Unpin>(
     enc: &mut EncState,
     inner: &mut S,
     cx: &mut Context<'_>,
     buf: &[u8],
 ) -> Poll<io::Result<usize>> {
-    // A previous call already took bytes while the flush pended: finish
-    // flushing, then report that accepted length capped at the current
-    // input. The caller is still required to retry the same bytes, but a
-    // cancelled write can legally re-enter with a shorter slice, and tokio
-    // forbids reporting more than that slice contains.
-    if let Some(accepted) = enc.accepted {
-        ready!(flush_internal(enc, inner, cx))?;
-        enc.accepted = None;
-        return Poll::Ready(Ok(accepted.min(buf.len())));
-    }
+    // Admission control: `out_buf` holds at most one batch, so a new
+    // batch may only seal into an empty buffer. On an empty buffer this
+    // is a no-op fallthrough.
+    ready!(flush_internal(enc, inner, cx))?;
 
-    if buf.is_empty() {
+    let consumed = if buf.is_empty() {
         // Empty write: emit the deferred address header alone — the
         // documented hook for server-first protocols. Once that header is
         // gone, an explicit empty write seals a len-0 record, matching
@@ -625,45 +632,45 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
         } else {
             enc.seal_record(&[]);
         }
-        enc.accepted = Some(0);
-        ready!(flush_internal(enc, inner, cx))?;
-        enc.accepted = None;
-        return Poll::Ready(Ok(0));
-    }
+        0
+    } else {
+        let mut consumed = 0usize;
+        if let Some(hdr) = enc.pending_header.take() {
+            // First record: addr ‖ first payload bytes, one AEAD record.
+            // `hdr` is a SOCKS-encoded `Address` (≤ 259 B, far under
+            // MAX_PAYLOAD) — the assert pins that invariant against future
+            // header producers so the subtraction can never underflow.
+            debug_assert!(
+                hdr.len() <= MAX_PAYLOAD,
+                "ss: request header exceeds AEAD record payload"
+            );
+            let cap = (MAX_PAYLOAD - hdr.len()).min(buf.len());
+            let mut coalesced = Vec::with_capacity(hdr.len() + cap);
+            coalesced.extend_from_slice(&hdr);
+            coalesced.extend_from_slice(&buf[..cap]);
+            enc.seal_record(&coalesced);
+            consumed = cap;
+        }
+        while consumed < buf.len() && consumed < WRITE_BATCH_MAX {
+            let cap = (buf.len() - consumed)
+                .min(MAX_PAYLOAD)
+                .min(WRITE_BATCH_MAX - consumed);
+            enc.seal_record(&buf[consumed..consumed + cap]);
+            consumed += cap;
+        }
+        consumed
+    };
 
-    // Flush-before-append: a stalled inner bounds out_buf growth.
-    // Whatever remains is the still-in-flight tail of a record we
-    // already reported; flush it now before sealing new data.
-    ready!(flush_internal(enc, inner, cx))?;
-
-    let mut consumed = 0usize;
-    if let Some(hdr) = enc.pending_header.take() {
-        // First record: addr ‖ first payload bytes, one AEAD record.
-        // `hdr` is a SOCKS-encoded `Address` (≤ 259 B, far under
-        // MAX_PAYLOAD) — the assert pins that invariant against future
-        // header producers so the subtraction can never underflow.
-        debug_assert!(
-            hdr.len() <= MAX_PAYLOAD,
-            "ss: request header exceeds AEAD record payload"
-        );
-        let cap = (MAX_PAYLOAD - hdr.len()).min(buf.len());
-        let mut coalesced = Vec::with_capacity(hdr.len() + cap);
-        coalesced.extend_from_slice(&hdr);
-        coalesced.extend_from_slice(&buf[..cap]);
-        enc.seal_record(&coalesced);
-        consumed = cap;
-    }
-    while consumed < buf.len() && consumed < WRITE_BATCH_MAX {
-        let cap = (buf.len() - consumed)
-            .min(MAX_PAYLOAD)
-            .min(WRITE_BATCH_MAX - consumed);
-        enc.seal_record(&buf[consumed..consumed + cap]);
-        consumed += cap;
-    }
-
-    enc.accepted = Some(consumed);
-    ready!(flush_internal(enc, inner, cx))?;
-    enc.accepted = None;
+    // Opportunistic flush: in the common no-backpressure case the batch
+    // leaves in this same poll, so wire timing is identical to a blocking
+    // codec. Under backpressure the report no longer waits for the tail —
+    // the accepted count is final either way, and the socket-writable
+    // wakes that a blocking write would have spent re-polling the write
+    // future instead drive the drain through the next write/flush, one
+    // batch of read-ahead overlap with zero extra syscall or wake count.
+    // `Pending` and `Err` both leave the backlog in `out_buf` — the
+    // drain-chain reasoning above covers why neither is reported here.
+    let _ = flush_internal(enc, inner, cx);
     Poll::Ready(Ok(consumed))
 }
 
@@ -698,7 +705,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastStream<S> {
                 out_buf,
                 flush_pos: 0,
                 pending_header: Some(header.freeze()),
-                accepted: None,
             },
             dec: DecState::new(kind, key, context),
         }
@@ -778,7 +784,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastServerStream<S> {
                 out_buf,
                 flush_pos: 0,
                 pending_header: None,
-                accepted: None,
             },
             dec: DecState::new(kind, key, context),
             handshaked: false,
@@ -1232,6 +1237,11 @@ mod tests {
             srv.read_to_end(&mut got).await.unwrap();
             assert_eq!(got, b"fragmented-request-payload");
             srv.write_all(b"fragmented-pong-payload").await.unwrap();
+            // Synchronous acceptance: the pipe is narrower than the
+            // sealed batch, so the tail is still in `out_buf` when
+            // `write_all` returns. `shutdown` implies flush — the
+            // drain hook the contract puts final delivery on.
+            srv.shutdown().await.unwrap();
         });
         cli.write_all(b"fragmented-request-payload").await.unwrap();
         cli.shutdown().await.unwrap();
@@ -2105,48 +2115,6 @@ mod tests {
         }
     }
 
-    /// Regression: once a write pends mid-flush, the resumed call must
-    /// not report more caller bytes than the slice passed to *that*
-    /// call. The retry below intentionally uses a shorter slice (the
-    /// cancellation shape tokio permits callers to construct); the
-    /// wire bytes themselves still come from the originally accepted
-    /// batch and must decode exactly.
-    #[test]
-    fn resumed_write_caps_reported_len_at_current_input() {
-        let kind = CipherKind::AES_128_GCM;
-        let key = vec![0x11u8; kind.key_len()];
-        let salt = vec![0x22u8; kind.salt_len()];
-        let mut enc = test_enc(kind, &key, &salt);
-        let mut writer = LimitedWriter {
-            sink: Vec::new(),
-            max_chunk: 11,
-            total: 0,
-            pend_at_total: Some(11),
-        };
-        let input = vec![0xA5u8; 100];
-        let waker = futures::task::noop_waker();
-        let mut cx = std::task::Context::from_waker(&waker);
-
-        let first = poll_encrypt(&mut enc, &mut writer, &mut cx, &input);
-        assert!(
-            first.is_pending(),
-            "test writer must suspend the first batch mid-flush: {first:?}"
-        );
-        assert_eq!(enc.accepted, Some(100));
-
-        let short_retry = [0x55u8; 10];
-        let second = poll_encrypt(&mut enc, &mut writer, &mut cx, &short_retry);
-        let n = match second {
-            Poll::Ready(Ok(n)) => n,
-            other => panic!("resumed flush must complete: {other:?}"),
-        };
-        assert_eq!(
-            n, 10,
-            "resumed write must cap the report at the current input length"
-        );
-        assert_eq!(decode_wire(kind, &key, &writer.sink), vec![input]);
-    }
-
     /// Upstream compatibility detail: the first empty write is the
     /// server-first-protocol hook and emits just the deferred header;
     /// once established, an explicit empty write still seals a len-0
@@ -2182,6 +2150,212 @@ mod tests {
         );
     }
 
+    /// Write-side test inner with a hard byte budget: accepts at most
+    /// `max_chunk` bytes per `poll_write` and, once `budget` is exhausted,
+    /// pends (self-waking) until the test refills it — a socket whose
+    /// kernel buffer drains in test-controlled steps.
+    struct GatedWriter {
+        sink: Vec<u8>,
+        max_chunk: usize,
+        budget: usize,
+    }
+
+    impl AsyncWrite for GatedWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.budget == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let n = this.max_chunk.min(buf.len()).min(this.budget);
+            this.sink.extend_from_slice(&buf[..n]);
+            this.budget -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Contract: `poll_write` accepts synchronously — input is sealed and
+    /// its exact count reported in the same poll even when the wire flush
+    /// cannot complete. The caller therefore never has to re-present
+    /// accepted bytes, so the tokio-legal cancel-and-retry-different-bytes
+    /// shape cannot corrupt the stream: a pending retry consumed nothing,
+    /// and the replacement input seals behind the original batch, in
+    /// order.
+    #[test]
+    fn sync_accept_then_cancel_retry_with_different_bytes() {
+        let kind = CipherKind::AES_128_GCM;
+        let key = vec![0x11u8; kind.key_len()];
+        let salt = vec![0x22u8; kind.salt_len()];
+        let mut enc = test_enc(kind, &key, &salt);
+        let mut writer = GatedWriter {
+            sink: Vec::new(),
+            max_chunk: 11,
+            budget: 11,
+        };
+        let input1 = vec![0xA5u8; 100];
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        // The wire takes only 11 bytes before stalling, yet the batch is
+        // accepted whole: the report must be the input's own length.
+        let first = poll_encrypt(&mut enc, &mut writer, &mut cx, &input1);
+        assert!(
+            matches!(first, Poll::Ready(Ok(100))),
+            "backpressured first write must still accept synchronously: {first:?}"
+        );
+        let sink_len_after_first = writer.sink.len();
+        assert!(
+            sink_len_after_first < kind.salt_len() + 100,
+            "test writer must have stalled mid-flush"
+        );
+
+        // While the backlog is still stuck, a second write pends. tokio
+        // permits cancelling it there; nothing of it may be consumed.
+        let input2 = [0x55u8; 10];
+        let pended = poll_encrypt(&mut enc, &mut writer, &mut cx, &input2);
+        assert!(
+            pended.is_pending(),
+            "admission must pend while the backlog cannot drain: {pended:?}"
+        );
+        assert_eq!(
+            writer.sink.len(),
+            sink_len_after_first,
+            "a pending write consumed bytes"
+        );
+
+        // The legal cancellation shape: the caller abandons `input2` and
+        // retries with entirely different bytes once the wire unblocks.
+        let input2b = [0x77u8; 6];
+        writer.budget = 1 << 20;
+        let retried = poll_encrypt(&mut enc, &mut writer, &mut cx, &input2b);
+        assert!(
+            matches!(retried, Poll::Ready(Ok(6))),
+            "retried write must report exactly its own input: {retried:?}"
+        );
+
+        // The wire must decode input1 followed by input2b — the aborted
+        // input2 nowhere, the retried bytes exactly once, in order.
+        let mut want = input1.clone();
+        want.extend_from_slice(&input2b);
+        assert_eq!(decode_wire(kind, &key, &writer.sink).concat(), want);
+    }
+
+    /// Contract: an explicit empty write seals its len-0 record and
+    /// reports `Ok(0)` in the same poll even under backpressure — it never
+    /// parks state across polls. A following non-empty `write_all` must
+    /// therefore never see the `Ok(0)` that tokio reports as `WriteZero`.
+    #[test]
+    fn empty_write_never_pends_and_next_write_never_write_zero() {
+        let kind = CipherKind::AES_128_GCM;
+        let key = vec![0x11u8; kind.key_len()];
+        let salt = vec![0x22u8; kind.salt_len()];
+        let mut enc = test_enc(kind, &key, &salt);
+        // salt(16) ‖ len-rec(18) ‖ empty-payload-rec(16) = 50 wire bytes,
+        // budget 11 → the flush stalls mid-record.
+        let mut writer = GatedWriter {
+            sink: Vec::new(),
+            max_chunk: 11,
+            budget: 11,
+        };
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        let empty = poll_encrypt(&mut enc, &mut writer, &mut cx, &[]);
+        assert!(
+            matches!(empty, Poll::Ready(Ok(0))),
+            "empty write must complete synchronously even mid-flush: {empty:?}"
+        );
+
+        // `write_all`'s exact polling shape: non-empty input after the
+        // cancelled-era empty write must yield its own count, never 0.
+        let payload = [0x42u8; 7];
+        writer.budget = 1 << 20;
+        let written = poll_encrypt(&mut enc, &mut writer, &mut cx, &payload);
+        assert!(
+            matches!(written, Poll::Ready(Ok(7))),
+            "non-empty write after an empty record must not write-zero: {written:?}"
+        );
+        assert_eq!(
+            decode_wire(kind, &key, &writer.sink),
+            vec![Vec::new(), payload.to_vec()],
+            "wire must carry the len-0 record then the payload"
+        );
+    }
+
+    /// Contract: cancel safety in tokio's exact sense — a `poll_write`
+    /// that returns `Pending` has consumed nothing, so retrying the write
+    /// later with a shorter, longer, or different slice is always clean.
+    /// Covers the normal same-bytes retry too: since acceptance is
+    /// synchronous, there is no resend state to confuse.
+    #[test]
+    fn pending_admission_consumes_nothing_retry_is_clean() {
+        let kind = CipherKind::AES_128_GCM;
+        let key = vec![0x11u8; kind.key_len()];
+        let salt = vec![0x22u8; kind.salt_len()];
+        let input1 = vec![0xA5u8; 40];
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        // Three legal retry shapes after cancellation: same length,
+        // longer, shorter — each must report exactly its own length and
+        // land exactly once. Independent iterations, because draining the
+        // gate fully leaves no backlog for a following round.
+        for retry in [vec![0x55u8; 40], vec![0x66u8; 60], vec![0x77u8; 5]] {
+            let mut enc = test_enc(kind, &key, &salt);
+            let mut writer = GatedWriter {
+                sink: Vec::new(),
+                max_chunk: 8,
+                budget: 8,
+            };
+            assert!(matches!(
+                poll_encrypt(&mut enc, &mut writer, &mut cx, &input1),
+                Poll::Ready(Ok(40))
+            ));
+            assert_eq!(
+                writer.sink.len(),
+                8,
+                "test writer must stall the first batch mid-flush"
+            );
+
+            let stuck = poll_encrypt(&mut enc, &mut writer, &mut cx, &retry);
+            assert!(
+                stuck.is_pending(),
+                "len {}: admission must pend while the wire is blocked",
+                retry.len()
+            );
+
+            writer.budget = 1 << 20;
+            let retried = poll_encrypt(&mut enc, &mut writer, &mut cx, &retry);
+            assert!(
+                matches!(retried, Poll::Ready(Ok(n)) if n == retry.len()),
+                "len {}: retry must report its own length: {retried:?}",
+                retry.len()
+            );
+
+            let mut want = input1.clone();
+            want.extend_from_slice(&retry);
+            assert_eq!(decode_wire(kind, &key, &writer.sink).concat(), want);
+        }
+    }
+
     /// Build a bare `EncState` for write-path tests.
     fn test_enc(kind: CipherKind, key: &[u8], salt: &[u8]) -> EncState {
         EncState {
@@ -2192,7 +2366,6 @@ mod tests {
             out_buf: BytesMut::with_capacity(out_buf_capacity(salt.len(), kind.tag_len())),
             flush_pos: 0,
             pending_header: None,
-            accepted: None,
         }
     }
 
