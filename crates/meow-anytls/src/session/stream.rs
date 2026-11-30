@@ -3,10 +3,10 @@
 use crate::protocol::{Command, Frame, HEADER_OVERHEAD_SIZE};
 use crate::session::StreamReader;
 use crate::session::session::clone_result;
-use crate::session::stream_reader::ClientRecvSlot;
+use crate::session::stream_reader::{ClientReadCompletion, ClientRecvSlot};
 use crate::session::writer::{
-    MAX_FRAME_PAYLOAD, QUEUED_FRAMES, StreamWriter, WakeBits, WriteBudget, WriteObserverRegister,
-    WriteObserverRegistration, WritePermit, WriteRequest,
+    FlushSubmit, MAX_FRAME_PAYLOAD, QUEUED_FRAMES, StreamWriter, WakeBits, WriteBudget,
+    WriteObserverRegister, WriteObserverRegistration, WritePermit, WriteRequest,
 };
 use crate::util::{AnyTlsError, Result};
 use bytes::{Bytes, BytesMut};
@@ -264,23 +264,33 @@ impl Drop for WriteAcquisition {
 /// emitted when no permit had been assigned, which is harmless compared with
 /// losing the real handoff case.
 struct BudgetedPollSemaphore {
-    poll: PollSemaphore,
+    poll: Option<PollSemaphore>,
     budget: WriteBudget,
+    complete: bool,
 }
 
 impl BudgetedPollSemaphore {
     fn new(writer: &StreamWriter) -> Self {
         Self {
-            poll: PollSemaphore::new(writer.budget.semaphore()),
+            poll: Some(PollSemaphore::new(writer.budget.semaphore())),
             budget: Arc::clone(&writer.budget),
+            complete: false,
         }
     }
 
     fn poll_acquire_many(&mut self, cx: &mut Context<'_>, count: u32) -> Poll<Option<WritePermit>> {
-        match self.poll.poll_acquire_many(cx, count) {
+        let poll = self
+            .poll
+            .as_mut()
+            .expect("stream budget acquisition polled after completion");
+        match poll.poll_acquire_many(cx, count) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(None) => {
+                self.complete = true;
+                Poll::Ready(None)
+            }
             Poll::Ready(Some(permit)) => {
+                self.complete = true;
                 Poll::Ready(Some(WritePermit::new(permit, Arc::clone(&self.budget))))
             }
         }
@@ -289,7 +299,13 @@ impl BudgetedPollSemaphore {
 
 impl Drop for BudgetedPollSemaphore {
     fn drop(&mut self) {
-        self.budget.publish_change();
+        // Cancellation may race Tokio's internal permit handoff. Drop the
+        // acquisition first so a partially or fully assigned grant is back in
+        // the semaphore before observers are asked to retry.
+        drop(self.poll.take());
+        if !self.complete {
+            self.budget.publish_change();
+        }
     }
 }
 
@@ -381,10 +397,42 @@ impl Drop for OpeningStreamGuard {
 #[derive(Default)]
 struct ReadCoordinatorState {
     readiness_epoch: u64,
+    physical_poll_active: bool,
+    deferred_readiness: bool,
     logical_held: bool,
     permit_waiters: BTreeMap<u64, Waker>,
     data_waiters: BTreeMap<u64, Waker>,
+    owner_data_waiter: Option<u64>,
     next_waiter: u64,
+    #[cfg(test)]
+    wake_inside_physical_probe: bool,
+}
+
+#[derive(Default)]
+struct ReadWakeBatch {
+    permit_waiters: Vec<Waker>,
+    data_waiters: Vec<Waker>,
+    self_wake: Option<Waker>,
+}
+
+impl ReadWakeBatch {
+    fn dispatch(self, completion: Option<ClientReadCompletion>) {
+        // The producer's delivery waiter runs first: it can admit the next
+        // frame before readers re-enter, and every lock relevant to the read
+        // path has already been released at this point.
+        if let Some(completion) = completion {
+            completion.dispatch();
+        }
+        for waiter in self.data_waiters {
+            waiter.wake();
+        }
+        for waiter in self.permit_waiters {
+            waiter.wake();
+        }
+        if let Some(waker) = self.self_wake {
+            waker.wake();
+        }
+    }
 }
 
 impl ReadCoordinatorState {
@@ -407,29 +455,92 @@ impl ReadCoordinatorInner {
         Self {
             state: Mutex::new(ReadCoordinatorState {
                 readiness_epoch: 0,
+                physical_poll_active: false,
+                deferred_readiness: false,
                 logical_held: false,
                 permit_waiters: BTreeMap::new(),
                 data_waiters: BTreeMap::new(),
+                owner_data_waiter: None,
                 next_waiter: 1,
+                #[cfg(test)]
+                wake_inside_physical_probe: false,
             }),
         }
     }
 
-    fn readiness_epoch(&self) -> u64 {
-        self.state.lock().unwrap().readiness_epoch
+    fn begin_physical_poll(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        debug_assert!(
+            !state.physical_poll_active,
+            "logical read exclusion must prevent nested physical polls"
+        );
+        state.physical_poll_active = true;
+        state.readiness_epoch
     }
 
     fn publish_readiness(&self) {
         let waiters = {
             let mut state = self.state.lock().unwrap();
             state.readiness_epoch = state.readiness_epoch.wrapping_add(1);
-            std::mem::take(&mut state.data_waiters)
-                .into_values()
-                .collect::<Vec<_>>()
+            state.deferred_readiness = true;
+            if state.physical_poll_active {
+                Vec::new()
+            } else if state.logical_held {
+                // The framed owner may be asleep inside its exclusive scan:
+                // readiness reaches that owner, while competing readers stay
+                // deferred until the guard releases exclusion.
+                state
+                    .owner_data_waiter
+                    .and_then(|id| state.data_waiters.remove(&id))
+                    .into_iter()
+                    .collect()
+            } else {
+                state.deferred_readiness = false;
+                std::mem::take(&mut state.data_waiters)
+                    .into_values()
+                    .collect::<Vec<_>>()
+            }
         };
         for waiter in waiters {
             waiter.wake();
         }
+    }
+
+    fn release_logical(&self) -> ReadWakeBatch {
+        let mut batch = ReadWakeBatch::default();
+        let mut removed_owner = None;
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.logical_held {
+                return batch;
+            }
+            state.logical_held = false;
+            if let Some(id) = state.owner_data_waiter.take() {
+                removed_owner = state.data_waiters.remove(&id);
+            }
+            batch.permit_waiters = std::mem::take(&mut state.permit_waiters)
+                .into_values()
+                .collect();
+            if state.deferred_readiness {
+                state.deferred_readiness = false;
+                batch.data_waiters = std::mem::take(&mut state.data_waiters)
+                    .into_values()
+                    .collect();
+            }
+        }
+        drop(removed_owner);
+        batch
+    }
+
+    #[cfg(test)]
+    fn arm_wake_inside_physical_probe(&self) {
+        self.state.lock().unwrap().wake_inside_physical_probe = true;
+    }
+
+    #[cfg(test)]
+    fn take_wake_inside_physical_probe(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        std::mem::take(&mut state.wake_inside_physical_probe)
     }
 }
 
@@ -449,16 +560,7 @@ struct LogicalReadPermit {
 
 impl Drop for LogicalReadPermit {
     fn drop(&mut self) {
-        let waiters = {
-            let mut state = self.inner.state.lock().unwrap();
-            state.logical_held = false;
-            std::mem::take(&mut state.permit_waiters)
-                .into_values()
-                .collect::<Vec<_>>()
-        };
-        for waiter in waiters {
-            waiter.wake();
-        }
+        self.inner.release_logical().dispatch(None);
     }
 }
 
@@ -567,37 +669,88 @@ impl ReadDataRegistration {
         Self { inner, id: None }
     }
 
-    /// Register interest exactly at the epoch observed before the physical
-    /// poll. A readiness publication either happened before this lock (epoch
-    /// differs, so the caller retries) or happens after registration and
-    /// therefore cannot be lost.
-    fn register_at_epoch(&mut self, epoch: u64, waker: Waker) -> bool {
+    /// Close one physical poll interval. Data-interest registration,
+    /// interval completion and (for borrowed reads) logical-permit release
+    /// are one coordinator critical section; every wakeup is returned inert
+    /// and fired by the caller after that lock is gone.
+    fn finish_physical_poll(
+        &mut self,
+        epoch: u64,
+        pending: bool,
+        readiness_available: bool,
+        waker: Waker,
+        release_logical: bool,
+    ) -> ReadWakeBatch {
         let mut replaced = None;
-        let registered = {
+        let mut batch = ReadWakeBatch::default();
+        {
             let mut state = self.inner.state.lock().unwrap();
-            if state.readiness_epoch != epoch {
-                false
-            } else {
-                let id = match self.id {
-                    Some(id) => id,
-                    None => {
-                        let id = state.next_id();
-                        self.id = Some(id);
-                        id
+            state.physical_poll_active = false;
+            let epoch_changed = state.readiness_epoch != epoch;
+            // A changed epoch is conservatively treated as live readiness:
+            // the publication may have landed after the availability snapshot
+            // but before this coordinated close. A same-epoch empty poll, by
+            // contrast, clears stale deferred readiness instead of turning a
+            // mere permit release into a data notification.
+            let data_ready = readiness_available || epoch_changed;
+            state.deferred_readiness = data_ready;
+
+            if pending {
+                if epoch_changed {
+                    if let Some(id) = self.id.take() {
+                        replaced = state.data_waiters.remove(&id);
+                        if state.owner_data_waiter == Some(id) {
+                            state.owner_data_waiter = None;
+                        }
                     }
-                };
-                replaced = state.data_waiters.insert(id, waker);
-                true
+                    batch.self_wake = Some(waker);
+                } else {
+                    let id = match self.id {
+                        Some(id) => id,
+                        None => {
+                            let id = state.next_id();
+                            self.id = Some(id);
+                            id
+                        }
+                    };
+                    replaced = state.data_waiters.insert(id, waker);
+                    if !release_logical {
+                        state.owner_data_waiter = Some(id);
+                    }
+                }
+            } else if let Some(id) = self.id.take() {
+                replaced = state.data_waiters.remove(&id);
+                if state.owner_data_waiter == Some(id) {
+                    state.owner_data_waiter = None;
+                }
             }
-        };
+
+            if release_logical && state.logical_held {
+                state.logical_held = false;
+                batch.permit_waiters = std::mem::take(&mut state.permit_waiters)
+                    .into_values()
+                    .collect();
+                if state.deferred_readiness {
+                    state.deferred_readiness = false;
+                    batch.data_waiters = std::mem::take(&mut state.data_waiters)
+                        .into_values()
+                        .collect();
+                }
+            }
+        }
         drop(replaced);
-        registered
+        batch
     }
 
     fn clear(&mut self) {
         let removed = {
             let mut state = self.inner.state.lock().unwrap();
-            self.id.take().and_then(|id| state.data_waiters.remove(&id))
+            self.id.take().and_then(|id| {
+                if state.owner_data_waiter == Some(id) {
+                    state.owner_data_waiter = None;
+                }
+                state.data_waiters.remove(&id)
+            })
         };
         drop(removed);
     }
@@ -896,10 +1049,29 @@ impl Stream {
         }
     }
 
-    /// Read one chunk through the managed receive path.
+    /// Read one chunk through the ordinary managed receive path. Unlike a
+    /// framed guard, the logical permit is released before completion and
+    /// readiness wakeups are dispatched.
     pub async fn read_data(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut reader = self.read_guard().await;
-        reader.read(buf).await
+        let mut handle = ReadHandleState::new(Arc::clone(&self.readiness));
+        std::future::poll_fn(|cx| {
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let mut read_buf = ReadBuf::new(&mut *buf);
+            match poll_borrowed_read(
+                &self.reader,
+                &self.readiness,
+                cx,
+                &mut read_buf,
+                &mut handle,
+            ) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
     }
 
     /// Exact reads dispatch every completed frame before starting the next
@@ -923,41 +1095,57 @@ impl Stream {
         if data.is_empty() {
             return Ok(());
         }
-        let permit = WritePermitAcquire::new(self, 1)
-            .await
-            .map_err(|error| match error {
-                WriteAcquireError::StreamClosed => AnyTlsError::StreamClosed,
-                WriteAcquireError::SessionClosed => AnyTlsError::SessionClosed,
-            })?;
-        self.submit_data(data, permit)
-    }
-
-    fn submit_data(&self, data: Bytes, permit: WritePermit) -> Result<()> {
-        match self.admit_write(permit, |permit| {
-            self.writer.submit_data_batch(|queue| {
-                queue.push_back(WriteRequest::frame(
-                    Frame::data(self.id, data),
-                    permit.take(),
-                    None,
-                    None,
-                ));
-            })
-        }) {
-            Admission::Admitted(wake) => {
-                self.writer.dispatch(wake);
-                Ok(())
+        let mut data = data;
+        loop {
+            let granted = WritePermitAcquire::new(self, 1)
+                .await
+                .map_err(|error| match error {
+                    WriteAcquireError::StreamClosed => AnyTlsError::StreamClosed,
+                    WriteAcquireError::SessionClosed => AnyTlsError::SessionClosed,
+                })?;
+            match self.submit_data(data, granted.permit, granted.epoch) {
+                DataSubmit::Done(result) => return result,
+                DataSubmit::Retry(restored) => data = restored,
             }
-            Admission::StreamClosed => Err(AnyTlsError::StreamClosed),
-            Admission::SessionClosed => Err(AnyTlsError::SessionClosed),
         }
     }
 
-    fn admit_write(
-        &self,
-        permit: WritePermit,
-        submit: impl FnOnce(&mut Option<WritePermit>) -> Option<WakeBits>,
-    ) -> Admission {
-        admit_write_core(&self.write_state, permit, submit)
+    fn submit_data(&self, data: Bytes, permit: WritePermit, epoch: usize) -> DataSubmit {
+        let mut data = Some(data);
+        let mut permit = Some(permit);
+        let outcome = {
+            let state = self.write_state.lock().unwrap();
+            if state.is_closed() {
+                DataAdmission::StreamClosed
+            } else if state.acquire_generation != epoch {
+                DataAdmission::Stale
+            } else {
+                match self.writer.submit_data_batch(|queue| {
+                    queue.push_back(WriteRequest::frame(
+                        Frame::data(self.id, data.take().expect("data admission submits once")),
+                        permit.take(),
+                        None,
+                        None,
+                    ));
+                }) {
+                    Some(wake) => DataAdmission::Admitted(wake),
+                    None => DataAdmission::SessionClosed,
+                }
+            }
+        };
+        // Rejected permits and payloads are released only after write_state and
+        // the queue lock have both been released. A stale payload is returned
+        // by value so retry never copies or duplicates it.
+        drop(permit);
+        match outcome {
+            DataAdmission::Admitted(wake) => {
+                self.writer.dispatch(wake);
+                DataSubmit::Done(Ok(()))
+            }
+            DataAdmission::StreamClosed => DataSubmit::Done(Err(AnyTlsError::StreamClosed)),
+            DataAdmission::SessionClosed => DataSubmit::Done(Err(AnyTlsError::SessionClosed)),
+            DataAdmission::Stale => DataSubmit::Retry(data.take().expect("stale payload retained")),
+        }
     }
 
     /// Framing headroom this stream asks callers to reserve ahead of each
@@ -974,18 +1162,7 @@ impl Stream {
     /// this future's first poll and remains fixed for its lifetime;
     /// cancellation unregisters only this future's wait registration.
     pub async fn flush_data(&self) -> std::io::Result<()> {
-        let acquire = {
-            let mut state = self.write_state.lock().unwrap();
-            if matches!(
-                state.close,
-                WriteClose::Aborted | WriteClose::LocalFinRejected
-            ) {
-                return Err(write_closed());
-            }
-            state.retire_acquisitions()
-        };
-        acquire.dispatch();
-        let submission = self.writer.submit_flush().map_err(std::io::Error::other)?;
+        let submission = submit_flush_admission(&self.write_state, &self.writer)?;
         if let Some(wake) = submission.wake {
             self.writer.dispatch(wake);
         }
@@ -1020,6 +1197,43 @@ impl Stream {
     }
 }
 
+fn submit_flush_admission(
+    write_state: &Arc<Mutex<WriteState>>,
+    writer: &StreamWriter,
+) -> std::result::Result<FlushSubmit, std::io::Error> {
+    let outcome = {
+        let mut state = write_state.lock().unwrap();
+        if matches!(
+            state.close,
+            WriteClose::Aborted | WriteClose::LocalFinRejected
+        ) {
+            None
+        } else {
+            // Epoch retirement, barrier selection and FIFO append share the
+            // write_state → queue admission critical section.
+            let retired = state.retire_acquisitions();
+            Some(match writer.submit_flush() {
+                Ok(submission) => Ok((submission, retired)),
+                Err(error) => Err((error, retired)),
+            })
+        }
+    };
+    let Some(outcome) = outcome else {
+        return Err(write_closed());
+    };
+    match outcome {
+        Ok((mut submission, retired)) => {
+            drop(submission.take_cleanup());
+            retired.dispatch();
+            Ok(submission)
+        }
+        Err((_error, retired)) => {
+            retired.dispatch();
+            Err(write_closed())
+        }
+    }
+}
+
 fn poll_flush_data_core(
     write_state: &Arc<Mutex<WriteState>>,
     writer: &StreamWriter,
@@ -1027,20 +1241,9 @@ fn poll_flush_data_core(
     handle: &mut FlushHandleState,
 ) -> Poll<std::io::Result<()>> {
     if handle.completion.is_none() {
-        let acquire = {
-            let mut state = write_state.lock().unwrap();
-            if matches!(
-                state.close,
-                WriteClose::Aborted | WriteClose::LocalFinRejected
-            ) {
-                return Poll::Ready(Err(write_closed()));
-            }
-            state.retire_acquisitions()
-        };
-        acquire.dispatch();
-        let submission = match writer.submit_flush() {
+        let submission = match submit_flush_admission(write_state, writer) {
             Ok(submission) => submission,
-            Err(_) => return Poll::Ready(Err(write_closed())),
+            Err(error) => return Poll::Ready(Err(error)),
         };
         if let Some(wake) = submission.wake {
             writer.dispatch(wake);
@@ -1087,6 +1290,11 @@ enum WriteAcquireError {
     SessionClosed,
 }
 
+struct GrantedWritePermit {
+    permit: WritePermit,
+    epoch: usize,
+}
+
 enum AcquisitionStart {
     Closed,
     Entry {
@@ -1120,7 +1328,7 @@ impl<'a> WritePermitAcquire<'a> {
 }
 
 impl Future for WritePermitAcquire<'_> {
-    type Output = std::result::Result<WritePermit, WriteAcquireError>;
+    type Output = std::result::Result<GrantedWritePermit, WriteAcquireError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
@@ -1247,7 +1455,7 @@ impl Future for WritePermitAcquire<'_> {
                     }
                     drop(poll);
                     this.registration = None;
-                    return Poll::Ready(Ok(permit));
+                    return Poll::Ready(Ok(GrantedWritePermit { permit, epoch }));
                 }
             }
         }
@@ -1258,6 +1466,18 @@ enum Admission {
     Admitted(WakeBits),
     StreamClosed,
     SessionClosed,
+}
+
+enum DataAdmission {
+    Admitted(WakeBits),
+    StreamClosed,
+    SessionClosed,
+    Stale,
+}
+
+enum DataSubmit {
+    Done(Result<()>),
+    Retry(Bytes),
 }
 
 /// `write_state → queue` admission. The critical section performs only the
@@ -1460,23 +1680,37 @@ fn write_closed() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "AnyTLS write side closed")
 }
 
+struct PhysicalRead {
+    epoch: u64,
+    result: Poll<std::io::Result<()>>,
+    readiness_available: bool,
+    completion: Option<ClientReadCompletion>,
+}
+
 fn poll_physical_readbuf(
     reader: &Arc<Mutex<StreamReader>>,
     readiness: &Arc<ReadCoordinatorInner>,
     buf: &mut ReadBuf<'_>,
-) -> Poll<std::io::Result<()>> {
+) -> PhysicalRead {
+    let epoch = readiness.begin_physical_poll();
     // The receive channel sees only this stable internal waker. External
     // operation wakers live in the coordinator's interest registry instead.
     let readiness_waker = Waker::from(Arc::clone(readiness));
     let mut readiness_cx = Context::from_waker(&readiness_waker);
     let mut guard = reader.lock().unwrap();
-    let result = Pin::new(&mut *guard).poll_read(&mut readiness_cx, buf);
-    let completion = guard.take_client_completion();
-    drop(guard);
-    if let Some(slot) = completion {
-        slot.notify_consumed();
+    let (result, completion) = guard.poll_read_with_completion(&mut readiness_cx, buf);
+    #[cfg(test)]
+    if readiness.take_wake_inside_physical_probe() {
+        readiness_waker.wake_by_ref();
     }
-    result
+    let readiness_available = guard.readiness_available();
+    drop(guard);
+    PhysicalRead {
+        epoch,
+        result,
+        readiness_available,
+        completion,
+    }
 }
 
 fn poll_read_readbuf_with_permit(
@@ -1485,25 +1719,20 @@ fn poll_read_readbuf_with_permit(
     cx: &mut Context<'_>,
     buf: &mut ReadBuf<'_>,
     registration: &mut ReadDataRegistration,
+    release_logical: bool,
 ) -> Poll<std::io::Result<()>> {
-    loop {
-        let epoch = readiness.readiness_epoch();
-        match poll_physical_readbuf(reader, readiness, buf) {
-            Poll::Ready(result) => {
-                registration.clear();
-                return Poll::Ready(result);
-            }
-            Poll::Pending => {
-                let waker = cx.waker().clone();
-                if registration.register_at_epoch(epoch, waker) {
-                    return Poll::Pending;
-                }
-                // Readiness arrived while the single physical poll was in
-                // progress. Re-poll it now rather than sleeping on the epoch
-                // that was just invalidated.
-            }
-        }
-    }
+    let physical = poll_physical_readbuf(reader, readiness, buf);
+    let pending = physical.result.is_pending();
+    let waker = cx.waker().clone();
+    let wake = registration.finish_physical_poll(
+        physical.epoch,
+        pending,
+        physical.readiness_available,
+        waker,
+        release_logical,
+    );
+    wake.dispatch(physical.completion);
+    physical.result
 }
 
 fn poll_read_slice_with_permit(
@@ -1512,13 +1741,21 @@ fn poll_read_slice_with_permit(
     cx: &mut Context<'_>,
     buf: &mut [u8],
     registration: &mut ReadDataRegistration,
+    release_logical: bool,
 ) -> Poll<std::io::Result<usize>> {
     if buf.is_empty() {
         registration.clear();
         return Poll::Ready(Ok(0));
     }
     let mut read_buf = ReadBuf::new(buf);
-    match poll_read_readbuf_with_permit(reader, readiness, cx, &mut read_buf, registration) {
+    match poll_read_readbuf_with_permit(
+        reader,
+        readiness,
+        cx,
+        &mut read_buf,
+        registration,
+        release_logical,
+    ) {
         Poll::Ready(Ok(())) => {
             let len = read_buf.filled().len();
             Poll::Ready(Ok(len))
@@ -1547,7 +1784,7 @@ fn poll_borrowed_read(
         handle.data.clear();
         return Poll::Pending;
     };
-    let result = poll_read_readbuf_with_permit(reader, readiness, cx, buf, &mut handle.data);
+    let result = poll_read_readbuf_with_permit(reader, readiness, cx, buf, &mut handle.data, true);
     // Borrowed reads never carry logical exclusion across Pending: the
     // registration above is zero-credit interest, and dropping this permit is
     // what lets framed readers or another consumer win the next arbitration.
@@ -1560,8 +1797,11 @@ fn poll_borrowed_read(
 /// a final-byte delivery wakeup is dispatched.
 pub struct StreamReadGuard<'a> {
     stream: &'a Stream,
-    _logical: LogicalReadPermit,
+    // Data interest is cancelled before exclusion is released: Rust drops
+    // fields in declaration order, so stale owner interest cannot be drained
+    // as if it belonged to a competing reader.
     trait_data: ReadDataRegistration,
+    _logical: LogicalReadPermit,
 }
 
 impl StreamReadGuard<'_> {
@@ -1575,6 +1815,7 @@ impl StreamReadGuard<'_> {
                 cx,
                 buf,
                 &mut registration,
+                false,
             )
         })
         .await
@@ -1613,6 +1854,7 @@ impl AsyncRead for StreamReadGuard<'_> {
             cx,
             buf,
             &mut this.trait_data,
+            false,
         )
     }
 }
@@ -1881,6 +2123,28 @@ mod tests {
         (
             Stream::new(1, StreamReader::new(1, reader_rx), writer).0,
             rx,
+        )
+    }
+
+    fn client_stream() -> (
+        Stream,
+        WriteReceiver,
+        mpsc::UnboundedSender<crate::session::stream_reader::ClientRxMark>,
+        Arc<ClientRecvSlot>,
+    ) {
+        let (writer, rx) = StreamWriter::channel();
+        let meter = Arc::new(crate::session::stream_reader::ClientDemuxMeter::default());
+        let (tx, events, slot) = crate::session::stream_reader::client_receive_channel(meter);
+        (
+            Stream::new(
+                1,
+                StreamReader::new_client(1, events, Arc::clone(&slot)),
+                writer,
+            )
+            .0,
+            rx,
+            tx,
+            slot,
         )
     }
 
@@ -2259,6 +2523,139 @@ mod tests {
         }
     }
 
+    struct ReadBoundaryProbe {
+        reader: Arc<Mutex<StreamReader>>,
+        readiness: Arc<ReadCoordinatorInner>,
+        state: AtomicUsize,
+    }
+
+    impl Wake for ReadBoundaryProbe {
+        fn wake(self: Arc<Self>) {
+            let mut bits = 1;
+            if self.reader.try_lock().is_ok() {
+                bits |= 2;
+            }
+            let acquired = {
+                let mut state = self.readiness.state.lock().unwrap();
+                if state.logical_held {
+                    false
+                } else {
+                    state.logical_held = true;
+                    true
+                }
+            };
+            if acquired {
+                bits |= 4;
+                self.readiness.release_logical().dispatch(None);
+            }
+            self.state.store(bits, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn final6_internal_readiness_wake_is_deferred_until_lock_release() {
+        let (stream, _rx, _tx, _slot) = client_stream();
+        let probe = Arc::new(ReadBoundaryProbe {
+            reader: Arc::clone(&stream.reader),
+            readiness: Arc::clone(&stream.readiness),
+            state: AtomicUsize::new(0),
+        });
+        let mut first_buf = [0u8; 1];
+        let mut first = Box::pin(stream.read_data(&mut first_buf));
+        let first_waker = Waker::from(Arc::clone(&probe));
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&first_waker))
+                .is_pending()
+        );
+
+        stream.readiness.arm_wake_inside_physical_probe();
+        let mut second_buf = [0u8; 1];
+        let mut second = Box::pin(stream.read_data(&mut second_buf));
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(
+            probe.state.load(Ordering::SeqCst),
+            0b111,
+            "wake must observe the physical guard dropped and logical release published"
+        );
+    }
+
+    #[tokio::test]
+    async fn final6_stale_explicit_write_permit_is_returned_and_readmitted_once() {
+        let (stream, rx) = stream();
+        let mut acquire = Box::pin(WritePermitAcquire::new(&stream, 1));
+        let granted = match acquire
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Ok(granted)) => granted,
+            _ => panic!("permit must be granted before admission"),
+        };
+        let submission = submit_flush_admission(&stream.write_state, &stream.writer).unwrap();
+        assert!(submission.wake.is_some());
+
+        let payload = Bytes::from_static(b"stale-once");
+        match stream.submit_data(payload.clone(), granted.permit, granted.epoch) {
+            DataSubmit::Retry(restored) => assert_eq!(restored, payload),
+            DataSubmit::Done(result) => {
+                panic!("stale grant admitted before revalidation: {result:?}")
+            }
+        }
+        assert_eq!(stream.writer.budget.available_permits(), QUEUED_FRAMES);
+        assert!(matches!(rx.try_recv(), Ok(WriteRequest::Flush(Some(_)))));
+        assert!(rx.try_recv().is_err());
+
+        let mut acquire = Box::pin(WritePermitAcquire::new(&stream, 1));
+        let granted = match acquire
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Ok(granted)) => granted,
+            _ => panic!("fresh permit must be granted"),
+        };
+        assert!(matches!(
+            stream.submit_data(payload.clone(), granted.permit, granted.epoch),
+            DataSubmit::Done(Ok(()))
+        ));
+        let frame = frame(rx.try_recv().ok().expect("queued write request"));
+        assert_eq!(frame.cmd, Command::Push);
+        assert_eq!(frame.data, payload);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn final6_close_before_explicit_admission_appends_zero_frames() {
+        let (stream, rx) = stream();
+        let mut acquire = Box::pin(WritePermitAcquire::new(&stream, 1));
+        let granted = match acquire
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Ok(granted)) => granted,
+            _ => panic!("permit must be granted before close"),
+        };
+        stream.close();
+        assert!(matches!(
+            stream.submit_data(
+                Bytes::from_static(b"must-not-append"),
+                granted.permit,
+                granted.epoch
+            ),
+            DataSubmit::Done(Err(AnyTlsError::StreamClosed))
+        ));
+        assert_eq!(
+            frame(rx.try_recv().ok().expect("queued write request")).cmd,
+            Command::Fin
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn final3_permit_acquisition_is_not_admission() {
         let (stream, rx) = stream();
@@ -2272,8 +2669,8 @@ mod tests {
             .unwrap();
         stream.close();
         assert!(matches!(
-            stream.submit_data(Bytes::from_static(b"late"), late),
-            Err(AnyTlsError::StreamClosed)
+            stream.submit_data(Bytes::from_static(b"late"), late, 0),
+            DataSubmit::Done(Err(AnyTlsError::StreamClosed))
         ));
         let first = frame(rx.try_recv().ok().unwrap());
         assert_eq!(first.cmd, Command::Push);
@@ -2304,8 +2701,8 @@ mod tests {
         let discarded = stream.writer.prepare_close().unwrap();
         assert!(discarded.is_empty());
         assert!(matches!(
-            stream.submit_data(Bytes::from_static(b"rejected"), permit),
-            Err(AnyTlsError::SessionClosed)
+            stream.submit_data(Bytes::from_static(b"rejected"), permit, 0),
+            DataSubmit::Done(Err(AnyTlsError::SessionClosed))
         ));
         assert_eq!(probe.state.load(Ordering::SeqCst), 0b1001);
         drop(waiter.await.unwrap());
@@ -2319,6 +2716,83 @@ mod tests {
         assert_eq!(data.as_ptr(), pointer);
         assert_eq!(data.len(), MAX_FRAME_PAYLOAD + 1);
         assert_eq!(budget.available_permits(), QUEUED_FRAMES);
+    }
+
+    async fn cancelled_acquisition_wakes_borrowed_writer(stream_wrapper: bool, count: u32) {
+        let (stream, _rx) = stream();
+        let stream = Arc::new(stream);
+        let budget = Arc::clone(&stream.writer.budget);
+        let mut held = budget
+            .try_acquire_many_owned(QUEUED_FRAMES as u32)
+            .expect("test budget starts empty");
+        let one = held
+            .split(1)
+            .expect("one permit splits from the held budget");
+
+        let writer_task = tokio::spawn({
+            let stream = Arc::clone(&stream);
+            async move {
+                let mut io = StreamIo::new(stream);
+                std::future::poll_fn(|cx| io.poll_write_data(cx, b"z")).await
+            }
+        });
+        for _ in 0..20 {
+            if budget.observer_count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(budget.observer_count(), 1, "borrowed writer is asleep");
+
+        if stream_wrapper {
+            let mut acquisition = Box::pin(WritePermitAcquire::new(&stream, count));
+            assert!(
+                acquisition
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(one);
+            drop(acquisition);
+        } else {
+            let mut acquisition = Box::pin(budget.acquire_many_owned(count));
+            assert!(
+                acquisition
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(one);
+            drop(acquisition);
+        }
+
+        let written = tokio::time::timeout(std::time::Duration::from_secs(1), writer_task)
+            .await
+            .expect("cancelled acquisition did not republish its returned budget")
+            .expect("borrowed writer task")
+            .expect("borrowed write");
+        assert_eq!(written, 1);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn final6_budget_acquire_cancel_full_handoff_wakes_borrowed_writer() {
+        cancelled_acquisition_wakes_borrowed_writer(false, 1).await;
+    }
+
+    #[tokio::test]
+    async fn final6_budget_acquire_cancel_partial_handoff_wakes_borrowed_writer() {
+        cancelled_acquisition_wakes_borrowed_writer(false, 2).await;
+    }
+
+    #[tokio::test]
+    async fn final6_stream_acquire_cancel_full_handoff_wakes_borrowed_writer() {
+        cancelled_acquisition_wakes_borrowed_writer(true, 1).await;
+    }
+
+    #[tokio::test]
+    async fn final6_stream_acquire_cancel_partial_handoff_wakes_borrowed_writer() {
+        cancelled_acquisition_wakes_borrowed_writer(true, 2).await;
     }
 
     #[tokio::test]

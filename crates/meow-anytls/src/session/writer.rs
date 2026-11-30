@@ -113,7 +113,9 @@ impl WriteBudgetInner {
     pub(crate) fn acquire_many_owned(self: &Arc<Self>, count: u32) -> BudgetAcquire {
         BudgetAcquire {
             budget: Arc::clone(self),
-            inner: Box::pin(Arc::clone(&self.semaphore).acquire_many_owned(count)),
+            inner: Some(Box::pin(
+                Arc::clone(&self.semaphore).acquire_many_owned(count),
+            )),
             complete: false,
         }
     }
@@ -290,15 +292,16 @@ impl Drop for WritePermit {
 /// Dropping it while incomplete cannot tell whether Tokio had already
 /// assigned a permit internally; publishing anyway is a harmless extra
 /// observer wake, while omitting it would lose the real handoff case.
+type BudgetAcquireFuture = Pin<
+    Box<
+        dyn Future<Output = std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError>>
+            + Send,
+    >,
+>;
+
 pub(crate) struct BudgetAcquire {
     budget: WriteBudget,
-    inner: Pin<
-        Box<
-            dyn Future<
-                    Output = std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError>,
-                > + Send,
-        >,
-    >,
+    inner: Option<BudgetAcquireFuture>,
     complete: bool,
 }
 
@@ -307,7 +310,11 @@ impl Future for BudgetAcquire {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
-        match this.inner.as_mut().poll(cx) {
+        let inner = this
+            .inner
+            .as_mut()
+            .expect("budget acquisition polled after completion");
+        match inner.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(permit)) => {
                 this.complete = true;
@@ -323,6 +330,11 @@ impl Future for BudgetAcquire {
 
 impl Drop for BudgetAcquire {
     fn drop(&mut self) {
+        // Tokio may already have assigned permits to an incomplete acquisition
+        // even though its task was never re-polled. Return those permits before
+        // publishing the cancellation, or zero-credit observers can sleep
+        // through the only budget-increasing event.
+        drop(self.inner.take());
         if !self.complete {
             self.budget.publish_change();
         }
@@ -402,7 +414,7 @@ struct QueueState {
     flush_barrier: Option<FlushBarrier>,
 }
 
-struct FlushBarrier {
+pub(crate) struct FlushBarrier {
     covers: u64,
     completion: Arc<WriteCompletion<Result<()>>>,
 }
@@ -421,6 +433,13 @@ pub(crate) struct WakeBits {
 pub(crate) struct FlushSubmit {
     pub(crate) completion: Arc<WriteCompletion<Result<()>>>,
     pub(crate) wake: Option<WakeBits>,
+    superseded: Option<FlushBarrier>,
+}
+
+impl FlushSubmit {
+    pub(crate) fn take_cleanup(&mut self) -> Option<FlushBarrier> {
+        self.superseded.take()
+    }
 }
 
 pub(crate) struct WriteReceiver(StreamWriter);
@@ -581,8 +600,11 @@ impl StreamWriter {
                 (completion, Some(WakeBits { control: false }))
             }
         };
-        drop(superseded);
-        Ok(FlushSubmit { completion, wake })
+        Ok(FlushSubmit {
+            completion,
+            wake,
+            superseded,
+        })
     }
 
     pub(crate) fn dispatch(&self, wake: WakeBits) {

@@ -117,9 +117,23 @@ impl Drop for ClientDemuxCharge<'_> {
 /// wire order, partial-read offsets, and synchronous close/revoke races.
 pub(crate) struct ClientRecvSlot {
     inner: StdMutex<ClientRecvSlotInner>,
-    notify: Notify,
+    notify: Arc<Notify>,
     tx: StdMutex<Option<mpsc::WeakUnboundedSender<ClientRxMark>>>,
     meter: Arc<ClientDemuxMeter>,
+}
+
+/// Inert proof that one client frame reached its final byte. Carrying the
+/// notifier out of the slot lets the outermost read entry choose the lock
+/// boundary at which the wakeup is fired.
+#[derive(Debug)]
+pub(crate) struct ClientReadCompletion {
+    notify: Arc<Notify>,
+}
+
+impl ClientReadCompletion {
+    pub(crate) fn dispatch(self) {
+        self.notify.notify_waiters();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,9 +143,12 @@ pub(crate) enum ClientOfferState {
     Retired,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum ClientSlotRead {
-    Copied { len: usize, completed: bool },
+    Copied {
+        len: usize,
+        completion: Option<ClientReadCompletion>,
+    },
     NoData,
     Retired,
 }
@@ -145,7 +162,7 @@ impl ClientRecvSlot {
                 completed_through: 0,
                 retired: false,
             }),
-            notify: Notify::new(),
+            notify: Arc::new(Notify::new()),
             tx: StdMutex::new(None),
             meter,
         }
@@ -254,7 +271,7 @@ impl ClientRecvSlot {
         if item.offset != item.bytes.len() {
             return ClientSlotRead::Copied {
                 len: n,
-                completed: false,
+                completion: None,
             };
         }
         let item = inner.queue.pop_front().expect("front item exists");
@@ -263,7 +280,9 @@ impl ClientRecvSlot {
         drop(item);
         ClientSlotRead::Copied {
             len: n,
-            completed: true,
+            completion: Some(ClientReadCompletion {
+                notify: Arc::clone(&self.notify),
+            }),
         }
     }
 
@@ -288,7 +307,7 @@ impl ClientRecvSlot {
         if item.offset != item.bytes.len() {
             return ClientSlotRead::Copied {
                 len: n,
-                completed: false,
+                completion: None,
             };
         }
         let item = inner.queue.pop_front().expect("front item exists");
@@ -297,7 +316,9 @@ impl ClientRecvSlot {
         drop(item);
         ClientSlotRead::Copied {
             len: n,
-            completed: true,
+            completion: Some(ClientReadCompletion {
+                notify: Arc::clone(&self.notify),
+            }),
         }
     }
 
@@ -313,6 +334,10 @@ impl ClientRecvSlot {
             .sum()
     }
 
+    pub(crate) fn is_retired(&self) -> bool {
+        self.inner.lock().unwrap().retired
+    }
+
     fn delivery_outcome(&self, seq: u64) -> Option<ClientDeliveryOutcome> {
         let inner = self.inner.lock().unwrap();
         if seq <= inner.completed_through {
@@ -322,12 +347,6 @@ impl ClientRecvSlot {
         } else {
             None
         }
-    }
-
-    /// Wake delivery waiters after the reader mutex that committed a frame
-    /// has been released. The slot itself only records consumption.
-    pub(crate) fn notify_consumed(&self) {
-        self.notify.notify_waiters();
     }
 
     /// Terminate this stream's receive side. The first caller wins and is
@@ -438,11 +457,6 @@ pub struct StreamReader {
 
     /// EOF 标志
     eof: bool,
-
-    /// A client-slot frame reached its final byte during the current managed
-    /// read. The stream-level entry dispatches the wakeup only after dropping
-    /// the physical reader guard.
-    client_completed: std::cell::Cell<bool>,
 }
 
 impl StreamReader {
@@ -453,7 +467,6 @@ impl StreamReader {
             backend: ReaderBackend::Server { rx: reader_rx },
             reader_buffer: None,
             eof: false,
-            client_completed: std::cell::Cell::new(false),
         }
     }
 
@@ -467,7 +480,6 @@ impl StreamReader {
             backend: ReaderBackend::Client { events, slot },
             reader_buffer: None,
             eof: false,
-            client_completed: std::cell::Cell::new(false),
         }
     }
 
@@ -476,22 +488,6 @@ impl StreamReader {
             ReaderBackend::Client { slot, .. } => Some(Arc::clone(slot)),
             ReaderBackend::Server { .. } => None,
         }
-    }
-
-    fn note_client_completion(&self, completed: bool) {
-        if completed {
-            self.client_completed.set(true);
-        }
-    }
-
-    /// Take the client completion bit and the slot that must be notified.
-    /// The caller must still own the physical reader guard while taking it;
-    /// the returned slot is notified only after that guard is dropped.
-    pub(crate) fn take_client_completion(&self) -> Option<Arc<ClientRecvSlot>> {
-        if !self.client_completed.replace(false) {
-            return None;
-        }
-        self.client_recv_slot()
     }
 
     /// Bytes still unread in the server-side buffered remainder.
@@ -552,47 +548,48 @@ impl StreamReader {
         }
     }
 
-    async fn read_client(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    async fn read_client(
+        &mut self,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, Option<ClientReadCompletion>)> {
         if self.eof {
-            return Ok(0);
+            return Ok((0, None));
         }
         let ReaderBackend::Client { events, slot } = &mut self.backend else {
             unreachable!("client read on server reader");
         };
         loop {
             match slot.read_slice(buf) {
-                ClientSlotRead::Copied { len, completed } => {
-                    self.note_client_completion(completed);
-                    return Ok(len);
+                ClientSlotRead::Copied { len, completion } => {
+                    return Ok((len, completion));
                 }
                 ClientSlotRead::Retired => {
                     self.eof = true;
-                    return Ok(0);
+                    return Ok((0, None));
                 }
                 ClientSlotRead::NoData => {}
             }
             match events.recv().await {
                 Some(ClientRxMark::Data) => match slot.begin_read() {
                     ClientOfferState::Ready => match slot.read_slice(buf) {
-                        ClientSlotRead::Copied { len, completed } => {
-                            self.note_client_completion(completed);
-                            return Ok(len);
+                        ClientSlotRead::Copied { len, completion } => {
+                            return Ok((len, completion));
                         }
                         ClientSlotRead::Retired => {
                             self.eof = true;
-                            return Ok(0);
+                            return Ok((0, None));
                         }
                         ClientSlotRead::NoData => {}
                     },
                     ClientOfferState::Retired => {
                         self.eof = true;
-                        return Ok(0);
+                        return Ok((0, None));
                     }
                     ClientOfferState::Empty => {}
                 },
                 Some(ClientRxMark::End) | None => {
                     self.eof = true;
-                    return Ok(0);
+                    return Ok((0, None));
                 }
             }
         }
@@ -609,7 +606,11 @@ impl StreamReader {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.read_client(buf).await
+        let (len, completion) = self.read_client(buf).await?;
+        if let Some(completion) = completion {
+            completion.dispatch();
+        }
+        Ok(len)
     }
 
     /// 获取流 ID
@@ -650,6 +651,128 @@ impl StreamReader {
 
         Ok(())
     }
+
+    /// Persistent data/EOF visibility after a physical poll. This is only a
+    /// coordinator hint: consumers still re-poll the reader as the source of
+    /// truth, but it prevents a permit release from masquerading as data
+    /// readiness when the poll was empty.
+    pub(crate) fn readiness_available(&self) -> bool {
+        if self.eof {
+            return true;
+        }
+        match &self.backend {
+            ReaderBackend::Server { rx } => {
+                self.server_buffered_len() > 0 || !rx.is_empty() || rx.is_closed()
+            }
+            ReaderBackend::Client { events, slot } => {
+                slot.unread_len() > 0
+                    || slot.is_retired()
+                    || !events.is_empty()
+                    || events.is_closed()
+            }
+        }
+    }
+
+    /// Physical poll entry used by the managed stream reader. The completion
+    /// token is returned inert; the outermost managed entry decides when to
+    /// dispatch it. The trait implementation below is that outermost entry
+    /// for users driving a bare `StreamReader` directly.
+    pub(crate) fn poll_read_with_completion(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> (
+        std::task::Poll<io::Result<()>>,
+        Option<ClientReadCompletion>,
+    ) {
+        use std::task::Poll;
+
+        if matches!(&self.backend, ReaderBackend::Server { .. }) {
+            if self.eof && self.server_buffered_len() == 0 {
+                return (Poll::Ready(Ok(())), None);
+            }
+            if self.server_buffered_len() > 0 {
+                let take = buf.remaining().min(self.server_buffered_len());
+                let dst = buf.initialize_unfilled_to(take);
+                let n = self.read_server_buffered(dst);
+                buf.advance(n);
+                return (Poll::Ready(Ok(())), None);
+            }
+            let ReaderBackend::Server { rx } = &mut self.backend else {
+                unreachable!();
+            };
+            let mut leftover = None;
+            let mut eof = false;
+            let result = match rx.poll_recv(cx) {
+                Poll::Ready(Some(data)) => {
+                    let n = std::cmp::min(data.len(), buf.remaining());
+                    buf.put_slice(&data[..n]);
+                    if n < data.len() {
+                        leftover = Some((data, n));
+                    }
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(None) => {
+                    eof = true;
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Pending => Poll::Pending,
+            };
+            if let Some(leftover) = leftover {
+                self.reader_buffer = Some(leftover);
+            }
+            if eof {
+                self.eof = true;
+            }
+            return (result, None);
+        }
+
+        if buf.remaining() == 0 {
+            return (Poll::Ready(Ok(())), None);
+        }
+        if self.eof {
+            return (Poll::Ready(Ok(())), None);
+        }
+        let ReaderBackend::Client { events, slot } = &mut self.backend else {
+            unreachable!();
+        };
+        loop {
+            match slot.read_readbuf(buf) {
+                ClientSlotRead::Copied { completion, .. } => {
+                    return (Poll::Ready(Ok(())), completion);
+                }
+                ClientSlotRead::Retired => {
+                    self.eof = true;
+                    return (Poll::Ready(Ok(())), None);
+                }
+                ClientSlotRead::NoData => {}
+            }
+            match events.poll_recv(cx) {
+                Poll::Ready(Some(ClientRxMark::Data)) => match slot.begin_read() {
+                    ClientOfferState::Ready => match slot.read_readbuf(buf) {
+                        ClientSlotRead::Copied { completion, .. } => {
+                            return (Poll::Ready(Ok(())), completion);
+                        }
+                        ClientSlotRead::Retired => {
+                            self.eof = true;
+                            return (Poll::Ready(Ok(())), None);
+                        }
+                        ClientSlotRead::NoData => {}
+                    },
+                    ClientOfferState::Retired => {
+                        self.eof = true;
+                        return (Poll::Ready(Ok(())), None);
+                    }
+                    ClientOfferState::Empty => {}
+                },
+                Poll::Ready(Some(ClientRxMark::End)) | Poll::Ready(None) => {
+                    self.eof = true;
+                    return (Poll::Ready(Ok(())), None);
+                }
+                Poll::Pending => return (Poll::Pending, None),
+            }
+        }
+    }
 }
 
 impl Drop for StreamReader {
@@ -672,99 +795,12 @@ impl tokio::io::AsyncRead for StreamReader {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        use std::task::Poll;
-
         let this = self.as_mut().get_mut();
-
-        if matches!(&this.backend, ReaderBackend::Server { .. }) {
-            if this.eof && this.server_buffered_len() == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            if this.server_buffered_len() > 0 {
-                let take = buf.remaining().min(this.server_buffered_len());
-                let dst = buf.initialize_unfilled_to(take);
-                let n = this.read_server_buffered(dst);
-                // `read_server_buffered` wrote `n` bytes into the
-                // initialised prefix of `dst`.
-                buf.advance(n);
-                return Poll::Ready(Ok(()));
-            }
-            let ReaderBackend::Server { rx } = &mut this.backend else {
-                unreachable!();
-            };
-            let mut leftover = None;
-            let mut eof = false;
-            let result = match rx.poll_recv(cx) {
-                Poll::Ready(Some(data)) => {
-                    let n = std::cmp::min(data.len(), buf.remaining());
-                    buf.put_slice(&data[..n]);
-                    if n < data.len() {
-                        leftover = Some((data, n));
-                    }
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Ready(None) => {
-                    eof = true;
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Pending => Poll::Pending,
-            };
-            if let Some(leftover) = leftover {
-                this.reader_buffer = Some(leftover);
-            }
-            if eof {
-                this.eof = true;
-            }
-            return result;
+        let (result, completion) = this.poll_read_with_completion(cx, buf);
+        if let Some(completion) = completion {
+            completion.dispatch();
         }
-
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        if this.eof {
-            return Poll::Ready(Ok(()));
-        }
-        let ReaderBackend::Client { events, slot } = &mut this.backend else {
-            unreachable!();
-        };
-        loop {
-            match slot.read_readbuf(buf) {
-                ClientSlotRead::Copied { completed, .. } => {
-                    this.note_client_completion(completed);
-                    return Poll::Ready(Ok(()));
-                }
-                ClientSlotRead::Retired => {
-                    this.eof = true;
-                    return Poll::Ready(Ok(()));
-                }
-                ClientSlotRead::NoData => {}
-            }
-            match events.poll_recv(cx) {
-                Poll::Ready(Some(ClientRxMark::Data)) => match slot.begin_read() {
-                    ClientOfferState::Ready => match slot.read_readbuf(buf) {
-                        ClientSlotRead::Copied { completed, .. } => {
-                            this.note_client_completion(completed);
-                            return Poll::Ready(Ok(()));
-                        }
-                        ClientSlotRead::Retired => {
-                            this.eof = true;
-                            return Poll::Ready(Ok(()));
-                        }
-                        ClientSlotRead::NoData => {}
-                    },
-                    ClientOfferState::Retired => {
-                        this.eof = true;
-                        return Poll::Ready(Ok(()));
-                    }
-                    ClientOfferState::Empty => {}
-                },
-                Poll::Ready(Some(ClientRxMark::End)) | Poll::Ready(None) => {
-                    this.eof = true;
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        result
     }
 }
 

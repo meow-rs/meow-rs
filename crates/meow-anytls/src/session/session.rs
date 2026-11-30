@@ -2583,12 +2583,11 @@ impl Session {
 
     /// Run the sole wire writer. Cancelling a producer never cancels a frame.
     ///
-    /// Each turn drains *every* queued request — `recv` for the first,
-    /// `try_recv` for the rest — then writes the whole batch under one
-    /// writer lock with one flush. That amortizes the upstream model
-    /// (anytls-go/mihomo pay a single `conn.Write` under the session
-    /// mutex per frame) into a single write call per queue depth instead
-    /// of an MPSC hop + task wakeup + lock + flush *per frame*.
+    /// Each turn drains one physical batch: `recv` for the first request,
+    /// then `try_recv` up to and including a completion-bearing flush
+    /// marker. That marker is a hard boundary; suffix requests stay in the
+    /// FIFO for the next turn. `Flush(None)` remains an ordinary bootstrap
+    /// marker and does not split the batch.
     pub async fn process_stream_data(&self) -> Result<()> {
         let Some(mut receiver) = self.stream_data_rx.lock().await.take() else {
             return Ok(());
@@ -2616,7 +2615,11 @@ impl Session {
             };
             requests.push(first);
             while let Ok(request) = receiver.try_recv() {
+                let boundary = matches!(request, WriteRequest::Flush(Some(_)));
                 requests.push(request);
+                if boundary {
+                    break;
+                }
             }
             let result = tokio::select! {
                 biased;
@@ -3373,6 +3376,113 @@ mod tests {
         ) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Ready(Ok(()))
         }
+    }
+
+    struct FlushBoundaryState {
+        bytes: Vec<u8>,
+        release_suffix: bool,
+        waker: Option<std::task::Waker>,
+    }
+
+    struct FlushBoundaryWriter {
+        state: Arc<std::sync::Mutex<FlushBoundaryState>>,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl tokio::io::AsyncWrite for FlushBoundaryWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let write_index = self.writes.load(std::sync::atomic::Ordering::SeqCst);
+            let mut state = self.state.lock().unwrap();
+            if write_index == 0 {
+                state.bytes.extend_from_slice(buf);
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return std::task::Poll::Ready(Ok(buf.len()));
+            }
+            if state.release_suffix {
+                state.bytes.extend_from_slice(buf);
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return std::task::Poll::Ready(Err(std::io::Error::other("suffix failed")));
+            }
+            state.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn final6_flush_completion_is_a_physical_batch_boundary() {
+        let state = Arc::new(std::sync::Mutex::new(FlushBoundaryState {
+            bytes: Vec::new(),
+            release_suffix: false,
+            waker: None,
+        }));
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = FlushBoundaryWriter {
+            state: Arc::clone(&state),
+            writes: Arc::clone(&writes),
+        };
+        let session = Arc::new(Session::new_server(
+            tokio::io::empty(),
+            writer,
+            create_test_padding(),
+        ));
+        session
+            .stream_data_tx
+            .enqueue_frame(Frame::data(1, Bytes::from_static(b"prefix")))
+            .await
+            .unwrap();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (stream, _) = Stream::new(
+            1,
+            crate::session::StreamReader::new(1, rx),
+            session.stream_data_tx.clone(),
+        );
+        let flush = stream.flush_data();
+        tokio::pin!(flush);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(flush.as_mut().poll(&mut cx).is_pending());
+        session
+            .stream_data_tx
+            .enqueue_frame(Frame::data(1, Bytes::from_static(b"suffix")))
+            .await
+            .unwrap();
+
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+        time::timeout(Duration::from_secs(2), flush)
+            .await
+            .expect("prefix flush barrier must complete while suffix is blocked")
+            .unwrap();
+        let prefix_len = 7 + b"prefix".len();
+        assert_eq!(state.lock().unwrap().bytes.len(), prefix_len);
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let waker = state
+            .lock()
+            .unwrap()
+            .waker
+            .take()
+            .expect("suffix write parked");
+        state.lock().unwrap().release_suffix = true;
+        waker.wake();
+        let _ = time::timeout(Duration::from_secs(2), task).await;
     }
 
     /// N queued frames must reach the wire as ONE write under ONE writer
