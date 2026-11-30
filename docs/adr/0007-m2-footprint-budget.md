@@ -139,7 +139,7 @@ targets) after release build with the workspace defaults from §3.
 
 | Target | `minimal` cap | `default` cap |
 |--------|--------------:|--------------:|
-| `aarch64-unknown-linux-musl` | **8 MiB** (8 388 608 B) | **18 MiB** (18 874 368 B) |
+| `aarch64-unknown-linux-musl` | **8.5 MiB** (8 912 896 B) | **18 MiB** (18 874 368 B) |
 | `mipsel-unknown-linux-musl` | **7 MiB** (7 340 032 B) | **16 MiB** (16 777 216 B) |
 | `x86_64-unknown-linux-musl` | **8 MiB** (8 388 608 B) | **20 MiB** (20 971 520 B) |
 
@@ -158,7 +158,8 @@ headroom across M2 feature growth.
 - **aarch64 `minimal` = 8 MiB.** Slightly looser — aarch64 codegen is ~8%
   fatter than mipsel on the same LLVM IR, and most aarch64 routers have
   ≥ 64 MiB storage. 8 MiB is headroom for one new small protocol in M2+
-  without a budget amendment.
+  without a budget amendment. *(Raised to 8.5 MiB — see the 2026-11-30
+  addendum.)*
 - **`default` = 16–20 MiB.** M1 current binary is ~14–17 MiB across
   x86_64 targets (engineer-b to measure and fill into
   `docs/benchmarks/hardware.md`). Budgets sit 10–20% above M1 tip to
@@ -632,6 +633,58 @@ Consequences:
   feature-named dial error (`--features ss-v2ray-plugin`).
 - `full`/`default` are unchanged — both features were already bundled
   there.
+
+## Addendum (2026-11-30): aarch64 `minimal` cap raised to 8.5 MiB — §6 amendment for `dns.respect-rules` (#1014)
+
+The first §6 amendment that moves a cap rather than the bundle. The
+feature: `dns.respect-rules` (#1014), mihomo's `DnsRespectRules` — untagged
+`nameserver`/`fallback`/`nameserver-policy` entries dial through the rule
+engine, so `GEOIP,CN,DIRECT` keeps a domestic resolver on the local link
+while `8.8.8.8` rides a node.
+
+**Measurements.** aarch64-unknown-linux-musl `minimal`, stripped, CI's
+zig-0.13.0 zigbuild leg: `main` (`acb7ab24`) 8,386,464 B — 2,144 B of
+headroom; the feature branch's merge result 8,402,272 B — 13,664 B over
+the 8 MiB cap, a +15,808 B delta. The x86_64-gnu minimal A/B measures the
+same feature at +29,280 B. Symbol attribution (`nm -S` on unstripped
+builds) spreads the cost across `parse_dns`, the unfenced proxy-server
+resolution path, `RulesDialer` and the client's UDP dial: no single blob,
+so trimming the feature itself under the cap is not realistic — the
++15,808 B delta exceeds the 2,144 B of headroom by 13,664 B however it
+is spent.
+
+**Why the cap moves this time.** Every earlier addendum held the 8 MiB
+number and paid for growth out of dead weight: psl (−570,176 B), zstd's
+legacy decoders plus the C-side unwind tables (−288,904 B), the SIP003
+plugin split. That well is dry — the residual unwind payload lives in
+prebuilt std-family rlib objects, reachable only with nightly
+`-Zbuild-std`, which the pinned stable toolchain rules out, and the
+remaining candidates all excise live functionality: the regex unicode tables (a matching-semantics
+divergence from Go's RE2), the proxy-provider stack §1 assumed was gated
+but never was (a bundle surgery that deserves its own amendment), DoH/DoT
+upstreams (a regression on exactly the routers this profile serves).
+Feature-gating `respect-rules` itself out of `minimal` fails the same
+test: rule-routed DNS is the embedded use case the profile exists for.
+
+**Why aarch64 can absorb it.** 8 MiB is the one cap in the §2 table not
+derived from hardware: mipsel's 7 MiB is the 16 MiB-flash budget, while
+aarch64's rationale (§2) is headroom discipline on devices with ≥ 64 MiB
+storage. 8.5 MiB changes nothing about which devices the binary fits; it
+re-states the discipline the number was actually encoding.
+
+**New number.** Applying the WireGuard addendum's rounding rule — the
+measured delta rounded up to the nearest 512 KiB — 8,388,608 + 524,288 =
+**8,912,896 B (8.5 MiB)**. `build.yml`'s `minimal_budget_bytes` moves
+with it, keeping the PR gate and the release gate on one value. mipsel's
+hardware-derived 7 MiB and both `default` caps are unchanged. The
+x86_64 `minimal` table row is also unchanged: it carries no gate
+(`minimal_budget_bytes: 0`), and its measured minimal already exceeds
+8 MiB — a pre-existing divergence this amendment does not take on.
+
+**Ratchet note.** The honest direction for this number is down, not up:
+a future bundle trim — the never-landed proxy-provider gating is the
+largest documented candidate — should recover it through §6's reduction
+path rather than leave the headroom parked.
 
 ## References
 
