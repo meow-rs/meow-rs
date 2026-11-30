@@ -1,7 +1,7 @@
 //! Cancellation-safe admission to the session's single wire writer.
 
 use crate::protocol::{Command, Frame, HEADER_OVERHEAD_SIZE};
-use crate::session::stream::{FlushCommitToken, LocalFinCommitToken};
+use crate::session::stream::{FlushCommitToken, LocalFinCommitToken, WriteCompletion};
 use crate::util::{AnyTlsError, Result};
 use bytes::Bytes;
 use std::collections::VecDeque;
@@ -104,6 +104,13 @@ impl WriteRequest {
 struct QueueState {
     closed: bool,
     requests: VecDeque<WriteRequest>,
+    ingress_seq: u64,
+    flush_barrier: Option<FlushBarrier>,
+}
+
+struct FlushBarrier {
+    covers: u64,
+    completion: Arc<WriteCompletion<Result<()>>>,
 }
 
 #[derive(Default)]
@@ -115,6 +122,11 @@ struct Queue {
 #[must_use]
 pub(crate) struct WakeBits {
     control: bool,
+}
+
+pub(crate) struct FlushSubmit {
+    pub(crate) completion: Arc<WriteCompletion<Result<()>>>,
+    pub(crate) wake: Option<WakeBits>,
 }
 
 pub(crate) struct WriteReceiver(StreamWriter);
@@ -222,7 +234,11 @@ impl StreamWriter {
                 counter: Arc::clone(&self.pending_controls),
             });
         }
+        let data_or_control = !matches!(request, WriteRequest::Flush(_));
         state.requests.push_back(request);
+        if data_or_control {
+            state.ingress_seq = state.ingress_seq.wrapping_add(1);
+        }
         Ok(WakeBits { control })
     }
 
@@ -237,7 +253,42 @@ impl StreamWriter {
             return None;
         }
         append(&mut state.requests);
+        state.ingress_seq = state.ingress_seq.wrapping_add(1);
         Some(WakeBits { control: false })
+    }
+
+    /// Atomically snapshot the FIFO ingress position and install/reuse the
+    /// barrier covering it. Snapshot, cache hit, and append share this queue
+    /// critical section, so no producer can bypass a flush coverage point.
+    pub(crate) fn submit_flush(&self) -> Result<FlushSubmit> {
+        let mut superseded = None;
+        let (completion, wake) = {
+            let mut state = self.queue.state.lock().unwrap();
+            if state.closed {
+                return Err(AnyTlsError::SessionClosed);
+            }
+            let covers = state.ingress_seq;
+            if let Some(barrier) = &state.flush_barrier
+                && barrier.covers >= covers
+            {
+                (Arc::clone(&barrier.completion), None)
+            } else {
+                let completion = WriteCompletion::new();
+                state
+                    .requests
+                    .push_back(WriteRequest::Flush(Some(FlushCommitToken::new(
+                        Arc::clone(&completion),
+                        Err(AnyTlsError::SessionClosed),
+                    ))));
+                superseded = state.flush_barrier.replace(FlushBarrier {
+                    covers,
+                    completion: Arc::clone(&completion),
+                });
+                (completion, Some(WakeBits { control: false }))
+            }
+        };
+        drop(superseded);
+        Ok(FlushSubmit { completion, wake })
     }
 
     pub(crate) fn dispatch(&self, wake: WakeBits) {

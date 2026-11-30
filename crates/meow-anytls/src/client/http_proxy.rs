@@ -104,11 +104,10 @@ async fn handle_http_proxy_connection(
     );
 
     let to_client = tokio::spawn(async move {
-        let reader = proxy_stream_read.reader();
+        let mut guard = proxy_stream_read.read_guard().await;
         let mut buf = vec![0u8; 8192];
         loop {
             let n = {
-                let mut guard = reader.lock().await;
                 match guard.read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => n,

@@ -1332,9 +1332,9 @@ mod tests {
         // Keep the old reader alive and its mutex held after a partial
         // read: the regression race must not depend on reader drop or on
         // acquiring that mutex.
-        let mut reader = stream_arc.reader().lock().await;
+        let mut reader = stream_arc.read_guard().await;
         let mut first = [0u8; 32 * 1024];
-        tokio::io::AsyncReadExt::read_exact(&mut *reader, &mut first)
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut first)
             .await
             .unwrap();
         assert_eq!(session.client_demux_snapshot().0, payload.len());
@@ -1423,9 +1423,9 @@ mod tests {
                 .unwrap(),
             (crate::protocol::Command::Push, sid, payload.len())
         );
-        let mut reader = stream_arc.reader().lock().await;
+        let mut reader = stream_arc.read_guard().await;
         let mut first = vec![0u8; 32 * 1024];
-        tokio::io::AsyncReadExt::read_exact(&mut *reader, &mut first)
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut first)
             .await
             .unwrap();
         assert_eq!(session.client_demux_snapshot().0, payload.len());
@@ -1442,7 +1442,7 @@ mod tests {
         assert_eq!(
             tokio::time::timeout(
                 Duration::from_secs(2),
-                tokio::io::AsyncReadExt::read(&mut *reader, &mut byte),
+                tokio::io::AsyncReadExt::read(&mut reader, &mut byte),
             )
             .await
             .expect("reset revocation wake stalled")
@@ -1854,7 +1854,7 @@ mod tests {
             .expect("open must settle")
             .expect("open task")
             .expect("a successful fast open must still return its stream");
-        let mut reader = opened.stream().reader().lock().await;
+        let mut reader = opened.stream().read_guard().await;
         let mut eof = [0u8; 1];
         assert_eq!(reader.read(&mut eof).await.unwrap(), 0);
         drop(reader);
@@ -1926,7 +1926,7 @@ mod tests {
             "the lease must not return before the unread payload's FIN is processed"
         );
 
-        let mut reader = opened.stream().reader().lock().await;
+        let mut reader = opened.stream().read_guard().await;
         let mut response = vec![0u8; payload.len()];
         tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut response))
             .await
@@ -2003,7 +2003,7 @@ mod tests {
             .expect("handoff must not wait for transport EOF behind the payload")
             .expect("open task")
             .expect("clean response already received before EOF must be delivered");
-        let mut reader = opened.stream().reader().lock().await;
+        let mut reader = opened.stream().read_guard().await;
         let mut response = vec![0u8; payload.len()];
         tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut response))
             .await

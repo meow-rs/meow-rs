@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 
 use anytls_rs::client::{Client as AnytlsClient, PooledStream, UDP_OVER_TCP_MAGIC_ADDR};
 use anytls_rs::padding::PaddingFactory;
-use anytls_rs::session::{Session, Stream as AnytlsStream};
+use anytls_rs::session::{Session, Stream as AnytlsStream, StreamIo};
 use anytls_rs::{AsyncStream, SyncStream, TlsConnect, TlsConnectFuture};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -382,13 +382,8 @@ fn anytls_tcp_destination(metadata: &Metadata) -> Result<String> {
 /// but the client hands us an `Arc<Stream>` — we can never obtain `&mut Stream`.
 /// So we re-implement the traits against its public reader and
 /// cancellation-safe writer-channel APIs.
-// The pending read future is `Send` but not `Sync`; `ProxyConn` requires
-// `Sync`, so it is wrapped in `parking_lot::Mutex`. Its output is the
-// scratch Vec (returned for reuse) plus the read result.
-type PendingRead = Pin<Box<dyn std::future::Future<Output = (Vec<u8>, io::Result<usize>)> + Send>>;
-
 struct AnytlsConn {
-    stream: Arc<AnytlsStream>,
+    stream: StreamIo,
     /// Owned (unpooled) session only — closed on Drop. The pooled path
     /// must not clone `PooledStream::session()`; that handle would
     /// outlive exclusive checkout (issue #1015).
@@ -401,33 +396,25 @@ struct AnytlsConn {
     /// closed when the conn drops rather than living until the transport
     /// dies (the heartbeat only reaps sessions whose peer stops answering).
     session_owned: bool,
-    pending_read: Mutex<Option<PendingRead>>,
-    /// Buffer the contended-path read future fills; it is handed back on
-    /// completion so the next pending read reuses the allocation.
-    read_scratch: Arc<Mutex<Vec<u8>>>,
 }
 
 impl AnytlsConn {
     #[cfg(test)]
     fn new(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
         Self {
-            stream,
+            stream: StreamIo::new(stream),
             session: Some(session),
             pooled: Mutex::new(None),
             session_owned: false,
-            pending_read: Mutex::new(None),
-            read_scratch: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     fn from_pooled(pooled: PooledStream) -> Self {
         Self {
-            stream: Arc::clone(pooled.stream()),
+            stream: StreamIo::new(Arc::clone(pooled.stream())),
             session: None,
             pooled: Mutex::new(Some(pooled)),
             session_owned: false,
-            pending_read: Mutex::new(None),
-            read_scratch: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -435,12 +422,10 @@ impl AnytlsConn {
     /// path — the session is deliberately unpooled).
     fn new_owned(stream: Arc<AnytlsStream>, session: Arc<Session>) -> Self {
         Self {
-            stream,
+            stream: StreamIo::new(stream),
             session: Some(session),
             pooled: Mutex::new(None),
             session_owned: true,
-            pending_read: Mutex::new(None),
-            read_scratch: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -466,61 +451,7 @@ impl AsyncRead for AnytlsConn {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-
-        let mut guard = self.pending_read.lock();
-        if guard.is_none() {
-            // Fast path: the stream's reader mutex is uncontended (a conn
-            // is its only reader in practice) — poll the StreamReader
-            // straight into the caller's ReadBuf: no scratch alloc, no
-            // boxed future, no copy. The channel waker the reader
-            // registers persists inside the receiver, so an unlock never
-            // loses the wakeup.
-            if let Ok(mut reader) = self.stream.reader().try_lock() {
-                return Pin::new(&mut *reader).poll_read(cx, buf);
-            }
-
-            // Contended (another handle reads this stream): park a
-            // lock+read future, filling the persistent scratch instead of
-            // a per-read `vec![0; n]`.
-            let reader = Arc::clone(self.stream.reader());
-            let scratch = Arc::clone(&self.read_scratch);
-            let cap = buf.remaining();
-            let fut = async move {
-                let mut g = reader.lock().await;
-                let mut tmp = std::mem::take(&mut *scratch.lock());
-                tmp.clear();
-                tmp.resize(cap, 0);
-                let result = g.read(&mut tmp).await;
-                (tmp, result)
-            };
-            *guard = Some(Box::pin(fut));
-        }
-        let fut = guard.as_mut().expect("just set");
-        let (mut tmp, result) = std::task::ready!(fut.as_mut().poll(cx));
-        *guard = None;
-        let n = match result {
-            Ok(n) => n.min(tmp.len()),
-            Err(e) => {
-                *self.read_scratch.lock() = tmp;
-                return Poll::Ready(Err(io::Error::other(format!("anytls read: {e}"))));
-            }
-        };
-        let fit = n.min(buf.remaining());
-        buf.put_slice(&tmp[..fit]);
-        if fit < n {
-            // A caller that re-polls a Pending read with a *smaller* buf
-            // must not lose the tail: re-park it as an immediately-ready
-            // pending read.
-            let rest = tmp.split_off(fit);
-            let rest_len = rest.len();
-            *guard = Some(Box::pin(async move { (rest, Ok(rest_len)) }));
-        }
-        tmp.clear();
-        *self.read_scratch.lock() = tmp;
-        Poll::Ready(Ok(()))
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
     }
 }
 
@@ -551,7 +482,7 @@ impl WriteBytes for AnytlsConn {
              prefix — callers must reserve want_write_headroom() bytes; \
              the stream's Split fallback masks the perf loss"
         );
-        self.stream.poll_write_bytes_data(cx, bytes)
+        self.get_mut().stream.poll_write_bytes_data(cx, bytes)
     }
 
     fn want_write_headroom(&self) -> usize {
@@ -565,18 +496,18 @@ impl AsyncWrite for AnytlsConn {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.stream.poll_write_data(cx, buf)
+        self.get_mut().stream.poll_write_data(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream.poll_flush_data(cx)
+        self.get_mut().stream.poll_flush_data(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some(pooled) = self.pooled.lock().as_mut() {
             return pooled.poll_shutdown(cx);
         }
-        self.stream.poll_shutdown_data(cx)
+        self.get_mut().stream.poll_shutdown_data(cx)
     }
 }
 
@@ -765,7 +696,7 @@ impl AnytlsPacketConn {
 impl ProxyPacketConn for AnytlsPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         crate::check_not_desynced(&self.poisoned)?;
-        let mut reader = self.stream.reader().lock().await;
+        let mut reader = self.stream.read_guard().await;
         // Re-check post-lock: a read parked behind a cancelled mid-frame
         // read must not consume the torn remainder.
         crate::check_not_desynced(&self.poisoned)?;
@@ -775,7 +706,7 @@ impl ProxyPacketConn for AnytlsPacketConn {
         // happens-before edge it needs.
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
 
-        let addr = read_uot_addr(&mut *reader).await?;
+        let addr = read_uot_addr(&mut reader).await?;
 
         let mut len_bytes = [0u8; 2];
         reader

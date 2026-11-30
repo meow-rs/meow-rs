@@ -119,7 +119,7 @@ async fn read_socks_addr(stream: Arc<Stream>) -> Result<SocksAddr> {
     );
 
     // 获取 reader 的引用
-    let reader_mutex = stream.reader();
+    let mut reader = stream.read_guard().await;
 
     // Read ATYP byte first
     tracing::trace!(
@@ -128,7 +128,6 @@ async fn read_socks_addr(stream: Arc<Stream>) -> Result<SocksAddr> {
     );
     let mut atyp_buf = [0u8; 1];
     {
-        let mut reader = reader_mutex.lock().await;
         reader
             .read(&mut atyp_buf)
             .await
@@ -151,7 +150,6 @@ async fn read_socks_addr(stream: Arc<Stream>) -> Result<SocksAddr> {
                 );
                 let mut ip_buf = [0u8; 4];
                 {
-                    let mut reader = reader_mutex.lock().await;
                     reader.read_exact(&mut ip_buf).await.map_err(|e| {
                         AnyTlsError::Protocol(format!("Failed to read IPv4: {}", e))
                     })?;
@@ -166,7 +164,6 @@ async fn read_socks_addr(stream: Arc<Stream>) -> Result<SocksAddr> {
                 );
                 let mut len_buf = [0u8; 1];
                 {
-                    let mut reader = reader_mutex.lock().await;
                     reader.read_exact(&mut len_buf).await.map_err(|e| {
                         AnyTlsError::Protocol(format!("Failed to read domain length: {}", e))
                     })?;
@@ -184,7 +181,6 @@ async fn read_socks_addr(stream: Arc<Stream>) -> Result<SocksAddr> {
 
                 let mut domain_buf = vec![0u8; domain_len];
                 {
-                    let mut reader = reader_mutex.lock().await;
                     reader.read_exact(&mut domain_buf).await.map_err(|e| {
                         AnyTlsError::Protocol(format!("Failed to read domain: {}", e))
                     })?;
@@ -201,7 +197,6 @@ async fn read_socks_addr(stream: Arc<Stream>) -> Result<SocksAddr> {
                 );
                 let mut ip_buf = [0u8; 16];
                 {
-                    let mut reader = reader_mutex.lock().await;
                     reader.read_exact(&mut ip_buf).await.map_err(|e| {
                         AnyTlsError::Protocol(format!("Failed to read IPv6: {}", e))
                     })?;
@@ -223,7 +218,6 @@ async fn read_socks_addr(stream: Arc<Stream>) -> Result<SocksAddr> {
     );
     let mut port_buf = [0u8; 2];
     {
-        let mut reader = reader_mutex.lock().await;
         reader
             .read_exact(&mut port_buf)
             .await
@@ -382,7 +376,7 @@ async fn proxy_tcp_connection_data_forwarding(
         tracing::debug!("[Proxy-Task1] Task started for stream {}", stream_id);
 
         // 获取 reader 的引用（无需锁整个 stream）
-        let reader_mutex = stream_for_read.reader();
+        let mut reader = stream_for_read.read_guard().await;
         let mut buf = vec![0u8; 8192];
         let mut iteration = 0u64;
 
@@ -392,7 +386,6 @@ async fn proxy_tcp_connection_data_forwarding(
             // 获取 reader 的锁并读取
             // 注意：锁只在读取时持有，不影响 Task2 的写入
             let n = {
-                let mut reader = reader_mutex.lock().await;
                 match reader.read(&mut buf).await {
                     Ok(0) => {
                         tracing::debug!(

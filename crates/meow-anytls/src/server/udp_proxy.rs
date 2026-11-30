@@ -45,13 +45,14 @@
 //!
 //! Reference: <https://github.com/SagerNet/sing-box/blob/dev-next/docs/configuration/shared/udp-over-tcp.md>
 
-use crate::session::{Stream, StreamReader};
+use crate::session::Stream;
 use crate::util::{AnyTlsError, Result, resolve_host_with_cache};
 use bytes::{BufMut, Bytes, BytesMut};
 use meow_common::atomic::{AtomicU, Uint};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UdpSocket;
 use tracing::{field, info_span};
 
@@ -126,8 +127,7 @@ pub async fn handle_udp_over_tcp(stream: Arc<Stream>) -> Result<()> {
     // unrelated tasks sharing this worker thread.
     tracing::debug!("[UDP] Starting UDP over TCP proxy for stream {}", stream_id);
 
-    let reader = stream.reader();
-    let mut reader_guard = reader.lock().await;
+    let mut reader_guard = stream.read_guard().await;
 
     // Step 1: Read initial request (isConnect + target address)
     // Format: isConnect + SOCKS5 address (ATYP + Address + Port)
@@ -236,7 +236,7 @@ pub async fn handle_udp_over_tcp(stream: Arc<Stream>) -> Result<()> {
 ///
 /// Returns `(is_connect, destination)`. The address is left unresolved: in
 /// Bind format the server never routes on it.
-async fn read_initial_request(reader: &mut StreamReader) -> Result<(bool, AddrSpec)> {
+async fn read_initial_request<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(bool, AddrSpec)> {
     // Read isConnect (1 byte)
     let mut is_connect_buf = [0u8; 1];
     reader
@@ -256,7 +256,7 @@ async fn read_initial_request(reader: &mut StreamReader) -> Result<(bool, AddrSp
 ///
 /// Used by the initial request only — per-packet headers use
 /// [`read_uot_addr`], whose family bytes differ.
-async fn read_socks5_addr(reader: &mut StreamReader) -> Result<AddrSpec> {
+async fn read_socks5_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<AddrSpec> {
     let mut atyp_buf = [0u8; 1];
     reader
         .read_exact(&mut atyp_buf)
@@ -278,7 +278,7 @@ async fn read_socks5_addr(reader: &mut StreamReader) -> Result<AddrSpec> {
 ///
 /// Prefixes every Bind-format packet. Note the family bytes differ from the
 /// SOCKS5 ones used by the request header.
-async fn read_uot_addr(reader: &mut StreamReader) -> Result<AddrSpec> {
+async fn read_uot_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<AddrSpec> {
     let mut atyp_buf = [0u8; 1];
     reader
         .read_exact(&mut atyp_buf)
@@ -297,7 +297,7 @@ async fn read_uot_addr(reader: &mut StreamReader) -> Result<AddrSpec> {
 }
 
 /// IPv4: 4 bytes IP + 2 bytes port.
-async fn read_ipv4_addr(reader: &mut StreamReader) -> Result<AddrSpec> {
+async fn read_ipv4_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<AddrSpec> {
     let mut ip_buf = [0u8; 4];
     reader
         .read_exact(&mut ip_buf)
@@ -312,7 +312,7 @@ async fn read_ipv4_addr(reader: &mut StreamReader) -> Result<AddrSpec> {
 }
 
 /// IPv6: 16 bytes IP + 2 bytes port.
-async fn read_ipv6_addr(reader: &mut StreamReader) -> Result<AddrSpec> {
+async fn read_ipv6_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<AddrSpec> {
     let mut ip_buf = [0u8; 16];
     reader
         .read_exact(&mut ip_buf)
@@ -327,7 +327,7 @@ async fn read_ipv6_addr(reader: &mut StreamReader) -> Result<AddrSpec> {
 }
 
 /// Domain: length (1 byte) + domain + 2 bytes port.
-async fn read_domain_addr(reader: &mut StreamReader) -> Result<AddrSpec> {
+async fn read_domain_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Result<AddrSpec> {
     let mut len_buf = [0u8; 1];
     reader
         .read_exact(&mut len_buf)
@@ -352,7 +352,7 @@ async fn read_domain_addr(reader: &mut StreamReader) -> Result<AddrSpec> {
     Ok(AddrSpec::Domain(domain, port))
 }
 
-async fn read_port(reader: &mut StreamReader) -> Result<u16> {
+async fn read_port<R: AsyncRead + Unpin>(reader: &mut R) -> Result<u16> {
     let mut port_buf = [0u8; 2];
     reader
         .read_exact(&mut port_buf)
@@ -399,8 +399,7 @@ async fn stream_to_udp(
     bytes_counter: Arc<AtomicU>,
 ) -> Result<()> {
     let stream_id = stream.id();
-    let reader = stream.reader();
-    let mut reader_guard = reader.lock().await;
+    let mut reader_guard = stream.read_guard().await;
 
     tracing::debug!("[UDP] Stream → UDP task started for stream {}", stream_id);
 
@@ -532,7 +531,7 @@ fn is_eof(err: &AnyTlsError) -> bool {
 ///
 /// Format: | Length (2 bytes BE) | Payload |
 /// Returns the payload (without length prefix)
-async fn read_udp_packet(reader: &mut StreamReader) -> Result<Vec<u8>> {
+async fn read_udp_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
     // Read 2-byte length (Big-Endian)
     let mut len_buf = [0u8; 2];
     reader

@@ -131,7 +131,7 @@ pub(crate) enum ClientOfferState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientSlotRead {
-    Copied(usize),
+    Copied { len: usize, completed: bool },
     NoData,
     Retired,
 }
@@ -252,15 +252,19 @@ impl ClientRecvSlot {
         dst[..n].copy_from_slice(&item.bytes[item.offset..item.offset + n]);
         item.offset += n;
         if item.offset != item.bytes.len() {
-            return ClientSlotRead::Copied(n);
+            return ClientSlotRead::Copied {
+                len: n,
+                completed: false,
+            };
         }
         let item = inner.queue.pop_front().expect("front item exists");
         inner.completed_through = item.seq;
         self.meter.remove(item.bytes.len());
         drop(item);
-        drop(inner);
-        self.notify.notify_waiters();
-        ClientSlotRead::Copied(n)
+        ClientSlotRead::Copied {
+            len: n,
+            completed: true,
+        }
     }
 
     pub(crate) fn read_readbuf(&self, buf: &mut tokio::io::ReadBuf<'_>) -> ClientSlotRead {
@@ -282,15 +286,19 @@ impl ClientRecvSlot {
         buf.advance(n);
         item.offset += n;
         if item.offset != item.bytes.len() {
-            return ClientSlotRead::Copied(n);
+            return ClientSlotRead::Copied {
+                len: n,
+                completed: false,
+            };
         }
         let item = inner.queue.pop_front().expect("front item exists");
         inner.completed_through = item.seq;
         self.meter.remove(item.bytes.len());
         drop(item);
-        drop(inner);
-        self.notify.notify_waiters();
-        ClientSlotRead::Copied(n)
+        ClientSlotRead::Copied {
+            len: n,
+            completed: true,
+        }
     }
 
     pub(crate) fn unread_len(&self) -> usize {
@@ -314,6 +322,12 @@ impl ClientRecvSlot {
         } else {
             None
         }
+    }
+
+    /// Wake delivery waiters after the reader mutex that committed a frame
+    /// has been released. The slot itself only records consumption.
+    pub(crate) fn notify_consumed(&self) {
+        self.notify.notify_waiters();
     }
 
     /// Terminate this stream's receive side. The first caller wins and is
@@ -424,6 +438,11 @@ pub struct StreamReader {
 
     /// EOF 标志
     eof: bool,
+
+    /// A client-slot frame reached its final byte during the current managed
+    /// read. The stream-level entry dispatches the wakeup only after dropping
+    /// the physical reader guard.
+    client_completed: std::cell::Cell<bool>,
 }
 
 impl StreamReader {
@@ -434,6 +453,7 @@ impl StreamReader {
             backend: ReaderBackend::Server { rx: reader_rx },
             reader_buffer: None,
             eof: false,
+            client_completed: std::cell::Cell::new(false),
         }
     }
 
@@ -447,6 +467,7 @@ impl StreamReader {
             backend: ReaderBackend::Client { events, slot },
             reader_buffer: None,
             eof: false,
+            client_completed: std::cell::Cell::new(false),
         }
     }
 
@@ -455,6 +476,22 @@ impl StreamReader {
             ReaderBackend::Client { slot, .. } => Some(Arc::clone(slot)),
             ReaderBackend::Server { .. } => None,
         }
+    }
+
+    fn note_client_completion(&self, completed: bool) {
+        if completed {
+            self.client_completed.set(true);
+        }
+    }
+
+    /// Take the client completion bit and the slot that must be notified.
+    /// The caller must still own the physical reader guard while taking it;
+    /// the returned slot is notified only after that guard is dropped.
+    pub(crate) fn take_client_completion(&self) -> Option<Arc<ClientRecvSlot>> {
+        if !self.client_completed.replace(false) {
+            return None;
+        }
+        self.client_recv_slot()
     }
 
     /// Bytes still unread in the server-side buffered remainder.
@@ -524,7 +561,10 @@ impl StreamReader {
         };
         loop {
             match slot.read_slice(buf) {
-                ClientSlotRead::Copied(n) => return Ok(n),
+                ClientSlotRead::Copied { len, completed } => {
+                    self.note_client_completion(completed);
+                    return Ok(len);
+                }
                 ClientSlotRead::Retired => {
                     self.eof = true;
                     return Ok(0);
@@ -534,7 +574,10 @@ impl StreamReader {
             match events.recv().await {
                 Some(ClientRxMark::Data) => match slot.begin_read() {
                     ClientOfferState::Ready => match slot.read_slice(buf) {
-                        ClientSlotRead::Copied(n) => return Ok(n),
+                        ClientSlotRead::Copied { len, completed } => {
+                            self.note_client_completion(completed);
+                            return Ok(len);
+                        }
                         ClientSlotRead::Retired => {
                             self.eof = true;
                             return Ok(0);
@@ -686,7 +729,10 @@ impl tokio::io::AsyncRead for StreamReader {
         };
         loop {
             match slot.read_readbuf(buf) {
-                ClientSlotRead::Copied(_) => return Poll::Ready(Ok(())),
+                ClientSlotRead::Copied { completed, .. } => {
+                    this.note_client_completion(completed);
+                    return Poll::Ready(Ok(()));
+                }
                 ClientSlotRead::Retired => {
                     this.eof = true;
                     return Poll::Ready(Ok(()));
@@ -696,7 +742,10 @@ impl tokio::io::AsyncRead for StreamReader {
             match events.poll_recv(cx) {
                 Poll::Ready(Some(ClientRxMark::Data)) => match slot.begin_read() {
                     ClientOfferState::Ready => match slot.read_readbuf(buf) {
-                        ClientSlotRead::Copied(_) => return Poll::Ready(Ok(())),
+                        ClientSlotRead::Copied { completed, .. } => {
+                            this.note_client_completion(completed);
+                            return Poll::Ready(Ok(()));
+                        }
                         ClientSlotRead::Retired => {
                             this.eof = true;
                             return Poll::Ready(Ok(()));

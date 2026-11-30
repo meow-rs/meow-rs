@@ -619,20 +619,21 @@ impl Session {
             session: self,
             fallback: Some(ClosePhase::NeedDetach),
         };
-        let _dispatch = CloseDispatch::enter(self);
-        if let Some(requests) = requests {
-            self.stream_data_tx.dispatch_close(requests);
+        {
+            let _dispatch = CloseDispatch::enter(self);
+            if let Some(requests) = requests {
+                self.stream_data_tx.dispatch_close(requests);
+            }
+            self.close_notify.notify_waiters();
+            // Publish termination before notifying the pool so a concurrent
+            // register observes `is_closed` under the pool lock.
+            self.fire_pool_close_notify();
         }
-        self.close_notify.notify_waiters();
-        // Publish termination before notifying the pool so a concurrent
-        // register observes `is_closed` under the pool lock.
-        self.fire_pool_close_notify();
         claim.finish(ClosePhase::NeedDetach);
     }
 
     fn publish_close_phase(&self, phase: ClosePhase) {
         *self.close_phase.lock().unwrap() = phase;
-        let _dispatch = CloseDispatch::enter(self);
         self.close_progress.notify_waiters();
     }
 
@@ -894,20 +895,22 @@ impl Session {
         let accept = admission.as_mut().and_then(|sender| sender.take());
         *self.close_phase.lock().unwrap() = ClosePhase::Dispatching;
         claim.fallback = Some(ClosePhase::NeedIo);
-        let _dispatch = CloseDispatch::enter(self);
-        drop(receive_map);
-        drop(streams);
-        drop(admission);
-        drop(accept);
-        let mut owner_ends = Vec::new();
-        for stream in removed {
-            let close = stream.dispatch(AnyTlsError::SessionClosed, true);
-            if let Some(callback) = close.owner_end {
-                owner_ends.push((callback, OwnerEnd::Discard));
+        {
+            let _dispatch = CloseDispatch::enter(self);
+            drop(receive_map);
+            drop(streams);
+            drop(admission);
+            drop(accept);
+            let mut owner_ends = Vec::new();
+            for stream in removed {
+                let close = stream.dispatch(AnyTlsError::SessionClosed, true);
+                if let Some(callback) = close.owner_end {
+                    owner_ends.push((callback, OwnerEnd::Discard));
+                }
             }
+            drop(orphaned);
+            fire_owner_ends(owner_ends);
         }
-        drop(orphaned);
-        fire_owner_ends(owner_ends);
         claim.finish(ClosePhase::NeedIo);
     }
 
@@ -3618,7 +3621,7 @@ mod tests {
             {
                 let reader_stream = Arc::clone(&stream);
                 let reading = tokio::spawn(async move {
-                    let mut reader = reader_stream.reader().lock().await;
+                    let mut reader = reader_stream.read_guard().await;
                     let mut buf = [0u8; 4];
                     reader.read_exact(&mut buf).await.unwrap();
                     buf
@@ -4841,7 +4844,7 @@ mod server_protocol_tests {
         .await;
 
         use tokio::io::AsyncReadExt as _;
-        let mut io_stream = StreamIo(stream);
+        let mut io_stream = StreamIo::new(stream);
         let mut buf = [0u8; 5];
         time::timeout(Duration::from_secs(2), io_stream.read_exact(&mut buf))
             .await
@@ -5198,7 +5201,7 @@ mod server_protocol_tests {
             step += 1;
         }
 
-        let mut io_stream = StreamIo(stream);
+        let mut io_stream = StreamIo::new(stream);
         let mut got_a = vec![0u8; payload_a.len()];
         let mut got_b = vec![0u8; payload_b.len()];
         time::timeout(Duration::from_secs(10), io_stream.read_exact(&mut got_a))
@@ -5418,7 +5421,7 @@ mod client_backpressure_tests {
         )
         .await;
 
-        let mut reader = stream.reader().lock().await;
+        let mut reader = stream.read_guard().await;
         let mut got = vec![0u8; payload.len()];
         reader.read_exact(&mut got).await.unwrap();
         assert_eq!(got, payload);
@@ -5470,7 +5473,7 @@ mod client_backpressure_tests {
             "PSH must not synthesize ACK success"
         );
         {
-            let mut reader = stream.reader().lock().await;
+            let mut reader = stream.read_guard().await;
             let mut got = [0u8; 6];
             reader.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"banner");
@@ -5510,7 +5513,7 @@ mod client_backpressure_tests {
         )
         .await;
         {
-            let mut reader = stream.reader().lock().await;
+            let mut reader = stream.read_guard().await;
             let mut got = [0u8; 6];
             reader.read_exact(&mut got).await.unwrap();
         }
@@ -5830,11 +5833,11 @@ mod client_backpressure_tests {
         let waker = Waker::from(Arc::clone(&probe));
         let mut cx = Context::from_waker(&waker);
         {
-            let mut reader = stream.reader().lock().await;
+            let mut reader = stream.read_guard().await;
             let mut storage = [0u8; 1];
             let mut buf = tokio::io::ReadBuf::new(&mut storage);
             assert!(
-                Pin::new(&mut *reader)
+                Pin::new(&mut reader)
                     .poll_read(&mut cx, &mut buf)
                     .is_pending()
             );
@@ -5965,11 +5968,11 @@ mod client_backpressure_tests {
         let probe = terminal_probe(session, stream);
         let waker = Waker::from(Arc::clone(&probe));
         let mut cx = Context::from_waker(&waker);
-        let mut reader = stream.reader().lock().await;
+        let mut reader = stream.read_guard().await;
         let mut storage = [0u8; 1];
         let mut buf = ReadBuf::new(&mut storage);
         assert!(
-            Pin::new(&mut *reader)
+            Pin::new(&mut reader)
                 .poll_read(&mut cx, &mut buf)
                 .is_pending()
         );
@@ -6043,6 +6046,62 @@ mod client_backpressure_tests {
             test_padding().into_shared(),
             None,
         ))
+    }
+
+    #[tokio::test]
+    async fn final4_session_psh_advances_flush_coverage_and_barrier_is_fixed() {
+        let session = bare_client_session();
+        let (stream, _synack) = session.open_stream().await.unwrap();
+        {
+            let receiver = session.stream_data_rx.lock().await;
+            assert!(matches!(
+                receiver.as_ref().unwrap().try_recv(),
+                Ok(WriteRequest::Frame { frame, .. }) if frame.cmd == Command::Syn
+            ));
+        }
+        let mut io = crate::session::stream::StreamIo::new(Arc::clone(&stream));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(io.poll_flush_data(&mut cx).is_pending());
+        let first = {
+            let receiver = session.stream_data_rx.lock().await;
+            let Ok(WriteRequest::Flush(Some(first))) = receiver.as_ref().unwrap().try_recv() else {
+                panic!("first flush barrier")
+            };
+            first
+        };
+        first.complete(Ok(()));
+        assert!(matches!(io.poll_flush_data(&mut cx), Poll::Ready(Ok(()))));
+
+        session
+            .enqueue_data_frame(stream.id(), Bytes::from_static(b"bypass"))
+            .await
+            .unwrap();
+        let mut second_io = io.clone();
+        assert!(
+            second_io.poll_flush_data(&mut cx).is_pending(),
+            "completed barrier must not cover a session-enqueued PSH"
+        );
+        session
+            .enqueue_data_frame(stream.id(), Bytes::from_static(b"later"))
+            .await
+            .unwrap();
+        let second = {
+            let receiver = session.stream_data_rx.lock().await;
+            assert!(matches!(
+                receiver.as_ref().unwrap().try_recv(),
+                Ok(WriteRequest::Frame { frame, .. }) if frame.cmd == Command::Push
+            ));
+            let Ok(WriteRequest::Flush(Some(second))) = receiver.as_ref().unwrap().try_recv()
+            else {
+                panic!("second flush barrier")
+            };
+            second
+        };
+        second.complete(Ok(()));
+        assert!(
+            matches!(second_io.poll_flush_data(&mut cx), Poll::Ready(Ok(()))),
+            "writes enqueued after the barrier must not move its fixed position"
+        );
     }
 
     #[tokio::test]
@@ -6139,8 +6198,8 @@ mod client_backpressure_tests {
         assert!(first.await.unwrap_err().is_cancelled());
         assert_eq!(
             progress.load(Ordering::SeqCst),
-            1,
-            "rollback wake must not wait on the interrupted close"
+            2,
+            "rollback wake must reach a first-polled close as a normal waiter"
         );
         assert!(!second.is_finished());
         assert!(!eof_probe.woke());
@@ -6560,11 +6619,11 @@ mod client_backpressure_tests {
             let mut waiters = Vec::new();
             for _ in 0..2 {
                 let (entered, armed) = oneshot::channel();
-                let stream = Arc::clone(&stream);
+                let mut io = crate::session::stream::StreamIo::new(Arc::clone(&stream));
                 waiters.push(tokio::spawn(async move {
                     let mut entered = Some(entered);
                     std::future::poll_fn(|cx| {
-                        let result = stream.poll_shutdown_data(cx);
+                        let result = io.poll_shutdown_data(cx);
                         if let Some(entered) = entered.take() {
                             let _ = entered.send(result.is_pending());
                         }
@@ -6757,7 +6816,7 @@ mod client_backpressure_tests {
             (4 * MAX_FRAME_PAYLOAD, 4, 4 * MAX_FRAME_PAYLOAD, 4)
         );
 
-        let mut reader = stream.reader().lock().await;
+        let mut reader = stream.read_guard().await;
         let mut gathered = Vec::with_capacity(MAX_FRAME_PAYLOAD);
         let mut zero = [];
         assert_eq!(reader.read(&mut zero).await.unwrap(), 0);
@@ -6856,14 +6915,14 @@ mod client_backpressure_tests {
         );
 
         {
-            let mut reader = stream.reader().lock().await;
+            let mut reader = stream.read_guard().await;
             let mut buf = vec![0u8; payload.len()];
             reader.read_exact(&mut buf).await.unwrap();
             assert_eq!(buf, payload);
         }
         assert_eq!(wait_probe(&mut frames).await, (Command::HeartRequest, 0, 0));
         assert_eq!(wait_probe(&mut frames).await, (Command::Fin, sid, 0));
-        let mut reader = stream.reader().lock().await;
+        let mut reader = stream.read_guard().await;
         let mut eof = [0u8; 1];
         assert_eq!(
             timeout(Duration::from_secs(2), reader.read(&mut eof))
@@ -6992,7 +7051,7 @@ mod client_backpressure_tests {
                     .expect("recv task panicked");
             }
 
-            let mut reader = stream.reader().lock().await;
+            let mut reader = stream.read_guard().await;
             let mut byte = [0u8; 1];
             assert_eq!(
                 timeout(Duration::from_secs(2), reader.read(&mut byte))
@@ -7047,7 +7106,7 @@ mod client_backpressure_tests {
         assert_eq!(session.client_demux_snapshot(), (10, 2, 10, 2));
 
         {
-            let mut reader = stream.reader().lock().await;
+            let mut reader = stream.read_guard().await;
             let mut first = [0u8; 4];
             reader.read_exact(&mut first).await.unwrap();
             assert_eq!(&first, b"live");
@@ -7126,7 +7185,7 @@ mod client_backpressure_tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
         {
-            let mut reader = stream.reader().lock().await;
+            let mut reader = stream.read_guard().await;
             let mut got = vec![0u8; payload.len()];
             reader.read_exact(&mut got).await.unwrap();
             assert_eq!(got, payload);
@@ -7179,7 +7238,7 @@ mod client_backpressure_tests {
             "pre-SYNACK data must not synthesize establishment"
         );
         assert_eq!(session.client_demux_snapshot(), (11, 2, 11, 2));
-        let mut reader = stream.reader().lock().await;
+        let mut reader = stream.read_guard().await;
         let mut first = [0u8; 5];
         reader.read_exact(&mut first).await.unwrap();
         assert_eq!(&first, b"first");
@@ -7230,7 +7289,7 @@ mod client_backpressure_tests {
         let err = recv.await.expect_err("recv task must be cancelled");
         assert!(err.is_cancelled());
         assert_eq!(session.client_demux_snapshot().0, 0);
-        let mut reader = stream.reader().lock().await;
+        let mut reader = stream.read_guard().await;
         let mut byte = [0u8; 1];
         assert_eq!(
             timeout(Duration::from_secs(2), reader.read(&mut byte))
@@ -7281,7 +7340,7 @@ mod client_backpressure_tests {
             "reset must not truncate the already decoded payload"
         );
 
-        let mut reader = stream.reader().lock().await;
+        let mut reader = stream.read_guard().await;
         let mut got = vec![0u8; payload.len()];
         timeout(Duration::from_secs(2), reader.read_exact(&mut got))
             .await
@@ -7346,7 +7405,7 @@ mod client_backpressure_tests {
         );
         assert_eq!(session.client_demux_snapshot(), (10, 4, 10, 4));
 
-        let mut reader = stream.reader().lock().await;
+        let mut reader = stream.read_guard().await;
         let mut first = [0u8; 1];
         reader.read_exact(&mut first).await.unwrap();
         assert_eq!(&first, b"1");
@@ -7400,7 +7459,7 @@ mod client_backpressure_tests {
                 break;
             }
         }
-        let mut reader = stream.reader().lock().await;
+        let mut reader = stream.read_guard().await;
         let mut first = vec![0u8; 32 * 1024];
         reader.read_exact(&mut first).await.unwrap();
 
@@ -7468,7 +7527,7 @@ mod client_backpressure_tests {
             (Command::Push, sid, MAX_FRAME_PAYLOAD)
         );
         {
-            let mut reader = stream.reader().lock().await;
+            let mut reader = stream.read_guard().await;
             let mut first = vec![0u8; 32 * 1024];
             reader.read_exact(&mut first).await.unwrap();
         }
@@ -7480,7 +7539,7 @@ mod client_backpressure_tests {
         let err = recv.await.expect_err("recv task must be cancelled");
         assert!(err.is_cancelled());
         assert_eq!(session.client_demux_snapshot().0, 0);
-        let mut reader = stream.reader().lock().await;
+        let mut reader = stream.read_guard().await;
         let mut byte = [0u8; 1];
         assert_eq!(
             timeout(Duration::from_secs(2), reader.read(&mut byte))
@@ -7632,7 +7691,7 @@ mod client_backpressure_tests {
                 !session.is_closed(),
                 "short ordered heartbeat backlog must not close the session"
             );
-            let mut reader = stream.reader().lock().await;
+            let mut reader = stream.read_guard().await;
             let mut got = [0u8; 10];
             reader.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"hold-heart");
@@ -7654,7 +7713,7 @@ mod client_backpressure_tests {
             tokio::time::advance(Duration::from_millis(200)).await;
             yield_turns(30).await;
             let closed = session.is_closed();
-            let mut reader = stream.reader().lock().await;
+            let mut reader = stream.read_guard().await;
             let mut byte = [0u8; 1];
             let eof = reader.read(&mut byte).await.unwrap() == 0;
             drop(reader);
