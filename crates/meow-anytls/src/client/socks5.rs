@@ -177,17 +177,14 @@ async fn handle_socks5_connection(
     let task1 = tokio::spawn(async move {
         tracing::debug!("[SOCKS5-Task1] Task started for stream {}", stream_id);
 
-        // 获取 reader 的引用（无需锁整个 stream）
-        let reader_mutex = proxy_stream_read.reader();
+        let mut reader = proxy_stream_read.read_guard().await;
         let mut buf = vec![0u8; 8192];
         let mut iteration = 0u64;
 
         loop {
             iteration += 1;
 
-            // 获取 reader 的锁并读取
             let n = {
-                let mut reader = reader_mutex.lock().await;
                 match reader.read(&mut buf).await {
                     Ok(0) => {
                         tracing::debug!(

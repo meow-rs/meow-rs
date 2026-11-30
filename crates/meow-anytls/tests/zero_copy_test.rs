@@ -8,7 +8,7 @@
 
 use anytls_rs::padding::PaddingFactory;
 use anytls_rs::protocol::{Command, HEADER_OVERHEAD_SIZE};
-use anytls_rs::session::{Session, writer::MAX_FRAME_PAYLOAD};
+use anytls_rs::session::{Session, StreamIo, writer::MAX_FRAME_PAYLOAD};
 use bytes::BytesMut;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
@@ -126,6 +126,7 @@ async fn headroom_fill_reaches_wire_as_one_contiguous_frame() {
     let (rec, calls, ptrs) = VectoredRecorder::new();
     let session = session_pair(rec).await;
     let (stream, _synack) = session.open_stream().await.unwrap();
+    let mut io = StreamIo::new(Arc::clone(&stream));
 
     let payload = vec![0xABu8; 4096];
     let mut buf = BytesMut::with_capacity(HEADER_OVERHEAD_SIZE + payload.len());
@@ -136,7 +137,7 @@ async fn headroom_fill_reaches_wire_as_one_contiguous_frame() {
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
-        stream.poll_write_bytes_data(&mut cx, &mut slot),
+        io.poll_write_bytes_data(&mut cx, &mut slot),
         Poll::Ready(Ok(()))
     ));
     assert!(slot.is_none());
@@ -185,6 +186,7 @@ async fn relay_sized_fill_is_exactly_one_frame() {
     let (rec, calls, _ptrs) = VectoredRecorder::new();
     let session = session_pair(rec).await;
     let (stream, _synack) = session.open_stream().await.unwrap();
+    let mut io = StreamIo::new(Arc::clone(&stream));
 
     let mut buf = BytesMut::with_capacity(64 * 1024);
     buf.extend_from_slice(&[0u8; HEADER_OVERHEAD_SIZE]);
@@ -193,7 +195,7 @@ async fn relay_sized_fill_is_exactly_one_frame() {
 
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
-        stream.poll_write_bytes_data(&mut cx, &mut slot),
+        io.poll_write_bytes_data(&mut cx, &mut slot),
         Poll::Ready(Ok(()))
     ));
 

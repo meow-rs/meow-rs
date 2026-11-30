@@ -463,7 +463,7 @@ async fn handle_stream_inner(
         route_override,
     } = &ctx;
     let stream_id = stream.id();
-    let mut io = StreamIo(Arc::clone(&stream));
+    let mut io = StreamIo::new(Arc::clone(&stream));
     let dest = match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, uot::read_socks_addr(&mut io))
         .await
     {

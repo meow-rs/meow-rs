@@ -16,6 +16,7 @@ use crate::util::{AnyTlsError, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 
@@ -205,7 +206,7 @@ async fn stream_to_udp(
     last_peer: Arc<Mutex<Option<SocketAddr>>>,
 ) -> Result<()> {
     let stream_id = stream.id();
-    let reader = stream.reader();
+    let mut reader_guard = stream.read_guard().await;
 
     tracing::debug!(
         "[UDP Client] Stream → UDP task started for stream {}",
@@ -216,8 +217,6 @@ async fn stream_to_udp(
     // In a real implementation, the first packet might contain address info
     // For now, we'll just send to a fixed address or handle it differently
     loop {
-        let mut reader_guard = reader.lock().await;
-
         // Read one UDP packet (Length + Data format)
         let payload = match read_udp_packet(&mut reader_guard).await {
             Ok(data) => data,
@@ -230,8 +229,6 @@ async fn stream_to_udp(
                 return Err(e);
             }
         };
-
-        drop(reader_guard);
 
         if payload.is_empty() {
             tracing::debug!("[UDP Client] Empty packet, stream might be closed");
@@ -267,7 +264,7 @@ async fn stream_to_udp(
 /// Read one UDP packet from stream
 ///
 /// Format: | Length (2 bytes BE) | Payload |
-async fn read_udp_packet(reader: &mut crate::session::StreamReader) -> Result<Vec<u8>> {
+async fn read_udp_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
     // Read 2-byte length (Big-Endian)
     let mut len_buf = [0u8; 2];
     reader

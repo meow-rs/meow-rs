@@ -7,7 +7,7 @@
 
 use anytls_rs::padding::PaddingFactory;
 use anytls_rs::protocol::{Command, HEADER_OVERHEAD_SIZE};
-use anytls_rs::session::{Session, writer::MAX_FRAME_PAYLOAD};
+use anytls_rs::session::{Session, StreamIo, writer::MAX_FRAME_PAYLOAD};
 use bytes::{BufMut, BytesMut};
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -75,6 +75,7 @@ async fn relay_fill_decodes_as_one_push_at_the_peer() {
     let (client, mut peer) = duplex(256 * 1024);
     let session = server_session(client).await;
     let (stream, _synack) = session.open_stream().await.unwrap();
+    let mut io = StreamIo::new(Arc::clone(&stream));
 
     // First frame at the peer is the open's SYN — drain it.
     let (cmd, _sid, _p) = read_frame(&mut peer).await;
@@ -86,7 +87,7 @@ async fn relay_fill_decodes_as_one_push_at_the_peer() {
     let mut slot = Some(relay_fill(headroom, &payload));
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
-        stream.poll_write_bytes_data(&mut cx, &mut slot),
+        io.poll_write_bytes_data(&mut cx, &mut slot),
         Poll::Ready(Ok(()))
     ));
     assert!(slot.is_none());
@@ -107,6 +108,7 @@ async fn max_relay_fill_is_one_frame_on_the_wire() {
     let (client, mut peer) = duplex(256 * 1024);
     let session = server_session(client).await;
     let (stream, _synack) = session.open_stream().await.unwrap();
+    let mut io = StreamIo::new(Arc::clone(&stream));
     let (cmd, _sid, _p) = read_frame(&mut peer).await;
     assert_eq!(cmd, u8::from(Command::Syn));
 
@@ -117,7 +119,7 @@ async fn max_relay_fill_is_one_frame_on_the_wire() {
     let mut slot = Some(relay_fill(headroom, &payload));
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
-        stream.poll_write_bytes_data(&mut cx, &mut slot),
+        io.poll_write_bytes_data(&mut cx, &mut slot),
         Poll::Ready(Ok(()))
     ));
 
@@ -142,6 +144,7 @@ async fn consecutive_relay_fills_keep_fifo_order() {
     let (client, mut peer) = duplex(256 * 1024);
     let session = server_session(client).await;
     let (stream, _synack) = session.open_stream().await.unwrap();
+    let mut io = StreamIo::new(Arc::clone(&stream));
     let (cmd, _sid, _p) = read_frame(&mut peer).await;
     assert_eq!(cmd, u8::from(Command::Syn));
 
@@ -151,7 +154,7 @@ async fn consecutive_relay_fills_keep_fifo_order() {
         let payload = vec![i; 1024 + i as usize];
         let mut slot = Some(relay_fill(headroom, &payload));
         assert!(matches!(
-            stream.poll_write_bytes_data(&mut cx, &mut slot),
+            io.poll_write_bytes_data(&mut cx, &mut slot),
             Poll::Ready(Ok(()))
         ));
     }
@@ -173,6 +176,7 @@ async fn bare_payload_slot_crosses_via_plain_frames() {
     let (client, mut peer) = duplex(256 * 1024);
     let session = server_session(client).await;
     let (stream, _synack) = session.open_stream().await.unwrap();
+    let mut io = StreamIo::new(Arc::clone(&stream));
     let (cmd, _sid, _p) = read_frame(&mut peer).await;
     assert_eq!(cmd, u8::from(Command::Syn));
 
@@ -180,7 +184,7 @@ async fn bare_payload_slot_crosses_via_plain_frames() {
     let mut slot = Some(BytesMut::from(&payload[..]));
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
-        stream.poll_write_bytes_data(&mut cx, &mut slot),
+        io.poll_write_bytes_data(&mut cx, &mut slot),
         Poll::Ready(Ok(()))
     ));
     let (cmd, sid, decoded) = read_frame(&mut peer).await;
