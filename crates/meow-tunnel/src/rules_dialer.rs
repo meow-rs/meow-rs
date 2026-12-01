@@ -38,9 +38,10 @@ pub struct RulesDialer {
     /// scan — the `default-nameserver` bootstrap resolver, matching mihomo
     /// where every list's clients share the one `defaultResolver` view.
     /// mihomo keeps `Host` so both domain and IP rules can match; meow-rs
-    /// does the same for the scan, then clears the host before the dial (see
-    /// `dial_tcp`/`dial_udp`) so the adapter cannot re-resolve it through a
-    /// different view.
+    /// does the same for the scan, then clears the host before the dial only
+    /// where the terminal would locally re-resolve it through a different
+    /// view (see `dial_tcp`/`dial_udp`) — remote-resolution UDP terminals
+    /// keep it, because for them the host IS the on-wire target.
     resolver: Option<Arc<meow_dns::Resolver>>,
     /// Inert health cell — the router is never probed (it is not in the route
     /// table), and `ProxyAdapter::health` must return a reference that does not
@@ -132,22 +133,38 @@ struct PeerPinnedPacketConn {
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for PeerPinnedPacketConn {
+    /// Read contract of the single-peer wrapper: a datagram either comes
+    /// from the pinned peer or is dropped — there is no third outcome. An
+    /// *unspecified* source IS the pinned peer: bound remote-resolution
+    /// transports (a VLESS/VMess UDP association with a domain target, a
+    /// mux stream) cannot know the address the server resolved, so they
+    /// report `0.0.0.0` by design — and the association is single-target,
+    /// so the datagram can only have arrived on the one path every write
+    /// took. It is normalized to the pin rather than passed through: every
+    /// consumer of this wrapper must observe one coherent path, and the
+    /// QUIC driver feeds the source into `quiche::RecvInfo` — quiche was
+    /// connected to the bootstrap peer this wrapper pins, so a `0.0.0.0`
+    /// source is a path quiche never dialed and the packet is dropped at
+    /// the path boundary, handshake never completing. Normalizing is
+    /// security-neutral: datagrams arrive inside the authenticated proxy
+    /// stream, quiche's own crypto still authenticates every packet, and
+    /// no third party can inject into a single-target association. Direct
+    /// unbound sockets never produce an unspecified source — a real
+    /// datagram always carries one — so nothing changes there.
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        // The pinned peer is the only place a reply can legitimately come
-        // from — every write above goes there. Without this filter the
-        // conn is an unbound socket in the `DIRECT` case: any internet
-        // host can blast a spoofed datagram carrying a matching DNS ID
-        // into the exchange, where the old direct path's `connect()`ed
-        // socket filtered it in the kernel. Unspecified sources pass per
-        // the `read_packet` contract (bound transports carry no source
-        // information); canonical comparison accepts the IPv4-mapped
-        // spelling of one peer.
+        // Without this filter the conn is an unbound socket in the
+        // `DIRECT` case: any internet host can blast a spoofed datagram
+        // carrying a matching DNS ID into the exchange, where the old
+        // direct path's `connect()`ed socket filtered it in the kernel.
+        // Canonical comparison accepts the IPv4-mapped spelling of one
+        // peer.
         loop {
             let (n, from) = self.inner.read_packet(buf).await?;
             let canonical = meow_common::canonical_socket_addr(from);
-            if canonical.ip().is_unspecified()
-                || canonical == meow_common::canonical_socket_addr(self.peer)
-            {
+            if canonical.ip().is_unspecified() {
+                return Ok((n, self.peer));
+            }
+            if canonical == meow_common::canonical_socket_addr(self.peer) {
                 return Ok((n, from));
             }
         }
@@ -1057,6 +1074,66 @@ mod tests {
         assert!(
             host.is_empty(),
             "the relay's transparent UDP exit must not re-resolve the host, got '{host}'"
+        );
+    }
+
+    /// A bound remote-resolution transport (domain-target VLESS/VMess
+    /// association, mux stream) reports `0.0.0.0` sources by design — it
+    /// cannot know what the server resolved. The pin normalizes that to the
+    /// pinned peer: the association is single-target, so the unspecified
+    /// source IS the one path every write took, and consumers downstream —
+    /// the QUIC driver feeding `quiche::RecvInfo` above all — must observe
+    /// the path quiche was connected to, or every packet dies at the path
+    /// boundary. Concrete foreign sources are still dropped.
+    #[tokio::test]
+    async fn pinned_packet_conn_normalizes_unspecified_sources_to_the_pin() {
+        struct BoundStylePacket {
+            sent: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ProxyPacketConn for BoundStylePacket {
+            async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+                let n = self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                buf[0] = b'r';
+                match n {
+                    // First reply: bound-transport style, unspecified source.
+                    0 => Ok((1, "0.0.0.0:853".parse().unwrap())),
+                    // Then a spoofed datagram from a concrete foreign peer —
+                    // must still be filtered out...
+                    1 => Ok((1, "203.0.113.9:53".parse().unwrap())),
+                    // ...before the pinned peer's own concrete reply.
+                    _ => Ok((1, "192.0.2.53:853".parse().unwrap())),
+                }
+            }
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
+                Ok(buf.len())
+            }
+            fn local_addr(&self) -> Result<SocketAddr> {
+                Ok("0.0.0.0:0".parse().unwrap())
+            }
+            fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let pin: SocketAddr = "192.0.2.53:853".parse().unwrap();
+        let pinned = PeerPinnedPacketConn {
+            inner: Box::new(BoundStylePacket {
+                sent: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            peer: pin,
+        };
+        let mut buf = [0u8; 8];
+        let (n, from) = pinned.read_packet(&mut buf).await.expect("read");
+        assert_eq!(n, 1);
+        assert_eq!(
+            from, pin,
+            "an unspecified bound-transport source must be normalized to the pinned peer"
+        );
+        let (_, from) = pinned.read_packet(&mut buf).await.expect("read");
+        assert_eq!(
+            from, pin,
+            "the concrete foreign datagram in between must still be dropped"
         );
     }
 
