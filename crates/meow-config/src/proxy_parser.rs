@@ -672,6 +672,42 @@ pub(crate) fn placeholder_adapter_type(
     }
 }
 
+/// Type tag for a failed *static* leaf. Unlike provider content, a static
+/// `proxies:` entry is operator-authored: every bindable parse failure keeps
+/// its name, so the tag is derived for every failure rather than only the
+/// provider fail-closed subset above. Unknown or missing types use the
+/// neutral [`AdapterType::Unavailable`]; so does a broken `direct` node,
+/// because tagging it `Direct` would make relay treat the dead hop as
+/// transparent. `rematch`/`dns` structural defects are rejected before leaf
+/// parsing, but keep their own tags here for completeness.
+pub(crate) fn static_placeholder_adapter_type(
+    config: &HashMap<String, serde_json::Value>,
+) -> AdapterType {
+    let Some(kind) = config.get("type").and_then(serde_json::Value::as_str) else {
+        return AdapterType::Unavailable;
+    };
+    if kind.trim().eq_ignore_ascii_case("trusttunnel") {
+        return AdapterType::TrustTunnel;
+    }
+    match kind {
+        "ss" => AdapterType::Shadowsocks,
+        "trojan" => AdapterType::Trojan,
+        "vless" => AdapterType::Vless,
+        "http" => AdapterType::Http,
+        "socks5" => AdapterType::Socks5,
+        "anytls" => AdapterType::Anytls,
+        "hysteria2" => AdapterType::Hysteria2,
+        "vmess" => AdapterType::Vmess,
+        "snell" => AdapterType::Snell,
+        "wireguard" | "WireGuard" => AdapterType::WireGuard,
+        "rematch" => AdapterType::Rematch,
+        "dns" => AdapterType::Dns,
+        // A failed direct node is not a transparent hop.
+        "direct" => AdapterType::Unavailable,
+        _ => AdapterType::Unavailable,
+    }
+}
+
 /// Whether `config` describes an `ss` node whose `plugin:` names an external
 /// SIP003 executable — i.e. one that would reach `Command::new` during
 /// adapter construction. Gates untrusted node sources (proxy-providers,
@@ -4409,17 +4445,16 @@ fn parse_uuid(s: &str) -> std::result::Result<[u8; 16], String> {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
         return Err(format!(
-            "invalid uuid '{}': expected 32 hex chars (with or without dashes), got {}",
-            s,
+            "invalid uuid: expected 32 hex chars (with or without dashes), got {}",
             hex.len()
         ));
     }
     let mut bytes = [0u8; 16];
     for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let byte_str = std::str::from_utf8(chunk)
-            .map_err(|_| format!("invalid uuid '{s}': non-UTF8 chars"))?;
+        let byte_str =
+            std::str::from_utf8(chunk).map_err(|_| "invalid uuid: non-UTF8 chars".to_string())?;
         bytes[i] = u8::from_str_radix(byte_str, 16)
-            .map_err(|_| format!("invalid uuid '{s}': invalid hex char at byte {i}"))?;
+            .map_err(|_| format!("invalid uuid: invalid hex char at byte {i}"))?;
     }
     Ok(bytes)
 }

@@ -21,6 +21,7 @@ fn test_adapter_type_display() {
         (AdapterType::Trojan, "Trojan"),
         (AdapterType::Hysteria2, "Hysteria2"),
         (AdapterType::WireGuard, "WireGuard"),
+        (AdapterType::Unavailable, "Unavailable"),
     ];
     for (variant, expected) in cases {
         assert_eq!(variant.to_string(), expected, "AdapterType::{variant:?}");

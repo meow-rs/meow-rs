@@ -42,6 +42,10 @@ pub enum AdapterType {
     /// flow's DNS payload from the kernel's own resolver; the nominal
     /// destination is never contacted.
     Dns,
+    /// Neutral type tag for a static leaf whose declared transport cannot be
+    /// determined safely (unknown/missing `type`, or a `direct` node whose
+    /// parse failure must not read as a transparent relay hop).
+    Unavailable,
 }
 
 impl fmt::Display for AdapterType {
@@ -71,6 +75,7 @@ impl fmt::Display for AdapterType {
             AdapterType::Compatible => write!(f, "Compatible"),
             AdapterType::Rematch => write!(f, "Rematch"),
             AdapterType::Dns => write!(f, "Dns"),
+            AdapterType::Unavailable => write!(f, "Unavailable"),
         }
     }
 }

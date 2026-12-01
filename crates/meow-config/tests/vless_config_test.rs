@@ -125,7 +125,7 @@ async fn parse_vless_minimal_ok() {
         .await
         .expect("minimal VLESS must load");
     assert!(
-        config.proxies.contains_key("test-vless"),
+        config.proxies.get("test-vless").is_some_and(|p| p.alive()),
         "proxy 'test-vless' must be registered"
     );
 }
@@ -163,7 +163,7 @@ proxies:
     let config = load_config_from_str(yaml)
         .await
         .expect("all-fields VLESS must load");
-    assert!(config.proxies.contains_key("full-vless"));
+    assert!(config.proxies.get("full-vless").is_some_and(|p| p.alive()));
 }
 
 // ─── D3: flow: "" → ok ────────────────────────────────────────────────────────
@@ -245,7 +245,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with unknown flow must be skipped (not registered)"
     );
 }
@@ -272,7 +272,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with xtls-rprx-direct flow must be skipped (deprecated — Class A)"
     );
 }
@@ -299,7 +299,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with xtls-rprx-splice flow must be skipped (deprecated — Class A)"
     );
 }
@@ -327,7 +327,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with reality-opts but no client-fingerprint must be skipped"
     );
 }
@@ -351,7 +351,7 @@ proxies:
 "#;
     let config = load_config_from_str(yaml).await.expect("config must load");
     assert!(
-        config.proxies.contains_key("v"),
+        config.proxies.get("v").is_some_and(|p| p.alive()),
         "the REALITY node must inherit the global fingerprint"
     );
 }
@@ -373,7 +373,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with reality-opts but tls=false must be skipped"
     );
 }
@@ -403,14 +403,14 @@ proxies:
         .await
         .expect("config must load");
     assert!(
-        config.proxies.contains_key("v"),
+        config.proxies.get("v").is_some_and(|p| p.alive()),
         "ech-opts on a REALITY node is ignored, as in mihomo"
     );
     let config = load_config_from_str(&node("not-base64!"))
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "a malformed ech-opts.config is still refused, as in mihomo"
     );
 }
@@ -433,7 +433,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with invalid REALITY public key must be skipped"
     );
 }
@@ -457,7 +457,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with >8-byte REALITY short-id must be skipped"
     );
 }
@@ -487,7 +487,7 @@ proxies:
         .await
         .expect("valid REALITY VLESS config must load");
     assert!(
-        config.proxies.contains_key("v"),
+        config.proxies.get("v").is_some_and(|p| p.alive()),
         "valid REALITY VLESS proxy must be registered"
     );
 }
@@ -514,7 +514,7 @@ proxies:
         .await
         .expect("REALITY VLESS config with null short-id must load");
     assert!(
-        config.proxies.contains_key("v"),
+        config.proxies.get("v").is_some_and(|p| p.alive()),
         "REALITY VLESS proxy with `short-id: null` must be registered, not dropped"
     );
 }
@@ -543,7 +543,7 @@ proxies:
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("REALITY VLESS config with unquoted numeric short-id must load");
     assert!(
-        config.proxies.contains_key("v"),
+        config.proxies.get("v").is_some_and(|p| p.alive()),
         "REALITY VLESS proxy with unquoted numeric short-id must be registered, not dropped"
     );
     let warn_count = lines
@@ -582,7 +582,7 @@ proxies:
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("REALITY VLESS config with `0x1f` short-id must load");
     assert!(
-        config.proxies.contains_key("v"),
+        config.proxies.get("v").is_some_and(|p| p.alive()),
         "REALITY VLESS proxy with `short-id: 0x1f` must be registered, not dropped"
     );
     let warn_count = lines
@@ -625,7 +625,7 @@ proxies:
     let (result, _lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("config loads: the bad node is dropped, not fatal");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "unquoted `short-id: 0012` resolves as the float 12.0 and the node is \
          rejected as `must be a hex string`"
     );
@@ -636,7 +636,7 @@ proxies:
     let (result, _lines) = with_warn_capture_async(load_config_from_str(&quoted)).await;
     let config = result.expect("quoted short-id config must load");
     assert!(
-        config.proxies.contains_key("v"),
+        config.proxies.get("v").is_some_and(|p| p.alive()),
         "`short-id: \"0012\"` stays a string and the node registers"
     );
 }
@@ -751,7 +751,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with vision + no TLS must be skipped (Vision without TLS is a no-op — Class A)"
     );
 }
@@ -777,7 +777,7 @@ proxies:
     let (result, lines) = with_warn_capture_async(load_config_from_str(&yaml)).await;
     let config = result.expect("invalid proxy must not fail the whole config");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "vision over {network} must be skipped"
     );
     assert!(
@@ -859,10 +859,10 @@ proxies:
     let config = load_config_from_str(yaml)
         .await
         .expect("invalid proxy must not fail the whole config");
-    assert!(config.proxies.contains_key("enc-ws"));
-    assert!(config.proxies.contains_key("enc-grpc"));
+    assert!(config.proxies.get("enc-ws").is_some_and(|p| p.alive()));
+    assert!(config.proxies.get("enc-grpc").is_some_and(|p| p.alive()));
     assert!(
-        !config.proxies.contains_key("enc-plain"),
+        !config.proxies.get("enc-plain").is_some_and(|p| p.alive()),
         "vision + encryption over plain tcp stays rejected"
     );
 }
@@ -888,7 +888,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with non-none encryption must be skipped"
     );
 }
@@ -946,12 +946,12 @@ proxies:
 
     #[cfg(feature = "vless-encryption")]
     assert!(
-        config.proxies.contains_key("vpn26"),
+        config.proxies.get("vpn26").is_some_and(|p| p.alive()),
         "issue #301 encryption config must build a proxy with the vless-encryption feature"
     );
     #[cfg(not(feature = "vless-encryption"))]
     assert!(
-        !config.proxies.contains_key("vpn26"),
+        !config.proxies.get("vpn26").is_some_and(|p| p.alive()),
         "mlkem768x25519plus encryption must be skipped without the vless-encryption feature"
     );
 }
@@ -1036,7 +1036,7 @@ proxies:
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("unknown mux protocol must not fail the whole config");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with unknown mux protocol must be skipped"
     );
     let warns = lines
@@ -1067,7 +1067,7 @@ proxies:
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("muxcool mux must load");
     assert!(
-        config.proxies.contains_key("v"),
+        config.proxies.get("v").is_some_and(|p| p.alive()),
         "muxcool proxy must be kept"
     );
     let mux_warns = lines
@@ -1101,7 +1101,7 @@ proxies:
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("vision + muxcool must load (issue #424)");
     assert!(
-        config.proxies.contains_key("v"),
+        config.proxies.get("v").is_some_and(|p| p.alive()),
         "vision + muxcool proxy must be kept"
     );
     let mux_warns = lines
@@ -1136,7 +1136,7 @@ proxies:
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("invalid proxy must not fail the whole config");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "vision + sing-mux (h2mux default) node must be skipped"
     );
     assert!(
@@ -1166,7 +1166,7 @@ proxies:
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("invalid proxy must not fail the whole config");
     assert!(
-        !config.proxies.contains_key("t"),
+        !config.proxies.get("t").is_some_and(|p| p.alive()),
         "trojan node with muxcool must be skipped"
     );
     assert!(
@@ -1194,7 +1194,10 @@ proxies:
 "#;
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("ss mux must load");
-    assert!(config.proxies.contains_key("s"), "ss proxy must be kept");
+    assert!(
+        config.proxies.get("s").is_some_and(|p| p.alive()),
+        "ss proxy must be kept"
+    );
     let mux_warns = lines
         .iter()
         .filter(|l| l.contains("WARN") && l.to_lowercase().contains("mux"))
@@ -1220,7 +1223,10 @@ proxies:
 "#;
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("ss smux: must load");
-    assert!(config.proxies.contains_key("s"), "ss proxy must be kept");
+    assert!(
+        config.proxies.get("s").is_some_and(|p| p.alive()),
+        "ss proxy must be kept"
+    );
     let mux_warns = lines
         .iter()
         .filter(|l| l.contains("WARN") && l.to_lowercase().contains("mux"))
@@ -1247,7 +1253,7 @@ proxies:
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("invalid proxy must not fail the whole config");
     assert!(
-        !config.proxies.contains_key("s"),
+        !config.proxies.get("s").is_some_and(|p| p.alive()),
         "ss node with muxcool must be skipped"
     );
     assert!(
@@ -1297,7 +1303,7 @@ async fn parse_vmess_mux_protocol_table() {
         match result {
             Err(e) => failures.push(format!("{label}: config must load, got error: {e}")),
             Ok(config) => {
-                if !config.proxies.contains_key("m") {
+                if !config.proxies.get("m").is_some_and(|p| p.alive()) {
                     failures.push(format!("{label}: vmess proxy must be kept; {lines:?}"));
                 }
                 let mux_warns = lines
@@ -1501,11 +1507,14 @@ proxies:
     let (result, lines) = with_warn_capture_async(load_config_from_str(yaml)).await;
     let config = result.expect("an invalid proxy must not fail the whole config");
     assert!(
-        config.proxies.contains_key("padded"),
+        config.proxies.get("padded").is_some_and(|p| p.alive()),
         "smux + padding must load; {lines:?}"
     );
     assert!(
-        !config.proxies.contains_key("padded-muxcool"),
+        !config
+            .proxies
+            .get("padded-muxcool")
+            .is_some_and(|p| p.alive()),
         "muxcool + padding node must be skipped"
     );
     assert!(
@@ -1643,7 +1652,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with invalid uuid must be skipped"
     );
 }
@@ -1673,7 +1682,7 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("v"),
+        !config.proxies.get("v").is_some_and(|p| p.alive()),
         "proxy with server > 255 bytes must be skipped (Class A)"
     );
 }
@@ -1693,7 +1702,7 @@ proxies:
     network: xhttp
 "#;
     let config = load_config_from_str(yaml).await.expect("config must parse");
-    assert!(config.proxies.contains_key("vless-xhttp"));
+    assert!(config.proxies.get("vless-xhttp").is_some_and(|p| p.alive()));
 }
 
 #[tokio::test]
@@ -1717,7 +1726,10 @@ proxies:
         X-Custom: Hello
 "#;
     let config = load_config_from_str(yaml).await.expect("config must parse");
-    assert!(config.proxies.contains_key("vless-xhttp-full"));
+    assert!(config
+        .proxies
+        .get("vless-xhttp-full")
+        .is_some_and(|p| p.alive()));
 }
 #[tokio::test]
 async fn parse_vless_xhttp_unsupported_mode_skipped() {
@@ -1740,7 +1752,10 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("vless-xhttp-bad-mode"),
+        !config
+            .proxies
+            .get("vless-xhttp-bad-mode")
+            .is_some_and(|p| p.alive()),
         "proxy with unsupported xhttp mode must be skipped"
     );
 }
@@ -1763,7 +1778,10 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("vless-xhttp-bad-pad"),
+        !config
+            .proxies
+            .get("vless-xhttp-bad-pad")
+            .is_some_and(|p| p.alive()),
         "proxy with inverted padding range must be skipped"
     );
 }
@@ -1786,7 +1804,10 @@ proxies:
         .await
         .expect("config load must succeed (warn-and-skip)");
     assert!(
-        !config.proxies.contains_key("vless-xhttp-bad-pad-shape"),
+        !config
+            .proxies
+            .get("vless-xhttp-bad-pad-shape")
+            .is_some_and(|p| p.alive()),
         "proxy with invalid padding shape must be skipped"
     );
 }

@@ -1,5 +1,19 @@
 use meow_config::{load_config_from_str, ListenerSpec};
 
+fn assert_dead_placeholder(
+    config: &meow_config::Config,
+    name: &str,
+    adapter_type: meow_common::AdapterType,
+) {
+    let proxy = config
+        .proxies
+        .get(name)
+        .unwrap_or_else(|| panic!("{name} must stay bound as a placeholder"));
+    assert_eq!(proxy.adapter_type(), adapter_type, "{name}");
+    assert!(!proxy.alive(), "{name}");
+    assert!(proxy.support_udp(), "{name}");
+}
+
 // Some tests use #[tokio::test] because ShadowsocksAdapter plugin startup
 // internally requires a tokio runtime (tokio::process::Command).
 
@@ -1432,7 +1446,7 @@ proxies:
 "#;
     // A string "true" must not be silently treated as disabled.
     let config = load_config_from_str(yaml).await.unwrap();
-    assert!(!config.proxies.contains_key("trojan-bad-mux"));
+    assert_dead_placeholder(&config, "trojan-bad-mux", meow_common::AdapterType::Trojan);
 }
 
 #[tokio::test]
@@ -1447,7 +1461,11 @@ proxies:
     smux: true
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    assert!(!config.proxies.contains_key("trojan-scalar-mux"));
+    assert_dead_placeholder(
+        &config,
+        "trojan-scalar-mux",
+        meow_common::AdapterType::Trojan,
+    );
 }
 
 /// `strict: true` promotes the bad-`smux:` node defect to a document
@@ -1517,7 +1535,11 @@ proxies:
     port: 443
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    assert!(!config.proxies.contains_key("tuic-server"));
+    assert_dead_placeholder(
+        &config,
+        "tuic-server",
+        meow_common::AdapterType::Unavailable,
+    );
 }
 
 #[tokio::test]
@@ -1547,10 +1569,7 @@ proxies:
     cipher: zero
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    assert!(
-        !config.proxies.contains_key("vmess-zero"),
-        "cipher:zero must be rejected"
-    );
+    assert_dead_placeholder(&config, "vmess-zero", meow_common::AdapterType::Vmess);
 }
 
 #[tokio::test]
@@ -1768,7 +1787,11 @@ proxies:
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
     // The proxy is skipped because the plugin binary doesn't exist
-    assert!(!config.proxies.contains_key("ss-missing-plugin"));
+    assert_dead_placeholder(
+        &config,
+        "ss-missing-plugin",
+        meow_common::AdapterType::Shadowsocks,
+    );
 }
 
 #[tokio::test]
@@ -1788,7 +1811,11 @@ proxies:
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
     // Skipped because plugin binary doesn't exist, but config parsing succeeds
-    assert!(!config.proxies.contains_key("ss-plugin-str"));
+    assert_dead_placeholder(
+        &config,
+        "ss-plugin-str",
+        meow_common::AdapterType::Shadowsocks,
+    );
 }
 
 #[cfg(feature = "ss-obfs")]
@@ -1889,11 +1916,16 @@ async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
             case.name, case.server, case.plugin_block
         );
         let config = load_config_from_str(&yaml).await.unwrap();
-        let present = config.proxies.contains_key(case.name);
-        if present != case.expect_present {
+        let state = match config.proxies.get(case.name) {
+            None => "missing",
+            Some(proxy) if proxy.alive() => "live",
+            Some(_) => "dead",
+        };
+        let expected = if case.expect_present { "live" } else { "dead" };
+        if state != expected {
             failures.push(format!(
-                "[{}] proxy `{}`: expected present={}, got present={}",
-                case.label, case.name, case.expect_present, present
+                "[{}] proxy `{}`: expected {}, got {}",
+                case.label, case.name, expected, state
             ));
         }
     }
@@ -1974,11 +2006,16 @@ async fn test_proxy_parsing_ss_with_gost_plugin() {
             case.name, case.plugin_block
         );
         let config = load_config_from_str(&yaml).await.unwrap();
-        let present = config.proxies.contains_key(case.name);
-        if present != case.expect_present {
+        let state = match config.proxies.get(case.name) {
+            None => "missing",
+            Some(proxy) if proxy.alive() => "live",
+            Some(_) => "dead",
+        };
+        let expected = if case.expect_present { "live" } else { "dead" };
+        if state != expected {
             failures.push(format!(
-                "[{}] proxy `{}`: expected present={}, got present={}",
-                case.label, case.name, case.expect_present, present
+                "[{}] proxy `{}`: expected {}, got {}",
+                case.label, case.name, expected, state
             ));
         }
     }
@@ -5401,5 +5438,137 @@ external-controller-pipe: '\\.\pipe\meow'
             config.api.tls_certificate.as_deref(),
             Some("-----BEGIN CERTIFICATE-----\\nbogus\\n-----END CERTIFICATE-----")
         );
+    }
+}
+
+#[cfg(feature = "ss")]
+#[tokio::test]
+async fn invalid_static_ss_stays_bound_dead_instead_of_vanishing() {
+    let yaml = r#"
+proxies:
+  - name: ssout
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: definitely-not-a-cipher
+    password: test-secret
+rules:
+  - MATCH,ssout
+"#;
+    let config = load_config_from_str(yaml)
+        .await
+        .expect("a bad static leaf must not reject a lenient config");
+    let proxy = config
+        .proxies
+        .get("ssout")
+        .expect("the failed static leaf must stay bound");
+    assert_eq!(proxy.adapter_type(), meow_common::AdapterType::Shadowsocks);
+    assert!(!proxy.alive());
+    assert!(
+        proxy.support_udp(),
+        "the UDP guard must keep the rule from sliding past the node"
+    );
+    for err in [
+        proxy
+            .dial_tcp(&meow_common::Metadata::default())
+            .await
+            .err()
+            .expect("TCP through the dead node must fail")
+            .to_string(),
+        proxy
+            .dial_udp(&meow_common::Metadata::default())
+            .await
+            .err()
+            .expect("UDP through the dead node must fail")
+            .to_string(),
+    ] {
+        assert!(err.contains("ssout"), "{err}");
+        assert!(err.contains("cipher"), "{err}");
+        assert!(!err.contains("test-secret"), "{err}");
+    }
+}
+
+#[cfg(feature = "ss")]
+#[tokio::test]
+async fn select_keeps_failed_static_leaf_ahead_of_direct() {
+    let yaml = r#"
+proxies:
+  - name: bad
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: definitely-not-a-cipher
+    password: test-secret
+proxy-groups:
+  - name: G
+    type: select
+    proxies: [bad, DIRECT]
+rules:
+  - MATCH,G
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    let group = config.proxies.get("G").expect("the group must build");
+    assert_eq!(group.current().as_deref(), Some("bad"));
+    let err = group
+        .dial_tcp(&meow_common::Metadata::default())
+        .await
+        .err()
+        .expect("the selected dead leaf must fail the dial");
+    assert!(err.to_string().contains("bad"), "{err}");
+}
+
+#[tokio::test]
+async fn failed_static_leaf_neutral_types_are_not_transparent() {
+    let yaml = r#"
+proxies:
+  - name: unknown-type
+    type: not-a-real-transport
+    server: 127.0.0.1
+    port: 1
+  - name: missing-type
+    server: 127.0.0.1
+    port: 1
+  - name: bad-direct
+    type: direct
+    connect-timeout: fast
+"#;
+    let config = load_config_from_str(yaml).await.unwrap();
+    for name in ["unknown-type", "missing-type", "bad-direct"] {
+        assert_dead_placeholder(&config, name, meow_common::AdapterType::Unavailable);
+    }
+}
+
+#[tokio::test]
+async fn invalid_static_leaf_names_skip_leniently_and_fail_strictly() {
+    for name_line in ["    name: \"\"\n", "    name: \"   \"\n", "    name: 7\n"] {
+        let yaml = format!(
+            "proxies:\n  - type: socks5\n{name_line}    server: 127.0.0.1\n    port: 1080\n"
+        );
+        assert!(
+            load_config_from_str(&yaml).await.is_ok(),
+            "lenient load must skip an unusable name: {yaml}"
+        );
+        let strict = format!("strict: true\n{yaml}");
+        let err = load_config_from_str(&strict)
+            .await
+            .err()
+            .expect("strict load must reject an unusable name");
+        assert!(err.to_string().contains("proxies[0].name"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn failed_duplicate_never_overwrites_live_and_live_replaces_placeholder() {
+    let bad = "  - name: dup\n    type: not-a-real-transport\n    server: 127.0.0.1\n    port: 1\n";
+    let good = "  - name: dup\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n";
+    for (blocks, live) in [
+        (format!("{bad}{good}"), true),
+        (format!("{good}{bad}"), true),
+        (format!("{bad}{bad}"), false),
+    ] {
+        let yaml = format!("proxies:\n{blocks}");
+        let config = load_config_from_str(&yaml).await.unwrap();
+        let proxy = config.proxies.get("dup").expect("dup must bind");
+        assert_eq!(proxy.alive(), live, "{yaml}");
     }
 }

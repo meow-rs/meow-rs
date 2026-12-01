@@ -211,11 +211,13 @@ proxies:
     // parse_vless returns Err and the loader logs+skips, leaving only the
     // built-in proxies (DIRECT, REJECT, REJECT-DROP, COMPATIBLE, PASS,
     // PASS-RULE).
-    assert!(
-        !cfg.proxies.contains_key("bad-ech"),
-        "proxy with invalid ECH base64 must NOT register; got: {:?}",
-        cfg.proxies.keys().collect::<Vec<_>>()
-    );
+    let bad = cfg
+        .proxies
+        .get("bad-ech")
+        .expect("the invalid static leaf must stay bound dead");
+    assert_eq!(bad.adapter_type(), meow_common::AdapterType::Vless);
+    assert!(!bad.alive());
+    assert!(bad.support_udp());
 }
 
 // ─── E8: enable: false through full parser → loads without ECH ────────────

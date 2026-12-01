@@ -2997,7 +2997,7 @@ async fn put_configs_local_gates_precede_ech_preresolve() {
 /// defect class — the lenient rebuild warn-drops the node and the
 /// document commits.
 #[tokio::test]
-async fn put_configs_strict_bad_mux_gate_force_drops_node() {
+async fn put_configs_strict_bad_mux_gate_force_binds_node_dead() {
     let _globals_lane = process_globals_lane().await;
     let state = test_state(test_raw_config());
     let yaml = "strict: true\nmode: rule\n\
@@ -3020,17 +3020,19 @@ async fn put_configs_strict_bad_mux_gate_force_drops_node() {
     );
 
     // `?force=true` retries the same candidate leniently: the malformed
-    // node is warn-dropped and the document commits.
+    // node stays bound dead and the document commits.
     let status = put_config_yaml(&state, yaml, true).await;
     assert_eq!(
         status,
         StatusCode::NO_CONTENT,
         "force retains the lenient escape"
     );
-    assert!(
-        state.tunnel.proxy("badmux").is_none(),
-        "the lenient rebuild warn-drops the node"
-    );
+    let badmux = state
+        .tunnel
+        .proxy("badmux")
+        .expect("the lenient rebuild must bind the failed static leaf dead");
+    assert!(!badmux.alive());
+    assert_eq!(badmux.adapter_type(), meow_common::AdapterType::Vless);
 }
 
 /// Issue #974: under `force`, a `dns:` section that fails its rebuild

@@ -3202,6 +3202,38 @@ pub(crate) fn unavailable_placeholder(
 /// `None` means the block was skipped after its own warn.
 type ParsedLeaf = Option<(Arc<dyn Proxy>, bool)>;
 
+/// Reason text carried by a static-leaf placeholder. Constructor "not
+/// compiled" verdicts already identify the actionable remedy; ordinary parse
+/// failures need an explicit configuration-invalid marker so the repeated dial
+/// error does not read as a build-capability problem.
+fn static_leaf_failure_reason(error: &str) -> String {
+    if error.contains("not compiled into this build") {
+        error.to_string()
+    } else {
+        format!("invalid configuration: {error}")
+    }
+}
+
+/// The terminal parse-failure error `-t` surfaces for one static leaf. The
+/// node parse error itself often names only the deficient field, so add the
+/// index/name/type context here. `type` is configuration shape, not a secret;
+/// credential-bearing values are never interpolated.
+fn static_leaf_terminal_error(
+    index: usize,
+    name: &str,
+    raw_proxy: &HashMap<String, serde_json::Value>,
+    error: &str,
+) -> anyhow::Error {
+    let kind = match raw_proxy.get("type") {
+        Some(serde_json::Value::String(kind)) => kind.as_str(),
+        Some(_) => "<non-string type>",
+        None => "<missing type>",
+    };
+    anyhow::anyhow!(
+        "proxies[{index}] '{name}' (type '{kind}'): terminal static proxy parse failure: {error}"
+    )
+}
+
 /// Parse the `dialer-proxy`-edged half of one `proxies:` block for
 /// [`insert_parsed_leaves`] — a single construction attempt per parse path,
 /// the same shape provider nodes already use.
@@ -3244,6 +3276,7 @@ type ParsedLeaf = Option<(Arc<dyn Proxy>, bool)>;
 #[allow(clippy::too_many_arguments)]
 fn parse_dialered_leaf(
     raw_proxy: &HashMap<String, serde_json::Value>,
+    index: usize,
     dialer: &SmolStr,
     proxies: &HashMap<SmolStr, Arc<dyn Proxy>>,
     placeholder_names: &std::collections::HashSet<SmolStr>,
@@ -3306,6 +3339,11 @@ fn parse_dialered_leaf(
                 Ok(Some((wrapped, false)))
             }
             Err(parse_err) => {
+                if crate::is_offline_validate() {
+                    return Err(static_leaf_terminal_error(
+                        index, name, raw_proxy, &parse_err,
+                    ));
+                }
                 if let Some(existing) = proxies.get(&key) {
                     if placeholder_names.contains(&key) {
                         debug!(
@@ -3327,21 +3365,17 @@ fn parse_dialered_leaf(
                         );
                         Ok(Some((wrapped, false)))
                     }
-                } else if let Some(declared) = proxy_parser::placeholder_adapter_type(raw_proxy) {
+                } else {
+                    let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
+                    let reason = static_leaf_failure_reason(&parse_err);
                     warn!(
                         "proxies: '{name}' failed to parse ({parse_err}); keeping the name bound \
                          to an unavailable node so no dial can fall back past it"
                     );
                     Ok(Some((
-                        unavailable_placeholder(name, &parse_err, declared),
+                        unavailable_placeholder(name, &reason, declared),
                         true,
                     )))
-                } else {
-                    warn!(
-                        "proxy '{name}': dialer-proxy '{dialer}' not applied \
-                         ({parse_err}); the outbound itself failed to parse"
-                    );
-                    Ok(None)
                 }
             }
         },
@@ -3384,9 +3418,28 @@ fn insert_parsed_leaves(
 ) -> Result<std::collections::HashSet<SmolStr>, anyhow::Error> {
     let mut placeholder_names = std::collections::HashSet::new();
     for (index, raw_proxy) in raw_proxies.iter().enumerate() {
+        // Only a block with a usable string name may bind. Lenient startup
+        // skips it with an indexed warning; strict and `-t` reject it because
+        // no placeholder can safely stand in for a name the routing config
+        // cannot reference. Interior whitespace is verbatim — only empty or
+        // all-whitespace names are unusable.
+        let leaf_name = match raw_proxy.get("name").and_then(|v| v.as_str()) {
+            Some(name) if !name.trim().is_empty() => name,
+            _ => {
+                let msg = format!(
+                    "proxies[{index}].name: static proxy entries require a non-empty string name"
+                );
+                if strict || crate::is_offline_validate() {
+                    return Err(anyhow::anyhow!(msg));
+                }
+                warn!("{msg}; skipping the entry");
+                continue;
+            }
+        };
         let (proxy, placeholder_bound) = if let Some(dialer) = dialer_edges.get(&index) {
             match parse_dialered_leaf(
                 raw_proxy,
+                index,
                 dialer,
                 proxies,
                 &placeholder_names,
@@ -3410,38 +3463,35 @@ fn insert_parsed_leaves(
             ) {
                 Ok(proxy) => (proxy, false),
                 Err(e) if strict => {
-                    let name = raw_proxy
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("<unnamed>");
                     return Err(anyhow::anyhow!(
-                        "proxies: failed to parse '{name}' (strict mode): {e}"
+                        "proxies: failed to parse '{leaf_name}' (strict mode): {e}"
                     ));
                 }
-                // Keep the slot entry as a dead placeholder instead of dropping
-                // it: a `select` group, an explicit `MATCH` target or a
-                // `dialer-proxy` chain that names the node fails the dial rather
-                // than shifting the traffic to a sibling member or DIRECT —
-                // the same contract the compiled-out `trusttunnel` type gets
-                // (other compiled-out types stay warn-and-drop). The operator
-                // cannot fix a missing protocol or a missing built-in plugin
-                // transport by editing the config, so `-t`, boot, `PUT /configs`
-                // and refreshes all read identically here.
+                // Every bindable static terminal failure keeps its slot as a
+                // dead placeholder: an explicit rule target, group member or
+                // dialer front must fail on that name instead of vanishing and
+                // shifting traffic to a later rule, a sibling member or DIRECT.
+                // `-t` rejects the same terminal failure even when an earlier
+                // same-name binding would survive it — the document still
+                // contains a defective declaration.
                 Err(e) => {
-                    if let Some(declared) = proxy_parser::placeholder_adapter_type(raw_proxy) {
-                        let name = raw_proxy
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("<unnamed>");
+                    if crate::is_offline_validate() {
+                        return Err(static_leaf_terminal_error(index, leaf_name, raw_proxy, &e));
+                    }
+                    if BUILTIN_ADAPTER_NAMES.contains(&leaf_name) {
                         warn!(
-                            "proxies: '{name}' failed to parse ({e}); keeping the name bound \
-                         to an unavailable node so no dial can fall back past it"
+                            "Proxy named '{leaf_name}' shadows a built-in adapter; the \
+                             entry is dropped and the built-in stays"
                         );
-                        (unavailable_placeholder(name, &e, declared), true)
-                    } else {
-                        warn!("Failed to parse proxy: {}", e);
                         continue;
                     }
+                    let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
+                    let reason = static_leaf_failure_reason(&e);
+                    warn!(
+                        "proxies: '{leaf_name}' failed to parse ({e}); keeping the name bound \
+                         to an unavailable node so no dial can fall back past it"
+                    );
+                    (unavailable_placeholder(leaf_name, &reason, declared), true)
                 }
             }
         };
@@ -3450,11 +3500,7 @@ fn insert_parsed_leaves(
         // into the adapter) but `DirectAdapter::name()` is hardcoded
         // to "DIRECT" and would overwrite the built-in, hiding any
         // user-named direct proxy (e.g. `name: "直连"`) from groups.
-        let key: SmolStr = raw_proxy
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_else(|| proxy.name())
-            .into();
+        let key: SmolStr = leaf_name.into();
         if BUILTIN_ADAPTER_NAMES.contains(&key.as_str()) {
             if strict {
                 return Err(anyhow::anyhow!(
@@ -3475,10 +3521,8 @@ fn insert_parsed_leaves(
         // (#561). Warn so a typo doesn't silently rebind (#625).
         let repeated = !static_proxy_names.insert(key.clone());
         if placeholder_bound {
-            // Upstream dropped the unparseable duplicate outright, so it
-            // never shadowed a same-named good entry; keep that contract
-            // here — a dead placeholder fills only an empty slot and
-            // leaves an earlier live binding alone.
+            // A dead placeholder fills only an empty slot: an unparseable
+            // later duplicate must not shadow a live earlier binding.
             if let std::collections::hash_map::Entry::Vacant(slot) = proxies.entry(key.clone()) {
                 slot.insert(proxy);
                 placeholder_names.insert(key);
@@ -8432,6 +8476,7 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
             }
             match parse_dialered_leaf(
                 block,
+                index,
                 dialer,
                 &prior,
                 &placeholder_names,
@@ -8456,12 +8501,9 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                     return None;
                 }
                 if bound.is_none() {
-                    if let Some(declared) = proxy_parser::placeholder_adapter_type(block) {
-                        bound = Some((
-                            unavailable_placeholder(name, &e.to_string(), declared),
-                            true,
-                        ));
-                    }
+                    let declared = proxy_parser::static_placeholder_adapter_type(block);
+                    let reason = static_leaf_failure_reason(&e.to_string());
+                    bound = Some((unavailable_placeholder(name, &reason, declared), true));
                 }
             }
         }
@@ -10131,14 +10173,14 @@ mod missing_plugin_placeholder_tests {
         );
     }
 
-    /// `meow -t` reads the file exactly like boot does: the load succeeds
-    /// (exit 0 equivalent) with the node bound dead. The flag is
+    /// `meow -t` rejects even the compiled-out-plugin terminal parse
+    /// failure: runtime may bind the node dead, but a validation-only pass
+    /// must not bless a document meow cannot construct. The flag is
     /// process-global and never reset, so the assertion runs in a child
-    /// process (same pattern as rule_provider's
-    /// `MEOW_OFFLINE_VALIDATE_CHILD`).
+    /// process.
     #[cfg(all(feature = "ss", not(feature = "gost-plugin")))]
     #[test]
-    fn offline_validate_passes_with_the_node_bound_dead() {
+    fn offline_validate_rejects_the_terminal_node_failure() {
         const CHILD: &str = "MEOW_OFFLINE_PLACEHOLDER_CHILD";
         if std::env::var_os(CHILD).is_some() {
             crate::set_offline_validate(true);
@@ -10147,25 +10189,23 @@ mod missing_plugin_placeholder_tests {
                 "proxies:\n\
                 \x20 - name: s-gost\n    type: ss\n    server: 1.2.3.4\n    port: 8388\n    \
                  password: p\n    cipher: aes-128-gcm\n    plugin: gost-plugin\n\
-                 proxy-groups:\n\
-                \x20 - name: G\n    type: select\n    proxies: [s-gost]\n\
-                 rules:\n  - MATCH,G\n",
+                 rules:\n  - MATCH,s-gost\n",
             )
             .unwrap();
-            let config = rt
+            let err = rt
                 .block_on(build_config(raw, None))
-                .expect("offline validate must pass with the node bound dead");
-            let bound = config
-                .proxies
-                .get("s-gost")
-                .expect("the node must stay bound under -t");
-            assert!(!bound.alive(), "a placeholder must never look usable");
+                .err()
+                .expect("offline validate must reject the terminal node failure")
+                .to_string();
+            assert!(err.contains("s-gost"), "{err}");
+            assert!(err.contains("not compiled into this build"), "{err}");
+            assert!(!err.contains("password: p"), "{err}");
             return;
         }
         let exe = std::env::current_exe().unwrap();
         let status = std::process::Command::new(exe)
             .arg("--exact")
-            .arg("missing_plugin_placeholder_tests::offline_validate_passes_with_the_node_bound_dead")
+            .arg("missing_plugin_placeholder_tests::offline_validate_rejects_the_terminal_node_failure")
             .arg("--nocapture")
             .env(CHILD, "1")
             .status()

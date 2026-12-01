@@ -789,3 +789,30 @@ async fn config_test_named_tun_validates_offline() {
         );
     }
 }
+
+#[cfg(feature = "ss")]
+#[tokio::test]
+async fn config_test_rejects_static_bad_ss_cipher_even_when_lenient() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("bad-static-ss.yaml");
+    std::fs::write(
+        &config,
+        "strict: false\nproxies:\n  - name: ssout\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: definitely-not-a-cipher\n    password: test-secret\nrules: ['MATCH,ssout']\n",
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    assert!(
+        !output.status.success(),
+        "a terminal static leaf parse failure must fail -t: {output:?}"
+    );
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(logs.contains("ssout"), "{logs}");
+    assert!(logs.contains("cipher"), "{logs}");
+    assert!(!logs.contains("Configuration test passed"), "{logs}");
+    assert!(!logs.contains("test-secret"), "{logs}");
+}
+
