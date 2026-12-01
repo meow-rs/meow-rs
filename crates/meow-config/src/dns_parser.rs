@@ -239,8 +239,7 @@ pub async fn parse_dns(
                         if let Ok(entry) = NameServerEntry::parse(raw) {
                             if entry.proxy.is_none() {
                                 if let Some(host) = entry.url.needs_bootstrap() {
-                                    offender =
-                                        Some(("dns.nameserver-policy", host.to_string()));
+                                    offender = Some(("dns.nameserver-policy", host.to_string()));
                                 }
                             }
                         }
