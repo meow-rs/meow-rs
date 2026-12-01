@@ -1547,15 +1547,37 @@ impl DnsClient {
         &self,
         proxy: &DnsProxy,
     ) -> Result<Box<dyn meow_common::ProxyConn>, ClientError> {
-        use meow_common::{ConnType, Metadata, Network};
+        let network = self.proxy_dial_network();
+        self.proxy_dial_as(proxy, network).await
+    }
+
+    /// The `NETWORK` the rule engine should see for this upstream's own
+    /// transport: a UDP nameserver reads as UDP even when the adapter only
+    /// offers a TCP tunnel — the same split mihomo's
+    /// `DNSDialer.DialContext(ctx, network, addr)` makes.
+    fn proxy_dial_network(&self) -> meow_common::Network {
+        match &self.transport {
+            Transport::Udp { .. } => meow_common::Network::Udp,
+            #[cfg(feature = "quic-dns")]
+            Transport::Doq { .. } => meow_common::Network::Udp,
+            _ => meow_common::Network::Tcp,
+        }
+    }
+
+    /// [`Self::proxy_dial`] with the advertised `NETWORK` chosen by the
+    /// caller: the truncated-UDP TCP retry dials as TCP because that is the
+    /// transport the exchange actually uses — mihomo redials with
+    /// `network = "tcp"` so the TCP rule chain, not the UDP one, picks the
+    /// adapter.
+    async fn proxy_dial_as(
+        &self,
+        proxy: &DnsProxy,
+        network: meow_common::Network,
+    ) -> Result<Box<dyn meow_common::ProxyConn>, ClientError> {
+        use meow_common::{ConnType, Metadata};
         let (host, dst_ip, dst_port) = match &self.proxy_target {
             Some((host, port)) => (smol_str::SmolStr::from(host.as_ref()), None, *port),
             None => {
-                // Same canonicalisation as `tcp_exchange_pooled` /
-                // `dial_tls_inner`: a v4-mapped upstream is advertised
-                // to the adapter as plain IPv4 — an adapter that dials
-                // `dst_ip` verbatim (DirectAdapter) hits the mapped-form
-                // connect() failure this PR fixes.
                 let addr = meow_common::canonical_socket_addr(self.transport.dial_addr());
                 (
                     smol_str::SmolStr::from(addr.ip().to_string()),
@@ -1563,17 +1585,6 @@ impl DnsClient {
                     addr.port(),
                 )
             }
-        };
-        // The rule engine matches `NETWORK` against the *upstream transport*,
-        // not the framing this client ends up using: a UDP nameserver must
-        // read as UDP even when the adapter only offers a TCP tunnel — the
-        // same split mihomo's `DNSDialer.DialContext(ctx, network, addr)`
-        // makes.
-        let network = match &self.transport {
-            Transport::Udp { .. } => Network::Udp,
-            #[cfg(feature = "quic-dns")]
-            Transport::Doq { .. } => Network::Udp,
-            _ => Network::Tcp,
         };
         let metadata = Metadata {
             network,
@@ -2097,12 +2108,17 @@ impl DnsClient {
     ) -> Result<Message, ClientError> {
         if let Some(proxy) = self.proxy.as_ref() {
             if let Transport::Udp { addr } = &self.transport {
-                // A hostname upstream takes the same UDP-associate path: the
-                // adapter carries the name as its write target, exactly like a
-                // proxied TCP connect does. Falling back to TCP framing would
-                // silently change the query's transport — and its `NETWORK`
-                // rule outcome.
-                if proxy.support_udp() {
+                // The UDP-associate path is only safe for a hostname upstream
+                // when no bare domain target can reach the adapter. The
+                // respect-rules sentinel qualifies because its dialer resolves
+                // the name before the rule scan, so adapters always see a
+                // pinned address. An explicitly tagged upstream carries the
+                // domain as its write target, which adapters without a domain
+                // UDP form (TrustTunnel, VLESS-mux, WireGuard) reject — those
+                // entries used TCP framing before, and keep it here.
+                let domain_safe =
+                    self.proxy_target.is_none() || proxy.name() == crate::RESPECT_RULES_PROXY;
+                if proxy.support_udp() && domain_safe {
                     return proxy_udp_exchange(self, proxy, *addr, wire, expected).await;
                 }
             }
@@ -2371,9 +2387,14 @@ async fn proxy_udp_exchange(
     if written != wire.len() {
         return Err(ClientError::Protocol("short DNS datagram write"));
     }
-    // The full DNS wire limit, bounded per query. A shorter receive buffer
-    // could silently truncate a datagram before its DNS TC flag is examined.
-    let mut buf = vec![0u8; 65535];
+    // mihomo's UDP exchange buffer (`UDPSize: 4096` in dns/client.go), and
+    // the size the direct path below uses too: a conformant upstream caps
+    // its UDP answer at the query's advertised EDNS size — 512 octets when,
+    // as here, the query carries no EDNS at all — so 4096 already holds any
+    // legitimate reply, and a larger one would arrive truncated with its
+    // header (and TC flag) intact either way. Sizing per exchange matters:
+    // this allocation is made for every single query.
+    let mut buf = vec![0u8; 4096];
     loop {
         let (n, peer) = packet
             .0
@@ -2401,8 +2422,16 @@ async fn proxy_udp_exchange(
         if response.metadata.truncation {
             // Release the UDP association before the explicit DNS TCP retry,
             // through the same proxy and under the query's original deadline.
+            // The retry is a real TCP exchange, so its dial advertises
+            // `Network::Tcp` — mihomo redials truncated UDP answers with
+            // `network = "tcp"` (dns/client.go), and the TCP rule chain is
+            // what must pick this adapter.
             drop(packet);
-            let response = client.proxy_tcp_exchange(proxy, wire).await?;
+            let mut stream = client
+                .proxy_dial_as(proxy, meow_common::Network::Tcp)
+                .await?;
+            write_lp(&mut stream, wire).await?;
+            let response = read_lp(&mut stream).await?;
             return decode_validated_response(&response, expected);
         }
         return Ok(response);
