@@ -98,9 +98,9 @@ type ListenerBuildResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>
 
 fn parse_listener_cipher(cipher: &str) -> ListenerBuildResult<CipherKind> {
     cipher.parse::<CipherKind>().map_err(|_| {
-        Box::new(meow_common::MeowError::Config(format!(
-            "ss listener: unknown cipher '{cipher}'"
-        ))) as Box<dyn std::error::Error + Send + Sync>
+        Box::new(meow_common::MeowError::Config(
+            "ss listener: unknown cipher".to_string(),
+        )) as Box<dyn std::error::Error + Send + Sync>
     })
 }
 
@@ -111,8 +111,12 @@ fn build_server_config(
 ) -> ListenerBuildResult<(CipherKind, ServerConfig)> {
     let method = parse_listener_cipher(cipher)?;
     let svr_cfg = ServerConfig::new(listen_addr, password, method).map_err(|e| {
+        // The upstream error's base64 byte/offset detail is key material —
+        // the sanitized rendering keeps the field and the publishable
+        // reason only (the same hygiene the outbound adapter applies).
         Box::new(meow_common::MeowError::Config(format!(
-            "ss listener: invalid config: {e}"
+            "ss listener: invalid config: {}",
+            meow_proxy::shadowsocks_adapter::sanitize_server_config_error(&e)
         ))) as Box<dyn std::error::Error + Send + Sync>
     })?;
     Ok((method, svr_cfg))

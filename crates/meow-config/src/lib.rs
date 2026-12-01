@@ -2600,6 +2600,21 @@ struct DialerEdges {
     by_index: HashMap<usize, SmolStr>,
 }
 
+/// The name a static `proxies:` block can bind under — a string that is
+/// neither empty nor all-whitespace (interior whitespace is verbatim). Every
+/// consumer of the raw blocks must apply this one determination:
+/// [`insert_parsed_leaves`] skips anything else leniently and rejects it
+/// under strict/`-t`, so an unbindable entry never enters the registry — and
+/// therefore must not contribute a `dialer-proxy` edge at collection time
+/// nor count as landed in the declared-side mirrors, or the three readers
+/// disagree about entries the build never binds.
+fn bindable_leaf_name(block: &HashMap<String, serde_json::Value>) -> Option<&str> {
+    match block.get("name").and_then(|v| v.as_str()) {
+        Some(name) if !name.trim().is_empty() => Some(name),
+        _ => None,
+    }
+}
+
 /// Collect proxy -> dialer edges from the raw `proxies:` list, before any
 /// leaf is built.
 ///
@@ -2634,7 +2649,7 @@ fn collect_dialer_edges(
     let mut by_index: HashMap<usize, SmolStr> = HashMap::new();
     let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (index, raw_proxy) in raw_proxies.iter().enumerate().rev() {
-        let Some(name) = raw_proxy.get("name").and_then(|v| v.as_str()) else {
+        let Some(name) = bindable_leaf_name(raw_proxy) else {
             continue;
         };
         if !seen_names.insert(name) {
@@ -3202,15 +3217,83 @@ pub(crate) fn unavailable_placeholder(
 /// `None` means the block was skipped after its own warn.
 type ParsedLeaf = Option<(Arc<dyn Proxy>, bool)>;
 
-/// Reason text carried by a static-leaf placeholder. Constructor "not
-/// compiled" verdicts already identify the actionable remedy; ordinary parse
-/// failures need an explicit configuration-invalid marker so the repeated dial
-/// error does not read as a build-capability problem.
-fn static_leaf_failure_reason(error: &str) -> String {
-    if error.contains("not compiled into this build") {
-        error.to_string()
+/// Credential-shaped string values anywhere under a `proxies:` block —
+/// collected recursively so a misfiled mapping (an indentation slip or an
+/// anchor merge nesting the node's own credential fields under `smux:`)
+/// contributes its leaves too. Redaction is the backstop layer: error
+/// sources never interpolate user values, but if one ever regresses, a
+/// verbatim credential must still not reach the dial log or `-t` output.
+/// Values shorter than four characters are skipped — redacting them would
+/// mangle the message worse than the leak they could plausibly form.
+fn sensitive_values(block: &HashMap<String, serde_json::Value>) -> Vec<String> {
+    const KEYS: &[&str] = &[
+        "password",
+        "uuid",
+        "psk",
+        "private-key",
+        "public-key",
+        "key",
+        "ipsk",
+        "obfs-password",
+        "token",
+        "auth",
+        "secret",
+        "short-id",
+        "username",
+    ];
+    let mut out = Vec::new();
+    fn walk(value: &serde_json::Value, sensitive: bool, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) if sensitive && s.len() >= 4 => out.push(s.clone()),
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    let nested = sensitive || KEYS.iter().any(|key| k.eq_ignore_ascii_case(key));
+                    walk(v, nested, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, sensitive, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (key, value) in block {
+        let sensitive = KEYS.iter().any(|k| key.eq_ignore_ascii_case(k));
+        walk(value, sensitive, &mut out);
+    }
+    out
+}
+
+/// Replace every verbatim occurrence of the block's credential values in
+/// `text` — see [`sensitive_values`] for the layer this plays.
+fn redact_sensitive_values(text: &str, block: &HashMap<String, serde_json::Value>) -> String {
+    let mut out = text.to_string();
+    for secret in sensitive_values(block) {
+        if out.contains(&secret) {
+            out = out.replace(&secret, "<redacted>");
+        }
+    }
+    out
+}
+
+/// Reason text carried by a static-leaf placeholder. Build-gap verdicts
+/// (compiled-out protocol or plugin) already identify the actionable
+/// remedy; ordinary parse failures need an explicit configuration-invalid
+/// marker so the repeated dial error does not read as a build-capability
+/// problem. The class is decided structurally from the declaration —
+/// [`proxy_parser::static_failure_is_build_gap`] — never by matching the
+/// error text, which a crafted node name could otherwise forge.
+fn static_leaf_failure_reason(
+    raw_proxy: &HashMap<String, serde_json::Value>,
+    error: &str,
+) -> String {
+    let sanitized = redact_sensitive_values(error, raw_proxy);
+    if proxy_parser::static_failure_is_build_gap(raw_proxy) {
+        sanitized
     } else {
-        format!("invalid configuration: {error}")
+        format!("invalid configuration: {sanitized}")
     }
 }
 
@@ -3230,7 +3313,8 @@ fn static_leaf_terminal_error(
         None => "<missing type>",
     };
     anyhow::anyhow!(
-        "proxies[{index}] '{name}' (type '{kind}'): terminal static proxy parse failure: {error}"
+        "proxies[{index}] '{name}' (type '{kind}'): terminal static proxy parse failure: {}",
+        redact_sensitive_values(error, raw_proxy)
     )
 }
 
@@ -3367,7 +3451,7 @@ fn parse_dialered_leaf(
                     }
                 } else {
                     let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
-                    let reason = static_leaf_failure_reason(&parse_err);
+                    let reason = static_leaf_failure_reason(raw_proxy, &parse_err);
                     warn!(
                         "proxies: '{name}' failed to parse ({parse_err}); keeping the name bound \
                          to an unavailable node so no dial can fall back past it"
@@ -3418,23 +3502,20 @@ fn insert_parsed_leaves(
 ) -> Result<std::collections::HashSet<SmolStr>, anyhow::Error> {
     let mut placeholder_names = std::collections::HashSet::new();
     for (index, raw_proxy) in raw_proxies.iter().enumerate() {
-        // Only a block with a usable string name may bind. Lenient startup
-        // skips it with an indexed warning; strict and `-t` reject it because
-        // no placeholder can safely stand in for a name the routing config
-        // cannot reference. Interior whitespace is verbatim — only empty or
-        // all-whitespace names are unusable.
-        let leaf_name = match raw_proxy.get("name").and_then(|v| v.as_str()) {
-            Some(name) if !name.trim().is_empty() => name,
-            _ => {
-                let msg = format!(
-                    "proxies[{index}].name: static proxy entries require a non-empty string name"
-                );
-                if strict || crate::is_offline_validate() {
-                    return Err(anyhow::anyhow!(msg));
-                }
-                warn!("{msg}; skipping the entry");
-                continue;
+        // Only a block with a usable string name may bind — the same
+        // determination [`collect_dialer_edges`] and the declared-side
+        // mirrors apply. Lenient startup skips it with an indexed warning;
+        // strict and `-t` reject it because no placeholder can safely stand
+        // in for a name the routing config cannot reference.
+        let Some(leaf_name) = bindable_leaf_name(raw_proxy) else {
+            let msg = format!(
+                "proxies[{index}].name: static proxy entries require a non-empty string name"
+            );
+            if strict || crate::is_offline_validate() {
+                return Err(anyhow::anyhow!(msg));
             }
+            warn!("{msg}; skipping the entry");
+            continue;
         };
         let (proxy, placeholder_bound) = if let Some(dialer) = dialer_edges.get(&index) {
             match parse_dialered_leaf(
@@ -3486,7 +3567,7 @@ fn insert_parsed_leaves(
                         continue;
                     }
                     let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
-                    let reason = static_leaf_failure_reason(&e);
+                    let reason = static_leaf_failure_reason(raw_proxy, &e);
                     warn!(
                         "proxies: '{leaf_name}' failed to parse ({e}); keeping the name bound \
                          to an unavailable node so no dial can fall back past it"
@@ -3847,16 +3928,11 @@ fn build_proxy_layer(
     // group name must not collide with an existing registry entry (built-in
     // or parsed proxy) or another declared group. All six built-ins —
     // DIRECT/REJECT/REJECT-DROP plus COMPATIBLE/PASS/PASS-RULE — are
-    // already in `proxies`, so the registry check covers them.
-    let mut seen_group_names: std::collections::HashSet<&str> =
-        std::collections::HashSet::with_capacity(raw_groups.len());
+    // already in `proxies`, so the registry check covers them. The forced
+    // verbatim commit runs the same gate through
+    // [`check_declared_group_name_conflicts`].
+    ensure_group_names_unique(|name| proxies.contains_key(name), raw_groups)?;
     for group in raw_groups {
-        anyhow::ensure!(
-            !proxies.contains_key(group.name.as_str()),
-            "proxy group '{}': the duplicate name — already used by a \
-             proxy or reserved built-in",
-            group.name
-        );
         // `interval` (seconds) reaches `tokio::time::interval` in the
         // health-check supervisor — an absurd u64 overflows
         // `Instant + Duration` and, with `panic = "abort"`, kills the
@@ -3867,11 +3943,6 @@ fn build_proxy_layer(
             "proxy group '{}': interval exceeds the {}s ceiling",
             group.name,
             meow_common::MAX_DURATION_SECS
-        );
-        anyhow::ensure!(
-            seen_group_names.insert(group.name.as_str()),
-            "proxy group '{}': the duplicate name — declared more than once",
-            group.name
         );
     }
 
@@ -8382,6 +8453,92 @@ pub(crate) fn check_ntp_dialer_target(
     })
 }
 
+/// The duplicate-name gate for `proxy-groups:` — one implementation shared
+/// by the real build (exact registry occupancy) and the forced
+/// verbatim-commit mirror ([`check_declared_group_name_conflicts`],
+/// declared occupancy prediction) so the two lanes cannot drift. `occupied`
+/// answers whether a name is already taken by a built-in or a bound leaf at
+/// group-build time. `GLOBAL` is deliberately not occupied: it enters the
+/// registry only after this gate runs, and a user-declared `GLOBAL` group
+/// is the supported way to customize the auto-created one.
+fn ensure_group_names_unique(
+    occupied: impl Fn(&str) -> bool,
+    raw_groups: &[raw::RawProxyGroup],
+) -> Result<(), anyhow::Error> {
+    let mut seen_group_names: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(raw_groups.len());
+    for group in raw_groups {
+        anyhow::ensure!(
+            !occupied(group.name.as_str()),
+            "proxy group '{}': the duplicate name — already used by a \
+             proxy or reserved built-in",
+            group.name
+        );
+        anyhow::ensure!(
+            seen_group_names.insert(group.name.as_str()),
+            "proxy group '{}': the duplicate name — declared more than once",
+            group.name
+        );
+    }
+    Ok(())
+}
+
+/// The forced-verbatim-commit mirror of the build's duplicate-name gate.
+/// With no built candidate to consult, occupancy is what the lenient build
+/// would produce: the six transport built-ins plus every leaf binding that
+/// lands — placeholders included, because a failed leaf still occupies its
+/// name and collides with a same-named group exactly as in the build
+/// (codex review r1: without this check the fallback committed a document
+/// the next startup's gate rejects). The lenient mirror is exact for the
+/// documents that matter: under `strict` a failing leaf is build-fatal
+/// before groups are ever checked, so either way a document this rejects
+/// can never start up cleanly.
+///
+/// Runs the same constructor dry-runs [`declared_leaf_binding`] does —
+/// keep it off the async lane like the NTP mirror.
+pub fn check_declared_group_name_conflicts(raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
+    let raw_groups = raw.proxy_groups.as_deref().unwrap_or(&[]);
+    if raw_groups.is_empty() {
+        return Ok(());
+    }
+    // Only a leaf name a group also claims can collide, so the constructor
+    // dry-runs stay bounded to those — a large `proxies:` list with few
+    // groups does not pay a parse per leaf.
+    let group_names: std::collections::HashSet<&str> =
+        raw_groups.iter().map(|g| g.name.as_str()).collect();
+    let mut landed_leaves: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    for block in raw.proxies.as_deref().unwrap_or(&[]) {
+        let Some(n) = bindable_leaf_name(block) else {
+            continue;
+        };
+        if !group_names.contains(n) || !seen.insert(n) {
+            continue;
+        }
+        if declared_leaf_binding(n, raw).is_some() {
+            landed_leaves.insert(n);
+        }
+    }
+    // Only the leaf/builtin occupancy arm of the build's gate applies here.
+    // Group/group duplicates are deliberately excluded: issue #561 pins the
+    // forced verbatim commit of those documents — they are broken in a way
+    // the operator can see and repair, and the force contract exists for
+    // exactly that shape. A leaf/builtin collision is different in kind:
+    // the colliding leaf is often itself the validation failure that routed
+    // the PUT into this fallback, so nothing in the ceremony ever surfaced
+    // the conflict before the commit persisted a startup-fatal document.
+    for group in raw_groups {
+        anyhow::ensure!(
+            !BUILTIN_ADAPTER_NAMES.contains(&group.name.as_str())
+                && !landed_leaves.contains(group.name.as_str()),
+            "proxy group '{}': the duplicate name — already used by a \
+             proxy or reserved built-in",
+            group.name
+        );
+    }
+    Ok(())
+}
+
 /// The same `ntp.enable + dialer-proxy` gate where no built candidate
 /// exists — the forced verbatim-commit fallback (issue #974 review). The
 /// name must be one the candidate's own `proxies:`/`proxy-groups:`
@@ -8434,6 +8591,12 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
     // A block shadowing a built-in is dropped before it binds — the
     // built-in itself was already answered by the caller's arms.
     if BUILTIN_ADAPTER_NAMES.contains(&name) {
+        return None;
+    }
+    // An empty or all-whitespace name can never bind: the leaf pass skips
+    // the entry before parsing, so nothing lands under it no matter how
+    // the block would parse.
+    if name.trim().is_empty() {
         return None;
     }
     // This mirror runs the real constructors for their verdicts only —
@@ -8502,7 +8665,7 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                 }
                 if bound.is_none() {
                     let declared = proxy_parser::static_placeholder_adapter_type(block);
-                    let reason = static_leaf_failure_reason(&e.to_string());
+                    let reason = static_leaf_failure_reason(block, &e.to_string());
                     bound = Some((unavailable_placeholder(name, &reason, declared), true));
                 }
             }
@@ -8536,7 +8699,11 @@ fn declared_group_lands(name: &str, raw: &raw::RawConfig, cache_dir: Option<&Pat
     let mut landed_leaves = 0usize;
     let mut seen = std::collections::HashSet::new();
     for block in raw.proxies.as_deref().unwrap_or(&[]) {
-        let Some(n) = block.get("name").and_then(|v| v.as_str()) else {
+        // Same determination the leaf pass applies: a name that can never
+        // bind contributes no member here either — counting it would land
+        // groups the real build drops (e.g. an `include-all-proxies` group
+        // whose every leaf is unbindable expands empty and never builds).
+        let Some(n) = bindable_leaf_name(block) else {
             continue;
         };
         if !seen.insert(n) {
@@ -14385,7 +14552,15 @@ rules:
         let RebuildResult { proxies, rules, .. } =
             rebuild_from_raw(&raw).expect("lenient mode must tolerate bad entries");
         assert!(proxies.contains_key("ok"));
-        assert!(!proxies.contains_key("broken"));
+        // The unparseable `broken` leaf no longer vanishes: lenient keeps
+        // the name bound to a dead placeholder so a rule or group naming it
+        // fails the dial instead of sliding past. Bad groups and bad rules
+        // keep the old warn-and-drop contract.
+        let broken = proxies
+            .get("broken")
+            .expect("the failed static leaf must stay bound");
+        assert!(!broken.alive(), "a placeholder must never look usable");
+        assert_eq!(broken.adapter_type(), meow_common::AdapterType::Unavailable);
         assert!(proxies.contains_key("g-ok"));
         assert!(!proxies.contains_key("g-broken"));
         assert_eq!(rules.len(), 1);

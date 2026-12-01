@@ -3035,6 +3035,44 @@ async fn put_configs_strict_bad_mux_gate_force_binds_node_dead() {
     assert_eq!(badmux.adapter_type(), meow_common::AdapterType::Vless);
 }
 
+/// An unknown-type static leaf and a `select` group sharing its name can
+/// never build: the lenient rebuild binds the leaf dead and the placeholder
+/// then collides with the group at the duplicate-name gate. The forced
+/// verbatim fallback must run the same conflict check — otherwise it commits
+/// (204) a document the next startup rejects, and a following config-save
+/// persists it (codex r1). Both the plain and the forced PUT must answer
+/// 400 with the raw document and the routing snapshot untouched.
+#[tokio::test]
+async fn put_configs_force_rejects_leaf_group_name_conflict() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let yaml = "mode: rule\n\
+        proxies:\n  - {name: dup, type: not-a-real-transport, server: 127.0.0.1, port: 1}\n\
+        proxy-groups:\n  - {name: dup, type: select, proxies: [DIRECT]}\n\
+        rules: ['MATCH,DIRECT']\n";
+
+    let status = put_config_yaml(&state, yaml, false).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the plain PUT must reject the conflicting candidate"
+    );
+    let status = put_config_yaml(&state, yaml, true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the forced verbatim fallback must apply the same name-conflict gate"
+    );
+    assert!(
+        state.raw_config.read().proxies.is_none(),
+        "the rejected document must not persist"
+    );
+    assert!(
+        state.tunnel.proxy("dup").is_none(),
+        "the routing snapshot must be untouched"
+    );
+}
+
 /// Issue #974: under `force`, a `dns:` section that fails its rebuild
 /// keeps the previous resolver — but a candidate whose EFFECTIVE
 /// store-fake-ip flag (profile > dns > false) differs from the committed

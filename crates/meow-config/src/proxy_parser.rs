@@ -19,6 +19,23 @@ use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Shape-only description of a JSON value for error messages — never the
+/// content. A misfiled mapping can nest the node's credential fields
+/// wholesale (a YAML indentation slip, an anchor merge, a generator bug),
+/// and parse errors are repeated in dial logs and `-t` output, so error
+/// text may name shapes but never echo values.
+#[cfg_attr(not(feature = "mux"), allow(dead_code))]
+fn json_shape(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "a list",
+        serde_json::Value::Object(_) => "a mapping",
+    }
+}
+
 fn required_port(
     config: &HashMap<String, serde_json::Value>,
     context: &str,
@@ -655,6 +672,43 @@ pub(crate) fn node_needs_missing_plugin(config: &HashMap<String, serde_json::Val
     }
 }
 
+/// Whether a static leaf's terminal parse failure is a build-capability
+/// gap the operator cannot fix by editing the config — a compiled-out
+/// protocol or a compiled-out reserved built-in plugin — rather than a
+/// config defect. Structural, never error-text matching: the compiled-out
+/// dispatch arms and the ss plugin pre-check both fire before any field
+/// validation, so the configuration alone determines the class.
+pub(crate) fn static_failure_is_build_gap(config: &HashMap<String, serde_json::Value>) -> bool {
+    let Some(kind) = config.get("type").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let compiled_out = [
+        &["trusttunnel"][..],
+        &["ss"][..],
+        &["trojan"][..],
+        &["vless"][..],
+        &["anytls"][..],
+        &["hysteria2"][..],
+        &["vmess"][..],
+        &["snell"][..],
+        &["wireguard", "WireGuard"][..],
+    ]
+    .iter()
+    .zip([
+        cfg!(not(feature = "trusttunnel")),
+        cfg!(not(feature = "ss")),
+        cfg!(not(feature = "trojan")),
+        cfg!(not(feature = "vless")),
+        cfg!(not(feature = "anytls")),
+        cfg!(not(feature = "hysteria2")),
+        cfg!(not(feature = "vmess")),
+        cfg!(not(feature = "snell")),
+        cfg!(not(feature = "wireguard")),
+    ])
+    .any(|(spellings, out)| out && spellings.contains(&kind));
+    compiled_out || node_needs_missing_plugin(config)
+}
+
 /// The [`AdapterType`] a failed node's dead placeholder must keep, when
 /// dropping the node would silently reroute its group's traffic: trusttunnel
 /// nodes ([`node_is_trusttunnel`]) and `ss` nodes whose built-in plugin's
@@ -702,8 +756,9 @@ pub(crate) fn static_placeholder_adapter_type(
         "wireguard" | "WireGuard" => AdapterType::WireGuard,
         "rematch" => AdapterType::Rematch,
         "dns" => AdapterType::Dns,
-        // A failed direct node is not a transparent hop.
-        "direct" => AdapterType::Unavailable,
+        // Everything else — unknown types and a failed `direct` node alike —
+        // takes the neutral tag: `AdapterType::Direct` would make relay treat
+        // the dead hop as transparent and dial past it.
         _ => AdapterType::Unavailable,
     }
 }
@@ -855,6 +910,20 @@ pub fn parse_proxy_with_dialer_and_fp(
         }
         #[cfg(feature = "ss")]
         "ss" => {
+            // A reserved built-in plugin whose cargo feature is compiled out
+            // fails before any field validation: the build-gap verdict must
+            // not depend on which other fields happen to be deficient
+            // ([`static_failure_is_build_gap`] relies on this ordering).
+            // Same error text the adapter constructor would produce.
+            if let Some(plugin_name) = config.get("plugin").and_then(|v| v.as_str()) {
+                if let Some(feature) =
+                    meow_proxy::shadowsocks_adapter::missing_plugin_feature(plugin_name)
+                {
+                    return Err(format!(
+                        "plugin '{plugin_name}' is not compiled into this build; rebuild with `--features {feature}`"
+                    ));
+                }
+            }
             let server = config
                 .get("server")
                 .and_then(|v| v.as_str())
@@ -1150,7 +1219,7 @@ pub fn parse_proxy_with_dialer_and_fp(
                  — lowercase, with no surrounding whitespace"
             ))
         }
-        _ => Err(format!("unsupported proxy type: {proxy_type}")),
+        other => Err(format!("unsupported proxy type: {other}")),
     }
 }
 
@@ -1487,10 +1556,8 @@ fn parse_snell(
                          this adapter implements Snell v3 / v4 / v5 / v6 only"
                     ));
                 }
-                other => {
-                    return Err(format!(
-                        "snell[{name}]: unknown version '{other}'; valid: 3, 4, 5, 6"
-                    ));
+                _other => {
+                    return Err(format!("snell[{name}]: unknown version; valid: 3, 4, 5, 6"));
                 }
             }
         }
@@ -1527,9 +1594,9 @@ fn parse_snell(
                     _ => SnellObfs::Tls { server: host },
                 }
             }
-            other => {
+            _other => {
                 return Err(format!(
-                    "snell[{name}]: obfs-opts.mode '{other}' invalid; expected one of off, http, tls"
+                    "snell[{name}]: obfs-opts.mode invalid; expected one of off, http, tls"
                 ));
             }
         }
@@ -1788,7 +1855,7 @@ fn parse_direct(
                 SocketAddr::new(ip, 53)
             } else {
                 return Err(format!(
-                    "direct[{name}]: dns entry '{entry}' is not a valid IP or host:port"
+                    "direct[{name}]: dns entry is not a valid IP or host:port"
                 ));
             };
             servers.push(parsed);
@@ -2357,7 +2424,7 @@ fn parse_hy2_obfs(
             min_packet_size: parse_hy2_packet_size(name, config, "obfs-min-packet-size")?,
             max_packet_size: parse_hy2_packet_size(name, config, "obfs-max-packet-size")?,
         })),
-        Some(other) => Err(format!("hysteria2[{name}]: unknown obfs type: {other}")),
+        Some(_other) => Err(format!("hysteria2[{name}]: unknown obfs type")),
     }
 }
 
@@ -2374,7 +2441,7 @@ fn parse_hy2_packet_size(
         Some(value) => value
             .as_u64()
             .and_then(|size| u16::try_from(size).ok())
-            .ok_or_else(|| format!("hysteria2[{name}]: {key} must be a byte count, got {value}")),
+            .ok_or_else(|| format!("hysteria2[{name}]: {key} must be a byte count")),
     }
 }
 
@@ -2428,9 +2495,7 @@ fn parse_hy2_bandwidth(input: &str) -> std::result::Result<u64, String> {
     }
 
     let Some(caps) = RATE_RE.captures(s) else {
-        return Err(format!(
-            "invalid bandwidth '{input}', expected integer Mbps or e.g. '30 Mbps'"
-        ));
+        return Err("invalid bandwidth, expected integer Mbps or e.g. '30 Mbps'".to_string());
     };
     let value = caps[1]
         .parse::<u64>()
@@ -2524,7 +2589,7 @@ fn validate_hy2_ports(name: &str, ports: &str) -> std::result::Result<(), String
     for part in ports.split(',') {
         let part = part.trim();
         if part.is_empty() {
-            return Err(format!("hysteria2[{name}]: invalid ports '{ports}'"));
+            return Err(format!("hysteria2[{name}]: invalid ports"));
         }
         // Same bound the dial-time `HopPorts::parse` enforces — mirroring it
         // here lets `-t`/load catch specs that could never dial (issue #648).
@@ -2535,7 +2600,7 @@ fn validate_hy2_ports(name: &str, ports: &str) -> std::result::Result<(), String
                 return Err(format!("hysteria2[{name}]: port must be non-zero"));
             }
             if s > e {
-                return Err(format!("hysteria2[{name}]: invalid port range '{part}'"));
+                return Err(format!("hysteria2[{name}]: invalid port range"));
             }
             e as usize - s as usize + 1
         } else {
@@ -2547,7 +2612,7 @@ fn validate_hy2_ports(name: &str, ports: &str) -> std::result::Result<(), String
         total += span;
         if total > MAX_HOP_PORT_ENTRIES {
             return Err(format!(
-                "hysteria2[{name}]: ports '{ports}' expand beyond {MAX_HOP_PORT_ENTRIES} entries"
+                "hysteria2[{name}]: ports expand beyond {MAX_HOP_PORT_ENTRIES} entries"
             ));
         }
     }
@@ -2559,7 +2624,7 @@ fn parse_hy2_port_part(name: &str, value: &str) -> std::result::Result<u16, Stri
     value
         .trim()
         .parse::<u16>()
-        .map_err(|e| format!("hysteria2[{name}]: invalid port '{value}': {e}"))
+        .map_err(|e| format!("hysteria2[{name}]: invalid port: {e}"))
 }
 
 #[cfg(feature = "hysteria2")]
@@ -2602,7 +2667,7 @@ fn parse_hy2_u64(name: &str, field: &str, value: &str) -> std::result::Result<u6
     let n = value
         .trim()
         .parse::<u64>()
-        .map_err(|e| format!("hysteria2[{name}]: invalid {field} '{value}': {e}"))?;
+        .map_err(|e| format!("hysteria2[{name}]: invalid {field}: {e}"))?;
     // `hop-interval` feeds `Instant + Duration` at rotate time — an
     // out-of-range u64 (provider-supplied) overflows and, with
     // `panic = "abort"`, crashes the process (issue #648).
@@ -3368,7 +3433,7 @@ fn parse_vless(
                     use base64::Engine;
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(inline_config)
-                        .map_err(|e| format!("vless: ech-opts.config base64 decode: {e}"))?;
+                        .map_err(|_e| "vless: ech-opts.config must be valid base64".to_string())?;
                     tls_cfg.ech = Some(EchOpts::Config(bytes));
                 }
             }
@@ -3524,10 +3589,11 @@ fn parse_vless(
             let xhttp_cfg = parse_vless_xhttp_config(config, server, &servername, tls)?;
             chain.push(Box::new(meow_transport::xhttp::XhttpLayer::new(xhttp_cfg)));
         }
-        other => {
-            return Err(format!(
-                "vless: unsupported network '{other}'; valid values: tcp, ws, grpc, h2, httpupgrade, xhttp"
-            ));
+        _other => {
+            return Err(
+                "vless: unsupported network; valid values: tcp, ws, grpc, h2, httpupgrade, xhttp"
+                    .to_string(),
+            );
         }
     }
 
@@ -3645,7 +3711,8 @@ fn parse_mux_options_impl(
         Some(serde_json::Value::String(s)) => s.as_str(),
         Some(other) => {
             return Err(format!(
-                "{name}: mux option 'protocol' must be a string, got {other:?}"
+                "{name}: mux option 'protocol' must be a string, got {}",
+                json_shape(other)
             ));
         }
     };
@@ -3653,7 +3720,7 @@ fn parse_mux_options_impl(
         // mihomo hard-errors on unknown protocols; do the same so a typo
         // cannot silently speak the wrong wire protocol to the server.
         return Err(format!(
-            "{name}: unknown mux protocol '{protocol_str}'; valid values: smux, yamux, h2mux, muxcool"
+            "{name}: unknown mux protocol; valid values: smux, yamux, h2mux, muxcool"
         ));
     };
     // The shipped 4/4/4 defaults live on `MuxOptions::default` — the parse
@@ -3818,7 +3885,8 @@ fn mux_config_block<'a>(
     // the operator clearly tried to enable multiplexing.
     if !block.is_object() {
         return Err(format!(
-            "{name}: `smux`/`mux` must be a mapping, got {block:?}"
+            "{name}: `smux`/`mux` must be a mapping, got {}",
+            json_shape(block)
         ));
     }
     Ok(Some(block))
@@ -3843,7 +3911,8 @@ fn mux_bool_field(
         None => Ok(default),
         Some(serde_json::Value::Bool(b)) => Ok(*b),
         Some(other) => Err(format!(
-            "{name}: mux option '{key}' must be a boolean, got {other:?}"
+            "{name}: mux option '{key}' must be a boolean, got {}",
+            json_shape(other)
         )),
     }
 }
@@ -3868,7 +3937,8 @@ fn mux_usize_field(
         Some(serde_json::Value::Number(n)) if n.is_u64() => usize::try_from(n.as_u64().unwrap())
             .map_err(|_| format!("{name}: mux option '{key}' is too large")),
         Some(other) => Err(format!(
-            "{name}: mux option '{key}' must be a non-negative integer, got {other:?}"
+            "{name}: mux option '{key}' must be a non-negative integer, got {}",
+            json_shape(other)
         )),
     }
 }
@@ -3905,7 +3975,8 @@ fn parse_brutal_opts(
     }
     let Some(map) = raw.as_object() else {
         return Err(format!(
-            "{name}: mux option 'brutal-opts' expected a map, got {raw:?}"
+            "{name}: mux option 'brutal-opts' expected a map, got {}",
+            json_shape(raw)
         ));
     };
     // `enabled` weak-decodes a bool or a number — upstream's
@@ -3917,7 +3988,8 @@ fn parse_brutal_opts(
         Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
         Some(other) => {
             return Err(format!(
-                "{name}: mux option 'brutal-opts.enabled' must be a boolean or number, got {other:?}"
+                "{name}: mux option 'brutal-opts.enabled' must be a boolean or number, got {}",
+                json_shape(other)
             ));
         }
     };
@@ -3973,7 +4045,8 @@ fn brutal_weak_string(
             Ok(rendered)
         }
         other => Err(format!(
-            "{name}: mux option '{key}' must be a string or number, got {other:?}"
+            "{name}: mux option '{key}' must be a string or number, got {}",
+            json_shape(other)
         )),
     }
 }
@@ -4130,9 +4203,7 @@ fn parse_vless_xhttp_config(
         }
     }
     if !mode.eq_ignore_ascii_case("stream-one") {
-        return Err(format!(
-            "vless: unsupported xhttp mode '{mode}'; only 'stream-one' is implemented"
-        ));
+        return Err("vless: unsupported xhttp mode; only 'stream-one' is implemented".to_string());
     }
     let extra_headers: Vec<(String, String)> = match xhttp_opts
         .and_then(|o| o.get("headers"))
@@ -4162,62 +4233,61 @@ fn parse_vless_xhttp_config(
         .and_then(|o| o.get("no-grpc-header"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let x_padding_bytes =
-        if let Some(padding_val) = xhttp_opts.and_then(|o| o.get("x-padding-bytes")) {
-            if let Some(s) = padding_val.as_str() {
-                let parts: Vec<&str> = s.split('-').collect();
-                if parts.len() != 2 {
-                    return Err(format!(
-                        "vless: invalid x-padding-bytes range '{s}', expected 'min-max'"
-                    ));
-                }
-                let min = parts[0]
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|e| format!("vless: invalid min in x-padding-bytes '{s}': {e}"))?;
-                let max = parts[1]
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|e| format!("vless: invalid max in x-padding-bytes '{s}': {e}"))?;
-                if min > max {
-                    return Err(format!(
-                        "vless: x-padding-bytes min ({min}) exceeds max ({max})"
-                    ));
-                }
-                Some((min, max))
-            } else if let Some(seq) = padding_val.as_array() {
-                if seq.len() != 2 {
-                    return Err("vless: x-padding-bytes array must have 2 elements".into());
-                }
-                // `try_from`, not `as usize` — on 32-bit targets a u64 that
-                // exceeds usize::MAX would wrap under the cap check.
-                let min = usize::try_from(
-                    seq[0]
-                        .as_u64()
-                        .ok_or_else(|| "vless: invalid min in x-padding-bytes".to_string())?,
-                )
-                .map_err(|_| "vless: x-padding-bytes min out of range".to_string())?;
-                let max = usize::try_from(
-                    seq[1]
-                        .as_u64()
-                        .ok_or_else(|| "vless: invalid max in x-padding-bytes".to_string())?,
-                )
-                .map_err(|_| "vless: x-padding-bytes max out of range".to_string())?;
-                if min > max {
-                    return Err(format!(
-                        "vless: x-padding-bytes min ({min}) exceeds max ({max})"
-                    ));
-                }
-                Some((min, max))
-            } else {
-                return Err(
-                    "vless: x-padding-bytes must be a 'min-max' string or 2-element integer array"
-                        .to_string(),
-                );
+    let x_padding_bytes = if let Some(padding_val) =
+        xhttp_opts.and_then(|o| o.get("x-padding-bytes"))
+    {
+        if let Some(s) = padding_val.as_str() {
+            let parts: Vec<&str> = s.split('-').collect();
+            if parts.len() != 2 {
+                return Err("vless: invalid x-padding-bytes range, expected 'min-max'".to_string());
             }
+            let min = parts[0]
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| format!("vless: invalid min in x-padding-bytes: {e}"))?;
+            let max = parts[1]
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| format!("vless: invalid max in x-padding-bytes: {e}"))?;
+            if min > max {
+                return Err(format!(
+                    "vless: x-padding-bytes min ({min}) exceeds max ({max})"
+                ));
+            }
+            Some((min, max))
+        } else if let Some(seq) = padding_val.as_array() {
+            if seq.len() != 2 {
+                return Err("vless: x-padding-bytes array must have 2 elements".into());
+            }
+            // `try_from`, not `as usize` — on 32-bit targets a u64 that
+            // exceeds usize::MAX would wrap under the cap check.
+            let min = usize::try_from(
+                seq[0]
+                    .as_u64()
+                    .ok_or_else(|| "vless: invalid min in x-padding-bytes".to_string())?,
+            )
+            .map_err(|_| "vless: x-padding-bytes min out of range".to_string())?;
+            let max = usize::try_from(
+                seq[1]
+                    .as_u64()
+                    .ok_or_else(|| "vless: invalid max in x-padding-bytes".to_string())?,
+            )
+            .map_err(|_| "vless: x-padding-bytes max out of range".to_string())?;
+            if min > max {
+                return Err(format!(
+                    "vless: x-padding-bytes min ({min}) exceeds max ({max})"
+                ));
+            }
+            Some((min, max))
         } else {
-            Some((100, 1000))
-        };
+            return Err(
+                "vless: x-padding-bytes must be a 'min-max' string or 2-element integer array"
+                    .to_string(),
+            );
+        }
+    } else {
+        Some((100, 1000))
+    };
     // The padding becomes a `String` of `pad_len` bytes on every connect —
     // unbounded, a provider/subscription node could abort the process via a
     // remote health check or any routed dial (issue #648).
@@ -4623,7 +4693,7 @@ fn parse_vmess(
                     .into(),
             );
         }
-        other => return Err(format!("vmess: unsupported cipher '{other}'")),
+        _other => return Err("vmess: unsupported cipher".to_string()),
     };
 
     let udp = config
@@ -4709,10 +4779,8 @@ fn parse_vmess(
                 WsLayer::new(ws_cfg).map_err(|e| format!("vmess: ws layer error: {e}"))?;
             chain.push(Box::new(ws_layer));
         }
-        other => {
-            return Err(format!(
-                "vmess: unsupported network '{other}'; valid values: tcp, ws"
-            ));
+        _other => {
+            return Err("vmess: unsupported network; valid values: tcp, ws".to_string());
         }
     }
 

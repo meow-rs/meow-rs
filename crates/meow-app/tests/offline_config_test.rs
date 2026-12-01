@@ -872,3 +872,93 @@ async fn config_test_rejects_anytls_missing_pem_material() {
     assert!(!logs.contains("test-secret"), "{logs}");
     assert!(!logs.contains("Configuration test passed"), "{logs}");
 }
+
+/// `-t` shares the static-leaf diagnostic surface with the runtime
+/// placeholder path: credential material in a failing node must never
+/// reach validation output — it lands in CI logs and config-management
+/// pipelines. Matrix per codex r1: SS AEAD-2022 key material (base64
+/// decode errors carry byte/offset details — a single-byte leak in
+/// decimal form), iPSK lists, mappings misfiled under `smux`, and UUIDs.
+/// The scan hunts full values, 4-byte fragments, and the base64 artifact
+/// words through which single bytes leak.
+#[tokio::test]
+async fn config_test_never_leaks_node_credentials() {
+    const SS_KEY: &str = "q8uVZ3kcmE9xT2pwNzR1Qa!!";
+    const IPSK: &str = "c2VjcmV0LWlwc2t!";
+    const UPSK: &str = "MTIzNDU2Nzg5MDEyMzQ1Ng==";
+    const SMUX_PASSWORD: &str = "pwX7q9Zm2vK4wQ";
+    const SMUX_KEY: &str = "kR3t8Bw5yN1pLz";
+    const BAD_UUID: &str = "zz31381d-6324-4d53-ad4f-8cda48b30811";
+    const TROJAN_PASSWORD: &str = "trJ9x4Qw7vZ2mP";
+    const SECRETS: &[&str] = &[
+        SS_KEY,
+        IPSK,
+        UPSK,
+        SMUX_PASSWORD,
+        SMUX_KEY,
+        BAD_UUID,
+        TROJAN_PASSWORD,
+    ];
+
+    // `-t` exits at the first terminal failure, so each failure mode gets
+    // its own one-node document — every run scans the full output.
+    let nodes = [
+        format!(
+            "  - name: ss-key\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: 2022-blake3-aes-128-gcm\n    password: \"{SS_KEY}\"\n"
+        ),
+        format!(
+            "  - name: ss-ipsk\n    type: ss\n    server: 127.0.0.1\n    port: 8389\n    cipher: 2022-blake3-aes-128-gcm\n    password: \"{IPSK}:{UPSK}\"\n"
+        ),
+        format!(
+            "  - name: badmux\n    type: vless\n    server: vless.test\n    port: 443\n    uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n    smux:\n      enabled:\n        password: {SMUX_PASSWORD}\n        private-key: {SMUX_KEY}\n"
+        ),
+        format!("  - name: baduuid\n    type: vless\n    server: vless.test\n    port: 443\n    uuid: \"{BAD_UUID}\"\n"),
+        format!(
+            "  - name: badtrojan\n    type: trojan\n    server: trojan.test\n    port: 443\n    password: {TROJAN_PASSWORD}\n    smux: \"{TROJAN_PASSWORD}\"\n"
+        ),
+    ];
+    for node in nodes {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!("proxies:\n{node}rules:\n  - MATCH,DIRECT\n"),
+        )
+        .unwrap();
+        let output = run_offline(directory.path(), &config).await;
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "a terminal static-leaf failure must fail validation: {logs}"
+        );
+        assert!(
+            !logs.contains("Configuration test passed"),
+            "a failed validation must not print the success banner: {logs}"
+        );
+        for secret in SECRETS {
+            assert!(
+                !logs.contains(secret),
+                "the validation output leaks the full secret {secret:?}: {logs}"
+            );
+            if secret.len() > 4 {
+                for window in secret.as_bytes().windows(4) {
+                    let fragment = std::str::from_utf8(window).unwrap();
+                    assert!(
+                        !logs.contains(fragment),
+                        "the validation output leaks fragment {fragment:?} of {secret:?}: {logs}"
+                    );
+                }
+            }
+        }
+        for artifact in ["symbol", "offset", "Invalid input length"] {
+            assert!(
+                !logs.contains(artifact),
+                "the validation output carries a base64 byte/offset artifact ({artifact}): {logs}"
+            );
+        }
+    }
+}

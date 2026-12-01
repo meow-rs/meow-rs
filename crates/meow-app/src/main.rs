@@ -4051,13 +4051,13 @@ ebe3y+ZRTVQVKhyaC1jbQ5c=
         #[tokio::test]
         async fn test_mode_vless_validation_accepts_a_matching_cert_pair() {
             let config = config_from_yaml(&tls_listener_yaml(TEST_CERT, TEST_KEY)).await;
-            ensure_vless_security_valid(&config).unwrap();
+            ensure_listener_construction_valid(&config).unwrap();
         }
 
         #[tokio::test]
         async fn test_mode_vless_validation_rejects_a_mismatched_key() {
             let config = config_from_yaml(&tls_listener_yaml(TEST_CERT, MISMATCHED_KEY)).await;
-            let err = ensure_vless_security_valid(&config).unwrap_err();
+            let err = ensure_listener_construction_valid(&config).unwrap_err();
             assert!(err.to_string().contains("invalid vless security"), "{err}");
         }
 
@@ -4065,14 +4065,14 @@ ebe3y+ZRTVQVKhyaC1jbQ5c=
         async fn test_mode_vless_validation_rejects_missing_cert_files() {
             let yaml = "listeners:\n  - name: vision-in\n    type: vless\n    port: 0\n    certificate: missing-vless-cert.pem\n    private-key: missing-vless-key.pem\n    users:\n      - username: alice\n        uuid: \"71884bd4-d6a0-4e19-9895-3e1d8b469317\"\n        flow: xtls-rprx-vision\n";
             let config = config_from_yaml(yaml).await;
-            assert!(ensure_vless_security_valid(&config).is_err());
+            assert!(ensure_listener_construction_valid(&config).is_err());
         }
 
         #[tokio::test]
         async fn test_mode_vless_validation_accepts_reality_and_rejects_short_id_overflow() {
             let valid = "listeners:\n  - name: vision-in\n    type: vless\n    port: 0\n    reality-config:\n      dest: \"localhost:443\"\n      private-key: \"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo\"\n      short-id: [\"0123456789abcdef\"]\n      server-names: [\"localhost\"]\n    users:\n      - username: alice\n        uuid: \"71884bd4-d6a0-4e19-9895-3e1d8b469317\"\n        flow: xtls-rprx-vision\n";
             let config = config_from_yaml(valid).await;
-            ensure_vless_security_valid(&config).unwrap();
+            ensure_listener_construction_valid(&config).unwrap();
 
             let ids = (0..65)
                 .map(|i| format!("\"{i:015x}1\""))

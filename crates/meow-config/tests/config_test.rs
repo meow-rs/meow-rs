@@ -5572,3 +5572,183 @@ async fn failed_duplicate_never_overwrites_live_and_live_replaces_placeholder() 
         assert_eq!(proxy.alive(), live, "{yaml}");
     }
 }
+
+/// A name that can never bind (empty or all-whitespace) is skipped before
+/// parsing — so it must not contribute a `dialer-proxy` edge either. If the
+/// edge collector judged bindability differently, the dangling target of an
+/// edge owned by a node that never exists would reject the whole lenient
+/// build (codex r1: edge collection / leaf insertion disagreement).
+#[tokio::test]
+async fn unbindable_leaf_name_contributes_no_dialer_edge() {
+    let yaml = r#"
+proxies:
+  - name: "   "
+    type: direct
+    dialer-proxy: ghost
+  - name: ok
+    type: direct
+rules:
+  - MATCH,ok
+"#;
+    let config = load_config_from_str(yaml)
+        .await
+        .expect("an unbindable entry must be skipped whole — edge included");
+    assert!(config.proxies.contains_key("ok"));
+    assert!(!config.proxies.contains_key("   "));
+}
+
+/// The mirror half of the same determination: the only static leaf has a
+/// whitespace-only name, so the real build skips it, `include-all-proxies`
+/// expands empty and the group never lands — the next startup's built-map
+/// NTP gate fails. The declared-side mirror used by the forced verbatim
+/// commit must agree, or it commits a document startup rejects (codex r1:
+/// NTP prediction counted the unbindable leaf into the group).
+#[test]
+fn ntp_declared_check_ignores_unbindable_leaf_names() {
+    let yaml = "ntp:\n  enable: true\n  dialer-proxy: G\nproxies:\n  - name: \"  \"\n    type: direct\nproxy-groups:\n  - name: G\n    type: select\n    include-all-proxies: true\n";
+    let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+    let ntp = meow_config::resolve_ntp(&raw).unwrap();
+    meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
+        .expect_err("the mirror must not count a leaf the build never binds");
+    // The real build agrees: the leaf never binds, the group never lands,
+    // and the built-map NTP gate then rejects the whole document — exactly
+    // the startup failure the forced verbatim commit must not persist.
+    assert!(
+        meow_config::rebuild_from_raw(&raw).is_err(),
+        "the built-map NTP gate must reject the same document"
+    );
+    // Control: the same document with a bindable leaf name passes the mirror.
+    let yaml = yaml.replace("name: \"  \"", "name: leaf");
+    let raw = meow_config::parse_raw_yaml(&yaml).unwrap();
+    let ntp = meow_config::resolve_ntp(&raw).unwrap();
+    meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
+        .expect("a bindable leaf feeding include-all-proxies must land the group");
+}
+
+/// Credential material must never reach the placeholder's dial-error text —
+/// it is repeated in dial logs on every failed connection. Covers the codex
+/// r1 matrix: SS AEAD-2022 key material (whose base64 decode error carries
+/// byte/offset details — a single-byte leak), iPSK lists, credential-bearing
+/// mappings misfiled under `smux`, and UUIDs. The scan hunts full values,
+/// 4-byte fragments of them, and the base64 artifact words (`symbol` /
+/// `offset`) through which single bytes leak in decimal form.
+#[cfg(feature = "ss")]
+mod placeholder_credential_hygiene {
+    /// Every secret the fixtures carry. Deliberately realistic-looking so a
+    /// leak reads as a credential in a log pipeline.
+    const SS_KEY: &str = "q8uVZ3kcmE9xT2pwNzR1Qa!!";
+    // iPSK carries an invalid base64 byte (`!`); uPSK is a valid 16-byte key
+    // so decoding reaches the iPSK half of the EIH list.
+    const IPSK: &str = "c2VjcmV0LWlwc2t!";
+    const UPSK: &str = "MTIzNDU2Nzg5MDEyMzQ1Ng==";
+    // No english words or field names inside the secrets: the 4-byte fragment
+    // scan must never coincide with legitimate error text.
+    const SMUX_PASSWORD: &str = "pwX7q9Zm2vK4wQ";
+    const SMUX_KEY: &str = "kR3t8Bw5yN1pLz";
+    const VLESS_UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    const BAD_UUID: &str = "zz31381d-6324-4d53-ad4f-8cda48b30811";
+    const TROJAN_PASSWORD: &str = "trJ9x4Qw7vZ2mP";
+
+    const SECRETS: &[&str] = &[
+        SS_KEY,
+        IPSK,
+        UPSK,
+        SMUX_PASSWORD,
+        SMUX_KEY,
+        VLESS_UUID,
+        BAD_UUID,
+        TROJAN_PASSWORD,
+    ];
+
+    fn assert_no_credential_leak(text: &str) {
+        for secret in SECRETS {
+            assert!(
+                !text.contains(secret),
+                "the error leaks the full secret {secret:?}: {text}"
+            );
+            // Partial echoes leak too: hunt every 4-byte fragment — a
+            // base64 key spilling in chunks is as recoverable as the whole.
+            if secret.len() > 4 {
+                for window in secret.as_bytes().windows(4) {
+                    let fragment = std::str::from_utf8(window).unwrap();
+                    assert!(
+                        !text.contains(fragment),
+                        "the error leaks fragment {fragment:?} of {secret:?}: {text}"
+                    );
+                }
+            }
+        }
+        // The base64 decode error renders a single key byte in decimal plus
+        // its offset ("Invalid symbol 33, offset 22.") — no alphabetic
+        // fragment scan can see it, but those artifact words never appear in
+        // a sanitized message.
+        for artifact in ["symbol", "offset", "Invalid input length"] {
+            assert!(
+                !text.contains(artifact),
+                "the error carries a base64 byte/offset artifact ({artifact}): {text}"
+            );
+        }
+    }
+
+    fn yaml() -> String {
+        format!(
+            "proxies:\n\
+            \x20 - name: ss-key\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n\
+            \x20   cipher: 2022-blake3-aes-128-gcm\n    password: \"{SS_KEY}\"\n\
+            \x20 - name: ss-ipsk\n    type: ss\n    server: 127.0.0.1\n    port: 8389\n\
+            \x20   cipher: 2022-blake3-aes-128-gcm\n    password: \"{IPSK}:{UPSK}\"\n\
+            \x20 - name: badmux\n    type: vless\n    server: vless.test\n    port: 443\n\
+            \x20   uuid: {VLESS_UUID}\n\
+            \x20   smux:\n      enabled:\n        password: {SMUX_PASSWORD}\n        private-key: {SMUX_KEY}\n\
+            \x20 - name: baduuid\n    type: vless\n    server: vless.test\n    port: 443\n\
+            \x20   uuid: \"{BAD_UUID}\"\n\
+            \x20 - name: badtrojan\n    type: trojan\n    server: trojan.test\n    port: 443\n\
+            \x20   password: {TROJAN_PASSWORD}\n    smux: \"{TROJAN_PASSWORD}\"\n\
+            rules:\n  - MATCH,DIRECT\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn dial_errors_never_carry_credentials() {
+        let config = crate::load_config_from_str(&yaml())
+            .await
+            .expect("lenient load binds the failed leaves dead");
+        for name in ["ss-key", "ss-ipsk", "badmux", "baduuid", "badtrojan"] {
+            let proxy = config
+                .proxies
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} must stay bound as a placeholder"));
+            assert!(!proxy.alive(), "{name}");
+            for err in [
+                proxy
+                    .dial_tcp(&meow_common::Metadata::default())
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} TCP must fail"))
+                    .to_string(),
+                proxy
+                    .dial_udp(&meow_common::Metadata::default())
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} UDP must fail"))
+                    .to_string(),
+            ] {
+                assert!(err.contains(name), "the error must name the node: {err}");
+                assert_no_credential_leak(&err);
+            }
+        }
+    }
+
+    /// The strict-mode and `-t` surfaces consume the same diagnostic — the
+    /// config error must be just as clean there.
+    #[tokio::test]
+    async fn strict_errors_never_carry_credentials() {
+        let strict = format!("strict: true\n{}", yaml());
+        let err = crate::load_config_from_str(&strict)
+            .await
+            .err()
+            .expect("strict load must reject the defective document")
+            .to_string();
+        assert_no_credential_leak(&err);
+    }
+}

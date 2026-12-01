@@ -5859,6 +5859,15 @@ async fn put_configs(
                 );
             }
         }
+        // The leaf/group duplicate-name gate is the same hard defect the
+        // build reports: a failed static leaf still occupies its name as a
+        // placeholder, so a same-named group collides with it at startup
+        // exactly as a live leaf does. With no built candidate the mirror
+        // predicts occupancy from the candidate's own declarations — a
+        // document it rejects can never start up cleanly (codex review r1:
+        // the fallback committed it, and the next config-save persisted a
+        // startup-fatal document). Same blocking-pool discipline as the
+        // NTP mirror below: the prediction runs constructor dry-runs.
         // An unchanged `ntp:` block escapes the diff gate even when
         // the candidate deleted the dialer target itself — committing
         // it verbatim would persist a reference the next startup's
@@ -5868,11 +5877,15 @@ async fn put_configs(
         // provider mirror canonicalizes safe paths — real filesystem
         // reads — so it runs on the blocking pool, after the raw read
         // guard above has dropped.
-        if let Some(ntp) = ntp_candidate {
+        {
             let raw = raw_config.clone();
             let dir = cache_dir.clone();
             let checked = tokio::task::spawn_blocking(move || {
-                meow_config::check_ntp_dialer_target_declared(&ntp, &raw, dir.as_deref())
+                meow_config::check_declared_group_name_conflicts(&raw)?;
+                if let Some(ntp) = ntp_candidate {
+                    meow_config::check_ntp_dialer_target_declared(&ntp, &raw, dir.as_deref())?;
+                }
+                Ok::<(), anyhow::Error>(())
             })
             .await;
             match checked {
@@ -5883,7 +5896,7 @@ async fn put_configs(
                 Err(e) => {
                     return reload_rejected(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("ntp dialer check failed: {e}"),
+                        &format!("declared document checks failed: {e}"),
                     );
                 }
             }
