@@ -90,8 +90,10 @@ rules:
   `#PROXY` tag on a QUIC *hostname* is still a config error — a remote
   proxy cannot know the peer before the handshake either.
 - The decision is made per dial against the live route table, so `rules:` /
-  `proxies:` edits apply to the next query without rebuilding the resolver.
-  (`PUT /configs` still rebuilds it, like any other `#PROXY` reference.)
+  `proxies:` edits apply to the next query without rebuilding the resolver —
+  the rule-routed dialer reads the live cell rather than capturing adapter
+  snapshots, so unlike an explicit `#PROXY` tag it does not force a resolver
+  rebuild on `PUT /configs`.
 
 ## Ordered response rules
 
