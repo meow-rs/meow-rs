@@ -22,8 +22,10 @@ Patch 1 — Rewrite Cargo.toml (deps)
                                                         and its types would
                                                         not unify)
               rand_core      "0.6" + getrandom          (kept — see Patch 6)
-              x25519-dalek   workspace ("2", features static_secrets +
-                                                        reusable_secrets)
+              x25519-dalek   workspace ("3", features static_secrets +
+                                                        reusable_secrets +
+                                                        getrandom + zeroize
+                                                        — see Patch 6)
               blake2/hmac/chacha20poly1305/parking_lot/tracing/base64
                              workspace versions
               portable-atomic "1" + fallback
@@ -77,15 +79,20 @@ Patch 5 — Replace ring constant_time in rate_limiter.rs
   Change: BOTH callsites (mac1 check and mac2 check in verify_packet) ->
           crate::crypto::constant_time_eq
 
-Patch 6 — rand_core: NOT APPLIED (spec deviation, deliberate)
+Patch 6 — rand_core: PARTIALLY APPLIED (spec deviation, deliberate)
   Upstream's `use rand_core::{OsRng, RngCore}` lines are kept VERBATIM in
-  handshake.rs, rate_limiter.rs and mod.rs (tests). Do not rewrite them to
-  `rand::rngs::OsRng`/`rand::RngCore`: x25519-dalek 2.x is generic over
-  rand_core 0.6's RngCore+CryptoRng (ReusableSecret/StaticSecret::
-  random_from_rng(OsRng)), while the workspace `rand` 0.9 implements
-  rand_core 0.9 traits — the substitution does not compile. `rand_core
-  0.6.4` is already in the workspace lockfile (x25519-dalek's own dep), so
-  keeping the pin costs nothing.
+  rate_limiter.rs and mod.rs (tests). Do not rewrite them to
+  `rand::rngs::OsRng`/`rand::RngCore`: the workspace `rand` implements a
+  newer rand_core's traits — the substitution does not compile, and
+  `rand_core 0.6.4` is already in the workspace lockfile, so keeping the
+  pin costs nothing.
+  handshake.rs is the exception: upstream generated ephemeral keys with
+  `ReusableSecret::random_from_rng(OsRng)`, but x25519-dalek 3.0
+  re-pinned its RNG generics to rand_core 0.10 (RUSTSEC-2026-0620 upgrade)
+  and its getrandom-backed `random()` constructors produce the same
+  OS-CSPRNG key material with no RNG argument at all, so both call sites
+  use `x25519::ReusableSecret::random()` and the file's rand_core import
+  is gone.
 
 Patch 7 — Rewrite lib.rs
   Remove: device/ffi/jni module declarations and their feature gates.

@@ -221,7 +221,14 @@ subtle = "2"
 # All pure-Rust RustCrypto/dalek crates, gated behind `vless-encryption`.
 blake3 = "1"
 ml-kem = { version = "0.3", features = ["getrandom"] }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "reusable_secrets"] }
+# x25519-dalek 3 rides curve25519-dalek 5 (≥5.1.0, RUSTSEC-2026-0620). Its
+# `random_from_rng` constructors are generic over rand_core 0.10 traits —
+# incompatible with meow-wireguard's rand_core 0.6 pin — so the noise
+# handshake's ephemeral keygen uses the `getrandom`-backed `random()`
+# constructors instead of wiring a second rand lineage into that crate. 3.0
+# dropped the manual `Zeroize` impls — secrets are zeroized on drop, and only
+# with the `zeroize` feature (an upstream default we keep enabled).
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "reusable_secrets", "getrandom", "zeroize"] }
 ctr = "0.9"
 # Snell uses Argon2id (t=3, m=8 KiB, p=1) as its KDF; its AEAD, like
 # VMess's and VLESS encryption's, is BoringSSL's (meow-proxy `src/aead.rs`).
