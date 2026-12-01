@@ -3045,31 +3045,69 @@ async fn put_configs_strict_bad_mux_gate_force_binds_node_dead() {
 #[tokio::test]
 async fn put_configs_force_rejects_leaf_group_name_conflict() {
     let _globals_lane = process_globals_lane().await;
-    let state = test_state(test_raw_config());
-    let yaml = "mode: rule\n\
-        proxies:\n  - {name: dup, type: not-a-real-transport, server: 127.0.0.1, port: 1}\n\
-        proxy-groups:\n  - {name: dup, type: select, proxies: [DIRECT]}\n\
+    for strict in [false, true] {
+        let state = test_state(test_raw_config());
+        let yaml = format!(
+            "strict: {strict}\nmode: rule\n\
+            proxies:\n  - {{name: dup, type: not-a-real-transport, server: 127.0.0.1, port: 1}}\n\
+            proxy-groups:\n  - {{name: dup, type: select, proxies: [DIRECT]}}\n\
+            rules: ['MATCH,DIRECT']\n"
+        );
+
+        let status = put_config_yaml(&state, &yaml, false).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "strict={strict}: the plain PUT must reject the conflicting candidate"
+        );
+        let status = put_config_yaml(&state, &yaml, true).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "strict={strict}: the forced verbatim fallback must apply the same name-conflict gate"
+        );
+        assert!(
+            state.raw_config.read().proxies.is_none(),
+            "strict={strict}: the rejected document must not persist"
+        );
+        assert!(
+            state.tunnel.proxy("dup").is_none(),
+            "strict={strict}: the routing snapshot must be untouched"
+        );
+    }
+}
+
+/// A static leaf named `GLOBAL` occupies the auto-group slot. When that
+/// leaf is itself a dead placeholder, the built-map NTP gate rejects the
+/// candidate — and the forced verbatim fallback must not wave `GLOBAL`
+/// through as though the auto-group had still been created (codex r2).
+#[tokio::test]
+async fn put_configs_force_rejects_global_placeholder_ntp_target() {
+    let _globals_lane = process_globals_lane().await;
+    let live = meow_config::parse_raw_yaml(
+        "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\nrules: ['MATCH,DIRECT']\n",
+    )
+    .unwrap();
+    let state = test_state(live);
+    let yaml = "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\n\
+        proxies:\n  - {name: GLOBAL, type: not-a-real-transport, server: 127.0.0.1, port: 1}\n\
         rules: ['MATCH,DIRECT']\n";
 
     let status = put_config_yaml(&state, yaml, false).await;
     assert_eq!(
         status,
         StatusCode::BAD_REQUEST,
-        "the plain PUT must reject the conflicting candidate"
+        "the built candidate must reject a placeholder GLOBAL dialer"
     );
     let status = put_config_yaml(&state, yaml, true).await;
     assert_eq!(
         status,
         StatusCode::BAD_REQUEST,
-        "the forced verbatim fallback must apply the same name-conflict gate"
+        "the forced verbatim fallback must mirror that GLOBAL rejection"
     );
     assert!(
         state.raw_config.read().proxies.is_none(),
         "the rejected document must not persist"
-    );
-    assert!(
-        state.tunnel.proxy("dup").is_none(),
-        "the routing snapshot must be untouched"
     );
 }
 

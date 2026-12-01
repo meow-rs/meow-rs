@@ -8485,52 +8485,34 @@ fn ensure_group_names_unique(
 
 /// The forced-verbatim-commit mirror of the build's duplicate-name gate.
 /// With no built candidate to consult, occupancy is what the lenient build
-/// would produce: the six transport built-ins plus every leaf binding that
-/// lands — placeholders included, because a failed leaf still occupies its
-/// name and collides with a same-named group exactly as in the build
-/// (codex review r1: without this check the fallback committed a document
-/// the next startup's gate rejects). The lenient mirror is exact for the
-/// documents that matter: under `strict` a failing leaf is build-fatal
-/// before groups are ever checked, so either way a document this rejects
-/// can never start up cleanly.
+/// produces: the six built-ins plus every bindable static leaf declaration.
+/// Lenient leaf insertion always binds such a name — a live adapter when the
+/// constructor succeeds, an unavailable placeholder when it fails — so the
+/// mirror need not re-run constructors to answer occupancy. Built-in-shadowed
+/// leaves never bind, but their names are already occupied by the built-ins.
 ///
-/// Runs the same constructor dry-runs [`declared_leaf_binding`] does —
-/// keep it off the async lane like the NTP mirror.
+/// Group/group duplicates are deliberately excluded: issue #561 pins the
+/// forced verbatim commit of those documents. A leaf/builtin collision is
+/// different in kind: the colliding leaf is often itself the validation
+/// failure that routed the PUT into this fallback, so nothing in the ceremony
+/// ever surfaced the conflict before the commit persisted a startup-fatal
+/// document.
 pub fn check_declared_group_name_conflicts(raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let raw_groups = raw.proxy_groups.as_deref().unwrap_or(&[]);
     if raw_groups.is_empty() {
         return Ok(());
     }
-    // Only a leaf name a group also claims can collide, so the constructor
-    // dry-runs stay bounded to those — a large `proxies:` list with few
-    // groups does not pay a parse per leaf.
-    let group_names: std::collections::HashSet<&str> =
-        raw_groups.iter().map(|g| g.name.as_str()).collect();
-    let mut landed_leaves: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut seen = std::collections::HashSet::new();
-    for block in raw.proxies.as_deref().unwrap_or(&[]) {
-        let Some(n) = bindable_leaf_name(block) else {
-            continue;
-        };
-        if !group_names.contains(n) || !seen.insert(n) {
-            continue;
-        }
-        if declared_leaf_binding(n, raw).is_some() {
-            landed_leaves.insert(n);
-        }
-    }
-    // Only the leaf/builtin occupancy arm of the build's gate applies here.
-    // Group/group duplicates are deliberately excluded: issue #561 pins the
-    // forced verbatim commit of those documents — they are broken in a way
-    // the operator can see and repair, and the force contract exists for
-    // exactly that shape. A leaf/builtin collision is different in kind:
-    // the colliding leaf is often itself the validation failure that routed
-    // the PUT into this fallback, so nothing in the ceremony ever surfaced
-    // the conflict before the commit persisted a startup-fatal document.
+    let leaf_names: std::collections::HashSet<&str> = raw
+        .proxies
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(bindable_leaf_name)
+        .collect();
     for group in raw_groups {
         anyhow::ensure!(
             !BUILTIN_ADAPTER_NAMES.contains(&group.name.as_str())
-                && !landed_leaves.contains(group.name.as_str()),
+                && !leaf_names.contains(group.name.as_str()),
             "proxy group '{}': the duplicate name — already used by a \
              proxy or reserved built-in",
             group.name
@@ -8564,9 +8546,34 @@ pub fn check_ntp_dialer_target_declared(
     check_ntp_dialer_target_impl(cfg, |name| {
         // The transports the built map always carries are spelled out —
         // there is no map to consult here.
-        matches!(name, "DIRECT" | "COMPATIBLE" | "GLOBAL")
-            || declared_leaf_binding(name, raw) == Some(false)
-            || declared_group_lands(name, raw, cache_dir)
+        match name {
+            // The transports the built map always carries are spelled out —
+            // there is no map to consult here.
+            "DIRECT" | "COMPATIBLE" => true,
+            // A bindable static `GLOBAL` leaf occupies the name before the
+            // user/auto group decision. Only a live binding is a dialer; a
+            // placeholder keeps every dial failed. When no such leaf exists,
+            // a landed user group is dialable and a missing/dropped one is
+            // replaced by the auto-created GLOBAL selector, so the unoccupied
+            // spelling remains valid.
+            "GLOBAL" => {
+                let static_leaf = raw
+                    .proxies
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|block| bindable_leaf_name(block) == Some(name));
+                if static_leaf {
+                    declared_leaf_binding(name, raw) == Some(false)
+                } else {
+                    true
+                }
+            }
+            _ => {
+                declared_leaf_binding(name, raw) == Some(false)
+                    || declared_group_lands(name, raw, cache_dir)
+            }
+        }
     })
 }
 
@@ -8608,7 +8615,12 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
     #[cfg(feature = "ss")]
     let _plugin_dry_run = proxy_parser::plugin_spawn_dry_run();
     let raw_proxies = raw.proxies.as_ref()?;
-    let strict = raw.strict.unwrap_or(false);
+    // This mirror exists for the forced fallback, which is reached only
+    // after the lenient retry also failed. Model that retry even when the
+    // candidate itself says `strict: true`: a leaf strict mode would reject
+    // still occupies its name as a placeholder in the build whose failure
+    // the fallback is judging.
+    let strict = false;
     let Ok(edges) = collect_dialer_edges(raw_proxies, strict) else {
         // The whole build bails on the declared edges — no map exists
         // for the name to land in.

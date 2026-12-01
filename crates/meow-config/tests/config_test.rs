@@ -5046,6 +5046,39 @@ mod ntp_resolution {
         assert!(check("ntp:\n  enable: true\n  dialer-proxy: DIRECT\n").is_ok());
     }
 
+    /// `GLOBAL` is normally the auto-created selector, but a static leaf
+    /// can occupy that name first. The declared-side mirror must judge the
+    /// leaf binding before falling back to the auto-group rule: a dead
+    /// placeholder is not a dialer, while a live leaf binding is.
+    #[test]
+    fn ntp_declared_global_static_leaf_binding_decides() {
+        let check = |yaml: &str| {
+            let raw = meow_config::parse_raw_yaml(yaml).unwrap();
+            let ntp = meow_config::resolve_ntp(&raw).unwrap();
+            meow_config::check_ntp_dialer_target_declared(&ntp, &raw, None)
+        };
+        let prefix = "ntp:\n  enable: true\n  dialer-proxy: GLOBAL\nproxies:\n  - name: GLOBAL\n";
+        assert!(
+            check(&format!(
+                "{prefix}    type: not-a-real-transport\n    server: s\n    port: 1\n"
+            ))
+            .is_err(),
+            "a placeholder occupying GLOBAL must fail the mirror"
+        );
+        assert!(
+            check(&format!("{prefix}    type: direct\n")).is_ok(),
+            "a live static GLOBAL binding must satisfy the mirror"
+        );
+        assert!(
+            check("ntp:\n  enable: true\n  dialer-proxy: GLOBAL\n").is_ok(),
+            "an unoccupied GLOBAL still means the auto-created group"
+        );
+        assert!(
+            check("ntp:\n  enable: true\n  dialer-proxy: GLOBAL\nproxy-groups:\n  - name: GLOBAL\n    type: select\n    proxies: [DIRECT]\n").is_ok(),
+            "a user GLOBAL group keeps the existing verdict"
+        );
+    }
+
     /// The built-map side of the same gate: `proxies.contains_key` alone
     /// cannot tell an `UnavailableAdapter` placeholder — bound by the
     /// lenient build for a node it cannot construct — from a live leaf,
