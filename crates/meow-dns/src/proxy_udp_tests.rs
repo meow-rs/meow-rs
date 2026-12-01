@@ -355,12 +355,13 @@ async fn udp_proxy_hostname_uses_udp_only_for_the_respect_rules_sentinel() {
         .unwrap();
     assert_eq!(state.sent.load(Ordering::SeqCst), 0);
     assert_eq!(state.tcp.load(Ordering::SeqCst), 1);
-    let seen = state.seen.lock().unwrap();
-    assert_eq!(seen[0].network, Network::Udp);
-    assert_eq!(seen[0].host, "resolver.example");
-    assert_eq!(seen[0].dst_ip, None);
-    assert_eq!(seen[0].dst_port, 5353);
-    drop(seen);
+    {
+        let seen = state.seen.lock().unwrap();
+        assert_eq!(seen[0].network, Network::Udp);
+        assert_eq!(seen[0].host, "resolver.example");
+        assert_eq!(seen[0].dst_ip, None);
+        assert_eq!(seen[0].dst_port, 5353);
+    }
 
     // The sentinel: UDP associate with the domain write target — its
     // dialer never forwards the bare name to the adapter.

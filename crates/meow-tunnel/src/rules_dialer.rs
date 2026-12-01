@@ -650,9 +650,10 @@ mod tests {
     /// through libc.
     #[tokio::test]
     async fn direct_terminal_clears_the_host_after_bootstrap() {
+        type SeenMeta = (String, Option<std::net::IpAddr>);
         struct MetaRecording {
             health: ProxyHealth,
-            seen: Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>>,
+            seen: Arc<std::sync::Mutex<Option<SeenMeta>>>,
         }
         #[async_trait::async_trait]
         impl ProxyAdapter for MetaRecording {
@@ -697,8 +698,7 @@ mod tests {
             }
         }
 
-        let seen: Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let seen: Arc<std::sync::Mutex<Option<SeenMeta>>> = Arc::new(std::sync::Mutex::new(None));
         let mut proxies: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
         proxies.insert(
             smol_str::SmolStr::new("HIT"),
