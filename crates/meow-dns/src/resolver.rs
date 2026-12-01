@@ -388,6 +388,13 @@ impl Resolver {
     /// The global (main) upstream clients — exposed so config-layer tests
     /// can assert which adapters `#PROXY`-tagged nameserver entries
     /// captured.
+    /// Test-only swap of the main pool — sibling-module tests inject mock
+    /// upstream clients (the field itself stays private to this module).
+    #[cfg(test)]
+    pub(crate) fn replace_main_for_test(&mut self, clients: Vec<Arc<DnsClient>>) {
+        self.main = clients;
+    }
+
     pub fn main_nameservers(&self) -> &[Arc<DnsClient>] {
         &self.main
     }
