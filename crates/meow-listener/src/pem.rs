@@ -60,7 +60,7 @@ fn read_pem_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>, anyhow::
         .read_to_end(&mut buf)
         .map_err(|e| anyhow::anyhow!("{what}: cannot read PEM file: {e}"))?;
     if buf.len() as u64 > MAX_PEM_FILE_BYTES {
-        anyhow::bail!("{what}: PEM file exceeds {} bytes", MAX_PEM_FILE_BYTES);
+        anyhow::bail!("{what}: PEM file exceeds {MAX_PEM_FILE_BYTES} bytes");
     }
     Ok(buf)
 }

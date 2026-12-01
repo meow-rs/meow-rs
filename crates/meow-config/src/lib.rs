@@ -7178,10 +7178,7 @@ fn read_tls_identity_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>,
         .read_to_end(&mut buf)
         .map_err(|e| anyhow::anyhow!("{what}: cannot read PEM file: {e}"))?;
     if buf.len() as u64 > MAX_TLS_IDENTITY_FILE_BYTES {
-        anyhow::bail!(
-            "{what}: PEM file exceeds {} bytes",
-            MAX_TLS_IDENTITY_FILE_BYTES
-        );
+        anyhow::bail!("{what}: PEM file exceeds {MAX_TLS_IDENTITY_FILE_BYTES} bytes");
     }
     Ok(buf)
 }
