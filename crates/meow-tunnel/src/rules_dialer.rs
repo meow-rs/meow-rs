@@ -128,7 +128,24 @@ struct PeerPinnedPacketConn {
 #[async_trait::async_trait]
 impl ProxyPacketConn for PeerPinnedPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        self.inner.read_packet(buf).await
+        // The pinned peer is the only place a reply can legitimately come
+        // from — every write above goes there. Without this filter the
+        // conn is an unbound socket in the `DIRECT` case: any internet
+        // host can blast a spoofed datagram carrying a matching DNS ID
+        // into the exchange, where the old direct path's `connect()`ed
+        // socket filtered it in the kernel. Unspecified sources pass per
+        // the `read_packet` contract (bound transports carry no source
+        // information); canonical comparison accepts the IPv4-mapped
+        // spelling of one peer.
+        loop {
+            let (n, from) = self.inner.read_packet(buf).await?;
+            let canonical = meow_common::canonical_socket_addr(from);
+            if canonical.ip().is_unspecified()
+                || canonical == meow_common::canonical_socket_addr(self.peer)
+            {
+                return Ok((n, from));
+            }
+        }
     }
 
     async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
@@ -141,6 +158,55 @@ impl ProxyPacketConn for PeerPinnedPacketConn {
 
     fn close(&self) -> Result<()> {
         self.inner.close()
+    }
+
+    /// Writes are pinned locally, so where a datagram goes *is* local fact
+    /// for this wrapper — with one exception: an inner conn that knows
+    /// better (a direct socket `connect()`ed elsewhere under
+    /// `dns.direct-nameserver`) outranks the pin. Forwarding the pin as
+    /// `requested` keeps an unbound inner socket's canonical answer
+    /// identical to the pin itself.
+    fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
+        let _ = requested;
+        Some(
+            self.inner
+                .local_udp_destination(self.peer)
+                .unwrap_or(self.peer),
+        )
+    }
+}
+
+/// mihomo's `IsL3Protocol` for the adapter that would terminate this dial:
+/// a userspace-WireGuard or direct adapter has no use for a hostname — it
+/// can only dial an address — so the DNS dialer resolves before handing
+/// over and clears the host. Group adapters forward the question to the
+/// member they would select for this metadata (`touch = false`: a DNS
+/// housekeeping dial must not count as use); a chain is walked to its end.
+fn terminal_is_l3(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bool {
+    fn is_l3_type(adapter_type: AdapterType) -> bool {
+        matches!(
+            adapter_type,
+            AdapterType::Direct | AdapterType::Compatible | AdapterType::WireGuard
+        )
+    }
+    let mut current = Arc::clone(adapter);
+    loop {
+        if is_l3_type(current.adapter_type()) {
+            return true;
+        }
+        let Some(inner) = current.unwrap_proxy(metadata, false) else {
+            return false;
+        };
+        // `unwrap_proxy` returns the group itself when nothing is selected
+        // yet on some implementations — a self-step would spin forever.
+        if Arc::ptr_eq(&(Arc::clone(&inner) as Arc<dyn ProxyAdapter>), &current) {
+            return false;
+        }
+        let next: Arc<dyn ProxyAdapter> = inner;
+        if is_l3_type(next.adapter_type()) {
+            return true;
+        }
+        current = next;
     }
 }
 
@@ -187,7 +253,20 @@ impl ProxyAdapter for RulesDialer {
         // `target` owns the pinned route generation (see `ResolvedTarget`)
         // and stays in scope for the whole dial; `resolved` carries the
         // address the rule scan saw, so the adapter dials the same one.
-        let (target, resolved) = self.resolve(metadata).await?;
+        let (target, mut resolved) = self.resolve(metadata).await?;
+        // mihomo's `DNSDialer` clears `Host` once the TCP dial is handed to
+        // an L3/direct adapter (`IsL3Protocol` — `direct.go` returns true
+        // "to avoid loopback"): the bootstrap resolution above already
+        // produced the address, and a retained hostname would be re-resolved
+        // inside the DNS-via-proxy fence — cold-cache, that is a libc
+        // `getaddrinfo` that bypasses the protected DNS path and, on a
+        // DNS-hijacking TUN, can loop back into the tunnel. Groups forward
+        // the check to the member they select (mihomo's `Selector`/
+        // `URLTest`/`Fallback`/`LoadBalance` `IsL3Protocol`), so unwrap the
+        // same way before deciding.
+        if resolved.dst_ip.is_some() && terminal_is_l3(&target.adapter, &resolved) {
+            resolved.host = smol_str::SmolStr::default();
+        }
         target.adapter.dial_tcp(&resolved).await
     }
 
@@ -563,5 +642,154 @@ mod tests {
             panic!("a dead tunnel must not dial");
         };
         assert!(err.to_string().contains("no longer exists"), "{err}");
+    }
+
+    /// mihomo `IsL3Protocol` parity: a hostname TCP upstream terminating at
+    /// a direct adapter carries the resolved address with the host cleared —
+    /// inside the dns-via-proxy fence a retained host would be re-resolved
+    /// through libc.
+    #[tokio::test]
+    async fn direct_terminal_clears_the_host_after_bootstrap() {
+        struct MetaRecording {
+            health: ProxyHealth,
+            seen: Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>>,
+        }
+        #[async_trait::async_trait]
+        impl ProxyAdapter for MetaRecording {
+            fn name(&self) -> &str {
+                "HIT"
+            }
+            fn addr(&self) -> &str {
+                ""
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Direct
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(&self, m: &Metadata) -> Result<Box<dyn ProxyConn>> {
+                *self.seen.lock().unwrap() = Some((m.host.to_string(), m.dst_ip));
+                Err(MeowError::Proxy("recorded".into()))
+            }
+            async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+                Err(MeowError::Proxy("udp not expected".into()))
+            }
+        }
+        impl Proxy for MetaRecording {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        let seen: Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mut proxies: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            smol_str::SmolStr::new("HIT"),
+            Arc::new(MetaRecording {
+                health: ProxyHealth::new(),
+                seen: Arc::clone(&seen),
+            }) as Arc<dyn Proxy>,
+        );
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            false,
+        ));
+        let tunnel = crate::Tunnel::new(resolver);
+        tunnel.update_routing(
+            proxies,
+            rules(&["IP-CIDR,192.0.2.0/24,HIT"]),
+            Default::default(),
+            Default::default(),
+        );
+        let dialer = RulesDialer::new(
+            tunnel.weak_inner(),
+            Some(hosts_resolver(&[("dns.example.test", "192.0.2.53")])),
+        );
+        let mut meta = upstream_meta("192.0.2.53");
+        meta.host = "dns.example.test".into();
+        meta.dst_ip = None;
+        let _ = dialer.dial_tcp(&meta).await;
+        let (host, dst_ip) = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the adapter was dialed");
+        assert_eq!(dst_ip, Some("192.0.2.53".parse().unwrap()));
+        assert!(
+            host.is_empty(),
+            "the direct terminal must not re-resolve the host, got '{host}'"
+        );
+    }
+
+    /// The pinned packet conn filters replies by source: a spoofed datagram
+    /// from a foreign peer is dropped, the pinned peer's reply is accepted.
+    /// The old direct path got this filtering from the kernel on a
+    /// `connect()`ed socket; the `DIRECT` adapter's unbound socket does not.
+    #[tokio::test]
+    async fn pinned_packet_conn_drops_foreign_sources() {
+        struct SpoofPacket {
+            sent: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ProxyPacketConn for SpoofPacket {
+            async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+                let n = self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    buf[0] = b's';
+                    Ok((1, "203.0.113.9:53".parse().unwrap()))
+                } else {
+                    buf[0] = b'g';
+                    Ok((1, "192.0.2.53:5353".parse().unwrap()))
+                }
+            }
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
+                Ok(buf.len())
+            }
+            fn local_addr(&self) -> Result<SocketAddr> {
+                Ok("0.0.0.0:0".parse().unwrap())
+            }
+            fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let pinned = PeerPinnedPacketConn {
+            inner: Box::new(SpoofPacket {
+                sent: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            peer: "192.0.2.53:5353".parse().unwrap(),
+        };
+        let mut buf = [0u8; 8];
+        let (n, from) = pinned.read_packet(&mut buf).await.expect("read");
+        assert_eq!(n, 1);
+        assert_eq!(buf[0], b'g', "the spoofed datagram must be filtered out");
+        assert_eq!(from, "192.0.2.53:5353".parse::<SocketAddr>().unwrap());
+        // The wrapper reports its pinned destination as local fact — the
+        // DoQ driver depends on it to learn the pre-handshake peer.
+        assert_eq!(
+            pinned.local_udp_destination("0.0.0.0:853".parse().unwrap()),
+            Some("192.0.2.53:5353".parse().unwrap())
+        );
     }
 }
