@@ -427,8 +427,14 @@ struct ConnectedState {
     /// outcome must hand progress back to this waiter, and an incomplete
     /// one must register for both halves (see `drive_flush_from_read`).
     parked_write_waker: Option<Waker>,
-    /// Terminal write error observed while inbound plaintext was buffered.
-    /// The plaintext is delivered first; this is surfaced once it is empty.
+    /// Terminal write error latched while inbound plaintext is still
+    /// deliverable. Everything already received — the `read_buf` remainder
+    /// and complete frames tungstenite pre-read past it — is delivered in
+    /// order first; this surfaces once inbound produces no further
+    /// plaintext without blocking (frame-decoding terminal outcomes
+    /// included). Surfacing consumes it, but a persistent outbound failure
+    /// is re-observed on the next flush drive, keeping the read side
+    /// terminal instead of silently clean.
     pending_read_flush_error: Option<io::Error>,
 }
 
@@ -723,17 +729,14 @@ impl AsyncRead for WsStream {
                         return Poll::Ready(Ok(()));
                     }
 
-                    let has_buffered = state.read_pos < state.read_buf.len();
-                    if !has_buffered {
-                        if let Some(e) = state.pending_read_flush_error.take() {
-                            return Poll::Ready(Err(e));
-                        }
-                    }
-
                     // A write reported accepted may still own a partial data
                     // frame inside tungstenite. Keep driving it while plaintext
-                    // is delivered, but latch an error behind already-received
-                    // bytes instead of truncating them. A `Pending` attempt
+                    // is delivered, but latch a terminal error instead of
+                    // surfacing it yet: inbound plaintext already received is
+                    // causally independent of the outbound failure, so the
+                    // error waits behind everything the peer successfully sent —
+                    // not just the frame already drained into `read_buf`, but
+                    // frames tungstenite pre-read past it. A `Pending` attempt
                     // leaves fan-out registered in the writable slot — it must
                     // not actively wake anyone, or layering proxies turn it
                     // into a no-progress reschedule loop.
@@ -741,17 +744,13 @@ impl AsyncRead for WsStream {
                         match drive_flush_from_read(state, cx) {
                             Poll::Ready(Ok(())) | Poll::Pending => {}
                             Poll::Ready(Err(e)) => {
-                                if has_buffered {
-                                    state.pending_read_flush_error = Some(e);
-                                } else {
-                                    return Poll::Ready(Err(e));
-                                }
+                                state.pending_read_flush_error = Some(e);
                             }
                         }
                     }
 
                     // Drain leftover bytes from the previous frame.
-                    if has_buffered {
+                    if state.read_pos < state.read_buf.len() {
                         let rem = &state.read_buf[state.read_pos..];
                         let n = rem.len().min(buf.remaining());
                         buf.put_slice(&rem[..n]);
@@ -763,27 +762,35 @@ impl AsyncRead for WsStream {
                         return Poll::Ready(Ok(()));
                     }
 
-                    // Poll next WebSocket message.
+                    // Poll the next WebSocket message — even while a flush
+                    // error is latched. Unless a control-frame reply is
+                    // queued, tungstenite decodes complete frames purely from
+                    // its input buffer without touching the socket or the
+                    // write side, so the dead outbound half cannot intercept
+                    // them; a frame surfacing this way was fully received and
+                    // validated before the failure, inside its frame-integrity
+                    // boundary, and is as trustworthy as the bytes already
+                    // drained. Only a frame whose completion never arrived is
+                    // correctly lost with the connection.
                     let msg = match Pin::new(&mut state.ws).poll_next(cx) {
                         Poll::Ready(x) => x,
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            // Nothing more can be pulled without blocking.
+                            // Parking here would wait for inbound bytes a
+                            // peer with a dead write side typically never
+                            // sends — the connection is terminating, so the
+                            // latched error surfaces instead.
+                            if let Some(e) = state.pending_read_flush_error.take() {
+                                return Poll::Ready(Err(e));
+                            }
+                            return Poll::Pending;
+                        }
                     };
                     match msg {
-                        None => return Poll::Ready(Ok(())), // EOF
-                        Some(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
                         Some(Ok(Message::Binary(data))) => {
                             state.read_buf = data;
                             state.read_pos = 0;
                             // loop to drain
-                        }
-                        Some(Ok(Message::Close(_))) => {
-                            return Poll::Ready(Ok(())); // EOF
-                        }
-                        Some(Ok(Message::Text(_))) => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "ws: unexpected text frame",
-                            )));
                         }
                         Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
                             // Tungstenite queues the matching pong and flushes
@@ -791,6 +798,30 @@ impl AsyncRead for WsStream {
                             // backpressure. A manual pong replaces that reply
                             // and can leave it buffered on a read-only tunnel.
                             // Control frames carry no byte-stream payload.
+                        }
+                        terminal => {
+                            // EOF, inbound error, close, or a protocol-violating
+                            // text frame: inbound cannot produce further
+                            // plaintext. The latched write error was observed
+                            // first in causal order and surfaces first; the
+                            // inbound terminal condition remains observable
+                            // afterwards (tungstenite is fused or re-errors).
+                            if let Some(e) = state.pending_read_flush_error.take() {
+                                return Poll::Ready(Err(e));
+                            }
+                            match terminal {
+                                None | Some(Ok(Message::Close(_))) => {
+                                    return Poll::Ready(Ok(())); // EOF
+                                }
+                                Some(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
+                                Some(Ok(Message::Text(_))) => {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "ws: unexpected text frame",
+                                    )));
+                                }
+                                _ => unreachable!("binary/control frames matched above"),
+                            }
                         }
                     }
                 }
@@ -1039,6 +1070,7 @@ mod tests {
         write_budget: usize,
         error_after_inbound: bool,
         manual_error: Option<io::ErrorKind>,
+        sticky_error: Option<io::ErrorKind>,
         write_errors: usize,
     }
 
@@ -1076,6 +1108,10 @@ mod tests {
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             let mut state = self.state.lock().expect("scripted io state");
+            if let Some(kind) = state.sticky_error {
+                state.write_errors += 1;
+                return Poll::Ready(Err(io::Error::new(kind, "scripted persistent write error")));
+            }
             let error = state.manual_error.or(state
                 .error_after_inbound
                 .then_some(io::ErrorKind::BrokenPipe)
@@ -1107,15 +1143,29 @@ mod tests {
         payload: &[u8],
         error_after_inbound: bool,
     ) -> (WsStream, std::sync::Arc<std::sync::Mutex<ScriptedIoState>>) {
-        assert!(payload.len() < 126, "test frames use the short form");
-        let mut inbound = vec![0x82, payload.len() as u8];
-        inbound.extend_from_slice(payload);
+        scripted_connected_ws_frames(&[payload], error_after_inbound).await
+    }
+
+    /// One unmasked server Binary frame per payload, concatenated in order —
+    /// a single socket read can land several complete frames inside
+    /// tungstenite's input buffer at once.
+    async fn scripted_connected_ws_frames(
+        payloads: &[&[u8]],
+        error_after_inbound: bool,
+    ) -> (WsStream, std::sync::Arc<std::sync::Mutex<ScriptedIoState>>) {
+        let mut inbound = Vec::new();
+        for payload in payloads {
+            assert!(payload.len() < 126, "test frames use the short form");
+            inbound.extend_from_slice(&[0x82, payload.len() as u8]);
+            inbound.extend_from_slice(payload);
+        }
         let state = std::sync::Arc::new(std::sync::Mutex::new(ScriptedIoState {
             inbound,
             inbound_pos: 0,
             write_budget: 3,
             error_after_inbound,
             manual_error: None,
+            sticky_error: None,
             write_errors: 0,
         }));
         let inner: BoxStream = Box::new(ScriptedIo {
@@ -1250,6 +1300,124 @@ mod tests {
             1,
             "same-poll deferral must observe the write error once"
         );
+    }
+
+    /// Two complete Binary frames land inside tungstenite's input buffer in
+    /// a single socket read. A persistent outbound error observed after the
+    /// first frame drains must not truncate the second: inbound plaintext
+    /// already received and validated is causally independent of the
+    /// outbound failure, so both frames are delivered in order and the
+    /// error surfaces only once no further inbound plaintext is available
+    /// without blocking.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_error_waits_for_every_preread_frame() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut stream, state) = scripted_connected_ws_frames(&[b"abc", b"def"], false).await;
+        stream
+            .write_all(&[0x42; 64])
+            .await
+            .expect("caller write is accepted before the wire tail drains");
+
+        // The first frame drains completely; both frames entered
+        // tungstenite's input buffer with the same socket read.
+        let mut first = [0u8; 3];
+        stream
+            .read_exact(&mut first)
+            .await
+            .expect("first preread frame");
+        assert_eq!(&first, b"abc");
+
+        // The outbound write side now fails on every attempt.
+        state.lock().expect("scripted io state").sticky_error = Some(io::ErrorKind::BrokenPipe);
+
+        // The second frame never touches the socket or the write side:
+        // tungstenite decodes it purely from its input buffer.
+        let mut second = [0u8; 3];
+        stream
+            .read_exact(&mut second)
+            .await
+            .expect("the second preread frame must precede the flush error");
+        assert_eq!(&second, b"def");
+
+        let mut scratch = [0u8; 1];
+        let err = stream
+            .read(&mut scratch)
+            .await
+            .expect_err("the deferred write error surfaces after both preread frames");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(scratch, [0]);
+    }
+
+    /// Combined ordering: the error is observed while the first frame is
+    /// only half drained. The latch must hold across the remainder of that
+    /// frame, across the second pre-read frame behind it, and surface only
+    /// once both are delivered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_error_latched_mid_frame_waits_for_preread_frame() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut stream, state) = scripted_connected_ws_frames(&[b"abc", b"def"], false).await;
+        stream
+            .write_all(&[0x42; 64])
+            .await
+            .expect("caller write is accepted before the wire tail drains");
+
+        let mut first = [0u8; 2];
+        stream
+            .read_exact(&mut first)
+            .await
+            .expect("first frame prefix");
+        assert_eq!(&first, b"ab");
+
+        state.lock().expect("scripted io state").sticky_error = Some(io::ErrorKind::BrokenPipe);
+
+        let mut rest = [0u8; 4];
+        stream
+            .read_exact(&mut rest)
+            .await
+            .expect("the frame suffix and the preread frame must precede the flush error");
+        assert_eq!(&rest, b"cdef");
+
+        let mut scratch = [0u8; 1];
+        let err = stream
+            .read(&mut scratch)
+            .await
+            .expect_err("the deferred write error surfaces after both frames");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// Control case: once inbound is empty, a persistent outbound error is
+    /// terminal rather than a one-shot — the read side must not fall silent
+    /// or report a clean EOF after the first surface while the failure
+    /// persists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_error_surfaces_again_while_outbound_keeps_failing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut stream, state) = scripted_connected_ws_frames(&[b"ab"], false).await;
+        stream
+            .write_all(&[0x42; 64])
+            .await
+            .expect("caller write is accepted before the wire tail drains");
+
+        let mut all = [0u8; 2];
+        stream
+            .read_exact(&mut all)
+            .await
+            .expect("consume the complete inbound frame");
+        assert_eq!(&all, b"ab");
+
+        state.lock().expect("scripted io state").sticky_error = Some(io::ErrorKind::BrokenPipe);
+
+        let mut scratch = [0u8; 1];
+        for _ in 0..2 {
+            let err = stream
+                .read(&mut scratch)
+                .await
+                .expect_err("a persistent write error keeps surfacing once inbound is empty");
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        }
     }
 
     /// A single caller write is reported accepted even when socket
