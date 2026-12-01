@@ -103,6 +103,55 @@ pub struct AnytlsListener {
     route_override: Option<meow_common::InboundRouteOverride>,
 }
 
+type AnytlsBuildResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn padding_factory_from_spec(spec: &AnytlsListenerSpec) -> AnytlsBuildResult<Arc<PaddingFactory>> {
+    // `padding-scheme: ""` is the absent form — mihomo treats an explicit
+    // empty string as "no scheme", i.e. the default factory. Non-empty
+    // values keep their bytes VERBATIM (padding-md5 is computed over them).
+    Ok(match spec.padding_scheme.as_deref() {
+        Some(scheme) if !scheme.is_empty() => {
+            Arc::new(PaddingFactory::new(scheme.as_bytes()).map_err(|e| {
+                meow_common::MeowError::Config(format!("anytls listener: padding-scheme: {e}"))
+            })?)
+        }
+        _ => PaddingFactory::default(),
+    })
+}
+
+fn acceptor_from_spec(
+    spec: &AnytlsListenerSpec,
+) -> AnytlsBuildResult<Option<boring::ssl::SslAcceptor>> {
+    match (&spec.certificate, &spec.private_key) {
+        (Some(cert), Some(key)) => {
+            let (cert_pem, key_pem) = crate::pem::load_identity_pair(cert, key, "anytls")
+                .map_err(|e| meow_common::MeowError::Config(e.to_string()))?;
+            Ok(Some(build_tls_acceptor(&cert_pem, &key_pem).map_err(
+                |e| meow_common::MeowError::Config(e.to_string()),
+            )?))
+        }
+        (None, None) if spec.allow_insecure => Ok(None),
+        _ => Err(Box::new(meow_common::MeowError::Config(
+            concat!(
+                "anytls listener: certificate + private-key must be provided together, ",
+                "or allow-insecure: true set"
+            )
+            .into(),
+        ))),
+    }
+}
+
+/// Validate the offline-checkable AnyTLS listener construction inputs with
+/// the exact loading/parsing path [`AnytlsListener::new`] uses: padding
+/// scheme construction plus PEM identity resolution, certificate/key parsing
+/// and key-pair matching. This performs bounded local file I/O for path-form
+/// PEM but binds no socket and performs no network access.
+pub fn validate_listener_spec(spec: &AnytlsListenerSpec) -> AnytlsBuildResult<()> {
+    let _ = padding_factory_from_spec(spec)?;
+    let _ = acceptor_from_spec(spec)?;
+    Ok(())
+}
+
 impl AnytlsListener {
     /// Build the listener's non-TLS state. TLS material resolves in
     /// [`Self::prepare`] so a missing/invalid PEM surfaces eagerly at
@@ -112,40 +161,13 @@ impl AnytlsListener {
         name: String,
         spec: AnytlsListenerSpec,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let padding = padding_factory_from_spec(&spec)?;
+        let acceptor = acceptor_from_spec(&spec)?.map(Arc::new);
         let users: UserMap = spec
             .users
             .into_iter()
             .map(|(name, digest)| (digest, name))
             .collect();
-        // `padding-scheme: ""` is the absent form — mihomo treats an
-        // explicit empty string as "no scheme", i.e. the default
-        // factory. Non-empty values keep their bytes VERBATIM (the
-        // padding-md5 is computed over them).
-        let padding = match spec.padding_scheme.as_deref() {
-            Some(scheme) if !scheme.is_empty() => {
-                Arc::new(PaddingFactory::new(scheme.as_bytes()).map_err(|e| {
-                    meow_common::MeowError::Config(format!("anytls listener: padding-scheme: {e}"))
-                })?)
-            }
-            _ => PaddingFactory::default(),
-        };
-        let acceptor = match (&spec.certificate, &spec.private_key) {
-            (Some(cert), Some(key)) => {
-                let (cert_pem, key_pem) = crate::pem::load_identity_pair(cert, key, "anytls")
-                    .map_err(|e| meow_common::MeowError::Config(e.to_string()))?;
-                Some(Arc::new(build_tls_acceptor(&cert_pem, &key_pem).map_err(
-                    |e| meow_common::MeowError::Config(e.to_string()),
-                )?))
-            }
-            (None, None) if spec.allow_insecure => None,
-            _ => {
-                return Err(Box::new(meow_common::MeowError::Config(
-                    "anytls listener: certificate + private-key must be provided together, \
-                     or allow-insecure: true set"
-                        .into(),
-                )));
-            }
-        };
         Ok(Self {
             tunnel,
             name,

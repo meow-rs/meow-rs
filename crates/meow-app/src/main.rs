@@ -562,8 +562,7 @@ fn run_application_inner(
             // An inbound this build did not compile would be
             // warn-skipped at startup — that must not pass a config test.
             ensure_inbounds_supported(&config)?;
-            #[cfg(feature = "listener-vless")]
-            ensure_vless_security_valid(&config)?;
+            ensure_listener_construction_valid(&config)?;
             if args.config_string.is_some() {
                 info!("Configuration test passed (--config-string)");
             } else {
@@ -856,6 +855,23 @@ fn ensure_inbounds_supported(config: &meow_config::Config) -> anyhow::Result<()>
     Ok(())
 }
 
+#[cfg(feature = "listener-anytls")]
+fn anytls_listener_spec(
+    cfg: &meow_config::AnytlsListenerConfig,
+) -> meow_listener::AnytlsListenerSpec {
+    meow_listener::AnytlsListenerSpec {
+        users: cfg
+            .users
+            .iter()
+            .map(|u| (u.name.clone(), u.password_sha256))
+            .collect(),
+        certificate: cfg.certificate.clone(),
+        private_key: cfg.private_key.clone(),
+        allow_insecure: cfg.allow_insecure,
+        padding_scheme: cfg.padding_scheme.clone(),
+    }
+}
+
 #[cfg(feature = "listener-vless")]
 fn vless_security_spec(security: &meow_config::VlessSecurity) -> meow_listener::VlessSecuritySpec {
     match security {
@@ -892,19 +908,40 @@ fn vless_security_spec(security: &meow_config::VlessSecurity) -> meow_listener::
     }
 }
 
-/// `meow -t` shares startup's eager VLESS security validation. Unlike the
-/// rest of config validation this deliberately reads referenced PEM files:
-/// a certificate pair is runtime material whose syntax and key match cannot
-/// be checked from the YAML shape alone. It still binds nothing, resolves no
-/// cover target, and makes no network connection.
-#[cfg(feature = "listener-vless")]
-fn ensure_vless_security_valid(config: &meow_config::Config) -> anyhow::Result<()> {
+/// `meow -t` shares the listener crates' offline construction checks. This
+/// deliberately reads referenced PEM files: key material whose syntax and
+/// cert/key match cannot be checked from YAML shape alone. It binds nothing,
+/// resolves no cover target, and makes no network connection.
+fn ensure_listener_construction_valid(config: &meow_config::Config) -> anyhow::Result<()> {
+    use meow_config::ListenerSpec as S;
     for nl in &config.listeners.named {
-        if let meow_config::ListenerSpec::Vless(cfg) = &nl.spec {
-            meow_listener::validate_vless_security_spec(vless_security_spec(&cfg.security))
-                .map_err(|e| {
-                    anyhow::anyhow!("listener '{}': invalid vless security: {e}", nl.name)
+        match &nl.spec {
+            S::Shadowsocks(cfg) => {
+                #[cfg(feature = "listener-shadowsocks")]
+                meow_listener::validate_listener_material(&cfg.cipher, &cfg.password).map_err(
+                    |e| anyhow::anyhow!("listener '{}': invalid shadowsocks config: {e}", nl.name),
+                )?;
+                #[cfg(not(feature = "listener-shadowsocks"))]
+                let _ = cfg;
+            }
+            S::Anytls(cfg) => {
+                #[cfg(feature = "listener-anytls")]
+                meow_listener::validate_listener_spec(&anytls_listener_spec(cfg)).map_err(|e| {
+                    anyhow::anyhow!("listener '{}': invalid anytls config: {e}", nl.name)
                 })?;
+                #[cfg(not(feature = "listener-anytls"))]
+                let _ = cfg;
+            }
+            S::Vless(cfg) => {
+                #[cfg(feature = "listener-vless")]
+                meow_listener::validate_vless_security_spec(vless_security_spec(&cfg.security))
+                    .map_err(|e| {
+                        anyhow::anyhow!("listener '{}': invalid vless security: {e}", nl.name)
+                    })?;
+                #[cfg(not(feature = "listener-vless"))]
+                let _ = cfg;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -2180,17 +2217,7 @@ async fn run(
                     // bound: a bad PEM, mixed cert/key form, or broken
                     // scheme fails the listener outright — never leaves
                     // bound sockets behind on a "skipped" entry.
-                    let spec = meow_listener::AnytlsListenerSpec {
-                        users: cfg
-                            .users
-                            .iter()
-                            .map(|u| (u.name.clone(), u.password_sha256))
-                            .collect(),
-                        certificate: cfg.certificate.clone(),
-                        private_key: cfg.private_key.clone(),
-                        allow_insecure: cfg.allow_insecure,
-                        padding_scheme: cfg.padding_scheme.clone(),
-                    };
+                    let spec = anytls_listener_spec(cfg);
                     let listener = match meow_listener::AnytlsListener::new(
                         tunnel.clone(),
                         nl.name.clone(),

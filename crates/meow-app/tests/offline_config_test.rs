@@ -816,3 +816,59 @@ async fn config_test_rejects_static_bad_ss_cipher_even_when_lenient() {
     assert!(!logs.contains("test-secret"), "{logs}");
 }
 
+#[cfg(feature = "listener-shadowsocks")]
+#[tokio::test]
+async fn config_test_rejects_ss_listener_cipher_and_key_material() {
+    for (cipher, password) in [
+        ("definitely-not-a-cipher", "test-secret"),
+        ("2022-blake3-aes-128-gcm", "not-valid-base64-key"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("bad-ss-listener.yaml");
+        std::fs::write(
+            &config,
+            format!("listeners:\n  - name: edge-ss\n    type: shadowsocks\n    listen: 127.0.0.1\n    port: 0\n    cipher: {cipher}\n    password: {password}\nrules: ['MATCH,DIRECT']\n"),
+        )
+        .unwrap();
+        let output = run_offline(directory.path(), &config).await;
+        assert!(
+            !output.status.success(),
+            "{cipher}/{password} must fail -t: {output:?}"
+        );
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(logs.contains("edge-ss"), "{logs}");
+        assert!(!logs.contains("test-secret"), "{logs}");
+        assert!(!logs.contains("not-valid-base64-key"), "{logs}");
+        assert!(!logs.contains("Configuration test passed"), "{logs}");
+    }
+}
+
+#[cfg(feature = "listener-anytls")]
+#[tokio::test]
+async fn config_test_rejects_anytls_missing_pem_material() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("bad-anytls.yaml");
+    std::fs::write(
+        &config,
+        "listeners:\n  - name: edge-anytls\n    type: anytls\n    listen: 127.0.0.1\n    port: 0\n    certificate: missing-cert.pem\n    private-key: missing-key.pem\n    users: {alice: test-secret}\nrules: ['MATCH,DIRECT']\n",
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    assert!(
+        !output.status.success(),
+        "missing AnyTLS PEM files must fail -t: {output:?}"
+    );
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(logs.contains("edge-anytls"), "{logs}");
+    assert!(logs.contains("certificate"), "{logs}");
+    assert!(!logs.contains("test-secret"), "{logs}");
+    assert!(!logs.contains("Configuration test passed"), "{logs}");
+}
