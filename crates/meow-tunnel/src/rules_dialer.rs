@@ -190,8 +190,14 @@ impl ProxyPacketConn for PeerPinnedPacketConn {
                 }
                 continue;
             }
+            // Deliver the canonical form of the same endpoint, not the raw
+            // wire spelling: v4-mapped and plain v4 are semantically one
+            // peer, but quiche opened its path with the canonical pin and
+            // discards a RecvInfo source that differs in form. No consumer
+            // depends on the wire spelling — the DNS client verifies by
+            // canonical comparison itself.
             if canonical == meow_common::canonical_socket_addr(self.peer) {
-                return Ok((n, from));
+                return Ok((n, canonical));
             }
         }
     }
@@ -227,47 +233,16 @@ impl ProxyPacketConn for PeerPinnedPacketConn {
 /// mihomo's `IsL3Protocol` for the adapter that would terminate this dial:
 /// a userspace-WireGuard or direct adapter has no use for a hostname — it
 /// can only dial an address — so the DNS dialer resolves before handing
-/// over and clears the host. Group adapters forward the question to the
+/// over and clears the host. The question is network-aware through the
+/// metadata (`ProxyAdapter::terminal_is_local_resolution`): leaf adapters
+/// answer from their type; a relay answers for its real terminal — the UDP
+/// exit an all-transparent chain collapses onto, or the TCP first hop that
+/// dials the final target verbatim when no non-transparent hop remains —
+/// neither of which any `unwrap_proxy` walk could see, because that API
+/// reports rematch leaves only. Other groups forward the question to the
 /// member they would select for this metadata (`touch = false`: a DNS
 /// housekeeping dial must not count as use); a chain is walked to its end.
-fn terminal_is_l3(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bool {
-    fn is_l3_type(adapter_type: AdapterType) -> bool {
-        matches!(
-            adapter_type,
-            AdapterType::Direct | AdapterType::Compatible | AdapterType::WireGuard
-        )
-    }
-    let mut current = Arc::clone(adapter);
-    loop {
-        if is_l3_type(current.adapter_type()) {
-            return true;
-        }
-        let Some(inner) = current.unwrap_proxy(metadata, false) else {
-            return false;
-        };
-        // `unwrap_proxy` returns the group itself when nothing is selected
-        // yet on some implementations — a self-step would spin forever.
-        if Arc::ptr_eq(&(Arc::clone(&inner) as Arc<dyn ProxyAdapter>), &current) {
-            return false;
-        }
-        let next: Arc<dyn ProxyAdapter> = inner;
-        if is_l3_type(next.adapter_type()) {
-            return true;
-        }
-        current = next;
-    }
-}
-
-/// Whether the UDP terminal for this dial locally re-resolves the hostname —
-/// the precise question the UDP host-clearing needs answered. Leaf adapters
-/// answer from their type (`ProxyAdapter::udp_terminal_is_local_resolution`):
-/// direct-class leaves and userspace WireGuard locally resolve, everything
-/// else forwards the host upstream. A relay answers for its real UDP exit —
-/// an all-transparent chain collapses onto the first direct hop, which no
-/// amount of `unwrap_proxy` walking could see (that API reports rematch
-/// leaves only). Other groups forward through the same peeked member walk as
-/// the TCP probe.
-fn udp_terminal_is_local(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bool {
+fn terminal_is_local(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bool {
     let mut current = Arc::clone(adapter);
     loop {
         if matches!(
@@ -277,11 +252,13 @@ fn udp_terminal_is_local(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -
                 | AdapterType::WireGuard
                 | AdapterType::Relay
         ) {
-            return current.udp_terminal_is_local_resolution(metadata);
+            return current.terminal_is_local_resolution(metadata);
         }
         let Some(inner) = current.unwrap_proxy(metadata, false) else {
             return false;
         };
+        // `unwrap_proxy` returns the group itself when nothing is selected
+        // yet on some implementations — a self-step would spin forever.
         if Arc::ptr_eq(&(Arc::clone(&inner) as Arc<dyn ProxyAdapter>), &current) {
             return false;
         }
@@ -346,7 +323,7 @@ impl ProxyAdapter for RulesDialer {
         // the check to the member they select (mihomo's `Selector`/
         // `URLTest`/`Fallback`/`LoadBalance` `IsL3Protocol`), so unwrap the
         // same way before deciding.
-        if resolved.dst_ip.is_some() && terminal_is_l3(&target.adapter, &resolved) {
+        if resolved.dst_ip.is_some() && terminal_is_local(&target.adapter, &resolved) {
             resolved.host = smol_str::SmolStr::default();
         }
         target.adapter.dial_tcp(&resolved).await
@@ -370,7 +347,7 @@ impl ProxyAdapter for RulesDialer {
         // whose unspecified read sources are single-target bookkeeping to
         // normalize, a cleared-host conn is wire-visible and drops them as
         // garbage.
-        let local_terminal = udp_terminal_is_local(&target.adapter, &resolved);
+        let local_terminal = terminal_is_local(&target.adapter, &resolved);
         if resolved.dst_ip.is_some() && local_terminal {
             resolved.host = smol_str::SmolStr::default();
         }
@@ -381,9 +358,12 @@ impl ProxyAdapter for RulesDialer {
         // `dns.direct-nameserver` dials an unbound socket and forwards the
         // caller's argument verbatim — `0.0.0.0:<port>` here.
         match (resolved.dst_ip, metadata.dst_ip) {
+            // The pin is canonicalized once at construction: writes,
+            // normalization, `local_udp_destination` and quiche's connected
+            // path then all agree on the one spelling of the endpoint.
             (Some(ip), None) => Ok(Box::new(PeerPinnedPacketConn {
                 inner: conn,
-                peer: SocketAddr::new(ip, resolved.dst_port),
+                peer: meow_common::canonical_socket_addr(SocketAddr::new(ip, resolved.dst_port)),
                 normalize_unspecified: !local_terminal,
             })),
             _ => Ok(conn),
@@ -1106,6 +1086,214 @@ mod tests {
         );
     }
 
+    /// One end of an in-memory pipe as a `ProxyConn` — hop 0 of a relay
+    /// chain must succeed for the chain to reach the final hop's
+    /// `connect_over`; the bytes themselves never matter to the recording.
+    struct PipeConn(tokio::io::DuplexStream);
+    impl tokio::io::AsyncRead for PipeConn {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    impl tokio::io::AsyncWrite for PipeConn {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+    impl ProxyConn for PipeConn {}
+
+    /// A TCP recording adapter with a selectable type: `dial_tcp` captures
+    /// the metadata hop 0 of a relay chain is given, `connect_over` captures
+    /// what the final hop is asked to carry — the two observations a relay
+    /// chain offers about the host-clearing decision.
+    struct TypedTcpRecording {
+        health: ProxyHealth,
+        adapter_type: AdapterType,
+        addr: &'static str,
+        dial_seen: Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>>,
+        over_seen: Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>>,
+    }
+    #[async_trait::async_trait]
+    impl ProxyAdapter for TypedTcpRecording {
+        fn name(&self) -> &str {
+            "hop"
+        }
+        fn addr(&self) -> &str {
+            self.addr
+        }
+        fn adapter_type(&self) -> AdapterType {
+            self.adapter_type
+        }
+        fn health(&self) -> &ProxyHealth {
+            &self.health
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+            Err(MeowError::Proxy("udp not expected".into()))
+        }
+        async fn dial_tcp(&self, m: &Metadata) -> Result<Box<dyn ProxyConn>> {
+            *self.dial_seen.lock().unwrap() = Some((m.host.to_string(), m.dst_ip));
+            let (a, _b) = tokio::io::duplex(64);
+            std::mem::forget(_b);
+            Ok(Box::new(PipeConn(a)))
+        }
+        async fn connect_over(
+            &self,
+            _stream: Box<dyn ProxyConn>,
+            m: &Metadata,
+        ) -> Result<Box<dyn ProxyConn>> {
+            *self.over_seen.lock().unwrap() = Some((m.host.to_string(), m.dst_ip));
+            Err(MeowError::Proxy("recorded".into()))
+        }
+    }
+    impl Proxy for TypedTcpRecording {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    /// The tunnel is returned because the dialer holds only a weak handle
+    /// to it — dropping it here would invalidate every later dial.
+    fn tcp_relay_dialer(relay: Arc<dyn Proxy>) -> (RulesDialer, Metadata, crate::Tunnel) {
+        let mut proxies: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(smol_str::SmolStr::new("HIT"), relay);
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            false,
+        ));
+        let tunnel = crate::Tunnel::new(resolver);
+        tunnel.update_routing(
+            proxies,
+            rules(&["IP-CIDR,192.0.2.0/24,HIT"]),
+            Default::default(),
+            Default::default(),
+        );
+        let dialer = RulesDialer::new(
+            tunnel.weak_inner(),
+            Some(hosts_resolver(&[("dns.example.test", "192.0.2.53")])),
+        );
+        let mut meta = upstream_meta("192.0.2.53");
+        meta.host = "dns.example.test".into();
+        meta.dst_ip = None;
+        (dialer, meta, tunnel)
+    }
+
+    /// The TCP twin of the UDP collapse: a relay whose chain is entirely
+    /// transparent hands hop 0 the final target verbatim
+    /// (`metadata_for_next_hop` falls through when no non-transparent hop
+    /// remains), and that DIRECT hop re-resolves a retained hostname through
+    /// the divergent direct-nameserver view even though `dst_ip` is present.
+    /// The probe must see the collapse — no `unwrap_proxy` walk can — so the
+    /// dialer hands down the bootstrap answer with the host cleared.
+    #[tokio::test]
+    async fn relay_of_directs_tcp_clears_the_host_after_bootstrap() {
+        type SeenMeta = (String, Option<std::net::IpAddr>);
+        let dial_seen: Arc<std::sync::Mutex<Option<SeenMeta>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let sink: Arc<std::sync::Mutex<Option<SeenMeta>>> = Arc::new(std::sync::Mutex::new(None));
+        let hop = || {
+            Arc::new(TypedTcpRecording {
+                health: ProxyHealth::new(),
+                adapter_type: AdapterType::Direct,
+                addr: "",
+                dial_seen: Arc::clone(&dial_seen),
+                over_seen: Arc::clone(&sink),
+            }) as Arc<dyn Proxy>
+        };
+        let relay =
+            Arc::new(meow_proxy::RelayGroup::new("HIT", vec![hop(), hop()])) as Arc<dyn Proxy>;
+        let (dialer, meta, _tunnel) = tcp_relay_dialer(relay);
+        let _ = dialer.dial_tcp(&meta).await;
+        let (host, dst_ip) = dial_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the relay's first hop was dialed");
+        assert_eq!(dst_ip, Some("192.0.2.53".parse().unwrap()));
+        assert!(
+            host.is_empty(),
+            "the transparent relay collapse must not re-resolve the host, got '{host}'"
+        );
+    }
+
+    /// A mixed chain keeps the host: hop 0 dials the proxy's server, and the
+    /// final hop is asked to carry the final target — the hostname IS the
+    /// on-wire target the remote server resolves, exactly as a leaf remote
+    /// terminal keeps it.
+    #[tokio::test]
+    async fn mixed_relay_tcp_retains_the_host_after_bootstrap() {
+        type SeenMeta = (String, Option<std::net::IpAddr>);
+        let sink: Arc<std::sync::Mutex<Option<SeenMeta>>> = Arc::new(std::sync::Mutex::new(None));
+        let over_seen: Arc<std::sync::Mutex<Option<SeenMeta>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let direct = Arc::new(TypedTcpRecording {
+            health: ProxyHealth::new(),
+            adapter_type: AdapterType::Direct,
+            addr: "",
+            dial_seen: Arc::clone(&sink),
+            over_seen: Arc::clone(&sink),
+        }) as Arc<dyn Proxy>;
+        let remote = Arc::new(TypedTcpRecording {
+            health: ProxyHealth::new(),
+            adapter_type: AdapterType::Vless,
+            addr: "node.test:443",
+            dial_seen: Arc::clone(&sink),
+            over_seen: Arc::clone(&over_seen),
+        }) as Arc<dyn Proxy>;
+        let relay =
+            Arc::new(meow_proxy::RelayGroup::new("HIT", vec![direct, remote])) as Arc<dyn Proxy>;
+        let (dialer, meta, _tunnel) = tcp_relay_dialer(relay);
+        let _ = dialer.dial_tcp(&meta).await;
+        let (host, dst_ip) = over_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the final hop was asked to carry the target");
+        assert_eq!(dst_ip, Some("192.0.2.53".parse().unwrap()));
+        assert_eq!(
+            host, "dns.example.test",
+            "a mixed chain forwards the host to the remote-resolution hop"
+        );
+    }
+
     /// A packet conn replaying a scripted sequence of read sources — after
     /// the script runs out the last entry repeats. The read counter is
     /// shared in behind the box, so a test can tell a normalized datagram
@@ -1208,6 +1396,38 @@ mod tests {
             2,
             "the unspecified datagram must consume an inner read — dropped, not normalized"
         );
+    }
+
+    /// A v4-mapped concrete source is the same endpoint as its plain v4
+    /// spelling — validation accepts it by canonical comparison, and what
+    /// the consumer receives must be the canonical form: quiche opened the
+    /// path with the canonical pin and discards a `RecvInfo` source that
+    /// differs in form, so passing the raw mapped spelling through would
+    /// drop every such reply at the path boundary (a bootstrap answer in
+    /// mapped form — a hosts entry or a hostile AAAA `::ffff:192.0.2.53` —
+    /// through a transport reporting `dst_ip` verbatim is the concrete
+    /// trigger).
+    #[tokio::test]
+    async fn pinned_packet_conn_delivers_mapped_sources_in_canonical_form() {
+        let pin: SocketAddr = "192.0.2.53:853".parse().unwrap();
+        let (pinned, _) = scripted_pin(
+            &[
+                "[::ffff:192.0.2.53]:853",
+                "192.0.2.53:5353",
+                "192.0.2.53:853",
+            ],
+            true,
+        );
+        let mut buf = [0u8; 8];
+        let (_, from) = pinned.read_packet(&mut buf).await.expect("read");
+        assert_eq!(
+            from, pin,
+            "the mapped spelling must be delivered canonically, not verbatim"
+        );
+        // The wrong-port entry in between drops; the second accepted read is
+        // the pin's own concrete reply.
+        let (_, from) = pinned.read_packet(&mut buf).await.expect("read");
+        assert_eq!(from, pin);
     }
 
     /// Discriminating counter-check on the retained shape: normalization
