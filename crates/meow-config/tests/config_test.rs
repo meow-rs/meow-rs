@@ -1770,8 +1770,8 @@ rules:
 
 #[tokio::test]
 async fn test_proxy_parsing_ss_with_plugin_missing_binary() {
-    // A non-existent plugin binary causes proxy creation to fail.
-    // The config loader logs a warning and skips the proxy (does not panic).
+    // A non-existent plugin binary causes proxy construction to fail.
+    // Lenient loading binds the node dead instead of rejecting the document.
     let yaml = r#"
 proxies:
   - name: "ss-missing-plugin"
@@ -1786,7 +1786,7 @@ proxies:
       host: example.com
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // The proxy is skipped because the plugin binary doesn't exist
+    // The placeholder is dead because the plugin binary doesn't exist.
     assert_dead_placeholder(
         &config,
         "ss-missing-plugin",
@@ -1810,7 +1810,8 @@ proxies:
     plugin-opts: "obfs=http;obfs-host=example.com"
 "#;
     let config = load_config_from_str(yaml).await.unwrap();
-    // Skipped because plugin binary doesn't exist, but config parsing succeeds
+    // The node stays bound dead because the plugin binary doesn't exist,
+    // but config parsing succeeds.
     assert_dead_placeholder(
         &config,
         "ss-plugin-str",
@@ -1822,18 +1823,18 @@ proxies:
 #[tokio::test]
 async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
     // Built-in simple-obfs (`plugin: obfs` / `plugin: simple-obfs`) needs no
-    // external binary, so a well-formed node must register; a node whose obfs
-    // config cannot be resolved to a valid mode must be skipped (never
-    // silently falling back to the "external plugin" path).
+    // external binary, so a well-formed node must register live; a node whose
+    // obfs config cannot be resolved to a valid mode must stay bound dead
+    // (never silently falling back to the "external plugin" path).
     //
     // Each case supplies the `plugin:`/`plugin-opts:` tail (and, where it
-    // matters, the `server:` value) plus the expected registration outcome.
+    // matters, the `server:` value) plus the expected liveness outcome.
     struct Case {
         label: &'static str,
         name: &'static str,
         server: &'static str,
         plugin_block: &'static str,
-        expect_present: bool,
+        expect_live: bool,
     }
 
     let cases = [
@@ -1842,70 +1843,70 @@ async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
             name: "ss-obfs-http",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      mode: http\n      host: bing.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "yaml map, mode=tls",
             name: "ss-obfs-tls",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      mode: tls\n      host: gateway.icloud.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "SIP003 string form `obfs=tls;obfs-host=...`",
             name: "ss-obfs-str",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts: \"obfs=tls;obfs-host=cloudflare.com\"\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "legacy `plugin: simple-obfs` alias",
             name: "ss-simple-obfs",
             server: "1.2.3.4",
             plugin_block: "    plugin: simple-obfs\n    plugin-opts:\n      mode: http\n      host: bing.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "yaml map with SIP003-native keys `obfs`/`obfs-host`",
             name: "ss-obfs-sip003-map",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      obfs: tls\n      obfs-host: gateway.icloud.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "mode parsed case-insensitively (TLS)",
             name: "ss-obfs-upper",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      mode: TLS\n      host: cloudflare.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "host omitted falls back to the ss server name",
             name: "ss-obfs-default-host",
             server: "ss.example.org",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      mode: http\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
-            label: "missing `mode` is invalid -> skipped",
+            label: "missing `mode` is invalid -> dead",
             name: "ss-obfs-bad",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      host: example.com\n",
-            expect_present: false,
+            expect_live: false,
         },
         Case {
-            label: "no plugin-opts at all -> skipped, no external fallback",
+            label: "no plugin-opts at all -> dead, no external fallback",
             name: "ss-obfs-no-opts",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n",
-            expect_present: false,
+            expect_live: false,
         },
         Case {
-            label: "unknown mode `quic` -> skipped",
+            label: "unknown mode `quic` -> dead",
             name: "ss-obfs-bad-mode",
             server: "1.2.3.4",
             plugin_block: "    plugin: obfs\n    plugin-opts:\n      mode: quic\n      host: foo\n",
-            expect_present: false,
+            expect_live: false,
         },
     ];
 
@@ -1921,7 +1922,7 @@ async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
             Some(proxy) if proxy.alive() => "live",
             Some(_) => "dead",
         };
-        let expected = if case.expect_present { "live" } else { "dead" };
+        let expected = if case.expect_live { "live" } else { "dead" };
         if state != expected {
             failures.push(format!(
                 "[{}] proxy `{}`: expected {}, got {}",
@@ -1941,15 +1942,15 @@ async fn test_proxy_parsing_ss_with_builtin_obfs_table() {
 async fn test_proxy_parsing_ss_with_gost_plugin() {
     // `gost-plugin` is an in-process built-in (issue #533): a ws transport
     // with upstream defaults host=bing.com / mux=true.  Well-formed nodes
-    // register; a node whose `plugin-opts` is missing the required
-    // `mode: websocket` is skipped (never falls back to the external
+    // register live; a node whose `plugin-opts` is missing the required
+    // `mode: websocket` stays bound dead (never falls back to the external
     // SIP003 path).  Nested `headers`/`ech-opts` maps must survive
     // `plugin-opts` serialization.
     struct Case {
         label: &'static str,
         name: &'static str,
         plugin_block: &'static str,
-        expect_present: bool,
+        expect_live: bool,
     }
 
     let cases = [
@@ -1959,43 +1960,43 @@ async fn test_proxy_parsing_ss_with_gost_plugin() {
             label: "yaml map, mode=websocket",
             name: "ss-gost-basic",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      host: cdn.example.com\n      path: /ws\n      tls: true\n      mux: false\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "nested headers map",
             name: "ss-gost-headers",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      headers:\n        CF-Token: abc\n        Host: edge.example.com\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "nested ech-opts map",
             name: "ss-gost-ech",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      tls: true\n      ech-opts:\n        enable: true\n        config: \"QUJD\"\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
             label: "SIP003 string form",
             name: "ss-gost-str",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;tls;host=cdn.example.com;mux=false\"\n",
-            expect_present: true,
+            expect_live: true,
         },
         Case {
-            label: "missing mode -> skipped",
+            label: "missing mode -> dead",
             name: "ss-gost-no-mode",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      host: example.com\n      mux: false\n",
-            expect_present: false,
+            expect_live: false,
         },
         Case {
-            label: "unsupported mode -> skipped",
+            label: "unsupported mode -> dead",
             name: "ss-gost-bad-mode",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: quic\n      mux: false\n",
-            expect_present: false,
+            expect_live: false,
         },
         Case {
-            label: "lone certificate -> skipped",
+            label: "lone certificate -> dead",
             name: "ss-gost-bad-cert",
             plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      certificate: PEM\n",
-            expect_present: false,
+            expect_live: false,
         },
     ];
 
@@ -2011,7 +2012,7 @@ async fn test_proxy_parsing_ss_with_gost_plugin() {
             Some(proxy) if proxy.alive() => "live",
             Some(_) => "dead",
         };
-        let expected = if case.expect_present { "live" } else { "dead" };
+        let expected = if case.expect_live { "live" } else { "dead" };
         if state != expected {
             failures.push(format!(
                 "[{}] proxy `{}`: expected {}, got {}",

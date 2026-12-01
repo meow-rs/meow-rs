@@ -206,11 +206,10 @@ proxies:
 "#;
     let cfg = load_config_from_str(yaml)
         .await
-        .expect("config must still load (parse_vless logs and skips bad proxy)");
-    // Top-level parse must not register the proxy with malformed ECH config —
-    // parse_vless returns Err and the loader logs+skips, leaving only the
-    // built-in proxies (DIRECT, REJECT, REJECT-DROP, COMPATIBLE, PASS,
-    // PASS-RULE).
+        .expect("config must still load (lenient mode binds the bad static leaf dead)");
+    // parse_vless returns Err for malformed ECH; lenient static-leaf
+    // handling occupies the name with a dead placeholder instead of
+    // silently dropping the node's fail-closed identity.
     let bad = cfg
         .proxies
         .get("bad-ech")
