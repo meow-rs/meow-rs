@@ -1130,8 +1130,8 @@ mod tests {
         health: ProxyHealth,
         adapter_type: AdapterType,
         addr: &'static str,
-        dial_seen: Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>>,
-        over_seen: Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>>,
+        dial_seen: SeenMetaCell,
+        over_seen: SeenMetaCell,
     }
     #[async_trait::async_trait]
     impl ProxyAdapter for TypedTcpRecording {

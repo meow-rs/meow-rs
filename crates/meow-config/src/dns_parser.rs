@@ -5114,7 +5114,7 @@ mod tests {
              proxy-server-nameserver: [223.5.5.5]\n",
         )
         .unwrap();
-        match parse_dns(
+        let result = parse_dns(
             &raw,
             None,
             None,
@@ -5123,23 +5123,20 @@ mod tests {
             &HashMap::new(),
             None,
         )
-        .await
-        {
-            Ok(_) => assert!(
-                cfg!(feature = "dns-quic"),
-                "without quic-dns the capability guard must refuse the build"
-            ),
-            Err(err) => {
-                assert!(
-                    !cfg!(feature = "dns-quic"),
-                    "with quic-dns a rule-routed hostname QUIC upstream must load: {err}"
-                );
-                let message = err.to_string();
-                assert!(
-                    message.contains("quic-dns") && !message.contains("IP-literal"),
-                    "only the capability guard may refuse a rule-routed hostname QUIC upstream: {message}"
-                );
+        .await;
+        if cfg!(feature = "dns-quic") {
+            if let Err(err) = &result {
+                panic!("with quic-dns a rule-routed hostname QUIC upstream must load: {err}");
             }
+        } else {
+            let Err(err) = result else {
+                panic!("without quic-dns the capability guard must refuse the build");
+            };
+            let message = err.to_string();
+            assert!(
+                message.contains("quic-dns") && !message.contains("IP-literal"),
+                "only the capability guard may refuse a rule-routed hostname QUIC upstream: {message}"
+            );
         }
     }
 
