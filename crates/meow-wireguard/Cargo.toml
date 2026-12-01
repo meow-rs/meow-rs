@@ -14,10 +14,11 @@ name = "meow_wireguard"
 
 [dependencies]
 # WireGuard Noise protocol crypto — ring removed, replaced by crypto.rs facade.
-# `aead` and `rand_core` keep boringtun's original pins: x25519-dalek 2 is
-# generic over rand_core 0.6 traits (workspace `rand` 0.9 is rand_core 0.9 and
-# does not satisfy them), and chacha20poly1305 0.10 already pulls aead 0.5 —
-# both resolve to versions already in the workspace lockfile.
+# `aead` and `rand_core` keep boringtun's original pins: rand_core 0.6 now
+# serves only the rate limiter's cookie-key randomness — x25519-dalek 3 key
+# generation no longer consumes it, using its own getrandom-backed `random()`
+# constructors — and chacha20poly1305 0.10 already pulls aead 0.5. Both
+# resolve to versions already in the workspace lockfile.
 aead          = "0.5"
 rand_core     = { version = "0.6", features = ["getrandom"] }
 subtle        = "2"   # ConstantTimeEq for crypto::constant_time_eq — vetted
