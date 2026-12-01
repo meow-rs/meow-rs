@@ -84,7 +84,7 @@ impl VlessConn {
     /// Like [`Self::new`], but defers the request header to the first
     /// write so a wrapping Vision layer can pad it together with the first
     /// payload (xray expects the request inside the first Vision record).
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     pub async fn new_deferred(
         stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
@@ -138,7 +138,7 @@ impl VlessConn {
     /// Deferred variant of `Self::new_mux` for Vision: the Mux request
     /// header rides inside the first Vision record together with the first
     /// Mux.Cool frame (xray expects the request inside the first record).
-    #[cfg(feature = "mux")]
+    #[cfg(all(feature = "mux", feature = "vless-vision"))]
     pub async fn new_mux_deferred(
         stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
@@ -626,19 +626,19 @@ impl ProxyPacketConn for VlessPacketConn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     use std::pin::Pin;
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     use std::task::{Context, Poll};
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     struct ChunkedStream {
         inner: tokio::io::DuplexStream,
         max_write: usize,
     }
 
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     impl AsyncRead for ChunkedStream {
         fn poll_read(
             self: Pin<&mut Self>,
@@ -649,7 +649,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     impl AsyncWrite for ChunkedStream {
         fn poll_write(
             self: Pin<&mut Self>,
@@ -740,7 +740,7 @@ mod tests {
         assert_eq!(&hdr[1..17], &TEST_UUID, "uuid must match");
     }
 
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     #[tokio::test]
     async fn deferred_header_handles_one_byte_partial_writes() {
         let (client, mut server) = duplex(1024);
@@ -770,7 +770,7 @@ mod tests {
         assert_eq!(response, [b'!']);
     }
 
-    #[cfg(any(feature = "mux", feature = "vless-vision"))]
+    #[cfg(feature = "vless-vision")]
     #[tokio::test]
     async fn deferred_header_is_flushed_before_server_first_read() {
         let (client, mut server) = duplex(1024);
