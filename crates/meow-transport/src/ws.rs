@@ -19,7 +19,8 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -366,8 +367,9 @@ struct ConnectedState {
     /// from its read path.
     flush_pending: bool,
     /// Most recent write/flush/close waiter. A read-driven flush may occupy
-    /// the transport's single writable slot, so both completion and an
-    /// incomplete read-driven attempt must hand progress back to this waiter.
+    /// the transport's single writable slot, so a terminal read-driven
+    /// outcome must hand progress back to this waiter, and an incomplete
+    /// one must register for both halves (see `drive_flush_from_read`).
     parked_write_waker: Option<Waker>,
     /// Terminal write error observed while inbound plaintext was buffered.
     /// The plaintext is delivered first; this is surfaced once it is empty.
@@ -461,9 +463,9 @@ fn begin_upgrade(state: &mut PendingState) -> UpgradeTask {
 
 // ─── Poll helpers ─────────────────────────────────────────────────────────────
 
-/// Poll the upgrade channel; on success, replace `inner` with a `Connected`
-/// state.  Returns `Poll::Pending` while the handshake is in progress, or
-/// `Poll::Ready(Err(_))` on failure.
+/// Poll the upgrade shared state; on success, replace `inner` with a
+/// `Connected` state.  Returns `Poll::Pending` while the handshake is in
+/// progress, or `Poll::Ready(Err(_))` on failure.
 ///
 /// Returns `Poll::Ready(Ok(()))` when `inner` has been replaced with
 /// `WsInner::Connected`.
@@ -498,7 +500,9 @@ fn park_write_waker(state: &mut ConnectedState, cx: &Context<'_>) {
     }
 }
 
-fn wake_parked_write_waker(state: &mut ConnectedState, cx: &Context<'_>) {
+/// Release a write-side waiter after a write-side completion. If it is the
+/// caller's own waker, the poll returning `Ready` is already the release.
+fn wake_parked_write_waker_write_side(state: &mut ConnectedState, cx: &Context<'_>) {
     if let Some(w) = state.parked_write_waker.take() {
         if !w.will_wake(cx.waker()) {
             w.wake();
@@ -506,14 +510,63 @@ fn wake_parked_write_waker(state: &mut ConnectedState, cx: &Context<'_>) {
     }
 }
 
+/// Release a write-side waiter after a read-driven terminal outcome. This is
+/// unconditional even when both halves share one task waker: a join/select
+/// future may have polled the writer earlier in the same outer poll, so the
+/// state change still needs one fresh task notification.
+fn wake_parked_write_waker_read_side(state: &mut ConnectedState) {
+    if let Some(w) = state.parked_write_waker.take() {
+        w.wake();
+    }
+}
+
+struct FanoutWake {
+    read: Waker,
+    write: Waker,
+}
+
+impl FanoutWake {
+    fn wake_pair(read: &Waker, write: &Waker) {
+        write.wake_by_ref();
+        if !write.will_wake(read) {
+            read.wake_by_ref();
+        }
+    }
+}
+
+impl Wake for FanoutWake {
+    fn wake(self: Arc<Self>) {
+        Self::wake_pair(&self.read, &self.write);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        Self::wake_pair(&self.read, &self.write);
+    }
+}
+
+/// Snapshot the reader and parked writer into one waker for the flush
+/// registration. `None` when no distinct writer can be stranded, keeping
+/// the ordinary read-only flush drive allocation-free.
+fn flush_fanout_waker(state: &ConnectedState, cx: &Context<'_>) -> Option<Waker> {
+    let write = state.parked_write_waker.as_ref()?;
+    if write.will_wake(cx.waker()) {
+        return None;
+    }
+    Some(Waker::from(Arc::new(FanoutWake {
+        read: cx.waker().clone(),
+        write: write.clone(),
+    })))
+}
+
 /// Poll the websocket sink flush while maintaining `flush_pending`.
 /// `Pending` is non-terminal for reads: they may continue consuming inbound
 /// bytes, but the flag keeps later read polls driving the queued tail.
+/// Waiter release is the caller's responsibility: read-side and write-side
+/// completions have different self-wake rules.
 fn poll_connected_flush(state: &mut ConnectedState, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     match Pin::new(&mut state.ws).poll_flush(cx) {
         Poll::Ready(Ok(())) => {
             state.flush_pending = false;
-            wake_parked_write_waker(state, cx);
             Poll::Ready(Ok(()))
         }
         Poll::Ready(Err(e)) => Poll::Ready(Err(tung_to_io(e))),
@@ -522,6 +575,49 @@ fn poll_connected_flush(state: &mut ConnectedState, cx: &mut Context<'_>) -> Pol
             Poll::Pending
         }
     }
+}
+
+/// Write-side sink flush: completion releases a parked writer under
+/// write-side self-wake rules. Errors need no handoff — the write half is
+/// single-consumer, so the erroring poll already reaches the only waiter.
+fn poll_write_side_flush(state: &mut ConnectedState, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    let r = poll_connected_flush(state, cx);
+    if matches!(r, Poll::Ready(Ok(()))) {
+        wake_parked_write_waker_write_side(state, cx);
+    }
+    r
+}
+
+/// Drive the queued data-frame tail from a read poll — the write-then-read
+/// caller's only flush driver. A parked writer changes the context used for
+/// the flush itself: the transport's writable slot is single-waker (behind
+/// tokio-tungstenite's proxy pair), so a read-driven `Pending` would
+/// otherwise strand the writer if the reader went silent. Fan-out
+/// registration makes a later writability notification reach both halves
+/// without actively waking anyone now. Actively waking on `Pending` is not
+/// a substitute: layering proxies can make two wakers for one outer task
+/// compare unequal, manufacturing a no-progress reschedule loop (the SS
+/// codec layers the same way — see `meow-proxy`'s `shadowsocks_fast`).
+/// Completion and error remain explicit handoffs because synchronous
+/// terminal outcomes need not leave any registration or later notification.
+///
+/// The substituted context is plain waker composition, not a pinning or
+/// ownership transfer: `poll_flush` only ever clones the waker it is given
+/// (into tungstenite's proxy slots and the transport's writable slot), so
+/// the fan-out context crossing the concrete `WebSocketStream<BoxStream>`
+/// boundary — and the `dyn Stream` one behind it — is as sound as the proxy
+/// wakers tokio-tungstenite already substitutes on every poll.
+fn drive_flush_from_read(state: &mut ConnectedState, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    let r = if let Some(fanout) = flush_fanout_waker(state, cx) {
+        let mut fanout_cx = Context::from_waker(&fanout);
+        poll_connected_flush(state, &mut fanout_cx)
+    } else {
+        poll_connected_flush(state, cx)
+    };
+    if matches!(r, Poll::Ready(Ok(())) | Poll::Ready(Err(_))) {
+        wake_parked_write_waker_read_side(state);
+    }
+    r
 }
 
 // ─── AsyncRead ───────────────────────────────────────────────────────────────
@@ -562,13 +658,14 @@ impl AsyncRead for WsStream {
                     // A write reported accepted may still own a partial data
                     // frame inside tungstenite. Keep driving it while plaintext
                     // is delivered, but latch an error behind already-received
-                    // bytes instead of truncating them.
+                    // bytes instead of truncating them. A `Pending` attempt
+                    // leaves fan-out registered in the writable slot — it must
+                    // not actively wake anyone, or layering proxies turn it
+                    // into a no-progress reschedule loop.
                     if state.flush_pending && state.pending_read_flush_error.is_none() {
-                        match poll_connected_flush(state, cx) {
-                            Poll::Ready(Ok(())) => {}
-                            Poll::Pending => wake_parked_write_waker(state, cx),
+                        match drive_flush_from_read(state, cx) {
+                            Poll::Ready(Ok(())) | Poll::Pending => {}
                             Poll::Ready(Err(e)) => {
-                                wake_parked_write_waker(state, cx);
                                 if has_buffered {
                                     state.pending_read_flush_error = Some(e);
                                 } else {
@@ -664,7 +761,7 @@ impl AsyncWrite for WsStream {
                     // Drain the previously accepted frame before queuing
                     // another. Sink readiness alone can accept small frames
                     // while the socket is blocked, filling the bounded buffer.
-                    match poll_connected_flush(state, cx) {
+                    match poll_write_side_flush(state, cx) {
                         Poll::Ready(Ok(())) => {}
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Pending => {
@@ -701,7 +798,7 @@ impl AsyncWrite for WsStream {
                     // poll_flush here, a lone write (SS sends one address+payload
                     // packet then awaits a read) sits in the sink forever and
                     // both sides deadlock.
-                    match poll_connected_flush(state, cx) {
+                    match poll_write_side_flush(state, cx) {
                         Poll::Ready(Ok(())) | Poll::Pending => {}
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     }
@@ -727,7 +824,7 @@ impl AsyncWrite for WsStream {
                     }
                 }
                 WsInner::Connected(state) => {
-                    let r = poll_connected_flush(state, cx);
+                    let r = poll_write_side_flush(state, cx);
                     if r.is_pending() {
                         park_write_waker(state, cx);
                     }
@@ -1133,6 +1230,224 @@ mod tests {
         peer.await.expect("peer task");
     }
 
+    /// A waker counting its own fires — stands in for a second task in the
+    /// split-across-tasks interleavings (vmess/mux layering splits the chained
+    /// stream with `tokio::io::split`).
+    struct CountWake(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountWake {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn counting_cx() -> (std::sync::Arc<CountWake>, Waker) {
+        let count = std::sync::Arc::new(CountWake(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = Waker::from(std::sync::Arc::clone(&count));
+        (count, waker)
+    }
+
+    /// Write-gated, read-idle inner for handoff tests: the write side accepts
+    /// at most `budget` bytes (test-refilled) then parks, capturing the waker
+    /// the flush attempt registered; the read side pends forever so no inbound
+    /// frame can interfere with the flush-drive assertions.
+    struct GatedIoState {
+        sink: Vec<u8>,
+        budget: usize,
+        write_waker: Option<Waker>,
+    }
+
+    struct GatedWriteIo {
+        state: std::sync::Arc<std::sync::Mutex<GatedIoState>>,
+    }
+
+    impl AsyncRead for GatedWriteIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for GatedWriteIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = self.state.lock().expect("gated io state");
+            if state.budget == 0 {
+                state.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let n = buf.len().min(state.budget);
+            state.sink.extend_from_slice(&buf[..n]);
+            state.budget -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn gated_connected_ws(
+        budget: usize,
+    ) -> (WsStream, std::sync::Arc<std::sync::Mutex<GatedIoState>>) {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(GatedIoState {
+            sink: Vec::new(),
+            budget,
+            write_waker: None,
+        }));
+        let inner: BoxStream = Box::new(GatedWriteIo {
+            state: std::sync::Arc::clone(&state),
+        });
+        let ws = WebSocketStream::from_raw_socket(
+            inner,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            Some(ws_config()),
+        )
+        .await;
+        (WsStream::connected(ws), state)
+    }
+
+    /// Split-task fan-out: a read-driven flush must not actively wake the
+    /// writer merely because it pended — with layering proxies in between,
+    /// two wakers for one outer task compare unequal and the active handoff
+    /// manufactures a no-progress reschedule loop. The waker the read poll
+    /// leaves in the inner writable slot must instead reach both halves when
+    /// the transport later fires it. Flush completion remains a terminal
+    /// handoff because a synchronous completion need not produce any later
+    /// readiness event.
+    #[tokio::test]
+    async fn read_flush_registers_fanout_and_completion_releases_writer() {
+        let (mut stream, state) = gated_connected_ws(0).await;
+        let payload = [0x42u8; 16];
+
+        let (count_a, waker_a) = counting_cx();
+        let mut cx_a = Context::from_waker(&waker_a);
+        let (count_b, waker_b) = counting_cx();
+        let mut cx_b = Context::from_waker(&waker_b);
+
+        // Task A: the write is reported accepted while the wire is stalled,
+        // leaving the frame tail inside tungstenite.
+        let written = Pin::new(&mut stream).poll_write(&mut cx_a, &payload);
+        assert!(matches!(written, Poll::Ready(Ok(16))), "{written:?}");
+        assert!(
+            state.lock().expect("gated io state").sink.is_empty(),
+            "budget 0: nothing may reach the wire yet"
+        );
+
+        // Task A: an explicit flush pends and parks the writer.
+        let flushed = Pin::new(&mut stream).poll_flush(&mut cx_a);
+        assert!(flushed.is_pending(), "{flushed:?}");
+        count_a.0.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // Task B reads: the read-driven flush pends again. That pending
+        // attempt must register fan-out, not actively wake either task.
+        let mut scratch = [0u8; 64];
+        {
+            let mut rb = ReadBuf::new(&mut scratch);
+            let r = Pin::new(&mut stream).poll_read(&mut cx_b, &mut rb);
+            assert!(r.is_pending(), "no inbound frame: {r:?}");
+        }
+        assert_eq!(
+            count_a.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a pending read-driven flush must not actively wake the writer"
+        );
+        assert_eq!(
+            count_b.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a pending read-driven flush must not self-wake the reader"
+        );
+
+        // The registration left in the writable slot is the event-driven
+        // handoff: firing it must reach the parked writer through the
+        // tokio-tungstenite proxy waker chain, and the reader too.
+        let registered = state
+            .lock()
+            .expect("gated io state")
+            .write_waker
+            .clone()
+            .expect("blocked read-driven flush must register a writable waker");
+        registered.wake_by_ref();
+        assert_eq!(
+            count_a.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "writable registration must reach the parked writer exactly once"
+        );
+        assert!(
+            count_b.0.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "writable registration must also reach the reader"
+        );
+
+        count_a.0.store(0, std::sync::atomic::Ordering::SeqCst);
+        count_b.0.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // A synchronous completion inside B's read poll generates no future
+        // readiness event, so completion remains the terminal writer handoff.
+        state.lock().expect("gated io state").budget = 1 << 20;
+        {
+            let mut rb = ReadBuf::new(&mut scratch);
+            let r = Pin::new(&mut stream).poll_read(&mut cx_b, &mut rb);
+            assert!(r.is_pending(), "no inbound frame: {r:?}");
+        }
+        assert_eq!(
+            count_a.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "flush completion in a read must wake the parked write task"
+        );
+        assert_eq!(
+            count_b.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the completing reader runs already — no read-side self-wake"
+        );
+        assert!(
+            !state.lock().expect("gated io state").sink.is_empty(),
+            "the opened gate must have let the queued frame onto the wire"
+        );
+    }
+
+    /// A join/select-shaped task can poll its writer first, then complete the
+    /// flush from its reader in the same outer poll. Even when both halves
+    /// use the same task waker, the writer still needs one terminal re-poll.
+    #[tokio::test]
+    async fn synchronous_read_flush_completion_wakes_same_task_parked_writer() {
+        let (mut stream, state) = gated_connected_ws(0).await;
+        let payload = [0x42u8; 16];
+        let (count, waker) = counting_cx();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &payload),
+            Poll::Ready(Ok(16))
+        ));
+        assert!(Pin::new(&mut stream).poll_flush(&mut cx).is_pending());
+        count.0.store(0, std::sync::atomic::Ordering::SeqCst);
+        state.lock().expect("gated io state").budget = 1 << 20;
+
+        let mut scratch = [0u8; 64];
+        let mut rb = ReadBuf::new(&mut scratch);
+        assert!(Pin::new(&mut stream)
+            .poll_read(&mut cx, &mut rb)
+            .is_pending());
+        assert_eq!(
+            count.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "same-task writer polled earlier in the outer poll still needs release"
+        );
+    }
+
     /// Split cross-task shape: a writer parked in explicit `flush` can be
     /// overwritten in the transport's single writable slot by the read-driven
     /// flush. If that read task then goes silent, the parked writer must still
@@ -1222,6 +1537,7 @@ mod tests {
         reader.await.expect("reader task");
         peer.abort();
     }
+
 }
 
 #[cfg(test)]

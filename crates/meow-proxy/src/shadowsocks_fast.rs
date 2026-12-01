@@ -3128,6 +3128,122 @@ mod tests {
         assert!(!ws.get_ref().inner.sink.is_empty());
     }
 
+    /// The full production layering chain: the SS stream's lower transport
+    /// is a real websocket (the v2ray-plugin `mux=0` shape), and the caller
+    /// splits the codec into a writer task A and a reader task B. A
+    /// ciphertext batch exceeding the ws per-write accept limit strands a
+    /// suffix in the codec backlog; the read-driven drain then pends inside
+    /// the lower `WsStream` too. Neither layer may actively wake the other
+    /// on that `Pending` — with tokio-tungstenite's proxy wakers comparing
+    /// unequal to the codec fan-out, any active handoff manufactures a
+    /// no-progress reschedule loop across the layering boundary. The one
+    /// real writability event must instead reach both split halves through
+    /// the stacked registrations.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_lower_layer_split_drain_manufactures_no_wakeups() {
+        use meow_transport::ws::{WsConfig, WsLayer};
+        use meow_transport::Transport as _;
+
+        let (client_io, peer_io) = tokio::io::duplex(32);
+        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(peer_io)
+                .await
+                .expect("peer accepts upgrade");
+            let _ = drain_rx.await;
+            // Raw drain: capacity is all the client side needs.
+            let mut scratch = [0u8; 256];
+            loop {
+                match tokio::io::AsyncReadExt::read(ws.get_mut(), &mut scratch).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let config = WsConfig {
+            path: "/".into(),
+            host_header: Some("example.com".into()),
+            ..WsConfig::default()
+        };
+        let ws_stream = WsLayer::new(config)
+            .expect("ws layer config")
+            .connect(Box::new(client_io))
+            .await
+            .expect("eager ws upgrade");
+
+        let kind = CipherKind::AES_128_GCM;
+        let key = vec![0x11u8; kind.key_len()];
+        let salt = vec![0x22u8; kind.salt_len()];
+        let ctx_c = Context::new_shared(ServerType::Local);
+        let addr = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
+        let mut stream = SsFastStream::new(ws_stream, kind, &key, &salt, ctx_c, &addr);
+
+        let (count_a, waker_a) = counting_cx();
+        let mut cx_a = std::task::Context::from_waker(&waker_a);
+        let (count_b, waker_b) = counting_cx();
+        let mut cx_b = std::task::Context::from_waker(&waker_b);
+
+        // Task A: one batch larger than the ws per-write accept limit, so
+        // the drain stalls mid-batch with a ciphertext suffix in the codec.
+        let input = vec![0xA5u8; 20000];
+        let written = Pin::new(&mut stream).poll_write(&mut cx_a, &input);
+        assert!(matches!(written, Poll::Ready(Ok(20000))), "{written:?}");
+
+        // Task A: the explicit flush pends in admission and parks the writer.
+        assert!(Pin::new(&mut stream).poll_flush(&mut cx_a).is_pending());
+        assert!(stream.enc.parked_write_waker.is_some());
+        count_a.0.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // Task B reads: the codec fan-out drain pends inside the lower
+        // websocket, whose own read-driven flush pends at the full duplex.
+        // Neither layer may manufacture a wakeup out of that chain.
+        let mut scratch = [0u8; 64];
+        {
+            let mut rb = ReadBuf::new(&mut scratch);
+            let r = Pin::new(&mut stream).poll_read(&mut cx_b, &mut rb);
+            assert!(r.is_pending(), "no inbound ciphertext: {r:?}");
+        }
+        assert_eq!(
+            count_a.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a pending layered drain must not actively wake the writer"
+        );
+        assert_eq!(
+            count_b.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a pending layered drain must not self-wake the reader"
+        );
+
+        // The peer opening capacity is the one real writability event: it
+        // must reach the parked writer and the reader through the stacked
+        // fan-out registrations alone.
+        let _ = drain_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while count_a.0.load(std::sync::atomic::Ordering::SeqCst) == 0
+                || count_b.0.load(std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writability must reach both split halves through the layered fan-out");
+
+        // The woken writer re-polls: the drain now completes through the
+        // open duplex, releasing the admission it was parked on.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if Pin::new(&mut stream).poll_flush(&mut cx_a).is_ready() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the drain never completed after writability");
+        server.abort();
+    }
+
     /// Build a bare `EncState` for write-path tests.
     fn test_enc(kind: CipherKind, key: &[u8], salt: &[u8]) -> EncState {
         EncState {
