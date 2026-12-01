@@ -1382,27 +1382,31 @@ mod ledger_tests {
         stats.record_download(&counters, 24);
         drop(counters);
 
+        // The ledger and its source registry are process-global while
+        // other test tunnels are live, so these fixtures use the otherwise
+        // unused .207-.210 destinations: an overlapping UDP test's rows
+        // cannot leak into these exact-host reports.
         let udp = Metadata {
-            dst_ip: Some("198.51.100.7".parse().unwrap()),
+            dst_ip: Some("198.51.100.207".parse().unwrap()),
             ..Metadata::default()
         };
         let flow = stats.begin_udp_flow("DIRECT", || None, &udp);
         stats.record_upload(&flow, 4);
         // A UDP flow is one request however often it settles.
-        assert_eq!(report("198.51.100.7", GroupBy::Host).requests, 1);
+        assert_eq!(report("198.51.100.207", GroupBy::Host).requests, 1);
         stats.record_upload(&flow, 3);
         stats.end_udp_flow(&flow);
         drop(flow);
         // One that never sent (a dial that lost the race for its NAT entry)
         // is none.
         let idle = Metadata {
-            dst_ip: Some("198.51.100.8".parse().unwrap()),
+            dst_ip: Some("198.51.100.208".parse().unwrap()),
             ..Metadata::default()
         };
         let lost = stats.begin_udp_flow("DIRECT", || None, &idle);
         stats.end_udp_flow(&lost);
         drop(lost);
-        assert!(report("198.51.100.8", GroupBy::Host).rows.is_empty());
+        assert!(report("198.51.100.208", GroupBy::Host).rows.is_empty());
 
         // A chained outbound's flows count under the member that carried the
         // hop too, by policy only.
@@ -1436,7 +1440,7 @@ mod ledger_tests {
         stats.close_connection(id);
         drop(counters);
         let chained_udp = Metadata {
-            dst_ip: Some("198.51.100.9".parse().unwrap()),
+            dst_ip: Some("198.51.100.209".parse().unwrap()),
             ..Metadata::default()
         };
         let flow =
@@ -1472,7 +1476,7 @@ mod ledger_tests {
             )
         );
         assert_eq!(
-            policies("198.51.100.9"),
+            policies("198.51.100.209"),
             (
                 vec![
                     ("Ledger Chained".to_owned(), 2, 0, 0, 0),
@@ -1514,7 +1518,7 @@ mod ledger_tests {
             false,
             true,
         )));
-        let target: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let target: SocketAddr = "198.51.100.210:443".parse().unwrap();
         let round_robin_udp = Metadata {
             network: meow_common::Network::Udp,
             dst_ip: Some(target.ip()),
@@ -1535,7 +1539,7 @@ mod ledger_tests {
             });
         assert_eq!(round_robin.picks.load(Ordering::Relaxed), 1);
         assert_eq!(
-            policies("198.51.100.10"),
+            policies("198.51.100.210"),
             (
                 vec![
                     ("Ledger RR-1".to_owned(), 3, 0, 3, 1),
@@ -1547,7 +1551,7 @@ mod ledger_tests {
 
         let tcp = report("ledger-test.example", GroupBy::Host);
         assert_eq!((tcp.upload, tcp.download, tcp.requests), (100, 1024, 1));
-        let udp = report("198.51.100.7", GroupBy::Policy);
+        let udp = report("198.51.100.207", GroupBy::Policy);
         assert_eq!(udp.rows[0].name, "DIRECT");
         assert_eq!((udp.upload, udp.download, udp.requests), (7, 0, 1));
         assert!(stats.udp_flows.is_empty());
