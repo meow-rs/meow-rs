@@ -3351,13 +3351,8 @@ mod tests {
         // DIRECT (or any other live adapter) would physically reach it.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (tx, rx) = std::sync::mpsc::channel();
-        tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                drop(stream);
-                let _ = tx.send(());
-            }
-        });
+        let udp_sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_sink.local_addr().unwrap().port();
 
         for network in [Network::Tcp, Network::Udp] {
             let meta = Metadata {
@@ -3393,9 +3388,31 @@ mod tests {
             };
             assert!(err.contains("ssout"), "{err}");
         }
-        // Nothing reached the loopback target on either network.
+        // Exercise the real UDP forwarding entrance too: the TCP listener
+        // cannot observe a datagram a wrongful DIRECT slide would emit.
+        let udp_src: std::net::SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let udp_meta = Metadata {
+            network: Network::Udp,
+            src_ip: Some(udp_src.ip()),
+            src_port: udp_src.port(),
+            dst_ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            dst_port: udp_port,
+            ..Default::default()
+        };
+        crate::udp::handle_udp(tunnel.inner(), b"probe", udp_src, udp_meta).await;
+        let mut udp_buf = [0u8; 16];
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(200))
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                udp_sink.recv_from(&mut udp_buf)
+            )
+            .await
+            .is_err(),
+            "the loopback UDP target must receive zero datagrams"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                .await
                 .is_err(),
             "the loopback target must receive zero connections"
         );
@@ -3472,13 +3489,6 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (tx, rx) = std::sync::mpsc::channel();
-        tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                drop(stream);
-                let _ = tx.send(());
-            }
-        });
         let meta = Metadata {
             host: "127.0.0.1".into(),
             dst_port: port,
@@ -3499,7 +3509,8 @@ mod tests {
             .to_string();
         assert!(err.contains("bad-direct"), "{err}");
         assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(200))
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept())
+                .await
                 .is_err(),
             "a stripped transparent hop would have dialed the loopback target"
         );
