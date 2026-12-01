@@ -5907,6 +5907,94 @@ mod sip003_plugin_credential_hygiene {
     }
 }
 
+/// A string-form `header=` opt missing the `Key:Value` separator — e.g. a
+/// Bearer credential pasted where a header pair belongs — is warn-dropped
+/// by the v2ray-plugin parser while the node still constructs, so the
+/// post-failure redaction never runs: the warning itself is the only
+/// surface and must log the shape, never the value (codex r3 — the GOST
+/// branch already does).
+#[cfg(feature = "ss-v2ray-plugin")]
+mod sip003_v2ray_header_hygiene {
+    const CREDENTIAL: &str = "Bearer pk7A9f2Qm8Zx4Lw1Vc6N3y";
+
+    fn capture_warns<T>(f: impl FnOnce() -> T) -> (T, String) {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink(Arc::new(Mutex::new(Vec::new())));
+        // A global discard subscriber keeps bare-thread warnings from caching
+        // `Interest::never` before this scoped capture first hits the callsite.
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        (out, logs)
+    }
+
+    #[test]
+    fn malformed_header_warns_shape_without_credential() {
+        let yaml = format!(
+            "proxies:\n  - name: v2ray-ws\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: v2ray-plugin\n    plugin-opts: \"mode=websocket;header={CREDENTIAL}\"\nrules:\n  - MATCH,v2ray-ws\n"
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (config, logs) = capture_warns(|| {
+            runtime
+                .block_on(crate::load_config_from_str(&yaml))
+                .expect("the malformed header is warn-dropped, not a parse failure")
+        });
+        assert!(
+            config
+                .proxies
+                .get("v2ray-ws")
+                .is_some_and(|p| p.alive()),
+            "the node constructs — only the malformed header is dropped"
+        );
+        assert!(
+            logs.contains("malformed header entry"),
+            "the dropped header must surface a warning: {logs}"
+        );
+        assert!(
+            !logs.contains(CREDENTIAL),
+            "the warning leaks the credential: {logs}"
+        );
+        for window in CREDENTIAL.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(
+                !logs.contains(fragment),
+                "the warning leaks fragment {fragment:?} of the credential: {logs}"
+            );
+        }
+    }
+}
+
 /// The failure class must come from the stage that actually rejects the
 /// node: shared dialer fields parse before the type dispatch, so a
 /// compiled-out protocol carrying an invalid `routing-mark` is an invalid
