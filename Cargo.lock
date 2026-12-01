@@ -2557,6 +2557,7 @@ dependencies = [
  "meow-tunnel",
  "mimalloc",
  "parking_lot",
+ "rcgen 0.13.2",
  "same-file",
  "serde-saphyr",
  "serde_json",

@@ -94,6 +94,42 @@ pub struct ShadowsocksListener {
     routing_mark: Option<u32>,
 }
 
+type ListenerBuildResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn parse_listener_cipher(cipher: &str) -> ListenerBuildResult<CipherKind> {
+    cipher.parse::<CipherKind>().map_err(|_| {
+        Box::new(meow_common::MeowError::Config(
+            "ss listener: unknown cipher".to_string(),
+        )) as Box<dyn std::error::Error + Send + Sync>
+    })
+}
+
+fn build_server_config(
+    listen_addr: SocketAddr,
+    password: &str,
+    cipher: &str,
+) -> ListenerBuildResult<(CipherKind, ServerConfig)> {
+    let method = parse_listener_cipher(cipher)?;
+    let svr_cfg = ServerConfig::new(listen_addr, password, method).map_err(|e| {
+        // The upstream error's base64 byte/offset detail is key material —
+        // the sanitized rendering keeps the field and the publishable
+        // reason only (the same hygiene the outbound adapter applies).
+        Box::new(meow_common::MeowError::Config(format!(
+            "ss listener: invalid config: {}",
+            meow_proxy::shadowsocks_adapter::sanitize_server_config_error(&e)
+        ))) as Box<dyn std::error::Error + Send + Sync>
+    })?;
+    Ok((method, svr_cfg))
+}
+
+/// Validate the offline-checkable Shadowsocks listener construction
+/// preconditions with the exact cipher/key path [`ShadowsocksListener::new`]
+/// uses. No socket is bound and no network access occurs.
+pub fn validate_listener_material(cipher: &str, password: &str) -> ListenerBuildResult<()> {
+    let probe_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    build_server_config(probe_addr, password, cipher).map(|_| ())
+}
+
 impl ShadowsocksListener {
     /// Build a listener. `cipher` must be a string the `shadowsocks` crate
     /// recognises (e.g. `aes-256-gcm`, `2022-blake3-aes-256-gcm`, `chacha20-ietf-poly1305`).
@@ -107,12 +143,7 @@ impl ShadowsocksListener {
         udp: bool,
         obfs: ObfsKind,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let method = cipher.parse::<CipherKind>().map_err(|_| {
-            meow_common::MeowError::Config(format!("ss listener: unknown cipher '{cipher}'"))
-        })?;
-        let svr_cfg = ServerConfig::new(listen_addr, password, method).map_err(|e| {
-            meow_common::MeowError::Config(format!("ss listener: invalid config: {e}"))
-        })?;
+        let (method, svr_cfg) = build_server_config(listen_addr, password, cipher)?;
         let ctx = Context::new_shared(ServerType::Server);
         Ok(Self {
             tunnel,

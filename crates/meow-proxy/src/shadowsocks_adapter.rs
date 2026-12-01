@@ -225,9 +225,14 @@ impl ShadowsocksAdapter {
         let _ = client_fingerprint;
         let cipher_kind = cipher
             .parse::<CipherKind>()
-            .map_err(|_| MeowError::Config(format!("unknown cipher: {cipher}")))?;
-        let mut server_config = ServerConfig::new((server, port), password, cipher_kind)
-            .map_err(|e| MeowError::Config(format!("invalid ss config: {e}")))?;
+            .map_err(|_| MeowError::Config("unknown cipher".to_string()))?;
+        let mut server_config =
+            ServerConfig::new((server, port), password, cipher_kind).map_err(|e| {
+                MeowError::Config(format!(
+                    "invalid ss config: {}",
+                    sanitize_server_config_error(&e)
+                ))
+            })?;
         let context = Context::new_shared(ServerType::Local);
         let addr_str = SmolStr::from(format!("{server}:{port}"));
 
@@ -929,6 +934,31 @@ const FEATURE_GATED_PLUGINS: &[(&str, &str, bool)] = &[
         cfg!(feature = "ech-tls-tunnel"),
     ),
 ];
+
+/// Render a [`shadowsocks::config::ServerConfigError`] without any
+/// key-material detail. The upstream variants carry `base64::DecodeError`
+/// verbatim, whose message renders the offending byte in decimal plus its
+/// offset ("Invalid symbol 33, offset 22.") — a single byte of the key or
+/// iPSK per failure, republished on every dial error and in `-t` output.
+/// The cipher's expected key length is a property of the cipher, not the
+/// secret, so length verdicts keep their (content-free) numbers.
+pub fn sanitize_server_config_error(err: &shadowsocks::config::ServerConfigError) -> String {
+    use shadowsocks::config::ServerConfigError as E;
+    match err {
+        E::InvalidKeyEncoding(method, _) => {
+            format!("invalid base64 key encoding for {method}")
+        }
+        E::InvalidUserKeyEncoding(method, _) => {
+            format!("invalid base64 iPSK encoding for {method}")
+        }
+        E::InvalidKeyLength(method, expected, found) => {
+            format!("invalid key length for {method}: expecting {expected} bytes, but found {found} bytes")
+        }
+        E::InvalidUserKeyLength(method, expected, found) => {
+            format!("invalid iPSK length for {method}: expecting {expected} bytes, but found {found} bytes")
+        }
+    }
+}
 
 /// The cargo feature a reserved built-in plugin name needs, when this build
 /// lacks it — `None` for unreserved names and for plugins that are compiled

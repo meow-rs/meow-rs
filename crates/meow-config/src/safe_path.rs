@@ -108,7 +108,7 @@ fn go_parse_bool_truthy(value: &str) -> bool {
 /// Returns the normalized absolute path that callers must use for the actual
 /// I/O, so the checked path and the opened path cannot diverge lexically.
 pub(crate) fn resolve_contained(base: &Path, requested: &Path) -> Result<PathBuf, String> {
-    resolve_contained_impl(base, requested, skip_safe_path_check(), safe_paths())
+    resolve_contained_impl(base, requested, skip_safe_path_check(), safe_paths(), false)
 }
 
 fn resolve_contained_impl(
@@ -116,6 +116,7 @@ fn resolve_contained_impl(
     requested: &Path,
     skip_check: bool,
     safe: &SafePaths,
+    redact_input: bool,
 ) -> Result<PathBuf, String> {
     let abs_base = normalize_absolute(base)?;
     let joined = if requested.is_absolute() {
@@ -134,7 +135,7 @@ fn resolve_contained_impl(
     };
     if !abs_joined.starts_with(&abs_base) && !in_safe(&abs_joined, false) {
         if skip_check {
-            warn_skip_active(requested, base, "");
+            warn_skip_active(requested, base, "", redact_input);
             return Ok(abs_joined);
         }
         return Err(format!(
@@ -149,7 +150,7 @@ fn resolve_contained_impl(
     let canon_joined = canonicalize_existing_prefix(&abs_joined);
     if !canon_joined.starts_with(&canon_base) && !in_safe(&canon_joined, true) {
         if skip_check {
-            warn_skip_active(requested, base, " via a symlink");
+            warn_skip_active(requested, base, " via a symlink", redact_input);
             return Ok(abs_joined);
         }
         return Err(format!(
@@ -168,17 +169,35 @@ fn resolve_contained_impl(
 /// absolute paths. Returns the normalized path to open so the checked
 /// path and the read path cannot diverge lexically.
 pub fn resolve_home_contained(requested: &Path) -> Result<PathBuf, String> {
-    resolve_contained(&meow_common::resolved_home_dir(), requested)
+    // Every caller is a TLS-identity load (`certificate`/`private-key`), so
+    // the input is credential-bearing material as often as it is a real
+    // path: the exemption warning must not echo it (codex r3).
+    resolve_contained_impl(
+        &meow_common::resolved_home_dir(),
+        requested,
+        skip_safe_path_check(),
+        safe_paths(),
+        true,
+    )
 }
 
-fn warn_skip_active(requested: &Path, base: &Path, how: &str) {
-    warn!(
-        "{SKIP_ENV} is set: allowing provider path '{}' that escapes the provider \
-         directory '{}'{how} — the path-containment protection (issue #429) is DISABLED; \
-         unset {SKIP_ENV} to restore it",
-        requested.display(),
-        base.display(),
-    );
+fn warn_skip_active(requested: &Path, base: &Path, how: &str, redact_input: bool) {
+    if redact_input {
+        warn!(
+            "{SKIP_ENV} is set: allowing a redacted input that escapes the provider \
+             directory '{}'{how} — the path-containment protection (issue #429) is DISABLED; \
+             unset {SKIP_ENV} to restore it",
+            base.display(),
+        );
+    } else {
+        warn!(
+            "{SKIP_ENV} is set: allowing provider path '{}' that escapes the provider \
+             directory '{}'{how} — the path-containment protection (issue #429) is DISABLED; \
+             unset {SKIP_ENV} to restore it",
+            requested.display(),
+            base.display(),
+        );
+    }
 }
 
 /// Make `path` absolute (against the current directory) and lexically fold
@@ -305,9 +324,14 @@ mod tests {
     fn escape_hatch_off_rejects_out_of_root_paths() {
         let dir = tempfile::tempdir().unwrap();
         for p in ["../../etc/pwned", "/etc/cron.d/pwned"] {
-            let err =
-                resolve_contained_impl(dir.path(), Path::new(p), false, &SafePaths::default())
-                    .expect_err("skip=false must keep the containment guarantee");
+            let err = resolve_contained_impl(
+                dir.path(),
+                Path::new(p),
+                false,
+                &SafePaths::default(),
+                false,
+            )
+            .expect_err("skip=false must keep the containment guarantee");
             assert!(err.contains("escapes"), "path {p}: unexpected: {err}");
         }
     }
@@ -320,6 +344,7 @@ mod tests {
             Path::new("/etc/cron.d/pwned"),
             true,
             &SafePaths::default(),
+            false,
         )
         .expect("skip=true must allow the out-of-root path");
         // `/etc/...` is root-relative rather than absolute on Windows (no
@@ -344,6 +369,7 @@ mod tests {
             Path::new("sub/../../outside"),
             true,
             &SafePaths::default(),
+            false,
         )
         .unwrap();
         assert!(!got.to_string_lossy().contains(".."));
@@ -384,11 +410,17 @@ mod tests {
         std::os::unix::fs::symlink(tmpfs.path(), base.path().join("ram")).unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), base.path().join("other")).unwrap();
         let safe = SafePaths::from_lexical(vec![tmpfs.path().to_path_buf()]);
-        resolve_contained_impl(base.path(), Path::new("ram/rules.mrs"), false, &safe)
+        resolve_contained_impl(base.path(), Path::new("ram/rules.mrs"), false, &safe, false)
             .expect("symlink into a SAFE_PATHS root");
-        resolve_contained_impl(base.path(), &tmpfs.path().join("x.yaml"), false, &safe)
-            .expect("absolute path under a SAFE_PATHS root");
-        resolve_contained_impl(base.path(), Path::new("other/pwned"), false, &safe)
+        resolve_contained_impl(
+            base.path(),
+            &tmpfs.path().join("x.yaml"),
+            false,
+            &safe,
+            false,
+        )
+        .expect("absolute path under a SAFE_PATHS root");
+        resolve_contained_impl(base.path(), Path::new("other/pwned"), false, &safe, false)
             .expect_err("symlink outside every root");
     }
 
@@ -403,6 +435,7 @@ mod tests {
             Path::new("link/pwned"),
             true,
             &SafePaths::default(),
+            false,
         )
         .expect("skip=true must allow the symlink escape");
         // …and skip=false still rejects the very same layout.
@@ -411,6 +444,7 @@ mod tests {
             Path::new("link/pwned"),
             false,
             &SafePaths::default(),
+            false,
         )
         .expect_err("skip=false must reject the symlink escape");
     }

@@ -131,7 +131,11 @@ pub fn parse_opts(s: &str) -> Result<V2rayPluginConfig> {
                     cfg.headers
                         .insert(k.trim().to_string(), v.trim().to_string());
                 } else {
-                    warn!("v2ray-plugin: malformed header entry '{}'", value);
+                    // The value may be a credential (e.g. a bare Bearer
+                    // token) — log shape, not content; the node still
+                    // constructs, so no later redaction pass ever sees it
+                    // (codex r3; same contract as the gost-plugin branch).
+                    warn!("v2ray-plugin: ignoring malformed header entry (expected 'Key:Value')");
                 }
             }
             other => {

@@ -156,7 +156,7 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
             "path" => {
                 if value.chars().any(|c| c.is_ascii_control() || c == ' ') {
                     return Err(MeowError::Config(format!(
-                        "{PLUGIN}: 'path' contains an invalid character: {value:?}"
+                        "{PLUGIN}: 'path' contains an invalid character"
                     )));
                 }
                 cfg.path = if value.is_empty() {
@@ -387,9 +387,8 @@ impl ReloadableTlsLayer {
                 Some(b) => b,
                 None => {
                     warn!(
-                        "{PLUGIN}: cert reload: {} missing, non-regular, or unreadable \
-                         — keeping last pair",
-                        p.display()
+                        "{PLUGIN}: cert reload missing, non-regular, or unreadable \
+                         — keeping last pair"
                     );
                     st.cert_stamp = cert_obs;
                     st.key_stamp = key_obs;
@@ -403,9 +402,8 @@ impl ReloadableTlsLayer {
                 Some(b) => b,
                 None => {
                     warn!(
-                        "{PLUGIN}: key reload: {} missing, non-regular, or unreadable \
-                         — keeping last pair",
-                        p.display()
+                        "{PLUGIN}: key reload missing, non-regular, or unreadable \
+                         — keeping last pair"
                     );
                     st.cert_stamp = cert_obs;
                     st.key_stamp = key_obs;
@@ -777,6 +775,25 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "parse_opts failures: {failures:?}");
+    }
+
+    /// A rejected request path may carry query credentials. The parse error
+    /// is repeated as a dead placeholder's dial reason, so it names only the
+    /// field and the failure — never the value or a fragment of it.
+    #[test]
+    fn invalid_path_error_never_echoes_the_value() {
+        const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+        let input = format!("mode=websocket;path=/ws?token={PATH_TOKEN}&label=bad value");
+        let err = parse_opts(&input).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "Config error: gost-plugin: 'path' contains an invalid character"
+        );
+        assert!(!err.contains(PATH_TOKEN), "{err}");
+        for window in PATH_TOKEN.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(!err.contains(fragment), "{err}");
+        }
     }
 
     /// Empty values: `host` is a hard error, `path`/`name-cert-verify`/

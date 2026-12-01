@@ -530,3 +530,29 @@ fn padded_trusttunnel_type_names_explain_the_whitespace_defect() {
     assert!(error.contains("surrounding whitespace"));
     assert!(error.contains("trusttunnel"));
 }
+
+#[cfg(all(feature = "trusttunnel", not(feature = "trusttunnel-h3")))]
+#[tokio::test]
+async fn compiled_out_h3_transport_keeps_the_build_gap_class() {
+    let document = concat!(
+        "proxies:\n",
+        "  - name: tt-quic\n",
+        "    type: trusttunnel\n",
+        "    server: vpn.example.test\n",
+        "    port: 443\n",
+        "    username: fixture\n",
+        "    password: test-only\n",
+        "    quic: true\n",
+        "rules: ['MATCH,tt-quic']\n"
+    );
+    let config = meow_config::load_config_from_str(document).await.unwrap();
+    let error = config.proxies["tt-quic"]
+        .dial_tcp(&meow_common::Metadata::default())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("trusttunnel-h3"), "{error}");
+    assert!(error.contains("unavailable in this build"), "{error}");
+    assert!(!error.contains("invalid configuration"), "{error}");
+}

@@ -1447,7 +1447,12 @@ impl ProxyProvider {
                             node_name
                         };
                         warn!(provider = %self.name, proxy = label, error = %e, "keeping an unavailable node so nothing can dial past it");
-                        result.push(crate::unavailable_placeholder(label, &e, declared));
+                        result.push(crate::unavailable_placeholder(
+                            label,
+                            e.message(),
+                            declared,
+                            e.class(),
+                        ));
                     } else {
                         warn!(provider = %self.name, proxy = node_name, error = %e, "failed to parse proxy");
                     }
@@ -1521,7 +1526,7 @@ impl ProxyProvider {
         raw_map: &HashMap<String, serde_json::Value>,
         raw_name: &str,
         declared: &mut Vec<String>,
-    ) -> Result<Arc<dyn Proxy>, String> {
+    ) -> Result<Arc<dyn Proxy>, proxy_parser::StaticProxyError> {
         // Unknown-node-key warn (issue #974) — once per node load, before
         // any early return, with the provider named for context.
         crate::validation::warn_unknown_node_keys(raw_map, Some(&self.name));
@@ -1550,7 +1555,7 @@ impl ProxyProvider {
                      the leaf owns no transport to chain"
                 );
             }
-            return proxy_parser::parse_proxy_provider_node_with_fp(
+            return proxy_parser::parse_proxy_provider_node_with_fp_typed(
                 raw_map,
                 self.ipv6,
                 self.allow_external_plugin,
@@ -1583,9 +1588,9 @@ impl ProxyProvider {
                     None
                 }
                 _ => {
-                    return Err(
-                        "malformed `dialer-proxy` value — expected a proxy/group name".to_string(),
-                    );
+                    return Err(proxy_parser::StaticProxyError::from(
+                        "malformed `dialer-proxy` value — expected a proxy/group name",
+                    ));
                 }
             },
             None => None,
@@ -1600,7 +1605,7 @@ impl ProxyProvider {
             .or(self.provider_dialer.as_deref())
             .or(node_dialer)
         else {
-            return proxy_parser::parse_proxy_provider_node_with_fp(
+            return proxy_parser::parse_proxy_provider_node_with_fp_typed(
                 raw_map,
                 self.ipv6,
                 self.allow_external_plugin,
@@ -1613,7 +1618,7 @@ impl ProxyProvider {
         // knob — the override wrote over both lower levels, so the node
         // dials direct by operator intent, not by a missing field.
         if dialer_name.is_empty() {
-            return proxy_parser::parse_proxy_provider_node_with_fp(
+            return proxy_parser::parse_proxy_provider_node_with_fp_typed(
                 raw_map,
                 self.ipv6,
                 self.allow_external_plugin,
@@ -1637,7 +1642,7 @@ impl ProxyProvider {
                  the leaf owns no transport to chain",
                 node_type = node_type.unwrap_or("?")
             );
-            return proxy_parser::parse_proxy_provider_node_with_fp(
+            return proxy_parser::parse_proxy_provider_node_with_fp_typed(
                 raw_map,
                 self.ipv6,
                 self.allow_external_plugin,
@@ -1647,13 +1652,15 @@ impl ProxyProvider {
             );
         }
         if dialer_name == raw_name {
-            return Err("`dialer-proxy` points to the node itself".to_string());
+            return Err(proxy_parser::StaticProxyError::from(
+                "`dialer-proxy` points to the node itself",
+            ));
         }
 
         let target = meow_proxy::dialer::DialerTarget::new(dialer_name, &self.dialer_registry);
         let chained: Arc<dyn meow_proxy::dialer::TcpDialer> =
             Arc::new(meow_proxy::dialer::NamedProxyDialer::new(target.clone()).owned_by(raw_name));
-        let proxy = match proxy_parser::parse_proxy_provider_node_with_fp(
+        let proxy = match proxy_parser::parse_proxy_provider_node_with_fp_typed(
             raw_map,
             self.ipv6,
             self.allow_external_plugin,
@@ -1672,7 +1679,7 @@ impl ProxyProvider {
                 // The adapter type cannot carry an injected dialer — or the
                 // node is unparseable, in which case the direct re-parse
                 // surfaces the real error.
-                let inner = proxy_parser::parse_proxy_provider_node_with_fp(
+                let inner = proxy_parser::parse_proxy_provider_node_with_fp_typed(
                     raw_map,
                     self.ipv6,
                     self.allow_external_plugin,

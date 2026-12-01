@@ -2994,10 +2994,10 @@ async fn put_configs_local_gates_precede_ech_preresolve() {
 /// defect, so the `check_mux_shape` admission gate mirrors the parse's
 /// strictness: `strict` rejects the PUT before the ECH preresolve opens
 /// sockets, while `?force=true` degrades it like every other strict
-/// defect class — the lenient rebuild warn-drops the node and the
+/// defect class — the lenient rebuild binds the node dead and the
 /// document commits.
 #[tokio::test]
-async fn put_configs_strict_bad_mux_gate_force_drops_node() {
+async fn put_configs_strict_bad_mux_gate_force_binds_node_dead() {
     let _globals_lane = process_globals_lane().await;
     let state = test_state(test_raw_config());
     let yaml = "strict: true\nmode: rule\n\
@@ -3020,16 +3020,142 @@ async fn put_configs_strict_bad_mux_gate_force_drops_node() {
     );
 
     // `?force=true` retries the same candidate leniently: the malformed
-    // node is warn-dropped and the document commits.
+    // node stays bound dead and the document commits.
     let status = put_config_yaml(&state, yaml, true).await;
     assert_eq!(
         status,
         StatusCode::NO_CONTENT,
         "force retains the lenient escape"
     );
+    let badmux = state
+        .tunnel
+        .proxy("badmux")
+        .expect("the lenient rebuild must bind the failed static leaf dead");
+    assert!(!badmux.alive());
+    assert_eq!(badmux.adapter_type(), meow_common::AdapterType::Vless);
+}
+
+/// An unknown-type static leaf and a `select` group sharing its name can
+/// never build: the lenient rebuild binds the leaf dead and the placeholder
+/// then collides with the group at the duplicate-name gate. The forced
+/// verbatim fallback must run the same conflict check — otherwise it commits
+/// (204) a document the next startup rejects, and a following config-save
+/// persists it (codex r1). Both the plain and the forced PUT must answer
+/// 400 with the raw document and the routing snapshot untouched.
+#[tokio::test]
+async fn put_configs_force_rejects_leaf_group_name_conflict() {
+    let _globals_lane = process_globals_lane().await;
+    for strict in [false, true] {
+        let state = test_state(test_raw_config());
+        let yaml = format!(
+            "strict: {strict}\nmode: rule\n\
+            proxies:\n  - {{name: dup, type: not-a-real-transport, server: 127.0.0.1, port: 1}}\n\
+            proxy-groups:\n  - {{name: dup, type: select, proxies: [DIRECT]}}\n\
+            rules: ['MATCH,DIRECT']\n"
+        );
+
+        let status = put_config_yaml(&state, &yaml, false).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "strict={strict}: the plain PUT must reject the conflicting candidate"
+        );
+        let status = put_config_yaml(&state, &yaml, true).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "strict={strict}: the forced verbatim fallback must apply the same name-conflict gate"
+        );
+        assert!(
+            state.raw_config.read().proxies.is_none(),
+            "strict={strict}: the rejected document must not persist"
+        );
+        assert!(
+            state.tunnel.proxy("dup").is_none(),
+            "strict={strict}: the routing snapshot must be untouched"
+        );
+    }
+}
+
+/// A static leaf named `GLOBAL` occupies the auto-group slot. When that
+/// leaf is itself a dead placeholder, the built-map NTP gate rejects the
+/// candidate — and the forced verbatim fallback must not wave `GLOBAL`
+/// through as though the auto-group had still been created (codex r2).
+#[tokio::test]
+async fn put_configs_force_rejects_global_placeholder_ntp_target() {
+    let _globals_lane = process_globals_lane().await;
+    let live = meow_config::parse_raw_yaml(
+        "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\nrules: ['MATCH,DIRECT']\n",
+    )
+    .unwrap();
+    let state = test_state(live);
+    let yaml = "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\n\
+        proxies:\n  - {name: GLOBAL, type: not-a-real-transport, server: 127.0.0.1, port: 1}\n\
+        rules: ['MATCH,DIRECT']\n";
+
+    let status = put_config_yaml(&state, yaml, false).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the built candidate must reject a placeholder GLOBAL dialer"
+    );
+    let status = put_config_yaml(&state, yaml, true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the forced verbatim fallback must mirror that GLOBAL rejection"
+    );
     assert!(
-        state.tunnel.proxy("badmux").is_none(),
-        "the lenient rebuild warn-drops the node"
+        state.raw_config.read().proxies.is_none(),
+        "the rejected document must not persist"
+    );
+}
+
+/// Codex r3: the forced verbatim fallback's declared-name mirror parses
+/// with external SIP003 plugin spawns suppressed — a `GLOBAL` static leaf
+/// whose plugin binary does not exist still constructs fine there, so the
+/// mirror would wave through a candidate the real lenient build already
+/// rejected at the built-map NTP gate (the spawn failure binds the leaf
+/// dead). The build's own NTP rejection is the authoritative verdict the
+/// mirror cannot re-judge, so the commit layer must refuse before the
+/// fallback: 400, with the committed document and the routing snapshot
+/// untouched.
+#[tokio::test]
+async fn put_configs_force_rejects_ntp_target_failed_plugin_spawn() {
+    let _globals_lane = process_globals_lane().await;
+    let live = meow_config::parse_raw_yaml(
+        "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\nrules: ['MATCH,DIRECT']\n",
+    )
+    .unwrap();
+    let state = test_state(live);
+    // Every field valid except the external plugin binary, which does not
+    // exist: the runtime build's spawn failure binds `GLOBAL` dead and the
+    // NTP gate rejects, while the dry-run mirror strips the plugin and
+    // constructs a plain SS node instead.
+    let yaml = "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\n\
+        proxies:\n  - {name: GLOBAL, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-128-gcm, password: ordinary-password, plugin: nonexistent-plugin-binary-xyz}\n\
+        rules: ['MATCH,DIRECT']\n";
+
+    let before = state.tunnel.route_snapshot();
+    let status = put_config_yaml(&state, yaml, false).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the built candidate must reject a dead-plugin GLOBAL dialer"
+    );
+    let status = put_config_yaml(&state, yaml, true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the build's own NTP rejection must reach the commit layer before the verbatim fallback"
+    );
+    assert!(
+        state.raw_config.read().proxies.is_none(),
+        "the rejected document must not persist"
+    );
+    assert!(
+        Arc::ptr_eq(&before, &state.tunnel.route_snapshot()),
+        "the routing snapshot must be untouched"
     );
 }
 
@@ -11833,9 +11959,12 @@ async fn proxy_provider_subscription_info_survives_restart_and_follows_fetches()
 
 // ── Option C: PUT /configs validates local `file:` provider payloads ──
 
-/// Commit `yaml` through `PUT /configs` (`?force=true` when `force`),
-/// returning the response status.
-async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> StatusCode {
+/// Commit `yaml` through `PUT /configs` (`?force=true` when `force`).
+async fn put_config_yaml_response(
+    state: &Arc<AppState>,
+    yaml: &str,
+    force: bool,
+) -> axum::response::Response {
     use base64::Engine as _;
     let uri = if force {
         "/configs?force=true"
@@ -11858,7 +11987,37 @@ async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> Stat
         )
         .await
         .unwrap()
-        .status()
+}
+
+/// Commit `yaml` through `PUT /configs` (`?force=true` when `force`),
+/// returning the response status.
+async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> StatusCode {
+    put_config_yaml_response(state, yaml, force).await.status()
+}
+
+/// The strict PUT response is an operator/API diagnostic surface too: a
+/// SIP003 string-form private key must not be echoed through the plugin
+/// loader's path-oriented error (codex r2).
+#[tokio::test]
+async fn put_configs_never_leaks_sip003_string_private_key() {
+    const PRIVATE_KEY: &str = "pk7A9f2Qm8Zx4Lw1Vc6N3y";
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let yaml = format!(
+        "strict: true\nproxies:\n  - name: gost-mtls\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;tls=true;private-key={PRIVATE_KEY};certificate=missing-cert\"\nrules: ['MATCH,gost-mtls']\n"
+    );
+    let response = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await.to_string();
+    assert!(body.contains("private-key"), "{body}");
+    assert!(!body.contains(PRIVATE_KEY), "{body}");
+    for window in PRIVATE_KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !body.contains(fragment),
+            "the API response leaks fragment {fragment:?}: {body}"
+        );
+    }
 }
 
 /// The directory that backs `test_state`'s `config_path` — `file:`/`http:`

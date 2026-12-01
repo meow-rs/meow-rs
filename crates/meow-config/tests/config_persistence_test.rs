@@ -558,7 +558,7 @@ rules:
 }
 
 #[test]
-fn rebuild_from_raw_skips_invalid_proxy() {
+fn rebuild_from_raw_binds_invalid_proxy_dead() {
     let mut raw = minimal_raw_config();
     let mut bad_proxy = HashMap::new();
     bad_proxy.insert("name".to_string(), serde_json::Value::String("bad".into()));
@@ -567,9 +567,13 @@ fn rebuild_from_raw_skips_invalid_proxy() {
         serde_json::Value::String("unknown_protocol".into()),
     );
     raw.proxies = Some(vec![bad_proxy]);
-    // Should not fail, just skip
     let proxies = rebuild_from_raw(&raw).unwrap().proxies;
-    assert!(!proxies.contains_key("bad"));
+    let bad = proxies
+        .get("bad")
+        .expect("the failed static leaf must stay bound");
+    assert_eq!(bad.adapter_type(), meow_common::AdapterType::Unavailable);
+    assert!(!bad.alive());
+    assert!(bad.support_udp());
 }
 
 // ── RawConfig serialization tests ────────────────────────────────

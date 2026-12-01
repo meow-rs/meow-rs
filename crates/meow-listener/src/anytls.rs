@@ -103,6 +103,55 @@ pub struct AnytlsListener {
     route_override: Option<meow_common::InboundRouteOverride>,
 }
 
+type AnytlsBuildResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn padding_factory_from_spec(spec: &AnytlsListenerSpec) -> AnytlsBuildResult<Arc<PaddingFactory>> {
+    // `padding-scheme: ""` is the absent form — mihomo treats an explicit
+    // empty string as "no scheme", i.e. the default factory. Non-empty
+    // values keep their bytes VERBATIM (padding-md5 is computed over them).
+    Ok(match spec.padding_scheme.as_deref() {
+        Some(scheme) if !scheme.is_empty() => {
+            Arc::new(PaddingFactory::new(scheme.as_bytes()).map_err(|e| {
+                meow_common::MeowError::Config(format!("anytls listener: padding-scheme: {e}"))
+            })?)
+        }
+        _ => PaddingFactory::default(),
+    })
+}
+
+fn acceptor_from_spec(
+    spec: &AnytlsListenerSpec,
+) -> AnytlsBuildResult<Option<boring::ssl::SslAcceptor>> {
+    match (&spec.certificate, &spec.private_key) {
+        (Some(cert), Some(key)) => {
+            let (cert_pem, key_pem) = crate::pem::load_identity_pair(cert, key, "anytls")
+                .map_err(|e| meow_common::MeowError::Config(e.to_string()))?;
+            Ok(Some(build_tls_acceptor(&cert_pem, &key_pem).map_err(
+                |e| meow_common::MeowError::Config(e.to_string()),
+            )?))
+        }
+        (None, None) if spec.allow_insecure => Ok(None),
+        _ => Err(Box::new(meow_common::MeowError::Config(
+            concat!(
+                "anytls listener: certificate + private-key must be provided together, ",
+                "or allow-insecure: true set"
+            )
+            .into(),
+        ))),
+    }
+}
+
+/// Validate the offline-checkable AnyTLS listener construction inputs with
+/// the exact loading/parsing path [`AnytlsListener::new`] uses: padding
+/// scheme construction plus PEM identity resolution, certificate/key parsing
+/// and key-pair matching. This performs bounded local file I/O for path-form
+/// PEM but binds no socket and performs no network access.
+pub fn validate_listener_spec(spec: &AnytlsListenerSpec) -> AnytlsBuildResult<()> {
+    let _ = padding_factory_from_spec(spec)?;
+    let _ = acceptor_from_spec(spec)?;
+    Ok(())
+}
+
 impl AnytlsListener {
     /// Build the listener's non-TLS state. TLS material resolves in
     /// [`Self::prepare`] so a missing/invalid PEM surfaces eagerly at
@@ -112,40 +161,13 @@ impl AnytlsListener {
         name: String,
         spec: AnytlsListenerSpec,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let padding = padding_factory_from_spec(&spec)?;
+        let acceptor = acceptor_from_spec(&spec)?.map(Arc::new);
         let users: UserMap = spec
             .users
             .into_iter()
             .map(|(name, digest)| (digest, name))
             .collect();
-        // `padding-scheme: ""` is the absent form — mihomo treats an
-        // explicit empty string as "no scheme", i.e. the default
-        // factory. Non-empty values keep their bytes VERBATIM (the
-        // padding-md5 is computed over them).
-        let padding = match spec.padding_scheme.as_deref() {
-            Some(scheme) if !scheme.is_empty() => {
-                Arc::new(PaddingFactory::new(scheme.as_bytes()).map_err(|e| {
-                    meow_common::MeowError::Config(format!("anytls listener: padding-scheme: {e}"))
-                })?)
-            }
-            _ => PaddingFactory::default(),
-        };
-        let acceptor = match (&spec.certificate, &spec.private_key) {
-            (Some(cert), Some(key)) => {
-                let (cert_pem, key_pem) = crate::pem::load_identity_pair(cert, key, "anytls")
-                    .map_err(|e| meow_common::MeowError::Config(e.to_string()))?;
-                Some(Arc::new(build_tls_acceptor(&cert_pem, &key_pem).map_err(
-                    |e| meow_common::MeowError::Config(e.to_string()),
-                )?))
-            }
-            (None, None) if spec.allow_insecure => None,
-            _ => {
-                return Err(Box::new(meow_common::MeowError::Config(
-                    "anytls listener: certificate + private-key must be provided together, \
-                     or allow-insecure: true set"
-                        .into(),
-                )));
-            }
-        };
         Ok(Self {
             tunnel,
             name,
@@ -808,6 +830,61 @@ mod tests {
         v.extend_from_slice(host.as_bytes());
         v.extend_from_slice(&port.to_be_bytes());
         v
+    }
+
+    /// `validate_listener_spec` (`-t`) and `AnytlsListener::new` (runtime)
+    /// share `acceptor_from_spec`; both diagnostic surfaces are scanned so a
+    /// PEM marker accidentally omitted from private-key material can never
+    /// be echoed as a pseudo-path.
+    #[test]
+    fn tls_identity_errors_never_echo_private_key_on_either_constructor_path() {
+        const PRIVATE_KEY: &str = "ak7A9f2Qm8Zx4Lw1Vc6N3y";
+        let dir = tempfile::tempdir().unwrap();
+        meow_common::set_home_dir(dir.path().to_path_buf());
+        // Keep the one-shot process home alive even if another test won the
+        // OnceLock first; either way the cert lives under the effective home.
+        let home = meow_common::resolved_home_dir();
+        let unique = home.join(format!("anytls-pem-test-{}", std::process::id()));
+        std::fs::create_dir_all(&unique).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(unique.join("cert.pem"), cert.cert.pem()).unwrap();
+        let cert_rel = unique
+            .strip_prefix(&home)
+            .unwrap()
+            .join("cert.pem")
+            .to_string_lossy()
+            .into_owned();
+        let spec = || AnytlsListenerSpec {
+            users: vec![("alice".into(), digest("pw"))],
+            certificate: Some(cert_rel.clone()),
+            private_key: Some(PRIVATE_KEY.into()),
+            allow_insecure: false,
+            padding_scheme: None,
+        };
+
+        let validate_err = validate_listener_spec(&spec()).unwrap_err().to_string();
+        let proxy = Arc::new(EchoTcpProxy {
+            dials: AtomicUsize::new(0),
+            seen: StdMutex::new(Vec::new()),
+            health: meow_common::ProxyHealth::new(),
+        });
+        let runtime_err = match AnytlsListener::new(echo_tunnel(&proxy), "in-a".into(), spec()) {
+            Ok(_) => panic!("path-shaped private-key material must fail listener construction"),
+            Err(err) => err.to_string(),
+        };
+        for err in [validate_err, runtime_err] {
+            assert!(err.contains("private-key"), "{err}");
+            assert!(!err.contains(PRIVATE_KEY), "{err}");
+            for window in PRIVATE_KEY.as_bytes().windows(4) {
+                let fragment = std::str::from_utf8(window).unwrap();
+                assert!(
+                    !err.contains(fragment),
+                    "constructor diagnostic leaks fragment {fragment:?}: {err}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&unique);
+        std::mem::forget(dir);
     }
 
     /// F21: auth → settings → healthy stream (SynAck + echo data) →

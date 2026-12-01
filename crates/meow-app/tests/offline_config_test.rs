@@ -789,3 +789,352 @@ async fn config_test_named_tun_validates_offline() {
         );
     }
 }
+
+#[cfg(feature = "ss")]
+#[tokio::test]
+async fn config_test_rejects_static_bad_ss_cipher_even_when_lenient() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("bad-static-ss.yaml");
+    std::fs::write(
+        &config,
+        "strict: false\nproxies:\n  - name: ssout\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: definitely-not-a-cipher\n    password: test-secret\nrules: ['MATCH,ssout']\n",
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    assert!(
+        !output.status.success(),
+        "a terminal static leaf parse failure must fail -t: {output:?}"
+    );
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(logs.contains("ssout"), "{logs}");
+    assert!(logs.contains("cipher"), "{logs}");
+    assert!(!logs.contains("Configuration test passed"), "{logs}");
+    assert!(!logs.contains("test-secret"), "{logs}");
+}
+
+#[cfg(feature = "listener-shadowsocks")]
+#[tokio::test]
+async fn config_test_rejects_ss_listener_cipher_and_key_material() {
+    for (cipher, password) in [
+        ("definitely-not-a-cipher", "test-secret"),
+        ("2022-blake3-aes-128-gcm", "not-valid-base64-key"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("bad-ss-listener.yaml");
+        std::fs::write(
+            &config,
+            format!("listeners:\n  - name: edge-ss\n    type: shadowsocks\n    listen: 127.0.0.1\n    port: 0\n    cipher: {cipher}\n    password: {password}\nrules: ['MATCH,DIRECT']\n"),
+        )
+        .unwrap();
+        let output = run_offline(directory.path(), &config).await;
+        assert!(
+            !output.status.success(),
+            "{cipher}/{password} must fail -t: {output:?}"
+        );
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(logs.contains("edge-ss"), "{logs}");
+        assert!(!logs.contains("test-secret"), "{logs}");
+        assert!(!logs.contains("not-valid-base64-key"), "{logs}");
+        assert!(!logs.contains("Configuration test passed"), "{logs}");
+    }
+}
+
+#[cfg(feature = "listener-anytls")]
+#[tokio::test]
+async fn config_test_rejects_anytls_missing_pem_material() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("bad-anytls.yaml");
+    std::fs::write(
+        &config,
+        "listeners:\n  - name: edge-anytls\n    type: anytls\n    listen: 127.0.0.1\n    port: 0\n    certificate: missing-cert.pem\n    private-key: missing-key.pem\n    users: {alice: test-secret}\nrules: ['MATCH,DIRECT']\n",
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    assert!(
+        !output.status.success(),
+        "missing AnyTLS PEM files must fail -t: {output:?}"
+    );
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(logs.contains("edge-anytls"), "{logs}");
+    assert!(logs.contains("certificate"), "{logs}");
+    assert!(!logs.contains("test-secret"), "{logs}");
+    assert!(!logs.contains("Configuration test passed"), "{logs}");
+}
+
+#[cfg(feature = "listener-anytls")]
+#[tokio::test]
+async fn config_test_never_leaks_anytls_path_shaped_private_key() {
+    const PRIVATE_KEY: &str = "ak7A9f2Qm8Zx4Lw1Vc6N3y";
+    let directory = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(directory.path().join("cert.pem"), cert.cert.pem()).unwrap();
+    let config = directory.path().join("bad-anytls-key.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "listeners:
+  - name: edge-anytls
+    type: anytls
+    listen: 127.0.0.1
+    port: 0
+    certificate: cert.pem
+    private-key: {PRIVATE_KEY}
+    users: {{alice: test-secret}}
+rules: ['MATCH,DIRECT']
+"
+        ),
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{logs}");
+    assert!(logs.contains("edge-anytls"), "{logs}");
+    assert!(logs.contains("private-key"), "{logs}");
+    assert!(!logs.contains(PRIVATE_KEY), "{logs}");
+    for window in PRIVATE_KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !logs.contains(fragment),
+            "-t leaks fragment {fragment:?}: {logs}"
+        );
+    }
+}
+
+/// With `SKIP_SAFE_PATH_CHECK=1` the containment exemption warns loudly —
+/// and that warning is the one surface the sanitized read errors cannot
+/// cover: a private key mistaken for an out-of-root path must not be echoed
+/// through it (codex r3). The exemption itself, the path verdict, and the
+/// failure of `-t` all stay exactly as without the redaction.
+#[cfg(feature = "listener-anytls")]
+#[tokio::test]
+async fn config_test_skip_safe_path_never_leaks_anytls_path_shaped_private_key() {
+    const PRIVATE_KEY: &str = "ak7A9f2Qm8Zx4Lw1Vc6N3y";
+    let directory = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(directory.path().join("cert.pem"), cert.cert.pem()).unwrap();
+    let config = directory.path().join("bad-anytls-key.yaml");
+    // The traversal prefix carries the input outside every safe root on any
+    // platform, so the exemption warning is the only way it can surface.
+    std::fs::write(
+        &config,
+        format!(
+            "listeners:
+  - name: edge-anytls
+    type: anytls
+    listen: 127.0.0.1
+    port: 0
+    certificate: cert.pem
+    private-key: ../../../../../../{PRIVATE_KEY}
+    users: {{alice: test-secret}}
+rules: ['MATCH,DIRECT']
+"
+        ),
+    )
+    .unwrap();
+    let mut command = offline_command();
+    command
+        .env("SKIP_SAFE_PATH_CHECK", "1")
+        .args(["-d"])
+        .arg(directory.path())
+        .arg("-f")
+        .arg(&config);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .expect("offline validation must finish without network access")
+        .unwrap();
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{logs}");
+    assert!(
+        logs.contains("SKIP_SAFE_PATH_CHECK"),
+        "the exemption warning must still fire: {logs}"
+    );
+    assert!(logs.contains("private-key"), "{logs}");
+    assert!(!logs.contains(PRIVATE_KEY), "{logs}");
+    for window in PRIVATE_KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !logs.contains(fragment),
+            "-t leaks fragment {fragment:?}: {logs}"
+        );
+    }
+}
+
+#[cfg(feature = "gost-plugin")]
+#[tokio::test]
+async fn config_test_never_leaks_sip003_string_private_key() {
+    const PRIVATE_KEY: &str = "pk7A9f2Qm8Zx4Lw1Vc6N3y";
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("bad-gost.yaml");
+    std::fs::write(
+        &config,
+        format!("proxies:\n  - name: gost-mtls\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;tls=true;private-key={PRIVATE_KEY};certificate=missing-cert\"\nrules: ['MATCH,gost-mtls']\n"),
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{logs}");
+    assert!(logs.contains("gost-mtls"), "{logs}");
+    assert!(logs.contains("private-key"), "{logs}");
+    assert!(!logs.contains(PRIVATE_KEY), "{logs}");
+    for window in PRIVATE_KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !logs.contains(fragment),
+            "-t leaks fragment {fragment:?}: {logs}"
+        );
+    }
+}
+
+/// The same malformed GOST WebSocket path fixture as the runtime tests:
+/// `-t` renders the terminal parse error, which must keep the field and
+/// failure class without echoing the credential-bearing query string.
+#[cfg(feature = "gost-plugin")]
+#[tokio::test]
+async fn config_test_never_leaks_gost_path_query_credential() {
+    const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("bad-gost-path.yaml");
+    std::fs::write(
+        &config,
+        format!("connection-notes: true\nproxies:\n  - name: gost-path\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;path=/ws?token={PATH_TOKEN}&label=bad value\"\nrules:\n  - MATCH,gost-path\n"),
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{logs}");
+    assert!(logs.contains("gost-path"), "{logs}");
+    assert!(
+        logs.contains("'path' contains an invalid character"),
+        "{logs}"
+    );
+    assert!(
+        !logs.contains("Configuration test passed"),
+        "a failed validation must not print the success banner: {logs}"
+    );
+    assert!(!logs.contains(PATH_TOKEN), "{logs}");
+    for window in PATH_TOKEN.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !logs.contains(fragment),
+            "-t leaks fragment {fragment:?}: {logs}"
+        );
+    }
+}
+
+/// `-t` shares the static-leaf diagnostic surface with the runtime
+/// placeholder path: credential material in a failing node must never
+/// reach validation output — it lands in CI logs and config-management
+/// pipelines. Matrix per codex r1: SS AEAD-2022 key material (base64
+/// decode errors carry byte/offset details — a single-byte leak in
+/// decimal form), iPSK lists, mappings misfiled under `smux`, and UUIDs.
+/// The scan hunts full values, 4-byte fragments, and the base64 artifact
+/// words through which single bytes leak.
+#[tokio::test]
+async fn config_test_never_leaks_node_credentials() {
+    const SS_KEY: &str = "q8uVZ3kcmE9xT2pwNzR1Qa!!";
+    const IPSK: &str = "c2VjcmV0LWlwc2t!";
+    const UPSK: &str = "MTIzNDU2Nzg5MDEyMzQ1Ng==";
+    const SMUX_PASSWORD: &str = "pwX7q9Zm2vK4wQ";
+    const SMUX_KEY: &str = "kR3t8Bw5yN1pLz";
+    const BAD_UUID: &str = "zz31381d-6324-4d53-ad4f-8cda48b30811";
+    const TROJAN_PASSWORD: &str = "trJ9x4Qw7vZ2mP";
+    const SECRETS: &[&str] = &[
+        SS_KEY,
+        IPSK,
+        UPSK,
+        SMUX_PASSWORD,
+        SMUX_KEY,
+        BAD_UUID,
+        TROJAN_PASSWORD,
+    ];
+
+    // `-t` exits at the first terminal failure, so each failure mode gets
+    // its own one-node document — every run scans the full output.
+    let nodes = [
+        format!(
+            "  - name: ss-key\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: 2022-blake3-aes-128-gcm\n    password: \"{SS_KEY}\"\n"
+        ),
+        format!(
+            "  - name: ss-ipsk\n    type: ss\n    server: 127.0.0.1\n    port: 8389\n    cipher: 2022-blake3-aes-128-gcm\n    password: \"{IPSK}:{UPSK}\"\n"
+        ),
+        format!(
+            "  - name: badmux\n    type: vless\n    server: vless.test\n    port: 443\n    uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n    smux:\n      enabled:\n        password: {SMUX_PASSWORD}\n        private-key: {SMUX_KEY}\n"
+        ),
+        format!("  - name: baduuid\n    type: vless\n    server: vless.test\n    port: 443\n    uuid: \"{BAD_UUID}\"\n"),
+        format!(
+            "  - name: badtrojan\n    type: trojan\n    server: trojan.test\n    port: 443\n    password: {TROJAN_PASSWORD}\n    smux: \"{TROJAN_PASSWORD}\"\n"
+        ),
+    ];
+    for node in nodes {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!("proxies:\n{node}rules:\n  - MATCH,DIRECT\n"),
+        )
+        .unwrap();
+        let output = run_offline(directory.path(), &config).await;
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "a terminal static-leaf failure must fail validation: {logs}"
+        );
+        assert!(
+            !logs.contains("Configuration test passed"),
+            "a failed validation must not print the success banner: {logs}"
+        );
+        for secret in SECRETS {
+            assert!(
+                !logs.contains(secret),
+                "the validation output leaks the full secret {secret:?}: {logs}"
+            );
+            if secret.len() > 4 {
+                for window in secret.as_bytes().windows(4) {
+                    let fragment = std::str::from_utf8(window).unwrap();
+                    assert!(
+                        !logs.contains(fragment),
+                        "the validation output leaks fragment {fragment:?} of {secret:?}: {logs}"
+                    );
+                }
+            }
+        }
+        for artifact in ["symbol", "offset", "Invalid input length"] {
+            assert!(
+                !logs.contains(artifact),
+                "the validation output carries a base64 byte/offset artifact ({artifact}): {logs}"
+            );
+        }
+    }
+}

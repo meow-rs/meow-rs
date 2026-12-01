@@ -74,11 +74,11 @@ pub mod wireguard;
 pub(crate) mod stream_sniff;
 
 #[cfg(feature = "listener-anytls")]
-pub use anytls::{AnytlsListener, AnytlsListenerSpec};
+pub use anytls::{validate_listener_spec, AnytlsListener, AnytlsListenerSpec};
 #[cfg(feature = "listener-mixed")]
 pub use mixed::MixedListener;
 #[cfg(feature = "listener-shadowsocks")]
-pub use shadowsocks::{ShadowsocksListener, SsObfsMode};
+pub use shadowsocks::{validate_listener_material, ShadowsocksListener, SsObfsMode};
 pub use sniffer::SnifferRuntime;
 #[cfg(feature = "listener-tun")]
 pub(crate) mod sniffer_quic;
