@@ -3111,7 +3111,7 @@ pub fn publish_respect_rules(dns: &meow_config::DnsConfig, tunnel: &Tunnel) {
         "caller must hold the CONFIG_MUTATION lane"
     );
     if let Some(cell) = &dns.respect_rules_cell {
-        meow_tunnel::rules_dialer::publish(cell, tunnel, dns.proxy_resolver.clone());
+        meow_tunnel::rules_dialer::publish(cell, tunnel, dns.respect_rules_bootstrap.clone());
     }
 }
 

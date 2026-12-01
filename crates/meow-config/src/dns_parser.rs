@@ -68,6 +68,7 @@ pub async fn parse_dns(
                 enabled: false,
                 proxy_resolver: None,
                 respect_rules_cell: None,
+                respect_rules_bootstrap: None,
             });
         }
     };
@@ -355,6 +356,41 @@ pub async fn parse_dns(
         ))
     };
 
+    // mihomo `respect-rules` bootstrap parity: the dial-time resolution of a
+    // rule-routed *upstream* hostname runs on the `default-nameserver`
+    // resolver — in mihomo every list's clients are `transform`ed with the
+    // one `defaultResolver` (dns/resolver.go), so main, fallback and policy
+    // upstreams all share its DNS view. `proxy-server-nameserver` is a
+    // different view (it exists for *node* hostnames), and using it here can
+    // pick a different route — or fail outright on split-horizon views.
+    // `None` when the flag is off or the list is empty; a hostname upstream
+    // then fails its dial loudly instead of falling back to the wrong view.
+    let respect_rules_bootstrap = if respect_rules && !default_ns_urls.is_empty() {
+        let mut bootstrap_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
+        if use_hosts && use_system_hosts {
+            merge_system_hosts(&mut bootstrap_hosts).await;
+        }
+        Some(Arc::new(
+            Resolver::new_with_bootstrap_with_proxies(
+                default_ns_urls.clone(),
+                vec![],
+                vec![],
+                DnsMode::Normal,
+                bootstrap_hosts,
+                use_hosts,
+                crate::effective_ipv6(raw.ipv6),
+                None,
+                None,
+                proxy_registry,
+                crate::is_offline_validate(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("default-nameserver: {e}"))?,
+        ))
+    } else {
+        None
+    };
+
     // Build nameserver-policy if configured.
     let policy = if let Some(nsp_map) = &effective_policy {
         if nsp_map.is_empty() {
@@ -529,6 +565,7 @@ pub async fn parse_dns(
         enabled: true,
         proxy_resolver,
         respect_rules_cell,
+        respect_rules_bootstrap,
     })
 }
 
@@ -716,6 +753,14 @@ fn is_ip_literal_addr(addr: &str) -> bool {
 /// a hung query, so the config is refused instead.
 fn reject_proxied_quic_hostname(entry: &NameServerEntry) -> Result<(), anyhow::Error> {
     if entry.proxy.is_none() || entry.url.needs_bootstrap().is_none() {
+        return Ok(());
+    }
+    // The respect-rules sentinel is exempt: its dialer resolves the hostname
+    // *locally* before the rule scan and pins writes to the answer, so the
+    // QUIC peer is known before the handshake — the shape mihomo's
+    // `dns/doq.go` relies on (bootstrap first, original hostname kept for
+    // TLS). An explicit `#PROXY` tag is remote resolution, still refused.
+    if entry.proxy.as_deref() == Some(meow_dns::RESPECT_RULES_PROXY) {
         return Ok(());
     }
     let quic = match &entry.url {
@@ -1320,31 +1365,41 @@ async fn build_policy_resolvers(
                 // through bootstrap exactly like an untagged entry.
                 //
                 // `dns.respect-rules`: an untagged entry joins the
-                // rule-routed set (`RawDns::respect_rules`). It is still
-                // bootstrapped — a rule-routed upstream must reach the
-                // engine as an address so IP/GEOIP rules can match it, and
-                // so the dial never re-enters the resolver serving it.
+                // rule-routed set (`RawDns::respect_rules`). Like a tagged
+                // entry it keeps its hostname: the rule-routed dialer
+                // resolves the name per dial — so `DOMAIN` rules can match
+                // it, `IP-CIDR`/`GEOIP` see the current address, and a
+                // renumbered upstream is picked up — exactly as mihomo,
+                // where every list's hostname upstream is bootstrapped at
+                // dial time through the default resolver. Freezing the
+                // startup address here instead would route the frozen IP
+                // (usually straight to `MATCH,DIRECT`) for the resolver
+                // generation's whole lifetime.
                 let tagged_route = proxy.is_some();
+                let mut rule_routed = false;
                 let proxy = match proxy {
                     Some(handle) => Some(handle),
                     // Fail closed: an unproxied client here would silently
                     // dial a `respect-rules` upstream direct, which is the
                     // one thing the flag must never do.
-                    None if respect_rules => Some(
-                        proxy_registry
-                            .get(meow_dns::RESPECT_RULES_PROXY)
-                            .cloned()
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "nameserver-policy entry '{key}': dns.respect-rules is on \
-                                     but the rule-routed entry is missing from the proxy \
-                                     registry"
-                                )
-                            })?,
-                    ),
+                    None if respect_rules => {
+                        rule_routed = true;
+                        Some(
+                            proxy_registry
+                                .get(meow_dns::RESPECT_RULES_PROXY)
+                                .cloned()
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "nameserver-policy entry '{key}': dns.respect-rules is on \
+                                         but the rule-routed entry is missing from the proxy \
+                                         registry"
+                                    )
+                                })?,
+                        )
+                    }
                     None => None,
                 };
-                let url = if tagged_route {
+                let url = if tagged_route || rule_routed {
                     Some(entry.url)
                 } else {
                     resolve_policy_hostname_url(entry.url, key, url_str, bootstrap_clients).await
@@ -4876,23 +4931,20 @@ mod tests {
         assert!(out[2].proxy.is_none());
     }
 
-    /// `respect-rules` makes every untagged entry proxied, so a hostname
-    /// `quic://`/`h3=true` upstream must be refused at *load*: the QUIC peer
-    /// is needed before the handshake and a proxied hostname is resolved by
-    /// the adapter. Tagging therefore runs before the QUIC checks.
-    ///
-    /// A build without `quic-dns` refuses the same entry earlier (the
-    /// capability guard), so the assertion accepts either message — both are
-    /// load-time errors, which is the contract.
+    /// A rule-routed hostname `quic://`/`h3=true` upstream is legal: the
+    /// respect-rules dialer resolves the host *locally* before the rule
+    /// scan, so the QUIC peer is known before the handshake — the shape
+    /// mihomo's `dns/doq.go` relies on. A build without `quic-dns` still
+    /// refuses the entry, but only with the capability message.
     #[tokio::test]
-    async fn respect_rules_rejects_a_hostname_quic_upstream_at_load() {
+    async fn respect_rules_accepts_a_hostname_quic_upstream_at_load() {
         let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: true\n  respect-rules: true\n  \
              nameserver: ['quic://dns.example.test']\n  \
              proxy-server-nameserver: [223.5.5.5]\n",
         )
         .unwrap();
-        let Err(err) = parse_dns(
+        match parse_dns(
             &raw,
             None,
             None,
@@ -4902,18 +4954,22 @@ mod tests {
             None,
         )
         .await
-        else {
-            panic!("a rule-routed hostname QUIC upstream must fail the load");
-        };
-        let message = err.to_string();
-        assert!(
-            message.contains("IP-literal") || message.contains("quic-dns"),
-            "{message}"
-        );
+        {
+            Ok(_) => {}
+            Err(err) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("quic-dns") && !message.contains("IP-literal"),
+                    "only the capability guard may refuse a rule-routed hostname QUIC upstream: {message}"
+                );
+            }
+        }
     }
 
-    /// The composition that makes the load-time rejection work: tagging turns
-    /// the entry into a proxied one before the QUIC check reads it.
+    /// The sentinel exemption is precise: the rule-routed entry is allowed
+    /// because its dialer resolves locally, while the same hostname carried
+    /// by an *explicit* tag — remote resolution, unknowable peer — stays
+    /// refused.
     #[test]
     fn tagging_runs_before_the_quic_hostname_check() {
         let entry = NameServerEntry::parse("https://dns.example.test?h3=true").unwrap();
@@ -4922,8 +4978,15 @@ mod tests {
             "untagged: allowed"
         );
         let tagged = apply_respect_rules(vec![entry]);
-        let err = reject_proxied_quic_hostname(&tagged[0])
-            .expect_err("a rule-routed hostname H3 upstream must be rejected");
+        assert!(
+            reject_proxied_quic_hostname(&tagged[0]).is_ok(),
+            "the respect-rules sentinel resolves locally — allowed"
+        );
+        let mut explicitly_tagged =
+            NameServerEntry::parse("https://dns.example.test?h3=true").unwrap();
+        explicitly_tagged.proxy = Some("SOMEWHERE".into());
+        let err = reject_proxied_quic_hostname(&explicitly_tagged)
+            .expect_err("an explicitly tagged hostname H3 upstream must be rejected");
         assert!(err.to_string().contains("IP-literal"), "{err}");
     }
 
@@ -4980,6 +5043,57 @@ mod tests {
             panic!("a nameserver tag naming the sentinel must be rejected");
         };
         assert!(err.to_string().contains("reserved"), "{err}");
+    }
+
+    /// mihomo parity: a rule-routed policy upstream keeps its hostname —
+    /// the rule-routed dialer bootstraps it per dial, so an unresolvable-at-
+    /// startup name must still produce the policy entry (before the fix the
+    /// parse-time bootstrap dropped it). The same parse builds the
+    /// default-nameserver bootstrap resolver the dialer resolves through.
+    #[tokio::test]
+    async fn respect_rules_policy_hostname_entry_is_retained() {
+        let cfg = node_policy_config(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver: [rcode://success]
+  proxy-server-nameserver: [rcode://success]
+  default-nameserver: [rcode://success]
+  nameserver-policy:
+    '+.bogus.test': udp://nonexistent.invalid
+",
+        )
+        .await;
+        let policy = cfg
+            .resolver
+            .nameserver_policy()
+            .expect("the policy survives an unresolvable-at-startup hostname");
+        assert!(
+            policy.lookup("x.bogus.test").is_some(),
+            "the rule-routed hostname entry must be retained, not bootstrapped away"
+        );
+        assert!(
+            cfg.respect_rules_bootstrap.is_some(),
+            "default-nameserver builds the rule-routed bootstrap resolver"
+        );
+    }
+
+    /// No default-nameserver → no bootstrap resolver: a rule-routed
+    /// hostname upstream then fails its dial loudly (mihomo fails the
+    /// exchange the same way) instead of silently borrowing the
+    /// proxy-server view.
+    #[tokio::test]
+    async fn respect_rules_bootstrap_absent_without_default_nameserver() {
+        let cfg = node_policy_config(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver: [rcode://success]
+  proxy-server-nameserver: [rcode://success]
+",
+        )
+        .await;
+        assert!(cfg.respect_rules_bootstrap.is_none());
     }
 
     async fn node_policy_config(yaml: &str) -> DnsConfig {

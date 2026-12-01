@@ -516,7 +516,10 @@ impl DriverTask {
         let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
         rand::rng().fill_bytes(&mut scid);
         let scid = quiche::ConnectionId::from_ref(&scid);
-        let mut conn = quiche::connect(Some(&self.sni), &scid, local, self.server, &mut config)
+        // The path quiche dials is the peer the dial actually reached —
+        // for a proxied hostname upstream the address the rule-routed
+        // dialer resolved, not the bootstrapped placeholder `self.server`.
+        let mut conn = quiche::connect(Some(&self.sni), &scid, local, io.peer, &mut config)
             .map_err(quic_error)?;
 
         let mut h3_conn: Option<h3::Connection> = None;
@@ -678,27 +681,31 @@ impl DriverTask {
         match &self.proxy {
             Some(proxy) => {
                 use meow_common::{ConnType, Metadata, Network};
-                // A proxied *hostname* upstream is resolved by the proxy, so
-                // the peer address is unknown until after the handshake — but
-                // quiche needs it *before* (it drops packets from an unknown
-                // path), so this combination cannot work. Refuse it instead of
-                // hanging until the query timeout; the config layer rejects it
-                // at load, this is the belt-and-braces guard.
-                if self.proxy_target.is_some() {
-                    return Err(ClientError::Protocol(
-                        "DNS over QUIC through a proxy needs an IP-literal server address: \
-                         the QUIC peer must be known before the handshake, and a proxied \
-                         hostname is resolved remotely",
-                    ));
-                }
-                let dst_ip = self.server.ip();
-                let host = smol_str::SmolStr::from(dst_ip.to_string());
-                let dst_port = self.server.port();
+                let (host, dst_ip, dst_port) = match &self.proxy_target {
+                    // A hostname upstream carries its name — mihomo keeps
+                    // the original host for TLS and bootstraps the peer
+                    // address before the handshake (dns/doq.go). The config
+                    // layer only lets this shape through for the
+                    // respect-rules dialer, whose per-dial resolution pins
+                    // writes to the answer; the conn then reports that
+                    // address as local fact, which is exactly the peer
+                    // quiche must dial — it drops packets from a path it
+                    // did not dial.
+                    Some((host, port)) => (smol_str::SmolStr::from(host.as_ref()), None, *port),
+                    None => {
+                        let dst_ip = self.server.ip();
+                        (
+                            smol_str::SmolStr::from(dst_ip.to_string()),
+                            Some(dst_ip),
+                            self.server.port(),
+                        )
+                    }
+                };
                 let metadata = Metadata {
                     network: Network::Udp,
                     conn_type: ConnType::Inner,
                     host,
-                    dst_ip: Some(dst_ip),
+                    dst_ip,
                     dst_port,
                     // Resolver housekeeping: a `lazy` group serving this dial
                     // must not count it as use (ADR-0012).
@@ -710,9 +717,20 @@ impl DriverTask {
                 )
                 .await
                 .map_err(|e| ClientError::Io(e.into_io_error("dns-via-proxy udp dial")))?;
+                let peer = match dst_ip {
+                    Some(ip) => meow_common::canonical_socket_addr(SocketAddr::new(ip, dst_port)),
+                    None => conn
+                        .local_udp_destination(self.server)
+                        .map(meow_common::canonical_socket_addr)
+                        .ok_or(ClientError::Protocol(
+                            "DNS over QUIC through a proxy needs an IP-literal server address: \
+                             the QUIC peer must be known before the handshake, and a proxied \
+                             hostname is resolved remotely",
+                        ))?,
+                };
                 Ok(Io {
                     kind: IoKind::Proxied(conn),
-                    peer: self.server,
+                    peer,
                 })
             }
             None => {

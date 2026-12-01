@@ -226,6 +226,12 @@ pub struct DnsConfig {
     /// owning application must install its tunnel-backed dialer (startup and
     /// each DNS install) or those dials fail.
     pub respect_rules_cell: Option<meow_dns::RespectRulesCell>,
+    /// `dns.respect-rules` bootstrap resolver built from
+    /// `dns.default-nameserver` — the resolver the rule-routed dialer uses
+    /// for a hostname upstream's dial-time resolution (mihomo hands every
+    /// list's clients the one `defaultResolver`). `None` when the flag is
+    /// off or no default-nameserver is configured.
+    pub respect_rules_bootstrap: Option<Arc<Resolver>>,
 }
 
 /// Listener specification — the `type:` field of a `listeners:` entry together
