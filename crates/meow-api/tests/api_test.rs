@@ -3111,6 +3111,54 @@ async fn put_configs_force_rejects_global_placeholder_ntp_target() {
     );
 }
 
+/// Codex r3: the forced verbatim fallback's declared-name mirror parses
+/// with external SIP003 plugin spawns suppressed — a `GLOBAL` static leaf
+/// whose plugin binary does not exist still constructs fine there, so the
+/// mirror would wave through a candidate the real lenient build already
+/// rejected at the built-map NTP gate (the spawn failure binds the leaf
+/// dead). The build's own NTP rejection is the authoritative verdict the
+/// mirror cannot re-judge, so the commit layer must refuse before the
+/// fallback: 400, with the committed document and the routing snapshot
+/// untouched.
+#[tokio::test]
+async fn put_configs_force_rejects_ntp_target_failed_plugin_spawn() {
+    let _globals_lane = process_globals_lane().await;
+    let live = meow_config::parse_raw_yaml(
+        "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\nrules: ['MATCH,DIRECT']\n",
+    )
+    .unwrap();
+    let state = test_state(live);
+    // Every field valid except the external plugin binary, which does not
+    // exist: the runtime build's spawn failure binds `GLOBAL` dead and the
+    // NTP gate rejects, while the dry-run mirror strips the plugin and
+    // constructs a plain SS node instead.
+    let yaml = "mode: rule\nntp:\n  enable: true\n  dialer-proxy: GLOBAL\n\
+        proxies:\n  - {name: GLOBAL, type: ss, server: 127.0.0.1, port: 8388, cipher: aes-128-gcm, password: ordinary-password, plugin: nonexistent-plugin-binary-xyz}\n\
+        rules: ['MATCH,DIRECT']\n";
+
+    let before = state.tunnel.route_snapshot();
+    let status = put_config_yaml(&state, yaml, false).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the built candidate must reject a dead-plugin GLOBAL dialer"
+    );
+    let status = put_config_yaml(&state, yaml, true).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the build's own NTP rejection must reach the commit layer before the verbatim fallback"
+    );
+    assert!(
+        state.raw_config.read().proxies.is_none(),
+        "the rejected document must not persist"
+    );
+    assert!(
+        Arc::ptr_eq(&before, &state.tunnel.route_snapshot()),
+        "the routing snapshot must be untouched"
+    );
+}
+
 /// Issue #974: under `force`, a `dns:` section that fails its rebuild
 /// keeps the previous resolver — but a candidate whose EFFECTIVE
 /// store-fake-ip flag (profile > dns > false) differs from the committed

@@ -2299,7 +2299,7 @@ async fn apply_raw_to_tunnel(
         state.tunnel.dns_outbound_cell(),
     )
     .await
-    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let meow_config::RebuildResult {
         proxies,
         rules,
@@ -3298,7 +3298,10 @@ async fn rebuild_from_raw_runtime_async(
     // The tunnel's dns-outbound indirection — `type: dns` leaves the
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meow_dns::DnsOutboundCell,
-) -> Result<meow_config::RebuildResult, String> {
+) -> Result<meow_config::RebuildResult, anyhow::Error> {
+    // The error stays typed across the boundary: the PUT handler downcasts
+    // the built-map `ntp.dialer-proxy` rejection — a verdict the forced
+    // verbatim fallback's dry-run mirror cannot re-judge (codex r3).
     // Carry the caller's tracing dispatcher into the rebuild thread — the
     // same propagation `spawn_blocking_with_current_dispatcher` applies
     // inside meow-config — so warnings emitted there reach the subscriber
@@ -3318,8 +3321,7 @@ async fn rebuild_from_raw_runtime_async(
         })
     })
     .await
-    .map_err(|e| format!("config rebuild task failed: {e}"))?
-    .map_err(|e| e.to_string())
+    .map_err(|e| anyhow::anyhow!("config rebuild task failed: {e}"))?
 }
 
 // ── Subscriptions ────────────────────────────────────────────────────
@@ -5594,7 +5596,31 @@ async fn put_configs(
                         tracing::error!(
                             "forced config reload still failed: {e2}; keeping previous routing"
                         );
-                        forced.push(e2);
+                        // The lenient build is the most permissive one the
+                        // next startup can run, so when its failure IS the
+                        // built-map `ntp.dialer-proxy` gate the verdict is
+                        // authoritative: the document can never boot as
+                        // written. The verbatim fallback cannot re-judge it —
+                        // its mirror parses with external plugin spawns
+                        // suppressed, so a node dead only because its plugin
+                        // never started constructs fine there and the gate
+                        // would pass a startup-fatal document (codex r3).
+                        if e2.chain().any(
+                            <dyn std::error::Error + 'static>::is::<
+                                meow_config::NtpDialerTargetRejection,
+                            >,
+                        ) {
+                            return reload_rejected(
+                                StatusCode::BAD_REQUEST,
+                                &format!(
+                                    "config validation failed under force, and the failure \
+                                     is the candidate's ntp.dialer-proxy gate — a document \
+                                     the build itself rejected there cannot be committed \
+                                     verbatim: {e2}"
+                                ),
+                            );
+                        }
+                        forced.push(e2.to_string());
                         None
                     }
                 }

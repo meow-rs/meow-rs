@@ -8495,6 +8495,28 @@ pub fn resolve_ntp(raw: &raw::RawConfig) -> Result<NtpConfig, anyhow::Error> {
     })
 }
 
+/// The built-map `ntp.dialer-proxy` rejection as a structured type the
+/// commit layer can downcast. A forced `PUT /configs` retries the rebuild
+/// leniently and falls back to a verbatim commit when even that fails —
+/// but a failure that IS this gate is the build's own authoritative
+/// verdict on the document, which the fallback's declared-name mirror
+/// cannot re-judge: the mirror parses with external plugin spawns
+/// suppressed, so a node dead only because its plugin never started looks
+/// live there (codex r3). Carrying the type across the rebuild boundary
+/// lets the API refuse the candidate instead of committing a document the
+/// next startup rejects the same way. Display text is the gate's original
+/// message — the type exists for `downcast`, not for new wording.
+#[derive(Debug)]
+pub struct NtpDialerTargetRejection(String);
+
+impl std::fmt::Display for NtpDialerTargetRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NtpDialerTargetRejection {}
+
 /// The `ntp.enable + dialer-proxy` reference gate every prospective
 /// routing publication runs (issue #974): an enabled named target must
 /// resolve to a built top-level proxy/group or `DIRECT` — provider-only
@@ -8523,6 +8545,7 @@ pub(crate) fn check_ntp_dialer_target(
     check_ntp_dialer_target_impl(cfg, |name| {
         name == "DIRECT" || (proxies.contains_key(name) && !placeholder_names.contains(name))
     })
+    .map_err(|e| anyhow::Error::new(NtpDialerTargetRejection(e.to_string())))
 }
 
 /// The duplicate-name gate for `proxy-groups:` — one implementation shared
