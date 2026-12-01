@@ -323,8 +323,22 @@ impl ProxyAdapter for RulesDialer {
         // the check to the member they select (mihomo's `Selector`/
         // `URLTest`/`Fallback`/`LoadBalance` `IsL3Protocol`), so unwrap the
         // same way before deciding.
-        if resolved.dst_ip.is_some() && terminal_is_local(&target.adapter, &resolved) {
-            resolved.host = smol_str::SmolStr::default();
+        if resolved.dst_ip.is_some() {
+            // Probe the shape the dial would have after clearing, not the
+            // rule-scan shape. Consistent-hashing selects on `host` when one
+            // is present and on `dst_ip` otherwise, so a pre-clearing probe
+            // can pick a transparent member that the post-clearing dial
+            // would not use. When this hypothetical probe answers true,
+            // clearing below makes `resolved` identical to `probe`, so every
+            // destination-keyed selection uses the same key; when the answer
+            // is false the host stays — conservative retention, which can
+            // lose the collapse optimization but never strips the domain a
+            // remote pick may need.
+            let mut probe = resolved.clone();
+            probe.host = smol_str::SmolStr::default();
+            if terminal_is_local(&target.adapter, &probe) {
+                resolved.host = smol_str::SmolStr::default();
+            }
         }
         target.adapter.dial_tcp(&resolved).await
     }
@@ -1128,15 +1142,33 @@ mod tests {
     /// chain offers about the host-clearing decision.
     struct TypedTcpRecording {
         health: ProxyHealth,
+        name: &'static str,
         adapter_type: AdapterType,
         addr: &'static str,
         dial_seen: SeenMetaCell,
         over_seen: SeenMetaCell,
     }
+
+    fn tcp_recording(
+        name: &'static str,
+        adapter_type: AdapterType,
+        addr: &'static str,
+        dial_seen: SeenMetaCell,
+        over_seen: SeenMetaCell,
+    ) -> Arc<dyn Proxy> {
+        Arc::new(TypedTcpRecording {
+            health: ProxyHealth::new(),
+            name,
+            adapter_type,
+            addr,
+            dial_seen,
+            over_seen,
+        })
+    }
     #[async_trait::async_trait]
     impl ProxyAdapter for TypedTcpRecording {
         fn name(&self) -> &str {
-            "hop"
+            self.name
         }
         fn addr(&self) -> &str {
             self.addr
@@ -1188,7 +1220,10 @@ mod tests {
 
     /// The tunnel is returned because the dialer holds only a weak handle
     /// to it — dropping it here would invalidate every later dial.
-    fn tcp_relay_dialer(relay: Arc<dyn Proxy>) -> (RulesDialer, Metadata, crate::Tunnel) {
+    fn tcp_relay_dialer_for_host(
+        relay: Arc<dyn Proxy>,
+        host: &str,
+    ) -> (RulesDialer, Metadata, crate::Tunnel) {
         let mut proxies: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
         proxies.insert(smol_str::SmolStr::new("HIT"), relay);
         let resolver = Arc::new(meow_dns::Resolver::new(
@@ -1208,12 +1243,16 @@ mod tests {
         );
         let dialer = RulesDialer::new(
             tunnel.weak_inner(),
-            Some(hosts_resolver(&[("dns.example.test", "192.0.2.53")])),
+            Some(hosts_resolver(&[(host, "192.0.2.53")])),
         );
         let mut meta = upstream_meta("192.0.2.53");
-        meta.host = "dns.example.test".into();
+        meta.host = host.into();
         meta.dst_ip = None;
         (dialer, meta, tunnel)
+    }
+
+    fn tcp_relay_dialer(relay: Arc<dyn Proxy>) -> (RulesDialer, Metadata, crate::Tunnel) {
+        tcp_relay_dialer_for_host(relay, "dns.example.test")
     }
 
     /// The TCP twin of the UDP collapse: a relay whose chain is entirely
@@ -1230,13 +1269,13 @@ mod tests {
             Arc::new(std::sync::Mutex::new(None));
         let sink: Arc<std::sync::Mutex<Option<SeenMeta>>> = Arc::new(std::sync::Mutex::new(None));
         let hop = || {
-            Arc::new(TypedTcpRecording {
-                health: ProxyHealth::new(),
-                adapter_type: AdapterType::Direct,
-                addr: "",
-                dial_seen: Arc::clone(&dial_seen),
-                over_seen: Arc::clone(&sink),
-            }) as Arc<dyn Proxy>
+            tcp_recording(
+                "hop",
+                AdapterType::Direct,
+                "",
+                Arc::clone(&dial_seen),
+                Arc::clone(&sink),
+            )
         };
         let relay =
             Arc::new(meow_proxy::RelayGroup::new("HIT", vec![hop(), hop()])) as Arc<dyn Proxy>;
@@ -1264,20 +1303,20 @@ mod tests {
         let sink: Arc<std::sync::Mutex<Option<SeenMeta>>> = Arc::new(std::sync::Mutex::new(None));
         let over_seen: Arc<std::sync::Mutex<Option<SeenMeta>>> =
             Arc::new(std::sync::Mutex::new(None));
-        let direct = Arc::new(TypedTcpRecording {
-            health: ProxyHealth::new(),
-            adapter_type: AdapterType::Direct,
-            addr: "",
-            dial_seen: Arc::clone(&sink),
-            over_seen: Arc::clone(&sink),
-        }) as Arc<dyn Proxy>;
-        let remote = Arc::new(TypedTcpRecording {
-            health: ProxyHealth::new(),
-            adapter_type: AdapterType::Vless,
-            addr: "node.test:443",
-            dial_seen: Arc::clone(&sink),
-            over_seen: Arc::clone(&over_seen),
-        }) as Arc<dyn Proxy>;
+        let direct = tcp_recording(
+            "direct",
+            AdapterType::Direct,
+            "",
+            Arc::clone(&sink),
+            Arc::clone(&sink),
+        );
+        let remote = tcp_recording(
+            "remote",
+            AdapterType::Vless,
+            "node.test:443",
+            Arc::clone(&sink),
+            Arc::clone(&over_seen),
+        );
         let relay =
             Arc::new(meow_proxy::RelayGroup::new("HIT", vec![direct, remote])) as Arc<dyn Proxy>;
         let (dialer, meta, _tunnel) = tcp_relay_dialer(relay);
@@ -1291,6 +1330,124 @@ mod tests {
         assert_eq!(
             host, "dns.example.test",
             "a mixed chain forwards the host to the remote-resolution hop"
+        );
+    }
+
+    /// `[DPA(direct→socks5), DIRECT]` is not a transparent chain on TCP:
+    /// flattening preserves the entry wrapper precisely so its `dial_tcp`
+    /// can traverse the configured front. The probe must not clear the host
+    /// merely because the wrapper delegates `adapter_type()` to its direct
+    /// inner — the front is the remote-resolution terminal that needs the
+    /// domain form.
+    #[tokio::test]
+    async fn entry_dialer_proxy_relay_tcp_retains_the_host_for_its_front() {
+        let front_dial: SeenMetaCell = Arc::new(std::sync::Mutex::new(None));
+        let sink: SeenMetaCell = Arc::new(std::sync::Mutex::new(None));
+        let front = tcp_recording(
+            "front",
+            AdapterType::Socks5,
+            "front.test:1080",
+            Arc::clone(&front_dial),
+            Arc::clone(&sink),
+        );
+        let registry = meow_proxy::dialer::ProxyRegistry::default();
+        let mut front_proxies: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        front_proxies.insert("front".into(), Arc::clone(&front));
+        registry.publish(Arc::new(front_proxies));
+
+        let inner = tcp_recording(
+            "direct-inner",
+            AdapterType::Direct,
+            "",
+            Arc::clone(&sink),
+            Arc::clone(&sink),
+        );
+        let entry_dpa: Arc<dyn Proxy> = Arc::new(meow_proxy::DialerProxyAdapter::new(
+            inner,
+            meow_proxy::dialer::DialerTarget::new("front", &registry),
+        ));
+        let tail = tcp_recording(
+            "tail",
+            AdapterType::Direct,
+            "",
+            Arc::clone(&sink),
+            Arc::clone(&sink),
+        );
+        let relay =
+            Arc::new(meow_proxy::RelayGroup::new("HIT", vec![entry_dpa, tail])) as Arc<dyn Proxy>;
+        let (dialer, meta, _tunnel) = tcp_relay_dialer(relay);
+        let _ = dialer.dial_tcp(&meta).await;
+
+        let (host, dst_ip) = front_dial
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the entry DPA dialed its configured front");
+        assert_eq!(dst_ip, Some("192.0.2.53".parse().unwrap()));
+        assert_eq!(
+            host, "dns.example.test",
+            "the socks5 front must receive the domain form, not only the bootstrap IP"
+        );
+    }
+
+    /// Consistent-hashing keys on `host` while it is present and on `dst_ip`
+    /// after clearing. For two members, `example.com` selects slot 0 and
+    /// `192.0.2.53` selects slot 1 under the fixed FNV/jump-hash mapping;
+    /// both public-suffix configurations reduce `dns.example.com` to
+    /// `example.com`. The pre-fix probe therefore saw the direct member,
+    /// cleared the host, and the real dial selected the remote member with
+    /// an empty host. Probing the post-clearing shape refuses the local
+    /// verdict for that no-fixed-point case, so the host survives end to
+    /// end (the conservative direction) instead of being stripped before a
+    /// member the probe did not select.
+    #[tokio::test]
+    async fn consistent_hashing_relay_tcp_retains_host_when_member_key_would_change() {
+        let direct_dial: SeenMetaCell = Arc::new(std::sync::Mutex::new(None));
+        let remote_dial: SeenMetaCell = Arc::new(std::sync::Mutex::new(None));
+        let sink: SeenMetaCell = Arc::new(std::sync::Mutex::new(None));
+        let direct = tcp_recording(
+            "lb-direct",
+            AdapterType::Direct,
+            "",
+            Arc::clone(&direct_dial),
+            Arc::clone(&sink),
+        );
+        let remote = tcp_recording(
+            "lb-remote",
+            AdapterType::Vless,
+            "node.test:443",
+            Arc::clone(&remote_dial),
+            Arc::clone(&sink),
+        );
+        let lb: Arc<dyn Proxy> = Arc::new(meow_proxy::LoadBalanceGroup::new(
+            "lb",
+            vec![direct, remote],
+            meow_proxy::LbStrategy::ConsistentHashing,
+        ));
+        let tail = tcp_recording(
+            "tail",
+            AdapterType::Direct,
+            "",
+            Arc::clone(&sink),
+            Arc::clone(&sink),
+        );
+        let relay = Arc::new(meow_proxy::RelayGroup::new("HIT", vec![lb, tail])) as Arc<dyn Proxy>;
+        let (dialer, meta, _tunnel) = tcp_relay_dialer_for_host(relay, "dns.example.com");
+        let _ = dialer.dial_tcp(&meta).await;
+
+        assert!(
+            remote_dial.lock().unwrap().is_none(),
+            "the retained host keys the real dial to the direct member"
+        );
+        let (host, dst_ip) = direct_dial
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the host-keyed dial selected the direct member");
+        assert_eq!(dst_ip, Some("192.0.2.53".parse().unwrap()));
+        assert_eq!(
+            host, "dns.example.com",
+            "a member-key change must never leave a remote hop with an empty host"
         );
     }
 

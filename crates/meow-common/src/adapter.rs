@@ -233,7 +233,10 @@ pub trait ProxyAdapter: Send + Sync {
     /// for UDP the exit an all-transparent chain collapses onto, for TCP
     /// the first hop, which dials the final target verbatim when no
     /// non-transparent hop remains in the chain. Other groups are walked
-    /// by the caller through [`Self::unwrap_proxy`].
+    /// by the caller through [`Self::unwrap_proxy`]. A TCP caller probing
+    /// whether an already-resolved host may be cleared must supply the
+    /// post-clearing metadata shape: destination-keyed groups (consistent-hashing
+    /// load-balance) otherwise select with a key the dial will not use.
     fn terminal_is_local_resolution(&self, _metadata: &Metadata) -> bool {
         matches!(
             self.adapter_type(),

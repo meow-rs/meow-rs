@@ -579,9 +579,14 @@ impl ProxyAdapter for RelayGroup {
     /// DIRECT hop receives the final target with host and `dst_ip` both set
     /// and prefers re-resolution. Any non-transparent hop answers `false`:
     /// the host rides the chain to the proxy that resolves it remotely.
-    /// (WireGuard counts as non-transparent here exactly as the leaf
-    /// classification counts it as local: its tunnel needs only `dst_ip`,
-    /// which the dialer always fills, so either answer is inert for it.)
+    /// An entry-position `DialerProxyAdapter` is never a transparent no-op,
+    /// even when its inner reads `Direct`: flattening keeps the wrapper at
+    /// hop 0 precisely because its `dial_tcp` traverses the configured
+    /// front. Non-entry wrappers stay transparent — `connect_over`
+    /// delegates to the inner adapter. (WireGuard counts as non-transparent
+    /// here exactly as the leaf classification counts it as local: its
+    /// tunnel needs only `dst_ip`, which the dialer always fills, so either
+    /// answer is inert for it.)
     ///
     /// Peeked (`touch = false`) so the probe costs no usage counters, same
     /// as `support_udp`.
@@ -599,7 +604,12 @@ impl ProxyAdapter for RelayGroup {
                     AdapterType::Direct | AdapterType::Compatible | AdapterType::WireGuard
                 )
             }
-            _ => hops.iter().all(is_transparent_hop) && !hops.is_empty(),
+            _ => {
+                !hops.is_empty()
+                    && hops.iter().enumerate().all(|(i, hop)| {
+                        is_transparent_hop(hop) && !(i == 0 && is_dialer_proxy(hop))
+                    })
+            }
         }
     }
 
@@ -2082,6 +2092,41 @@ mod tests {
         assert!(
             group.is_dialer_proxy_non_transparent(),
             "the entry DPA's forced count manufactured the no-exit — Unusable"
+        );
+    }
+
+    /// The TCP terminal probe applies the same entry-position DPA carve-out
+    /// as `udp_exit`: the wrapper reads `Direct` through its inner, but hop 0
+    /// dials through its configured front rather than passing the chain
+    /// through unchanged. A non-entry wrapper stays a transparent no-op.
+    #[test]
+    fn relay_tcp_entry_transparent_dpa_is_not_a_local_terminal() {
+        let entry_dpa: Arc<dyn Proxy> = Arc::new(DialerProxyAdapter::new(
+            MockProxy::direct(),
+            crate::dialer::DialerTarget::new(
+                "front-never-resolved",
+                &crate::dialer::ProxyRegistry::default(),
+            ),
+        ));
+        let chained = RelayGroup::new("tcp-dpa-direct", vec![entry_dpa, MockProxy::direct()]);
+        let meta = Metadata {
+            network: meow_common::Network::Tcp,
+            host: "target.example".into(),
+            dst_ip: Some("192.0.2.53".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(
+            !chained.terminal_is_local_resolution(&meta),
+            "the entry DPA's front dial must not read as a direct collapse"
+        );
+
+        let plain = RelayGroup::new(
+            "tcp-direct-direct",
+            vec![MockProxy::direct(), MockProxy::direct()],
+        );
+        assert!(
+            plain.terminal_is_local_resolution(&meta),
+            "a bare all-direct chain remains the local-terminal control"
         );
     }
 
