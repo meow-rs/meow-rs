@@ -3328,6 +3328,183 @@ mod tests {
         );
     }
 
+    /// Spec §11 row 1/2 end-to-end through the real routing entry: a static
+    /// leaf that fails to parse keeps its name bound dead, so the rule
+    /// naming it RESOLVES to the placeholder — TCP and UDP alike — instead
+    /// of sliding to a later rule or the implicit DIRECT. The loopback
+    /// listener counting accepts is the discriminator: sliding anywhere
+    /// else would physically dial it.
+    #[tokio::test]
+    async fn failed_static_leaf_rule_resolves_to_placeholder_and_never_dials() {
+        let yaml = "proxies:\n  - name: ssout\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: definitely-not-a-cipher\n    password: x\nrules:\n  - MATCH,ssout\n";
+        let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+        let tunnel = test_tunnel();
+        tunnel.update_routing(
+            rebuilt.proxies,
+            rebuilt.rules,
+            Default::default(),
+            Default::default(),
+        );
+
+        // A loopback target that must never be contacted: any slide to
+        // DIRECT (or any other live adapter) would physically reach it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+                let _ = tx.send(());
+            }
+        });
+
+        for network in [Network::Tcp, Network::Udp] {
+            let meta = Metadata {
+                host: "127.0.0.1".into(),
+                dst_port: port,
+                network,
+                ..Default::default()
+            };
+            let adapter = tunnel
+                .inner()
+                .resolve_proxy(&meta)
+                .await
+                .expect("the rule must still resolve")
+                .adapter;
+            assert_eq!(
+                adapter.name(),
+                "ssout",
+                "{network:?} must resolve to the placeholder, not slide past it"
+            );
+            let err = match network {
+                Network::Tcp => adapter
+                    .dial_tcp(&meta)
+                    .await
+                    .err()
+                    .expect("the placeholder must refuse TCP")
+                    .to_string(),
+                _ => adapter
+                    .dial_udp(&meta)
+                    .await
+                    .err()
+                    .expect("the placeholder must refuse UDP")
+                    .to_string(),
+            };
+            assert!(err.contains("ssout"), "{err}");
+        }
+        // Nothing reached the loopback target on either network.
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the loopback target must receive zero connections"
+        );
+    }
+
+    /// The same placeholder ahead of a `DIRECT` continuation: traffic the
+    /// first rule covers stays on the dead node, while a genuinely MISSING
+    /// target keeps the #513 scan-continuation semantics — the control pair
+    /// proving the placeholder is what pins the rule, not rule scanning in
+    /// general.
+    #[tokio::test]
+    async fn placeholder_pins_its_rule_while_missing_target_still_slides() {
+        use meow_rules::{domain_suffix::DomainSuffixRule, final_rule::FinalRule};
+
+        let yaml = "proxies:\n  - name: ssout\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: definitely-not-a-cipher\n    password: x\n";
+        let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+        let tunnel = test_tunnel();
+        tunnel.update_routing(
+            rebuilt.proxies,
+            vec![
+                Box::new(DomainSuffixRule::new("dead.example.com", "ssout")),
+                Box::new(DomainSuffixRule::new("gone.example.com", "ghost")),
+                Box::new(FinalRule::new("DIRECT")),
+            ],
+            Default::default(),
+            Default::default(),
+        );
+        // The failed leaf's rule resolves to it, even though DIRECT is
+        // one scan step away.
+        let meta = Metadata {
+            host: "x.dead.example.com".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let adapter = tunnel.inner().resolve_proxy(&meta).await.unwrap().adapter;
+        assert_eq!(adapter.name(), "ssout", "the placeholder must pin its rule");
+        // The control: a name that was never declared still slides.
+        let meta = Metadata {
+            host: "x.gone.example.com".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let adapter = tunnel.inner().resolve_proxy(&meta).await.unwrap().adapter;
+        assert_eq!(
+            adapter.name(),
+            "DIRECT",
+            "a truly missing target keeps sliding (#513 control)"
+        );
+    }
+
+    /// An invalid `type: direct` leaf inside a relay carries the neutral
+    /// `Unavailable` tag, so relay cannot treat it as a transparent hop and
+    /// strip it: the chain fails before any dial instead of collapsing to
+    /// the surviving leg.
+    #[tokio::test]
+    async fn relay_with_invalid_direct_fails_before_any_dial() {
+        use meow_rules::final_rule::FinalRule;
+
+        let yaml = "proxies:\n  - name: bad-direct\n    type: direct\n    connect-timeout: fast\n  - name: good\n    type: direct\nproxy-groups:\n  - name: rel\n    type: relay\n    proxies: [bad-direct, good]\n";
+        let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+        assert!(
+            rebuilt.proxies.contains_key("rel"),
+            "the relay group must build with the dead hop bound"
+        );
+        let tunnel = test_tunnel();
+        tunnel.update_routing(
+            rebuilt.proxies,
+            vec![Box::new(FinalRule::new("rel"))],
+            Default::default(),
+            Default::default(),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+                let _ = tx.send(());
+            }
+        });
+        let meta = Metadata {
+            host: "127.0.0.1".into(),
+            dst_port: port,
+            ..Default::default()
+        };
+        let adapter = tunnel
+            .inner()
+            .resolve_proxy(&meta)
+            .await
+            .expect("the relay must resolve as a target")
+            .adapter;
+        assert_eq!(adapter.name(), "rel");
+        let err = adapter
+            .dial_tcp(&meta)
+            .await
+            .err()
+            .expect("the chain must fail through the dead hop")
+            .to_string();
+        assert!(err.contains("bad-direct"), "{err}");
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "a stripped transparent hop would have dialed the loopback target"
+        );
+    }
+
     /// A rule targeting a group whose selected member is PASS also skips —
     /// the match loop walks `unwrap_proxy(metadata, false)` for the type
     /// tag without committing selection side effects.
