@@ -899,12 +899,14 @@ mod tests {
         );
     }
 
+    type SeenMetaCell = Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>>;
+
     /// A recording UDP adapter whose `adapter_type` is selectable, so the
     /// terminal probe can be exercised across leaf classifications.
     struct TypedUdpRecording {
         health: ProxyHealth,
         adapter_type: AdapterType,
-        seen: Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>>,
+        seen: SeenMetaCell,
     }
     #[async_trait::async_trait]
     impl ProxyAdapter for TypedUdpRecording {
