@@ -79,8 +79,8 @@ rules:
   time — when meow's own listener may already be the system resolver — there
   is deliberately no system-DNS fallback: `respect-rules` with a hostname
   upstream and an empty `default-nameserver` is a config error at load
-  (IP-literal-only configs and explicitly tagged entries need no bootstrap
-  and stay valid). When the dial
+  (IP-literal-only configs and entries with a resolvable explicit proxy tag
+  need no bootstrap and stay valid). When the dial
   routes to a direct/L3 terminal, the upstream is dialed at the bootstrap
   answer — the direct-nameserver split view is deliberately not honored for
   DNS-infrastructure upstreams, exactly as mihomo's TCP path already does.

@@ -156,11 +156,12 @@ pub async fn parse_dns(
     // point, so the resolver carries a forwarding cell and the owning
     // application publishes the real dialer afterwards.
     //
-    // Tagging runs *before* the QUIC checks below on purpose: a rule-routed
-    // entry is a proxied one, and a proxied hostname `quic://`/`h3=true`
-    // upstream must be refused at load (the QUIC peer is needed before the
-    // handshake). Tagging is pure — nothing here builds clients — so this
-    // ordering carries no panic risk.
+    // Tagging runs *before* the QUIC checks below on purpose: an explicitly
+    // tagged hostname `quic://`/`h3=true` upstream is refused at load (the
+    // QUIC peer is needed before the handshake, and a remote-resolution proxy
+    // cannot know it), while the rule-routed sentinel is exempt — its dialer
+    // bootstraps the hostname locally before the handshake. Tagging is pure —
+    // nothing here builds clients — so this ordering carries no panic risk.
     let respect_rules = dns.respect_rules.unwrap_or(false);
     let respect_rules_cell: Option<meow_dns::RespectRulesCell> = if respect_rules {
         // mihomo parity: the bootstrap resolver for proxy server hostnames is
@@ -282,11 +283,12 @@ pub async fn parse_dns(
     let policy_bootstrap_clients: Vec<Arc<DnsClient>> = if respect_rules {
         if default_ns_urls.is_empty() {
             warn!(
-                "dns.respect-rules: no 'default-nameserver' — hostname entries in the \
-                 nameserver policy cannot be bootstrapped and are skipped, and a hostname \
-                 in proxy-server-nameserver falls back to system DNS at build time or \
-                 fails resolution; add an IP-literal default-nameserver (rule-routed \
-                 hostname upstreams already failed validation at load)"
+                "dns.respect-rules: no 'default-nameserver' — untagged hostname entries in \
+                 the nameserver policies cannot be bootstrapped and are skipped, while an \
+                 untagged hostname in proxy-server-nameserver itself falls back to system \
+                 DNS at build time or fails resolution (a validly tagged entry resolves \
+                 remotely and needs neither); add an IP-literal default-nameserver \
+                 (rule-routed hostname upstreams already failed validation at load)"
             );
         }
         build_policy_bootstrap_clients(&default_ns_urls, &[])

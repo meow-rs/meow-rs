@@ -3080,21 +3080,6 @@ pub async fn reconcile_dns_config(
     })
 }
 
-/// Publish `dns.resolver` to every consumer that must not lag a route
-/// swap: the tunnel slot, the process-wide host-resolver hook, and a live
-/// standalone `dns.listen` server's resolver slot.
-///
-/// Commit paths call this BEFORE `update_routing`/`reload_routing` — the
-/// swap drops the old `RouteTable` and its dialer-registry cell, so a
-/// consumer still serving the old resolver would see its chained `#name`
-/// upstreams fail closed until `publish_dns` ran (issue #533 review).
-/// Idempotent: `publish_dns` re-runs the same installs (and additionally
-/// handles listener rebinds). Writing the slot of a soon-to-be-rebound
-/// server is harmless — it either keeps serving on the new generation or
-/// is torn down moments later.
-///
-/// Callers must hold the `CONFIG_MUTATION` lane (issue #543) — the slot
-/// swap must be ordered against the commit that produced `dns`.
 /// Publish a generation's `dns.respect-rules` dialer into its cell.
 ///
 /// Deliberately **not** part of [`install_resolver_everywhere`]: the resolver
@@ -3115,6 +3100,21 @@ pub fn publish_respect_rules(dns: &meow_config::DnsConfig, tunnel: &Tunnel) {
     }
 }
 
+/// Publish `dns.resolver` to every consumer that must not lag a route
+/// swap: the tunnel slot, the process-wide host-resolver hook, and a live
+/// standalone `dns.listen` server's resolver slot.
+///
+/// Commit paths call this BEFORE `update_routing`/`reload_routing` — the
+/// swap drops the old `RouteTable` and its dialer-registry cell, so a
+/// consumer still serving the old resolver would see its chained `#name`
+/// upstreams fail closed until `publish_dns` ran (issue #533 review).
+/// Idempotent: `publish_dns` re-runs the same installs (and additionally
+/// handles listener rebinds). Writing the slot of a soon-to-be-rebound
+/// server is harmless — it either keeps serving on the new generation or
+/// is torn down moments later.
+///
+/// Callers must hold the `CONFIG_MUTATION` lane (issue #543) — the slot
+/// swap must be ordered against the commit that produced `dns`.
 pub fn install_resolver_everywhere(
     tunnel: &Tunnel,
     dns_server: &RwLock<Option<DnsServerHandle>>,
