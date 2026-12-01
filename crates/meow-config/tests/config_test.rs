@@ -5834,6 +5834,15 @@ mod sip003_plugin_credential_hygiene {
             }
         }
         let sink = Sink(Arc::new(Mutex::new(Vec::new())));
+        // A global discard subscriber keeps bare-thread warnings from caching
+        // `Interest::never` before this scoped capture first hits the callsite.
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())
             .with_ansi(false)
