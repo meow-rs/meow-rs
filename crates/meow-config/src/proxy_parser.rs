@@ -3299,7 +3299,7 @@ fn parse_vless(
     config: &HashMap<String, serde_json::Value>,
     dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
     global_client_fingerprint: Option<&str>,
-) -> std::result::Result<VlessAdapter, String> {
+) -> std::result::Result<VlessAdapter, StaticProxyError> {
     let server = config
         .get("server")
         .and_then(|v| v.as_str())
@@ -3318,7 +3318,8 @@ fn parse_vless(
              (would be silently truncated — wrong destination, no diagnostic)",
             &server[..server.len().min(20)],
             server.len()
-        ));
+        )
+        .into());
     }
 
     let udp = config
@@ -3395,11 +3396,10 @@ fn parse_vless(
             // Hard error if vless-vision feature is not compiled in (Class A).
             #[cfg(not(feature = "vless-vision"))]
             {
-                return Err(
+                return Err(StaticProxyError::build_gap(
                     "vless: flow xtls-rprx-vision requires the `vless-vision` Cargo feature; \
-                     rebuild with --features vless-vision"
-                        .into(),
-                );
+                     rebuild with --features vless-vision",
+                ));
             }
             #[cfg(feature = "vless-vision")]
             Some(VlessFlow::XtlsRprxVision)
@@ -3413,7 +3413,8 @@ fn parse_vless(
                 "vless: flow '{flow_str}' is deprecated and insecure; \
                  use `flow: xtls-rprx-vision` instead. \
                  (upstream: adapter/outbound/vless.go accepts this; we reject — Class A ADR-0002)"
-            ));
+            )
+            .into());
         }
 
         other => {
@@ -3423,7 +3424,8 @@ fn parse_vless(
             return Err(format!(
                 "vless: unknown flow '{other}'; valid values: '' or 'xtls-rprx-vision'. \
                  (upstream: ignores unknown flows; we reject — Class A ADR-0002)"
-            ));
+            )
+            .into());
         }
     };
 
@@ -3453,7 +3455,8 @@ fn parse_vless(
                  '{network}'); Vision hands the connection to the raw TLS socket, which \
                  a {network} transport does not expose, and Xray servers reject it too. \
                  Remove `flow` or `network`."
-            ));
+            )
+            .into());
         } else if !tls {
             return Err(
                 "vless: flow xtls-rprx-vision requires `tls: true` (or REALITY); \
@@ -3624,7 +3627,8 @@ fn parse_vless(
                 return Err(format!(
                     "vless: h2-opts.host must not be empty for proxy '{name}' \
                      (H2 requires at least one authority value)"
-                ));
+                )
+                .into());
             }
             let h2_cfg = H2Config { path, hosts };
             chain.push(Box::new(H2Layer::new(h2_cfg)));
@@ -3655,7 +3659,8 @@ fn parse_vless(
                         return Err(format!(
                             "vless: http-upgrade-opts.headers has {} entries (max {MAX_EXTRA_HEADERS})",
                             m.len()
-                        ));
+                        )
+                        .into());
                     }
                     m.iter()
                         .filter_map(|(k, v)| {
@@ -3681,7 +3686,7 @@ fn parse_vless(
         _other => {
             return Err(
                 "vless: unsupported network; valid values: tcp, ws, grpc, h2, httpupgrade, xhttp"
-                    .to_string(),
+                    .into(),
             );
         }
     }
@@ -4416,20 +4421,22 @@ fn parse_vless_encryption(
 /// Without the feature: accept only `""`/`"none"`; reject everything else with a
 /// diagnostic that points at the missing feature for the ML-KEM string.
 #[cfg(all(feature = "vless", not(feature = "vless-encryption")))]
-fn parse_vless_encryption(encryption: &str) -> std::result::Result<(), String> {
+fn parse_vless_encryption(encryption: &str) -> std::result::Result<(), StaticProxyError> {
     if encryption.is_empty() || encryption == "none" {
         return Ok(());
     }
     if encryption.starts_with("mlkem768x25519plus") {
-        return Err(format!(
+        // A recognized Encryption format on a build that lacks it — the
+        // operator cannot repair this by editing the document.
+        return Err(StaticProxyError::build_gap(format!(
             "vless: encryption '{encryption}' (VLESS post-quantum Encryption) requires the \
              `vless-encryption` Cargo feature; rebuild with --features vless-encryption"
-        ));
+        )));
     }
-    Err(format!(
+    Err(StaticProxyError::invalid(format!(
         "vless: encryption '{encryption}' is not supported; set `encryption: none`, omit the \
          field, or use `mlkem768x25519plus…` on a build with the `vless-encryption` feature"
-    ))
+    )))
 }
 
 /// Decode a base64 raw-url string the way Go's `base64.RawURLEncoding` does:

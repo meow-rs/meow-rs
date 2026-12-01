@@ -1811,3 +1811,135 @@ proxies:
         "proxy with invalid padding shape must be skipped"
     );
 }
+
+// ─── Compile-gap classification (codex r3) ──────────────────────────────────
+//
+// A node asking for a compiled-out capability is a build gap — the operator
+// cannot repair it by editing the document — while a malformed value stays an
+// invalid configuration. `parse_vless` used to flatten both into
+// `InvalidConfiguration` through the `String` error type, so the feature
+// gates' recompile hints were prefixed `invalid configuration:`, contradicting
+// the diagnostic. The class surfaces in the dead placeholder's dial error.
+
+/// Dial the dead placeholder once and return its error text.
+#[allow(
+    dead_code,
+    reason = "only the compile-gap classification tests below use it, and they are feature-gated off in default builds"
+)]
+async fn placeholder_dial_error(config: &meow_config::Config, name: &str) -> String {
+    let proxy = config
+        .proxies
+        .get(name)
+        .unwrap_or_else(|| panic!("{name} must stay bound as a placeholder"));
+    assert!(!proxy.alive(), "{name} must be dead");
+    proxy
+        .dial_tcp(&meow_common::Metadata::default())
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{name} TCP must fail"))
+        .to_string()
+}
+
+#[cfg(all(feature = "vless", not(feature = "vless-vision")))]
+#[tokio::test]
+async fn vision_flow_compile_gap_is_a_build_gap() {
+    let yaml = r#"
+proxies:
+  - name: v
+    type: vless
+    server: example.com
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    flow: "xtls-rprx-vision"
+"#;
+    let config = load_config_from_str(yaml)
+        .await
+        .expect("config load must succeed (placeholder bound)");
+    let err = placeholder_dial_error(&config, "v").await;
+    assert!(
+        err.contains("unavailable in this build"),
+        "the vision compile gap must classify as a build gap: {err}"
+    );
+    assert!(
+        !err.contains("invalid configuration"),
+        "the recompile hint must not read as a configuration defect: {err}"
+    );
+    assert!(err.contains("vless-vision"), "{err}");
+}
+
+#[cfg(all(feature = "vless", not(feature = "vless-encryption")))]
+#[tokio::test]
+async fn mlkem_encryption_compile_gap_is_a_build_gap() {
+    let yaml = r#"
+proxies:
+  - name: v
+    type: vless
+    server: example.com
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    encryption: mlkem768x25519plus.native.0rtt.DA7B2WRj7X2zGFwMelbIbcaoUrpLjzoPpmydYW8NvQW
+"#;
+    let config = load_config_from_str(yaml)
+        .await
+        .expect("config load must succeed (placeholder bound)");
+    let err = placeholder_dial_error(&config, "v").await;
+    assert!(
+        err.contains("unavailable in this build"),
+        "the encryption compile gap must classify as a build gap: {err}"
+    );
+    assert!(
+        !err.contains("invalid configuration"),
+        "the recompile hint must not read as a configuration defect: {err}"
+    );
+    assert!(err.contains("vless-encryption"), "{err}");
+}
+
+#[cfg(all(feature = "vless", not(feature = "vless-encryption")))]
+#[tokio::test]
+async fn unknown_encryption_format_stays_invalid_configuration() {
+    let yaml = r#"
+proxies:
+  - name: v
+    type: vless
+    server: example.com
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    encryption: aes-128-gcm
+"#;
+    let config = load_config_from_str(yaml)
+        .await
+        .expect("config load must succeed (placeholder bound)");
+    let err = placeholder_dial_error(&config, "v").await;
+    assert!(
+        err.contains("invalid configuration"),
+        "an unrecognized encryption format is a configuration defect, not a build gap: {err}"
+    );
+    assert!(!err.contains("unavailable in this build"), "{err}");
+}
+
+#[cfg(all(feature = "vless", not(feature = "vless-vision")))]
+#[tokio::test]
+async fn unknown_flow_stays_invalid_configuration() {
+    let yaml = r#"
+proxies:
+  - name: v
+    type: vless
+    server: example.com
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    tls: true
+    flow: "xtls-rprx-invented"
+"#;
+    let config = load_config_from_str(yaml)
+        .await
+        .expect("config load must succeed (placeholder bound)");
+    let err = placeholder_dial_error(&config, "v").await;
+    assert!(
+        err.contains("invalid configuration"),
+        "an unknown flow is a configuration defect, not a build gap: {err}"
+    );
+    assert!(!err.contains("unavailable in this build"), "{err}");
+}
