@@ -307,35 +307,91 @@ type BoxStream = Box<dyn Stream>;
 /// Matches `reality_tls::REALITY_HANDSHAKE_TIMEOUT`.
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Shared completion state of the spawned upgrade task. Polling a
+/// `JoinHandle` directly cannot serve a split stream: tokio retains only
+/// the last registered join waker, but with early data the whole request
+/// head can be accepted before the upgrade finishes, so both split halves
+/// park on the upgrade — waking only the last one leaves the other asleep
+/// while the peer waits for bytes only it can send. Re-driving the other
+/// waiters from the observing poll would still depend on the join-woken
+/// half staying alive to re-poll; a half cancelled inside the upgrade
+/// window (select timeouts, relay teardown) would re-strand the survivor.
+/// So completion itself is the broadcast: the task stores its result here
+/// and wakes every subscriber, and the mutex ordering makes registration
+/// race-free — a poller either registers before the store (and is woken)
+/// or observes the stored result. This costs one uncontended lock per poll
+/// during the upgrade phase only; the connected hot path never sees it.
+#[derive(Default)]
+struct UpgradeShared {
+    inner: std::sync::Mutex<UpgradeSharedInner>,
+}
+
+#[derive(Default)]
+struct UpgradeSharedInner {
+    /// `Some` once the task has finished. The first observer takes the
+    /// result out; a later poller after a failure still terminates on the
+    /// stable resolved error rather than hanging.
+    result: Option<io::Result<WebSocketStream<BoxStream>>>,
+    resolved: bool,
+    waiters: Vec<Waker>,
+}
+
+impl UpgradeShared {
+    fn complete(&self, result: io::Result<WebSocketStream<BoxStream>>) {
+        let waiters = {
+            let mut inner = self.inner.lock().expect("upgrade shared state");
+            if inner.resolved {
+                // Only the panic guard can complete twice — the real
+                // outcome is already stored and must win.
+                return;
+            }
+            inner.result = Some(result);
+            inner.resolved = true;
+            std::mem::take(&mut inner.waiters)
+        };
+        for w in waiters {
+            w.wake();
+        }
+    }
+
+    /// `Poll::Ready` with the stored outcome once the upgrade resolves,
+    /// `Poll::Pending` otherwise. Terminal outcomes are consumed exactly
+    /// once: the half that transitions the stream to connected takes the
+    /// `Ok`, and after a failure the first observer takes the real error
+    /// while later pollers receive the stable resolved error.
+    fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<WebSocketStream<BoxStream>>> {
+        let mut inner = self.inner.lock().expect("upgrade shared state");
+        if inner.resolved {
+            return Poll::Ready(
+                inner
+                    .result
+                    .take()
+                    .unwrap_or_else(|| Err(io::Error::other("ws upgrade task already resolved"))),
+            );
+        }
+        if !inner.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+            inner.waiters.push(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
 /// Guard around the spawned upgrade task. Aborting on drop releases the
 /// inner stream (and its fd) as soon as the caller abandons the upgrade —
 /// a oneshot `Receiver` drop did not cancel the task, so a hung peer
 /// could pin the fd indefinitely (issue #669). A `JoinHandle` keeps
 /// `WsStream: Sync` without boxing the non-Sync handshake future.
 struct UpgradeTask {
-    handle: tokio::task::JoinHandle<io::Result<WebSocketStream<BoxStream>>>,
-    /// Set once the handle resolves — a `JoinHandle` panics when polled
-    /// after completion, but a caller that retries after a failed
-    /// upgrade polls us again; return a stable terminal error instead.
-    done: bool,
+    /// Never polled — held purely so `Drop` can abort the handshake task.
+    handle: tokio::task::JoinHandle<()>,
+    shared: Arc<UpgradeShared>,
 }
 
 impl Future for UpgradeTask {
     type Output = io::Result<WebSocketStream<BoxStream>>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.done {
-            return Poll::Ready(Err(io::Error::other("ws upgrade task already resolved")));
-        }
-        match Pin::new(&mut self.handle).poll(cx) {
-            Poll::Ready(result) => {
-                self.done = true;
-                // JoinError is only reachable if the task panicked
-                // (aborts happen on drop, when nothing polls the guard).
-                Poll::Ready(result.unwrap_or_else(|e| Err(io::Error::other(e))))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.shared.poll_ready(cx)
     }
 }
 
@@ -440,8 +496,22 @@ fn begin_upgrade(state: &mut PendingState) -> UpgradeTask {
     )
     .expect("WsConfig produces a valid HTTP upgrade request");
 
+    let shared = Arc::new(UpgradeShared::default());
+    let task_shared = Arc::clone(&shared);
     let handle = tokio::spawn(async move {
-        match tokio::time::timeout(
+        // A panic inside the handshake must not strand the waiters: the
+        // guard completes the shared state while unwinding, and the
+        // resolved-check inside `complete` discards its error when the
+        // real outcome was already stored.
+        struct PanicGuard(Arc<UpgradeShared>);
+        impl Drop for PanicGuard {
+            fn drop(&mut self) {
+                self.0
+                    .complete(Err(io::Error::other("ws upgrade task panicked")));
+            }
+        }
+        let guard = PanicGuard(task_shared);
+        let result = match tokio::time::timeout(
             UPGRADE_TIMEOUT,
             tokio_tungstenite::client_async_with_config(request, inner, Some(ws_config())),
         )
@@ -453,12 +523,10 @@ fn begin_upgrade(state: &mut PendingState) -> UpgradeTask {
                 io::ErrorKind::TimedOut,
                 format!("ws upgrade timed out after {UPGRADE_TIMEOUT:?}"),
             )),
-        }
+        };
+        guard.0.complete(result);
     });
-    UpgradeTask {
-        handle,
-        done: false,
-    }
+    UpgradeTask { handle, shared }
 }
 
 // ─── Poll helpers ─────────────────────────────────────────────────────────────
@@ -1538,6 +1606,141 @@ mod tests {
         peer.abort();
     }
 
+    /// Early-data upgrade split-wake shape: once the whole caller write fit
+    /// in the early-data header, both split halves end up parked on the same
+    /// upgrade, but a `JoinHandle` keeps only the last registered waker.
+    /// Completion itself must broadcast to every parked half — waking only
+    /// the reader would leave it waiting for the response while the writer,
+    /// which alone can send the request body the peer is waiting for, stays
+    /// asleep forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upgrade_completion_wakes_every_parked_half() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, peer_io) = tokio::io::duplex(4096);
+        let inner: BoxStream = Box::new(client_io);
+        let mut stream = WsStream::pending(
+            inner,
+            "ws://example.com/".into(),
+            "example.com".into(),
+            Vec::new(),
+            2048,
+            "Sec-WebSocket-Protocol".into(),
+        );
+
+        let (count_w, waker_w) = counting_cx();
+        let mut cx_w = Context::from_waker(&waker_w);
+        let (count_r, waker_r) = counting_cx();
+        let mut cx_r = Context::from_waker(&waker_r);
+
+        // The whole first write fits the early-data buffer: the caller is
+        // done before the upgrade even starts (the VMess header shape).
+        let written = Pin::new(&mut stream).poll_write(&mut cx_w, b"hello");
+        assert!(matches!(written, Poll::Ready(Ok(5))), "{written:?}");
+        assert!(
+            matches!(stream.inner, WsInner::Pending(_)),
+            "a fully buffered write must not start the upgrade"
+        );
+
+        // The writer half parks on the upgrade first, the reader half
+        // second — the ordering that evicts the writer from the join waker.
+        assert!(Pin::new(&mut stream).poll_flush(&mut cx_w).is_pending());
+        assert!(matches!(stream.inner, WsInner::Upgrading(_)));
+        {
+            let mut scratch = [0u8; 8];
+            let mut rb = ReadBuf::new(&mut scratch);
+            assert!(Pin::new(&mut stream)
+                .poll_read(&mut cx_r, &mut rb)
+                .is_pending());
+        }
+
+        // Only now answer the upgrade: both halves are already parked. The
+        // server echoes the subprotocol header — RFC 6455 selection, which
+        // tungstenite enforces on the client; early-data deployments rely on
+        // it to carry the header-mangled payload.
+        let server = tokio::spawn(async move {
+            use tokio_tungstenite::tungstenite::handshake::server::{Callback, Request, Response};
+            struct EchoProtocol;
+            impl Callback for EchoProtocol {
+                fn on_request(
+                    self,
+                    request: &Request,
+                    mut response: Response,
+                ) -> std::result::Result<
+                    Response,
+                    tokio_tungstenite::tungstenite::http::Response<Option<String>>,
+                > {
+                    if let Some(proto) = request.headers().get("sec-websocket-protocol") {
+                        response.headers_mut().insert(
+                            tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_PROTOCOL,
+                            proto.clone(),
+                        );
+                    }
+                    Ok(response)
+                }
+            }
+            let mut ws = tokio_tungstenite::accept_hdr_async(peer_io, EchoProtocol)
+                .await
+                .expect("peer accepts upgrade");
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg.is_binary() {
+                    ws.send(msg).await.expect("peer echoes");
+                }
+            }
+        });
+
+        // Upgrade completion itself is the broadcast: both parked halves
+        // must be woken with no observing poll at all — a JoinHandle would
+        // fire only the last registered one and strand the writer.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while count_r.0.load(std::sync::atomic::Ordering::SeqCst) == 0
+                || count_w.0.load(std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("upgrade completion must wake both parked halves");
+        assert_eq!(
+            count_w.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the writer half is woken exactly once by the completion broadcast"
+        );
+        assert_eq!(
+            count_r.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the reader half is woken exactly once by the completion broadcast"
+        );
+
+        // The first half to re-poll consumes the outcome and finishes the
+        // connected transition; the read itself still pends because the
+        // peer has nothing to echo yet.
+        {
+            let mut scratch = [0u8; 8];
+            let mut rb = ReadBuf::new(&mut scratch);
+            assert!(Pin::new(&mut stream)
+                .poll_read(&mut cx_r, &mut rb)
+                .is_pending());
+        }
+        assert!(
+            matches!(stream.inner, WsInner::Connected(_)),
+            "the observing poll must finish the upgrade transition"
+        );
+
+        // The woken writer can now put the body on the wire; the echo
+        // roundtrip proves both halves make progress after the upgrade.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stream.write_all(b"body").await.expect("write body");
+            stream.flush().await.expect("flush body");
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.expect("read echo");
+            assert_eq!(&reply, b"body");
+        })
+        .await
+        .expect("post-upgrade echo roundtrip hung");
+        server.abort();
+    }
 }
 
 #[cfg(test)]
