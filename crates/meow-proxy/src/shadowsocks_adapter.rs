@@ -522,6 +522,25 @@ impl SsCore {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     {
+        let method = self.server_config.method();
+        // AEAD v1 gets the in-tree zero-copy codec; AEAD-2022, `none`, and
+        // stream ciphers stay on the crate's `ProxyClientStream`.
+        if crate::shadowsocks_fast::is_aead_v1(method) {
+            let mut salt = vec![0u8; method.salt_len()];
+            // `unique: true` registers the salt in the replay filter and
+            // re-rolls on collision — what upstream
+            // `CryptoStream::from_stream` passes for the AEAD category.
+            self.context.generate_nonce(method, &mut salt, true);
+            let fast = crate::shadowsocks_fast::SsFastStream::new(
+                transport,
+                method,
+                self.server_config.key(),
+                &salt,
+                Arc::clone(&self.context),
+                &addr,
+            );
+            return Box::new(SsConn::new(fast, method));
+        }
         Box::new(SsConn::new(
             ProxyClientStream::from_stream(
                 Arc::clone(&self.context),
@@ -529,7 +548,7 @@ impl SsCore {
                 &self.server_config,
                 addr,
             ),
-            self.server_config.method(),
+            method,
         ))
     }
 
@@ -1053,8 +1072,8 @@ enum HeaderState {
 /// (`vless/conn.rs` `poll_flush_deferred_header`) and Snell v6
 /// (`snell/v6.rs` `poll_send_request`) adapters, the deferred header is
 /// flushed from `poll_read`, which the relay polls from the start.
-struct SsConn<T> {
-    inner: ProxyClientStream<T>,
+struct SsConn<S> {
+    inner: S,
     header: HeaderState,
     /// Whether the first payload rides in the header's write. Not with the
     /// `none` cipher: the crate hands `header ‖ payload` to the transport
@@ -1065,8 +1084,8 @@ struct SsConn<T> {
     coalesce: bool,
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> SsConn<T> {
-    fn new(inner: ProxyClientStream<T>, method: CipherKind) -> Self {
+impl<S: AsyncRead + AsyncWrite + Unpin> SsConn<S> {
+    fn new(inner: S, method: CipherKind) -> Self {
         Self {
             inner,
             header: HeaderState::Deferred(None),
@@ -1102,7 +1121,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SsConn<T> {
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<T> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1138,7 +1157,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsConn<T> {
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<T> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -1202,7 +1221,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsConn<T> {
     }
 }
 
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ProxyConn for SsConn<T> {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> ProxyConn for SsConn<S> {}
 
 /// Per-association SIP022 client session for AEAD-2022 UDP (§3.2.2).
 ///
@@ -3518,7 +3537,7 @@ mod ss_conn_tests {
     }
 
     struct Pair {
-        client: SsConn<Recorder>,
+        client: SsConn<ProxyClientStream<Recorder>>,
         writes: Arc<Mutex<Vec<usize>>>,
         server: ProxyServerStream<DuplexStream>,
     }

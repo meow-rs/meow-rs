@@ -245,3 +245,201 @@ async fn server_half_close_keeps_client_upload_alive() {
         .unwrap();
     assert_eq!(&got, b"post-fin upload");
 }
+
+/// Relay-chain regression: the VLESS Encryption record relay rides on an
+/// accept-semantics transport — the fast SS codec, exactly the shape of a
+/// SS/TCP first hop chained into a VLESS Encryption next hop. Such a
+/// transport reports a write accepted while part of the ciphertext is
+/// still connection-owned backlog, so "the write task finished
+/// `write_all`" does not mean the record reached the wire: when the wire
+/// then fills, the tail strands in the codec backlog with only the write
+/// task's waker registered for writability.
+///
+/// Chain of the production deadlock: the read task is already parked on
+/// inbound, the final request record is accepted under backpressure, and
+/// the write task then returns to waiting for the next plaintext chunk.
+/// When the peer later frees capacity, the writability wake reaches the
+/// write task — but it re-polls only the plaintext read, and nothing
+/// else ever drives the codec backlog. The peer waits for the complete
+/// record before responding, so both sides park forever. The write task
+/// must drive the transport flush to completion or real backpressure
+/// *before* going back to wait for plaintext — the same contract the
+/// VMess body writer already keeps (`write_record` ends in `flush`).
+#[cfg(feature = "ss")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_task_drains_ciphertext_tail_when_writability_returns() {
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use shadowsocks::config::ServerType;
+    use shadowsocks::context::Context as SsContext;
+    use shadowsocks::crypto::CipherKind;
+    use shadowsocks::relay::Address;
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+    use super::aead::Aead;
+    use super::client::{spawn_relay, DataPhase};
+    use crate::shadowsocks_fast::{SsFastServerStream, SsFastStream};
+
+    const SS_KEY: &[u8] = b"bench-ss-pw-1234";
+    /// Small enough that one maximum-size record cannot drain in one go.
+    const WIRE_CAP: usize = 2048;
+    /// Exactly one maximum-size record read (`MAX_CHUNK`), so the write
+    /// task frames the whole request into a single record.
+    const REQ_LEN: usize = 8192;
+    const RESPONSE: &[u8] = b"complete-record-response";
+
+    /// Count wire writes that backpressured — proof the test actually
+    /// stranded a ciphertext tail in the codec backlog rather than
+    /// slipping everything through an unfilled pipe — and wire reads that
+    /// backpressured, proving the read task reached its park point.
+    struct PendProbe {
+        inner: DuplexStream,
+        pends: Arc<AtomicUsize>,
+        read_pends: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for PendProbe {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if r.is_pending() {
+                self.read_pends.fetch_add(1, Ordering::SeqCst);
+            }
+            r
+        }
+    }
+
+    impl AsyncWrite for PendProbe {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if r.is_pending() {
+                self.pends.fetch_add(1, Ordering::SeqCst);
+            }
+            r
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// A bare relay data phase with matching counter-direction keys —
+    /// the handshake is irrelevant here; the deadlock lives entirely in
+    /// the record relay's write path.
+    fn data_phase(write_ctx: &[u8], read_ctx: &[u8], key: &[u8]) -> DataPhase {
+        DataPhase {
+            aead: Aead::new(write_ctx, key, true),
+            peer_aead: Some(Aead::new(read_ctx, key, true)),
+            united_key: key.to_vec(),
+            use_aes: true,
+            pre_write: Vec::new(),
+            peer_padding_len: 0,
+            write_ctr: None,
+            read_ctr: None,
+            xor: false,
+            reset_cache: None,
+        }
+    }
+
+    let kind = CipherKind::AES_128_GCM;
+    let (c_wire, s_wire) = duplex(WIRE_CAP);
+    let pends = Arc::new(AtomicUsize::new(0));
+    let read_pends = Arc::new(AtomicUsize::new(0));
+    let probe = PendProbe {
+        inner: c_wire,
+        pends: Arc::clone(&pends),
+        read_pends: Arc::clone(&read_pends),
+    };
+    let ctx_c = SsContext::new_shared(ServerType::Local);
+    let addr = Address::SocketAddress("127.0.0.1:8388".parse().unwrap());
+    let mut salt = vec![0u8; kind.salt_len()];
+    ctx_c.generate_nonce(kind, &mut salt, true);
+    let ss_client = SsFastStream::new(probe, kind, SS_KEY, &salt, ctx_c, &addr);
+    let mut c = spawn_relay(
+        Box::new(ss_client),
+        data_phase(b"test-c2s", b"test-s2c", b"test-united-key"),
+    );
+
+    // The read task must park on inbound *before* any write — the
+    // production ordering, and the discriminating one: a first entry into
+    // the codec's read path after the tail exists would itself drive the
+    // drain, so a write-less flush implementation could still pass. No
+    // backpressure exists yet, so that first entry necessarily ends in a
+    // wire-read park; waiting for it is exact where yields only made the
+    // ordering likely.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while read_pends.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("read task never parked on inbound before the first write");
+
+    // One maximum-size plaintext write: framed as a single record, sealed
+    // into the SS codec in one batch, reported accepted long before the
+    // wire could take it. The wire (2048 bytes) fills and the tail stays
+    // connection-owned inside the codec.
+    let request: Vec<u8> = (0..REQ_LEN).map(|i| (i % 251) as u8).collect();
+    c.write_all(&request)
+        .await
+        .expect("plaintext write accepted into the relay duplex");
+
+    // Wait until the wire actually backpressured — without this gate the
+    // test cannot tell a stranded tail from an unfilled pipe.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while pends.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wire never backpressured: the test failed to strand a ciphertext tail");
+
+    // Release lower-layer write capacity — and nothing else. In
+    // particular no further plaintext is written, so the write task has
+    // no reason of its own to revisit the transport. The server end
+    // starts draining only now: it consumes the SS handshake, reads the
+    // complete request record, and answers it.
+    let server = tokio::spawn(async move {
+        let ctx_s = SsContext::new_shared(ServerType::Server);
+        let mut ss_server = SsFastServerStream::new(s_wire, kind, SS_KEY, ctx_s);
+        ss_server.handshake().await.expect("ss server handshake");
+        let mut s = spawn_relay(
+            Box::new(ss_server),
+            data_phase(b"test-s2c", b"test-c2s", b"test-united-key"),
+        );
+        let mut got = vec![0u8; REQ_LEN];
+        s.read_exact(&mut got)
+            .await
+            .expect("server must receive the complete record");
+        assert_eq!(got, request, "request plaintext must survive the chain");
+        s.write_all(RESPONSE).await.expect("server writes response");
+        // Graceful close waits for the server write task to put the
+        // response on the wire before this endpoint drops.
+        s.shutdown().await.expect("server response drained");
+    });
+
+    let mut resp = vec![0u8; RESPONSE.len()];
+    tokio::time::timeout(std::time::Duration::from_secs(3), c.read_exact(&mut resp))
+        .await
+        .expect(
+            "response never arrived: the ciphertext tail stranded in the codec \
+             backlog with no driver after writability returned",
+        )
+        .expect("client read response");
+    assert_eq!(resp, RESPONSE);
+    server.await.expect("server task");
+}

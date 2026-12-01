@@ -625,6 +625,20 @@ async fn write_loop(
         if wr.write_all(&out).await.is_err() {
             break;
         }
+        // Flush before going back to wait for plaintext — the contract the
+        // VMess body writer already keeps. `write_all` only means the
+        // transport accepted the record: accept-semantics layers (the fast
+        // SS codec in a relay chain, TLS, WS) can still hold the tail in
+        // connection-owned backlog, and once this task parks on the
+        // plaintext read nothing ever drives it out — a peer waiting for
+        // the complete record deadlocks the exchange. No throughput cost:
+        // the flush completes synchronously when the wire is clear, and
+        // under backpressure the codec's admission control would park the
+        // next write anyway — the park just moves here, where the
+        // writability wake re-drives the drain.
+        if wr.flush().await.is_err() {
+            break;
+        }
     }
     let _ = wr.shutdown().await;
 }
