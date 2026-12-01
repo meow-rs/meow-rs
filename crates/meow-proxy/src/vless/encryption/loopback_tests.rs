@@ -293,10 +293,12 @@ async fn write_task_drains_ciphertext_tail_when_writability_returns() {
 
     /// Count wire writes that backpressured — proof the test actually
     /// stranded a ciphertext tail in the codec backlog rather than
-    /// slipping everything through an unfilled pipe.
+    /// slipping everything through an unfilled pipe — and wire reads that
+    /// backpressured, proving the read task reached its park point.
     struct PendProbe {
         inner: DuplexStream,
         pends: Arc<AtomicUsize>,
+        read_pends: Arc<AtomicUsize>,
     }
 
     impl AsyncRead for PendProbe {
@@ -305,7 +307,11 @@ async fn write_task_drains_ciphertext_tail_when_writability_returns() {
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.inner).poll_read(cx, buf)
+            let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if r.is_pending() {
+                self.read_pends.fetch_add(1, Ordering::SeqCst);
+            }
+            r
         }
     }
 
@@ -352,9 +358,11 @@ async fn write_task_drains_ciphertext_tail_when_writability_returns() {
     let kind = CipherKind::AES_128_GCM;
     let (c_wire, s_wire) = duplex(WIRE_CAP);
     let pends = Arc::new(AtomicUsize::new(0));
+    let read_pends = Arc::new(AtomicUsize::new(0));
     let probe = PendProbe {
         inner: c_wire,
         pends: Arc::clone(&pends),
+        read_pends: Arc::clone(&read_pends),
     };
     let ctx_c = SsContext::new_shared(ServerType::Local);
     let addr = Address::SocketAddress("127.0.0.1:8388".parse().unwrap());
@@ -366,11 +374,20 @@ async fn write_task_drains_ciphertext_tail_when_writability_returns() {
         data_phase(b"test-c2s", b"test-s2c", b"test-united-key"),
     );
 
-    // The read task parks on inbound before any write — the production
-    // ordering. Nothing inbound can arrive yet, so a couple of yields
-    // guarantee it reached the park point.
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
+    // The read task must park on inbound *before* any write — the
+    // production ordering, and the discriminating one: a first entry into
+    // the codec's read path after the tail exists would itself drive the
+    // drain, so a write-less flush implementation could still pass. No
+    // backpressure exists yet, so that first entry necessarily ends in a
+    // wire-read park; waiting for it is exact where yields only made the
+    // ordering likely.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while read_pends.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("read task never parked on inbound before the first write");
 
     // One maximum-size plaintext write: framed as a single record, sealed
     // into the SS codec in one batch, reported accepted long before the
