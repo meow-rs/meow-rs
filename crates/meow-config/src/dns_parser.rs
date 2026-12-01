@@ -1164,7 +1164,6 @@ async fn build_nameserver_policy(
             }
             continue;
         }
-
         let resolvers = build_policy_resolvers(
             key,
             value,
@@ -1401,6 +1400,16 @@ async fn build_policy_resolvers(
                 };
                 let url = if tagged_route || rule_routed {
                     Some(entry.url)
+                } else if crate::is_offline_validate() {
+                    // Offline validation substitutes the unreachable
+                    // placeholder synchronously. `-t` performs no real I/O,
+                    // so the whole build polls as one unbroken cascade on the
+                    // caller's stack; descending into the async lookup
+                    // machinery here — work offline mode never executes —
+                    // is what tips a Windows main thread (1 MiB) over in
+                    // debug builds. The runtime path below keeps the full
+                    // resolution, where genuine awaits break the cascade.
+                    offline_policy_url(entry.url, key, url_str, bootstrap_clients)
                 } else {
                     resolve_policy_hostname_url(entry.url, key, url_str, bootstrap_clients).await
                 };
@@ -1472,6 +1481,87 @@ fn reject_reserved_proxy_tag(entries: &[NameServerEntry], key: &str) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Offline-validation counterpart of [`resolve_policy_hostname_url`]: no
+/// resolution is ever attempted, so the substitution needs no async machinery
+/// at all. The ordering matches the runtime path exactly — the
+/// no-bootstrap-clients skip runs first so `-t` reproduces the runtime
+/// "no valid nameservers" verdict instead of green-lighting a config that
+/// cannot start — then the RFC 5737 TEST-NET-1 placeholder stands in for the
+/// bootstrap result, keeping the entry structural on an isolated host.
+fn offline_policy_url(
+    url: NameServerUrl,
+    key: &str,
+    url_str: &str,
+    bootstrap_clients: &[Arc<DnsClient>],
+) -> Option<NameServerUrl> {
+    let host = match &url {
+        NameServerUrl::Udp {
+            addr: HostOrIp::Host(host),
+            ..
+        }
+        | NameServerUrl::Tcp {
+            addr: HostOrIp::Host(host),
+            ..
+        }
+        | NameServerUrl::Tls {
+            addr: HostOrIp::Host(host),
+            ..
+        }
+        | NameServerUrl::Https {
+            addr: HostOrIp::Host(host),
+            ..
+        }
+        | NameServerUrl::Quic {
+            addr: HostOrIp::Host(host),
+            ..
+        } => host.clone(),
+        _ => return Some(url),
+    };
+    if bootstrap_clients.is_empty() {
+        warn!(
+            "{}: URL '{}' uses hostname '{}' but no IP-literal \
+            nameserver/default-nameserver is available for policy bootstrap; skipping",
+            key, url_str, host
+        );
+        return None;
+    }
+    let placeholder = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+    Some(match url {
+        NameServerUrl::Udp { port, .. } => NameServerUrl::Udp {
+            addr: HostOrIp::Ip(placeholder),
+            port,
+        },
+        NameServerUrl::Tcp { port, .. } => NameServerUrl::Tcp {
+            addr: HostOrIp::Ip(placeholder),
+            port,
+        },
+        NameServerUrl::Tls { port, sni, .. } => NameServerUrl::Tls {
+            addr: HostOrIp::Ip(placeholder),
+            port,
+            sni,
+        },
+        NameServerUrl::Https {
+            port,
+            path,
+            sni,
+            h3,
+            ..
+        } => NameServerUrl::Https {
+            addr: HostOrIp::Ip(placeholder),
+            port,
+            path,
+            sni,
+            h3,
+        },
+        NameServerUrl::Quic { port, sni, .. } => NameServerUrl::Quic {
+            addr: HostOrIp::Ip(placeholder),
+            port,
+            sni,
+        },
+        other => other,
+    })
 }
 
 async fn resolve_policy_hostname_url(
