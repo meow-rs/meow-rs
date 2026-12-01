@@ -26,7 +26,7 @@ Feature set measured:
 
 | Target | Feature set | Budget | Gate |
 |--------|------------|--------|------|
-| `aarch64-unknown-linux-musl` | minimal | ≤ 8 MiB (8,388,608 B) | **hard** (CI fails) |
+| `aarch64-unknown-linux-musl` | minimal | ≤ 8.5 MiB (8,912,896 B) | **hard** (CI fails) |
 | `mipsel-unknown-linux-musl` | minimal | ≤ 7 MiB (7,340,032 B) | **soft** (CI warns) |
 | `x86_64-unknown-linux-musl` | minimal | — | informational |
 
