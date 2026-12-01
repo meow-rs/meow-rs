@@ -218,9 +218,22 @@ pub async fn parse_dns(
         // valid; entries with an explicit proxy tag resolve remotely.
         if default_ns_urls.is_empty() {
             let mut offender: Option<(&'static str, String)> = None;
+            // A tag exempts an entry only when it actually resolves to a
+            // proxy: the lenient policy builder degrades an unknown tag to
+            // `None` — the entry then joins the rule-routed set and keeps
+            // its hostname, exactly like an untagged entry, so it needs the
+            // bootstrap this scan enforces. Main/fallback unknown tags are
+            // hard errors elsewhere, so the same check there only decides
+            // which failure fires first.
+            let tag_resolves = |entry: &NameServerEntry| {
+                entry
+                    .proxy
+                    .as_deref()
+                    .is_some_and(|name| proxy_registry.get(name).is_some())
+            };
             let mut scan = |entries: &[NameServerEntry], key: &'static str| {
                 for entry in entries {
-                    if entry.proxy.is_none() && offender.is_none() {
+                    if !tag_resolves(entry) && offender.is_none() {
                         if let Some(host) = entry.url.needs_bootstrap() {
                             offender = Some((key, host.to_string()));
                         }
@@ -237,7 +250,7 @@ pub async fn parse_dns(
                         }
                         // Unparseable entries fail the build elsewhere.
                         if let Ok(entry) = NameServerEntry::parse(raw) {
-                            if entry.proxy.is_none() {
+                            if !tag_resolves(&entry) {
                                 if let Some(host) = entry.url.needs_bootstrap() {
                                     offender = Some(("dns.nameserver-policy", host.to_string()));
                                 }
@@ -269,10 +282,11 @@ pub async fn parse_dns(
     let policy_bootstrap_clients: Vec<Arc<DnsClient>> = if respect_rules {
         if default_ns_urls.is_empty() {
             warn!(
-                "dns.respect-rules: no 'default-nameserver' — hostname upstreams in \
-                 proxy-server-nameserver and the node policy cannot be bootstrapped and \
-                 are skipped; add an IP-literal default-nameserver (rule-routed hostname \
-                 upstreams already failed validation at load)"
+                "dns.respect-rules: no 'default-nameserver' — hostname entries in the \
+                 nameserver policy cannot be bootstrapped and are skipped, and a hostname \
+                 in proxy-server-nameserver falls back to system DNS at build time or \
+                 fails resolution; add an IP-literal default-nameserver (rule-routed \
+                 hostname upstreams already failed validation at load)"
             );
         }
         build_policy_bootstrap_clients(&default_ns_urls, &[])
@@ -5224,16 +5238,14 @@ mod tests {
         );
     }
 
-    /// No default-nameserver → no bootstrap resolver: a rule-routed
-    /// hostname upstream then fails its dial loudly (mihomo fails the
-    /// exchange the same way) instead of silently borrowing the
-    /// proxy-server view.
+    /// No default-nameserver → nothing to bootstrap a rule-routed hostname
+    /// upstream through at dial time, and a dial-time system fallback could
+    /// re-enter meow's own listener — so the load rejects the config at
+    /// parse time rather than letting the dial fail loudly per exchange.
     #[tokio::test]
     async fn respect_rules_hostname_upstream_without_default_nameserver_fails_closed() {
-        // A rule-routed hostname upstream with no default-nameserver has
-        // nothing to resolve through at dial time — and a dial-time system
-        // fallback could re-enter meow's own listener — so the load fails
-        // closed (mihomo hard-requires default-nameserver for any dns.enable).
+        // mihomo hard-requires default-nameserver for any dns.enable, so
+        // failing the load is parity, not strictness.
         let err = node_policy_config_err(
             "dns:
   enable: true
@@ -5315,6 +5327,83 @@ mod tests {
         )
         .await;
         assert!(cfg.respect_rules_bootstrap.is_some());
+    }
+
+    /// An unknown `#tag` on a lenient policy entry is degraded to `None` by
+    /// the builder — the entry joins the rule-routed set and keeps its
+    /// hostname, so it needs the bootstrap exactly like an untagged entry.
+    /// The validation scan must mirror that: before the fix it exempted the
+    /// entry because the raw parse carries `proxy.is_some()`.
+    #[tokio::test]
+    async fn respect_rules_policy_unknown_tag_does_not_exempt_bootstrap_scan() {
+        let yaml = "dns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: [1.1.1.1]\n  \
+             proxy-server-nameserver: [rcode://success]\n  \
+             nameserver-policy:\n    '+.internal.example': 'udp://policy.example.test#NoSuchProxy'\n";
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        // `Proxy` exists but `NoSuchProxy` does not: the lenient builder
+        // degrades the unknown tag, the entry is effectively untagged.
+        let err = parse_dns(
+            &raw,
+            None,
+            None,
+            &stub_registry(&[("Proxy", "node.test:443")]),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("a hostname policy entry whose tag does not resolve must fail validation");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("default-nameserver") && msg.contains("policy.example.test"),
+            "the error must name the key and the offending host: {msg}"
+        );
+
+        // Discriminating negative: the same shape with a tag that DOES
+        // resolve stays exempt — the hostname resolves remotely.
+        let yaml_known = "dns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: [1.1.1.1]\n  \
+             proxy-server-nameserver: [rcode://success]\n  \
+             nameserver-policy:\n    '+.internal.example': 'udp://policy.example.test#Proxy'\n";
+        let raw: RawConfig = serde_saphyr::from_str(yaml_known).unwrap();
+        parse_dns(
+            &raw,
+            None,
+            None,
+            &stub_registry(&[("Proxy", "node.test:443")]),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("a hostname policy entry with a resolvable tag resolves remotely and stays valid");
+
+        // Strict behavior unchanged: the unknown tag is still a hard error
+        // in the builder when a default-nameserver satisfies the scan.
+        let yaml_strict = "strict: true\ndns:\n  enable: true\n  respect-rules: true\n  \
+             default-nameserver: [1.1.1.1]\n  \
+             nameserver: [1.1.1.1]\n  \
+             proxy-server-nameserver: [rcode://success]\n  \
+             nameserver-policy:\n    '+.internal.example': 'udp://policy.example.test#NoSuchProxy'\n";
+        let raw: RawConfig = serde_saphyr::from_str(yaml_strict).unwrap();
+        let err = parse_dns(
+            &raw,
+            None,
+            None,
+            &stub_registry(&[("Proxy", "node.test:443")]),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("strict mode still hard-errors on the unknown tag");
+        assert!(
+            format!("{err}").contains("unknown proxy"),
+            "strict failure must be the unknown-tag error: {err}"
+        );
     }
 
     #[tokio::test]
