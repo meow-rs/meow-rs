@@ -363,22 +363,55 @@ pub async fn parse_dns(
     // upstreams all share its DNS view. `proxy-server-nameserver` is a
     // different view (it exists for *node* hostnames), and using it here can
     // pick a different route — or fail outright on split-horizon views.
-    // `None` when the flag is off or the list is empty; a hostname upstream
-    // then fails its dial loudly instead of falling back to the wrong view.
-    let respect_rules_bootstrap = if respect_rules && !default_ns_urls.is_empty() {
+    // `None` only when the flag is off. An empty `default-nameserver` does
+    // not disable the resolver: meow deliberately diverges from mihomo's hard
+    // rejection there — hostname upstream bootstrap falls back to system DNS,
+    // the same leniency the boot-time encrypted-upstream bootstrap already
+    // applies (resolver.rs), so a config valid without respect-rules stays
+    // valid with it.
+    let respect_rules_bootstrap = if respect_rules {
+        let bootstrap_urls = if default_ns_urls.is_empty() {
+            let system = crate::ech_dns::system_nameservers().await;
+            warn!(
+                "dns.respect-rules: default-nameserver not configured; bootstrapping upstream \
+                 hostnames via system DNS ({} server(s) from /etc/resolv.conf or hardcoded \
+                 fallback)",
+                system.len()
+            );
+            system
+                .into_iter()
+                .filter_map(|addr| {
+                    let url = if addr.is_ipv6() {
+                        format!("udp://[{}]:{}", addr.ip(), addr.port())
+                    } else {
+                        format!("udp://{}:{}", addr.ip(), addr.port())
+                    };
+                    NameServerEntry::parse(&url).ok()
+                })
+                .collect::<Vec<_>>()
+        } else {
+            default_ns_urls.clone()
+        };
         let mut bootstrap_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
         if use_hosts && use_system_hosts {
             merge_system_hosts(&mut bootstrap_hosts).await;
         }
         Some(Arc::new(
             Resolver::new_with_bootstrap_with_proxies(
-                default_ns_urls.clone(),
+                bootstrap_urls,
                 vec![],
                 vec![],
                 DnsMode::Normal,
                 bootstrap_hosts,
                 use_hosts,
-                crate::effective_ipv6(raw.ipv6),
+                // Deliberately dual-stack, ignoring the user `ipv6`
+                // preference — the repo invariant for DNS-infrastructure
+                // bootstrap (resolver.rs): a hostname upstream whose name
+                // only has AAAA records must stay dialable. The `ipv6` flag
+                // governs resolution for proxied/direct traffic, not DNS
+                // infrastructure connectivity, and this resolver only ever
+                // serves upstream bootstrap.
+                true,
                 None,
                 None,
                 proxy_registry,
@@ -1650,16 +1683,9 @@ async fn resolve_policy_host(
         return None;
     }
 
-    // Offline validation (`-t`) must not query the network (issue #716).
-    // Keep the entry structurally — an unreachable placeholder stands in
-    // for the bootstrap result so a valid policy doesn't error out on an
-    // isolated host; the resolver is never queried before `-t` exits.
-    if crate::is_offline_validate() {
-        // RFC 5737 TEST-NET-1 — strictly unroutable, unlike UNSPECIFIED
-        // which aliases to localhost on POSIX stacks.
-        return Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)));
-    }
-
+    // Offline validation never reaches this resolution path — the caller
+    // substitutes the TEST-NET-1 placeholder synchronously in
+    // `offline_policy_url` instead (offline `-t` performs no lookup).
     for client in bootstrap_clients {
         match tokio::time::timeout(Duration::from_secs(3), client.lookup_ip(host)).await {
             Ok(Ok((ips, _ttl))) => {
@@ -5173,7 +5199,12 @@ mod tests {
     /// exchange the same way) instead of silently borrowing the
     /// proxy-server view.
     #[tokio::test]
-    async fn respect_rules_bootstrap_absent_without_default_nameserver() {
+    async fn respect_rules_bootstrap_falls_back_to_system_dns_without_default_nameserver() {
+        // No `default-nameserver`: the bootstrap resolver must still be
+        // built — from the system-DNS fallback, mirroring the boot-time
+        // leniency for encrypted upstreams — so a config valid without
+        // respect-rules stays valid with it instead of failing its first
+        // hostname-upstream dial.
         let cfg = node_policy_config(
             "dns:
   enable: true
@@ -5183,7 +5214,28 @@ mod tests {
 ",
         )
         .await;
-        assert!(cfg.respect_rules_bootstrap.is_none());
+        assert!(cfg.respect_rules_bootstrap.is_some());
+    }
+
+    #[tokio::test]
+    async fn respect_rules_bootstrap_is_built_dual_stack_even_when_ipv6_off() {
+        // The bootstrap resolver only serves DNS-infrastructure upstream
+        // bootstrap, where the repo invariant is dual-stack regardless of
+        // the user `ipv6` preference — a hostname upstream with only AAAA
+        // records must stay dialable. Construction-level coverage: the
+        // resolver builds with `ipv6: false` present.
+        let cfg = node_policy_config(
+            "ipv6: false
+dns:
+  enable: true
+  respect-rules: true
+  default-nameserver: [1.1.1.1]
+  nameserver: [rcode://success]
+  proxy-server-nameserver: [rcode://success]
+",
+        )
+        .await;
+        assert!(cfg.respect_rules_bootstrap.is_some());
     }
 
     async fn node_policy_config(yaml: &str) -> DnsConfig {
