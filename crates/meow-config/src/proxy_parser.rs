@@ -599,7 +599,7 @@ pub(crate) fn parse_static_proxy(
     resolver: Option<&meow_dns::ResolverSlot>,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
-) -> std::result::Result<Arc<dyn Proxy>, String> {
+) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     match (config.get("type").and_then(|v| v.as_str()), resolver) {
         (Some("direct"), Some(slot)) => {
             let name = config
@@ -615,7 +615,7 @@ pub(crate) fn parse_static_proxy(
         _ => {
             let dialer: std::sync::Arc<dyn meow_proxy::dialer::TcpDialer> =
                 std::sync::Arc::new(meow_proxy::dialer::DirectDialer);
-            parse_proxy_with_dialer_and_fp(
+            parse_proxy_with_dialer_and_fp_typed(
                 config,
                 &dialer,
                 ipv6,
@@ -672,41 +672,68 @@ pub(crate) fn node_needs_missing_plugin(config: &HashMap<String, serde_json::Val
     }
 }
 
-/// Whether a static leaf's terminal parse failure is a build-capability
-/// gap the operator cannot fix by editing the config — a compiled-out
-/// protocol or a compiled-out reserved built-in plugin — rather than a
-/// config defect. Structural, never error-text matching: the compiled-out
-/// dispatch arms and the ss plugin pre-check both fire before any field
-/// validation, so the configuration alone determines the class.
-pub(crate) fn static_failure_is_build_gap(config: &HashMap<String, serde_json::Value>) -> bool {
-    let Some(kind) = config.get("type").and_then(|v| v.as_str()) else {
-        return false;
-    };
-    let compiled_out = [
-        &["trusttunnel"][..],
-        &["ss"][..],
-        &["trojan"][..],
-        &["vless"][..],
-        &["anytls"][..],
-        &["hysteria2"][..],
-        &["vmess"][..],
-        &["snell"][..],
-        &["wireguard", "WireGuard"][..],
-    ]
-    .iter()
-    .zip([
-        cfg!(not(feature = "trusttunnel")),
-        cfg!(not(feature = "ss")),
-        cfg!(not(feature = "trojan")),
-        cfg!(not(feature = "vless")),
-        cfg!(not(feature = "anytls")),
-        cfg!(not(feature = "hysteria2")),
-        cfg!(not(feature = "vmess")),
-        cfg!(not(feature = "snell")),
-        cfg!(not(feature = "wireguard")),
-    ])
-    .any(|(spellings, out)| out && spellings.contains(&kind));
-    compiled_out || node_needs_missing_plugin(config)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StaticFailureClass {
+    BuildGap,
+    InvalidConfiguration,
+}
+
+/// Terminal static-node parse failure with the class assigned by the branch
+/// that rejected the node. Ordinary field/constructor failures default to
+/// [`StaticFailureClass::InvalidConfiguration`]; only the compiled-out
+/// dispatch arms and the reserved-plugin pre-check opt into `BuildGap`.
+#[derive(Debug)]
+pub(crate) struct StaticProxyError {
+    class: StaticFailureClass,
+    message: String,
+}
+
+impl StaticProxyError {
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            class: StaticFailureClass::InvalidConfiguration,
+            message: message.into(),
+        }
+    }
+
+    fn build_gap(message: impl Into<String>) -> Self {
+        Self {
+            class: StaticFailureClass::BuildGap,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn class(&self) -> StaticFailureClass {
+        self.class
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    fn into_message(self) -> String {
+        self.message
+    }
+}
+
+impl std::fmt::Display for StaticProxyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StaticProxyError {}
+
+impl From<String> for StaticProxyError {
+    fn from(message: String) -> Self {
+        Self::invalid(message)
+    }
+}
+
+impl From<&str> for StaticProxyError {
+    fn from(message: &str) -> Self {
+        Self::invalid(message)
+    }
 }
 
 /// The [`AdapterType`] a failed node's dead placeholder must keep, when
@@ -813,6 +840,30 @@ pub fn parse_proxy_provider_node(
 /// `dns_cell` is the provider's live-resolver indirection — provider
 /// `type: dns` leaves bind it so the commit's populated slot reaches
 /// conns parsed before DNS existed (issue #974).
+pub(crate) fn parse_proxy_provider_node_with_fp_typed(
+    config: &HashMap<String, serde_json::Value>,
+    ipv6: bool,
+    allow_external_plugin: bool,
+    dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
+    global_client_fingerprint: Option<&str>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+    if !allow_external_plugin && node_selects_external_plugin(config) {
+        let name = config.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let plugin = config.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
+        return Err(StaticProxyError::invalid(format!(
+            "ss[{name}]: external SIP003 plugin '{plugin}' is not allowed on \
+             provider-sourced nodes — it spawns a local executable selected by \
+             remote content (issue #513); set the provider's \
+             `allow-external-plugin: true` to opt in"
+        )));
+    }
+    let _ = allow_external_plugin;
+    parse_proxy_with_dialer_and_fp_typed(config, dialer, ipv6, global_client_fingerprint, dns_cell)
+}
+
+/// String-error form of the typed provider-node parser, kept for callers
+/// that do not render fail-closed placeholder classes.
 pub fn parse_proxy_provider_node_with_fp(
     config: &HashMap<String, serde_json::Value>,
     ipv6: bool,
@@ -821,18 +872,15 @@ pub fn parse_proxy_provider_node_with_fp(
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
-    if !allow_external_plugin && node_selects_external_plugin(config) {
-        let name = config.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-        let plugin = config.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
-        return Err(format!(
-            "ss[{name}]: external SIP003 plugin '{plugin}' is not allowed on \
-             provider-sourced nodes — it spawns a local executable selected by \
-             remote content (issue #513); set the provider's \
-             `allow-external-plugin: true` to opt in"
-        ));
-    }
-    let _ = allow_external_plugin;
-    parse_proxy_with_dialer_and_fp(config, dialer, ipv6, global_client_fingerprint, dns_cell)
+    parse_proxy_provider_node_with_fp_typed(
+        config,
+        ipv6,
+        allow_external_plugin,
+        dialer,
+        global_client_fingerprint,
+        dns_cell,
+    )
+    .map_err(StaticProxyError::into_message)
 }
 
 /// Like [parse_proxy] but injects a custom [meow_proxy::dialer::TcpDialer]
@@ -851,13 +899,13 @@ pub fn parse_proxy_with_dialer(
 /// [`parse_proxy_with_dialer`] honoring the config's top-level
 /// `global-client-fingerprint` (issue #974). The fingerprint is baked
 /// into the adapters this call constructs — there is no runtime global.
-pub fn parse_proxy_with_dialer_and_fp(
+pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
     config: &HashMap<String, serde_json::Value>,
     dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
     ipv6: bool,
     global_client_fingerprint: Option<&str>,
     dns_cell: Option<&meow_dns::DnsOutboundCell>,
-) -> std::result::Result<Arc<dyn Proxy>, String> {
+) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
     let name = config
         .get("name")
         .and_then(|v| v.as_str())
@@ -911,17 +959,16 @@ pub fn parse_proxy_with_dialer_and_fp(
         #[cfg(feature = "ss")]
         "ss" => {
             // A reserved built-in plugin whose cargo feature is compiled out
-            // fails before any field validation: the build-gap verdict must
-            // not depend on which other fields happen to be deficient
-            // ([`static_failure_is_build_gap`] relies on this ordering).
+            // fails before any field validation: the typed build-gap verdict
+            // must not depend on which other fields happen to be deficient.
             // Same error text the adapter constructor would produce.
             if let Some(plugin_name) = config.get("plugin").and_then(|v| v.as_str()) {
                 if let Some(feature) =
                     meow_proxy::shadowsocks_adapter::missing_plugin_feature(plugin_name)
                 {
-                    return Err(format!(
+                    return Err(StaticProxyError::build_gap(format!(
                         "plugin '{plugin_name}' is not compiled into this build; rebuild with `--features {feature}`"
-                    ));
+                    )));
                 }
             }
             let server = config
@@ -962,18 +1009,18 @@ pub fn parse_proxy_with_dialer_and_fp(
             // plugin process the direct re-parse then spawns again, and so
             // the user learns their `dialer-proxy` has no effect here.
             if dialer.is_proxy() && is_external_sip003_plugin(plugin) {
-                return Err(format!(
+                return Err(StaticProxyError::invalid(format!(
                     "ss[{name}]: `dialer-proxy` is not supported with the external \
                      SIP003 plugin '{}' — the plugin runs as a local subprocess and \
                      is always reached over loopback",
                     plugin.unwrap_or_default()
-                ));
+                )));
             }
 
             if is_external_sip003_plugin(plugin) && !crate::external_plugins_allowed() {
-                return Err(format!(
+                return Err(StaticProxyError::invalid(format!(
                     "ss[{name}]: external plugins are disabled by process policy"
-                ));
+                )));
             }
             // Validation constructs adapters, but must never execute a plugin —
             // a dry-run mirror parse suppresses the same spawn
@@ -1006,10 +1053,10 @@ pub fn parse_proxy_with_dialer_and_fp(
                 // equivalent signaling — reject loudly instead of speaking
                 // garbage frames to the server.
                 if mux_options.protocol == meow_proxy::mux::Protocol::MuxCool {
-                    return Err(format!(
+                    return Err(StaticProxyError::invalid(format!(
                         "{name}: mux protocol 'muxcool' is VLESS/VMess-only; \
                          use smux/yamux/h2mux for shadowsocks nodes"
-                    ));
+                    )));
                 }
                 adapter = adapter.with_mux(mux_options);
             }
@@ -1059,10 +1106,10 @@ pub fn parse_proxy_with_dialer_and_fp(
                 // signaling (its CommandMux=0x7f is smux) — reject loudly
                 // instead of speaking garbage frames to the server.
                 if mux_options.protocol == meow_proxy::mux::Protocol::MuxCool {
-                    return Err(format!(
+                    return Err(StaticProxyError::invalid(format!(
                         "{name}: mux protocol 'muxcool' is VLESS/VMess-only; \
                          use smux/yamux/h2mux for trojan nodes"
-                    ));
+                    )));
                 }
                 adapter = adapter.with_mux(mux_options);
             }
@@ -1189,23 +1236,39 @@ pub fn parse_proxy_with_dialer_and_fp(
             ))
         }
         #[cfg(not(feature = "trusttunnel"))]
-        "trusttunnel" => Err(feature_gated_proxy_type("trusttunnel")),
+        "trusttunnel" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "trusttunnel",
+        ))),
         #[cfg(not(feature = "ss"))]
-        "ss" => Err(feature_gated_proxy_type("ss")),
+        "ss" => Err(StaticProxyError::build_gap(feature_gated_proxy_type("ss"))),
         #[cfg(not(feature = "trojan"))]
-        "trojan" => Err(feature_gated_proxy_type("trojan")),
+        "trojan" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "trojan",
+        ))),
         #[cfg(not(feature = "vless"))]
-        "vless" => Err(feature_gated_proxy_type("vless")),
+        "vless" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "vless",
+        ))),
         #[cfg(not(feature = "anytls"))]
-        "anytls" => Err(feature_gated_proxy_type("anytls")),
+        "anytls" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "anytls",
+        ))),
         #[cfg(not(feature = "hysteria2"))]
-        "hysteria2" => Err(feature_gated_proxy_type("hysteria2")),
+        "hysteria2" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "hysteria2",
+        ))),
         #[cfg(not(feature = "vmess"))]
-        "vmess" => Err(feature_gated_proxy_type("vmess")),
+        "vmess" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "vmess",
+        ))),
         #[cfg(not(feature = "snell"))]
-        "snell" => Err(feature_gated_proxy_type("snell")),
+        "snell" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "snell",
+        ))),
         #[cfg(not(feature = "wireguard"))]
-        "wireguard" | "WireGuard" => Err(feature_gated_proxy_type("wireguard")),
+        "wireguard" | "WireGuard" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "wireguard",
+        ))),
         // `node_is_trusttunnel` trims and ignores case; this dispatch is
         // exact, like mihomo's. Without this arm a ` trusttunnel ` or
         // `TrustTunnel` node reports a generic "unsupported proxy type"
@@ -1214,13 +1277,34 @@ pub fn parse_proxy_with_dialer_and_fp(
         _ if proxy_type != "trusttunnel"
             && proxy_type.trim().eq_ignore_ascii_case("trusttunnel") =>
         {
-            Err(format!(
+            Err(StaticProxyError::invalid(format!(
                 "proxy type {proxy_type:?} must be spelled exactly \"trusttunnel\" \
                  — lowercase, with no surrounding whitespace"
-            ))
+            )))
         }
-        other => Err(format!("unsupported proxy type: {other}")),
+        other => Err(StaticProxyError::invalid(format!(
+            "unsupported proxy type: {other}"
+        ))),
     }
+}
+
+/// [`parse_proxy_with_dialer`] honoring the config's top-level
+/// `global-client-fingerprint` (issue #974). The fingerprint is baked
+/// into the adapters this call constructs — there is no runtime global.
+///
+/// This public compatibility wrapper intentionally erases the terminal
+/// failure class. Static-leaf and provider construction use the typed
+/// internal parser so fail-closed placeholders render the class assigned by
+/// the exact rejecting branch; the public string API keeps its old shape.
+pub fn parse_proxy_with_dialer_and_fp(
+    config: &HashMap<String, serde_json::Value>,
+    dialer: &std::sync::Arc<dyn meow_proxy::dialer::TcpDialer>,
+    ipv6: bool,
+    global_client_fingerprint: Option<&str>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+) -> std::result::Result<Arc<dyn Proxy>, String> {
+    parse_proxy_with_dialer_and_fp_typed(config, dialer, ipv6, global_client_fingerprint, dns_cell)
+        .map_err(StaticProxyError::into_message)
 }
 
 // Depth-counted suppression of the external SIP003 subprocess spawn —
@@ -1892,7 +1976,10 @@ fn parse_trusttunnel(
     dialer: &Arc<dyn meow_proxy::dialer::TcpDialer>,
     node_opts: meow_common::NodeDialerOpts,
     global_client_fingerprint: Option<&str>,
-) -> std::result::Result<Arc<dyn Proxy>, String> {
+) -> std::result::Result<Arc<dyn Proxy>, StaticProxyError> {
+    fn invalid<T>(message: impl Into<String>) -> std::result::Result<T, StaticProxyError> {
+        Err(StaticProxyError::invalid(message))
+    }
     let required = |key: &str| {
         config
             .get(key)
@@ -1911,7 +1998,9 @@ fn parse_trusttunnel(
     let quic = boolean("quic", false)?;
     #[cfg(not(feature = "trusttunnel-h3"))]
     if quic {
-        return Err("trusttunnel: `quic: true` selects the HTTP/3 transport, which is not compiled into this build; rebuild with `--features trusttunnel-h3`".into());
+        return Err(StaticProxyError::build_gap(
+            "trusttunnel: `quic: true` selects the HTTP/3 transport, which is not compiled into this build; rebuild with `--features trusttunnel-h3`",
+        ));
     }
     // A `quic: true` node's `dialer-proxy` chain carries the QUIC
     // endpoint's UDP transport through the front hop's UDP association
@@ -1943,14 +2032,14 @@ fn parse_trusttunnel(
         "ca-str",
     ] {
         if nonempty(field) {
-            return Err(format!(
+            return invalid(format!(
                 "trusttunnel: this client does not implement the {field} policy"
             ));
         }
     }
     for field in ["bbr-profile", "bbr-opts", "congestion-controller", "cwnd"] {
         if nonempty(field) {
-            return Err(format!(
+            return invalid(format!(
                 "trusttunnel: this client does not implement the QUIC option {field}"
             ));
         }
@@ -1963,7 +2052,7 @@ fn parse_trusttunnel(
         // a policy the operator asked for.
         for field in ["client-fingerprint", "name-cert-verify"] {
             if nonempty(field) {
-                return Err(format!(
+                return invalid(format!(
                     "trusttunnel: the HTTP/3 transport cannot honor {field}"
                 ));
             }
@@ -1974,7 +2063,7 @@ fn parse_trusttunnel(
         if !alpn.as_array().is_some_and(|list| {
             list.is_empty() || (list.len() == 1 && list[0].as_str() == Some(expected_alpn))
         }) {
-            return Err(format!(
+            return invalid(format!(
                 "trusttunnel: selected transport requires alpn: [{expected_alpn}]"
             ));
         }

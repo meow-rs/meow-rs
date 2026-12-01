@@ -5897,3 +5897,39 @@ mod sip003_plugin_credential_hygiene {
         assert_no_key_leak(&err);
     }
 }
+
+/// The failure class must come from the stage that actually rejects the
+/// node: shared dialer fields parse before the type dispatch, so a
+/// compiled-out protocol carrying an invalid `routing-mark` is an invalid
+/// configuration, not a build-capability gap.
+#[cfg(not(feature = "trusttunnel"))]
+#[tokio::test]
+async fn shared_field_failure_outranks_compiled_out_type_in_placeholder_class() {
+    let yaml = "proxies:\n  - name: tt\n    type: trusttunnel\n    server: tt.example\n    port: 443\n    routing-mark: nope\nrules: ['MATCH,tt']\n";
+    let config = load_config_from_str(yaml).await.unwrap();
+    let proxy = config.proxies.get("tt").expect("tt must stay bound dead");
+    let err = proxy
+        .dial_tcp(&meow_common::Metadata::default())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("routing-mark"), "{err}");
+    assert!(err.contains("invalid configuration"), "{err}");
+    assert!(!err.contains("unavailable in this build"), "{err}");
+}
+
+/// Redaction is a credential backstop, not a plaintext rewrite of ordinary
+/// parser vocabulary: a low-value password that happens to spell `cipher`
+/// must not destroy the `unknown cipher` diagnostic.
+#[cfg(feature = "ss")]
+#[tokio::test]
+async fn redaction_preserves_cipher_diagnostic_vocabulary() {
+    let yaml = "strict: true\nproxies:\n  - name: ss\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: definitely-not-a-cipher\n    password: cipher\n";
+    let err = match load_config_from_str(yaml).await {
+        Ok(_) => panic!("strict validation must reject the bad cipher"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("unknown cipher"), "{err}");
+    assert!(!err.contains("unknown <redacted>"), "{err}");
+}

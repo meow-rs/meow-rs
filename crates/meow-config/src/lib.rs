@@ -3205,9 +3205,16 @@ pub(crate) fn unavailable_placeholder(
     name: &str,
     reason: &str,
     declared: meow_common::AdapterType,
+    cause: proxy_parser::StaticFailureClass,
 ) -> Arc<dyn Proxy> {
+    let cause = match cause {
+        proxy_parser::StaticFailureClass::BuildGap => meow_proxy::UnavailableCause::BuildGap,
+        proxy_parser::StaticFailureClass::InvalidConfiguration => {
+            meow_proxy::UnavailableCause::InvalidConfiguration
+        }
+    };
     Arc::new(proxy_parser::WrappedProxy::new(Box::new(
-        meow_proxy::UnavailableAdapter::new(name, reason, declared),
+        meow_proxy::UnavailableAdapter::with_cause(name, reason, declared, cause),
     )))
 }
 
@@ -3236,10 +3243,18 @@ const SENSITIVE_VALUE_KEYS: &[&str] = &[
     "username",
 ];
 
+/// Schema and parser vocabulary. Redaction exists for high-entropy key
+/// material that regressed into an error; replacing these dictionary words
+/// would instead destroy diagnostics such as `unknown cipher` or
+/// `missing password` while protecting nothing an operator cannot already
+/// guess.
+const DIAGNOSTIC_VOCABULARY: &[&str] = &[
+    "auth", "cipher", "key", "password", "plugin", "port", "secret", "server", "token", "type",
+    "username", "uuid",
+];
+
 fn push_sensitive_value(value: &str, out: &mut Vec<String>) {
-    // Shorter values are not redacted: replacing them would mangle ordinary
-    // diagnostic words more often than it would protect meaningful key material.
-    if value.len() >= 4 {
+    if value.len() >= 4 && !DIAGNOSTIC_VOCABULARY.contains(&value) {
         out.push(value.to_string());
     }
 }
@@ -3326,23 +3341,17 @@ fn redact_sensitive_values(text: &str, block: &HashMap<String, serde_json::Value
     out
 }
 
-/// Reason text carried by a static-leaf placeholder. Build-gap verdicts
-/// (compiled-out protocol or plugin) already identify the actionable
-/// remedy; ordinary parse failures need an explicit configuration-invalid
-/// marker so the repeated dial error does not read as a build-capability
-/// problem. The class is decided structurally from the declaration —
-/// [`proxy_parser::static_failure_is_build_gap`] — never by matching the
-/// error text, which a crafted node name could otherwise forge.
-fn static_leaf_failure_reason(
+/// Reason text and class carried by a static-leaf placeholder. The class is
+/// assigned by the parser branch that rejected the node — never recovered by
+/// matching the error string — and the adapter renders the user-facing wording.
+fn static_leaf_failure(
     raw_proxy: &HashMap<String, serde_json::Value>,
-    error: &str,
-) -> String {
-    let sanitized = redact_sensitive_values(error, raw_proxy);
-    if proxy_parser::static_failure_is_build_gap(raw_proxy) {
-        sanitized
-    } else {
-        format!("invalid configuration: {sanitized}")
-    }
+    error: &proxy_parser::StaticProxyError,
+) -> (proxy_parser::StaticFailureClass, String) {
+    (
+        error.class(),
+        redact_sensitive_values(error.message(), raw_proxy),
+    )
 }
 
 /// The terminal parse-failure error `-t` surfaces for one static leaf. The
@@ -3474,10 +3483,13 @@ fn parse_dialered_leaf(
             }
             Err(parse_err) => {
                 let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
-                let parse_err_display = redact_sensitive_values(&parse_err, raw_proxy);
+                let parse_err_display = redact_sensitive_values(parse_err.message(), raw_proxy);
                 if crate::is_offline_validate() {
                     return Err(static_leaf_terminal_error(
-                        index, name, raw_proxy, &parse_err,
+                        index,
+                        name,
+                        raw_proxy,
+                        parse_err.message(),
                     ));
                 }
                 if let Some(existing) = proxies.get(&key) {
@@ -3503,13 +3515,13 @@ fn parse_dialered_leaf(
                     }
                 } else {
                     let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
-                    let reason = static_leaf_failure_reason(raw_proxy, &parse_err);
+                    let (cause, reason) = static_leaf_failure(raw_proxy, &parse_err);
                     warn!(
                         "proxies: '{name}' failed to parse ({parse_err_display}); keeping the name bound \
                          to an unavailable node so no dial can fall back past it"
                     );
                     Ok(Some((
-                        unavailable_placeholder(name, &reason, declared),
+                        unavailable_placeholder(name, &reason, declared, cause),
                         true,
                     )))
                 }
@@ -3596,7 +3608,7 @@ fn insert_parsed_leaves(
             ) {
                 Ok(proxy) => (proxy, false),
                 Err(e) if strict => {
-                    let e = redact_sensitive_values(&e, raw_proxy);
+                    let e = redact_sensitive_values(e.message(), raw_proxy);
                     return Err(anyhow::anyhow!(
                         "proxies: failed to parse '{leaf_name}' (strict mode): {e}"
                     ));
@@ -3610,7 +3622,12 @@ fn insert_parsed_leaves(
                 // contains a defective declaration.
                 Err(e) => {
                     if crate::is_offline_validate() {
-                        return Err(static_leaf_terminal_error(index, leaf_name, raw_proxy, &e));
+                        return Err(static_leaf_terminal_error(
+                            index,
+                            leaf_name,
+                            raw_proxy,
+                            e.message(),
+                        ));
                     }
                     if BUILTIN_ADAPTER_NAMES.contains(&leaf_name) {
                         warn!(
@@ -3620,13 +3637,16 @@ fn insert_parsed_leaves(
                         continue;
                     }
                     let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
-                    let reason = static_leaf_failure_reason(raw_proxy, &e);
-                    let e_display = redact_sensitive_values(&e, raw_proxy);
+                    let (cause, reason) = static_leaf_failure(raw_proxy, &e);
+                    let e_display = redact_sensitive_values(e.message(), raw_proxy);
                     warn!(
                         "proxies: '{leaf_name}' failed to parse ({e_display}); keeping the name \
                          bound to an unavailable node so no dial can fall back past it"
                     );
-                    (unavailable_placeholder(leaf_name, &reason, declared), true)
+                    (
+                        unavailable_placeholder(leaf_name, &reason, declared, cause),
+                        true,
+                    )
                 }
             }
         };
@@ -8729,8 +8749,11 @@ fn declared_leaf_binding(name: &str, raw: &raw::RawConfig) -> Option<bool> {
                 }
                 if bound.is_none() {
                     let declared = proxy_parser::static_placeholder_adapter_type(block);
-                    let reason = static_leaf_failure_reason(block, &e.to_string());
-                    bound = Some((unavailable_placeholder(name, &reason, declared), true));
+                    let (cause, reason) = static_leaf_failure(block, &e);
+                    bound = Some((
+                        unavailable_placeholder(name, &reason, declared, cause),
+                        true,
+                    ));
                 }
             }
         }

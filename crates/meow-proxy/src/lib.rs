@@ -128,7 +128,7 @@ pub use stream_conn::StreamConn;
 pub use transport_chain::TransportChain;
 #[cfg(feature = "trojan")]
 pub use trojan::TrojanAdapter;
-pub use unavailable::UnavailableAdapter;
+pub use unavailable::{UnavailableAdapter, UnavailableCause};
 
 #[cfg(feature = "vless")]
 pub use vless_adapter::{VlessAdapter, VlessFlow};
