@@ -129,28 +129,51 @@ impl RulesDialer {
 struct PeerPinnedPacketConn {
     inner: Box<dyn ProxyPacketConn>,
     peer: SocketAddr,
+    /// Whether an unspecified read source is single-target bookkeeping to
+    /// normalize to the pin (`true`) or wire garbage to drop (`false`).
+    /// The dialer sets this from the SAME terminal probe that decided the
+    /// host-clearing: a retained-host dial means a remote-resolution
+    /// transport whose synthetic sources are bookkeeping; a cleared-host
+    /// dial means a wire-visible conn (direct/compatible/WireGuard), where
+    /// no legitimate datagram is ever unspecified.
+    normalize_unspecified: bool,
 }
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for PeerPinnedPacketConn {
     /// Read contract of the single-peer wrapper: a datagram either comes
-    /// from the pinned peer or is dropped — there is no third outcome. An
-    /// *unspecified* source IS the pinned peer: bound remote-resolution
-    /// transports (a VLESS/VMess UDP association with a domain target, a
-    /// mux stream) cannot know the address the server resolved, so they
-    /// report `0.0.0.0` by design — and the association is single-target,
-    /// so the datagram can only have arrived on the one path every write
-    /// took. It is normalized to the pin rather than passed through: every
-    /// consumer of this wrapper must observe one coherent path, and the
-    /// QUIC driver feeds the source into `quiche::RecvInfo` — quiche was
-    /// connected to the bootstrap peer this wrapper pins, so a `0.0.0.0`
-    /// source is a path quiche never dialed and the packet is dropped at
-    /// the path boundary, handshake never completing. Normalizing is
-    /// security-neutral: datagrams arrive inside the authenticated proxy
-    /// stream, quiche's own crypto still authenticates every packet, and
-    /// no third party can inject into a single-target association. Direct
-    /// unbound sockets never produce an unspecified source — a real
-    /// datagram always carries one — so nothing changes there.
+    /// from the pinned peer or is dropped — there is no third outcome. What
+    /// an *unspecified* source means depends on the conn shape the dialer
+    /// threaded in:
+    ///
+    /// Remote-resolution transports (`normalize_unspecified`): a VLESS UDP
+    /// association or bound mux stream with a domain target cannot know the
+    /// address the server resolved, so it synthesizes `0.0.0.0` as the read
+    /// source — pure bookkeeping for "the association target", and every
+    /// write this wrapper makes goes to the pin, so the target IS the pin.
+    /// Normalization is required, not cosmetic: the QUIC driver feeds the
+    /// source into `quiche::RecvInfo`, and quiche — connected to the
+    /// bootstrap peer this wrapper pins — drops packets from a path it never
+    /// dialed, so a `0.0.0.0` source kills the handshake at the path
+    /// boundary. The port is evidence, not noise: every transport that
+    /// synthesizes the unspecified source reports the association's own
+    /// destination port (VLESS `conn.rs` and `mux/client.rs` construct the
+    /// bound as unspecified-IP + `dst_port`; Trojan/UoT echo the wire port
+    /// of a server replying to the single target), so a mismatched port is
+    /// garbage and the datagram is dropped rather than normalized. VMess is
+    /// not in this list: its read path synthesizes the source from
+    /// `metadata.dst_ip` when present — always the concrete pin on this
+    /// dialer's path.
+    ///
+    /// Wire-visible conns (direct/compatible sockets, WireGuard — the shape
+    /// the host-clearing probe identifies): an unspecified source is wire
+    /// garbage, not bookkeeping. A direct unbound socket reports the kernel
+    /// `recv_from` verbatim, so a foreign datagram spoofed with source
+    /// `0.0.0.0` would otherwise be misattributed to the pin; WireGuard is
+    /// intrinsically multi-source, so unrelated tunnel traffic could carry
+    /// one. No legitimate wire datagram is ever unspecified, so this shape
+    /// drops them all — deliberately stricter than the pre-normalization
+    /// pass-through, which accepted them unverified.
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         // Without this filter the conn is an unbound socket in the
         // `DIRECT` case: any internet host can blast a spoofed datagram
@@ -162,7 +185,10 @@ impl ProxyPacketConn for PeerPinnedPacketConn {
             let (n, from) = self.inner.read_packet(buf).await?;
             let canonical = meow_common::canonical_socket_addr(from);
             if canonical.ip().is_unspecified() {
-                return Ok((n, self.peer));
+                if self.normalize_unspecified && canonical.port() == self.peer.port() {
+                    return Ok((n, self.peer));
+                }
+                continue;
             }
             if canonical == meow_common::canonical_socket_addr(self.peer) {
                 return Ok((n, from));
@@ -339,11 +365,13 @@ impl ProxyAdapter for RulesDialer {
         // their writers ignore per-write addresses, mux streams open
         // host-first — clearing there would replace remote server-side
         // resolution with the locally bootstrapped view, wrong in
-        // split-horizon egress. The pin needs no clearing for them either:
-        // domain-bound conns report unspecified sources, which the pin
-        // filter already accepts, and their write paths ignore the pinned
-        // address anyway.
-        if resolved.dst_ip.is_some() && udp_terminal_is_local(&target.adapter, &resolved) {
+        // split-horizon egress. The same probe verdict is threaded into the
+        // pin below: a retained-host conn is a remote-resolution transport
+        // whose unspecified read sources are single-target bookkeeping to
+        // normalize, a cleared-host conn is wire-visible and drops them as
+        // garbage.
+        let local_terminal = udp_terminal_is_local(&target.adapter, &resolved);
+        if resolved.dst_ip.is_some() && local_terminal {
             resolved.host = smol_str::SmolStr::default();
         }
         let conn = target.adapter.dial_udp(&resolved).await?;
@@ -356,6 +384,7 @@ impl ProxyAdapter for RulesDialer {
             (Some(ip), None) => Ok(Box::new(PeerPinnedPacketConn {
                 inner: conn,
                 peer: SocketAddr::new(ip, resolved.dst_port),
+                normalize_unspecified: !local_terminal,
             })),
             _ => Ok(conn),
         }
@@ -1077,63 +1106,121 @@ mod tests {
         );
     }
 
-    /// A bound remote-resolution transport (domain-target VLESS/VMess
-    /// association, mux stream) reports `0.0.0.0` sources by design — it
-    /// cannot know what the server resolved. The pin normalizes that to the
-    /// pinned peer: the association is single-target, so the unspecified
-    /// source IS the one path every write took, and consumers downstream —
-    /// the QUIC driver feeding `quiche::RecvInfo` above all — must observe
-    /// the path quiche was connected to, or every packet dies at the path
-    /// boundary. Concrete foreign sources are still dropped.
-    #[tokio::test]
-    async fn pinned_packet_conn_normalizes_unspecified_sources_to_the_pin() {
-        struct BoundStylePacket {
-            sent: std::sync::atomic::AtomicUsize,
+    /// A packet conn replaying a scripted sequence of read sources — after
+    /// the script runs out the last entry repeats. The read counter is
+    /// shared in behind the box, so a test can tell a normalized datagram
+    /// (exactly one inner read) from a dropped one (the filter loop consumed
+    /// another).
+    struct ScriptedPacket {
+        sources: Vec<SocketAddr>,
+        next: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl ProxyPacketConn for ScriptedPacket {
+        async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+            let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            buf[0] = b'r';
+            let src = self.sources[usize::min(n, self.sources.len() - 1)];
+            Ok((1, src))
         }
-        #[async_trait::async_trait]
-        impl ProxyPacketConn for BoundStylePacket {
-            async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-                let n = self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                buf[0] = b'r';
-                match n {
-                    // First reply: bound-transport style, unspecified source.
-                    0 => Ok((1, "0.0.0.0:853".parse().unwrap())),
-                    // Then a spoofed datagram from a concrete foreign peer —
-                    // must still be filtered out...
-                    1 => Ok((1, "203.0.113.9:53".parse().unwrap())),
-                    // ...before the pinned peer's own concrete reply.
-                    _ => Ok((1, "192.0.2.53:853".parse().unwrap())),
-                }
-            }
-            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
-                Ok(buf.len())
-            }
-            fn local_addr(&self) -> Result<SocketAddr> {
-                Ok("0.0.0.0:0".parse().unwrap())
-            }
-            fn close(&self) -> Result<()> {
-                Ok(())
-            }
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
+            Ok(buf.len())
         }
+        fn local_addr(&self) -> Result<SocketAddr> {
+            Ok("0.0.0.0:0".parse().unwrap())
+        }
+        fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
 
-        let pin: SocketAddr = "192.0.2.53:853".parse().unwrap();
+    fn scripted_pin(
+        sources: &[&str],
+        normalize_unspecified: bool,
+    ) -> (PeerPinnedPacketConn, Arc<std::sync::atomic::AtomicUsize>) {
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let pinned = PeerPinnedPacketConn {
-            inner: Box::new(BoundStylePacket {
-                sent: std::sync::atomic::AtomicUsize::new(0),
+            inner: Box::new(ScriptedPacket {
+                sources: sources.iter().map(|s| s.parse().unwrap()).collect(),
+                next: Arc::clone(&next),
             }),
-            peer: pin,
+            peer: "192.0.2.53:853".parse().unwrap(),
+            normalize_unspecified,
         };
-        let mut buf = [0u8; 8];
-        let (n, from) = pinned.read_packet(&mut buf).await.expect("read");
-        assert_eq!(n, 1);
-        assert_eq!(
-            from, pin,
-            "an unspecified bound-transport source must be normalized to the pinned peer"
+        (pinned, next)
+    }
+
+    /// Retained-host shape (remote-resolution transport): unspecified read
+    /// sources are single-target bookkeeping and normalize to the pin — in
+    /// every spelling (`0.0.0.0`, `[::]`, v4-mapped `[::ffff:0.0.0.0]`) — but
+    /// only while the port matches the pin: every transport that synthesizes
+    /// the unspecified source reports the association target port, so a
+    /// mismatched port is garbage and drops, exactly like a concrete
+    /// same-IP-wrong-port datagram.
+    #[tokio::test]
+    async fn pinned_packet_conn_normalizes_unspecified_sources_with_port_discipline() {
+        let pin: SocketAddr = "192.0.2.53:853".parse().unwrap();
+        let (pinned, _) = scripted_pin(
+            &[
+                "0.0.0.0:853",
+                "[::]:853",
+                "[::ffff:0.0.0.0]:853",
+                "0.0.0.0:5353",
+                "192.0.2.53:5353",
+                "192.0.2.53:853",
+            ],
+            true,
         );
+        let mut buf = [0u8; 8];
+        for spelling in ["0.0.0.0", "[::]", "[::ffff:0.0.0.0]"] {
+            let (_, from) = pinned.read_packet(&mut buf).await.expect("read");
+            assert_eq!(
+                from, pin,
+                "unspecified source {spelling} with the pin port must normalize to the pin"
+            );
+        }
+        // Entries 3 (unspecified, wrong port) and 4 (concrete pin IP, wrong
+        // port) are both garbage: the fourth accepted read must be entry 5,
+        // the pin's own concrete reply.
         let (_, from) = pinned.read_packet(&mut buf).await.expect("read");
         assert_eq!(
             from, pin,
-            "the concrete foreign datagram in between must still be dropped"
+            "wrong-port datagrams — unspecified or concrete — must be dropped"
+        );
+    }
+
+    /// Cleared-host shape (wire-visible conn — direct/compatible socket,
+    /// WireGuard): an unspecified source is wire garbage, never bookkeeping,
+    /// because no legitimate wire datagram is ever unspecified. Even one
+    /// carrying the pin's port is dropped — the strictened filter — while
+    /// the pin's concrete replies pass. The inner-read counter discriminates:
+    /// normalization would accept the first datagram after exactly one inner
+    /// read; dropping consumes a second.
+    #[tokio::test]
+    async fn pinned_packet_conn_drops_unspecified_sources_on_wire_visible_conns() {
+        let pin: SocketAddr = "192.0.2.53:853".parse().unwrap();
+        let (pinned, inner_reads) = scripted_pin(&["0.0.0.0:853", "192.0.2.53:853"], false);
+        let mut buf = [0u8; 8];
+        let (_, from) = pinned.read_packet(&mut buf).await.expect("read");
+        assert_eq!(from, pin);
+        assert_eq!(
+            inner_reads.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the unspecified datagram must consume an inner read — dropped, not normalized"
+        );
+    }
+
+    /// Discriminating counter-check on the retained shape: normalization
+    /// accepts an unspecified datagram in exactly one inner read.
+    #[tokio::test]
+    async fn pinned_packet_conn_normalization_costs_one_inner_read() {
+        let (pinned, inner_reads) = scripted_pin(&["0.0.0.0:853", "192.0.2.53:853"], true);
+        let mut buf = [0u8; 8];
+        let _ = pinned.read_packet(&mut buf).await.expect("read");
+        assert_eq!(
+            inner_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a normalized datagram is accepted on the first inner read"
         );
     }
 
@@ -1174,6 +1261,7 @@ mod tests {
                 sent: std::sync::atomic::AtomicUsize::new(0),
             }),
             peer: "192.0.2.53:5353".parse().unwrap(),
+            normalize_unspecified: false,
         };
         let mut buf = [0u8; 8];
         let (n, from) = pinned.read_packet(&mut buf).await.expect("read");
