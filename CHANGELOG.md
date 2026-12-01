@@ -17,7 +17,7 @@ the canonical, in-repo source a release is cut from.
   `proxy-server-nameserver` is required (mihomo parity) and is the resolver
   that keeps a rule-routed DNS dial from re-entering itself; the node policy
   and `direct-nameserver` never use it. An explicit tag still wins; hostname
-  upstreams are resolved per dial through the `default-nameserver` bootstrap resolver (dual-stack regardless of `ipv6`, falling back to system DNS when the list is empty), keeping
+  upstreams are resolved per dial through the `default-nameserver` bootstrap resolver (dual-stack regardless of `ipv6`; a hostname upstream with an empty `default-nameserver` fails validation at load — no system-DNS fallback, since dial-time resolution could re-enter meow's own listener), keeping
   the name for `DOMAIN` rules while the address feeds `IP-CIDR`/`GEOIP`; a
   UDP upstream keeps its UDP associate (a hostname target rides the adapter's
   write target) instead of silently being re-framed as TCP, and `NETWORK`

@@ -230,7 +230,9 @@ pub struct DnsConfig {
     /// `dns.default-nameserver` — the resolver the rule-routed dialer uses
     /// for a hostname upstream's dial-time resolution (mihomo hands every
     /// list's clients the one `defaultResolver`). `None` when the flag is
-    /// off or no default-nameserver is configured.
+    /// off or no default-nameserver is configured — in the empty case load
+    /// validation already failed any config carrying a rule-routed hostname
+    /// upstream, so the missing resolver is unreachable.
     pub respect_rules_bootstrap: Option<Arc<Resolver>>,
 }
 

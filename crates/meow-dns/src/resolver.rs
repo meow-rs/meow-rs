@@ -1183,7 +1183,7 @@ impl Resolver {
         })
     }
 
-    pub(crate) fn ipv6_enabled(&self) -> bool {
+    pub fn ipv6_enabled(&self) -> bool {
         self.ipv6
     }
 

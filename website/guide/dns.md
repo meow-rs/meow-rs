@@ -75,9 +75,12 @@ rules:
   rules while the address feeds `IP-CIDR`/`GEOIP`; a name that cannot be
   resolved aborts the dial before the rule scan. The bootstrap resolver is
   dual-stack regardless of the `ipv6` flag (DNS infrastructure must stay
-  reachable for AAAA-only names) and, when `default-nameserver` is empty,
-  falls back to system DNS (`/etc/resolv.conf` or the hardcoded fallback),
-  mirroring the boot-time leniency for encrypted upstreams. When the dial
+  reachable for AAAA-only names). Because the resolution happens at dial
+  time — when meow's own listener may already be the system resolver — there
+  is deliberately no system-DNS fallback: `respect-rules` with a hostname
+  upstream and an empty `default-nameserver` is a config error at load
+  (IP-literal-only configs and explicitly tagged entries need no bootstrap
+  and stay valid). When the dial
   routes to a direct/L3 terminal, the upstream is dialed at the bootstrap
   answer — the direct-nameserver split view is deliberately not honored for
   DNS-infrastructure upstreams, exactly as mihomo's TCP path already does.

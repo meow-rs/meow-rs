@@ -104,7 +104,7 @@ const _: fn() = || {
 /// Unix: parse `/etc/resolv.conf` `nameserver` lines.  Other platforms (or a
 /// missing / unreadable resolv.conf) fall back to a short list of well-known
 /// public resolvers so ECH lookups still succeed in unconfigured environments.
-pub(crate) async fn system_nameservers() -> Vec<SocketAddr> {
+async fn system_nameservers() -> Vec<SocketAddr> {
     let mut out = Vec::new();
     #[cfg(unix)]
     {

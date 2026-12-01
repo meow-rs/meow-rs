@@ -1621,9 +1621,12 @@ pub struct RawDns {
     /// rules while filling the address for IP/GEOIP rules; a resolution
     /// failure aborts the dial before the rule scan. The bootstrap resolver
     /// is dual-stack regardless of the `ipv6` flag (DNS-infrastructure
-    /// connectivity invariant) and falls back to system DNS when
-    /// `default-nameserver` is empty, mirroring the boot-time leniency for
-    /// encrypted upstreams. `proxy-server-nameserver` is a different view —
+    /// connectivity invariant). Because resolution happens at dial time —
+    /// when meow's own listener may already be the system resolver — there
+    /// is deliberately no system-DNS fallback: a rule-routed hostname
+    /// upstream with an empty `default-nameserver` fails validation at load
+    /// (mihomo hard-requires default-nameserver for any `dns.enable`).
+    /// `proxy-server-nameserver` is a different view —
     /// it exists for *node* hostnames — and is deliberately not used here.
     pub respect_rules: Option<bool>,
     pub fake_ip_filter: Option<Vec<String>>,

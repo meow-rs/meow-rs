@@ -205,6 +205,59 @@ pub async fn parse_dns(
                 }
             }
         }
+        // Fail closed (mihomo parity — config.go hard-requires
+        // default-nameserver for any dns.enable): without a
+        // default-nameserver there is no controlled bootstrap view, and a
+        // rule-routed hostname upstream would have nothing to resolve
+        // through at dial time. Falling back to system DNS is NOT an
+        // option here: the resolution happens at dial time, when meow's own
+        // listener may already be the system resolver — the bootstrap query
+        // would re-enter the live listener and recurse — and respect-rules
+        // exists precisely to control what system DNS would answer
+        // uncontrolled. IP-literal-only configs need no bootstrap and stay
+        // valid; entries with an explicit proxy tag resolve remotely.
+        if default_ns_urls.is_empty() {
+            let mut offender: Option<(&'static str, String)> = None;
+            let mut scan = |entries: &[NameServerEntry], key: &'static str| {
+                for entry in entries {
+                    if entry.proxy.is_none() && offender.is_none() {
+                        if let Some(host) = entry.url.needs_bootstrap() {
+                            offender = Some((key, host.to_string()));
+                        }
+                    }
+                }
+            };
+            scan(&main_urls, "dns.nameserver");
+            scan(&fallback_urls, "dns.fallback");
+            if let Some(policy_map) = effective_policy.as_ref() {
+                'outer: for value in policy_map.values() {
+                    for raw in value.as_urls() {
+                        if offender.is_some() {
+                            break 'outer;
+                        }
+                        // Unparseable entries fail the build elsewhere.
+                        if let Ok(entry) = NameServerEntry::parse(raw) {
+                            if entry.proxy.is_none() {
+                                if let Some(host) = entry.url.needs_bootstrap() {
+                                    offender =
+                                        Some(("dns.nameserver-policy", host.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((key, host)) = offender {
+                anyhow::bail!(
+                    "dns.respect-rules is on and '{key}' carries hostname upstream '{host}' \
+                     but 'default-nameserver' is empty: rule-routed hostname upstreams are \
+                     bootstrapped per dial through the default-nameserver resolver, so there \
+                     is nothing to resolve them through — add an IP-literal \
+                     'default-nameserver' (e.g. [223.5.5.5]), tag the entry with an explicit \
+                     proxy, or use an IP-literal upstream"
+                );
+            }
+        }
         Some(meow_dns::new_respect_rules_cell())
     } else {
         None
@@ -218,8 +271,9 @@ pub async fn parse_dns(
         if default_ns_urls.is_empty() {
             warn!(
                 "dns.respect-rules: no 'default-nameserver' — hostname upstreams in \
-                 nameserver-policy / proxy-server-nameserver / node policy cannot be \
-                 bootstrapped and are skipped; add an IP-literal default-nameserver"
+                 proxy-server-nameserver and the node policy cannot be bootstrapped and \
+                 are skipped; add an IP-literal default-nameserver (rule-routed hostname \
+                 upstreams already failed validation at load)"
             );
         }
         build_policy_bootstrap_clients(&default_ns_urls, &[])
@@ -363,42 +417,18 @@ pub async fn parse_dns(
     // upstreams all share its DNS view. `proxy-server-nameserver` is a
     // different view (it exists for *node* hostnames), and using it here can
     // pick a different route — or fail outright on split-horizon views.
-    // `None` only when the flag is off. An empty `default-nameserver` does
-    // not disable the resolver: meow deliberately diverges from mihomo's hard
-    // rejection there — hostname upstream bootstrap falls back to system DNS,
-    // the same leniency the boot-time encrypted-upstream bootstrap already
-    // applies (resolver.rs), so a config valid without respect-rules stays
-    // valid with it.
-    let respect_rules_bootstrap = if respect_rules {
-        let bootstrap_urls = if default_ns_urls.is_empty() {
-            let system = crate::ech_dns::system_nameservers().await;
-            warn!(
-                "dns.respect-rules: default-nameserver not configured; bootstrapping upstream \
-                 hostnames via system DNS ({} server(s) from /etc/resolv.conf or hardcoded \
-                 fallback)",
-                system.len()
-            );
-            system
-                .into_iter()
-                .filter_map(|addr| {
-                    let url = if addr.is_ipv6() {
-                        format!("udp://[{}]:{}", addr.ip(), addr.port())
-                    } else {
-                        format!("udp://{}:{}", addr.ip(), addr.port())
-                    };
-                    NameServerEntry::parse(&url).ok()
-                })
-                .collect::<Vec<_>>()
-        } else {
-            default_ns_urls.clone()
-        };
+    // `None` when the flag is off or the list is empty — in the empty case
+    // validation above already failed the load for any config that could
+    // need this resolver (a rule-routed hostname upstream), so a missing
+    // resolver here can never be reached by one.
+    let respect_rules_bootstrap = if respect_rules && !default_ns_urls.is_empty() {
         let mut bootstrap_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
         if use_hosts && use_system_hosts {
             merge_system_hosts(&mut bootstrap_hosts).await;
         }
         Some(Arc::new(
             Resolver::new_with_bootstrap_with_proxies(
-                bootstrap_urls,
+                default_ns_urls.clone(),
                 vec![],
                 vec![],
                 DnsMode::Normal,
@@ -5113,6 +5143,7 @@ mod tests {
     async fn respect_rules_keeps_a_hostname_upstream_as_a_name() {
         let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: true\n  respect-rules: true\n  \
+             default-nameserver: [223.5.5.5]\n  \
              nameserver: ['tls://dns.example.test']\n  \
              proxy-server-nameserver: [223.5.5.5]\n",
         )
@@ -5199,17 +5230,87 @@ mod tests {
     /// exchange the same way) instead of silently borrowing the
     /// proxy-server view.
     #[tokio::test]
-    async fn respect_rules_bootstrap_falls_back_to_system_dns_without_default_nameserver() {
-        // No `default-nameserver`: the bootstrap resolver must still be
-        // built — from the system-DNS fallback, mirroring the boot-time
-        // leniency for encrypted upstreams — so a config valid without
-        // respect-rules stays valid with it instead of failing its first
-        // hostname-upstream dial.
+    async fn respect_rules_hostname_upstream_without_default_nameserver_fails_closed() {
+        // A rule-routed hostname upstream with no default-nameserver has
+        // nothing to resolve through at dial time — and a dial-time system
+        // fallback could re-enter meow's own listener — so the load fails
+        // closed (mihomo hard-requires default-nameserver for any dns.enable).
+        let err = node_policy_config_err(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver: ['udp://dns.example.test:53']
+  proxy-server-nameserver: [rcode://success]
+",
+        )
+        .await
+        .expect("hostname upstream without default-nameserver must fail validation");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("default-nameserver") && msg.contains("dns.example.test"),
+            "the error must name the required key and the offending entry: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn respect_rules_policy_hostname_without_default_nameserver_fails_closed() {
+        let err = node_policy_config_err(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver: [1.1.1.1]
+  proxy-server-nameserver: [rcode://success]
+  nameserver-policy:
+    '+.internal.example': 'udp://policy.example.test:53'
+",
+        )
+        .await
+        .expect("policy hostname upstream without default-nameserver must fail validation");
+        assert!(format!("{err}").contains("default-nameserver"));
+    }
+
+    #[tokio::test]
+    async fn respect_rules_without_default_nameserver_passes_for_ip_literals_and_tagged() {
+        // Negative cases: IP-literal-only upstreams need no bootstrap, and
+        // an explicitly tagged hostname resolves remotely through its proxy
+        // — both must stay valid without a default-nameserver.
+        node_policy_config(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver: [1.1.1.1, 'udp://8.8.8.8:53']
+  proxy-server-nameserver: [rcode://success]
+",
+        )
+        .await;
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: ['udp://dns.example.test:53#Proxy']\n  \
+             proxy-server-nameserver: [rcode://success]\n",
+        )
+        .unwrap();
+        let cfg = parse_dns(
+            &raw,
+            None,
+            None,
+            &stub_registry(&[("Proxy", "node.test:443")]),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("an explicitly tagged hostname upstream resolves remotely and needs no bootstrap");
+        assert!(cfg.respect_rules_bootstrap.is_none());
+    }
+
+    #[tokio::test]
+    async fn respect_rules_with_default_nameserver_builds_the_bootstrap() {
         let cfg = node_policy_config(
             "dns:
   enable: true
   respect-rules: true
-  nameserver: [rcode://success]
+  default-nameserver: [1.1.1.1]
+  nameserver: ['udp://dns.example.test:53']
   proxy-server-nameserver: [rcode://success]
 ",
         )
@@ -5223,7 +5324,9 @@ mod tests {
         // bootstrap, where the repo invariant is dual-stack regardless of
         // the user `ipv6` preference — a hostname upstream with only AAAA
         // records must stay dialable. Construction-level coverage: the
-        // resolver builds with `ipv6: false` present.
+        // resolver builds with `ipv6: false` present — and, discriminately,
+        // reports dual-stack enabled afterwards (before the fix it inherited
+        // the user preference and reported false).
         let cfg = node_policy_config(
             "ipv6: false
 dns:
@@ -5235,7 +5338,28 @@ dns:
 ",
         )
         .await;
-        assert!(cfg.respect_rules_bootstrap.is_some());
+        let bootstrap = cfg
+            .respect_rules_bootstrap
+            .expect("the bootstrap resolver must be built");
+        assert!(
+            bootstrap.ipv6_enabled(),
+            "bootstrap of DNS infrastructure must stay dual-stack even with ipv6: false"
+        );
+    }
+
+    async fn node_policy_config_err(yaml: &str) -> Option<anyhow::Error> {
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
     }
 
     async fn node_policy_config(yaml: &str) -> DnsConfig {
