@@ -832,6 +832,61 @@ mod tests {
         v
     }
 
+    /// `validate_listener_spec` (`-t`) and `AnytlsListener::new` (runtime)
+    /// share `acceptor_from_spec`; both diagnostic surfaces are scanned so a
+    /// PEM marker accidentally omitted from private-key material can never
+    /// be echoed as a pseudo-path.
+    #[test]
+    fn tls_identity_errors_never_echo_private_key_on_either_constructor_path() {
+        const PRIVATE_KEY: &str = "ak7A9f2Qm8Zx4Lw1Vc6N3y";
+        let dir = tempfile::tempdir().unwrap();
+        meow_common::set_home_dir(dir.path().to_path_buf());
+        // Keep the one-shot process home alive even if another test won the
+        // OnceLock first; either way the cert lives under the effective home.
+        let home = meow_common::resolved_home_dir();
+        let unique = home.join(format!("anytls-pem-test-{}", std::process::id()));
+        std::fs::create_dir_all(&unique).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(unique.join("cert.pem"), cert.cert.pem()).unwrap();
+        let cert_rel = unique
+            .strip_prefix(&home)
+            .unwrap()
+            .join("cert.pem")
+            .to_string_lossy()
+            .into_owned();
+        let spec = || AnytlsListenerSpec {
+            users: vec![("alice".into(), digest("pw"))],
+            certificate: Some(cert_rel.clone()),
+            private_key: Some(PRIVATE_KEY.into()),
+            allow_insecure: false,
+            padding_scheme: None,
+        };
+
+        let validate_err = validate_listener_spec(&spec()).unwrap_err().to_string();
+        let proxy = Arc::new(EchoTcpProxy {
+            dials: AtomicUsize::new(0),
+            seen: StdMutex::new(Vec::new()),
+            health: meow_common::ProxyHealth::new(),
+        });
+        let runtime_err = match AnytlsListener::new(echo_tunnel(&proxy), "in-a".into(), spec()) {
+            Ok(_) => panic!("path-shaped private-key material must fail listener construction"),
+            Err(err) => err.to_string(),
+        };
+        for err in [validate_err, runtime_err] {
+            assert!(err.contains("private-key"), "{err}");
+            assert!(!err.contains(PRIVATE_KEY), "{err}");
+            for window in PRIVATE_KEY.as_bytes().windows(4) {
+                let fragment = std::str::from_utf8(window).unwrap();
+                assert!(
+                    !err.contains(fragment),
+                    "constructor diagnostic leaks fragment {fragment:?}: {err}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&unique);
+        std::mem::forget(dir);
+    }
+
     /// F21: auth → settings → healthy stream (SynAck + echo data) →
     /// refused stream (bare FIN, no ACK, no dial) → peer FIN echo.
     #[tokio::test]

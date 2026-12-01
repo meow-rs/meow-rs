@@ -230,6 +230,7 @@ async-trait = { workspace = true }
 smol_str = { workspace = true }
 meow-transport = { workspace = true, features = ["reality"] }
 x25519-dalek = { workspace = true }
+rcgen = "0.13"
 
 [lints]
 workspace = true

@@ -112,15 +112,13 @@ mod pem {
                 // opt reaches this path (issue #621 review).
                 if !resolved.is_file() {
                     return Err(MeowError::Config(format!(
-                        "{plugin}: '{opt}' is neither inline PEM nor a readable file ({}): \
-                         not a regular file",
-                        resolved.display()
+                        "{plugin}: '{opt}' is neither inline PEM nor a readable file: \
+                         not a regular file"
                     )));
                 }
                 read_cert_file(&resolved).map_err(|e| {
                     MeowError::Config(format!(
-                        "{plugin}: '{opt}' is neither inline PEM nor a readable file ({}): {e}",
-                        resolved.display()
+                        "{plugin}: '{opt}' is neither inline PEM nor a readable file: {e}"
                     ))
                 })
             }

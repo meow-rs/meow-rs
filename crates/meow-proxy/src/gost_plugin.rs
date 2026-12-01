@@ -387,9 +387,8 @@ impl ReloadableTlsLayer {
                 Some(b) => b,
                 None => {
                     warn!(
-                        "{PLUGIN}: cert reload: {} missing, non-regular, or unreadable \
-                         — keeping last pair",
-                        p.display()
+                        "{PLUGIN}: cert reload missing, non-regular, or unreadable \
+                         — keeping last pair"
                     );
                     st.cert_stamp = cert_obs;
                     st.key_stamp = key_obs;
@@ -403,9 +402,8 @@ impl ReloadableTlsLayer {
                 Some(b) => b,
                 None => {
                     warn!(
-                        "{PLUGIN}: key reload: {} missing, non-regular, or unreadable \
-                         — keeping last pair",
-                        p.display()
+                        "{PLUGIN}: key reload missing, non-regular, or unreadable \
+                         — keeping last pair"
                     );
                     st.cert_stamp = cert_obs;
                     st.key_stamp = key_obs;

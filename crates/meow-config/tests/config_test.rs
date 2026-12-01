@@ -5785,3 +5785,115 @@ mod placeholder_credential_hygiene {
         assert_no_credential_leak(&err);
     }
 }
+
+/// SIP003 string-form `plugin-opts` carries key material as one opaque
+/// scalar. The loader must never reinterpret a missing PEM marker as a
+/// displayable filesystem path, and redaction must understand the string's
+/// `private-key=` token as well (codex r2).
+#[cfg(feature = "gost-plugin")]
+mod sip003_plugin_credential_hygiene {
+    const PRIVATE_KEY: &str = "pk7A9f2Qm8Zx4Lw1Vc6N3y";
+
+    fn assert_no_key_leak(text: &str) {
+        assert!(
+            !text.contains(PRIVATE_KEY),
+            "the diagnostic leaks the full SIP003 private key: {text}"
+        );
+        for window in PRIVATE_KEY.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(
+                !text.contains(fragment),
+                "the diagnostic leaks fragment {fragment:?} of the SIP003 private key: {text}"
+            );
+        }
+    }
+
+    fn yaml(strict: bool) -> String {
+        format!(
+            "strict: {strict}\nproxies:\n  - name: gost-mtls\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;tls=true;private-key={PRIVATE_KEY};certificate=missing-cert\"\nrules:\n  - MATCH,gost-mtls\n"
+        )
+    }
+
+    fn capture_warns<T>(f: impl FnOnce() -> T) -> (T, String) {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        (out, logs)
+    }
+
+    #[test]
+    fn lenient_warning_and_dial_errors_never_carry_string_private_key() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (config, logs) = capture_warns(|| {
+            runtime
+                .block_on(crate::load_config_from_str(&yaml(false)))
+                .expect("lenient load binds the failed plugin leaf dead")
+        });
+        assert!(
+            logs.contains("gost-mtls"),
+            "the lenient warning must identify the node: {logs}"
+        );
+        assert_no_key_leak(&logs);
+
+        let proxy = config
+            .proxies
+            .get("gost-mtls")
+            .expect("the failed leaf must stay bound as a placeholder");
+        for err in [
+            runtime
+                .block_on(proxy.dial_tcp(&meow_common::Metadata::default()))
+                .err()
+                .expect("TCP dial must fail")
+                .to_string(),
+            runtime
+                .block_on(proxy.dial_udp(&meow_common::Metadata::default()))
+                .err()
+                .expect("UDP dial must fail")
+                .to_string(),
+        ] {
+            assert!(err.contains("gost-mtls"), "{err}");
+            assert_no_key_leak(&err);
+        }
+    }
+
+    #[test]
+    fn strict_error_never_carries_string_private_key() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = runtime
+            .block_on(crate::load_config_from_str(&yaml(true)))
+            .err()
+            .expect("strict load must reject the defective plugin leaf")
+            .to_string();
+        assert!(err.contains("private-key"), "{err}");
+        assert_no_key_leak(&err);
+    }
+}

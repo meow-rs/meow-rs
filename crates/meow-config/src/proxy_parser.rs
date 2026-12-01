@@ -4558,16 +4558,16 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
                         serde_json::Value::String(s) => s.clone(),
                         serde_json::Value::Bool(b) => b.to_string(),
                         serde_json::Value::Number(n) => n.to_string(),
-                        other => {
+                        _ => {
                             tracing::warn!(
-                                "plugin-opts: dropping non-scalar sequence element under '{key}': {other:?}"
+                                "plugin-opts: dropping non-scalar sequence element under '{key}'"
                             );
                             return None;
                         }
                     };
                     if s.contains([',', ';']) {
                         tracing::warn!(
-                            "plugin-opts: dropping sequence element under '{key}' containing a separator: {s:?}"
+                            "plugin-opts: dropping sequence element under '{key}' containing a separator"
                         );
                         return None;
                     }
@@ -4575,8 +4575,8 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
                 })
                 .collect::<Vec<_>>()
                 .join(","),
-            other => {
-                tracing::warn!("plugin-opts: dropping non-scalar value for '{key}': {other:?}");
+            _ => {
+                tracing::warn!("plugin-opts: dropping non-scalar value for '{key}'");
                 return;
             }
         };
@@ -4602,9 +4602,9 @@ fn serialize_plugin_opts(opts: &serde_json::Value) -> Option<String> {
                                 serde_json::Value::String(s) => s.clone(),
                                 serde_json::Value::Bool(b) => b.to_string(),
                                 serde_json::Value::Number(n) => n.to_string(),
-                                other => {
+                                _ => {
                                     tracing::warn!(
-                                        "plugin-opts: dropping non-scalar value for header '{hk}': {other:?}"
+                                        "plugin-opts: dropping non-scalar value for header '{hk}'"
                                     );
                                     continue;
                                 }
@@ -6137,6 +6137,29 @@ tls: true
         assert_eq!(tokens.next(), Some("header=Good:ok"));
         assert_eq!(tokens.next(), Some("mode=websocket"));
         assert!(tokens.next().is_none(), "smuggled tokens leaked: {result}");
+    }
+
+    #[cfg(feature = "ss")]
+    #[test]
+    fn serialize_plugin_opts_warning_drops_values_without_echoing_credentials() {
+        const HEADER_SECRET: &str = "hdr7A9f2Qm8Zx4Lw1Vc6N3y";
+        let yaml: serde_json::Value = serde_saphyr::from_str(&format!(
+            "mode: websocket\nheaders:\n  Authorization:\n    bearer: {HEADER_SECRET}\n"
+        ))
+        .unwrap();
+        let (serialized, logs) = capture_warns(|| serialize_plugin_opts(&yaml));
+        assert!(
+            !serialized.is_some_and(|s| s.contains(HEADER_SECRET)),
+            "the serialized opts must drop the non-scalar header"
+        );
+        assert!(!logs.contains(HEADER_SECRET), "{logs}");
+        for window in HEADER_SECRET.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(
+                !logs.contains(fragment),
+                "the warning leaks fragment {fragment:?}: {logs}"
+            );
+        }
     }
 
     #[cfg(feature = "ss")]

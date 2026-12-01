@@ -873,6 +873,79 @@ async fn config_test_rejects_anytls_missing_pem_material() {
     assert!(!logs.contains("Configuration test passed"), "{logs}");
 }
 
+#[cfg(feature = "listener-anytls")]
+#[tokio::test]
+async fn config_test_never_leaks_anytls_path_shaped_private_key() {
+    const PRIVATE_KEY: &str = "ak7A9f2Qm8Zx4Lw1Vc6N3y";
+    let directory = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(directory.path().join("cert.pem"), cert.cert.pem()).unwrap();
+    let config = directory.path().join("bad-anytls-key.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "listeners:
+  - name: edge-anytls
+    type: anytls
+    listen: 127.0.0.1
+    port: 0
+    certificate: cert.pem
+    private-key: {PRIVATE_KEY}
+    users: {{alice: test-secret}}
+rules: ['MATCH,DIRECT']
+"
+        ),
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{logs}");
+    assert!(logs.contains("edge-anytls"), "{logs}");
+    assert!(logs.contains("private-key"), "{logs}");
+    assert!(!logs.contains(PRIVATE_KEY), "{logs}");
+    for window in PRIVATE_KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !logs.contains(fragment),
+            "-t leaks fragment {fragment:?}: {logs}"
+        );
+    }
+}
+
+#[cfg(feature = "gost-plugin")]
+#[tokio::test]
+async fn config_test_never_leaks_sip003_string_private_key() {
+    const PRIVATE_KEY: &str = "pk7A9f2Qm8Zx4Lw1Vc6N3y";
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("bad-gost.yaml");
+    std::fs::write(
+        &config,
+        format!("proxies:\n  - name: gost-mtls\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;tls=true;private-key={PRIVATE_KEY};certificate=missing-cert\"\nrules: ['MATCH,gost-mtls']\n"),
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{logs}");
+    assert!(logs.contains("gost-mtls"), "{logs}");
+    assert!(logs.contains("private-key"), "{logs}");
+    assert!(!logs.contains(PRIVATE_KEY), "{logs}");
+    for window in PRIVATE_KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !logs.contains(fragment),
+            "-t leaks fragment {fragment:?}: {logs}"
+        );
+    }
+}
+
 /// `-t` shares the static-leaf diagnostic surface with the runtime
 /// placeholder path: credential material in a failing node must never
 /// reach validation output — it lands in CI logs and config-management

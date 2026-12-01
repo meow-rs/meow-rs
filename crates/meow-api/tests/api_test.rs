@@ -11911,9 +11911,12 @@ async fn proxy_provider_subscription_info_survives_restart_and_follows_fetches()
 
 // ── Option C: PUT /configs validates local `file:` provider payloads ──
 
-/// Commit `yaml` through `PUT /configs` (`?force=true` when `force`),
-/// returning the response status.
-async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> StatusCode {
+/// Commit `yaml` through `PUT /configs` (`?force=true` when `force`).
+async fn put_config_yaml_response(
+    state: &Arc<AppState>,
+    yaml: &str,
+    force: bool,
+) -> axum::response::Response {
     use base64::Engine as _;
     let uri = if force {
         "/configs?force=true"
@@ -11936,7 +11939,37 @@ async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> Stat
         )
         .await
         .unwrap()
-        .status()
+}
+
+/// Commit `yaml` through `PUT /configs` (`?force=true` when `force`),
+/// returning the response status.
+async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> StatusCode {
+    put_config_yaml_response(state, yaml, force).await.status()
+}
+
+/// The strict PUT response is an operator/API diagnostic surface too: a
+/// SIP003 string-form private key must not be echoed through the plugin
+/// loader's path-oriented error (codex r2).
+#[tokio::test]
+async fn put_configs_never_leaks_sip003_string_private_key() {
+    const PRIVATE_KEY: &str = "pk7A9f2Qm8Zx4Lw1Vc6N3y";
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let yaml = format!(
+        "strict: true\nproxies:\n  - name: gost-mtls\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;tls=true;private-key={PRIVATE_KEY};certificate=missing-cert\"\nrules: ['MATCH,gost-mtls']\n"
+    );
+    let response = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await.to_string();
+    assert!(body.contains("private-key"), "{body}");
+    assert!(!body.contains(PRIVATE_KEY), "{body}");
+    for window in PRIVATE_KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !body.contains(fragment),
+            "the API response leaks fragment {fragment:?}: {body}"
+        );
+    }
 }
 
 /// The directory that backs `test_state`'s `config_path` — `file:`/`http:`

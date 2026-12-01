@@ -22,10 +22,12 @@ pub(crate) fn load_identity_pair(
     }
     let cert_path = std::path::Path::new(cert);
     let key_path = std::path::Path::new(key);
-    let cert_resolved = meow_config::resolve_home_contained(cert_path)
-        .map_err(|e| anyhow::anyhow!("{protocol} certificate: {e}"))?;
-    let key_resolved = meow_config::resolve_home_contained(key_path)
-        .map_err(|e| anyhow::anyhow!("{protocol} private-key: {e}"))?;
+    let cert_resolved = meow_config::resolve_home_contained(cert_path).map_err(|_| {
+        anyhow::anyhow!("{protocol} certificate: path escapes the configured safe roots")
+    })?;
+    let key_resolved = meow_config::resolve_home_contained(key_path).map_err(|_| {
+        anyhow::anyhow!("{protocol} private-key: path escapes the configured safe roots")
+    })?;
     Ok((
         read_pem_file(&cert_resolved, &format!("{protocol} certificate"))?,
         read_pem_file(&key_resolved, &format!("{protocol} private-key"))?,
@@ -42,9 +44,9 @@ const MAX_PEM_FILE_BYTES: u64 = 1 << 20;
 fn read_pem_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>, anyhow::Error> {
     use std::io::Read;
     let meta = std::fs::metadata(path)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot stat {}: {e}", path.display()))?;
+        .map_err(|e| anyhow::anyhow!("{what}: cannot stat PEM file: {e}"))?;
     if !meta.is_file() {
-        anyhow::bail!("{what}: {} is not a regular file", path.display());
+        anyhow::bail!("{what}: not a regular file");
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -52,17 +54,13 @@ fn read_pem_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>, anyhow::
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
     let file = opts
         .open(path)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot open {}: {e}", path.display()))?;
+        .map_err(|e| anyhow::anyhow!("{what}: cannot open PEM file: {e}"))?;
     let mut buf = Vec::new();
     file.take(MAX_PEM_FILE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot read {}: {e}", path.display()))?;
+        .map_err(|e| anyhow::anyhow!("{what}: cannot read PEM file: {e}"))?;
     if buf.len() as u64 > MAX_PEM_FILE_BYTES {
-        anyhow::bail!(
-            "{what}: {} exceeds {} bytes",
-            path.display(),
-            MAX_PEM_FILE_BYTES
-        );
+        anyhow::bail!("{what}: PEM file exceeds {} bytes", MAX_PEM_FILE_BYTES);
     }
     Ok(buf)
 }

@@ -3217,37 +3217,78 @@ pub(crate) fn unavailable_placeholder(
 /// `None` means the block was skipped after its own warn.
 type ParsedLeaf = Option<(Arc<dyn Proxy>, bool)>;
 
+/// Credential-bearing keys recognized in structured node fields and in
+/// string-form SIP003 `plugin-opts`.
+const SENSITIVE_VALUE_KEYS: &[&str] = &[
+    "password",
+    "uuid",
+    "psk",
+    "private-key",
+    "public-key",
+    "key",
+    "ipsk",
+    "obfs-password",
+    "token",
+    "auth",
+    "authorization",
+    "secret",
+    "short-id",
+    "username",
+];
+
+fn push_sensitive_value(value: &str, out: &mut Vec<String>) {
+    // Shorter values are not redacted: replacing them would mangle ordinary
+    // diagnostic words more often than it would protect meaningful key material.
+    if value.len() >= 4 {
+        out.push(value.to_string());
+    }
+}
+
+/// Extract sensitive values from string-form SIP003 opts (`key=value;...`).
+/// The config schema otherwise treats this string as one opaque scalar, so
+/// the recursive structured-field walk cannot see the key material inside.
+fn collect_sip003_sensitive_values(opts: &str, out: &mut Vec<String>) {
+    for token in opts.split(';').map(str::trim) {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        if SENSITIVE_VALUE_KEYS.iter().any(|k| key == *k) {
+            push_sensitive_value(value.trim(), out);
+        } else if key == "header" {
+            if let Some((name, header_value)) = value.split_once(':') {
+                if SENSITIVE_VALUE_KEYS
+                    .iter()
+                    .any(|k| name.trim().eq_ignore_ascii_case(k))
+                {
+                    push_sensitive_value(header_value.trim(), out);
+                }
+            }
+        }
+    }
+}
+
 /// Credential-shaped string values anywhere under a `proxies:` block —
-/// collected recursively so a misfiled mapping (an indentation slip or an
-/// anchor merge nesting the node's own credential fields under `smux:`)
-/// contributes its leaves too. Redaction is the backstop layer: error
-/// sources never interpolate user values, but if one ever regresses, a
-/// verbatim credential must still not reach the dial log or `-t` output.
-/// Values shorter than four characters are skipped — redacting them would
-/// mangle the message worse than the leak they could plausibly form.
+/// collected recursively so a misfiled mapping contributes its leaves too.
+/// Redaction is the backstop layer: error sources never interpolate user
+/// values, but if one ever regresses, a verbatim credential must still not
+/// reach the dial log or `-t` output.
 fn sensitive_values(block: &HashMap<String, serde_json::Value>) -> Vec<String> {
-    const KEYS: &[&str] = &[
-        "password",
-        "uuid",
-        "psk",
-        "private-key",
-        "public-key",
-        "key",
-        "ipsk",
-        "obfs-password",
-        "token",
-        "auth",
-        "secret",
-        "short-id",
-        "username",
-    ];
     let mut out = Vec::new();
     fn walk(value: &serde_json::Value, sensitive: bool, out: &mut Vec<String>) {
         match value {
-            serde_json::Value::String(s) if sensitive && s.len() >= 4 => out.push(s.clone()),
+            serde_json::Value::String(s) if sensitive => push_sensitive_value(s, out),
             serde_json::Value::Object(map) => {
                 for (k, v) in map {
-                    let nested = sensitive || KEYS.iter().any(|key| k.eq_ignore_ascii_case(key));
+                    if k.eq_ignore_ascii_case("plugin-opts") {
+                        if let serde_json::Value::String(opts) = v {
+                            collect_sip003_sensitive_values(opts, out);
+                        }
+                    }
+                    let nested = sensitive
+                        || SENSITIVE_VALUE_KEYS
+                            .iter()
+                            .any(|key| k.eq_ignore_ascii_case(key));
                     walk(v, nested, out);
                 }
             }
@@ -3260,7 +3301,14 @@ fn sensitive_values(block: &HashMap<String, serde_json::Value>) -> Vec<String> {
         }
     }
     for (key, value) in block {
-        let sensitive = KEYS.iter().any(|k| key.eq_ignore_ascii_case(k));
+        if key.eq_ignore_ascii_case("plugin-opts") {
+            if let serde_json::Value::String(opts) = value {
+                collect_sip003_sensitive_values(opts, &mut out);
+            }
+        }
+        let sensitive = SENSITIVE_VALUE_KEYS
+            .iter()
+            .any(|k| key.eq_ignore_ascii_case(k));
         walk(value, sensitive, &mut out);
     }
     out
@@ -3401,6 +3449,7 @@ fn parse_dialered_leaf(
             // Under `strict` the dial-time failure the relay wrapper defers
             // to is not acceptable — surface it at load, exactly as the old
             // post-build pass did.
+            let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
             Err(anyhow::anyhow!(
                 "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
                  (strict mode): {chain_err}"
@@ -3414,6 +3463,7 @@ fn parse_dialered_leaf(
             Some(dns_cell),
         ) {
             Ok(inner) => {
+                let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
                 warn!(
                     "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
                      ({chain_err}); falling back to the relay-based wrapper"
@@ -3423,6 +3473,8 @@ fn parse_dialered_leaf(
                 Ok(Some((wrapped, false)))
             }
             Err(parse_err) => {
+                let chain_err = redact_sensitive_values(&chain_err, raw_proxy);
+                let parse_err_display = redact_sensitive_values(&parse_err, raw_proxy);
                 if crate::is_offline_validate() {
                     return Err(static_leaf_terminal_error(
                         index, name, raw_proxy, &parse_err,
@@ -3434,14 +3486,14 @@ fn parse_dialered_leaf(
                             "proxy '{name}': dialer-proxy '{dialer}' not applied; \
                              the node is an unavailable placeholder \
                              ({chain_err}); the block itself also failed to parse \
-                             ({parse_err})"
+                             ({parse_err_display})"
                         );
                         Ok(None)
                     } else {
                         warn!(
                             "proxy '{name}': cannot inject dialer-proxy '{dialer}' \
                              ({chain_err}); the block itself also failed to parse \
-                             ({parse_err}); falling back to the relay-based \
+                             ({parse_err_display}); falling back to the relay-based \
                              wrapper over the earlier same-name binding"
                         );
                         let wrapped: Arc<dyn Proxy> = Arc::new(
@@ -3453,7 +3505,7 @@ fn parse_dialered_leaf(
                     let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
                     let reason = static_leaf_failure_reason(raw_proxy, &parse_err);
                     warn!(
-                        "proxies: '{name}' failed to parse ({parse_err}); keeping the name bound \
+                        "proxies: '{name}' failed to parse ({parse_err_display}); keeping the name bound \
                          to an unavailable node so no dial can fall back past it"
                     );
                     Ok(Some((
@@ -3544,6 +3596,7 @@ fn insert_parsed_leaves(
             ) {
                 Ok(proxy) => (proxy, false),
                 Err(e) if strict => {
+                    let e = redact_sensitive_values(&e, raw_proxy);
                     return Err(anyhow::anyhow!(
                         "proxies: failed to parse '{leaf_name}' (strict mode): {e}"
                     ));
@@ -3568,9 +3621,10 @@ fn insert_parsed_leaves(
                     }
                     let declared = proxy_parser::static_placeholder_adapter_type(raw_proxy);
                     let reason = static_leaf_failure_reason(raw_proxy, &e);
+                    let e_display = redact_sensitive_values(&e, raw_proxy);
                     warn!(
-                        "proxies: '{leaf_name}' failed to parse ({e}); keeping the name bound \
-                         to an unavailable node so no dial can fall back past it"
+                        "proxies: '{leaf_name}' failed to parse ({e_display}); keeping the name \
+                         bound to an unavailable node so no dial can fall back past it"
                     );
                     (unavailable_placeholder(leaf_name, &reason, declared), true)
                 }
@@ -7108,9 +7162,9 @@ fn read_tls_identity_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>,
     use std::io::Read as _;
 
     let meta = std::fs::metadata(path)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot stat {}: {e}", path.display()))?;
+        .map_err(|e| anyhow::anyhow!("{what}: cannot stat PEM file: {e}"))?;
     if !meta.is_file() {
-        anyhow::bail!("{what}: {} is not a regular file", path.display());
+        anyhow::bail!("{what}: not a regular file");
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -7118,15 +7172,14 @@ fn read_tls_identity_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>,
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
     let file = opts
         .open(path)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot open {}: {e}", path.display()))?;
+        .map_err(|e| anyhow::anyhow!("{what}: cannot open PEM file: {e}"))?;
     let mut buf = Vec::new();
     file.take(MAX_TLS_IDENTITY_FILE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| anyhow::anyhow!("{what}: cannot read {}: {e}", path.display()))?;
+        .map_err(|e| anyhow::anyhow!("{what}: cannot read PEM file: {e}"))?;
     if buf.len() as u64 > MAX_TLS_IDENTITY_FILE_BYTES {
         anyhow::bail!(
-            "{what}: {} exceeds {} bytes",
-            path.display(),
+            "{what}: PEM file exceeds {} bytes",
             MAX_TLS_IDENTITY_FILE_BYTES
         );
     }
@@ -7151,10 +7204,12 @@ pub fn load_tls_identity_pair(
     if cert_inline {
         return Ok((cert.as_bytes().to_vec(), key.as_bytes().to_vec()));
     }
-    let cert_path = resolve_home_contained(std::path::Path::new(cert))
-        .map_err(|e| anyhow::anyhow!("{protocol} certificate: {e}"))?;
-    let key_path = resolve_home_contained(std::path::Path::new(key))
-        .map_err(|e| anyhow::anyhow!("{protocol} private-key: {e}"))?;
+    let cert_path = resolve_home_contained(std::path::Path::new(cert)).map_err(|_| {
+        anyhow::anyhow!("{protocol} certificate: path escapes the configured safe roots")
+    })?;
+    let key_path = resolve_home_contained(std::path::Path::new(key)).map_err(|_| {
+        anyhow::anyhow!("{protocol} private-key: path escapes the configured safe roots")
+    })?;
     Ok((
         read_tls_identity_file(&cert_path, &format!("{protocol} certificate"))?,
         read_tls_identity_file(&key_path, &format!("{protocol} private-key"))?,
