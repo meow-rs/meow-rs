@@ -2994,7 +2994,7 @@ async fn put_configs_local_gates_precede_ech_preresolve() {
 /// defect, so the `check_mux_shape` admission gate mirrors the parse's
 /// strictness: `strict` rejects the PUT before the ECH preresolve opens
 /// sockets, while `?force=true` degrades it like every other strict
-/// defect class — the lenient rebuild warn-drops the node and the
+/// defect class — the lenient rebuild binds the node dead and the
 /// document commits.
 #[tokio::test]
 async fn put_configs_strict_bad_mux_gate_force_binds_node_dead() {

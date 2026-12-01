@@ -5472,7 +5472,7 @@ async fn put_configs(
     // bad block is a node-level defect, so only `strict` rejects the
     // document — and under `?force` it degrades leniently like every
     // other strict defect class (the ECH retry just below): the lenient
-    // rebuild warn-drops the node and the PUT commits.
+    // rebuild binds the node dead and the PUT commits.
     if let Err(e) = meow_config::proxy_parser::check_mux_shape(
         &raw_config,
         raw_config.strict.unwrap_or(false) && !force,
@@ -8188,15 +8188,18 @@ mod global_route_binding_tests {
     /// preinstall, so a malformed entry (the old `udp: true` + managed
     /// firewall) is refused before the binding ever installs and this
     /// test could no longer observe it. `proxy: ghost` is document-shape
-    /// *valid* — `ghost` is declared in `proxies:` — yet the leaf fails
-    /// to build (`type: bogus` parses in no feature build, and `strict:
-    /// false` pins the lenient warn-drop a strict default would turn
-    /// into a pre-fetch bail), so `validate_listener_proxy_targets`
-    /// inside the rebuild refuses it after the rule-provider prefetch.
-    /// The only later listeners gate, `ensure_listeners_supported`, is
-    /// unreachable here: tests get the permissive `listener_gate`.
+    /// *valid* because a group declares the name, yet the group itself
+    /// keeps the lenient warn-drop contract (`type: bogus` builds in no
+    /// feature build, and `strict: false` pins the lenient path a strict
+    /// document would turn into a pre-fetch bail), so the rebuilt map has
+    /// no `ghost` and `validate_listener_proxy_targets` refuses it after
+    /// the rule-provider prefetch. A completely undeclared name cannot
+    /// exercise this path: PUT's shape gate rejects it before the
+    /// preinstall and before any fetch. The only later listeners gate,
+    /// `ensure_listeners_supported`, is unreachable here: tests get the
+    /// permissive `listener_gate`.
     const BAD_LISTENERS: &str = "strict: false\n\
-         proxies:\n  - name: ghost\n    type: bogus\n\
+         proxy-groups:\n  - name: ghost\n    type: bogus\n\
          listeners:\n  - name: tp\n    type: mixed\n    port: 7895\n    proxy: ghost\n";
 
     const GLOBAL_LO: &str =
@@ -8426,6 +8429,160 @@ mod global_route_binding_tests {
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         assert_eq!(origin.take_seen(), vec![None]);
         assert_eq!(iface(), None);
+    }
+}
+
+/// Lenient static-leaf placeholders are valid forced listener targets:
+/// the reference resolves, and the flow dies on the named dead node.
+#[cfg(test)]
+mod listener_dead_target_tests {
+    use super::*;
+    use meow_common::{Metadata, Network};
+    use tower::ServiceExt as _;
+
+    fn test_state() -> Arc<AppState> {
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let raw = meow_config::parse_raw_yaml("mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        let meow_config::RebuildResult {
+            proxies,
+            rules,
+            sub_rules,
+            dialer_registry,
+            ..
+        } = meow_config::rebuild_from_raw(&raw).unwrap();
+        tunnel.update_routing(proxies, rules, sub_rules, dialer_registry);
+        Arc::new(AppState {
+            tunnel,
+            secret: None,
+            config_path: None,
+            raw_config: Arc::new(RwLock::new(raw)),
+            log_tx: broadcast::channel(16).0,
+            proxy_providers: Arc::new(DashMap::new()),
+            provider_dialer_registry: Default::default(),
+            ntp_reconcile: None,
+            rule_providers: Arc::new(RwLock::new(HashMap::new())),
+            rule_provider_refresh: Default::default(),
+            proxy_provider_refresh: Default::default(),
+            listeners: vec![],
+            external_ui: None,
+            traffic_feed: TrafficFeed::default(),
+            dns_server: Default::default(),
+            ui_storage: Default::default(),
+            listener_gate: None,
+            cors: Default::default(),
+        })
+    }
+
+    async fn put(state: &Arc<AppState>, yaml: &str) -> (StatusCode, String) {
+        use base64::Engine as _;
+        use http_body_util::BodyExt as _;
+        let payload = base64::engine::general_purpose::STANDARD.encode(yaml);
+        let resp = create_router(Arc::clone(state))
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/configs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "payload": payload }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn lenient_put_accepts_listener_bound_to_dead_leaf_and_fails_its_flows_closed() {
+        let state = test_state();
+        let yaml = concat!(
+            "strict: false\n",
+            "mode: rule\n",
+            "proxies:\n",
+            "  - name: ghost\n",
+            "    type: bogus\n",
+            "listeners:\n",
+            "  - name: forced\n",
+            "    type: mixed\n",
+            "    port: 17895\n",
+            "    proxy: ghost\n",
+            "rules:\n",
+            "  - MATCH,DIRECT\n",
+        );
+
+        let (status, body) = put(&state, yaml).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        // A declared leaf that cannot build is not dangling: lenient mode
+        // binds its name dead so references cannot slide to another egress.
+        // Listener forced targets therefore follow the same acceptance
+        // contract as rule targets — rejecting the whole reload would let
+        // one bad node veto every still-valid listener and route. The
+        // fail-closed half is the dials below, not admission.
+        let ghost = state
+            .tunnel
+            .proxy("ghost")
+            .expect("the failed static leaf must stay bound");
+        assert!(!ghost.alive());
+        assert_eq!(ghost.adapter_type(), meow_common::AdapterType::Unavailable);
+        assert!(ghost.support_udp());
+
+        let listeners = meow_config::resolve_named_listeners(&state.raw_config.read()).unwrap();
+        let route_override = listeners
+            .iter()
+            .find(|l| l.name == "forced")
+            .and_then(|l| l.route_override.as_ref())
+            .expect("the committed listener must carry its forced proxy override");
+        for network in [Network::Tcp, Network::Udp] {
+            let mut metadata = Metadata {
+                host: "198.51.100.10".into(),
+                dst_port: 443,
+                network,
+                ..Default::default()
+            };
+            route_override.apply(&mut metadata);
+            let target = state
+                .tunnel
+                .inner()
+                .resolve_proxy_flow(&mut metadata)
+                .await
+                .expect("a forced listener route always resolves");
+            assert_eq!(target.rule_name, "ListenerProxy");
+            assert_eq!(
+                target.adapter.name(),
+                "ghost",
+                "{network}: the forced route must stay on the dead node"
+            );
+            let err = match network {
+                Network::Tcp => target
+                    .adapter
+                    .dial_tcp(&metadata)
+                    .await
+                    .err()
+                    .expect("the dead leaf must refuse TCP")
+                    .to_string(),
+                Network::Udp => target
+                    .adapter
+                    .dial_udp(&metadata)
+                    .await
+                    .err()
+                    .expect("the dead leaf must refuse UDP")
+                    .to_string(),
+            };
+            assert!(err.contains("ghost"), "{network}: {err}");
+            assert!(err.contains("unavailable"), "{network}: {err}");
+        }
     }
 }
 
