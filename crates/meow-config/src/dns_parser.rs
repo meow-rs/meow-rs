@@ -225,7 +225,12 @@ pub async fn parse_dns(
             // its hostname, exactly like an untagged entry, so it needs the
             // bootstrap this scan enforces. Main/fallback unknown tags are
             // hard errors elsewhere, so the same check there only decides
-            // which failure fires first.
+            // which failure fires first. A hostname entry skipped only
+            // because its geosite matcher is not yet loaded still counts as
+            // needing bootstrap here — the skip is not permanent (a geo-DB
+            // refresh rebuilds the matchers), and mihomo hard-requires
+            // default-nameserver for any DNS configuration, so the
+            // conservative rejection is correct.
             let tag_resolves = |entry: &NameServerEntry| {
                 entry
                     .proxy
@@ -5099,8 +5104,12 @@ mod tests {
     /// refuses the entry, but only with the capability message.
     #[tokio::test]
     async fn respect_rules_accepts_a_hostname_quic_upstream_at_load() {
+        // The fixture carries an IP-literal default-nameserver: without it
+        // the fail-closed bootstrap validation — not anything QUIC-specific —
+        // would have to reject the config, drowning the verdict under test.
         let raw: RawConfig = serde_saphyr::from_str(
             "dns:\n  enable: true\n  respect-rules: true\n  \
+             default-nameserver: [223.5.5.5]\n  \
              nameserver: ['quic://dns.example.test']\n  \
              proxy-server-nameserver: [223.5.5.5]\n",
         )
@@ -5116,8 +5125,15 @@ mod tests {
         )
         .await
         {
-            Ok(_) => {}
+            Ok(_) => assert!(
+                cfg!(feature = "dns-quic"),
+                "without quic-dns the capability guard must refuse the build"
+            ),
             Err(err) => {
+                assert!(
+                    !cfg!(feature = "dns-quic"),
+                    "with quic-dns a rule-routed hostname QUIC upstream must load: {err}"
+                );
                 let message = err.to_string();
                 assert!(
                     message.contains("quic-dns") && !message.contains("IP-literal"),
