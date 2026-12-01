@@ -67,15 +67,25 @@ rules:
   dial from re-entering the resolver it serves. `proxy-server-nameserver` and
   `direct-nameserver` are themselves never rule-routed.
 - Hostname upstreams (`https://dns.google/dns-query`) are resolved **per
-  dial**, like mihomo's `DNSDialer`: the address is looked up through
-  `proxy-server-nameserver` (never through the rule-routed `nameserver`), the
-  query name is kept for `DOMAIN` rules while the address feeds
-  `IP-CIDR`/`GEOIP`, and the adapter receives both. A name that cannot be
-  resolved at dial time leaves IP rules unmatched for that upstream; the
-  entry stays rule-routed rather than silently going direct.
-- `DNS over QUIC` upstreams still need an IP-literal server: the QUIC peer
-  must be known before the handshake, so a proxied QUIC *hostname* is a
-  config error (the same rule `?proxy=` entries follow today).
+  dial**, like mihomo's `DNSDialer`: the address is looked up through the
+  `default-nameserver` bootstrap resolver — the same view mihomo's
+  `defaultResolver` gives every list — never through the rule-routed
+  `nameserver` and never through `proxy-server-nameserver` (a different view
+  that exists for *node* hostnames). The query name is kept for `DOMAIN`
+  rules while the address feeds `IP-CIDR`/`GEOIP`; a name that cannot be
+  resolved aborts the dial before the rule scan. The bootstrap resolver is
+  dual-stack regardless of the `ipv6` flag (DNS infrastructure must stay
+  reachable for AAAA-only names) and, when `default-nameserver` is empty,
+  falls back to system DNS (`/etc/resolv.conf` or the hardcoded fallback),
+  mirroring the boot-time leniency for encrypted upstreams. When the dial
+  routes to a direct/L3 terminal, the upstream is dialed at the bootstrap
+  answer — the direct-nameserver split view is deliberately not honored for
+  DNS-infrastructure upstreams, exactly as mihomo's TCP path already does.
+- `DNS over QUIC` hostname upstreams work under the respect-rules sentinel:
+  the dialer resolves the host locally before the rule scan and the QUIC peer
+  is pinned to the answer ahead of the handshake. An explicit `?proxy=`/
+  `#PROXY` tag on a QUIC *hostname* is still a config error — a remote
+  proxy cannot know the peer before the handshake either.
 - The decision is made per dial against the live route table, so `rules:` /
   `proxies:` edits apply to the next query without rebuilding the resolver.
   (`PUT /configs` still rebuilds it, like any other `#PROXY` reference.)

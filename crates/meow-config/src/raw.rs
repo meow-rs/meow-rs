@@ -1615,14 +1615,16 @@ pub struct RawDns {
     /// never rule-routed (they are the bootstrap path that would otherwise
     /// recurse).
     ///
-    /// Requires `proxy-server-nameserver` to be non-empty (mihomo parity): it
-    /// is the resolver used for proxy-server hostnames, so it is what keeps a
-    /// rule-routed DNS dial from re-entering itself. Hostname nameserver URLs
-    /// are resolved **per dial** through that resolver (mihomo's
-    /// `DNSDialer`), keeping `Host` for domain rules while filling the
-    /// address for IP/GEOIP rules. Untagged bootstrap upstreams are never
-    /// reused for this: the config's own `nameserver` list only carries the
-    /// resolver, it is not a bootstrap source for rule-routed entries.
+    /// Hostname nameserver URLs are resolved **per dial** through the
+    /// `default-nameserver` bootstrap resolver (mihomo's `defaultResolver`
+    /// parity — every list shares its DNS view), keeping `Host` for domain
+    /// rules while filling the address for IP/GEOIP rules; a resolution
+    /// failure aborts the dial before the rule scan. The bootstrap resolver
+    /// is dual-stack regardless of the `ipv6` flag (DNS-infrastructure
+    /// connectivity invariant) and falls back to system DNS when
+    /// `default-nameserver` is empty, mirroring the boot-time leniency for
+    /// encrypted upstreams. `proxy-server-nameserver` is a different view —
+    /// it exists for *node* hostnames — and is deliberately not used here.
     pub respect_rules: Option<bool>,
     pub fake_ip_filter: Option<Vec<String>>,
     /// If false, the hosts trie lookup is skipped entirely at query time.
