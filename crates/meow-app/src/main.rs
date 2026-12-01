@@ -562,6 +562,11 @@ fn run_application_inner(
             // An inbound this build did not compile would be
             // warn-skipped at startup — that must not pass a config test.
             ensure_inbounds_supported(&config)?;
+            #[cfg(any(
+                feature = "listener-shadowsocks",
+                feature = "listener-anytls",
+                feature = "listener-vless"
+            ))]
             ensure_listener_construction_valid(&config)?;
             if args.config_string.is_some() {
                 info!("Configuration test passed (--config-string)");
@@ -912,6 +917,11 @@ fn vless_security_spec(security: &meow_config::VlessSecurity) -> meow_listener::
 /// deliberately reads referenced PEM files: key material whose syntax and
 /// cert/key match cannot be checked from YAML shape alone. It binds nothing,
 /// resolves no cover target, and makes no network connection.
+#[cfg(any(
+    feature = "listener-shadowsocks",
+    feature = "listener-anytls",
+    feature = "listener-vless"
+))]
 fn ensure_listener_construction_valid(config: &meow_config::Config) -> anyhow::Result<()> {
     use meow_config::ListenerSpec as S;
     for nl in &config.listeners.named {
