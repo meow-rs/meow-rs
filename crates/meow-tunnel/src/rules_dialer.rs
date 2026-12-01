@@ -12,8 +12,10 @@
 //! Recursion is bounded by configuration, not by this code:
 //! `dns.respect-rules` requires `proxy-server-nameserver`
 //! (`RawDns::respect_rules`), so the proxy's own server hostname resolves
-//! through a resolver that is deliberately *not* rule-routed, and the
-//! nameserver URLs themselves are resolved at build time.
+//! through a resolver that is deliberately *not* rule-routed. Hostname
+//! nameserver URLs are resolved *per dial* through the `default-nameserver`
+//! bootstrap resolver below — never the rule-routed resolver itself — and
+//! the answer fills `dst_ip` before the rule scan.
 
 use crate::tunnel::{ResolvedTarget, TunnelInner};
 use meow_common::{
@@ -33,10 +35,12 @@ use tracing::debug;
 pub struct RulesDialer {
     inner: Weak<TunnelInner>,
     /// Resolver that fills `dst_ip` for a hostname upstream before the rule
-    /// scan. mihomo resolves the nameserver with the dialer's resolver and
-    /// keeps `Host`, so both domain and IP rules can match; meow-rs passes the
-    /// proxy-server resolver (`dns.proxy-server-nameserver`), which is the
-    /// rule-free bootstrap path the key already requires.
+    /// scan — the `default-nameserver` bootstrap resolver, matching mihomo
+    /// where every list's clients share the one `defaultResolver` view.
+    /// mihomo keeps `Host` so both domain and IP rules can match; meow-rs
+    /// does the same for the scan, then clears the host before the dial (see
+    /// `dial_tcp`/`dial_udp`) so the adapter cannot re-resolve it through a
+    /// different view.
     resolver: Option<Arc<meow_dns::Resolver>>,
     /// Inert health cell — the router is never probed (it is not in the route
     /// table), and `ProxyAdapter::health` must return a reference that does not
@@ -272,22 +276,26 @@ impl ProxyAdapter for RulesDialer {
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         let (target, mut resolved) = self.resolve(metadata).await?;
-        // Same host-clearing as the TCP path above, for the same reason —
-        // and here it is load-bearing for correctness, not just hygiene: a
-        // direct adapter that still sees a hostname re-resolves it through
-        // the `direct-nameserver` view and `connect()`s the socket there,
-        // while the `PeerPinnedPacketConn` below pins writes and filters
-        // replies to the *bootstrap* answer — divergent views would time out
-        // every exchange. mihomo's TCP path already clears the host for L3
-        // terminals (tunnel/dns_dialer.go); its UDP branch re-resolving via
-        // DirectHostResolver is an implementation artifact that makes the
-        // rule scan inconsistent with the dialed address. Single resolution
-        // → single answer → single peer: the rule-scan address is the dialed
-        // address and the anti-spoof pin holds by construction. Cost: in the
-        // exotic split-view case the direct-nameserver view is deliberately
-        // not honored for DNS-infrastructure upstream dials; the controlled
-        // default-nameserver bootstrap answer is used, exactly like TCP.
-        if resolved.dst_ip.is_some() && terminal_is_l3(&target.adapter, &resolved) {
+        // Unlike TCP, the UDP path clears the host unconditionally once the
+        // bootstrap resolution produced an address: the answer the rule scan
+        // matched IS the target, period. `Metadata::domain_udp_target`
+        // requires `dst_ip` absent, so it can never fire here; no UDP-capable
+        // adapter prefers the host over a present `dst_ip` for anything it
+        // cannot equally do with the literal (a domain in a SOCKS5/SS/UDP
+        // datagram is a resolution *view* preference, never a hard need, and
+        // QUIC's SNI is a struct field independent of dial metadata while its
+        // peer comes from the pinned socket). Keeping the host is strictly
+        // harmful: a direct hop re-resolves it through the direct-nameserver
+        // view and `connect()`s there — including through a relay of
+        // transparent hops, whose UDP exit no terminal probe can see — while
+        // the `PeerPinnedPacketConn` below pins writes and filters replies to
+        // the bootstrap answer, so divergent views drop every reply. Single
+        // resolution → single answer → single peer: the rule-scan address is
+        // the dialed address and the anti-spoof pin holds by construction.
+        // Cost: in the exotic split-view case the direct-nameserver view is
+        // deliberately not honored for DNS-infrastructure upstream dials;
+        // the controlled default-nameserver bootstrap answer is used.
+        if resolved.dst_ip.is_some() {
             resolved.host = smol_str::SmolStr::default();
         }
         let conn = target.adapter.dial_udp(&resolved).await?;
