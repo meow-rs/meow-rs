@@ -498,19 +498,26 @@ fn begin_upgrade(state: &mut PendingState) -> UpgradeTask {
 
     let shared = Arc::new(UpgradeShared::default());
     let task_shared = Arc::clone(&shared);
-    let handle = tokio::spawn(async move {
-        // A panic inside the handshake must not strand the waiters: the
-        // guard completes the shared state while unwinding, and the
-        // resolved-check inside `complete` discards its error when the
-        // real outcome was already stored.
-        struct PanicGuard(Arc<UpgradeShared>);
-        impl Drop for PanicGuard {
-            fn drop(&mut self) {
-                self.0
-                    .complete(Err(io::Error::other("ws upgrade task panicked")));
-            }
+    // A task that ends without storing a result must not strand the
+    // waiters. The guard covers both ways that happens — a panic inside
+    // the handshake (it completes the shared state while unwinding) and
+    // the task future being dropped before completion: abort, or runtime
+    // teardown dropping the task *before its first poll*. The second case
+    // is why the guard is constructed here and moved in as a capture —
+    // built inside the future's body it would only exist once the task
+    // was first polled, and a never-polled drop would publish nothing.
+    // The resolved-check inside `complete` discards the guard's error
+    // when the real outcome was already stored.
+    struct CompletionGuard(Arc<UpgradeShared>);
+    impl Drop for CompletionGuard {
+        fn drop(&mut self) {
+            self.0.complete(Err(io::Error::other(
+                "ws upgrade task ended before completing",
+            )));
         }
-        let guard = PanicGuard(task_shared);
+    }
+    let guard = CompletionGuard(task_shared);
+    let handle = tokio::spawn(async move {
         let result = match tokio::time::timeout(
             UPGRADE_TIMEOUT,
             tokio_tungstenite::client_async_with_config(request, inner, Some(ws_config())),
@@ -1740,6 +1747,81 @@ mod tests {
         .await
         .expect("post-upgrade echo roundtrip hung");
         server.abort();
+    }
+
+    /// Lifetime regression: the deferred upgrade task is spawned lazily —
+    /// the first flush/read poll spawns it onto the *current* runtime. If
+    /// that runtime shuts down before the task's first poll (the spawning
+    /// poll itself only ever entered the runtime context, never drove its
+    /// scheduler), tokio drops the task future without ever running it.
+    /// The completion outcome must still be published: the dropped task
+    /// owns the handshake, the 10-second timeout inside it is gone with
+    /// the task, and no other driver exists — a surviving half polled on
+    /// a second runtime would otherwise register its waker into shared
+    /// state nothing will ever resolve and park forever. (Baseline shape:
+    /// a `JoinHandle` poll resolves with a cancellation error.)
+    #[test]
+    fn upgrade_task_dropped_before_first_poll_publishes_terminal_error() {
+        let rt_a = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime a");
+
+        // Public deferred entry: positive early-data cap defers the
+        // upgrade out of `connect` — connecting itself spawns nothing.
+        let mut stream = rt_a.block_on(async {
+            let (client_io, _peer) = tokio::io::duplex(4096);
+            let config = WsConfig {
+                max_early_data: 2048,
+                ..valid_config()
+            };
+            WsLayer::new(config)
+                .expect("ws layer config")
+                .connect(Box::new(client_io))
+                .await
+                .expect("deferred connect spawns nothing")
+        });
+
+        // Enter runtime A's context (without driving its scheduler) and
+        // poll once: the upgrade task is spawned onto A, but A never gets
+        // a chance to poll it even once.
+        {
+            let _enter = rt_a.enter();
+            let (_count, waker) = counting_cx();
+            let mut cx = Context::from_waker(&waker);
+            assert!(
+                Pin::new(&mut stream).poll_flush(&mut cx).is_pending(),
+                "the upgrade must park the first flush"
+            );
+        }
+
+        // A shuts down with the upgrade task never polled: tokio drops
+        // the task future unread. The completion guard must still publish
+        // a terminal outcome for the surviving half.
+        drop(rt_a);
+
+        // A later poll on a second runtime observes the terminal error
+        // instead of parking forever. Deterministic: the guard's drop is
+        // synchronous inside runtime teardown, so the outcome is already
+        // published before this poll — a `Pending` here is the bug itself,
+        // not a race.
+        let rt_b = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime b");
+        rt_b.block_on(async {
+            let (_count, waker) = counting_cx();
+            let mut cx = Context::from_waker(&waker);
+            match Pin::new(&mut stream).poll_flush(&mut cx) {
+                Poll::Ready(Err(e)) => {
+                    assert!(
+                        e.to_string().contains("ws upgrade"),
+                        "terminal error should name the upgrade task: {e}"
+                    );
+                }
+                other => {
+                    panic!("cancelled-before-poll upgrade must resolve terminally, got {other:?}")
+                }
+            }
+        });
     }
 }
 
