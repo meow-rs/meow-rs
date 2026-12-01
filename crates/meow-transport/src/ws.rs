@@ -369,6 +369,9 @@ struct ConnectedState {
     /// the transport's single writable slot, so both completion and an
     /// incomplete read-driven attempt must hand progress back to this waiter.
     parked_write_waker: Option<Waker>,
+    /// Terminal write error observed while inbound plaintext was buffered.
+    /// The plaintext is delivered first; this is surfaced once it is empty.
+    pending_read_flush_error: Option<io::Error>,
 }
 
 enum WsInner {
@@ -391,6 +394,7 @@ impl WsStream {
                 read_pos: 0,
                 flush_pending: false,
                 parked_write_waker: None,
+                pending_read_flush_error: None,
             })),
         }
     }
@@ -476,6 +480,7 @@ fn poll_upgrade(inner: &mut WsInner, cx: &mut Context<'_>) -> Poll<io::Result<()
                 read_pos: 0,
                 flush_pending: false,
                 parked_write_waker: None,
+                pending_read_flush_error: None,
             }));
             Poll::Ready(Ok(()))
         }
@@ -543,22 +548,38 @@ impl AsyncRead for WsStream {
                     }
                 }
                 WsInner::Connected(state) => {
-                    // A write reported accepted may still own a partial
-                    // data frame inside tungstenite. Drive it from reads
-                    // without letting write backpressure gate inbound data.
-                    if state.flush_pending {
+                    if buf.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+
+                    let has_buffered = state.read_pos < state.read_buf.len();
+                    if !has_buffered {
+                        if let Some(e) = state.pending_read_flush_error.take() {
+                            return Poll::Ready(Err(e));
+                        }
+                    }
+
+                    // A write reported accepted may still own a partial data
+                    // frame inside tungstenite. Keep driving it while plaintext
+                    // is delivered, but latch an error behind already-received
+                    // bytes instead of truncating them.
+                    if state.flush_pending && state.pending_read_flush_error.is_none() {
                         match poll_connected_flush(state, cx) {
                             Poll::Ready(Ok(())) => {}
                             Poll::Pending => wake_parked_write_waker(state, cx),
                             Poll::Ready(Err(e)) => {
                                 wake_parked_write_waker(state, cx);
-                                return Poll::Ready(Err(e));
+                                if has_buffered {
+                                    state.pending_read_flush_error = Some(e);
+                                } else {
+                                    return Poll::Ready(Err(e));
+                                }
                             }
                         }
                     }
 
                     // Drain leftover bytes from the previous frame.
-                    if state.read_pos < state.read_buf.len() {
+                    if has_buffered {
                         let rem = &state.read_buf[state.read_pos..];
                         let n = rem.len().min(buf.remaining());
                         buf.put_slice(&rem[..n]);
@@ -838,6 +859,225 @@ mod tests {
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             Pin::new(&mut self.inner).poll_shutdown(cx)
         }
+    }
+
+    struct ScriptedIoState {
+        inbound: Vec<u8>,
+        inbound_pos: usize,
+        write_budget: usize,
+        error_after_inbound: bool,
+        manual_error: Option<io::ErrorKind>,
+        write_errors: usize,
+    }
+
+    /// In-memory transport for connected-state reads: writes accept a three-byte
+    /// prefix then stall; reads supply one unmasked server Binary frame.
+    struct ScriptedIo {
+        state: std::sync::Arc<std::sync::Mutex<ScriptedIoState>>,
+    }
+
+    impl AsyncRead for ScriptedIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut state = self.state.lock().expect("scripted io state");
+            if state.inbound_pos == state.inbound.len() {
+                return Poll::Pending;
+            }
+            let n = (state.inbound.len() - state.inbound_pos).min(buf.remaining());
+            if n == 0 {
+                return Poll::Pending;
+            }
+            let pos = state.inbound_pos;
+            buf.put_slice(&state.inbound[pos..pos + n]);
+            state.inbound_pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ScriptedIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = self.state.lock().expect("scripted io state");
+            let error = state.manual_error.or(state
+                .error_after_inbound
+                .then_some(io::ErrorKind::BrokenPipe)
+                .filter(|_| state.inbound_pos == state.inbound.len()));
+            if let Some(kind) = error {
+                state.manual_error = None;
+                state.error_after_inbound = false;
+                state.write_errors += 1;
+                return Poll::Ready(Err(io::Error::new(kind, "scripted write error")));
+            }
+            if state.write_budget == 0 {
+                return Poll::Pending;
+            }
+            let n = buf.len().min(state.write_budget);
+            state.write_budget -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn scripted_connected_ws(
+        payload: &[u8],
+        error_after_inbound: bool,
+    ) -> (WsStream, std::sync::Arc<std::sync::Mutex<ScriptedIoState>>) {
+        assert!(payload.len() < 126, "test frames use the short form");
+        let mut inbound = vec![0x82, payload.len() as u8];
+        inbound.extend_from_slice(payload);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(ScriptedIoState {
+            inbound,
+            inbound_pos: 0,
+            write_budget: 3,
+            error_after_inbound,
+            manual_error: None,
+            write_errors: 0,
+        }));
+        let inner: BoxStream = Box::new(ScriptedIo {
+            state: std::sync::Arc::clone(&state),
+        });
+        let ws = WebSocketStream::from_raw_socket(
+            inner,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            Some(ws_config()),
+        )
+        .await;
+        (WsStream::connected(ws), state)
+    }
+
+    /// A write error observed while part of an accepted inbound frame is still
+    /// undelivered must not truncate that plaintext. The terminal error waits
+    /// until the complete frame suffix reaches the caller.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_error_waits_for_buffered_frame_suffix() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut stream, state) = scripted_connected_ws(b"abcdef", false).await;
+        stream
+            .write_all(&[0x42; 64])
+            .await
+            .expect("caller write is accepted before the wire tail drains");
+
+        let mut first = [0u8; 2];
+        stream
+            .read_exact(&mut first)
+            .await
+            .expect("first frame slice");
+        assert_eq!(&first, b"ab");
+
+        state.lock().expect("scripted io state").manual_error = Some(io::ErrorKind::BrokenPipe);
+        let mut second = [0u8; 2];
+        stream
+            .read_exact(&mut second)
+            .await
+            .expect("the first suffix slice must precede the flush error");
+        assert_eq!(&second, b"cd");
+
+        let mut third = [0u8; 2];
+        stream
+            .read_exact(&mut third)
+            .await
+            .expect("the final suffix slice must still precede the saved error");
+        assert_eq!(&third, b"ef");
+
+        let mut empty = [];
+        std::future::poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut empty);
+            Pin::new(&mut stream).poll_read(cx, &mut rb)
+        })
+        .await
+        .expect("zero-capacity reads are a no-op");
+
+        let mut scratch = [0u8; 1];
+        let err = stream
+            .read(&mut scratch)
+            .await
+            .expect_err("the deferred write error surfaces after the frame suffix");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(scratch, [0]);
+        assert_eq!(
+            state.lock().expect("scripted io state").write_errors,
+            1,
+            "deferral must not reobserve or multiply the one-shot write error"
+        );
+    }
+
+    /// Control case: with no buffered plaintext, the same write error remains
+    /// immediate instead of being hidden behind a later stream poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_error_without_buffered_payload_is_immediate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut stream, state) = scripted_connected_ws(b"abcdef", false).await;
+        stream
+            .write_all(&[0x42; 64])
+            .await
+            .expect("caller write is accepted before the wire tail drains");
+
+        let mut all = [0u8; 6];
+        stream
+            .read_exact(&mut all)
+            .await
+            .expect("consume the complete inbound frame");
+        assert_eq!(&all, b"abcdef");
+
+        state.lock().expect("scripted io state").manual_error = Some(io::ErrorKind::BrokenPipe);
+        let mut scratch = [0u8; 1];
+        let err = stream
+            .read(&mut scratch)
+            .await
+            .expect_err("an unbuffered flush error is immediate");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(scratch, [0]);
+    }
+
+    /// Same-poll window: the read-driven flush pends once, `poll_next` then
+    /// supplies the final byte of a Binary frame, and the next flush attempt
+    /// errors before the loop revisits the newly filled `read_buf`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flush_error_after_frame_enqueue_waits_for_payload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut stream, state) = scripted_connected_ws(b"abcdef", true).await;
+        stream
+            .write_all(&[0x42; 64])
+            .await
+            .expect("caller write is accepted before the wire tail drains");
+
+        for expected in [b"ab", b"cd", b"ef"] {
+            let mut buf = [0u8; 2];
+            stream
+                .read_exact(&mut buf)
+                .await
+                .expect("frame bytes must be delivered before the flush error");
+            assert_eq!(&buf, expected);
+        }
+
+        let mut scratch = [0u8; 1];
+        let err = stream
+            .read(&mut scratch)
+            .await
+            .expect_err("the deferred write error surfaces after the whole frame");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(scratch, [0]);
+        assert_eq!(
+            state.lock().expect("scripted io state").write_errors,
+            1,
+            "same-poll deferral must observe the write error once"
+        );
     }
 
     /// A single caller write is reported accepted even when socket
