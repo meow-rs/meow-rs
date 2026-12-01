@@ -1351,6 +1351,76 @@ mod tests {
         assert!(tunnel.statistics().recently_closed().is_empty());
     }
 
+    fn assert_no_path_token_leak(text: &str) {
+        const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+        assert!(
+            !text.contains(PATH_TOKEN),
+            "the diagnostic leaks the full path query credential: {text}"
+        );
+        for window in PATH_TOKEN.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(
+                !text.contains(fragment),
+                "the diagnostic leaks fragment {fragment:?} of the path query credential: {text}"
+            );
+        }
+    }
+
+    /// A malformed GOST path becomes the dead placeholder's dial reason.
+    /// Drive the real routing entry, not the adapter directly: both the
+    /// tunnel's dial WARN and the connection's closing Dial note must carry
+    /// the field failure without the query credential (codex r4).
+    #[test]
+    fn gost_path_dial_warn_and_note_never_carry_query_credential() {
+        const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+        let yaml = format!(
+            "connection-notes: true\nproxies:\n  - name: gost-path\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;path=/ws?token={PATH_TOKEN}&label=bad value\"\nrules:\n  - MATCH,gost-path\n"
+        );
+        let logs = capture_info(async {
+            let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(&yaml).unwrap();
+            let rebuilt = meow_config::rebuild_from_raw(&raw).unwrap();
+            let tunnel = test_tunnel();
+            tunnel.update_routing(
+                rebuilt.proxies,
+                rebuilt.rules,
+                Default::default(),
+                Default::default(),
+            );
+            tunnel.set_connection_notes(true);
+            let meta = Metadata {
+                host: "gost-target.test".into(),
+                dst_port: 443,
+                ..metadata()
+            };
+            route_one(&tunnel, meta).await;
+
+            let notes = only_closed_notes(&tunnel).join("\n");
+            assert!(
+                notes.contains("Dialing gost-target.test:443 via gost-path"),
+                "the routed flow must dial the dead node, not slide past it: {notes}"
+            );
+            let failure = notes
+                .lines()
+                .find(|line| line.starts_with("Failed after "))
+                .unwrap_or_else(|| panic!("the failed dial must close with a Dial note: {notes}"));
+            assert!(failure.contains("invalid configuration"), "{notes}");
+            assert!(
+                failure.contains("'path' contains an invalid character"),
+                "{notes}"
+            );
+            assert_no_path_token_leak(&notes);
+        });
+        assert!(
+            logs.contains("proxies: 'gost-path' failed to parse"),
+            "the build warning must be present: {logs}"
+        );
+        assert!(
+            logs.contains("dial error using gost-path"),
+            "the routed dial warning must be present: {logs}"
+        );
+        assert_no_path_token_leak(&logs);
+    }
+
     /// Run `f` on a current-thread runtime and return what it logged at
     /// INFO and above. `with_default` is thread-local, so parallel tests in
     /// this binary don't see each other's lines; see

@@ -1009,6 +1009,46 @@ async fn config_test_never_leaks_sip003_string_private_key() {
     }
 }
 
+/// The same malformed GOST WebSocket path fixture as the runtime tests:
+/// `-t` renders the terminal parse error, which must keep the field and
+/// failure class without echoing the credential-bearing query string.
+#[cfg(feature = "gost-plugin")]
+#[tokio::test]
+async fn config_test_never_leaks_gost_path_query_credential() {
+    const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("bad-gost-path.yaml");
+    std::fs::write(
+        &config,
+        format!("connection-notes: true\nproxies:\n  - name: gost-path\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;path=/ws?token={PATH_TOKEN}&label=bad value\"\nrules:\n  - MATCH,gost-path\n"),
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{logs}");
+    assert!(logs.contains("gost-path"), "{logs}");
+    assert!(
+        logs.contains("'path' contains an invalid character"),
+        "{logs}"
+    );
+    assert!(
+        !logs.contains("Configuration test passed"),
+        "a failed validation must not print the success banner: {logs}"
+    );
+    assert!(!logs.contains(PATH_TOKEN), "{logs}");
+    for window in PATH_TOKEN.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !logs.contains(fragment),
+            "-t leaks fragment {fragment:?}: {logs}"
+        );
+    }
+}
+
 /// `-t` shares the static-leaf diagnostic surface with the runtime
 /// placeholder path: credential material in a failing node must never
 /// reach validation output — it lands in CI logs and config-management

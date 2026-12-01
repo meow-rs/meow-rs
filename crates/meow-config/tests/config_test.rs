@@ -5793,19 +5793,30 @@ mod placeholder_credential_hygiene {
 #[cfg(feature = "gost-plugin")]
 mod sip003_plugin_credential_hygiene {
     const PRIVATE_KEY: &str = "pk7A9f2Qm8Zx4Lw1Vc6N3y";
+    const PATH_TOKEN: &str = "q7X9vB2mK8pR4tZ6nL3w";
 
-    fn assert_no_key_leak(text: &str) {
+    fn assert_no_secret_leak(text: &str, secret: &str) {
         assert!(
-            !text.contains(PRIVATE_KEY),
-            "the diagnostic leaks the full SIP003 private key: {text}"
+            !text.contains(secret),
+            "the diagnostic leaks the full SIP003 secret: {text}"
         );
-        for window in PRIVATE_KEY.as_bytes().windows(4) {
+        for window in secret.as_bytes().windows(4) {
             let fragment = std::str::from_utf8(window).unwrap();
             assert!(
                 !text.contains(fragment),
-                "the diagnostic leaks fragment {fragment:?} of the SIP003 private key: {text}"
+                "the diagnostic leaks fragment {fragment:?} of the SIP003 secret: {text}"
             );
         }
+    }
+
+    fn assert_no_key_leak(text: &str) {
+        assert_no_secret_leak(text, PRIVATE_KEY);
+    }
+
+    fn path_yaml() -> String {
+        format!(
+            "connection-notes: true\nproxies:\n  - name: gost-path\n    type: ss\n    server: 127.0.0.1\n    port: 8388\n    cipher: aes-128-gcm\n    password: ordinary-password\n    plugin: gost-plugin\n    plugin-opts: \"mode=websocket;path=/ws?token={PATH_TOKEN}&label=bad value\"\nrules:\n  - MATCH,gost-path\n"
+        )
     }
 
     fn yaml(strict: bool) -> String {
@@ -5889,6 +5900,33 @@ mod sip003_plugin_credential_hygiene {
             assert!(err.contains("gost-mtls"), "{err}");
             assert_no_key_leak(&err);
         }
+    }
+
+    /// The invalid-path parse failure is the static placeholder's reason:
+    /// the lenient build warning must keep the field name and failure, but
+    /// never the query string that made the WebSocket path credential-bearing.
+    #[test]
+    fn lenient_warning_never_carries_path_query_credential() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (config, logs) = capture_warns(|| {
+            runtime
+                .block_on(crate::load_config_from_str(&path_yaml()))
+                .expect("lenient load binds the failed plugin leaf dead")
+        });
+        let proxy = config
+            .proxies
+            .get("gost-path")
+            .expect("the failed leaf must stay bound as a placeholder");
+        assert!(!proxy.alive());
+        assert!(logs.contains("gost-path"), "{logs}");
+        assert!(
+            logs.contains("'path' contains an invalid character"),
+            "{logs}"
+        );
+        assert_no_secret_leak(&logs, PATH_TOKEN);
     }
 
     #[test]
