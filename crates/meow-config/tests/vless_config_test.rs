@@ -1868,6 +1868,107 @@ proxies:
     assert!(err.contains("vless-vision"), "{err}");
 }
 
+/// The compiled-out classifier must recognize the same encryption grammar
+/// the enabled parser accepts: a correctly spelled and well-formed ML-KEM
+/// declaration is a build gap, while lookalikes and malformed tails are
+/// configuration defects in both build modes.
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn mlkem_encryption_shape_controls_build_gap_classification() {
+    const KEY: &str = "DA7B2WRj7X2zGFwMelbIbcaoUrpLjzoPpmydYW8NvQW";
+
+    for encryption in ["", "none"] {
+        let yaml = format!(
+            "proxies:\n  - name: v\n    type: vless\n    server: example.com\n    port: 443\n    uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n    tls: true\n    encryption: \"{encryption}\"\n"
+        );
+        let config = load_config_from_str(&yaml)
+            .await
+            .expect("plain VLESS must load");
+        assert!(
+            config.proxies.get("v").is_some_and(|p| p.alive()),
+            "encryption {encryption:?} must mean plain VLESS"
+        );
+    }
+
+    let valid_plain = format!("mlkem768x25519plus.native.0rtt.{KEY}");
+    let valid_padded_multi_key =
+        format!("mlkem768x25519plus.native.0rtt.100-111-1111.75-0-111.{KEY}.{KEY}");
+    let cases = vec![
+        (valid_plain, true),
+        (valid_padded_multi_key, true),
+        ("aes-128-gcm".to_string(), false),
+        ("mlkem768x25519plus-typo".to_string(), false),
+        (format!("mlkem768x25519plus-typo.native.0rtt.{KEY}"), false),
+        (format!("MLKEM768X25519PLUS.native.0rtt.{KEY}"), false),
+        ("mlkem768x25519plus".to_string(), false),
+        (format!("mlkem768x25519plus.invented.0rtt.{KEY}"), false),
+        (format!("mlkem768x25519plus.native.2rtt.{KEY}"), false),
+        ("mlkem768x25519plus.native.0rtt".to_string(), false),
+        (
+            format!("mlkem768x25519plus.native.0rtt.{}", "!".repeat(24)),
+            false,
+        ),
+        (
+            format!("mlkem768x25519plus.native.0rtt.{}", "A".repeat(28)),
+            false,
+        ),
+        (
+            format!("mlkem768x25519plus.native.0rtt.10-20-30.{KEY}"),
+            false,
+        ),
+        (
+            format!("mlkem768x25519plus.native.0rtt.100-111-65554.{KEY}"),
+            false,
+        ),
+    ];
+
+    for (encryption, well_formed) in cases {
+        let yaml = format!(
+            "proxies:\n  - name: v\n    type: vless\n    server: example.com\n    port: 443\n    uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n    tls: true\n    encryption: \"{encryption}\"\n"
+        );
+        let config = load_config_from_str(&yaml)
+            .await
+            .expect("lenient load must bind the outcome");
+
+        #[cfg(feature = "vless-encryption")]
+        {
+            let proxy = config.proxies.get("v").expect("v must bind");
+            if well_formed {
+                assert!(
+                    proxy.alive(),
+                    "well-formed encryption must build with the feature: {encryption}"
+                );
+            } else {
+                let err = placeholder_dial_error(&config, "v").await;
+                assert!(
+                    err.contains("invalid configuration"),
+                    "malformed encryption must stay a configuration defect with the feature: {encryption}: {err}"
+                );
+                assert!(!err.contains("unavailable in this build"), "{err}");
+            }
+        }
+
+        #[cfg(not(feature = "vless-encryption"))]
+        {
+            let err = placeholder_dial_error(&config, "v").await;
+            if well_formed {
+                assert!(
+                    err.contains("unavailable in this build"),
+                    "well-formed encryption must classify as a build gap without the feature: {encryption}: {err}"
+                );
+                assert!(err.contains("vless-encryption"), "{err}");
+                assert!(!err.contains("invalid configuration"), "{err}");
+            } else {
+                assert!(
+                    err.contains("invalid configuration"),
+                    "malformed encryption must not receive a recompile hint: {encryption}: {err}"
+                );
+                assert!(!err.contains("unavailable in this build"), "{err}");
+            }
+        }
+    }
+}
+
 #[cfg(all(feature = "vless", not(feature = "vless-encryption")))]
 #[tokio::test]
 async fn mlkem_encryption_compile_gap_is_a_build_gap() {

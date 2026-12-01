@@ -12,10 +12,9 @@ use crate::aead::AeadError;
 /// `cipher.NewCTR(aes.NewCipher(k), iv)`.
 pub(crate) type Aes256Ctr = ctr::Ctr128BE<Aes256>;
 
-/// X25519 public key / shared-secret length.
-pub(crate) const X25519_LEN: usize = 32;
-/// ML-KEM-768 encapsulation-key (public key) length.
-pub(crate) const MLKEM768_EK_LEN: usize = 1184;
+pub(crate) use crate::vless::encryption_format::{
+    parse_padding, Padding, MLKEM768_EK_LEN, X25519_LEN,
+};
 /// ML-KEM-768 ciphertext length.
 pub(crate) const MLKEM768_CT_LEN: usize = 1088;
 /// AEAD tag length (both AES-256-GCM and ChaCha20-Poly1305).
@@ -427,75 +426,6 @@ pub(crate) fn decode_header(h: &[u8; 5]) -> Result<usize, std::io::Error> {
         ));
     }
     Ok(l)
-}
-
-// ─── Padding (`ParsePadding` / `CreatPadding`) ────────────────────────────────
-
-/// Upper bound on cumulative padding gaps (ms). Lens are capped by the
-/// u16-sized record length field (65553); gaps become `Duration` sleeps
-/// between the fragmented client-hello writes in `connect`, so an
-/// unbounded provider-supplied value would park a dial for up to
-/// ~292 My (issue #648). 60 s is beyond any pacing scheme.
-const MAX_PADDING_GAP_MS: i64 = 60_000;
-
-/// Parsed padding schedule: alternating length triples and gap triples.
-#[derive(Default, Clone)]
-pub(crate) struct Padding {
-    lens: Vec<[i64; 3]>,
-    gaps: Vec<[i64; 3]>,
-}
-
-/// `ParsePadding` — parses a `100-111-1111.75-0-111.50-0-3333` style string.
-pub(crate) fn parse_padding(padding: &str) -> Result<Padding, String> {
-    let mut out = Padding::default();
-    if padding.is_empty() {
-        return Ok(out);
-    }
-    let mut max_len: i64 = 0;
-    let mut max_gap: i64 = 0;
-    for (i, s) in padding.split('.').enumerate() {
-        let parts: Vec<&str> = s.split('-').collect();
-        if parts.len() < 3 || parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() {
-            return Err(format!("invalid padding length/gap parameter: {s}"));
-        }
-        let mut y = [0i64; 3];
-        for (k, p) in parts.iter().take(3).enumerate() {
-            y[k] = p
-                .parse::<i64>()
-                .map_err(|_| format!("invalid padding number: {p}"))?;
-        }
-        if i == 0 && (y[0] < 100 || y[1] < 18 + 17 || y[2] < 18 + 17) {
-            return Err("first padding length must not be smaller than 35".into());
-        }
-        // Reject negative range endpoints — a negative contribution would
-        // launder the length cap below, and `rand_between`/`Duration`
-        // conversion of a negative endpoint yields a giant `usize`/`u64`
-        // (issue #648). The `i64` sums use `checked_add` so two huge
-        // endpoints can't wrap `max_len` back under the cap either.
-        if y[1] < 0 || y[2] < 0 {
-            return Err(format!("negative padding range in: {s}"));
-        }
-        if i % 2 == 0 {
-            out.lens.push(y);
-            max_len = max_len
-                .checked_add(y[1].max(y[2]))
-                .ok_or_else(|| "total padding length overflow".to_string())?;
-        } else {
-            out.gaps.push(y);
-            max_gap = max_gap
-                .checked_add(y[1].max(y[2]))
-                .ok_or_else(|| "total padding gap overflow".to_string())?;
-        }
-    }
-    if max_len > 18 + 65535 {
-        return Err("total padding length must not be larger than 65553".into());
-    }
-    if max_gap > MAX_PADDING_GAP_MS {
-        return Err(format!(
-            "total padding gap must not be larger than {MAX_PADDING_GAP_MS} ms"
-        ));
-    }
-    Ok(out)
 }
 
 /// `CreatPadding` — samples concrete padding lengths and inter-fragment gaps.

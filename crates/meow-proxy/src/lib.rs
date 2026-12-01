@@ -133,6 +133,9 @@ pub use unavailable::{UnavailableAdapter, UnavailableCause};
 #[cfg(feature = "vless")]
 pub use vless_adapter::{VlessAdapter, VlessFlow};
 
+#[cfg(feature = "vless")]
+pub use vless::encryption_format::validate_client_encryption_format as validate_vless_client_encryption_format;
+
 /// Inbound (server-side) VLESS Vision protocol surface: bounded request
 /// decoder, constant response header and the role-separated server padding
 /// codec.  Internal modules stay crate-private behind it.

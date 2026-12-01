@@ -4422,21 +4422,16 @@ fn parse_vless_encryption(
 /// diagnostic that points at the missing feature for the ML-KEM string.
 #[cfg(all(feature = "vless", not(feature = "vless-encryption")))]
 fn parse_vless_encryption(encryption: &str) -> std::result::Result<(), StaticProxyError> {
-    if encryption.is_empty() || encryption == "none" {
-        return Ok(());
-    }
-    if encryption.starts_with("mlkem768x25519plus") {
-        // A recognized Encryption format on a build that lacks it — the
+    match meow_proxy::validate_vless_client_encryption_format(encryption) {
+        Ok(false) => Ok(()),
+        // A well-formed Encryption declaration on a build that lacks it — the
         // operator cannot repair this by editing the document.
-        return Err(StaticProxyError::build_gap(format!(
+        Ok(true) => Err(StaticProxyError::build_gap(format!(
             "vless: encryption '{encryption}' (VLESS post-quantum Encryption) requires the \
              `vless-encryption` Cargo feature; rebuild with --features vless-encryption"
-        )));
+        ))),
+        Err(e) => Err(StaticProxyError::invalid(format!("vless: {e}"))),
     }
-    Err(StaticProxyError::invalid(format!(
-        "vless: encryption '{encryption}' is not supported; set `encryption: none`, omit the \
-         field, or use `mlkem768x25519plus…` on a build with the `vless-encryption` feature"
-    )))
 }
 
 /// Decode a base64 raw-url string the way Go's `base64.RawURLEncoding` does:
