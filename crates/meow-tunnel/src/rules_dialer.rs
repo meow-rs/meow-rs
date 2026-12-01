@@ -271,7 +271,25 @@ impl ProxyAdapter for RulesDialer {
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        let (target, resolved) = self.resolve(metadata).await?;
+        let (target, mut resolved) = self.resolve(metadata).await?;
+        // Same host-clearing as the TCP path above, for the same reason —
+        // and here it is load-bearing for correctness, not just hygiene: a
+        // direct adapter that still sees a hostname re-resolves it through
+        // the `direct-nameserver` view and `connect()`s the socket there,
+        // while the `PeerPinnedPacketConn` below pins writes and filters
+        // replies to the *bootstrap* answer — divergent views would time out
+        // every exchange. mihomo's TCP path already clears the host for L3
+        // terminals (tunnel/dns_dialer.go); its UDP branch re-resolving via
+        // DirectHostResolver is an implementation artifact that makes the
+        // rule scan inconsistent with the dialed address. Single resolution
+        // → single answer → single peer: the rule-scan address is the dialed
+        // address and the anti-spoof pin holds by construction. Cost: in the
+        // exotic split-view case the direct-nameserver view is deliberately
+        // not honored for DNS-infrastructure upstream dials; the controlled
+        // default-nameserver bootstrap answer is used, exactly like TCP.
+        if resolved.dst_ip.is_some() && terminal_is_l3(&target.adapter, &resolved) {
+            resolved.host = smol_str::SmolStr::default();
+        }
         let conn = target.adapter.dial_udp(&resolved).await?;
         // The DNS client dials a UDP upstream with an *advisory* peer (a
         // hostname target has no literal). Pin the address the rule scan saw
@@ -739,6 +757,106 @@ mod tests {
         assert!(
             host.is_empty(),
             "the direct terminal must not re-resolve the host, got '{host}'"
+        );
+    }
+
+    /// UDP analogue of `direct_terminal_clears_the_host_after_bootstrap` —
+    /// and the load-bearing case: a direct adapter that still saw the
+    /// hostname would re-resolve it through the `direct-nameserver` view and
+    /// `connect()` the socket there, while the pinned peer stays the
+    /// bootstrap answer, so divergent views would time out every exchange.
+    /// Clearing the host makes the rule-scan address the dialed address.
+    #[tokio::test]
+    async fn direct_terminal_udp_clears_the_host_after_bootstrap() {
+        type SeenMeta = (String, Option<std::net::IpAddr>);
+        struct UdpMetaRecording {
+            health: ProxyHealth,
+            seen: Arc<std::sync::Mutex<Option<SeenMeta>>>,
+        }
+        #[async_trait::async_trait]
+        impl ProxyAdapter for UdpMetaRecording {
+            fn name(&self) -> &str {
+                "HIT"
+            }
+            fn addr(&self) -> &str {
+                ""
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Direct
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
+                Err(MeowError::Proxy("tcp not expected".into()))
+            }
+            async fn dial_udp(&self, m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+                *self.seen.lock().unwrap() = Some((m.host.to_string(), m.dst_ip));
+                Err(MeowError::Proxy("recorded".into()))
+            }
+        }
+        impl Proxy for UdpMetaRecording {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        let seen: Arc<std::sync::Mutex<Option<SeenMeta>>> = Arc::new(std::sync::Mutex::new(None));
+        let mut proxies: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            smol_str::SmolStr::new("HIT"),
+            Arc::new(UdpMetaRecording {
+                health: ProxyHealth::new(),
+                seen: Arc::clone(&seen),
+            }) as Arc<dyn Proxy>,
+        );
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            false,
+        ));
+        let tunnel = crate::Tunnel::new(resolver);
+        tunnel.update_routing(
+            proxies,
+            rules(&["IP-CIDR,192.0.2.0/24,HIT"]),
+            Default::default(),
+            Default::default(),
+        );
+        let dialer = RulesDialer::new(
+            tunnel.weak_inner(),
+            Some(hosts_resolver(&[("dns.example.test", "192.0.2.53")])),
+        );
+        let mut meta = upstream_meta("192.0.2.53");
+        meta.host = "dns.example.test".into();
+        meta.dst_ip = None;
+        let _ = dialer.dial_udp(&meta).await;
+        let (host, dst_ip) = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the adapter was dialed");
+        assert_eq!(dst_ip, Some("192.0.2.53".parse().unwrap()));
+        assert!(
+            host.is_empty(),
+            "the direct terminal must not re-resolve the host on the UDP path, got '{host}'"
         );
     }
 
