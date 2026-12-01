@@ -216,6 +216,28 @@ pub trait ProxyAdapter: Send + Sync {
     fn unwrap_proxy(&self, _metadata: &Metadata, _touch: bool) -> Option<Arc<dyn Proxy>> {
         None
     }
+    /// Whether a UDP dial through this adapter terminates at a hop that
+    /// *locally* re-resolves a hostname instead of using the metadata's
+    /// `dst_ip` or forwarding the host upstream — in practice the
+    /// direct-class leaves (`Direct`/`Compatible`, whose
+    /// `dns.direct-nameserver` view can diverge from the answer a caller
+    /// already resolved) and, classified with them for consistency,
+    /// userspace `WireGuard` (an L3 tunnel whose wire packet carries the
+    /// address anyway, so the answer is inert either way). Remote-resolution
+    /// adapters answer `false`: VLESS/VMess bind the UDP association target
+    /// host-first and their writers ignore per-write addresses, mux streams
+    /// carry the stream-open destination chosen host-first — for those the
+    /// retained hostname IS the on-wire target. The default answers from the
+    /// leaf type; `RelayGroup` overrides it with a probe of its actual UDP
+    /// exit (an all-transparent chain collapses onto the first direct hop),
+    /// and other groups are walked by the caller through
+    /// [`Self::unwrap_proxy`].
+    fn udp_terminal_is_local_resolution(&self, _metadata: &Metadata) -> bool {
+        matches!(
+            self.adapter_type(),
+            AdapterType::Direct | AdapterType::Compatible | AdapterType::WireGuard
+        )
+    }
     /// For an outbound that reaches its server through a `dialer-proxy`,
     /// the member that carries that hop on the next dial for `metadata`:
     /// the front's pick, peeked as [`Self::unwrap_proxy`] peeks, or the

@@ -67,9 +67,10 @@ impl RulesDialer {
         // mihomo's `DNSDialer` resolves the nameserver address before the rule
         // scan and keeps `Host` — `DOMAIN` rules see the name, `IP-CIDR`/
         // `GEOIP` see a fresh address, and the adapter receives both. The
-        // lookup runs on the fence-exempt proxy-server path: this dial is
-        // already inside a DNS exchange, and the proxy resolver is the
-        // bootstrap that must never be rule-routed.
+        // lookup runs on the dedicated default-nameserver bootstrap resolver
+        // installed at construction, through the fence exemption the
+        // proxy-server-resolution path uses: this dial is already inside a
+        // DNS exchange, and the bootstrap must never be rule-routed itself.
         let mut resolved = metadata.clone();
         if resolved.dst_ip.is_none() && !resolved.host.is_empty() {
             let Some(resolver) = &self.resolver else {
@@ -214,13 +215,47 @@ fn terminal_is_l3(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bool 
     }
 }
 
+/// Whether the UDP terminal for this dial locally re-resolves the hostname —
+/// the precise question the UDP host-clearing needs answered. Leaf adapters
+/// answer from their type (`ProxyAdapter::udp_terminal_is_local_resolution`):
+/// direct-class leaves and userspace WireGuard locally resolve, everything
+/// else forwards the host upstream. A relay answers for its real UDP exit —
+/// an all-transparent chain collapses onto the first direct hop, which no
+/// amount of `unwrap_proxy` walking could see (that API reports rematch
+/// leaves only). Other groups forward through the same peeked member walk as
+/// the TCP probe.
+fn udp_terminal_is_local(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bool {
+    let mut current = Arc::clone(adapter);
+    loop {
+        if matches!(
+            current.adapter_type(),
+            AdapterType::Direct
+                | AdapterType::Compatible
+                | AdapterType::WireGuard
+                | AdapterType::Relay
+        ) {
+            return current.udp_terminal_is_local_resolution(metadata);
+        }
+        let Some(inner) = current.unwrap_proxy(metadata, false) else {
+            return false;
+        };
+        if Arc::ptr_eq(&(Arc::clone(&inner) as Arc<dyn ProxyAdapter>), &current) {
+            return false;
+        }
+        current = inner;
+    }
+}
+
 /// Fill `cell` with a dialer bound to `tunnel`.
 ///
 /// Called by the two install sites — `meow` startup and
-/// `meow_api::routes::install_resolver_everywhere` — so the construction
-/// contract lives in one place. Publish *before* the resolver generation
-/// becomes reachable (`Tunnel::set_resolver`): a query that lands on the new
-/// generation while its cell is still empty fails its rule-routed dial.
+/// `meow_api::routes::publish_respect_rules` — so the construction
+/// contract lives in one place. Publish deliberately runs *after* the route
+/// swap (which itself follows the resolver swap): a dial landing before it
+/// would route the new upstreams through the old rule table, so until this
+/// runs the cell stays empty and such a dial fails closed — the contract
+/// the cell exists for. The dialer the swap installs then binds the new
+/// generation's route table.
 pub fn publish(
     cell: &meow_dns::RespectRulesCell,
     tunnel: &crate::Tunnel,
@@ -276,26 +311,22 @@ impl ProxyAdapter for RulesDialer {
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         let (target, mut resolved) = self.resolve(metadata).await?;
-        // Unlike TCP, the UDP path clears the host unconditionally once the
-        // bootstrap resolution produced an address: the answer the rule scan
-        // matched IS the target, period. `Metadata::domain_udp_target`
-        // requires `dst_ip` absent, so it can never fire here; no UDP-capable
-        // adapter prefers the host over a present `dst_ip` for anything it
-        // cannot equally do with the literal (a domain in a SOCKS5/SS/UDP
-        // datagram is a resolution *view* preference, never a hard need, and
-        // QUIC's SNI is a struct field independent of dial metadata while its
-        // peer comes from the pinned socket). Keeping the host is strictly
-        // harmful: a direct hop re-resolves it through the direct-nameserver
-        // view and `connect()`s there — including through a relay of
-        // transparent hops, whose UDP exit no terminal probe can see — while
-        // the `PeerPinnedPacketConn` below pins writes and filters replies to
-        // the bootstrap answer, so divergent views drop every reply. Single
-        // resolution → single answer → single peer: the rule-scan address is
-        // the dialed address and the anti-spoof pin holds by construction.
-        // Cost: in the exotic split-view case the direct-nameserver view is
-        // deliberately not honored for DNS-infrastructure upstream dials;
-        // the controlled default-nameserver bootstrap answer is used.
-        if resolved.dst_ip.is_some() {
+        // UDP host-clearing applies ONLY where it is needed — mihomo parity,
+        // which fills DstIP before the UDP rule scan but never clears Host on
+        // the UDP path: a terminal that would locally re-resolve the hostname
+        // (direct-class leaves, including a relay chain whose UDP exit
+        // collapses onto one) must not see it, or the divergent
+        // direct-nameserver answer is dialed while the pin below filters
+        // replies to the bootstrap answer. Remote-resolution terminals keep
+        // the host: VLESS/VMess bind the association target host-first and
+        // their writers ignore per-write addresses, mux streams open
+        // host-first — clearing there would replace remote server-side
+        // resolution with the locally bootstrapped view, wrong in
+        // split-horizon egress. The pin needs no clearing for them either:
+        // domain-bound conns report unspecified sources, which the pin
+        // filter already accepts, and their write paths ignore the pinned
+        // address anyway.
+        if resolved.dst_ip.is_some() && udp_terminal_is_local(&target.adapter, &resolved) {
             resolved.host = smol_str::SmolStr::default();
         }
         let conn = target.adapter.dial_udp(&resolved).await?;
@@ -865,6 +896,165 @@ mod tests {
         assert!(
             host.is_empty(),
             "the direct terminal must not re-resolve the host on the UDP path, got '{host}'"
+        );
+    }
+
+    /// A recording UDP adapter whose `adapter_type` is selectable, so the
+    /// terminal probe can be exercised across leaf classifications.
+    struct TypedUdpRecording {
+        health: ProxyHealth,
+        adapter_type: AdapterType,
+        seen: Arc<std::sync::Mutex<Option<(String, Option<std::net::IpAddr>)>>>,
+    }
+    #[async_trait::async_trait]
+    impl ProxyAdapter for TypedUdpRecording {
+        fn name(&self) -> &str {
+            "HIT"
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn adapter_type(&self) -> AdapterType {
+            self.adapter_type
+        }
+        fn health(&self) -> &ProxyHealth {
+            &self.health
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
+            Err(MeowError::Proxy("tcp not expected".into()))
+        }
+        async fn dial_udp(&self, m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+            *self.seen.lock().unwrap() = Some((m.host.to_string(), m.dst_ip));
+            Err(MeowError::Proxy("recorded".into()))
+        }
+    }
+    impl Proxy for TypedUdpRecording {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    /// mihomo parity: a remote-resolution terminal keeps the hostname on the
+    /// UDP path — VLESS/VMess bind the association target host-first and
+    /// their writers ignore per-write addresses, so the retained host IS the
+    /// on-wire target. Clearing it unconditionally (the round-2 behavior)
+    /// replaced remote server-side resolution with the locally bootstrapped
+    /// view, wrong in split-horizon egress. `dst_ip` stays filled either way
+    /// — mihomo fills it before the UDP rule scan too.
+    #[tokio::test]
+    async fn remote_terminal_udp_retains_the_host_after_bootstrap() {
+        type SeenMeta = (String, Option<std::net::IpAddr>);
+        let seen: Arc<std::sync::Mutex<Option<SeenMeta>>> = Arc::new(std::sync::Mutex::new(None));
+        let adapter = Arc::new(TypedUdpRecording {
+            health: ProxyHealth::new(),
+            adapter_type: AdapterType::Vless,
+            seen: Arc::clone(&seen),
+        }) as Arc<dyn Proxy>;
+        let mut proxies: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(smol_str::SmolStr::new("HIT"), adapter);
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            false,
+        ));
+        let tunnel = crate::Tunnel::new(resolver);
+        tunnel.update_routing(
+            proxies,
+            rules(&["IP-CIDR,192.0.2.0/24,HIT"]),
+            Default::default(),
+            Default::default(),
+        );
+        let dialer = RulesDialer::new(
+            tunnel.weak_inner(),
+            Some(hosts_resolver(&[("dns.example.test", "192.0.2.53")])),
+        );
+        let mut meta = upstream_meta("192.0.2.53");
+        meta.host = "dns.example.test".into();
+        meta.dst_ip = None;
+        let _ = dialer.dial_udp(&meta).await;
+        let (host, dst_ip) = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the adapter was dialed");
+        assert_eq!(dst_ip, Some("192.0.2.53".parse().unwrap()));
+        assert_eq!(
+            host, "dns.example.test",
+            "a remote-resolution terminal must keep the host: it IS the on-wire target"
+        );
+    }
+
+    /// A relay whose members are all transparent direct hops collapses its
+    /// UDP onto the first hop — a leaf no `unwrap_proxy` walk can see, since
+    /// that API reports rematch leaves only. The probe must answer through
+    /// the relay's real UDP exit: the host is cleared, so the direct exit
+    /// cannot re-resolve it through the divergent direct-nameserver view and
+    /// strand the pinned single peer.
+    #[tokio::test]
+    async fn relay_of_directs_udp_clears_the_host_after_bootstrap() {
+        type SeenMeta = (String, Option<std::net::IpAddr>);
+        let seen: Arc<std::sync::Mutex<Option<SeenMeta>>> = Arc::new(std::sync::Mutex::new(None));
+        let hop = || {
+            Arc::new(TypedUdpRecording {
+                health: ProxyHealth::new(),
+                adapter_type: AdapterType::Direct,
+                seen: Arc::clone(&seen),
+            }) as Arc<dyn Proxy>
+        };
+        let relay =
+            Arc::new(meow_proxy::RelayGroup::new("HIT", vec![hop(), hop()])) as Arc<dyn Proxy>;
+        let mut proxies: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(smol_str::SmolStr::new("HIT"), relay);
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            false,
+        ));
+        let tunnel = crate::Tunnel::new(resolver);
+        tunnel.update_routing(
+            proxies,
+            rules(&["IP-CIDR,192.0.2.0/24,HIT"]),
+            Default::default(),
+            Default::default(),
+        );
+        let dialer = RulesDialer::new(
+            tunnel.weak_inner(),
+            Some(hosts_resolver(&[("dns.example.test", "192.0.2.53")])),
+        );
+        let mut meta = upstream_meta("192.0.2.53");
+        meta.host = "dns.example.test".into();
+        meta.dst_ip = None;
+        let _ = dialer.dial_udp(&meta).await;
+        let (host, dst_ip) = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the relay exit hop was dialed");
+        assert_eq!(dst_ip, Some("192.0.2.53".parse().unwrap()));
+        assert!(
+            host.is_empty(),
+            "the relay's transparent UDP exit must not re-resolve the host, got '{host}'"
         );
     }
 

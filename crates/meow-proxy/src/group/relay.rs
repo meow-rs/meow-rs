@@ -562,6 +562,33 @@ impl ProxyAdapter for RelayGroup {
             .is_ok_and(|hops| udp_exit(&hops).is_some_and(|exit| exit.support_udp()))
     }
 
+    /// Probe of the chain's real UDP exit — the question `unwrap_proxy`
+    /// cannot answer, because that API reports rematch leaves only. When the
+    /// hops collapse onto a direct-class leaf (an all-transparent chain
+    /// dials the first hop outright), that leaf locally re-resolves a
+    /// retained hostname through the `dns.direct-nameserver` view, so the
+    /// caller must hand down an already-cleared host. A genuinely proxied
+    /// exit — or a multi-proxy-hop chain, whose UDP dial fails closed
+    /// anyway — answers `false`: the host is forwarded upstream or the dial
+    /// never happens. Peeked (`touch = false`) so the probe costs no usage
+    /// counters, same as `support_udp`.
+    fn udp_terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
+        let peek = Metadata {
+            network: meow_common::Network::Udp,
+            ..metadata.clone()
+        };
+        let Ok(hops) = flatten_hops(&self.proxies, &peek, false) else {
+            return false;
+        };
+        let Some(exit) = udp_exit(&hops) else {
+            return false;
+        };
+        matches!(
+            exit.adapter_type(),
+            AdapterType::Direct | AdapterType::Compatible | AdapterType::WireGuard
+        )
+    }
+
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         relay_tcp(&self.proxies, metadata, None).await
     }
