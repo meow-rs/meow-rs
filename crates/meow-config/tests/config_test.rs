@@ -5971,10 +5971,7 @@ mod sip003_v2ray_header_hygiene {
                 .expect("the malformed header is warn-dropped, not a parse failure")
         });
         assert!(
-            config
-                .proxies
-                .get("v2ray-ws")
-                .is_some_and(|p| p.alive()),
+            config.proxies.get("v2ray-ws").is_some_and(|p| p.alive()),
             "the node constructs — only the malformed header is dropped"
         );
         assert!(
@@ -6029,4 +6026,72 @@ async fn redaction_preserves_cipher_diagnostic_vocabulary() {
     };
     assert!(err.contains("unknown cipher"), "{err}");
     assert!(!err.contains("unknown <redacted>"), "{err}");
+}
+
+/// With `SKIP_SAFE_PATH_CHECK=1` the path-containment exemption downgrades to
+/// a loud warning — and for TLS-material callers that warning is the one
+/// surface ahead of every sanitized read error: a `private-key` missing its
+/// PEM marker, misread as an out-of-root path, must not be echoed through it
+/// (codex r3). The variable is process-global, so the scenario runs in a
+/// child process; the parent scans the child's real stderr for the leak.
+/// This exercises the VLESS material-check entry
+/// (`validate_vless_security_identity` — the same resolution `PUT /configs`
+/// runs); the AnyTLS listener entry is covered end-to-end in meow-app's
+/// offline tests.
+#[test]
+fn skip_safe_path_warning_never_echoes_tls_material() {
+    const CHILD: &str = "MEOW_TLS_MATERIAL_SKIP_CHILD";
+    const KEY: &str = "ak7A9f2Qm8Zx4Lw1Vc6N3y";
+    if std::env::var_os(CHILD).is_some() {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .init();
+        let security = meow_config::VlessSecurity::StandardTls {
+            certificate: "missing-cert.pem".to_string(),
+            // The traversal prefix carries the credential-shaped input
+            // outside every safe root on any platform, so the exemption
+            // warning is the only way it can surface.
+            private_key: format!("../../../../../../{KEY}"),
+            alpn: vec![],
+        };
+        let err = meow_config::validate_vless_security_identity(&security)
+            .expect_err("unreadable PEM files must fail the material check");
+        assert!(
+            !err.to_string().contains(KEY),
+            "the error itself leaks the key: {err}"
+        );
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("skip_safe_path_warning_never_echoes_tls_material")
+        .arg("--nocapture")
+        .env(CHILD, "1")
+        .env("SKIP_SAFE_PATH_CHECK", "1")
+        .output()
+        .unwrap();
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "the child material check must fail cleanly, not panic: {logs}"
+    );
+    assert!(
+        logs.contains("SKIP_SAFE_PATH_CHECK"),
+        "the exemption warning must still fire: {logs}"
+    );
+    assert!(!logs.contains(KEY), "the warning leaks the key: {logs}");
+    for window in KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !logs.contains(fragment),
+            "the warning leaks fragment {fragment:?} of the key: {logs}"
+        );
+    }
 }

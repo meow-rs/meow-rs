@@ -916,6 +916,69 @@ rules: ['MATCH,DIRECT']
     }
 }
 
+/// With `SKIP_SAFE_PATH_CHECK=1` the containment exemption warns loudly —
+/// and that warning is the one surface the sanitized read errors cannot
+/// cover: a private key mistaken for an out-of-root path must not be echoed
+/// through it (codex r3). The exemption itself, the path verdict, and the
+/// failure of `-t` all stay exactly as without the redaction.
+#[cfg(feature = "listener-anytls")]
+#[tokio::test]
+async fn config_test_skip_safe_path_never_leaks_anytls_path_shaped_private_key() {
+    const PRIVATE_KEY: &str = "ak7A9f2Qm8Zx4Lw1Vc6N3y";
+    let directory = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    std::fs::write(directory.path().join("cert.pem"), cert.cert.pem()).unwrap();
+    let config = directory.path().join("bad-anytls-key.yaml");
+    // The traversal prefix carries the input outside every safe root on any
+    // platform, so the exemption warning is the only way it can surface.
+    std::fs::write(
+        &config,
+        format!(
+            "listeners:
+  - name: edge-anytls
+    type: anytls
+    listen: 127.0.0.1
+    port: 0
+    certificate: cert.pem
+    private-key: ../../../../../../{PRIVATE_KEY}
+    users: {{alice: test-secret}}
+rules: ['MATCH,DIRECT']
+"
+        ),
+    )
+    .unwrap();
+    let mut command = offline_command();
+    command
+        .env("SKIP_SAFE_PATH_CHECK", "1")
+        .args(["-d"])
+        .arg(directory.path())
+        .arg("-f")
+        .arg(&config);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .expect("offline validation must finish without network access")
+        .unwrap();
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{logs}");
+    assert!(
+        logs.contains("SKIP_SAFE_PATH_CHECK"),
+        "the exemption warning must still fire: {logs}"
+    );
+    assert!(logs.contains("private-key"), "{logs}");
+    assert!(!logs.contains(PRIVATE_KEY), "{logs}");
+    for window in PRIVATE_KEY.as_bytes().windows(4) {
+        let fragment = std::str::from_utf8(window).unwrap();
+        assert!(
+            !logs.contains(fragment),
+            "-t leaks fragment {fragment:?}: {logs}"
+        );
+    }
+}
+
 #[cfg(feature = "gost-plugin")]
 #[tokio::test]
 async fn config_test_never_leaks_sip003_string_private_key() {
