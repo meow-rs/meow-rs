@@ -83,6 +83,7 @@ trusttunnel-h3 = [
 # contract: Cloudflare intermittently rejects shorter client DCIDs.
 masque = [
     "dep:quiche",
+    "dep:zeroize",
     "quiche/custom-client-dcid",
     "dep:boring",
     "meow-transport/datagram",
@@ -145,6 +146,7 @@ quiche = { workspace = true, optional = true }
 # and the Snell / VMess / VLESS-encryption record AEAD (`src/aead.rs`). Same
 # `boring` crate (and vendored library) meow-transport links.
 boring = { workspace = true, optional = true }
+zeroize = { version = "1.9", optional = true }
 blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }

@@ -2839,6 +2839,7 @@ dependencies = [
  "tracing-subscriber",
  "x25519-dalek",
  "yamux",
+ "zeroize",
 ]
 
 [[package]]

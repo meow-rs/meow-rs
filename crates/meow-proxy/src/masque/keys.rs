@@ -42,7 +42,11 @@ impl Clone for ClientIdentity {
 
 impl ClientIdentity {
     pub fn parse_base64(private_key: &str) -> Result<Self, KeyParseError> {
-        let der = decode_key_base64(private_key)?;
+        // The decoded DER carries the 32-byte scalar in the clear; the
+        // spec's zero-credential clause extends to temporaries, so the
+        // buffer scrubs itself on every exit path. boring's BigNum copy
+        // inside the parsed key is OpenSSL-managed and out of reach.
+        let der = zeroize::Zeroizing::new(decode_key_base64(private_key)?);
         let key = parse_p256_private_key(&der)?;
         let certificate = self_signed_client_certificate(&key)?;
         Ok(Self { key, certificate })
