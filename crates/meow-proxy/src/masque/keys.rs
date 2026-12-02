@@ -17,7 +17,7 @@ const MAX_KEY_B64: usize = 4096;
 
 /// Parsed client identity. Its `Debug` implementation deliberately carries no
 /// key material: this object crosses config validation and runtime errors.
-pub(crate) struct ClientIdentity {
+pub struct ClientIdentity {
     key: PKey<Private>,
     certificate: X509,
 }
@@ -41,7 +41,7 @@ impl Clone for ClientIdentity {
 }
 
 impl ClientIdentity {
-    pub(crate) fn parse_base64(private_key: &str) -> Result<Self, KeyParseError> {
+    pub fn parse_base64(private_key: &str) -> Result<Self, KeyParseError> {
         let der = decode_key_base64(private_key)?;
         let key = parse_p256_private_key(&der)?;
         let certificate = self_signed_client_certificate(&key)?;
@@ -59,7 +59,7 @@ impl ClientIdentity {
 
 /// The normalized DER SPKI used as the server leaf public-key pin.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct ServerPin(Vec<u8>);
+pub struct ServerPin(Vec<u8>);
 
 impl fmt::Debug for ServerPin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -68,7 +68,7 @@ impl fmt::Debug for ServerPin {
 }
 
 impl ServerPin {
-    pub(crate) fn parse_base64(public_key: &str) -> Result<Self, KeyParseError> {
+    pub fn parse_base64(public_key: &str) -> Result<Self, KeyParseError> {
         let der = decode_key_base64(public_key)?;
         parse_p256_spki(&der)
     }
@@ -79,7 +79,7 @@ impl ServerPin {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeyParseError {
+pub enum KeyParseError {
     InvalidBase64,
     InvalidDer,
     WrongCurve,
@@ -88,8 +88,15 @@ pub(crate) enum KeyParseError {
     Certificate,
 }
 
+impl fmt::Display for KeyParseError {
+    /// Field name plus fixed reason only — never key material (spec §2).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
 impl KeyParseError {
-    pub(crate) fn reason(self) -> &'static str {
+    pub fn reason(self) -> &'static str {
         match self {
             Self::InvalidBase64 => "invalid base64",
             Self::InvalidDer => "invalid DER",

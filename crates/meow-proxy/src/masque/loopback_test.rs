@@ -310,6 +310,7 @@ async fn spawn_test_driver(fixture: &Fixture) -> mpsc::Sender<MasqueMsg> {
         inner_mtu: 1280,
         handshake_timeout: Duration::from_secs(8),
         tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
     })
     .expect("driver construction");
     tx
@@ -447,6 +448,7 @@ async fn wrong_pin_classifies_pin_mismatch() {
         inner_mtu: 1280,
         handshake_timeout: Duration::from_secs(4),
         tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
     })
     .expect("driver construction");
 
@@ -482,6 +484,7 @@ fn test_config(name: &str, pin: ServerPin, server_port: u16) -> MasqueConfig {
         mtu: 1280,
         udp: true,
         handshake_timeout: Duration::from_secs(4),
+        congestion_control: None,
     }
 }
 

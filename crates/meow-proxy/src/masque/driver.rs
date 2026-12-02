@@ -233,6 +233,9 @@ pub(crate) struct DriverInput {
     pub(crate) handshake_timeout: Duration,
     /// TCP socket buffer bytes per direction.
     pub(crate) tcp_socket_buf: usize,
+    /// Validated quiche congestion-control name; `None` keeps the
+    /// default.
+    pub(crate) congestion_control: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -539,6 +542,20 @@ impl MasqueWire {
                 }
                 Ok((stream_id, h3::Event::Finished)) => {
                     if Some(stream_id) == self.connect_stream {
+                        // Spec section 5: a FIN landing inside an
+                        // incomplete capsule TLV is a protocol error,
+                        // not a clean session end. `finish` adjudicates
+                        // — the parser is spent either way once the
+                        // CONNECT stream ends.
+                        let parser =
+                            std::mem::replace(&mut self.capsule_parser, CapsuleParser::new());
+                        if parser.finish().is_err() {
+                            warn!(
+                                "masque {}: CONNECT FIN inside an incomplete capsule TLV",
+                                self.name
+                            );
+                            return Some(ExitClass::Incompatible);
+                        }
                         debug!("masque {}: CONNECT stream finished", self.name);
                         return Some(ExitClass::Network);
                     }
@@ -704,6 +721,11 @@ impl MasqueDriver {
             }),
         };
         let (mut config, pin_failure) = build_quiche_config(&input.identity, &input.pin)?;
+        if let Some(cc) = input.congestion_control {
+            config
+                .set_cc_algorithm_name(cc)
+                .map_err(|e| std::io::Error::other(format!("MASQUE CC setup failed: {e}")))?;
+        }
         let scid = rand::random::<[u8; quiche::MAX_CONN_ID_LEN]>();
         let dcid = rand::random::<[u8; quiche::MAX_CONN_ID_LEN]>();
         let scid = quiche::ConnectionId::from_ref(&scid);
@@ -1038,9 +1060,10 @@ pub(crate) fn spawn_driver(
     Ok((tx, handle, verdict))
 }
 
-/// Bind and connect the raw kernel endpoint for a peer — the direct
-/// path construction the adapter uses when no `dialer-proxy` chain is
-/// in play.
+/// Bind and connect the raw kernel endpoint for a peer — the test
+/// harness's direct construction; the adapter's `bind_endpoint` goes
+/// through the outbound chokepoint instead.
+#[cfg(test)]
 pub(crate) async fn raw_socket_for(peer: SocketAddr) -> std::io::Result<MasqueSocket> {
     let bind = if peer.is_ipv6() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)

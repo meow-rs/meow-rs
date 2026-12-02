@@ -114,6 +114,17 @@ pub struct MasqueAdapter {
     health: ProxyHealth,
 }
 
+impl std::fmt::Debug for MasqueAdapter {
+    /// Name and endpoint only — the config carries key material whose
+    /// redaction must survive any accidental debug chain.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasqueAdapter")
+            .field("name", &self.config.name)
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
 impl MasqueAdapter {
     pub fn new(config: MasqueConfig) -> Self {
         let addr = match config.server.parse::<IpAddr>() {
@@ -543,6 +554,7 @@ impl MasqueAdapter {
             inner_mtu: self.config.mtu,
             handshake_timeout: self.config.handshake_timeout,
             tcp_socket_buf: TCP_SOCKET_BUF,
+            congestion_control: self.config.congestion_control,
         })
         .map_err(MeowError::Io)?;
         self.install_session(gen, tx, task, verdict)

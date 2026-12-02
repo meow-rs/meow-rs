@@ -78,6 +78,7 @@ pub(crate) fn decode_varint(input: &[u8]) -> Result<(u64, usize), WireError> {
     Ok((value, len))
 }
 
+#[cfg(test)]
 pub(crate) fn encode_ip_datagram(stream_id: u64, packet: &[u8]) -> Result<Vec<u8>, WireError> {
     if !stream_id.is_multiple_of(4) || packet.is_empty() {
         return Err(if packet.is_empty() {
@@ -392,6 +393,7 @@ impl CapsuleParser {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn clean_boundary(&self) -> bool {
         matches!(self.state, CapsuleState::Type) && self.varint.seen == 0
     }
