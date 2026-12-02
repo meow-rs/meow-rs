@@ -655,6 +655,7 @@ mod tests {
     use super::*;
     use anytls_rs::hash_password;
     use anytls_rs::padding::{PaddingFactory, DEFAULT_PADDING_SCHEME};
+    use sha2::{Digest, Sha256};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
@@ -767,7 +768,114 @@ mod tests {
         }
     }
 
-    fn echo_tunnel(proxy: &Arc<EchoTcpProxy>) -> Tunnel {
+    type SinkValidation = Result<(usize, [u8; 32]), String>;
+    type SharedSinkValidation = Arc<StdMutex<Option<SinkValidation>>>;
+
+    /// Routed upload sink: consume exactly the test payload while the stream
+    /// stays open, validate byte count and hash, then write one reply.
+    struct SinkTcpProxy {
+        dials: AtomicUsize,
+        expected_len: usize,
+        expected_hash: [u8; 32],
+        validation: SharedSinkValidation,
+        health: meow_common::ProxyHealth,
+    }
+
+    impl SinkTcpProxy {
+        fn new(expected_len: usize, expected_hash: [u8; 32]) -> Self {
+            Self {
+                dials: AtomicUsize::new(0),
+                expected_len,
+                expected_hash,
+                validation: Arc::new(StdMutex::new(None)),
+                health: meow_common::ProxyHealth::new(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for SinkTcpProxy {
+        fn name(&self) -> &str {
+            "sink-tcp"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Direct
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            self.dials.fetch_add(1, Ordering::SeqCst);
+            let (io, mut peer) = tokio::io::duplex(1 << 16);
+            let expected_len = self.expected_len;
+            let expected_hash = self.expected_hash;
+            let validation = Arc::clone(&self.validation);
+            tokio::spawn(async move {
+                let mut received = 0usize;
+                let mut hasher = Sha256::new();
+                let mut buf = [0u8; 8192];
+                while received < expected_len {
+                    match peer.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            received += n;
+                            hasher.update(&buf[..n]);
+                        }
+                    }
+                }
+                let digest: [u8; 32] = hasher.finalize().into();
+                let result = if received != expected_len {
+                    Err(format!(
+                        "received {received} bytes, expected {expected_len}"
+                    ))
+                } else if digest != expected_hash {
+                    Err("upload hash mismatch".to_string())
+                } else {
+                    Ok((received, digest))
+                };
+                *validation.lock().unwrap() = Some(result);
+                // The client deliberately keeps the stream open; reaching the
+                // fixed upload size is the application-level reply trigger.
+                let _ = peer.write_all(b"upload-ok").await;
+            });
+            Ok(Box::new(EchoConn(io)))
+        }
+        async fn dial_udp(
+            &self,
+            _metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            Err(meow_common::MeowError::NotSupported("no udp".into()))
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl meow_common::Proxy for SinkTcpProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    fn tunnel_with_proxy(name: &str, proxy: Arc<dyn meow_common::Proxy>) -> Tunnel {
         let resolver = std::sync::Arc::new(meow_dns::Resolver::new(
             vec![],
             vec![],
@@ -779,15 +887,14 @@ mod tests {
         let tunnel = Tunnel::new(resolver);
         let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
         let mut proxies = res.proxies;
-        proxies.insert(
-            "echo-tcp".into(),
-            Arc::clone(proxy) as Arc<dyn meow_common::Proxy>,
-        );
+        proxies.insert(name.into(), proxy);
         tunnel.update_proxies(proxies, res.dialer_registry);
-        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(
-            "echo-tcp",
-        ))]);
+        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(name))]);
         tunnel
+    }
+
+    fn echo_tunnel(proxy: &Arc<EchoTcpProxy>) -> Tunnel {
+        tunnel_with_proxy("echo-tcp", Arc::clone(proxy) as Arc<dyn meow_common::Proxy>)
     }
 
     fn digest(password: &str) -> [u8; 32] {
@@ -1011,6 +1118,95 @@ mod tests {
         })
         .await
         .expect("production entry test timed out");
+    }
+
+    /// Loopback regression for receive-queue backpressure: an unthrottled
+    /// 32 MiB upload crosses the production listener, tunnel, and routed sink
+    /// byte-exactly while the stream remains open until the sink's reply.
+    #[tokio::test]
+    async fn production_entry_unthrottled_32mib_upload_reaches_routed_sink() {
+        const UPLOAD_LEN: usize = 32 * 1024 * 1024;
+        const FRAME_CHUNK: usize = 32 * 1024;
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let payload: Vec<u8> = (0..UPLOAD_LEN).map(|i| (i % 251) as u8).collect();
+            let expected_hash: [u8; 32] = Sha256::digest(&payload).into();
+            let proxy = Arc::new(SinkTcpProxy::new(UPLOAD_LEN, expected_hash));
+            let tunnel = tunnel_with_proxy(
+                "sink-tcp",
+                Arc::clone(&proxy) as Arc<dyn meow_common::Proxy>,
+            );
+            let listener = AnytlsListener::new(
+                tunnel,
+                "in-upload".into(),
+                AnytlsListenerSpec {
+                    users: vec![("alice".into(), digest("pw"))],
+                    certificate: None,
+                    private_key: None,
+                    allow_insecure: true,
+                    padding_scheme: None,
+                },
+            )
+            .unwrap();
+            let bound = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = bound.local_addr().unwrap().port();
+            let server = tokio::spawn(async move { Arc::new(listener).run_on(bound).await });
+
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            client.write_all(&digest("pw")).await.unwrap();
+            client.write_u16(0).await.unwrap();
+            let md5 = PaddingFactory::new(DEFAULT_PADDING_SCHEME.as_bytes())
+                .unwrap()
+                .md5()
+                .to_string();
+            write_frame(
+                &mut client,
+                4,
+                0,
+                format!("v=2\npadding-md5={md5}").as_bytes(),
+            )
+            .await;
+            let (cmd, _sid, _) = read_frame(&mut client).await;
+            assert_eq!(cmd, 10, "expected ServerSettings, got cmd {cmd}");
+
+            write_frame(&mut client, 1, 9, &[]).await;
+            write_frame(&mut client, 2, 9, &socks_ipv4([10, 0, 0, 8], 443)).await;
+            let (cmd, sid, _) = read_frame(&mut client).await;
+            assert_eq!((cmd, sid), (7, 9), "expected SynAck sid=9");
+
+            // No pacing or application-level chunks beyond the wire frame
+            // size: socket/TCP backpressure is the only throttle. No FIN or
+            // shutdown is sent before the reply, so this exercises upload
+            // backpressure rather than half-close recovery.
+            for chunk in payload.chunks(FRAME_CHUNK) {
+                write_frame(&mut client, 2, 9, chunk).await;
+            }
+
+            let (cmd, sid, data) = read_frame(&mut client).await;
+            assert_eq!(
+                (cmd, sid),
+                (2, 9),
+                "the first post-upload frame must be the sink reply, not an overflow FIN"
+            );
+            assert_eq!(data, b"upload-ok");
+            let validation = proxy
+                .validation
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("sink finished without recording validation");
+            assert_eq!(validation, Ok((UPLOAD_LEN, expected_hash)));
+            assert_eq!(proxy.dials.load(Ordering::SeqCst), 1);
+
+            client.shutdown().await.unwrap();
+            drop(client);
+            server.abort();
+            let _ = server.await;
+        })
+        .await
+        .expect("32 MiB upload regression timed out");
     }
 
     /// F21 auth edge: a wrong digest gets NO response bytes — the
