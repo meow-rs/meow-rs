@@ -86,6 +86,37 @@ struct Capture {
     source_ports: std::collections::HashSet<SocketAddr>,
 }
 
+/// Negative-path knobs: which protocol contract the mock upholds and
+/// which it violates. `default()` is the well-behaved endpoint.
+#[derive(Clone)]
+struct Behavior {
+    /// Server h3 advertises Extended CONNECT.
+    extended_connect: bool,
+    /// Server QUIC transport enables DATAGRAM.
+    transport_dgram: bool,
+    /// Value of the response `capsule-protocol` header, if sent.
+    capsule_header: Option<&'static str>,
+    /// Capsule bytes injected down the CONNECT body right after the
+    /// final response — the malformed-capsule negative path.
+    post_capsule: Option<Vec<u8>>,
+    /// After the CONNECT stream is known, inject one DATAGRAM frame
+    /// larger than the client's receive scratch ahead of legal echo
+    /// traffic — the BufferTooShort drain regression.
+    inject_oversize_dgram: bool,
+}
+
+impl Default for Behavior {
+    fn default() -> Self {
+        Self {
+            extended_connect: true,
+            transport_dgram: true,
+            capsule_header: Some("?1"),
+            post_capsule: None,
+            inject_oversize_dgram: false,
+        }
+    }
+}
+
 /// The echo-end mock: terminates QUIC+H3 exactly like the gate-1 mock,
 /// then forwards inner IP traffic both ways through a server-side
 /// smoltcp stack echoing TCP/UDP on `SERVER_INNER:ECHO_PORT`.
@@ -93,11 +124,17 @@ async fn serve_echo(
     socket: UdpSocket,
     server_identity: ClientIdentity,
     capture: Arc<Mutex<Capture>>,
+    behavior: Behavior,
 ) {
     let local = socket.local_addr().unwrap();
     let mut config = server_config(&server_identity);
+    if !behavior.transport_dgram {
+        config.enable_dgram(false, 0, 0);
+    }
     let mut h3_config = h3::Config::new().unwrap();
-    h3_config.enable_extended_connect(true);
+    if behavior.extended_connect {
+        h3_config.enable_extended_connect(true);
+    }
     let mut conn: Option<quiche::Connection> = None;
     let mut h3conn: Option<h3::Connection> = None;
     let mut incoming = vec![0u8; 65535];
@@ -179,11 +216,23 @@ async fn serve_echo(
                                 .map(|h| (h.name().to_vec(), h.value().to_vec()))
                                 .collect();
                         }
-                        let response = vec![
-                            h3::Header::new(b":status", b"200"),
-                            h3::Header::new(b"capsule-protocol", b"?1"),
-                        ];
+                        let mut response = vec![h3::Header::new(b":status", b"200")];
+                        if let Some(value) = behavior.capsule_header {
+                            response.push(h3::Header::new(
+                                b"capsule-protocol",
+                                value.as_bytes(),
+                            ));
+                        }
                         h3c.send_response(peer, stream, &response, false).unwrap();
+                        if let Some(capsule) = &behavior.post_capsule {
+                            let mut off = 0;
+                            while off < capsule.len() {
+                                match h3c.send_body(peer, stream, &capsule[off..], false) {
+                                    Ok(w) => off += w,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
                     }
                     Ok((stream, h3::Event::Data)) => {
                         while let Ok(read) = h3c.recv_body(peer, stream, &mut body) {
@@ -245,6 +294,23 @@ async fn serve_echo(
 
         // Inner egress: echo responses → DATAGRAM frames.
         if let Some(expect_stream) = connect_stream {
+            if behavior.inject_oversize_dgram && capture.lock().unwrap().tx_datagrams == 0 {
+                // One frame far beyond the client's inner_mtu + 16
+                // receive scratch: quiche pops it reporting
+                // BufferTooShort, and the drain must continue to the
+                // legal echo frames queued behind it in the same round.
+                let oversize = vec![0u8; 2048];
+                if oversize.len() + 16 > dg_scratch.len() {
+                    dg_scratch.resize(oversize.len() + 16, 0);
+                }
+                if let Ok(frame) =
+                    encode_ip_datagram_into(expect_stream, &oversize, &mut dg_scratch)
+                {
+                    let _ = peer.dgram_send(&dg_scratch[..frame]);
+                }
+                // Fire exactly once.
+                capture.lock().unwrap().tx_datagrams += 1;
+            }
             while let Some(pkt) = device.tx_queue.pop_front() {
                 if pkt.len() + 16 > dg_scratch.len() {
                     dg_scratch.resize(pkt.len() + 16, 0);
@@ -274,6 +340,10 @@ struct Fixture {
 }
 
 async fn start_fixture() -> Fixture {
+    start_fixture_with(Behavior::default()).await
+}
+
+async fn start_fixture_with(behavior: Behavior) -> Fixture {
     let server_identity = identity();
     let pin = pin_of(&server_identity);
     let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
@@ -281,7 +351,12 @@ async fn start_fixture() -> Fixture {
         .unwrap();
     let endpoint = socket.local_addr().unwrap();
     let capture = Arc::new(Mutex::new(Capture::default()));
-    let server = tokio::spawn(serve_echo(socket, server_identity, Arc::clone(&capture)));
+    let server = tokio::spawn(serve_echo(
+        socket,
+        server_identity,
+        Arc::clone(&capture),
+        behavior,
+    ));
     Fixture {
         endpoint,
         capture,
@@ -294,6 +369,28 @@ impl Fixture {
     fn pin(&self) -> ServerPin {
         self.pin.clone()
     }
+}
+
+async fn spawn_test_driver_verdict(
+    fixture: &Fixture,
+) -> (mpsc::Sender<MasqueMsg>, super::driver::ExitVerdict) {
+    let socket = raw_socket_for(fixture.endpoint).await.unwrap();
+    let (tx, _handle, verdict) = spawn_driver(DriverInput {
+        name: "loopback-test".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: identity(),
+        pin: fixture.pin(),
+        socket,
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_timeout: Duration::from_secs(8),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+    (tx, verdict)
 }
 
 async fn spawn_test_driver(fixture: &Fixture) -> mpsc::Sender<MasqueMsg> {
@@ -598,5 +695,130 @@ async fn adapter_reset_sessions_respawns_cleanly() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    fixture.server.abort();
+}
+
+
+// ── Wire-deviation negative paths (P1-5): each drives the production
+// driver against a mock peer violating exactly one contract arm.
+
+use super::driver::ExitVerdict;
+
+async fn await_terminal(verdict: &ExitVerdict) -> ExitClass {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let class = verdict.class();
+        if class != ExitClass::Running {
+            return class;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "driver never reached a terminal verdict"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A final 2xx explicitly carrying `capsule-protocol: ?0` refuses the
+/// capsule contract — the session must die as incompatible before any
+/// ROUTE_ADVERTISEMENT leaves, not enter Advertising.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capsule_protocol_zero_response_is_incompatible() {
+    let fixture = start_fixture_with(Behavior {
+        capsule_header: Some("?0"),
+        ..Behavior::default()
+    })
+    .await;
+    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    // The CONNECT did reach the peer — the refusal is response-driven.
+    assert!(fixture.capture.lock().unwrap().connect_stream.is_some());
+    fixture.server.abort();
+}
+
+/// A peer whose SETTINGS never signal Extended CONNECT must not see a
+/// CONNECT request at all — the gate fires before any request bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_extended_connect_blocks_connect() {
+    let fixture = start_fixture_with(Behavior {
+        extended_connect: false,
+        ..Behavior::default()
+    })
+    .await;
+    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    assert!(
+        fixture.capture.lock().unwrap().connect_stream.is_none(),
+        "CONNECT must never be sent past the failed gate"
+    );
+    fixture.server.abort();
+}
+
+/// DATAGRAM tokens in SETTINGS mean nothing when the QUIC transport
+/// itself cannot carry datagrams — no CONNECT leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_transport_dgram_blocks_connect() {
+    let fixture = start_fixture_with(Behavior {
+        transport_dgram: false,
+        ..Behavior::default()
+    })
+    .await;
+    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    assert!(fixture.capture.lock().unwrap().connect_stream.is_none());
+    fixture.server.abort();
+}
+
+/// A structurally impossible ROUTE_ADVERTISEMENT — a one-byte body —
+/// is a capsule protocol error, not a consumable record: the session
+/// ends incompatible even when the violation arrives after Ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_route_advertisement_capsule_ends_session() {
+    let fixture = start_fixture_with(Behavior {
+        post_capsule: Some(vec![0x03, 0x01, 0x04]),
+        ..Behavior::default()
+    })
+    .await;
+    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    fixture.server.abort();
+}
+
+/// quiche pops an oversize DATAGRAM reporting BufferTooShort; the
+/// drain must not end the round there — legal frames queued behind it
+/// still flow, which the working UDP echo proves end to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversize_datagram_does_not_stall_legal_frames() {
+    let fixture = start_fixture_with(Behavior {
+        inject_oversize_dgram: true,
+        ..Behavior::default()
+    })
+    .await;
+    let tx = spawn_test_driver(&fixture).await;
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    conn.write_packet(b"after-oversize", &target)
+        .await
+        .expect("udp write");
+    let mut buf = [0u8; 64];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
+        .await
+        .expect("echo within deadline — legal frames survive an oversize predecessor")
+        .expect("udp read");
+    assert_eq!(&buf[..n], b"after-oversize");
+    assert_eq!(from, target);
+    tx.send(MasqueMsg::Shutdown).await.ok();
     fixture.server.abort();
 }

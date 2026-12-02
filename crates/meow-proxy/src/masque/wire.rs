@@ -248,6 +248,68 @@ enum CapsuleState {
     },
 }
 
+/// ROUTE_ADVERTISEMENT body: repeated `version u8 || start || end ||
+/// protocol u8` records tiling the body exactly — v4 records are 10
+/// bytes, v6 are 34, the range must be ordered. Anything else is a
+/// malformed known capsule, a session-ending protocol error.
+fn validate_route_advertisement_body(mut body: &[u8]) -> Result<(), WireError> {
+    while let Some((&version, rest)) = body.split_first() {
+        let addr_len = match version {
+            4 => 4usize,
+            6 => 16usize,
+            _ => return Err(WireError::MalformedCapsule),
+        };
+        let record_len = 1 + addr_len * 2 + 1;
+        if rest.len() + 1 < record_len {
+            return Err(WireError::MalformedCapsule);
+        }
+        let start = &rest[..addr_len];
+        let end = &rest[addr_len..addr_len * 2];
+        if start > end {
+            return Err(WireError::MalformedCapsule);
+        }
+        body = &rest[record_len - 1..];
+    }
+    Ok(())
+}
+
+/// ADDRESS_ASSIGN / ADDRESS_REQUEST body: repeated `request-id varint
+/// || version u8 || packed address || prefix u8` records tiling the
+/// body exactly, prefix bits within the family width.
+fn validate_address_records_body(mut body: &[u8]) -> Result<(), WireError> {
+    while !body.is_empty() {
+        let (_request_id, used) = decode_varint(body)?;
+        body = &body[used..];
+        let Some((&version, rest)) = body.split_first() else {
+            return Err(WireError::MalformedCapsule);
+        };
+        let (addr_len, max_prefix) = match version {
+            4 => (4usize, 32u8),
+            6 => (16usize, 128u8),
+            _ => return Err(WireError::MalformedCapsule),
+        };
+        if rest.len() < addr_len + 1 {
+            return Err(WireError::MalformedCapsule);
+        }
+        if rest[addr_len] > max_prefix {
+            return Err(WireError::MalformedCapsule);
+        }
+        body = &rest[addr_len + 1..];
+    }
+    Ok(())
+}
+
+/// Semantic validation of a completed known-capsule body — the spec's
+/// per-record contract. Unknown capsule types never reach here: they
+/// stream-skip without materializing.
+fn validate_known_capsule_body(capsule_type: u64, body: &[u8]) -> Result<(), WireError> {
+    match capsule_type {
+        CAPSULE_ROUTE_ADVERTISEMENT => validate_route_advertisement_body(body),
+        CAPSULE_ADDRESS_ASSIGN | CAPSULE_ADDRESS_REQUEST => validate_address_records_body(body),
+        _ => Ok(()),
+    }
+}
+
 /// Incremental CONNECT capsule parser. Unknown and stream-DATAGRAM bodies are
 /// consumed as bytes arrive; only the small known control bodies materialize.
 pub(crate) struct CapsuleParser {
@@ -304,6 +366,7 @@ impl CapsuleParser {
                             self.body
                                 .reserve(usize::try_from(len).map_err(|_| WireError::TooLarge)?);
                             if len == 0 {
+                                validate_known_capsule_body(capsule_type, &[])?;
                                 events.push(CapsuleEvent::Known {
                                     capsule_type,
                                     body: Vec::new(),
@@ -343,6 +406,7 @@ impl CapsuleParser {
                     input = &input[take..];
                     let received = received + take as u64;
                     if received == len {
+                        validate_known_capsule_body(capsule_type, &self.body)?;
                         events.push(CapsuleEvent::Known {
                             capsule_type,
                             body: std::mem::take(&mut self.body),
@@ -403,6 +467,125 @@ impl CapsuleParser {
 mod tests {
     use super::*;
 
+
+    fn capsule_bytes(capsule_type: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = varint(capsule_type);
+        out.extend_from_slice(&varint(body.len() as u64));
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn feed_one(bytes: &[u8]) -> Result<Vec<CapsuleEvent>, WireError> {
+        let mut parser = CapsuleParser::new();
+        let mut events = Vec::new();
+        parser.feed(bytes, &mut events)?;
+        Ok(events)
+    }
+
+    /// A structurally valid ROUTE_ADVERTISEMENT — one v4 record
+    /// (`4 || start || end || proto`) and one v6 record — parses clean.
+    #[test]
+    fn route_advertisement_valid_records_pass() {
+        let mut body = vec![4u8];
+        body.extend_from_slice(&[10, 0, 0, 0]);
+        body.extend_from_slice(&[10, 0, 0, 255]);
+        body.push(0);
+        body.push(6u8);
+        body.extend_from_slice(&[0u8; 16]);
+        body.extend_from_slice(&[0xffu8; 16]);
+        body.push(0);
+        let events = feed_one(&capsule_bytes(CAPSULE_ROUTE_ADVERTISEMENT, &body)).unwrap();
+        assert_eq!(events.len(), 1);
+    }
+
+    /// The reviewed defect: a one-byte body was consumed as a valid
+    /// record. Every truncated, misaligned or semantically wrong body
+    /// is a protocol error instead.
+    #[test]
+    fn route_advertisement_rejects_malformed_bodies() {
+        // Single byte — no complete record.
+        assert!(feed_one(&capsule_bytes(CAPSULE_ROUTE_ADVERTISEMENT, &[4])).is_err());
+        // v4 record missing the protocol byte.
+        let mut short = vec![4u8];
+        short.extend_from_slice(&[10, 0, 0, 0]);
+        short.extend_from_slice(&[10, 0, 0, 255]);
+        assert!(feed_one(&capsule_bytes(CAPSULE_ROUTE_ADVERTISEMENT, &short)).is_err());
+        // v4 record plus one trailing byte — records must tile exactly.
+        let mut ragged = vec![4u8];
+        ragged.extend_from_slice(&[10, 0, 0, 0]);
+        ragged.extend_from_slice(&[10, 0, 0, 255]);
+        ragged.push(0);
+        ragged.push(0xaa);
+        assert!(feed_one(&capsule_bytes(CAPSULE_ROUTE_ADVERTISEMENT, &ragged)).is_err());
+        // Unknown version.
+        let mut badver = vec![5u8];
+        badver.extend_from_slice(&[0u8; 9]);
+        assert!(feed_one(&capsule_bytes(CAPSULE_ROUTE_ADVERTISEMENT, &badver)).is_err());
+        // start > end.
+        let mut inverted = vec![4u8];
+        inverted.extend_from_slice(&[10, 0, 0, 200]);
+        inverted.extend_from_slice(&[10, 0, 0, 100]);
+        inverted.push(0);
+        assert!(feed_one(&capsule_bytes(CAPSULE_ROUTE_ADVERTISEMENT, &inverted)).is_err());
+        // v6 start > end.
+        let mut inv6 = vec![6u8];
+        inv6.extend_from_slice(&[0xffu8; 16]);
+        inv6.extend_from_slice(&[0u8; 16]);
+        inv6.push(0);
+        assert!(feed_one(&capsule_bytes(CAPSULE_ROUTE_ADVERTISEMENT, &inv6)).is_err());
+    }
+
+    /// ADDRESS_ASSIGN / ADDRESS_REQUEST share the record layout
+    /// `request-id varint || version || packed address || prefix` —
+    /// validate version, exact tiling and prefix bits.
+    #[test]
+    fn address_capsules_validate_records() {
+        for capsule_type in [CAPSULE_ADDRESS_ASSIGN, CAPSULE_ADDRESS_REQUEST] {
+            // Valid v4: request-id 0, 10.0.0.1/24.
+            let mut body = varint(0);
+            body.push(4);
+            body.extend_from_slice(&[10, 0, 0, 1]);
+            body.push(24);
+            assert!(feed_one(&capsule_bytes(capsule_type, &body)).is_ok());
+            // Valid v6: request-id 1, ::1/128.
+            let mut body6 = varint(1);
+            body6.push(6);
+            let mut a = [0u8; 16];
+            a[15] = 1;
+            body6.extend_from_slice(&a);
+            body6.push(128);
+            assert!(feed_one(&capsule_bytes(capsule_type, &body6)).is_ok());
+            // Prefix too long for the family.
+            let mut badp = varint(0);
+            badp.push(4);
+            badp.extend_from_slice(&[10, 0, 0, 1]);
+            badp.push(33);
+            assert!(feed_one(&capsule_bytes(capsule_type, &badp)).is_err());
+            let mut badp6 = varint(0);
+            badp6.push(6);
+            badp6.extend_from_slice(&a);
+            badp6.push(129);
+            assert!(feed_one(&capsule_bytes(capsule_type, &badp6)).is_err());
+            // Unknown version.
+            let mut badv = varint(0);
+            badv.push(5);
+            badv.extend_from_slice(&[0u8; 4]);
+            badv.push(24);
+            assert!(feed_one(&capsule_bytes(capsule_type, &badv)).is_err());
+            // Truncated record.
+            let mut trunc = varint(0);
+            trunc.push(4);
+            trunc.extend_from_slice(&[10, 0]);
+            assert!(feed_one(&capsule_bytes(capsule_type, &trunc)).is_err());
+        }
+    }
+
+    /// An empty body is zero records — structurally consumable.
+    #[test]
+    fn known_capsule_empty_body_is_zero_records() {
+        assert!(feed_one(&capsule_bytes(CAPSULE_ROUTE_ADVERTISEMENT, &[])).is_ok());
+    }
+
     fn varint(value: u64) -> Vec<u8> {
         let mut out = Vec::new();
         encode_varint(value, &mut out).unwrap();
@@ -452,8 +635,12 @@ mod tests {
     fn capsule_parser_crosses_fragmentation() {
         let mut capsule = Vec::new();
         capsule.extend_from_slice(&varint(CAPSULE_ROUTE_ADVERTISEMENT));
-        capsule.extend_from_slice(&varint(1));
+        capsule.extend_from_slice(&varint(10));
+        // one valid v4 record: 10.0.0.0 .. 10.0.0.255, protocol 0
         capsule.push(4);
+        capsule.extend_from_slice(&[10, 0, 0, 0]);
+        capsule.extend_from_slice(&[10, 0, 0, 255]);
+        capsule.push(0);
         capsule.extend_from_slice(&varint(0x1f_cafe));
         capsule.extend_from_slice(&varint(5));
         capsule.extend_from_slice(b"abcde");
@@ -465,7 +652,7 @@ mod tests {
         assert!(parser.clean_boundary());
         assert_eq!(events.len(), 2);
         assert!(
-            matches!(&events[0], CapsuleEvent::Known { capsule_type: CAPSULE_ROUTE_ADVERTISEMENT, body } if body == &[4])
+            matches!(&events[0], CapsuleEvent::Known { capsule_type: CAPSULE_ROUTE_ADVERTISEMENT, body } if body.len() == 10 && body[0] == 4)
         );
         assert_eq!(
             events[1],

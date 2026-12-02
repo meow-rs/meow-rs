@@ -23,6 +23,12 @@ pub(crate) enum IpRejection {
     TtlExhausted,
     /// Inbound destination is not one of the session's inner addresses.
     ForeignDestination,
+    /// Bytes follow the declared end of the packet — one DATAGRAM
+    /// carries exactly one packet, so trailing bytes are a malformed
+    /// wire image, never padding.
+    Trailing,
+    /// Larger than the frozen inner MTU — no lawful path carried this.
+    MtuExceeded,
 }
 
 impl IpRejection {
@@ -34,11 +40,13 @@ impl IpRejection {
             Self::Jumbogram => 3,
             Self::TtlExhausted => 4,
             Self::ForeignDestination => 5,
+            Self::Trailing => 6,
+            Self::MtuExceeded => 7,
         }
     }
 }
 
-pub(crate) const IP_REJECTION_KINDS: usize = 6;
+pub(crate) const IP_REJECTION_KINDS: usize = 8;
 
 fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
@@ -71,6 +79,9 @@ fn validate_v4(pkt: &[u8]) -> Result<usize, IpRejection> {
     if total < hdr_len || total > pkt.len() {
         return Err(IpRejection::BadHeader);
     }
+    if total != pkt.len() {
+        return Err(IpRejection::Trailing);
+    }
     // MF is bit 13 of the flags+offset word, offset the low 13 bits —
     // one mask catches both, and either means a fragment.
     let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
@@ -90,6 +101,9 @@ fn validate_v6(pkt: &[u8]) -> Result<(), IpRejection> {
     }
     if plen + 40 > pkt.len() {
         return Err(IpRejection::Truncated);
+    }
+    if plen + 40 != pkt.len() {
+        return Err(IpRejection::Trailing);
     }
     // Extension-header boundary walk: each step advances by at least 8
     // bytes inside the declared payload, so the chain terminates at the
@@ -163,12 +177,19 @@ pub(crate) fn process_outbound(pkt: &mut [u8]) -> Result<(), IpRejection> {
     }
 }
 
-/// Tunnel → stack: structural validation and the session-address check
-/// only — inbound never decrements a second time, and this path does
-/// not mutate or copy the packet. Trailing bytes past the declared
-/// payload length are tolerated (one DATAGRAM still carries exactly
-/// one packet).
-pub(crate) fn validate_inbound(pkt: &[u8], inner: &[Option<IpAddr>; 2]) -> Result<(), IpRejection> {
+/// Tunnel → stack: structural validation, the frozen-MTU ceiling and
+/// the session-address check only — inbound never decrements a second
+/// time, and this path does not mutate or copy the packet. `max_len`
+/// is the frozen inner MTU once the session publishes Ready; `None`
+/// before the freeze skips the ceiling check.
+pub(crate) fn validate_inbound(
+    pkt: &[u8],
+    inner: &[Option<IpAddr>; 2],
+    max_len: Option<usize>,
+) -> Result<(), IpRejection> {
+    if max_len.is_some_and(|max| pkt.len() > max) {
+        return Err(IpRejection::MtuExceeded);
+    }
     let dst = match pkt.first().map(|b| b >> 4) {
         Some(4) => {
             if pkt.len() < 20 {
@@ -222,6 +243,42 @@ mod tests {
         let dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
         pkt[24..40].copy_from_slice(&dst.octets());
         pkt
+    }
+
+    fn inner_addrs() -> [Option<IpAddr>; 2] {
+        [Some(IpAddr::from([10, 0, 0, 2])), Some("2001:db8::1".parse().unwrap())]
+    }
+
+    /// One DATAGRAM carries exactly one packet: bytes past the declared
+    /// length are not padding, they are a malformed wire image — drop.
+    #[test]
+    fn inbound_rejects_trailing_bytes() {
+        let inner = inner_addrs();
+        // v4: total length 20 but 28 bytes on the wire.
+        let mut v4 = v4_packet(64, 20);
+        v4.extend_from_slice(&[0u8; 8]);
+        assert!(validate_inbound(&v4, &inner, None).is_err());
+        // v6: payload length covers 8 bytes but 16 follow the header.
+        let mut v6 = v6_packet(64, 6, 8);
+        v6.extend_from_slice(&[0u8; 8]);
+        assert!(validate_inbound(&v6, &inner, None).is_err());
+        // Exact-length packets still pass.
+        assert!(validate_inbound(&v4_packet(64, 20), &inner, None).is_ok());
+        assert!(validate_inbound(&v6_packet(64, 6, 8), &inner, None).is_ok());
+    }
+
+    /// The frozen-MTU ceiling: inbound packets larger than the frozen
+    /// inner MTU cannot be lawfully transported — drop oversized, pass
+    /// exact-fit. `None` (pre-freeze) skips the check entirely.
+    #[test]
+    fn inbound_enforces_frozen_mtu_when_set() {
+        let inner = inner_addrs();
+        let pkt = v4_packet(64, 20);
+        assert!(validate_inbound(&pkt, &inner, Some(20)).is_ok());
+        assert!(validate_inbound(&pkt, &inner, Some(19)).is_err());
+        let big = v4_packet(64, 1500);
+        assert!(validate_inbound(&big, &inner, None).is_ok());
+        assert!(validate_inbound(&big, &inner, Some(1280)).is_err());
     }
 
     #[test]
@@ -329,7 +386,7 @@ mod tests {
         let pkt = v4_packet(64, 20);
         let inner = [Some(IpAddr::from([10, 0, 0, 9])), None];
         assert_eq!(
-            validate_inbound(&pkt, &inner),
+            validate_inbound(&pkt, &inner, None),
             Err(IpRejection::ForeignDestination)
         );
     }
@@ -338,7 +395,7 @@ mod tests {
     fn inbound_matching_passes_without_decrement() {
         let pkt = v4_packet(64, 20);
         let inner = [Some(IpAddr::from([10, 0, 0, 2])), None];
-        validate_inbound(&pkt, &inner).unwrap();
+        validate_inbound(&pkt, &inner, None).unwrap();
         assert_eq!(pkt[8], 64);
     }
 
@@ -349,7 +406,7 @@ mod tests {
             None,
             Some(IpAddr::from("2001:db8::1".parse::<Ipv6Addr>().unwrap())),
         ];
-        validate_inbound(&pkt, &inner).unwrap();
+        validate_inbound(&pkt, &inner, None).unwrap();
     }
 
     #[test]
@@ -357,7 +414,7 @@ mod tests {
         let pkt = v4_packet(64, 20);
         let inner = [Some(IpAddr::from([10, 0, 0, 2])), None];
         assert_eq!(
-            validate_inbound(&pkt[..10], &inner),
+            validate_inbound(&pkt[..10], &inner, None),
             Err(IpRejection::Truncated)
         );
     }

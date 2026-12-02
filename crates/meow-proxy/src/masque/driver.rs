@@ -284,6 +284,10 @@ struct MasqueWire {
     dg_unknown_stream: u64,
     dg_malformed: u64,
     dg_oversize_tx: u64,
+    dg_oversize_rx: u64,
+    /// The §6 freeze, measured at Ready — `None` while the session is
+    /// still establishing, so pre-freeze ingress skips the ceiling.
+    frozen_mtu: Option<usize>,
     dg_tx_queue_full: u64,
     /// The session's inner addresses, for the inbound destination
     /// check before packets enter the shared Device.
@@ -295,6 +299,67 @@ struct MasqueWire {
     tx_front_processed: bool,
     /// Per-reason IP validation drops, indexed by `IpRejection::index`.
     ip_drops: [u64; IP_REJECTION_KINDS],
+}
+
+/// Why the peer's H3 settings block the CONNECT — the spec §5 gate
+/// evaluated before any request bytes leave: each arm is the stable
+/// protocol-stage incompatibility the failure cache pins until
+/// regeneration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsRejection {
+    /// Peer never signalled Extended CONNECT.
+    NoExtendedConnect,
+    /// Draft and final H3 DATAGRAM settings both present, disagreeing.
+    DatagramConflict,
+    /// Neither setting carries the protocol's on-value 1.
+    NoDatagramToken,
+    /// The QUIC transport itself has no DATAGRAM capability.
+    NoTransportDatagram,
+    /// The path DATAGRAM budget leaves no positive inner payload after
+    /// the quarter-stream and context varints.
+    BudgetTooSmall,
+}
+
+/// The spec §5 SETTINGS gate, pure for mutation testing: the peer must
+/// signal Extended CONNECT, carry a non-contradictory H3 DATAGRAM token
+/// with value 1 in either its draft or final spelling, back it with
+/// transport-level DATAGRAM, and leave positive inner room in the
+/// current path budget. Returns the budget on success — the §6 freeze
+/// re-measures at Ready with the real stream id.
+pub(crate) fn evaluate_peer_settings(
+    settings: &[(u64, u64)],
+    extended_connect: bool,
+    transport_budget: Option<usize>,
+) -> std::result::Result<usize, SettingsRejection> {
+    if !extended_connect {
+        return Err(SettingsRejection::NoExtendedConnect);
+    }
+    let token = |wanted: u64| {
+        settings
+            .iter()
+            .find(|(id, _)| *id == wanted)
+            .map(|(_, value)| *value)
+    };
+    let final_v = token(H3_DATAGRAM_FINAL_SETTING);
+    let draft_v = token(H3_DATAGRAM_DRAFT_SETTING);
+    if let (Some(f), Some(d)) = (final_v, draft_v) {
+        if f != d {
+            return Err(SettingsRejection::DatagramConflict);
+        }
+    }
+    if final_v.or(draft_v) != Some(1) {
+        return Err(SettingsRejection::NoDatagramToken);
+    }
+    let Some(budget) = transport_budget else {
+        return Err(SettingsRejection::NoTransportDatagram);
+    };
+    // Minimal framing overhead: the shortest quarter-stream varint and
+    // the context varint are one byte each — a path that cannot fit one
+    // payload byte past them forwards nothing, whatever the stream id.
+    if budget.checked_sub(2).is_none_or(|inner| inner == 0) {
+        return Err(SettingsRejection::BudgetTooSmall);
+    }
+    Ok(budget)
 }
 
 impl MasqueWire {
@@ -321,7 +386,19 @@ impl MasqueWire {
     /// drop individually with reason counters — one bad frame never
     /// poisons the session (RFC 9297's unreliable-fragment contract).
     fn drain_datagrams(&mut self, device: &mut ChannelDevice) {
-        while let Ok(n) = self.conn.dgram_recv(&mut self.dgram_scratch) {
+        loop {
+            let n = match self.conn.dgram_recv(&mut self.dgram_scratch) {
+                Ok(n) => n,
+                // quiche has already popped the oversize datagram when
+                // it reports BufferTooShort — ending the round here
+                // strands every legal frame behind it until the next
+                // outer packet arrives. Count and keep draining.
+                Err(quiche::Error::BufferTooShort) => {
+                    self.dg_oversize_rx += 1;
+                    continue;
+                }
+                Err(_) => break,
+            };
             match decode_ip_datagram(&self.dgram_scratch[..n]) {
                 Ok((stream, packet)) if Some(stream) == self.connect_stream => {
                     if packet.is_empty() {
@@ -333,7 +410,9 @@ impl MasqueWire {
                     // shared Device (spec §5) — smoltcp's own ingress
                     // would drop most of these silently, but the spec
                     // wants the reasons counted here.
-                    if let Err(reason) = validate_inbound(packet, &self.inner_addrs) {
+                    if let Err(reason) =
+                        validate_inbound(packet, &self.inner_addrs, self.frozen_mtu)
+                    {
                         self.ip_drops[reason.index()] += 1;
                         continue;
                     }
@@ -564,6 +643,23 @@ impl MasqueWire {
                             ExitClass::Network
                         });
                     }
+                    // Spec §5: a final response carrying
+                    // `capsule-protocol` must spell `?1` — an explicit
+                    // `?0` (or any other value) is the peer refusing the
+                    // capsule contract, not a session to advertise on.
+                    if let Some(value) = list
+                        .iter()
+                        .find(|h| h.name() == b"capsule-protocol")
+                        .map(|h| h.value())
+                    {
+                        if value != b"?1" {
+                            warn!(
+                                "masque {}: CONNECT response refuses the capsule contract",
+                                self.name
+                            );
+                            return Some(ExitClass::Incompatible);
+                        }
+                    }
                     debug!(
                         "masque {}: CONNECT established (status {status})",
                         self.name
@@ -624,19 +720,17 @@ impl MasqueWire {
             }
         }
 
-        // Settings → send CONNECT. The peer's settings must carry a
-        // DATAGRAM token or the session can never forward.
+        // Settings → send CONNECT. The spec §5 gate: Extended CONNECT,
+        // a non-contradictory DATAGRAM token, transport capability and a
+        // positive inner budget — every arm a deterministic
+        // incompatibility the failure cache can pin.
         if self.stage == Stage::AwaitSettings && h3.peer_settings_raw().is_some() {
             let settings = h3.peer_settings_raw().unwrap_or_default().to_vec();
-            let dgram_ok = settings
-                .iter()
-                .any(|(id, v)| *id == H3_DATAGRAM_FINAL_SETTING && *v == 1)
-                || settings
-                    .iter()
-                    .any(|(id, v)| *id == H3_DATAGRAM_DRAFT_SETTING && *v == 1);
-            if !dgram_ok {
+            let extended = h3.extended_connect_enabled_by_peer();
+            let budget = self.conn.dgram_max_writable_len();
+            if let Err(reason) = evaluate_peer_settings(&settings, extended, budget) {
                 warn!(
-                    "masque {}: peer settings carry no H3 DATAGRAM token",
+                    "masque {}: peer settings fail the CONNECT gate: {reason:?}",
                     self.name
                 );
                 return Some(ExitClass::Incompatible);
@@ -841,6 +935,8 @@ impl MasqueDriver {
                 dg_unknown_stream: 0,
                 dg_malformed: 0,
                 dg_oversize_tx: 0,
+                dg_oversize_rx: 0,
+                frozen_mtu: None,
                 dg_tx_queue_full: 0,
                 inner_addrs: [input.src_v4.map(IpAddr::V4), input.src_v6.map(IpAddr::V6)],
                 tx_front_processed: false,
@@ -1125,4 +1221,80 @@ pub(crate) async fn raw_socket_for(peer: SocketAddr) -> std::io::Result<MasqueSo
     let socket = UdpSocket::bind(bind).await?;
     socket.connect(peer).await?;
     Ok(MasqueSocket::Raw(socket))
+}
+
+#[cfg(test)]
+mod settings_gate_tests {
+    use super::*;
+
+    const FINAL: u64 = H3_DATAGRAM_FINAL_SETTING;
+    const DRAFT: u64 = H3_DATAGRAM_DRAFT_SETTING;
+
+    /// The Happy path: either token value 1, Extended CONNECT signalled,
+    /// transport DATAGRAM budget present.
+    #[test]
+    fn accepts_either_datagram_token_with_extended_connect() {
+        for settings in [
+            vec![(FINAL, 1)],
+            vec![(DRAFT, 1)],
+            vec![(FINAL, 1), (DRAFT, 1)],
+            vec![(999, 7), (FINAL, 1)], // unrelated settings ignored
+        ] {
+            assert!(
+                evaluate_peer_settings(&settings, true, Some(1400)).is_ok(),
+                "{settings:?} must pass the gate"
+            );
+        }
+    }
+
+    /// Peer never signalled Extended CONNECT — no CONNECT may be sent.
+    #[test]
+    fn rejects_missing_extended_connect() {
+        let err = evaluate_peer_settings(&[(FINAL, 1)], false, Some(1400)).unwrap_err();
+        assert_eq!(err, SettingsRejection::NoExtendedConnect);
+    }
+
+    /// Both tokens present with contradictory values — the spec's
+    /// explicit rejection, even when one of them is a usable `1`.
+    #[test]
+    fn rejects_conflicting_draft_final_settings() {
+        for settings in [vec![(FINAL, 1), (DRAFT, 0)], vec![(FINAL, 0), (DRAFT, 1)]] {
+            let err = evaluate_peer_settings(&settings, true, Some(1400)).unwrap_err();
+            assert_eq!(err, SettingsRejection::DatagramConflict, "{settings:?}");
+        }
+    }
+
+    /// Neither token carries value 1 — the session can never forward.
+    #[test]
+    fn rejects_missing_datagram_token() {
+        for settings in [
+            vec![],
+            vec![(FINAL, 0)],
+            vec![(FINAL, 0), (DRAFT, 0)],
+            vec![(FINAL, 3)], // only 1 is the protocol's on-value
+        ] {
+            let err = evaluate_peer_settings(&settings, true, Some(1400)).unwrap_err();
+            assert_eq!(err, SettingsRejection::NoDatagramToken, "{settings:?}");
+        }
+    }
+
+    /// The QUIC transport itself carries no DATAGRAM capability — the
+    /// settings token is meaningless without it.
+    #[test]
+    fn rejects_missing_transport_datagram() {
+        let err = evaluate_peer_settings(&[(FINAL, 1)], true, None).unwrap_err();
+        assert_eq!(err, SettingsRejection::NoTransportDatagram);
+    }
+
+    /// The path budget must leave positive inner payload after the
+    /// quarter-stream and context varints — a gate against paths whose
+    /// DATAGRAM frame can never carry even one IP byte.
+    #[test]
+    fn rejects_budget_without_positive_inner_room() {
+        assert_eq!(
+            evaluate_peer_settings(&[(FINAL, 1)], true, Some(2)).unwrap_err(),
+            SettingsRejection::BudgetTooSmall
+        );
+        assert!(evaluate_peer_settings(&[(FINAL, 1)], true, Some(3)).is_ok());
+    }
 }
