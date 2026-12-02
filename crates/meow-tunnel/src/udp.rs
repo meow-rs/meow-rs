@@ -449,10 +449,20 @@ pub async fn handle_udp(
                 }
             }
             if let Err(e) = winner.conn.write_packet(data, &dst_addr).await {
-                warn!("UDP initial write error for {} -> {}: {}", src, dst_addr, e);
-                tunnel
-                    .nat_table
-                    .remove_if(&key, |_, s| Arc::ptr_eq(s, &winner));
+                // Same per-packet rule as the fast path: an
+                // `InvalidInput` refusal is the datagram's problem, not
+                // the fresh association's.
+                if meow_common::MeowError::is_io_kind(&e, std::io::ErrorKind::InvalidInput) {
+                    debug!(
+                        "UDP initial write per-packet rejection for {} -> {}: {}",
+                        src, dst_addr, e
+                    );
+                } else {
+                    warn!("UDP initial write error for {} -> {}: {}", src, dst_addr, e);
+                    tunnel
+                        .nat_table
+                        .remove_if(&key, |_, s| Arc::ptr_eq(s, &winner));
+                }
             }
         }
         Err(e) => {
@@ -488,15 +498,26 @@ async fn forward_nat_hit(tunnel: &TunnelInner, key: (SocketAddr, SocketAddr), da
         return false;
     };
     if let Err(e) = session.conn.write_packet(data, &dst_addr).await {
-        debug!("UDP write error for {} -> {}: {}", src, dst_addr, e);
-        // Compare-and-remove: evict only the session that actually failed.
-        // While this write was parked a concurrent slow path may have
-        // replaced the entry with a fresh healthy session; an
-        // unconditional `remove()` would tear that replacement down and
-        // force the next packet to redial (issue #432).
-        tunnel
-            .nat_table
-            .remove_if(&key, |_, s| Arc::ptr_eq(s, &session));
+        // A per-packet `InvalidInput` — the MASQUE frozen-MTU payload
+        // cap's oversize refusal — condemns only the datagram that
+        // produced it: the association is healthy, later legal packets
+        // must keep using it. Every other write error is upstream death
+        // and still evicts (compare-and-remove as before).
+        if meow_common::MeowError::is_io_kind(&e, std::io::ErrorKind::InvalidInput) {
+            debug!("UDP per-packet rejection for {} -> {}: {}", src, dst_addr, e);
+            session.touch();
+        } else {
+            debug!("UDP write error for {} -> {}: {}", src, dst_addr, e);
+            // Compare-and-remove: evict only the session that actually
+            // failed. While this write was parked a concurrent slow
+            // path may have replaced the entry with a fresh healthy
+            // session; an unconditional `remove()` would tear that
+            // replacement down and force the next packet to redial
+            // (issue #432).
+            tunnel
+                .nat_table
+                .remove_if(&key, |_, s| Arc::ptr_eq(s, &session));
+        }
     } else {
         session.touch();
     }
@@ -988,6 +1009,35 @@ mod tests {
         }
     }
 
+    /// Fails oversize writes with the per-packet `InvalidInput` the
+    /// MASQUE frozen-MTU payload cap produces; everything else passes.
+    struct OversizeOncePacketConn {
+        writes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProxyPacketConn for OversizeOncePacketConn {
+        async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            Ok((0, "0.0.0.0:0".parse().unwrap()))
+        }
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if buf.len() > 100 {
+                return Err(MeowError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "datagram exceeds path payload budget",
+                )));
+            }
+            Ok(buf.len())
+        }
+        fn local_addr(&self) -> MeowResult<SocketAddr> {
+            Ok("0.0.0.0:0".parse().unwrap())
+        }
+        fn close(&self) -> MeowResult<()> {
+            Ok(())
+        }
+    }
+
     fn mk_key(port: u16) -> (SocketAddr, SocketAddr) {
         (
             SocketAddr::from(([127, 0, 0, 1], port)),
@@ -1416,6 +1466,47 @@ mod tests {
         assert!(
             tunnel.inner().nat_table.is_empty(),
             "a dial that never completed must not leave a session behind"
+        );
+    }
+
+    /// Spec §6 relay acceptance: a per-packet `InvalidInput` — the
+    /// MASQUE payload cap's oversize refusal — must not evict the NAT
+    /// entry: later legal datagrams keep the healthy association. Any
+    /// other write error still evicts as before.
+    #[tokio::test]
+    async fn invalid_input_write_does_not_evict_nat_entry() {
+        let tunnel = mk_tunnel();
+        let inner = tunnel.inner();
+        let key = mk_key(7);
+        inner
+            .nat_table
+            .insert(key, Arc::new(UdpSession::new(
+                Box::new(OversizeOncePacketConn {
+                    writes: AtomicUsize::new(0),
+                }),
+                Arc::from("test"),
+            )));
+        // Oversize datagram: per-packet InvalidInput.
+        assert!(forward_nat_hit(inner, key, &[0u8; 101]).await);
+        assert!(
+            inner.nat_table.contains_key(&key),
+            "per-packet InvalidInput must not evict the NAT entry"
+        );
+        // Legal datagram behind it still uses the same session.
+        assert!(forward_nat_hit(inner, key, &[0u8; 50]).await);
+        assert!(inner.nat_table.contains_key(&key));
+        // A dead upstream (any other error) still evicts.
+        let key2 = mk_key(8);
+        inner
+            .nat_table
+            .insert(key2, Arc::new(UdpSession::new(
+                Box::new(FailingPacketConn),
+                Arc::from("test"),
+            )));
+        assert!(forward_nat_hit(inner, key2, &[0u8; 50]).await);
+        assert!(
+            !inner.nat_table.contains_key(&key2),
+            "upstream-death errors must still evict"
         );
     }
 

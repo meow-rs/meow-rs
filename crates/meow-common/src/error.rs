@@ -98,6 +98,20 @@ impl MeowError {
         }
     }
 
+    /// True when the error is an io error of exactly `kind`, at any
+    /// [`RelayHopFailed`] depth — the relay NAT path uses it to tell a
+    /// per-packet `InvalidInput` refusal (drop the datagram, keep the
+    /// association) from upstream death (evict).
+    ///
+    /// [`RelayHopFailed`]: MeowError::RelayHopFailed
+    pub fn is_io_kind(&self, kind: io::ErrorKind) -> bool {
+        match self {
+            Self::Io(e) => e.kind() == kind,
+            Self::RelayHopFailed { source, .. } => source.is_io_kind(kind),
+            _ => false,
+        }
+    }
+
     /// Whether an `io::Error` carries a raw errno or an errno-less
     /// `OutOfMemory` allocation failure — a concrete socket failure that
     /// classification must not lose to a later context-only error.
