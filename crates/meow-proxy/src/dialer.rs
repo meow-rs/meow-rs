@@ -459,7 +459,12 @@ impl ProxyDialer {
     }
 }
 
-#[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+#[cfg(any(
+    feature = "kcptun",
+    feature = "hysteria2",
+    feature = "trusttunnel-h3",
+    feature = "masque"
+))]
 mod packet_conn_socket {
     //! `SocketIo` over a front proxy's UDP relay — the `dialer-proxy`
     //! counterpart of `DirectDialer`'s raw `UdpSocket`. `ProxyPacketConn`
@@ -900,7 +905,12 @@ mod packet_conn_socket {
     }
 }
 
-#[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+#[cfg(any(
+    feature = "kcptun",
+    feature = "hysteria2",
+    feature = "trusttunnel-h3",
+    feature = "masque"
+))]
 pub(crate) use packet_conn_socket::PacketConnSocket;
 
 /// Add the front hop of a `dialer-proxy` dial to the current connection's
@@ -3009,7 +3019,12 @@ mod tests {
     /// the write pump (which `write_packet`s the bound remote), poll_recv
     /// surfaces pumped inbound datagrams, and a dead read pump turns recv
     /// into BrokenPipe.
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_bridges_poll_and_async() {
         use futures::future::poll_fn;
@@ -3111,7 +3126,12 @@ mod tests {
     /// suspended the poll here, which for the single-task QUIC drivers
     /// froze the inbound drain along with the send, so the queue could
     /// never empty.
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_drops_on_a_full_outbound_queue() {
         use meow_transport::datagram::SocketIo;
@@ -3162,7 +3182,12 @@ mod tests {
     /// Once the write pump dies — a `write_packet` error ends the
     /// association — `poll_send` reports `BrokenPipe` rather than
     /// queueing into a channel nobody drains.
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_send_reports_broken_pipe_when_the_write_pump_dies() {
         use meow_transport::datagram::SocketIo;
@@ -3212,7 +3237,12 @@ mod tests {
     /// The read pump's side of the same contract: an association flooding
     /// faster than the consumer drains drops the excess — counted like
     /// the outbound side — instead of growing memory unboundedly.
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_read_pump_drops_on_a_full_inbound_queue() {
         /// Answers every read with a fresh datagram — the pump then
@@ -3258,7 +3288,12 @@ mod tests {
     /// front must surface the loss signal to the transport ~8× sooner
     /// than the old symmetric 4096, not bufferbloat into quiche's
     /// RTT/BDP estimate.
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_splits_inbound_and_outbound_depths() {
         use super::packet_conn_socket::{INBOUND_QUEUE, OUTBOUND_QUEUE};
@@ -3296,7 +3331,12 @@ mod tests {
     /// encapsulation, so it reports the conservative front-path cap —
     /// `connect_addr_with_io` clamps quiche's send size to it (the wire
     /// behaviour is pinned in `driver_tests`).
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_reports_the_front_path_mtu_hint() {
         use meow_transport::datagram::SocketIo;
@@ -3330,7 +3370,12 @@ mod tests {
     /// `0.0.0.0:port` — wildcard with a real port. That is *no* usable
     /// hint: the socket must yield `None` so the QUIC driver stamps its
     /// own unspecified `to` instead of a wildcard+port pair.
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_drops_an_unspecified_local_addr_hint() {
         use meow_transport::datagram::SocketIo;
@@ -3412,7 +3457,12 @@ mod tests {
         }
 
         /// Lane counters — only the `PacketConnSocket` tests read them.
-        #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+        #[cfg(any(
+            feature = "kcptun",
+            feature = "hysteria2",
+            feature = "trusttunnel-h3",
+            feature = "masque"
+        ))]
         fn calls(counter: &std::sync::atomic::AtomicU64) -> u64 {
             counter.load(std::sync::atomic::Ordering::Relaxed)
         }
@@ -3501,7 +3551,12 @@ mod tests {
     /// writes inline — nothing enqueued, nothing for the write pump to
     /// do — and `poll_recv` reads inline — no read pump is even spawned
     /// (there is no second task to steal the socket's one waker).
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_poll_capable_conn_bypasses_the_pumps() {
         use meow_transport::datagram::SocketIo;
@@ -3568,7 +3623,12 @@ mod tests {
     /// `Poll::Pending` on the fast send — the kernel socket not ready —
     /// falls back to the queue, and the write pump carries the datagram
     /// out through `write_packet` like any queued send.
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_pending_send_falls_back_to_the_queue() {
         use meow_transport::datagram::SocketIo;
@@ -3617,7 +3677,12 @@ mod tests {
     /// or mid-`write_packet` — a later send MUST NOT take the inline
     /// lane even though the conn would answer Ready. It enqueues, and
     /// the pump emits both in order.
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_a_queued_send_keeps_later_sends_in_order() {
         use meow_transport::datagram::SocketIo;
@@ -3692,7 +3757,12 @@ mod tests {
     /// A terminal fast-path write error kills the association like the
     /// write pump dying on `write_packet`: every later send reports
     /// BrokenPipe and the conn is not polled again.
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_fast_send_error_is_terminal() {
         use meow_transport::datagram::SocketIo;
@@ -3729,7 +3799,12 @@ mod tests {
     /// Same terminal contract on the read side: a fast-path read error
     /// stands in for the read pump's exit — the next `poll_recv`
     /// reports BrokenPipe, permanently.
-    #[cfg(any(feature = "kcptun", feature = "hysteria2", feature = "trusttunnel-h3"))]
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn packet_conn_socket_fast_recv_error_is_terminal() {
         use meow_transport::datagram::SocketIo;
