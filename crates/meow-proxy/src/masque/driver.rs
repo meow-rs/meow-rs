@@ -1074,6 +1074,17 @@ impl MasqueDriver {
             }),
         };
         let (mut config, pin_failure) = build_quiche_config(&input.identity, &input.pin)?;
+        // §6: a chained transport's `mtu_hint` caps the outer QUIC
+        // datagram — the front's per-packet encapsulation sits on top,
+        // and a fragmenting wire datagram drops as a whole. The freeze
+        // arithmetic then sees the clamped `dgram_max_writable_len`,
+        // so the hint enters the inner-MTU decision through the same
+        // path budget rather than as a separate rule.
+        if let MasqueSocket::Io { io } = &input.socket {
+            if let Some(mtu) = io.mtu_hint() {
+                config.set_max_send_udp_payload_size(mtu);
+            }
+        }
         if let Some(cc) = input.congestion_control {
             config
                 .set_cc_algorithm_name(cc)
