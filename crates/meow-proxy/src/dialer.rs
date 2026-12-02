@@ -495,6 +495,7 @@ mod packet_conn_socket {
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
 
+    use super::UdpTarget;
     use meow_common::PollPacketConn;
     use meow_transport::datagram::SocketIo;
     use tokio::io::ReadBuf;
@@ -555,6 +556,10 @@ mod packet_conn_socket {
         /// The bound remote `write_packet` gets on the pumped path —
         /// the fast path's `poll_write_packet` target too.
         remote: SocketAddr,
+        /// MASQUE-only source check ([`UdpTarget::src_matches`]
+        /// semantics): `None` keeps the WG injection's unfiltered
+        /// behavior.
+        src_filter: Option<UdpTarget>,
         /// Datagrams the queue+write pump still own — incremented before
         /// each enqueue becomes dequeueable, decremented by the pump only
         /// after its `write_packet` resolves — so "queued" and "in-flight
@@ -627,6 +632,25 @@ mod packet_conn_socket {
             Self::with_queue(conn, remote, INBOUND_QUEUE, OUTBOUND_QUEUE)
         }
 
+        /// `new` plus the MASQUE-contract source check: datagrams whose
+        /// source fails [`UdpTarget::src_matches`] never reach the QUIC
+        /// endpoint — a shared front association cannot inject foreign
+        /// packets into the tunnel path. Opt-in because the WG injection
+        /// keeps its historical unfiltered behavior.
+        pub fn new_source_filtered(
+            conn: Arc<dyn meow_common::ProxyPacketConn>,
+            remote: SocketAddr,
+            target: UdpTarget,
+        ) -> Self {
+            Self::with_queue_filtered(
+                conn,
+                remote,
+                INBOUND_QUEUE,
+                OUTBOUND_QUEUE,
+                Some(target),
+            )
+        }
+
         /// `new` with explicit queue depths — tests shrink the channels
         /// to reach the drop path deterministically.
         pub(super) fn with_queue(
@@ -634,6 +658,16 @@ mod packet_conn_socket {
             remote: SocketAddr,
             inbound_queue: usize,
             outbound_queue: usize,
+        ) -> Self {
+            Self::with_queue_filtered(conn, remote, inbound_queue, outbound_queue, None)
+        }
+
+        fn with_queue_filtered(
+            conn: Arc<dyn meow_common::ProxyPacketConn>,
+            remote: SocketAddr,
+            inbound_queue: usize,
+            outbound_queue: usize,
+            src_filter: Option<UdpTarget>,
         ) -> Self {
             let local_addr = conn
                 .local_addr()
@@ -657,11 +691,20 @@ mod packet_conn_socket {
                 let (in_tx, inbound) = mpsc::channel(inbound_queue);
                 let reader = Arc::clone(&conn);
                 let read_dropped = Arc::clone(&dropped_rx);
+                let pump_filter = src_filter.clone();
                 let read_task = tokio::spawn(async move {
                     let mut buf = vec![0u8; 65536];
                     // try_send drops on a full queue: the transport retransmits,
                     // same as a full kernel socket buffer upstream.
-                    while let Ok((n, _src)) = reader.read_packet(&mut buf).await {
+                    while let Ok((n, src)) = reader.read_packet(&mut buf).await {
+                        // MASQUE-contract source check: a foreign
+                        // datagram is dropped here, never occupying an
+                        // inbound queue slot.
+                        if let Some(filter) = &pump_filter {
+                            if !filter.src_matches(src) {
+                                continue;
+                            }
+                        }
                         match in_tx.try_send(buf[..n].to_vec()) {
                             Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -694,6 +737,7 @@ mod packet_conn_socket {
                 outbound,
                 fast,
                 remote,
+                src_filter,
                 pending_outbound,
                 send_dead: AtomicBool::new(false),
                 recv_dead: AtomicBool::new(false),
@@ -852,19 +896,37 @@ mod packet_conn_socket {
                 }
                 // Datagram semantics: an oversized packet truncates —
                 // the queued path's `min(remaining)` cut, kept.
-                return match fast.poll_read_packet(cx, buf.initialize_unfilled()) {
-                    Poll::Ready(Ok((n, _src))) => {
-                        let n = n.min(buf.remaining());
-                        buf.advance(n);
-                        Poll::Ready(Ok(()))
+                // Foreign-packet filtering counts as receive work:
+                // each drop consumes one iteration of a hard per-call
+                // cap, so a foreign flood can neither reach the QUIC
+                // endpoint nor spin the driver's round unbounded — the
+                // cap consumed, the round moves on and later polls
+                // resume where the kernel queue continues.
+                let mut foreign_budget = 8u32;
+                loop {
+                    match fast.poll_read_packet(cx, buf.initialize_unfilled()) {
+                        Poll::Ready(Ok((n, src))) => {
+                            if let Some(filter) = &self.src_filter {
+                                if !filter.src_matches(src) {
+                                    foreign_budget -= 1;
+                                    if foreign_budget == 0 {
+                                        return Poll::Pending;
+                                    }
+                                    continue;
+                                }
+                            }
+                            let n = n.min(buf.remaining());
+                            buf.advance(n);
+                            return Poll::Ready(Ok(()));
+                        }
+                        Poll::Ready(Err(e)) => {
+                            self.recv_dead.store(true, Ordering::Relaxed);
+                            let _ = fast.close();
+                            return Poll::Ready(Err(e.into_io_error("udp endpoint recv")));
+                        }
+                        Poll::Pending => return Poll::Pending,
                     }
-                    Poll::Ready(Err(e)) => {
-                        self.recv_dead.store(true, Ordering::Relaxed);
-                        let _ = fast.close();
-                        Poll::Ready(Err(e.into_io_error("udp endpoint recv")))
-                    }
-                    Poll::Pending => Poll::Pending,
-                };
+                }
             }
             match self
                 .inbound
@@ -2249,6 +2311,83 @@ mod tests {
         let m = inner_dial_metadata("[foo]", 443, false);
         assert_eq!(m.dst_ip, None);
         assert_eq!(&*m.host, "[foo]");
+    }
+
+    /// MASQUE-contract source check: datagrams from a foreign source
+    /// never surface through a filtered socket — neither the async
+    /// pump path — while the matching peer's datagrams pass.
+    #[tokio::test]
+    async fn source_filtered_socket_drops_foreign_datagrams() {
+        use super::packet_conn_socket::PacketConnSocket;
+        use meow_transport::datagram::SocketIo as _;
+        use std::future::poll_fn;
+        use tokio::io::ReadBuf;
+
+        struct MixedConn {
+            remote: SocketAddr,
+            read_rx: tokio::sync::Mutex<
+                tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>,
+            >,
+        }
+
+        #[async_trait]
+        impl ProxyPacketConn for MixedConn {
+            async fn read_packet(&self, buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+                match self.read_rx.lock().await.recv().await {
+                    Some((pkt, src)) => {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        Ok((n, src))
+                    }
+                    None => Err(MeowError::Proxy("closed".into())),
+                }
+            }
+            async fn write_packet(&self, data: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+                Ok(data.len())
+            }
+            fn local_addr(&self) -> MeowResult<SocketAddr> {
+                Ok(self.remote)
+            }
+            fn close(&self) -> MeowResult<()> {
+                Ok(())
+            }
+        }
+
+        let remote: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        let foreign: SocketAddr = "198.51.100.9:443".parse().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let conn: Arc<dyn ProxyPacketConn> = Arc::new(MixedConn {
+            remote,
+            read_rx: tokio::sync::Mutex::new(rx),
+        });
+        let target = UdpTarget::Addr(remote);
+        let mut sock = PacketConnSocket::new_source_filtered(conn, remote, target);
+
+        // Foreign first, legitimate behind it: only the legitimate one
+        // may surface — the foreign datagram is dropped inside the pump
+        // and never occupies a queue slot.
+        tx.send((b"evil".to_vec(), foreign)).unwrap();
+        tx.send((b"good".to_vec(), remote)).unwrap();
+        let mut raw = [0u8; 64];
+        let mut rb = ReadBuf::new(&mut raw);
+        poll_fn(|cx| sock.poll_recv(cx, &mut rb))
+            .await
+            .expect("poll_recv");
+        assert_eq!(
+            rb.filled(),
+            b"good",
+            "the foreign datagram must be filtered out before the endpoint"
+        );
+        // A v4-mapped alias of the peer passes the canonical match.
+        tx.send((b"good2".to_vec(), foreign)).unwrap();
+        tx.send((b"alias".to_vec(), "[::ffff:203.0.113.7]:443".parse().unwrap()))
+            .unwrap();
+        let mut raw2 = [0u8; 64];
+        let mut rb2 = ReadBuf::new(&mut raw2);
+        poll_fn(|cx| sock.poll_recv(cx, &mut rb2))
+            .await
+            .expect("poll_recv");
+        assert_eq!(rb2.filled(), b"alias");
     }
 
     /// `src_matches`: literal targets compare canonically (IPv4-mapped

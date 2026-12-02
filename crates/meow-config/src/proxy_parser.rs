@@ -752,6 +752,17 @@ pub(crate) fn placeholder_adapter_type(
         Some(AdapterType::TrustTunnel)
     } else if node_needs_missing_plugin(config) {
         Some(AdapterType::Shadowsocks)
+    } else if config
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("masque"))
+    {
+        // Same failure class as trusttunnel: a dropped masque node
+        // silently reroutes its group's traffic to a sibling or
+        // DIRECT — the privacy-carrying transport must fail closed.
+        // Available with the feature off: the classifier reads the raw
+        // node and needs no error identity across the String boundary.
+        Some(AdapterType::Masque)
     } else {
         None
     }
@@ -912,6 +923,35 @@ fn parse_masque(
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     let tag = format!("masque[{name}]");
+    // Spec §2: an explicit `null` on a protocol-specific field is an
+    // error, never the same as omitting the field — a migrated config
+    // that writes `ip: null` is malformed input, not a family choice.
+    // Generic mihomo scalars (`udp`, `tfo`, `mptcp`) stay lenient.
+    for field in [
+        "private-key",
+        "public-key",
+        "ip",
+        "ipv6",
+        "sni",
+        "network",
+        "mtu",
+        "handshake-timeout",
+        "congestion-controller",
+        "bbr-profile",
+        "remote-dns-resolve",
+        "dns",
+        "uri",
+        "skip-cert-verify",
+        "name-cert-verify",
+        "cwnd",
+        "ip-stack",
+    ] {
+        if matches!(config.get(field), Some(serde_json::Value::Null)) {
+            return Err(format!(
+                "{tag}: '{field}' must not be null — omit the field or give it a value"
+            ));
+        }
+    }
     let required_str = |field: &str| -> std::result::Result<&str, String> {
         config
             .get(field)
@@ -988,6 +1028,11 @@ fn parse_masque(
         let Some(raw) = opt_str(field)? else {
             return Ok(None);
         };
+        // Spec §2 compatibility input: an empty string marks the family
+        // absent — migrated single-stack nodes carry it verbatim.
+        if raw.is_empty() {
+            return Ok(None);
+        }
         if let Ok(addr) = raw.parse::<IpAddr>() {
             return Ok(Some(addr));
         }
@@ -6162,6 +6207,47 @@ mod tests {
         assert!(err.contains("ip") && err.contains("ipv6"), "{err}");
     }
 
+    /// Spec §2: an empty `ip`/`ipv6` string is a compatible input —
+    /// the family is simply absent, so a migrated single-stack node
+    /// parses. Both empty still means no family, which must fail.
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_empty_tunnel_addr_strings_mean_family_absent() {
+        // v4-only via empty ipv6
+        let node = masque_node("ipv6: ''\n");
+        parse_masque("m", &node).expect("empty ipv6 means no v6 family");
+        // v6-only via empty ip
+        let yaml = format!(
+            "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: {MASQUE_SEC1}\n\
+             public-key: {MASQUE_SPKI}\nip: ''\nipv6: 2606:4700:110::1/128\nmtu: 1280\n"
+        );
+        let node = proxy_config(&yaml);
+        parse_masque("m", &node).expect("empty ip means no v4 family");
+        // both empty — no family at all
+        let yaml = format!(
+            "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: {MASQUE_SEC1}\n\
+             public-key: {MASQUE_SPKI}\nip: ''\nipv6: ''\n"
+        );
+        let node = proxy_config(&yaml);
+        assert!(parse_masque("m", &node).is_err(), "both empty = no family");
+    }
+
+    /// Spec §2: an explicit `null` on a protocol-specific field is an
+    /// error, never the same as omitting the field.
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_explicit_null_protocol_fields_are_errors() {
+        for field in ["ip", "ipv6", "mtu", "sni", "private-key", "public-key"] {
+            let mut node = masque_node("");
+            node.insert(field.into(), serde_json::Value::Null);
+            let err = parse_masque("m", &node);
+            assert!(
+                err.is_err(),
+                "explicit null '{field}' must be an error, not omission"
+            );
+        }
+    }
+
     #[cfg(feature = "masque")]
     #[test]
     fn masque_rejects_non_unicast_tunnel_addr() {
@@ -9603,6 +9689,28 @@ tls: true
                 }
             }
         }
+    }
+
+    /// Spec §2/provider contract: a provider-carried `type: masque`
+    /// node that fails parsing must keep a dead placeholder typed
+    /// `Masque` — dropping it would silently reroute its group's
+    /// traffic to a sibling or DIRECT, the trusttunnel failure class.
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_provider_failure_classifies_for_placeholder() {
+        let cfg = proxy_config(&format!(
+            "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: bad\npublic-key: bad\n\
+             ip: 172.16.0.2\n"
+        ));
+        assert!(
+            parse_masque("m", &cfg).is_err(),
+            "the node must actually fail parsing for the classification to matter"
+        );
+        assert_eq!(
+            placeholder_adapter_type(&cfg),
+            Some(meow_common::AdapterType::Masque),
+            "a failed masque node must classify as a masque placeholder"
+        );
     }
 
     /// `obfs-local` is the SIP003 *binary* name, not a built-in spelling —

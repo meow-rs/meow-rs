@@ -210,13 +210,28 @@ impl MasqueAdapter {
             ip_version: meow_common::IpVersion::Dual,
             ..meow_common::dialer_opts()
         };
-        meow_common::dialer_opts_scope(unfiltered, self.resolve_checked(host, metadata.dst_port))
-            .await?
+        let resolved = meow_common::dialer_opts_scope(
+            unfiltered,
+            self.resolve_checked(host, metadata.dst_port),
+        )
+        .await?;
+        // Spec §7: answers are selected against the node's effective
+        // inner families, not taken head-first — a v4-only node facing
+        // `AAAA, A` answers must reach the `A`, not reject a reachable
+        // target because the first answer was the wrong family. Within
+        // the usable families the resolver's own order is preserved.
+        resolved
             .into_iter()
-            .next()
+            .find(|addr| {
+                if addr.ip().is_ipv4() {
+                    self.config.src_v4.is_some()
+                } else {
+                    self.config.src_v6.is_some()
+                }
+            })
             .ok_or_else(|| {
                 MeowError::Dns(format!(
-                    "masque {}: {host} resolved to no addresses",
+                    "masque {}: {host} resolved to no address in the configured families",
                     self.config.name
                 ))
             })
@@ -273,22 +288,18 @@ impl MasqueAdapter {
         // `internal` stays false — the WG adapter's lazy-front
         // accounting rule: this association is the only dial signal a
         // lazy front sees for the tunnel's whole lifetime.
-        let (conn, endpoint_addr) = match dialer.dial_udp_conn(target.clone(), false).await {
+        let (conn, endpoint_addr, filter_target) = match dialer.dial_udp_conn(target.clone(), false).await {
             Ok(conn) => {
-                let endpoint_addr = match &target {
-                    UdpTarget::Addr(addr) => *addr,
-                    UdpTarget::Name { .. } => match self
-                        .resolve_checked(&self.config.server, self.config.port)
-                        .await
-                    {
-                        Ok(addrs) => match addrs.into_iter().next() {
-                            Some(addr) => addr,
-                            None => target.write_dst(),
-                        },
-                        Err(_) => target.write_dst(),
-                    },
-                };
-                (conn, endpoint_addr)
+                // A Name-bound success must not trigger a redundant
+                // local DNS lookup (spec §8): the front resolved the
+                // name on its own path and the conn ignores the write
+                // addr, so the unspecified-port placeholder is the
+                // correct write destination. The source check carries
+                // the target's own `src_matches` semantics instead —
+                // full canonical match for a literal, port-level for a
+                // name.
+                let endpoint_addr = target.write_dst();
+                (conn, endpoint_addr, target.clone())
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::Unsupported
@@ -309,7 +320,10 @@ impl MasqueAdapter {
                     }
                 }
                 match bound {
-                    Some(v) => v,
+                    // The fallback dialed a literal — the filter takes
+                    // the stricter full canonical match of what was
+                    // actually dialed, not the name's port semantics.
+                    Some((conn, addr)) => (conn, addr, UdpTarget::Addr(addr)),
                     None => {
                         return Err(match last_err {
                             Some(e) => MeowError::Io(e),
@@ -323,7 +337,7 @@ impl MasqueAdapter {
             }
             Err(e) => return Err(MeowError::Io(e)),
         };
-        let socket = PacketConnSocket::new(conn, endpoint_addr);
+        let socket = PacketConnSocket::new_source_filtered(conn, endpoint_addr, filter_target);
         Ok((
             MasqueSocket::Io {
                 io: Box::new(socket),
@@ -812,5 +826,72 @@ impl Drop for MasqueAdapter {
     fn drop(&mut self) {
         // The final drop reuses the reset termination path (spec §4).
         self.reset_sessions();
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// Answers in `AAAA, A` resolver order regardless of query.
+    struct V6FirstResolver;
+
+    #[async_trait::async_trait]
+    impl HostResolver for V6FirstResolver {
+        async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+            Ok(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        }
+        async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+            Ok(vec![
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            ])
+        }
+    }
+
+    fn v4_only_config() -> MasqueConfig {
+        MasqueConfig {
+            name: "t".into(),
+            server: "127.0.0.1".into(),
+            port: 443,
+            sni: "consumer-masque.cloudflareclient.com".into(),
+            identity: super::super::keys::ClientIdentity::parse_base64(
+                "MHcCAQEEIJCrtswrYZwmb8p21CcYA0rvN/udndmQtFJZPKNTbEGDoAoGCCqGSM49AwEHoUQDQgAE+D4id65dWu1FAYkhNCsuxGJxjMqQ9SGjxi1TAiyotUpW03Jrm/J4Z3j7r6kx+BOyOXZG1yQNzVm8ssSSUCobBg==",
+            )
+            .unwrap(),
+            pin: super::super::keys::ServerPin::parse_base64(
+                "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+D4id65dWu1FAYkhNCsuxGJxjMqQ9SGjxi1TAiyotUpW03Jrm/J4Z3j7r6kx+BOyOXZG1yQNzVm8ssSSUCobBg==",
+            )
+            .unwrap(),
+            src_v4: Some(Ipv4Addr::new(172, 16, 0, 2)),
+            src_v6: None,
+            mtu: 1280,
+            udp: true,
+            handshake_timeout: Duration::from_secs(4),
+            congestion_control: None,
+        }
+    }
+
+    /// Spec §7: a v4-only node resolving a dual answer in `AAAA, A`
+    /// order must select the `A` — the old head-first logic rejected
+    /// the reachable target as a family mismatch.
+    #[tokio::test]
+    async fn dns_selection_filters_to_configured_families() {
+        let adapter =
+            MasqueAdapter::new(v4_only_config()).with_resolver(Arc::new(V6FirstResolver));
+        let meta = Metadata {
+            network: Network::Tcp,
+            host: "dual.example".into(),
+            dst_ip: None,
+            dst_port: 443,
+            ..Default::default()
+        };
+        let addr = adapter
+            .resolve_destination(&meta)
+            .await
+            .expect("the A answer is reachable for a v4-only node");
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
     }
 }
