@@ -6484,6 +6484,63 @@ rules:
         }
     }
 
+    /// The default WS Host is derived from `sni` (or `server` when no SNI is
+    /// set) and interpolated into the upgrade URI as the authority. A value
+    /// carrying a path, query, fragment, userinfo, or whitespace would
+    /// rewrite the request target (`sni: front.example/path` produces
+    /// `GET /path/ws` with `Host: front.example/path`), so the derived value
+    /// must pass the same authority validation as an explicit `headers.Host`.
+    #[tokio::test]
+    async fn invalid_derived_ws_host_authorities_are_invalid_configuration() {
+        fn derived_document(server: &str, sni_line: &str) -> String {
+            format!(
+                "proxies:\n  - name: trojan-ws\n    type: trojan\n    server: {server}\n    port: 443\n    password: {PASSWORD}\n{sni_line}    network: ws\n    ws-opts:\n      path: /ws\nrules:\n  - MATCH,trojan-ws\n"
+            )
+        }
+
+        for (server, sni, needle) in [
+            // Path/query/fragment/userinfo/whitespace in the SNI-derived Host.
+            ("edge.example.org", "front.example/path", "sni"),
+            ("edge.example.org", "front.example?x=1", "sni"),
+            ("edge.example.org", "front.example#frag", "sni"),
+            ("edge.example.org", "user@front.example", "sni"),
+            ("edge.example.org", "front example.org", "sni"),
+            ("edge.example.org", "front.example:abc", "sni"),
+            // No SNI: the hostile value arrives through `server` instead.
+            ("edge.example/path", "", "server"),
+            ("edge.example?x=1", "", "server"),
+        ] {
+            let sni_line = if sni.is_empty() {
+                String::new()
+            } else {
+                format!("    sni: '{sni}'\n")
+            };
+            let yaml = derived_document(server, &sni_line);
+            assert_invalid(&yaml, &["trojan-ws", needle]).await;
+        }
+    }
+
+    /// Positive controls for the derived Host: a bracketed IPv6 `server`
+    /// and a plain SNI hostname must keep loading as live Trojan nodes.
+    #[tokio::test]
+    async fn valid_derived_ws_host_authorities_load() {
+        for (server, sni_line) in [
+            ("edge.example.org", ""),
+            ("edge.example.org", "    sni: sni.example.org\n"),
+            ("edge.example.org", "    sni: 'cdn.example.org:8443'\n"),
+            ("2001:db8::10", ""),
+            ("'[2001:db8::10]'", ""),
+        ] {
+            let yaml = format!(
+                "proxies:\n  - name: trojan-ws\n    type: trojan\n    server: {server}\n    port: 443\n    password: {PASSWORD}\n{sni_line}    network: ws\n    ws-opts:\n      path: /ws\nrules:\n  - MATCH,trojan-ws\n"
+            );
+            let config = load_config_from_str(&yaml)
+                .await
+                .unwrap_or_else(|e| panic!("valid derived Host must load: {server}: {e}"));
+            assert_live(&config, "trojan-ws");
+        }
+    }
+
     #[tokio::test]
     async fn invalid_max_early_data_types_are_invalid_configuration() {
         for line in [

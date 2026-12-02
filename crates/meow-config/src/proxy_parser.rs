@@ -3568,12 +3568,6 @@ fn parse_trojan_ws_options(
                 );
             }
             if lower == "host" {
-                if !valid_http_authority(value) {
-                    return trojan_ws_invalid(
-                        "ws-opts.headers.Host",
-                        "must be a valid non-empty HTTP authority",
-                    );
-                }
                 host_header = Some(value.clone());
             } else {
                 if reserved_ws_header(&lower) {
@@ -3647,8 +3641,26 @@ fn parse_trojan_ws_options(
         }
     }
 
+    // Authority-check the *final* Host exactly once, no matter where it
+    // came from: an explicit `headers.Host` is user-controlled, but the
+    // derived fallback is just as attacker-influenceable — a subscription
+    // `sni: front.example/path` would otherwise interpolate into the
+    // upgrade URI as `ws://front.example/path/ws`, rewriting the request
+    // target and emitting an invalid `Host` header.
     let default_host_source = if sni.is_empty() { server } else { sni };
-    let host_header = host_header.unwrap_or_else(|| bracketed_host_if_ipv6(default_host_source));
+    let (host_header, host_field) = match host_header {
+        Some(host) => (host, "ws-opts.headers.Host"),
+        None => (
+            bracketed_host_if_ipv6(default_host_source),
+            if sni.is_empty() { "server" } else { "sni" },
+        ),
+    };
+    if !valid_http_authority(&host_header) {
+        return trojan_ws_invalid(
+            host_field,
+            "is not a valid non-empty HTTP authority for the WebSocket Host header",
+        );
+    }
     Ok(meow_transport::ws::WsConfig {
         path,
         host_header: Some(host_header),
