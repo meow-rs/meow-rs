@@ -121,6 +121,11 @@ pub struct MasqueAdapter {
     session_gen: std::sync::atomic::AtomicU64,
     /// The per-generation typed failure cache.
     failure: Mutex<Option<CachedFailure>>,
+    /// §6 shrink memory: the inner-payload ceiling a collapsing path
+    /// budget established — the next session clamps its configured MTU
+    /// to it instead of re-blackholing. Path truth, not failure policy:
+    /// deliberately survives reset and generation turnover.
+    mtu_hint: Mutex<Option<usize>>,
     health: ProxyHealth,
 }
 
@@ -150,6 +155,7 @@ impl MasqueAdapter {
             spawn_lock: tokio::sync::Mutex::new(()),
             session_gen: std::sync::atomic::AtomicU64::new(0),
             failure: Mutex::new(None),
+            mtu_hint: Mutex::new(None),
             health: ProxyHealth::new(),
         }
     }
@@ -354,6 +360,19 @@ impl MasqueAdapter {
     /// for deterministic rejections. A stale generation records
     /// nothing: its verdict must never overwrite the successor's state.
     fn note_dead_session(&self, handle: &SessionHandle) {
+        // §6 shrink memory is harvested before the generation check —
+        // it is path truth about this endpoint/transport, not failure
+        // policy, so reset and turnover must not erase it. The clamp
+        // only ever tightens: a smaller later observation wins.
+        if let Some(hint) = handle.verdict.shrink_hint() {
+            let mut guard = self
+                .mtu_hint
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none_or(|cur| hint < cur) {
+                *guard = Some(hint);
+            }
+        }
         let gen = self.session_gen.load(std::sync::atomic::Ordering::Relaxed);
         if handle.gen != gen {
             return;
@@ -641,7 +660,11 @@ impl MasqueAdapter {
                 peer,
                 src_v4: self.config.src_v4,
                 src_v6: self.config.src_v6,
-                inner_mtu: self.config.mtu,
+                inner_mtu: self
+                    .mtu_hint
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .map_or(self.config.mtu, |hint| self.config.mtu.min(hint)),
                 handshake_timeout: budget.min(remaining),
                 tcp_socket_buf: TCP_SOCKET_BUF,
                 congestion_control: self.config.congestion_control,
