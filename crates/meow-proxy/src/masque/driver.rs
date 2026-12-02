@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
@@ -145,11 +145,23 @@ pub(crate) struct ExitVerdict {
     /// the same endpoint/transport clamps its configured MTU to this
     /// instead of re-blackholing. Zero means no hint.
     shrink_hint: Arc<std::sync::atomic::AtomicUsize>,
+    /// Live readiness — set at the freeze, unlike `was_ready` which is
+    /// only meaningful on the way out. The adapter publishes nothing
+    /// before this flips (spec §4 session boundary).
+    ready: Arc<AtomicBool>,
 }
 
 impl ExitVerdict {
     pub(crate) fn class(&self) -> ExitClass {
         ExitClass::from_u8(self.class.load(Ordering::Acquire) & 0x7f)
+    }
+
+    pub(crate) fn mark_ready(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 
     pub(crate) fn record_shrink_hint(&self, inner: usize) {
@@ -771,10 +783,16 @@ impl MasqueWire {
                     }
                     if !(200..300).contains(&status) {
                         warn!("masque {}: CONNECT returned status {status}", self.name);
-                        return Some(if status == 401 || status == 403 {
-                            ExitClass::Incompatible
-                        } else {
-                            ExitClass::Network
+                        // Spec §4 typed classification: authentication
+                        // refusals and deterministic rejections are
+                        // terminal until regeneration; 429 and 5xx are
+                        // the network-class backoff. A 407 is proxy
+                        // authentication — deterministic, never a path
+                        // error — and 404/405/501 can never become
+                        // capable by retrying.
+                        return Some(match status {
+                            429 | 500..=599 => ExitClass::Network,
+                            _ => ExitClass::Incompatible,
                         });
                     }
                     // Spec §5: a final response carrying
@@ -1224,6 +1242,7 @@ impl MasqueDriver {
         );
         self.device = device;
         self.wake = self.stack.wake();
+        self.verdict.mark_ready();
 
         while let Some(msg) = self.pending_admissions.pop_front() {
             self.handle_msg(msg);

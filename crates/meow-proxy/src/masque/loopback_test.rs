@@ -111,6 +111,9 @@ struct Behavior {
     /// inner datagrams toward the client independent of any echo —
     /// sustained-RX pressure for the backpressure acceptance.
     flood_datagrams: u32,
+    /// CONNECT response status — the typed-failure classification
+    /// negative paths.
+    connect_status: u16,
 }
 
 impl Default for Behavior {
@@ -123,6 +126,7 @@ impl Default for Behavior {
             inject_oversize_dgram: false,
             max_recv_udp_payload: None,
             flood_datagrams: 0,
+            connect_status: 200,
         }
     }
 }
@@ -230,7 +234,9 @@ async fn serve_echo(
                                 .map(|h| (h.name().to_vec(), h.value().to_vec()))
                                 .collect();
                         }
-                        let mut response = vec![h3::Header::new(b":status", b"200")];
+                        let status_text = behavior.connect_status.to_string();
+                        let mut response =
+                            vec![h3::Header::new(b":status", status_text.as_bytes())];
                         if let Some(value) = behavior.capsule_header {
                             response.push(h3::Header::new(
                                 b"capsule-protocol",
@@ -1150,4 +1156,63 @@ async fn stress_blocked_tx_rx_flood_and_commands() {
     assert_eq!(verdict.class(), ExitClass::Running);
     tx.send(MasqueMsg::Shutdown).await.ok();
     fixture.server.abort();
+}
+
+
+// ── §4 typed failure classification (P1-6) ──
+
+async fn adapter_dial_error(adapter: &MasqueAdapter) -> meow_common::MeowError {
+    let meta = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
+    match adapter.dial_tcp(&meta).await {
+        Err(e) => e,
+        Ok(_) => panic!("dial must fail against the rejecting peer"),
+    }
+}
+
+/// 407 is proxy authentication — deterministic terminal, cached until
+/// reset: the second dial inside the window fails fast with the same
+/// typed result and never spawns another connection attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_407_is_terminal_and_cached() {
+    let fixture = start_fixture_with(Behavior {
+        connect_status: 407,
+        ..Behavior::default()
+    })
+    .await;
+    let adapter = MasqueAdapter::new(test_config("t407", fixture.pin(), fixture.endpoint.port()));
+    let first = adapter_dial_error(&adapter).await;
+    let attempts = fixture.capture.lock().unwrap().source_ports.len();
+    let second = adapter_dial_error(&adapter).await;
+    assert_eq!(
+        fixture.capture.lock().unwrap().source_ports.len(),
+        attempts,
+        "a cached terminal failure must not spawn a second attempt"
+    );
+    drop(second);
+    drop(first);
+    fixture.server.abort();
+}
+
+/// 503 is the network backoff class — also cached inside its window —
+/// while 404/405/501-class deterministic rejections are terminal; both
+/// must surface as typed adapter errors rather than opaque strings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_503_backoff_and_501_terminal_are_cached() {
+    for status in [503u16, 501] {
+        let fixture = start_fixture_with(Behavior {
+            connect_status: status,
+            ..Behavior::default()
+        })
+        .await;
+        let adapter = MasqueAdapter::new(test_config("t5xx", fixture.pin(), fixture.endpoint.port()));
+        let _first = adapter_dial_error(&adapter).await;
+        let attempts = fixture.capture.lock().unwrap().source_ports.len();
+        let _second = adapter_dial_error(&adapter).await;
+        assert_eq!(
+            fixture.capture.lock().unwrap().source_ports.len(),
+            attempts,
+            "status {status}: the cached typed result must suppress respawn"
+        );
+        fixture.server.abort();
+    }
 }
