@@ -28,6 +28,18 @@ impl fmt::Debug for ClientIdentity {
     }
 }
 
+// boring's PKey/X509 clones are refcounted object shares — no key
+// material is copied or re-encoded. The adapter needs one identity per
+// spawned session generation.
+impl Clone for ClientIdentity {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            certificate: self.certificate.clone(),
+        }
+    }
+}
+
 impl ClientIdentity {
     pub(crate) fn parse_base64(private_key: &str) -> Result<Self, KeyParseError> {
         let der = decode_key_base64(private_key)?;

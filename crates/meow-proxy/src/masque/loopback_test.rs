@@ -81,6 +81,9 @@ struct Capture {
     body: Vec<u8>,
     rx_datagrams: u64,
     tx_datagrams: u64,
+    /// Distinct client source ports seen — every driver spawn binds a
+    /// fresh socket, so this counts connection attempts.
+    source_ports: std::collections::HashSet<SocketAddr>,
 }
 
 /// The echo-end mock: terminates QUIC+H3 exactly like the gate-1 mock,
@@ -134,6 +137,7 @@ async fn serve_echo(
         tokio::select! {
             result = socket.recv_from(&mut incoming) => {
                 let Ok((n, from)) = result else { continue };
+                capture.lock().unwrap().source_ports.insert(from);
                 if conn.is_none() {
                     let Ok(header) =
                         quiche::Header::from_slice(&mut incoming[..n], quiche::MAX_CONN_ID_LEN)
@@ -456,5 +460,140 @@ async fn wrong_pin_classifies_pin_mismatch() {
         "wrong pin must classify PinMismatch, got {:?}",
         verdict.class()
     );
+    fixture.server.abort();
+}
+
+// ── adapter-level behavior (spec §4) ────────────────────────────────
+
+use super::adapter::MasqueAdapter;
+use super::config::MasqueConfig;
+use meow_common::{Metadata, Network, ProxyAdapter as _};
+
+fn test_config(name: &str, pin: ServerPin, server_port: u16) -> MasqueConfig {
+    MasqueConfig {
+        name: name.into(),
+        server: "127.0.0.1".into(),
+        port: server_port,
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: identity(),
+        pin,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        mtu: 1280,
+        udp: true,
+        handshake_timeout: Duration::from_secs(4),
+    }
+}
+
+fn tcp_metadata(addr: SocketAddr) -> Metadata {
+    Metadata {
+        network: Network::Tcp,
+        host: addr.ip().to_string().into(),
+        dst_port: addr.port(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adapter_pin_failure_caches_terminal_until_reset() {
+    let fixture = start_fixture().await;
+    let port = fixture.endpoint.port();
+    let wrong = pin_of(&identity());
+    let adapter = MasqueAdapter::new(test_config("pin-cache", wrong, port));
+    let target = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
+
+    // The first dial drives a real connection attempt that the pin
+    // check rejects deterministically.
+    let first = adapter.dial_tcp(&target).await;
+    assert!(first.is_err(), "wrong pin must fail the dial");
+
+    // The second dial must hit the terminal cache: fast, same failure,
+    // and no new connection attempt at the server.
+    let attempts_before = fixture.capture.lock().unwrap().source_ports.len();
+    let start = std::time::Instant::now();
+    let second = adapter.dial_tcp(&target).await;
+    let elapsed = start.elapsed();
+    assert!(second.is_err());
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "cached terminal failure must answer immediately, took {elapsed:?}"
+    );
+    let attempts_after = fixture.capture.lock().unwrap().source_ports.len();
+    assert_eq!(
+        attempts_before, attempts_after,
+        "a terminal-cached dial must not open a new connection"
+    );
+    fixture.server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adapter_family_precheck_never_spawns() {
+    let fixture = start_fixture().await;
+    let port = fixture.endpoint.port();
+    let adapter = MasqueAdapter::new(test_config("family-check", fixture.pin(), port));
+
+    // v4-only tunnel config; a v6 target is a capability error before
+    // any endpoint work — the server must see nothing at all.
+    let v6 = tcp_metadata(SocketAddr::new(
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ECHO_PORT,
+    ));
+    let result = adapter.dial_tcp(&v6).await;
+    let err = result
+        .err()
+        .expect("v6 target on a v4-only tunnel must fail");
+    assert!(
+        matches!(err, meow_common::MeowError::NotSupported(_)),
+        "family mismatch is a capability error, got {err:?}"
+    );
+    assert!(
+        fixture.capture.lock().unwrap().source_ports.is_empty(),
+        "the precheck must fire before any session spawn"
+    );
+    fixture.server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adapter_reset_sessions_respawns_cleanly() {
+    let fixture = start_fixture().await;
+    let port = fixture.endpoint.port();
+    let adapter = MasqueAdapter::new(test_config("reset-test", fixture.pin(), port));
+    let target = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
+
+    // First session: full echo.
+    let mut conn = adapter.dial_tcp(&target).await.expect("first dial");
+    conn.write_all(b"one").await.expect("first write");
+    let mut buf = [0u8; 3];
+    tokio::time::timeout(Duration::from_secs(8), conn.read_exact(&mut buf))
+        .await
+        .expect("first echo read")
+        .expect("first echo");
+    assert_eq!(&buf, b"one");
+    drop(conn);
+
+    // Reset: the generation advances, the actor is cancelled, the next
+    // dial spawns a fresh session — observable as a second source port.
+    adapter.reset_sessions();
+    let attempts_before = fixture.capture.lock().unwrap().source_ports.len();
+
+    // The mock terminates exactly one QUIC association and ignores
+    // later ones, so the redialed session cannot complete a handshake
+    // against it — what this test asserts is the adapter machinery: a
+    // NEW connection attempt leaves for the endpoint (fresh source
+    // port), proving reset cleared and respawned instead of reusing
+    // the killed session.
+    let _ = adapter.dial_tcp(&target).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let attempts = fixture.capture.lock().unwrap().source_ports.len();
+        if attempts > attempts_before {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reset must be followed by a fresh connection attempt"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     fixture.server.abort();
 }

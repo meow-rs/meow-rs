@@ -78,6 +78,13 @@ const TCP_CONNECT_LIMIT: Duration = Duration::from_secs(25);
 /// deadline; every event source breaks it early.
 const IDLE_SLEEP: Duration = Duration::from_millis(10);
 
+/// Spec §4 idle keepalive: capped at 30 s, halved when the negotiated
+/// idle timeout is shorter. quiche 0.30 does not expose the negotiated
+/// value, so the tick is half the 30 s this client advertises — a
+/// server negotiating lower idles the connection out as a network
+/// exit, which the redial policy then handles (documented divergence).
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
 /// How the actor ended — the adapter's retry verdict depends on the
 /// class: deterministic incompatibility (pin, ALPN, wire-contract
 /// rejection) must not burn redials; network loss must.
@@ -119,11 +126,19 @@ pub(crate) struct ExitVerdict(Arc<AtomicU8>);
 
 impl ExitVerdict {
     pub(crate) fn class(&self) -> ExitClass {
-        ExitClass::from_u8(self.0.load(Ordering::Acquire))
+        ExitClass::from_u8(self.0.load(Ordering::Acquire) & 0x7f)
     }
 
-    fn mark(&self, class: ExitClass) {
-        self.0.store(class as u8, Ordering::Release);
+    /// Whether the session reached Ready before exiting — the adapter's
+    /// backoff policy keys on it: a proven-then-lost session redials
+    /// immediately, an establishment failure caches.
+    pub(crate) fn was_ready(&self) -> bool {
+        self.0.load(Ordering::Acquire) & 0x80 != 0
+    }
+
+    fn mark(&self, class: ExitClass, was_ready: bool) {
+        let ready_bit = if was_ready { 0x80 } else { 0 };
+        self.0.store(class as u8 | ready_bit, Ordering::Release);
     }
 }
 
@@ -258,6 +273,9 @@ struct MasqueWire {
     /// Wire-side payload bytes for the service-yield budget.
     service_bytes: usize,
     ready_since: Option<StdInstant>,
+    /// Last moment wire bytes moved in either direction — the
+    /// keepalive tick pings only when this goes quiet.
+    last_wire_activity: StdInstant,
     /// The spec's per-reason DATAGRAM drop counters.
     dg_unknown_stream: u64,
     dg_malformed: u64,
@@ -281,6 +299,7 @@ impl MasqueWire {
             }
         }
         self.service_bytes += n;
+        self.last_wire_activity = StdInstant::now();
     }
 
     /// Move every complete received QUIC DATAGRAM into the inner
@@ -418,6 +437,7 @@ impl MasqueWire {
             match self.socket.try_send(front) {
                 Ok(_) => {
                     self.service_bytes += front.len();
+                    self.last_wire_activity = StdInstant::now();
                     self.outbox.pop_front();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
@@ -751,6 +771,7 @@ impl MasqueDriver {
                 dg_malformed: 0,
                 dg_oversize_tx: 0,
                 dg_tx_queue_full: 0,
+                last_wire_activity: StdInstant::now(),
             },
             device,
             stack,
@@ -875,6 +896,8 @@ impl MasqueDriver {
         let timer = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(timer);
         let mut armed = None;
+        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         'outer: loop {
             let pass_bytes = self.last_service_bytes + self.wire.service_bytes;
 
@@ -966,9 +989,16 @@ impl MasqueDriver {
                     self.wire.conn.on_timeout();
                 },
                 _ = tokio::time::sleep(delay) => {},
+                _ = keepalive.tick() => {
+                    // Ping only a quiet wire — active sessions need no
+                    // keepalive traffic of their own.
+                    if self.wire.last_wire_activity.elapsed() >= KEEPALIVE_INTERVAL {
+                        let _ = self.wire.conn.send_ack_eliciting();
+                    }
+                },
             }
         }
-        self.verdict.mark(exit);
+        self.verdict.mark(exit, self.wire.ready_since.is_some());
         debug!("masque {}: driver stopped ({exit:?})", self.wire.name);
     }
 }

@@ -24,6 +24,11 @@ pub enum AdapterType {
     /// Userspace WireGuard outbound (issue #899): vendored boringtun noise
     /// over a smoltcp TCP/IP stack, behind meow-proxy's `wireguard` feature.
     WireGuard,
+    /// Cloudflare WARP MASQUE outbound (issue #1043): cf-connect-ip inner
+    /// IP packets as QUIC DATAGRAM payloads, behind meow-proxy's `masque`
+    /// feature. The variant exists unconditionally so a feature-off build
+    /// can still classify the node type (#1047 build-gap diagnostics).
+    Masque,
     /// Built-in nop adapter (`PASS`) — a matched rule is skipped silently
     /// by the match loop (upstream `C.Pass`).
     Pass,
@@ -70,6 +75,7 @@ impl fmt::Display for AdapterType {
             AdapterType::Anytls => write!(f, "AnyTLS"),
             AdapterType::Snell => write!(f, "Snell"),
             AdapterType::WireGuard => write!(f, "WireGuard"),
+            AdapterType::Masque => write!(f, "Masque"),
             AdapterType::Pass => write!(f, "Pass"),
             AdapterType::PassRule => write!(f, "PassRule"),
             AdapterType::Compatible => write!(f, "Compatible"),

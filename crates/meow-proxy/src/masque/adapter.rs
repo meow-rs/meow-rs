@@ -1,0 +1,673 @@
+//! `MasqueAdapter` — the [`ProxyAdapter`] face of the Cloudflare WARP
+//! MASQUE outbound (#1043, phase 2).
+//!
+//! Thin by the WG adapter's design: it resolves dial targets, owns the
+//! one lazy session actor ([`super::driver`]) per generation, enforces
+//! the spec §4 redial policy (typed failure cache: network-class
+//! establishment failures back off, deterministic rejections are
+//! terminal until reset), and relays dial/bind over the actor mailbox.
+//! All QUIC/H3/smoltcp state lives inside the driver task.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant as StdInstant};
+
+use meow_common::{
+    AdapterType, HostResolver, MeowError, Metadata, Network, ProxyAdapter, ProxyConn, ProxyHealth,
+    ProxyPacketConn, Result,
+};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
+
+use super::config::{MasqueConfig, TCP_SOCKET_BUF};
+use super::driver::{self, ExitClass, ExitVerdict, MasqueMsg, MasqueSocket};
+
+/// Outer dial deadline — the WG adapter's shape: the driver answers a
+/// `DialTcp` well inside this (Established, refusal, or its own
+/// in-driver deadlines), so a timeout here means "the actor is gone or
+/// stuffed".
+const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Spec §4 redial policy: network-class establishment failures (path
+/// loss, timeout, 429, 5xx) back off at least one second; dials landing
+/// inside the window get the cached error without a new connection
+/// attempt.
+const RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// A live session: the mailbox, the task handle and the exit verdict
+/// the driver publishes on its way out. Never awaited — dropping the
+/// handle detaches (a `JoinHandle` drop is not an abort), the WG
+/// adapter's reaping semantics.
+struct SessionHandle {
+    tx: mpsc::Sender<MasqueMsg>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    verdict: ExitVerdict,
+    /// The generation this session was spawned under — failure records
+    /// and install races check it so an old generation never overwrites
+    /// a newer one's state (spec §4 reset semantics).
+    gen: u64,
+}
+
+impl SessionHandle {
+    /// Death is either task completion or a published exit verdict —
+    /// the driver marks its verdict before tearing down, so a session
+    /// still winding down already reports dead. Without the verdict
+    /// half, a dial landing in the teardown window would queue into a
+    /// mailbox whose receiver is mid-drop and wait out the full outer
+    /// dial deadline.
+    fn is_dead(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+            || self.verdict.class() != ExitClass::Running
+    }
+}
+
+impl Drop for SessionHandle {
+    fn drop(&mut self) {
+        // Sender close is the guaranteed terminator — the driver exits
+        // on `Disconnected`/`is_closed` even when this `try_send` drops
+        // `Shutdown` against a full mailbox. That is the spec §4
+        // "shutdown must not depend on command-queue free slots" rule:
+        // the close, not the message, carries the cancellation.
+        let _ = self.tx.try_send(MasqueMsg::Shutdown);
+        drop(self.task.take());
+    }
+}
+
+/// The typed failure cache (spec §4): one per generation. `until` is
+/// the backoff window for network-class establishment failures;
+/// `None` marks a deterministic rejection — pin mismatch, auth-class
+/// refusal, capability incompatibility — cached until `reset_sessions`
+/// or config replacement.
+struct CachedFailure {
+    gen: u64,
+    until: Option<StdInstant>,
+    message: String,
+}
+
+/// The Cloudflare WARP MASQUE outbound. Constructed per proxy entry by
+/// the config parser; boxed as `Arc<dyn ProxyAdapter>` from there.
+pub struct MasqueAdapter {
+    config: MasqueConfig,
+    /// `server:port` display form for `addr()`.
+    addr: String,
+    resolver: Option<Arc<dyn HostResolver>>,
+    /// Optional `dialer-proxy` dialer the endpoint's QUIC/UDP transport
+    /// dials through — the hysteria2 injection shape: a bound UDP
+    /// association wrapped in a [`PacketConnSocket`] becomes the
+    /// driver's `SocketIo` endpoint.
+    dialer: Option<Arc<dyn TcpDialer>>,
+    /// The session actor, lazily spawned; at most one published Ready
+    /// session per adapter instance (spec §4).
+    session: Mutex<Option<Arc<SessionHandle>>>,
+    /// Serializes cold-start spawns: a burst of concurrent first dials
+    /// must open exactly one QUIC connection — the WG adapter's
+    /// spawn-lock discipline, same rate-limit reasoning.
+    spawn_lock: tokio::sync::Mutex<()>,
+    /// Bumped by `reset_sessions`; a spawn that began before the bump
+    /// discards its handle rather than resurrecting a killed session.
+    session_gen: std::sync::atomic::AtomicU64,
+    /// The per-generation typed failure cache.
+    failure: Mutex<Option<CachedFailure>>,
+    health: ProxyHealth,
+}
+
+impl MasqueAdapter {
+    pub fn new(config: MasqueConfig) -> Self {
+        let addr = match config.server.parse::<IpAddr>() {
+            Ok(IpAddr::V6(ip)) => format!("[{ip}]:{}", config.port),
+            _ => format!("{}:{}", config.server, config.port),
+        };
+        Self {
+            config,
+            addr,
+            resolver: None,
+            dialer: None,
+            session: Mutex::new(None),
+            spawn_lock: tokio::sync::Mutex::new(()),
+            session_gen: std::sync::atomic::AtomicU64::new(0),
+            failure: Mutex::new(None),
+            health: ProxyHealth::new(),
+        }
+    }
+
+    /// Inject the resolver hook the wiring layer prefers over the
+    /// global one — the WG adapter's builder shape.
+    pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// Inject the `dialer-proxy` dialer the endpoint transport dials
+    /// through.
+    pub fn with_dialer(mut self, dialer: Arc<dyn TcpDialer>) -> Self {
+        self.dialer = Some(dialer);
+        self
+    }
+
+    /// `resolve_host_all` with the WG adapter's re-entrancy scoping.
+    async fn resolve_all(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        if let Some(resolver) = &self.resolver {
+            return meow_common::resolve_host_all_via(resolver.as_ref(), host, port).await;
+        }
+        meow_common::resolve_host_all(host, port).await
+    }
+
+    async fn resolve_checked(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        self.resolve_all(host, port).await.map_err(|e| {
+            if meow_common::MeowError::io_errno_backed(&e) {
+                MeowError::Io(e)
+            } else {
+                MeowError::Dns(format!("{host}:{port}: {e}"))
+            }
+        })
+    }
+
+    /// Resolve the dial destination to a literal `SocketAddr` — the WG
+    /// adapter's contract: `dst_ip` wins, bare-IP hosts parse directly,
+    /// domains need the resolver. MASQUE carries any family the tunnel
+    /// has an address for; there is no `remote-dns-resolve` (spec §2:
+    /// `true` is a parse-time unimplemented error), so domain targets
+    /// resolve locally through the same hooks.
+    async fn resolve_destination(&self, metadata: &Metadata) -> Result<SocketAddr> {
+        if let Some(ip) = metadata.dst_ip {
+            return Ok(SocketAddr::new(ip, metadata.dst_port));
+        }
+        let host = metadata.host.as_str();
+        if let Some(ip) = meow_common::metadata_ip_literal(host) {
+            return Ok(SocketAddr::new(ip, metadata.dst_port));
+        }
+        if host.is_empty() {
+            return Err(MeowError::Dns(format!(
+                "masque {}: empty dial destination",
+                self.config.name
+            )));
+        }
+        let unfiltered = meow_common::DialerOpts {
+            ip_version: meow_common::IpVersion::Dual,
+            ..meow_common::dialer_opts()
+        };
+        meow_common::dialer_opts_scope(unfiltered, self.resolve_checked(host, metadata.dst_port))
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                MeowError::Dns(format!(
+                    "masque {}: {host} resolved to no addresses",
+                    self.config.name
+                ))
+            })
+    }
+
+    /// cf-connect-ip is a full tunnel — the ROUTE_ADVERTISEMENT covers
+    /// everything — so per-target policy is the family check alone
+    /// (spec §2: a target of a disabled family is a capability error).
+    fn check_tunnel_target(&self, addr: SocketAddr) -> Result<()> {
+        let ip = addr.ip();
+        let has_family = if ip.is_ipv4() {
+            self.config.src_v4.is_some()
+        } else {
+            self.config.src_v6.is_some()
+        };
+        if !has_family {
+            return Err(MeowError::NotSupported(format!(
+                "masque {}: no {} tunnel address configured",
+                self.config.name,
+                if ip.is_ipv4() { "IPv4" } else { "IPv6" }
+            )));
+        }
+        Ok(())
+    }
+
+    /// Bind + connect the raw endpoint socket through the outbound
+    /// chokepoint — `bind_udp_for_peer`, never a raw `UdpSocket::bind`,
+    /// so TUN global-route interface binding and Android `protect()`
+    /// apply before the first QUIC Initial leaves (issue #695
+    /// precedent, same as the WG adapter).
+    async fn bind_endpoint(&self, addr: SocketAddr) -> std::io::Result<MasqueSocket> {
+        let peer = meow_common::canonical_socket_addr(addr);
+        let socket = meow_common::bind_udp_for_peer(peer.ip()).await?;
+        meow_wgstack::enlarge_recv_buffer(&socket);
+        meow_wgstack::enlarge_send_buffer(&socket);
+        let std_sock = socket.into_std()?;
+        std_sock.connect(peer)?;
+        std_sock.set_nonblocking(true)?;
+        Ok(MasqueSocket::Raw(tokio::net::UdpSocket::from_std(
+            std_sock,
+        )?))
+    }
+
+    /// The `dialer-proxy` arm: one UDP association through the front
+    /// hop, wrapped as the driver's `SocketIo` endpoint — the
+    /// hysteria2/WireGuard injection shape, including the documented
+    /// `Unsupported` fallback for fronts that cannot carry a domain
+    /// target.
+    async fn bind_via_dialer(
+        &self,
+        dialer: &Arc<dyn TcpDialer>,
+    ) -> Result<(MasqueSocket, SocketAddr)> {
+        let target = UdpTarget::named(&self.config.server, self.config.port);
+        // `internal` stays false — the WG adapter's lazy-front
+        // accounting rule: this association is the only dial signal a
+        // lazy front sees for the tunnel's whole lifetime.
+        let (conn, endpoint_addr) = match dialer.dial_udp_conn(target.clone(), false).await {
+            Ok(conn) => {
+                let endpoint_addr = match &target {
+                    UdpTarget::Addr(addr) => *addr,
+                    UdpTarget::Name { .. } => match self
+                        .resolve_checked(&self.config.server, self.config.port)
+                        .await
+                    {
+                        Ok(addrs) => match addrs.into_iter().next() {
+                            Some(addr) => addr,
+                            None => target.write_dst(),
+                        },
+                        Err(_) => target.write_dst(),
+                    },
+                };
+                (conn, endpoint_addr)
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::Unsupported
+                    && matches!(target, UdpTarget::Name { .. }) =>
+            {
+                let endpoints = self
+                    .resolve_checked(&self.config.server, self.config.port)
+                    .await?;
+                let mut last_err: Option<std::io::Error> = None;
+                let mut bound = None;
+                for addr in endpoints {
+                    match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
+                        Ok(conn) => {
+                            bound = Some((conn, addr));
+                            break;
+                        }
+                        Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
+                    }
+                }
+                match bound {
+                    Some(v) => v,
+                    None => {
+                        return Err(match last_err {
+                            Some(e) => MeowError::Io(e),
+                            None => MeowError::Proxy(format!(
+                                "masque {}: no usable endpoint address",
+                                self.config.name
+                            )),
+                        })
+                    }
+                }
+            }
+            Err(e) => return Err(MeowError::Io(e)),
+        };
+        let socket = PacketConnSocket::new(conn, endpoint_addr);
+        Ok((
+            MasqueSocket::Io {
+                io: Box::new(socket),
+            },
+            endpoint_addr,
+        ))
+    }
+
+    /// Record a dead session's verdict into the per-generation failure
+    /// cache — nothing at all for a proven-then-lost session (the path
+    /// demonstrably worked; the next dial redials immediately), the
+    /// backoff window for establishment-time network failure, terminal
+    /// for deterministic rejections. A stale generation records
+    /// nothing: its verdict must never overwrite the successor's state.
+    fn note_dead_session(&self, handle: &SessionHandle) {
+        let gen = self.session_gen.load(std::sync::atomic::Ordering::Relaxed);
+        if handle.gen != gen {
+            return;
+        }
+        let class = handle.verdict.class();
+        let was_ready = handle.verdict.was_ready();
+        // Ready-then-lost sessions record nothing (the path provably
+        // worked — redial immediately); clean exits record nothing.
+        let record = match (class, was_ready) {
+            (ExitClass::Network, false) => Some(CachedFailure {
+                gen,
+                until: Some(StdInstant::now() + RETRY_BACKOFF),
+                message: format!(
+                    "masque {}: session establishment failed (network)",
+                    self.config.name
+                ),
+            }),
+            (ExitClass::PinMismatch, false) => Some(CachedFailure {
+                gen,
+                until: None,
+                message: format!(
+                    "masque {}: server leaf pin mismatch — refusing redial until reset",
+                    self.config.name
+                ),
+            }),
+            (ExitClass::Incompatible, false) => Some(CachedFailure {
+                gen,
+                until: None,
+                message: format!(
+                    "masque {}: server rejected the session deterministically",
+                    self.config.name
+                ),
+            }),
+            _ => None,
+        };
+        if let Some(record) = record {
+            *self
+                .failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+        }
+    }
+
+    /// Backoff-cache a pre-spawn network failure for this generation —
+    /// endpoint resolution, front association and socket bind errors
+    /// share the driver's network-class window.
+    fn cache_network_failure(&self, gen: u64) {
+        if self.session_gen.load(std::sync::atomic::Ordering::Relaxed) != gen {
+            return;
+        }
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedFailure {
+            gen,
+            until: Some(StdInstant::now() + RETRY_BACKOFF),
+            message: format!(
+                "masque {}: endpoint setup failed (network)",
+                self.config.name
+            ),
+        });
+    }
+
+    /// The cached failure for this generation, if it still applies.
+    fn cached_failure(&self) -> Option<MeowError> {
+        let gen = self.session_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let guard = self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = guard.as_ref()?;
+        if cached.gen != gen {
+            return None;
+        }
+        match cached.until {
+            Some(until) if StdInstant::now() < until => {
+                Some(MeowError::Proxy(cached.message.clone()))
+            }
+            Some(_) => None,
+            None => Some(MeowError::Proxy(cached.message.clone())),
+        }
+    }
+
+    fn install_session(
+        &self,
+        gen: u64,
+        tx: mpsc::Sender<MasqueMsg>,
+        task: tokio::task::JoinHandle<()>,
+        verdict: ExitVerdict,
+    ) -> Result<Arc<SessionHandle>> {
+        let handle = Arc::new(SessionHandle {
+            tx,
+            task: Some(task),
+            verdict,
+            gen,
+        });
+        let mut guard = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.session_gen.load(std::sync::atomic::Ordering::Relaxed) != gen {
+            return Err(MeowError::Proxy(format!(
+                "masque {}: sessions reset during startup",
+                self.config.name
+            )));
+        }
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        *guard = Some(Arc::clone(&handle));
+        Ok(handle)
+    }
+
+    /// The live session, lazily spawned: cached-failure gate → resolve
+    /// endpoint → bind/connect or front-association → spawn driver →
+    /// publish. Spec §4's single-flight shape: losers of a spawn race
+    /// take the winner's handle.
+    async fn ensure_session(&self) -> Result<Arc<SessionHandle>> {
+        {
+            let guard = self
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(h) = guard.as_ref() {
+                if !h.is_dead() {
+                    return Ok(Arc::clone(h));
+                }
+            }
+        }
+        if let Some(err) = self.cached_failure() {
+            return Err(err);
+        }
+        let _spawn_guard = self.spawn_lock.lock().await;
+        // Re-check inside the critical section: the winner's handle or
+        // a fresh failure record may have landed while we waited.
+        let stale = {
+            let mut guard = self
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.take() {
+                Some(h) if !h.is_dead() => {
+                    *guard = Some(Arc::clone(&h));
+                    return Ok(h);
+                }
+                dead => dead,
+            }
+        };
+        if let Some(dead) = stale.as_deref() {
+            self.note_dead_session(dead);
+            if let Some(err) = self.cached_failure() {
+                return Err(err);
+            }
+        }
+        if let Some(err) = self.cached_failure() {
+            return Err(err);
+        }
+        let gen = self.session_gen.load(std::sync::atomic::Ordering::Relaxed);
+
+        // Pre-spawn network failures (endpoint resolution, front
+        // association, socket bind) are the same network class as the
+        // driver's asynchronous verdict — cache the backoff so a dial
+        // burst shares one typed result instead of hammering a dead
+        // path (spec §4).
+        macro_rules! network_gate {
+            ($expr:expr) => {
+                match $expr {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.cache_network_failure(gen);
+                        return Err(e);
+                    }
+                }
+            };
+        }
+
+        // `dialer-proxy` path — no local endpoint resolution: the front
+        // resolves a `Name` target itself, the `Unsupported` fallback
+        // inside `bind_via_dialer` resolves when it must.
+        let spawned = if let Some(dialer) = &self.dialer {
+            let (socket, peer) = network_gate!(self.bind_via_dialer(dialer).await);
+            Some((socket, peer))
+        } else {
+            let endpoints = network_gate!(
+                self.resolve_checked(&self.config.server, self.config.port)
+                    .await
+            );
+            let mut last_err: Option<std::io::Error> = None;
+            let mut bound = None;
+            for addr in endpoints {
+                match self.bind_endpoint(addr).await {
+                    Ok(socket) => {
+                        bound = Some((socket, meow_common::canonical_socket_addr(addr)));
+                        break;
+                    }
+                    Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
+                }
+            }
+            match bound {
+                Some(v) => Some(v),
+                None => {
+                    self.cache_network_failure(gen);
+                    return Err(match last_err {
+                        Some(e) => MeowError::Io(e),
+                        None => MeowError::Proxy(format!(
+                            "masque {}: no usable endpoint address",
+                            self.config.name
+                        )),
+                    });
+                }
+            }
+        };
+        let (socket, peer) = spawned.expect("endpoint paths above return or bind");
+        let (tx, task, verdict) = driver::spawn_driver(driver::DriverInput {
+            name: self.config.name.clone(),
+            sni: self.config.sni.clone(),
+            identity: self.config.identity.clone(),
+            pin: self.config.pin.clone(),
+            socket,
+            peer,
+            src_v4: self.config.src_v4,
+            src_v6: self.config.src_v6,
+            inner_mtu: self.config.mtu,
+            handshake_timeout: self.config.handshake_timeout,
+            tcp_socket_buf: TCP_SOCKET_BUF,
+        })
+        .map_err(MeowError::Io)?;
+        self.install_session(gen, tx, task, verdict)
+    }
+
+    fn dead_session() -> MeowError {
+        MeowError::Proxy("masque: session actor stopped".into())
+    }
+}
+
+#[async_trait::async_trait]
+impl ProxyAdapter for MasqueAdapter {
+    fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    fn adapter_type(&self) -> AdapterType {
+        AdapterType::Masque
+    }
+
+    fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    fn support_udp(&self) -> bool {
+        self.config.udp
+    }
+
+    /// Every flow's hop to the peer travels as a QUIC datagram over
+    /// UDP, TCP flows included — the same whole-transport shape as
+    /// WireGuard and hysteria2.
+    fn dialer_hop_network(&self, _flow: Network) -> Network {
+        Network::Udp
+    }
+
+    async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        let remote = self.resolve_destination(metadata).await?;
+        self.check_tunnel_target(remote)?;
+        let handle = self.ensure_session().await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        handle
+            .tx
+            .send(MasqueMsg::DialTcp {
+                remote,
+                display: metadata.host.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Self::dead_session())?;
+        match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(_)) => Err(Self::dead_session()),
+            Err(_) => Err(MeowError::Proxy(format!(
+                "masque {}: dial timed out after {DIAL_TIMEOUT:?}",
+                self.config.name
+            ))),
+        }
+    }
+
+    async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+        if !self.config.udp {
+            return Err(MeowError::UdpNotSupported);
+        }
+        // smoltcp sockets take literal endpoints; a domain-only UDP
+        // target cannot be expressed — the WG precedent: answer
+        // NotSupported rather than binding a conn whose write_packet
+        // would stamp an address the caller never had (spec §5).
+        if metadata.domain_udp_target().is_some() {
+            return Err(MeowError::NotSupported(format!(
+                "masque {}: domain UDP target",
+                self.config.name
+            )));
+        }
+        if let Some(ip) = metadata.dst_ip {
+            self.check_tunnel_target(SocketAddr::new(ip, metadata.dst_port))?;
+        }
+        let handle = self.ensure_session().await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        handle
+            .tx
+            .send(MasqueMsg::UdpBind {
+                has_v4: self.config.src_v4.is_some(),
+                has_v6: self.config.src_v6.is_some(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Self::dead_session())?;
+        match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(_)) => Err(Self::dead_session()),
+            Err(_) => Err(MeowError::Proxy(format!(
+                "masque {}: udp bind timed out after {DIAL_TIMEOUT:?}",
+                self.config.name
+            ))),
+        }
+    }
+
+    /// Spec §4 reset: atomically advance the generation, clear the
+    /// failure cache, cancel the in-flight establishment and the actor
+    /// — the cancellation rides the sender close, never a command-queue
+    /// slot. Waiting dials terminate with their replies; old streams
+    /// end (read EOF, write broken pipe) as their channels close.
+    fn reset_sessions(&self) {
+        self.session_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let handle = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(handle);
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn health(&self) -> &ProxyHealth {
+        &self.health
+    }
+}
+
+impl Drop for MasqueAdapter {
+    fn drop(&mut self) {
+        // The final drop reuses the reset termination path (spec §4).
+        self.reset_sessions();
+    }
+}
