@@ -491,6 +491,16 @@ pub struct Session {
         )>,
     >,
 
+    /// Test hook: park after close publication, before receive entries are
+    /// detached, so close/admission ordering is a controlled interleaving.
+    #[cfg(test)]
+    close_post_publish_hold: std::sync::Mutex<
+        Option<(
+            Arc<tokio::sync::Barrier>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+
     /// Test hook: report each heartbeat tick wait with the number of
     /// heartbeat writes already completed.
     #[cfg(test)]
@@ -543,6 +553,27 @@ pub struct Session {
     /// bit is armed, so credit-before-arming is a controlled interleaving.
     #[cfg(test)]
     server_park_pre_arm_hold: std::sync::Mutex<
+        Option<(
+            Arc<tokio::sync::Barrier>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+
+    /// Test hook: park after a wake is armed but before the parked frame's
+    /// receive-map/admission recheck, so replacement registration can be
+    /// ordered before that recheck.
+    #[cfg(test)]
+    server_park_pre_recheck_hold: std::sync::Mutex<
+        Option<(
+            Arc<tokio::sync::Barrier>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+
+    /// Test hook: park with the retry's receive-map read guard held, before
+    /// the admission decision, so close publication can be ordered in between.
+    #[cfg(test)]
+    server_park_pre_admission_hold: std::sync::Mutex<
         Option<(
             Arc<tokio::sync::Barrier>,
             tokio::sync::oneshot::Receiver<()>,
@@ -649,6 +680,8 @@ impl Session {
             #[cfg(test)]
             close_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
+            close_post_publish_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
             heartbeat_wait_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             heartbeat_post_write_hold: std::sync::Mutex::new(None),
@@ -664,6 +697,10 @@ impl Session {
             server_park_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             server_park_pre_arm_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            server_park_pre_recheck_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            server_park_pre_admission_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             post_fin_write_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -724,6 +761,8 @@ impl Session {
             #[cfg(test)]
             close_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
+            close_post_publish_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
             heartbeat_wait_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             heartbeat_post_write_hold: std::sync::Mutex::new(None),
@@ -739,6 +778,10 @@ impl Session {
             server_park_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             server_park_pre_arm_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            server_park_pre_recheck_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            server_park_pre_admission_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             post_fin_write_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -862,6 +905,26 @@ impl Session {
         *self.close_hold.lock().unwrap() = Some((entered, release));
     }
 
+    /// Park the next close after cancellation is published but before stream
+    /// detachment, exposing the close/admission interleaving deterministically.
+    #[cfg(test)]
+    pub(crate) fn hold_close_post_publish(
+        &self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.close_post_publish_hold.lock().unwrap() = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    async fn wait_close_post_publish_if_armed(&self) {
+        let hold = self.close_post_publish_hold.lock().unwrap().take();
+        if let Some((entered, release)) = hold {
+            entered.wait().await;
+            let _ = release.await;
+        }
+    }
+
     /// Observe heartbeat tick waits in tests. Each report carries how many
     /// heartbeat writes have completed, so `1` is the first post-heartbeat sleep.
     #[cfg(test)]
@@ -965,6 +1028,42 @@ impl Session {
     }
 
     #[cfg(test)]
+    fn hold_server_park_pre_recheck(
+        &self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.server_park_pre_recheck_hold.lock().unwrap() = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    async fn wait_server_park_pre_recheck_if_armed(&self) {
+        let hold = self.server_park_pre_recheck_hold.lock().unwrap().take();
+        if let Some((entered, release)) = hold {
+            entered.wait().await;
+            let _ = release.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn hold_server_park_pre_admission(
+        &self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.server_park_pre_admission_hold.lock().unwrap() = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    async fn wait_server_park_pre_admission_if_armed(&self) {
+        let hold = self.server_park_pre_admission_hold.lock().unwrap().take();
+        if let Some((entered, release)) = hold {
+            entered.wait().await;
+            let _ = release.await;
+        }
+    }
+
+    #[cfg(test)]
     fn server_park_waiter_armed(&self) -> bool {
         self.pending_in.waiter_armed()
     }
@@ -1046,6 +1145,8 @@ impl Session {
             }
         }
         self.initiate_close();
+        #[cfg(test)]
+        self.wait_close_post_publish_if_armed().await;
         loop {
             let phase = {
                 let progress = self.close_progress.notified();
@@ -1446,7 +1547,25 @@ impl Session {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            #[cfg(test)]
+            self.wait_server_park_pre_recheck_if_armed().await;
             let receive_map = self.stream_receive_tx.read().await;
+            #[cfg(test)]
+            self.wait_server_park_pre_admission_if_armed().await;
+            // Close publication is deliberately outside the receive-map lock,
+            // so a still-registered entry cannot by itself order this retry
+            // against close. Make the retry's admission decision here, before
+            // any charge/send: a true load means close won and the parked
+            // payload must be discarded; a false load linearizes this admission
+            // before any close publication racing it. This acquire pair costs
+            // only the already-parked slow path — first-admission fast path is
+            // unchanged.
+            if self.is_closed() {
+                drop(receive_map);
+                #[cfg(test)]
+                self.note_server_park(stream_id, ServerParkEvent::Closed);
+                return Err(AnyTlsError::SessionClosed);
+            }
             let attempt = self.try_enqueue_server_push(&receive_map, frame, Some(&budget), true);
             drop(receive_map);
             match attempt {
@@ -6350,6 +6469,143 @@ mod server_protocol_tests {
 
         drop(peer);
         session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacement_generation_present_before_park_recheck_still_discards_stale_frame() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let old_stream = accept_syn(&mut peer, &mut accept, 7).await;
+        let old_budget = server_budget(&session, 7).await;
+
+        let mut park_probe = session.server_park_probe();
+        let first = patterned_bytes(100, 3);
+        let middle = patterned_bytes(MAX_STREAM_PENDING - first.len(), 5);
+        let parked = patterned_bytes(100, 110);
+        let mut wire = Vec::new();
+        append_frame_wire(&mut wire, Command::Push, 7, &first);
+        append_push_frames(&mut wire, 7, &middle);
+        append_frame_wire(&mut wire, Command::Push, 7, &parked);
+        peer.write_all(&wire).await.unwrap();
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (7, ServerParkEvent::Parked)
+        );
+
+        // Pause the sole retry after retirement wakes it. The receive loop is
+        // head-of-line blocked here, so the replacement cannot arrive as another
+        // decoded SYN; a server-opened stream is the production registration
+        // path that can reuse the retired SID before the recheck.
+        let pre_recheck = Arc::new(tokio::sync::Barrier::new(2));
+        let (pre_release_tx, pre_release_rx) = oneshot::channel();
+        session.hold_server_park_pre_recheck(Arc::clone(&pre_recheck), pre_release_rx);
+        old_stream.close();
+        assert_eq!(read_frame(&mut peer).await, Frame::control(Command::Fin, 7));
+        time::timeout(Duration::from_secs(2), pre_recheck.wait())
+            .await
+            .expect("parked receiver did not reach the pre-recheck hold");
+
+        session
+            .stream_id
+            .store(7, std::sync::atomic::Ordering::SeqCst);
+        let (reused_stream, _synack) = session.open_stream().await.unwrap();
+        assert_eq!(reused_stream.id(), 7);
+        assert_eq!(read_frame(&mut peer).await, Frame::control(Command::Syn, 7));
+        assert!(!Arc::ptr_eq(&old_budget, &server_budget(&session, 7).await));
+
+        pre_release_tx.send(()).unwrap();
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (7, ServerParkEvent::Discarded)
+        );
+
+        // The stale parked payload would be FIFO ahead of this payload if it
+        // were incorrectly admitted to the replacement generation.
+        let new_payload = patterned_bytes(97, 211);
+        write_frame(
+            &mut peer,
+            &Frame::data(7, Bytes::copy_from_slice(&new_payload)),
+        )
+        .await;
+        assert_eq!(
+            read_stream_exact(&reused_stream, new_payload.len()).await,
+            new_payload
+        );
+        assert!(!session.server_park_waiter_armed());
+
+        drop(peer);
+        session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_published_before_park_recheck_discards_without_enqueue() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let _stream = accept_syn(&mut peer, &mut accept, 1).await;
+
+        let mut park_probe = session.server_park_probe();
+        let first = patterned_bytes(100, 3);
+        let middle = patterned_bytes(MAX_STREAM_PENDING - first.len(), 5);
+        let parked = patterned_bytes(100, 110);
+        let mut wire = Vec::new();
+        append_frame_wire(&mut wire, Command::Push, 1, &first);
+        append_push_frames(&mut wire, 1, &middle);
+        append_frame_wire(&mut wire, Command::Push, 1, &parked);
+        peer.write_all(&wire).await.unwrap();
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Parked)
+        );
+
+        // Return exactly the parked frame's credit, then stop the receiver
+        // with its retry read guard held, immediately before admission. That
+        // guard also blocks close detachment, so the original entry remains
+        // registered throughout the controlled close publication below.
+        let pre_admission = Arc::new(tokio::sync::Barrier::new(2));
+        let (pre_release_tx, pre_release_rx) = oneshot::channel();
+        session.hold_server_park_pre_admission(Arc::clone(&pre_admission), pre_release_rx);
+        assert_eq!(read_stream_exact(&_stream, first.len()).await, first);
+        time::timeout(Duration::from_secs(2), pre_admission.wait())
+            .await
+            .expect("parked receiver did not reach the pre-admission hold");
+
+        // Publish close while the original receive entry is still registered.
+        // Holding the post-publication/pre-detach point makes that ordering
+        // deterministic instead of depending on scheduler timing.
+        let close_published = Arc::new(tokio::sync::Barrier::new(2));
+        let (close_release_tx, close_release_rx) = oneshot::channel();
+        session.hold_close_post_publish(Arc::clone(&close_published), close_release_rx);
+        let close_task = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.close().await }
+        });
+        time::timeout(Duration::from_secs(2), close_published.wait())
+            .await
+            .expect("close did not reach the post-publish hold");
+        assert!(session.is_closed());
+
+        pre_release_tx.send(()).unwrap();
+        let park_event = next_park_event(&mut park_probe).await;
+        // Close is still pinned before detachment, so the retained reader can
+        // drain the bytes admitted before close. If the racing parked frame was
+        // also charged/enqueued, it is the only remaining session occupancy.
+        let drained_middle = read_stream_exact(&_stream, middle.len()).await;
+        let pending_after_drain = session_pending(&session);
+        close_release_tx.send(()).unwrap();
+        close_task.await.unwrap().unwrap();
+
+        assert_eq!(park_event, (1, ServerParkEvent::Closed));
+        assert_eq!(drained_middle, middle);
+        assert_eq!(pending_after_drain, 0);
+        assert!(!session.server_park_waiter_armed());
+
+        drop(peer);
         task.await.unwrap();
     }
 
