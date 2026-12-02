@@ -37,8 +37,9 @@ const SYN_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Server-side admission caps on inbound PSH bytes still unconsumed by
 /// the stream handler — the "stall a stream, starve the session" bound.
-/// Per-stream saturation evicts that stream; session saturation kills
-/// the session.
+/// The first frame that cannot fit is parked, stopping decode and read
+/// until it fits or its generation retires; the caps themselves never
+/// evict a stream or close the session.
 const MAX_STREAM_PENDING: usize = 256 * 1024;
 const MAX_SESSION_PENDING: usize = 4 * 1024 * 1024;
 /// Per-stream queued-item bound, independent of the byte budget: many
@@ -65,6 +66,104 @@ const ENCODE_SCRATCH_BASELINE: usize =
 const ENCODE_SCRATCH_RETAIN_LIMIT: usize = 4 * ENCODE_SCRATCH_BASELINE;
 const ENCODE_SCRATCH_COOLDOWN: Duration = Duration::from_millis(100);
 
+/// High bit of the server session-pending word. Byte totals never reach
+/// it; the sole parked receiver uses it to publish that a wake may be
+/// useful. Keeping the bit in the same word makes the credit release and
+/// waiter observation one atomic RMW pair instead of a second hot-path
+/// synchronization object.
+const SERVER_PENDING_WAITER: usize = 1usize << (usize::BITS as usize - 1);
+const SERVER_PENDING_BYTE_MASK: usize = !SERVER_PENDING_WAITER;
+
+/// Session-wide server receive occupancy plus the wake endpoint for the
+/// one parked receive loop. The byte counter lives in the low bits;
+/// `SERVER_PENDING_WAITER` is masked out of every total.
+#[derive(Debug)]
+struct ServerPendingIn {
+    bytes: std::sync::atomic::AtomicUsize,
+    capacity: Notify,
+}
+
+impl ServerPendingIn {
+    fn new() -> Self {
+        Self {
+            bytes: std::sync::atomic::AtomicUsize::new(0),
+            capacity: Notify::new(),
+        }
+    }
+
+    fn bytes(&self, ordering: std::sync::atomic::Ordering) -> usize {
+        self.bytes.load(ordering) & SERVER_PENDING_BYTE_MASK
+    }
+
+    fn charge(&self, len: usize) {
+        debug_assert!(len <= SERVER_PENDING_BYTE_MASK);
+        self.bytes
+            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Release payload credit. The RMW is release-acquire even when no
+    /// waiter exists because that single operation is also what orders
+    /// the stream/frame credit returns ahead of a future arm+recheck;
+    /// the waiter-bit test adds no second atomic on the uncontended path.
+    fn release(&self, len: usize) {
+        let previous = self
+            .bytes
+            .fetch_sub(len, std::sync::atomic::Ordering::AcqRel);
+        if previous & SERVER_PENDING_WAITER != 0 {
+            self.capacity.notify_one();
+        }
+    }
+
+    /// Arm the sole parked receiver. The acquire half covers credit
+    /// released before arming; credit released after it observes the bit
+    /// in its own RMW and notifies.
+    fn arm_waiter(&self) {
+        self.bytes
+            .fetch_or(SERVER_PENDING_WAITER, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn clear_waiter(&self) {
+        self.bytes.fetch_and(
+            SERVER_PENDING_BYTE_MASK,
+            std::sync::atomic::Ordering::AcqRel,
+        );
+    }
+
+    /// Retirement is not itself a byte-credit release, so it cannot be
+    /// observed through the counter. Notify only when a waiter is armed;
+    /// otherwise a stored permit would merely cause one spurious recheck.
+    fn notify_waiter(&self) {
+        if self.bytes.load(std::sync::atomic::Ordering::Acquire) & SERVER_PENDING_WAITER != 0 {
+            self.capacity.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    fn waiter_armed(&self) -> bool {
+        self.bytes.load(std::sync::atomic::Ordering::Acquire) & SERVER_PENDING_WAITER != 0
+    }
+}
+
+/// RAII owner of the one waiter bit. Cancellation drops the parked
+/// receive future at whatever await it reached, so the bit cannot be
+/// tied to a scopeless pair of calls.
+struct ServerParkedWaiter {
+    pending: Arc<ServerPendingIn>,
+}
+
+impl ServerParkedWaiter {
+    fn arm(pending: Arc<ServerPendingIn>) -> Self {
+        pending.arm_waiter();
+        Self { pending }
+    }
+}
+
+impl Drop for ServerParkedWaiter {
+    fn drop(&mut self) {
+        self.pending.clear_waiter();
+    }
+}
+
 /// Inbound-budget counters shared between one stream's receive-slot and
 /// every payload it admitted: `session` points at the session-wide byte
 /// counter so a queued item releases both scopes in one Drop. `frames`
@@ -73,7 +172,7 @@ const ENCODE_SCRATCH_COOLDOWN: Duration = Duration::from_millis(100);
 pub struct PendingBudget {
     stream: std::sync::atomic::AtomicUsize,
     frames: std::sync::atomic::AtomicUsize,
-    session: Arc<std::sync::atomic::AtomicUsize>,
+    session: Arc<ServerPendingIn>,
 }
 
 /// One inbound PSH payload in a stream's receive channel. Carries its
@@ -114,15 +213,17 @@ impl std::ops::Deref for PendingBytes {
 impl Drop for PendingBytes {
     fn drop(&mut self) {
         if let Some(budget) = &self.budget {
+            // Stream/item credit first, then the session word with release
+            // semantics: a receiver that observes the session release —
+            // either through the arm's acquire or through a wake recheck —
+            // necessarily observes every credit that preceded it.
             budget
                 .stream
                 .fetch_sub(self.bytes.len(), std::sync::atomic::Ordering::Relaxed);
             budget
                 .frames
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            budget
-                .session
-                .fetch_sub(self.bytes.len(), std::sync::atomic::Ordering::Relaxed);
+            budget.session.release(self.bytes.len());
         }
     }
 }
@@ -151,10 +252,34 @@ struct StreamRx {
 
 impl Drop for StreamRx {
     fn drop(&mut self) {
-        if let StreamRxKind::Client { slot, .. } = &self.kind {
-            slot.terminate();
+        match &self.kind {
+            // Detach is a generation event, not credit return: a retained
+            // reader still owns every queued payload. Wake the parked
+            // receiver anyway so it rechecks the budget identity instead
+            // of waiting for bytes that may never be consumed.
+            StreamRxKind::Server { budget, .. } => budget.session.notify_waiter(),
+            StreamRxKind::Client { slot, .. } => slot.terminate(),
         }
     }
+}
+
+enum ServerPushTry {
+    Enqueued,
+    Ignored,
+    Retired,
+    Blocked {
+        frame: Frame,
+        budget: Arc<PendingBudget>,
+    },
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerParkEvent {
+    Parked,
+    Enqueued,
+    Discarded,
+    Closed,
 }
 
 struct EvictedStream {
@@ -329,8 +454,9 @@ pub struct Session {
     syn_watchdog: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 
     // Server side: total inbound PSH bytes still pending consumption
-    // across every stream (the shared half of each `PendingBudget`).
-    pending_in: Arc<std::sync::atomic::AtomicUsize>,
+    // across every stream (the shared half of each `PendingBudget`), plus
+    // the sole parked receiver's waiter bit and wake endpoint.
+    pending_in: Arc<ServerPendingIn>,
 
     /// Client-side event-synchronous demux occupancy meter (one shared
     /// session scope; server paths use `pending_in` instead).
@@ -408,6 +534,20 @@ pub struct Session {
     /// Test hook: report each frame exactly when recv_loop dispatches it.
     #[cfg(test)]
     frame_probe: std::sync::Mutex<Option<mpsc::UnboundedSender<(Command, u32, usize)>>>,
+
+    /// Test hook: report server receive parking transitions.
+    #[cfg(test)]
+    server_park_probe: std::sync::Mutex<Option<mpsc::UnboundedSender<(u32, ServerParkEvent)>>>,
+
+    /// Test hook: park after admission failure is known, before the waiter
+    /// bit is armed, so credit-before-arming is a controlled interleaving.
+    #[cfg(test)]
+    server_park_pre_arm_hold: std::sync::Mutex<
+        Option<(
+            Arc<tokio::sync::Barrier>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 
     /// Test hook: park after a FIN batch's wire write+flush succeeds, before
     /// the writer evicts that FIN's owner from the stream map.
@@ -499,7 +639,7 @@ impl Session {
             time_driver_proven: std::sync::atomic::AtomicBool::new(false),
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
-            pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            pending_in: Arc::new(ServerPendingIn::new()),
             client_demux: Some(Arc::new(ClientDemuxMeter::default())),
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
             pool_close_notify: std::sync::Mutex::new(None),
@@ -520,6 +660,10 @@ impl Session {
             proxy_open_tail_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             frame_probe: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            server_park_probe: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            server_park_pre_arm_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             post_fin_write_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -570,7 +714,7 @@ impl Session {
             time_driver_proven: std::sync::atomic::AtomicBool::new(false),
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
-            pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            pending_in: Arc::new(ServerPendingIn::new()),
             client_demux: None,
             client_settings_received: std::sync::atomic::AtomicBool::new(false),
             pool_close_notify: std::sync::Mutex::new(None),
@@ -591,6 +735,10 @@ impl Session {
             proxy_open_tail_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             frame_probe: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            server_park_probe: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            server_park_pre_arm_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             post_fin_write_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -782,6 +930,43 @@ impl Session {
         let (tx, rx) = mpsc::unbounded_channel();
         *self.frame_probe.lock().unwrap() = Some(tx);
         rx
+    }
+
+    #[cfg(test)]
+    fn server_park_probe(&self) -> mpsc::UnboundedReceiver<(u32, ServerParkEvent)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.server_park_probe.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    fn note_server_park(&self, stream_id: u32, event: ServerParkEvent) {
+        if let Some(tx) = self.server_park_probe.lock().unwrap().as_ref() {
+            let _ = tx.send((stream_id, event));
+        }
+    }
+
+    #[cfg(test)]
+    fn hold_server_park_pre_arm(
+        &self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.server_park_pre_arm_hold.lock().unwrap() = Some((entered, release));
+    }
+
+    #[cfg(test)]
+    async fn wait_server_park_pre_arm_if_armed(&self) {
+        let hold = self.server_park_pre_arm_hold.lock().unwrap().take();
+        if let Some((entered, release)) = hold {
+            entered.wait().await;
+            let _ = release.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn server_park_waiter_armed(&self) -> bool {
+        self.pending_in.waiter_armed()
     }
 
     #[cfg(test)]
@@ -1140,22 +1325,36 @@ impl Session {
         Ok(())
     }
 
-    /// Server-side inbound PSH admission — the pre-existing byte/item
-    /// budget and `PendingBytes` Drop reclamation stay unchanged.
-    async fn handle_server_push(&self, frame: Frame) -> Result<()> {
+    /// Try to charge and enqueue one server-side PSH while the caller
+    /// holds the receive-map guard. The guard is what makes the identity
+    /// check, limit check, charge, and enqueue one admission decision;
+    /// capacity can only increase underneath it because consumers never
+    /// take this lock.
+    fn try_enqueue_server_push(
+        &self,
+        receive_map: &HashMap<u32, StreamRx>,
+        frame: Frame,
+        generation: Option<&Arc<PendingBudget>>,
+        recheck: bool,
+    ) -> ServerPushTry {
         let session_id = self.id();
         let stream_id = frame.stream_id;
         let len = frame.data.len();
-        let receive_map = self.stream_receive_tx.read().await;
-
+        let absent = if generation.is_some() {
+            ServerPushTry::Retired
+        } else {
+            ServerPushTry::Ignored
+        };
         let Some(rx) = receive_map.get(&stream_id) else {
-            tracing::trace!(
-                session_id = session_id,
-                "[Session] handle_frame: No receiver found for stream {} (available streams: {:?})",
-                stream_id,
-                receive_map.keys().collect::<Vec<_>>()
-            );
-            return Ok(());
+            if generation.is_none() {
+                tracing::trace!(
+                    session_id = session_id,
+                    "[Session] handle_frame: No receiver found for stream {} (available streams: {:?})",
+                    stream_id,
+                    receive_map.keys().collect::<Vec<_>>()
+                );
+            }
+            return absent;
         };
         let StreamRxKind::Server { tx, budget } = &rx.kind else {
             tracing::error!(
@@ -1163,54 +1362,43 @@ impl Session {
                 "[Session] server receive-entry kind mismatch for stream {}",
                 stream_id
             );
-            return Ok(());
+            return absent;
         };
+        if generation.is_some_and(|expected| !Arc::ptr_eq(expected, budget)) {
+            return ServerPushTry::Retired;
+        }
 
-        // Only recv_loop mutates the counters upward, so the
-        // check-then-add is race-free; `PendingBytes::Drop` gives the
-        // counts back on every downstream path.
+        // Only recv_loop mutates the counters upward, so check-then-add
+        // cannot over-admit; consumers can only return credit. A parked
+        // recheck reads the session word with acquire ordering so the
+        // release RMW that woke it also publishes the stream/frame credit
+        // returned before it. The initial fast path keeps its historical
+        // relaxed loads: it adds no synchronization to the normal regime.
+        let session_ordering = if recheck {
+            std::sync::atomic::Ordering::Acquire
+        } else {
+            std::sync::atomic::Ordering::Relaxed
+        };
         let pending_stream = budget.stream.load(std::sync::atomic::Ordering::Relaxed) + len;
         let pending_frames = budget.frames.load(std::sync::atomic::Ordering::Relaxed) + 1;
-        let pending_session = self.pending_in.load(std::sync::atomic::Ordering::Relaxed) + len;
-        if pending_stream > MAX_STREAM_PENDING || pending_frames > MAX_STREAM_PENDING_FRAMES {
-            drop(receive_map);
-            tracing::warn!(
-                session_id = session_id,
-                "[Session] stream {} exceeded {} B pending — evicting",
-                stream_id,
-                MAX_STREAM_PENDING
-            );
-            let victim = self.streams.read().await.get(&stream_id).cloned();
-            if let Some(victim) = victim {
-                let owner = victim.owner();
-                let _ = self
-                    .write_control_frame_owned(Frame::control(Command::Fin, stream_id), owner)
-                    .await;
-                self.evict_stream_if_same(stream_id, &victim, AnyTlsError::StreamClosed)
-                    .await;
-            }
-            return Ok(());
+        let pending_session = self.pending_in.bytes(session_ordering) + len;
+        if pending_stream > MAX_STREAM_PENDING
+            || pending_frames > MAX_STREAM_PENDING_FRAMES
+            || pending_session > MAX_SESSION_PENDING
+        {
+            return ServerPushTry::Blocked {
+                frame,
+                budget: Arc::clone(budget),
+            };
         }
-        if pending_session > MAX_SESSION_PENDING {
-            drop(receive_map);
-            tracing::warn!(
-                session_id = session_id,
-                "[Session] session pending data exceeded {} B — closing",
-                MAX_SESSION_PENDING
-            );
-            let _ = self.close().await;
-            return Err(AnyTlsError::Protocol(
-                "session pending data limit exceeded".into(),
-            ));
-        }
+
         budget
             .stream
             .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
         budget
             .frames
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.pending_in
-            .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        self.pending_in.charge(len);
         if let Err(e) = tx.send(PendingBytes {
             bytes: frame.data,
             budget: Some(Arc::clone(budget)),
@@ -1223,11 +1411,101 @@ impl Session {
                 e
             );
         }
-        Ok(())
+        ServerPushTry::Enqueued
     }
 
-    /// Client two-frame rendezvous: decoded PSH frames enter their stream
-    /// queue immediately; `recv_loop` admits at most two unresolved frames
+    /// Hold one decoded PSH outside every queue until it fits exactly or
+    /// its generation retires. `recv_loop` awaits this function, so no
+    /// later frame — data or control — is decoded while it is parked.
+    /// The wait carries only the frame and its budget token: the sender
+    /// and receive entry are looked up again after every wake, which is
+    /// what prevents delivery into a recycled SID.
+    async fn park_server_push(&self, frame: Frame, budget: Arc<PendingBudget>) -> Result<()> {
+        let stream_id = frame.stream_id;
+        let len = frame.data.len();
+        #[cfg(test)]
+        self.wait_server_park_pre_arm_if_armed().await;
+        let _waiter = ServerParkedWaiter::arm(Arc::clone(&self.pending_in));
+        tracing::trace!(
+            session_id = self.id(),
+            "[Session] stream {} parked a {} B PSH at the receive limit",
+            stream_id,
+            len
+        );
+
+        let mut frame = frame;
+        #[cfg(test)]
+        let mut reported_parked = false;
+        loop {
+            // Arm the notification before the map/budget recheck. A
+            // release after this point either notifies the enabled waiter
+            // or leaves its one-shot permit; a release before arming was
+            // already ordered into the arm's acquire and is visible to
+            // this recheck. The notification itself is never a reservation.
+            let notified = self.pending_in.capacity.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let receive_map = self.stream_receive_tx.read().await;
+            let attempt = self.try_enqueue_server_push(&receive_map, frame, Some(&budget), true);
+            drop(receive_map);
+            match attempt {
+                ServerPushTry::Enqueued => {
+                    #[cfg(test)]
+                    self.note_server_park(stream_id, ServerParkEvent::Enqueued);
+                    return Ok(());
+                }
+                ServerPushTry::Ignored | ServerPushTry::Retired => {
+                    #[cfg(test)]
+                    self.note_server_park(stream_id, ServerParkEvent::Discarded);
+                    tracing::trace!(
+                        session_id = self.id(),
+                        "[Session] discarded parked PSH for retired stream {}",
+                        stream_id
+                    );
+                    return Ok(());
+                }
+                ServerPushTry::Blocked {
+                    frame: returned, ..
+                } => {
+                    frame = returned;
+                }
+            }
+
+            #[cfg(test)]
+            if !reported_parked {
+                self.note_server_park(stream_id, ServerParkEvent::Parked);
+                reported_parked = true;
+            }
+            let wait_closed = self.wait_closed();
+            tokio::pin!(wait_closed);
+            tokio::select! {
+                biased;
+                _ = &mut wait_closed => {
+                    #[cfg(test)]
+                    self.note_server_park(stream_id, ServerParkEvent::Closed);
+                    return Err(AnyTlsError::SessionClosed);
+                }
+                _ = &mut notified => {}
+            }
+        }
+    }
+
+    /// Server-side inbound PSH admission — admit immediately in the
+    /// normal regime, otherwise park the first inadmissible frame rather
+    /// than evicting its stream or closing the session.
+    async fn handle_server_push(&self, frame: Frame) -> Result<()> {
+        let receive_map = self.stream_receive_tx.read().await;
+        let attempt = self.try_enqueue_server_push(&receive_map, frame, None, false);
+        drop(receive_map);
+        match attempt {
+            ServerPushTry::Enqueued | ServerPushTry::Ignored | ServerPushTry::Retired => Ok(()),
+            ServerPushTry::Blocked { frame, budget } => self.park_server_push(frame, budget).await,
+        }
+    }
+
+    /// Client four-frame rendezvous: decoded PSH frames enter their stream
+    /// queue immediately; `recv_loop` admits at most four unresolved frames
     /// per session and waits for the oldest before another decode/read.
     ///
     /// A pre-SYNACK payload is data, not proof that a real ACK arrived.
@@ -1299,7 +1577,7 @@ impl Session {
     }
 
     /// Wait for the oldest outstanding client delivery whenever the
-    /// two-frame session window is full. Guards stay in wire order even
+    /// four-frame session window is full. Guards stay in wire order even
     /// across bare streams, preserving strict session frame ordering.
     async fn wait_client_delivery_window(
         &self,
@@ -5291,6 +5569,107 @@ mod server_protocol_tests {
         .expect("frame writer stalled")
     }
 
+    fn append_frame_wire(wire: &mut Vec<u8>, cmd: Command, sid: u32, data: &[u8]) {
+        wire.push(u8::from(cmd));
+        wire.extend_from_slice(&sid.to_be_bytes());
+        wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        wire.extend_from_slice(data);
+    }
+
+    fn patterned_bytes(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| seed.wrapping_add((i % 251) as u8))
+            .collect()
+    }
+
+    fn append_push_frames(wire: &mut Vec<u8>, sid: u32, data: &[u8]) {
+        for chunk in data.chunks(u16::MAX as usize) {
+            append_frame_wire(wire, Command::Push, sid, chunk);
+        }
+    }
+
+    async fn wait_frame_dispatch(
+        probe: &mut mpsc::UnboundedReceiver<(Command, u32, usize)>,
+        cmd: Command,
+        sid: u32,
+        len: usize,
+    ) {
+        time::timeout(Duration::from_secs(2), async {
+            while let Some(frame) = probe.recv().await {
+                if frame == (cmd, sid, len) {
+                    return;
+                }
+            }
+            panic!("frame probe closed before {cmd:?}/{sid}/{len}");
+        })
+        .await
+        .expect("frame dispatch stalled");
+    }
+
+    async fn write_v1_settings(peer: &mut DuplexStream, padding: &PaddingFactory) {
+        write_frame(
+            peer,
+            &settings_frame(&[("v", "1"), ("padding-md5", padding.md5())]),
+        )
+        .await;
+    }
+
+    async fn accept_syn(
+        peer: &mut DuplexStream,
+        accept: &mut mpsc::Receiver<Arc<Stream>>,
+        sid: u32,
+    ) -> Arc<Stream> {
+        write_frame(peer, &Frame::control(Command::Syn, sid)).await;
+        let stream = time::timeout(Duration::from_secs(2), accept.recv())
+            .await
+            .expect("stream accept stalled")
+            .expect("accept channel closed");
+        assert_eq!(stream.id(), sid);
+        stream
+    }
+
+    async fn next_park_event(
+        probe: &mut mpsc::UnboundedReceiver<(u32, ServerParkEvent)>,
+    ) -> (u32, ServerParkEvent) {
+        time::timeout(Duration::from_secs(2), probe.recv())
+            .await
+            .expect("park probe event stalled")
+            .expect("park probe closed")
+    }
+
+    async fn next_frame_event(
+        probe: &mut mpsc::UnboundedReceiver<(Command, u32, usize)>,
+    ) -> (Command, u32, usize) {
+        time::timeout(Duration::from_secs(2), probe.recv())
+            .await
+            .expect("frame probe event stalled")
+            .expect("frame probe closed")
+    }
+
+    async fn read_stream_exact(stream: &Arc<Stream>, len: usize) -> Vec<u8> {
+        let mut io = StreamIo::new(Arc::clone(stream));
+        let mut got = vec![0u8; len];
+        time::timeout(Duration::from_secs(2), io.read_exact(&mut got))
+            .await
+            .expect("stream read stalled")
+            .expect("stream read failed");
+        got
+    }
+
+    async fn server_budget(session: &Arc<Session>, sid: u32) -> Arc<PendingBudget> {
+        let receive_map = session.stream_receive_tx.read().await;
+        let StreamRxKind::Server { budget, .. } = &receive_map.get(&sid).unwrap().kind else {
+            panic!("stream {sid} does not have a server receive entry");
+        };
+        Arc::clone(budget)
+    }
+
+    fn session_pending(session: &Session) -> usize {
+        session
+            .pending_in
+            .bytes(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[tokio::test]
     async fn v2_settings_then_synack_in_wire_order() {
         let (io, mut peer) = duplex(1 << 16);
@@ -5522,46 +5901,650 @@ mod server_protocol_tests {
     }
 
     #[tokio::test]
-    async fn per_stream_pending_overflow_evicts_only_that_stream() {
-        let (io, mut peer) = duplex(1 << 16);
+    async fn fast_producer_stream_bytes_never_evicts() {
+        let (io, mut peer) = duplex(1 << 20);
         let padding = test_padding();
-        let (session, mut accept, _task) = spawn_server(io);
+        let (session, mut accept, task) = spawn_server(io);
 
         write_frame(
             &mut peer,
             &settings_frame(&[("v", "1"), ("padding-md5", padding.md5())]),
         )
         .await;
-        for sid in [1u32, 2] {
-            write_frame(&mut peer, &Frame::control(Command::Syn, sid)).await;
-            accept.recv().await.unwrap();
-        }
+        write_frame(&mut peer, &Frame::control(Command::Syn, 1)).await;
+        let stream = time::timeout(Duration::from_secs(2), accept.recv())
+            .await
+            .expect("stream accept stalled")
+            .expect("accept channel closed");
 
-        // Nobody drains stream 1: flood it past the 256 KiB per-stream
-        // pending bound. MAX_FRAME_PAYLOAD-sized PSH frames reach it in
-        // five sends.
-        let chunk = vec![0xAA; MAX_FRAME_PAYLOAD];
-        let mut sent = 0usize;
-        while sent <= MAX_STREAM_PENDING {
-            write_frame(&mut peer, &Frame::data(1, Bytes::copy_from_slice(&chunk))).await;
-            sent += chunk.len();
-        }
+        let mut probe = session.frame_probe();
+        let fill = patterned_bytes(MAX_STREAM_PENDING, 3);
+        let overflow = patterned_bytes(101, 113);
+        let mut wire = Vec::new();
+        append_push_frames(&mut wire, 1, &fill);
+        append_frame_wire(&mut wire, Command::Push, 1, &overflow);
+        append_frame_wire(&mut wire, Command::HeartRequest, 0, &[]);
+        peer.write_all(&wire).await.unwrap();
 
-        // Stream 1 is evicted; the session and stream 2 stay healthy —
-        // prove it by pushing one PSH to stream 2 and reading it back
-        // through the stream API.
-        write_frame(&mut peer, &Frame::data(2, Bytes::from_static(b"ok"))).await;
-        // The eviction is synchronous inside the read loop that just
-        // consumed the flood, so by the time a new frame lands the map
-        // already reflects it.
-        for _ in 0..50 {
-            if !session.has_active_streams().await || session.is_closed() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        // The probe is synchronous in dispatch order: when the unique
+        // 101-byte overflow frame is reached, every fill byte ahead of it
+        // has already been admitted. Only then return credit by consuming
+        // the first whole frame.
+        wait_frame_dispatch(&mut probe, Command::Push, 1, overflow.len()).await;
+        let first_len = u16::MAX as usize;
+        let mut io_stream = StreamIo::new(Arc::clone(&stream));
+        let mut first = vec![0u8; first_len];
+        time::timeout(Duration::from_secs(2), io_stream.read_exact(&mut first))
+            .await
+            .expect("first-frame read stalled")
+            .expect("first-frame read failed");
+        assert_eq!(first, fill[..first_len]);
+
+        // An overflow eviction would put a FIN ahead of the heartbeat
+        // answer. Lossless parking decodes the heartbeat only after the
+        // parked PSH fits, so the first outbound frame is the response.
+        let response = read_frame(&mut peer).await;
+        assert_eq!(response, Frame::control(Command::HeartResponse, 0));
+
+        let mut rest = vec![0u8; fill.len() - first_len + overflow.len()];
+        time::timeout(Duration::from_secs(2), io_stream.read_exact(&mut rest))
+            .await
+            .expect("remaining payload read stalled")
+            .expect("remaining payload read failed");
+        let mut expected = fill[first_len..].to_vec();
+        expected.extend_from_slice(&overflow);
+        assert_eq!(rest, expected);
         assert!(!session.is_closed());
-        assert!(session.has_active_streams().await, "stream 2 must survive");
+        assert!(session.has_active_streams().await);
+
+        drop(peer);
+        session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_stream_bytes_exact_fit_resumes_fifo_repeatedly() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let stream = accept_syn(&mut peer, &mut accept, 1).await;
+
+        let mut park_probe = session.server_park_probe();
+        let first = patterned_bytes(100, 3);
+        let second = patterned_bytes(100, 4);
+        let middle = patterned_bytes(MAX_STREAM_PENDING - 200, 5);
+        let parked_one = patterned_bytes(100, 110);
+        let parked_two = patterned_bytes(100, 111);
+        let mut wire = Vec::new();
+        append_frame_wire(&mut wire, Command::Push, 1, &first);
+        append_frame_wire(&mut wire, Command::Push, 1, &second);
+        append_push_frames(&mut wire, 1, &middle);
+        append_frame_wire(&mut wire, Command::Push, 1, &parked_one);
+        append_frame_wire(&mut wire, Command::Push, 1, &parked_two);
+        append_frame_wire(&mut wire, Command::HeartRequest, 0, &[]);
+        peer.write_all(&wire).await.unwrap();
+
+        let budget = server_budget(&session, 1).await;
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Parked)
+        );
+        assert!(session.server_park_waiter_armed());
+        assert_eq!(session_pending(&session), MAX_STREAM_PENDING);
+        assert_eq!(
+            budget.stream.load(std::sync::atomic::Ordering::Relaxed),
+            MAX_STREAM_PENDING
+        );
+
+        // Returning exactly the parked frame's length must admit it: the
+        // stream-byte ceiling is inclusive, with no low-water margin.
+        assert_eq!(read_stream_exact(&stream, first.len()).await, first);
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Enqueued)
+        );
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Parked)
+        );
+        assert_eq!(session_pending(&session), MAX_STREAM_PENDING);
+
+        assert_eq!(read_stream_exact(&stream, second.len()).await, second);
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Enqueued)
+        );
+        assert_eq!(
+            read_frame(&mut peer).await,
+            Frame::control(Command::HeartResponse, 0)
+        );
+        assert!(
+            !session.server_park_waiter_armed(),
+            "the heartbeat proves the park future returned and dropped its waiter guard"
+        );
+
+        let mut expected = middle.clone();
+        expected.extend_from_slice(&parked_one);
+        expected.extend_from_slice(&parked_two);
+        assert_eq!(read_stream_exact(&stream, expected.len()).await, expected);
+        assert_eq!(budget.stream.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(session_pending(&session), 0);
+        assert!(!session.is_closed());
+
+        drop(peer);
+        session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_stream_frame_count_exact_fit_uses_one_byte_frames() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let stream = accept_syn(&mut peer, &mut accept, 1).await;
+
+        let mut park_probe = session.server_park_probe();
+        let frames: Vec<Vec<u8>> = (0..MAX_STREAM_PENDING_FRAMES)
+            .map(|i| vec![(i % 251) as u8])
+            .collect();
+        let parked = vec![0x77];
+        let mut wire = Vec::new();
+        for frame in &frames {
+            append_frame_wire(&mut wire, Command::Push, 1, frame);
+        }
+        append_frame_wire(&mut wire, Command::Push, 1, &parked);
+        append_frame_wire(&mut wire, Command::HeartRequest, 0, &[]);
+        peer.write_all(&wire).await.unwrap();
+
+        let budget = server_budget(&session, 1).await;
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Parked)
+        );
+        assert_eq!(
+            budget.frames.load(std::sync::atomic::Ordering::Relaxed),
+            MAX_STREAM_PENDING_FRAMES
+        );
+        assert_eq!(
+            budget.stream.load(std::sync::atomic::Ordering::Relaxed),
+            MAX_STREAM_PENDING_FRAMES
+        );
+
+        // Consume the first complete one-byte item. That returns exactly one
+        // frame slot and one byte, so the one-byte parked frame is an exact fit.
+        assert_eq!(read_stream_exact(&stream, 1).await, frames[0]);
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Enqueued)
+        );
+        assert_eq!(
+            read_frame(&mut peer).await,
+            Frame::control(Command::HeartResponse, 0)
+        );
+
+        let mut expected = Vec::with_capacity(MAX_STREAM_PENDING_FRAMES);
+        for frame in &frames[1..] {
+            expected.extend_from_slice(frame);
+        }
+        expected.extend_from_slice(&parked);
+        assert_eq!(read_stream_exact(&stream, expected.len()).await, expected);
+        assert_eq!(budget.frames.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!session.is_closed());
+
+        drop(peer);
+        session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_session_bytes_exact_fit_across_streams_resumes_fifo() {
+        let (io, mut peer) = duplex(5 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+
+        let mut streams = Vec::new();
+        for sid in 1u32..=17 {
+            streams.push(accept_syn(&mut peer, &mut accept, sid).await);
+        }
+        let mut totals = vec![246_000usize; 16];
+        totals.push(MAX_SESSION_PENDING - 246_000 * 16);
+        assert_eq!(totals.iter().sum::<usize>(), MAX_SESSION_PENDING);
+        assert!(totals.iter().all(|total| *total < MAX_STREAM_PENDING));
+
+        let mut park_probe = session.server_park_probe();
+        let first = patterned_bytes(100, 81);
+        let mut target_fill = Vec::new();
+        let mut wire = Vec::new();
+        for sid in 1u32..=17 {
+            let total = totals[(sid - 1) as usize];
+            if sid == 1 {
+                append_frame_wire(&mut wire, Command::Push, sid, &first);
+                let rest = patterned_bytes(total - first.len(), sid as u8);
+                append_push_frames(&mut wire, sid, &rest);
+            } else {
+                let payload = patterned_bytes(total, sid as u8);
+                if sid == 17 {
+                    target_fill = payload.clone();
+                }
+                append_push_frames(&mut wire, sid, &payload);
+            }
+        }
+        let parked = patterned_bytes(100, 200);
+        append_frame_wire(&mut wire, Command::Push, 17, &parked);
+        append_frame_wire(&mut wire, Command::HeartRequest, 0, &[]);
+        peer.write_all(&wire).await.unwrap();
+
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (17, ServerParkEvent::Parked)
+        );
+        assert_eq!(session_pending(&session), MAX_SESSION_PENDING);
+
+        // Stream 1 contributed a whole 100-byte first frame. Consuming it is
+        // exactly enough aggregate credit for the 100-byte frame parked on
+        // stream 17, while stream 17 itself remains below its per-stream cap.
+        assert_eq!(read_stream_exact(&streams[0], first.len()).await, first);
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (17, ServerParkEvent::Enqueued)
+        );
+        assert_eq!(session_pending(&session), MAX_SESSION_PENDING);
+        assert_eq!(
+            read_frame(&mut peer).await,
+            Frame::control(Command::HeartResponse, 0)
+        );
+
+        let mut expected = target_fill.clone();
+        expected.extend_from_slice(&parked);
+        assert_eq!(
+            read_stream_exact(&streams[16], expected.len()).await,
+            expected
+        );
+        assert!(!session.is_closed());
+
+        drop(peer);
+        session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn credit_returned_before_park_arming_is_visible_on_recheck() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let stream = accept_syn(&mut peer, &mut accept, 1).await;
+
+        let mut park_probe = session.server_park_probe();
+        let entered = Arc::new(tokio::sync::Barrier::new(2));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        session.hold_server_park_pre_arm(Arc::clone(&entered), release_rx);
+
+        let first = patterned_bytes(100, 3);
+        let middle = patterned_bytes(MAX_STREAM_PENDING - first.len(), 5);
+        let parked = patterned_bytes(100, 110);
+        let mut wire = Vec::new();
+        append_frame_wire(&mut wire, Command::Push, 1, &first);
+        append_push_frames(&mut wire, 1, &middle);
+        append_frame_wire(&mut wire, Command::Push, 1, &parked);
+        append_frame_wire(&mut wire, Command::HeartRequest, 0, &[]);
+        peer.write_all(&wire).await.unwrap();
+
+        // The receive loop is stopped immediately before the waiter bit is
+        // armed. Return credit in that gap, then allow arming to continue.
+        time::timeout(Duration::from_secs(2), entered.wait())
+            .await
+            .expect("pre-arm hold was not reached");
+        assert!(!session.server_park_waiter_armed());
+        assert_eq!(read_stream_exact(&stream, first.len()).await, first);
+        release_tx.send(()).unwrap();
+
+        // No Parked state is ever entered: the acquire arm synchronizes with
+        // the release decrement and the first recheck sees exact-fit credit.
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Enqueued)
+        );
+        assert_eq!(
+            read_frame(&mut peer).await,
+            Frame::control(Command::HeartResponse, 0)
+        );
+
+        drop(peer);
+        session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_read_returns_no_credit_until_whole_frame_is_consumed() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let stream = accept_syn(&mut peer, &mut accept, 1).await;
+
+        let mut park_probe = session.server_park_probe();
+        let first = patterned_bytes(100, 3);
+        let middle = patterned_bytes(MAX_STREAM_PENDING - first.len(), 5);
+        let parked = patterned_bytes(100, 110);
+        let mut wire = Vec::new();
+        append_frame_wire(&mut wire, Command::Push, 1, &first);
+        append_push_frames(&mut wire, 1, &middle);
+        append_frame_wire(&mut wire, Command::Push, 1, &parked);
+        append_frame_wire(&mut wire, Command::HeartRequest, 0, &[]);
+        peer.write_all(&wire).await.unwrap();
+
+        let budget = server_budget(&session, 1).await;
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Parked)
+        );
+
+        // Half of the oldest frame leaves its PendingBytes alive. Neither the
+        // byte credit nor the frame credit may become visible to the waiter.
+        let mut stream_io = StreamIo::new(Arc::clone(&stream));
+        let mut first_half = vec![0u8; 50];
+        time::timeout(
+            Duration::from_secs(2),
+            stream_io.read_exact(&mut first_half),
+        )
+        .await
+        .expect("partial read stalled")
+        .expect("partial read failed");
+        assert_eq!(first_half, first[..50]);
+        assert_eq!(session_pending(&session), MAX_STREAM_PENDING);
+        assert_eq!(
+            budget.stream.load(std::sync::atomic::Ordering::Relaxed),
+            MAX_STREAM_PENDING
+        );
+        assert!(
+            park_probe.try_recv().is_err(),
+            "a partial read must not wake or admit the parked frame"
+        );
+
+        let mut second_half = vec![0u8; 50];
+        time::timeout(
+            Duration::from_secs(2),
+            stream_io.read_exact(&mut second_half),
+        )
+        .await
+        .expect("completing read stalled")
+        .expect("completing read failed");
+        assert_eq!(second_half, first[50..]);
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Enqueued)
+        );
+        assert_eq!(
+            read_frame(&mut peer).await,
+            Frame::control(Command::HeartResponse, 0)
+        );
+
+        drop(peer);
+        session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retired_generation_discards_parked_frame_before_sid_reuse() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let old_stream = accept_syn(&mut peer, &mut accept, 7).await;
+
+        let mut park_probe = session.server_park_probe();
+        let first = patterned_bytes(100, 3);
+        let middle = patterned_bytes(MAX_STREAM_PENDING - first.len(), 5);
+        let parked = patterned_bytes(100, 110);
+        let mut wire = Vec::new();
+        append_frame_wire(&mut wire, Command::Push, 7, &first);
+        append_push_frames(&mut wire, 7, &middle);
+        append_frame_wire(&mut wire, Command::Push, 7, &parked);
+        peer.write_all(&wire).await.unwrap();
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (7, ServerParkEvent::Parked)
+        );
+
+        // Retire the generation locally while retaining its reader. The FIN
+        // commit evicts the receive generation; the parked frame must be
+        // discarded by the generation-token recheck, not delivered later.
+        old_stream.close();
+        let fin = read_frame(&mut peer).await;
+        assert_eq!(fin, Frame::control(Command::Fin, 7));
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (7, ServerParkEvent::Discarded)
+        );
+
+        // The retained reader still owns the old generation's already queued
+        // bytes and can drain them after eviction, returning their credit.
+        let mut old_expected = first.clone();
+        old_expected.extend_from_slice(&middle);
+        assert_eq!(
+            read_stream_exact(&old_stream, old_expected.len()).await,
+            old_expected
+        );
+        assert_eq!(session_pending(&session), 0);
+
+        // Reuse the SID and send a distinct payload. If the discarded frame
+        // were ever attached to the reused generation, it would be FIFO ahead
+        // of this payload; the byte-exact read proves that never happens.
+        let reused_stream = accept_syn(&mut peer, &mut accept, 7).await;
+        assert!(!Arc::ptr_eq(&old_stream, &reused_stream));
+        let new_payload = patterned_bytes(97, 211);
+        write_frame(
+            &mut peer,
+            &Frame::data(7, Bytes::copy_from_slice(&new_payload)),
+        )
+        .await;
+        assert_eq!(
+            read_stream_exact(&reused_stream, new_payload.len()).await,
+            new_payload
+        );
+        assert!(!session.server_park_waiter_armed());
+
+        drop(peer);
+        session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_close_wakes_parked_receiver_and_clears_waiter() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let _stream = accept_syn(&mut peer, &mut accept, 1).await;
+
+        let mut park_probe = session.server_park_probe();
+        let mut wire = Vec::new();
+        append_push_frames(&mut wire, 1, &patterned_bytes(MAX_STREAM_PENDING, 3));
+        append_frame_wire(&mut wire, Command::Push, 1, &patterned_bytes(100, 110));
+        peer.write_all(&wire).await.unwrap();
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Parked)
+        );
+        assert!(session.server_park_waiter_armed());
+
+        session.close().await.unwrap();
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Closed)
+        );
+        task.await.unwrap();
+        assert!(!session.server_park_waiter_armed());
+    }
+
+    #[tokio::test]
+    async fn cancelling_server_task_clears_parked_waiter() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let _stream = accept_syn(&mut peer, &mut accept, 1).await;
+
+        let mut park_probe = session.server_park_probe();
+        let mut wire = Vec::new();
+        append_push_frames(&mut wire, 1, &patterned_bytes(MAX_STREAM_PENDING, 3));
+        append_frame_wire(&mut wire, Command::Push, 1, &patterned_bytes(100, 110));
+        peer.write_all(&wire).await.unwrap();
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Parked)
+        );
+        assert!(session.server_park_waiter_armed());
+
+        task.abort();
+        let err = task.await.unwrap_err();
+        assert!(err.is_cancelled());
+        assert!(
+            !session.server_park_waiter_armed(),
+            "dropping the receive future must drop the waiter guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_and_other_stream_frames_wait_in_wire_order_behind_park() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let blocked_stream = accept_syn(&mut peer, &mut accept, 1).await;
+        let other_stream = accept_syn(&mut peer, &mut accept, 2).await;
+
+        let mut park_probe = session.server_park_probe();
+        let mut frame_probe = session.frame_probe();
+        let first = patterned_bytes(100, 3);
+        let middle = patterned_bytes(MAX_STREAM_PENDING - first.len(), 5);
+        let parked = patterned_bytes(99, 110);
+        let other_payload = patterned_bytes(37, 42);
+        let mut wire = Vec::new();
+        append_frame_wire(&mut wire, Command::Push, 1, &first);
+        append_push_frames(&mut wire, 1, &middle);
+        append_frame_wire(&mut wire, Command::Push, 1, &parked);
+        append_frame_wire(&mut wire, Command::Push, 2, &other_payload);
+        append_frame_wire(&mut wire, Command::HeartRequest, 0, &[]);
+        append_frame_wire(&mut wire, Command::Fin, 2, &[]);
+        peer.write_all(&wire).await.unwrap();
+
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Parked)
+        );
+        wait_frame_dispatch(&mut frame_probe, Command::Push, 1, parked.len()).await;
+        assert!(
+            frame_probe.try_recv().is_err(),
+            "frames behind the parked PSH in the same input batch must not dispatch"
+        );
+
+        assert_eq!(read_stream_exact(&blocked_stream, first.len()).await, first);
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Enqueued)
+        );
+        assert_eq!(
+            next_frame_event(&mut frame_probe).await,
+            (Command::Push, 2, other_payload.len())
+        );
+        assert_eq!(
+            next_frame_event(&mut frame_probe).await,
+            (Command::HeartRequest, 0, 0)
+        );
+        assert_eq!(
+            next_frame_event(&mut frame_probe).await,
+            (Command::Fin, 2, 0)
+        );
+        assert_eq!(
+            read_frame(&mut peer).await,
+            Frame::control(Command::HeartResponse, 0)
+        );
+        assert_eq!(
+            read_stream_exact(&other_stream, other_payload.len()).await,
+            other_payload
+        );
+
+        drop(peer);
+        session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unrelated_stream_passes_when_full_stream_has_no_blocked_frame() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let _full_stream = accept_syn(&mut peer, &mut accept, 1).await;
+        let other_stream = accept_syn(&mut peer, &mut accept, 2).await;
+
+        let mut park_probe = session.server_park_probe();
+        let other_payload = patterned_bytes(37, 42);
+        let mut wire = Vec::new();
+        append_push_frames(&mut wire, 1, &patterned_bytes(MAX_STREAM_PENDING, 3));
+        append_frame_wire(&mut wire, Command::Push, 2, &other_payload);
+        append_frame_wire(&mut wire, Command::HeartRequest, 0, &[]);
+        peer.write_all(&wire).await.unwrap();
+
+        assert_eq!(
+            read_stream_exact(&other_stream, other_payload.len()).await,
+            other_payload
+        );
+        assert_eq!(
+            read_frame(&mut peer).await,
+            Frame::control(Command::HeartResponse, 0)
+        );
+        assert!(
+            park_probe.try_recv().is_err(),
+            "a full unrelated stream must not pause admission of a fitting frame"
+        );
+
+        drop(peer);
+        session.close().await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dead_consumer_parked_occupancy_is_bounded_without_timer_eviction() {
+        let (io, mut peer) = duplex(1 << 20);
+        let padding = test_padding();
+        let (session, mut accept, task) = spawn_server(io);
+        write_v1_settings(&mut peer, &padding).await;
+        let _stream = accept_syn(&mut peer, &mut accept, 1).await;
+
+        let mut park_probe = session.server_park_probe();
+        let mut wire = Vec::new();
+        append_push_frames(&mut wire, 1, &patterned_bytes(MAX_STREAM_PENDING, 3));
+        append_frame_wire(&mut wire, Command::Push, 1, &patterned_bytes(100, 110));
+        peer.write_all(&wire).await.unwrap();
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Parked)
+        );
+        assert_eq!(session_pending(&session), MAX_STREAM_PENDING);
+        assert!(session.server_park_waiter_armed());
+
+        // No drain and a large amount of paused time: there is no timer,
+        // eviction, or unbounded growth in the admitted byte budget.
+        time::advance(Duration::from_secs(6 * 60 * 60)).await;
+        assert_eq!(session_pending(&session), MAX_STREAM_PENDING);
+        assert!(session.server_park_waiter_armed());
+        assert!(session.has_active_streams().await);
+        assert!(!session.is_closed());
+
+        // Session close is one recovery path even when the consumer never drains.
+        session.close().await.unwrap();
+        assert_eq!(
+            next_park_event(&mut park_probe).await,
+            (1, ServerParkEvent::Closed)
+        );
+        task.await.unwrap();
+        assert!(!session.server_park_waiter_armed());
     }
 
     #[tokio::test]
