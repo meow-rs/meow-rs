@@ -238,10 +238,7 @@ async fn serve_echo(
                         let mut response =
                             vec![h3::Header::new(b":status", status_text.as_bytes())];
                         if let Some(value) = behavior.capsule_header {
-                            response.push(h3::Header::new(
-                                b"capsule-protocol",
-                                value.as_bytes(),
-                            ));
+                            response.push(h3::Header::new(b"capsule-protocol", value.as_bytes()));
                         }
                         h3c.send_response(peer, stream, &response, false).unwrap();
                         if let Some(capsule) = &behavior.post_capsule {
@@ -768,7 +765,6 @@ async fn adapter_reset_sessions_respawns_cleanly() {
     fixture.server.abort();
 }
 
-
 // ── Wire-deviation negative paths (P1-5): each drives the production
 // driver against a mock peer violating exactly one contract arm.
 
@@ -893,7 +889,6 @@ async fn oversize_datagram_does_not_stall_legal_frames() {
     fixture.server.abort();
 }
 
-
 // ── §6 freeze negative paths (P1-2) ──
 
 /// A v6-only node whose path budget never reaches the 1280 floor fails
@@ -902,13 +897,8 @@ async fn oversize_datagram_does_not_stall_legal_frames() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v6_only_node_below_floor_fails_establishment() {
     let fixture = start_fixture().await;
-    let (_tx, verdict) = spawn_driver_full(
-        &fixture,
-        None,
-        Some("2001:db8::2".parse().unwrap()),
-        1000,
-    )
-    .await;
+    let (_tx, verdict) =
+        spawn_driver_full(&fixture, None, Some("2001:db8::2".parse().unwrap()), 1000).await;
     assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
     assert!(!verdict.was_ready(), "the session must never publish Ready");
     fixture.server.abort();
@@ -941,7 +931,9 @@ async fn dual_stack_narrow_path_degrades_to_v4_ready() {
         .expect("reply channel")
         .expect("udp bind succeeds");
     let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
-    conn.write_packet(b"v4-degraded", &target).await.expect("write");
+    conn.write_packet(b"v4-degraded", &target)
+        .await
+        .expect("write");
     let mut buf = [0u8; 64];
     let (n, _from) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
         .await
@@ -959,8 +951,7 @@ async fn dual_stack_narrow_path_degrades_to_v4_ready() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_mtu_drives_udp_payload_cap() {
     let fixture = start_fixture().await;
-    let (tx, _verdict) =
-        spawn_driver_full(&fixture, Some(CLIENT_INNER), None, 1000).await;
+    let (tx, _verdict) = spawn_driver_full(&fixture, Some(CLIENT_INNER), None, 1000).await;
     let (reply, answer) = oneshot::channel();
     tx.send(MasqueMsg::UdpBind {
         has_v4: true,
@@ -1010,7 +1001,6 @@ async fn frozen_mtu_drives_udp_payload_cap() {
     tx.send(MasqueMsg::Shutdown).await.ok();
     fixture.server.abort();
 }
-
 
 // ── §3 backpressure acceptance (P1-3) ──
 
@@ -1099,7 +1089,9 @@ async fn stress_blocked_tx_rx_flood_and_commands() {
         .expect("reply channel")
         .expect("udp bind succeeds");
     let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
-    conn.write_packet(b"pre-block", &target).await.expect("write");
+    conn.write_packet(b"pre-block", &target)
+        .await
+        .expect("write");
     let mut buf = [0u8; 64];
     tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
         .await
@@ -1158,7 +1150,6 @@ async fn stress_blocked_tx_rx_flood_and_commands() {
     fixture.server.abort();
 }
 
-
 // ── §4 typed failure classification (P1-6) ──
 
 async fn adapter_dial_error(adapter: &MasqueAdapter) -> meow_common::MeowError {
@@ -1204,7 +1195,8 @@ async fn status_503_backoff_and_501_terminal_are_cached() {
             ..Behavior::default()
         })
         .await;
-        let adapter = MasqueAdapter::new(test_config("t5xx", fixture.pin(), fixture.endpoint.port()));
+        let adapter =
+            MasqueAdapter::new(test_config("t5xx", fixture.pin(), fixture.endpoint.port()));
         let _first = adapter_dial_error(&adapter).await;
         let attempts = fixture.capture.lock().unwrap().source_ports.len();
         let _second = adapter_dial_error(&adapter).await;

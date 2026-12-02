@@ -642,13 +642,7 @@ mod packet_conn_socket {
             remote: SocketAddr,
             target: UdpTarget,
         ) -> Self {
-            Self::with_queue_filtered(
-                conn,
-                remote,
-                INBOUND_QUEUE,
-                OUTBOUND_QUEUE,
-                Some(target),
-            )
+            Self::with_queue_filtered(conn, remote, INBOUND_QUEUE, OUTBOUND_QUEUE, Some(target))
         }
 
         /// `new` with explicit queue depths — tests shrink the channels
@@ -2325,9 +2319,8 @@ mod tests {
 
         struct MixedConn {
             remote: SocketAddr,
-            read_rx: tokio::sync::Mutex<
-                tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>,
-            >,
+            read_rx:
+                tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>>,
         }
 
         #[async_trait]
@@ -2380,8 +2373,11 @@ mod tests {
         );
         // A v4-mapped alias of the peer passes the canonical match.
         tx.send((b"good2".to_vec(), foreign)).unwrap();
-        tx.send((b"alias".to_vec(), "[::ffff:203.0.113.7]:443".parse().unwrap()))
-            .unwrap();
+        tx.send((
+            b"alias".to_vec(),
+            "[::ffff:203.0.113.7]:443".parse().unwrap(),
+        ))
+        .unwrap();
         let mut raw2 = [0u8; 64];
         let mut rb2 = ReadBuf::new(&mut raw2);
         poll_fn(|cx| sock.poll_recv(cx, &mut rb2))

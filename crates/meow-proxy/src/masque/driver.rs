@@ -957,10 +957,7 @@ impl MasqueWire {
                                 self.ready_since = Some(StdInstant::now());
                                 debug!(
                                     "masque {}: session Ready (inner mtu {}, v4 {}, v6 {})",
-                                    self.name,
-                                    freeze.effective_mtu,
-                                    freeze.v4,
-                                    freeze.v6
+                                    self.name, freeze.effective_mtu, freeze.v4, freeze.v6
                                 );
                             }
                         }
@@ -1342,15 +1339,15 @@ impl MasqueDriver {
         if self.wire.stage != Stage::Ready {
             match msg {
                 MasqueMsg::DialTcp { reply, .. } if self.pending_admissions.len() >= 64 => {
-                    let _ = reply.send(Err(meow_common::MeowError::Io(meow_common::local_resource_limit(
-                        "pending admission capacity exhausted",
-                    ))));
+                    let _ = reply.send(Err(meow_common::MeowError::Io(
+                        meow_common::local_resource_limit("pending admission capacity exhausted"),
+                    )));
                     return;
                 }
                 MasqueMsg::UdpBind { reply, .. } if self.pending_admissions.len() >= 64 => {
-                    let _ = reply.send(Err(meow_common::MeowError::Io(meow_common::local_resource_limit(
-                        "pending admission capacity exhausted",
-                    ))));
+                    let _ = reply.send(Err(meow_common::MeowError::Io(
+                        meow_common::local_resource_limit("pending admission capacity exhausted"),
+                    )));
                     return;
                 }
                 MasqueMsg::DialTcp { .. } | MasqueMsg::UdpBind { .. } => {

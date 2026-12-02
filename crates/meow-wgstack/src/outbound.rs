@@ -1471,7 +1471,10 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
 
         // A legal datagram still writes — the association is intact.
-        let n = conn.write_packet(&vec![0u8; 1200], &target).await.expect("legal write");
+        let n = conn
+            .write_packet(&vec![0u8; 1200], &target)
+            .await
+            .expect("legal write");
         assert_eq!(n, 1200);
         conn.close().ok();
     }
@@ -1499,10 +1502,8 @@ mod tests {
             },
         );
         let _ = &mut stack;
-        let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec![
-            "0.0.0.0/0".parse().unwrap(),
-            "::/0".parse().unwrap(),
-        ]);
+        let allowed: Arc<Vec<ipnet::IpNet>> =
+            Arc::new(vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]);
         let (reply, rx) = oneshot::channel();
         stack.udp_bind(allowed, true, true, reply);
         let conn = rx.await.expect("reply").expect("bind succeeds");
@@ -1532,7 +1533,10 @@ mod tests {
         let conn = rx.await.expect("reply").expect("bind succeeds");
         let target: SocketAddr = "203.0.113.7:53".parse().unwrap();
         let big = vec![0u8; 2048];
-        let n = conn.write_packet(&big, &target).await.expect("uncapped write");
+        let n = conn
+            .write_packet(&big, &target)
+            .await
+            .expect("uncapped write");
         assert_eq!(n, 2048);
         conn.close().ok();
     }

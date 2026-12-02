@@ -467,7 +467,6 @@ impl CapsuleParser {
 mod tests {
     use super::*;
 
-
     fn capsule_bytes(capsule_type: u64, body: &[u8]) -> Vec<u8> {
         let mut out = varint(capsule_type);
         out.extend_from_slice(&varint(body.len() as u64));

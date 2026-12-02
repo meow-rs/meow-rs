@@ -288,55 +288,56 @@ impl MasqueAdapter {
         // `internal` stays false — the WG adapter's lazy-front
         // accounting rule: this association is the only dial signal a
         // lazy front sees for the tunnel's whole lifetime.
-        let (conn, endpoint_addr, filter_target) = match dialer.dial_udp_conn(target.clone(), false).await {
-            Ok(conn) => {
-                // A Name-bound success must not trigger a redundant
-                // local DNS lookup (spec §8): the front resolved the
-                // name on its own path and the conn ignores the write
-                // addr, so the unspecified-port placeholder is the
-                // correct write destination. The source check carries
-                // the target's own `src_matches` semantics instead —
-                // full canonical match for a literal, port-level for a
-                // name.
-                let endpoint_addr = target.write_dst();
-                (conn, endpoint_addr, target.clone())
-            }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::Unsupported
-                    && matches!(target, UdpTarget::Name { .. }) =>
-            {
-                let endpoints = self
-                    .resolve_checked(&self.config.server, self.config.port)
-                    .await?;
-                let mut last_err: Option<std::io::Error> = None;
-                let mut bound = None;
-                for addr in endpoints {
-                    match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
-                        Ok(conn) => {
-                            bound = Some((conn, addr));
-                            break;
+        let (conn, endpoint_addr, filter_target) =
+            match dialer.dial_udp_conn(target.clone(), false).await {
+                Ok(conn) => {
+                    // A Name-bound success must not trigger a redundant
+                    // local DNS lookup (spec §8): the front resolved the
+                    // name on its own path and the conn ignores the write
+                    // addr, so the unspecified-port placeholder is the
+                    // correct write destination. The source check carries
+                    // the target's own `src_matches` semantics instead —
+                    // full canonical match for a literal, port-level for a
+                    // name.
+                    let endpoint_addr = target.write_dst();
+                    (conn, endpoint_addr, target.clone())
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::Unsupported
+                        && matches!(target, UdpTarget::Name { .. }) =>
+                {
+                    let endpoints = self
+                        .resolve_checked(&self.config.server, self.config.port)
+                        .await?;
+                    let mut last_err: Option<std::io::Error> = None;
+                    let mut bound = None;
+                    for addr in endpoints {
+                        match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
+                            Ok(conn) => {
+                                bound = Some((conn, addr));
+                                break;
+                            }
+                            Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
                         }
-                        Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
+                    }
+                    match bound {
+                        // The fallback dialed a literal — the filter takes
+                        // the stricter full canonical match of what was
+                        // actually dialed, not the name's port semantics.
+                        Some((conn, addr)) => (conn, addr, UdpTarget::Addr(addr)),
+                        None => {
+                            return Err(match last_err {
+                                Some(e) => MeowError::Io(e),
+                                None => MeowError::Proxy(format!(
+                                    "masque {}: no usable endpoint address",
+                                    self.config.name
+                                )),
+                            })
+                        }
                     }
                 }
-                match bound {
-                    // The fallback dialed a literal — the filter takes
-                    // the stricter full canonical match of what was
-                    // actually dialed, not the name's port semantics.
-                    Some((conn, addr)) => (conn, addr, UdpTarget::Addr(addr)),
-                    None => {
-                        return Err(match last_err {
-                            Some(e) => MeowError::Io(e),
-                            None => MeowError::Proxy(format!(
-                                "masque {}: no usable endpoint address",
-                                self.config.name
-                            )),
-                        })
-                    }
-                }
-            }
-            Err(e) => return Err(MeowError::Io(e)),
-        };
+                Err(e) => return Err(MeowError::Io(e)),
+            };
         let socket = PacketConnSocket::new_source_filtered(conn, endpoint_addr, filter_target);
         Ok((
             MasqueSocket::Io {
@@ -647,6 +648,13 @@ impl MasqueAdapter {
             }) {
                 Ok(v) => v,
                 Err(e) => {
+                    // Driver construction failing is endpoint-local
+                    // resource exhaustion — network-class for fallback,
+                    // logged so the final error path stays honest.
+                    tracing::debug!(
+                        "masque {}: driver spawn failed for a candidate: {e}",
+                        self.config.name
+                    );
                     last_network = true;
                     continue;
                 }
@@ -829,7 +837,6 @@ impl Drop for MasqueAdapter {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,8 +886,7 @@ mod tests {
     /// the reachable target as a family mismatch.
     #[tokio::test]
     async fn dns_selection_filters_to_configured_families() {
-        let adapter =
-            MasqueAdapter::new(v4_only_config()).with_resolver(Arc::new(V6FirstResolver));
+        let adapter = MasqueAdapter::new(v4_only_config()).with_resolver(Arc::new(V6FirstResolver));
         let meta = Metadata {
             network: Network::Tcp,
             host: "dual.example".into(),

@@ -246,7 +246,10 @@ mod tests {
     }
 
     fn inner_addrs() -> [Option<IpAddr>; 2] {
-        [Some(IpAddr::from([10, 0, 0, 2])), Some("2001:db8::1".parse().unwrap())]
+        [
+            Some(IpAddr::from([10, 0, 0, 2])),
+            Some("2001:db8::1".parse().unwrap()),
+        ]
     }
 
     /// One DATAGRAM carries exactly one packet: bytes past the declared

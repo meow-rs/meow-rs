@@ -3385,10 +3385,14 @@ mod tests {
             rx: tokio::sync::Mutex::new(rrx),
             tx: wtx,
             wake: waketx,
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             allowed: Arc::new(vec!["10.0.0.0/8".parse().unwrap(), "::/0".parse().unwrap()]),
             has_v4: true,
             has_v6: false,
+            // WG keeps its uncapped write semantics — the payload caps
+            // are the MASQUE-only pre-enqueue refusal.
+            max_payload_v4: None,
+            max_payload_v6: None,
         };
         let outside = "8.8.8.8:53".parse().unwrap();
         let err = conn.write_packet(b"x", &outside).await.unwrap_err();

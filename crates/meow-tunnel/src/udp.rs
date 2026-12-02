@@ -504,7 +504,10 @@ async fn forward_nat_hit(tunnel: &TunnelInner, key: (SocketAddr, SocketAddr), da
         // must keep using it. Every other write error is upstream death
         // and still evicts (compare-and-remove as before).
         if meow_common::MeowError::is_io_kind(&e, std::io::ErrorKind::InvalidInput) {
-            debug!("UDP per-packet rejection for {} -> {}: {}", src, dst_addr, e);
+            debug!(
+                "UDP per-packet rejection for {} -> {}: {}",
+                src, dst_addr, e
+            );
             session.touch();
         } else {
             debug!("UDP write error for {} -> {}: {}", src, dst_addr, e);
@@ -1021,7 +1024,8 @@ mod tests {
             Ok((0, "0.0.0.0:0".parse().unwrap()))
         }
         async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
-            self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if buf.len() > 100 {
                 return Err(MeowError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -1478,14 +1482,15 @@ mod tests {
         let tunnel = mk_tunnel();
         let inner = tunnel.inner();
         let key = mk_key(7);
-        inner
-            .nat_table
-            .insert(key, Arc::new(UdpSession::new(
+        inner.nat_table.insert(
+            key,
+            Arc::new(UdpSession::new(
                 Box::new(OversizeOncePacketConn {
                     writes: AtomicUsize::new(0),
                 }),
                 Arc::from("test"),
-            )));
+            )),
+        );
         // Oversize datagram: per-packet InvalidInput.
         assert!(forward_nat_hit(inner, key, &[0u8; 101]).await);
         assert!(
@@ -1497,12 +1502,13 @@ mod tests {
         assert!(inner.nat_table.contains_key(&key));
         // A dead upstream (any other error) still evicts.
         let key2 = mk_key(8);
-        inner
-            .nat_table
-            .insert(key2, Arc::new(UdpSession::new(
+        inner.nat_table.insert(
+            key2,
+            Arc::new(UdpSession::new(
                 Box::new(FailingPacketConn),
                 Arc::from("test"),
-            )));
+            )),
+        );
         assert!(forward_nat_hit(inner, key2, &[0u8; 50]).await);
         assert!(
             !inner.nat_table.contains_key(&key2),
