@@ -107,6 +107,10 @@ struct Behavior {
     /// client's `dgram_max_writable_len` derives from it, so this is
     /// how the mock narrows the path budget for the §6 freeze.
     max_recv_udp_payload: Option<usize>,
+    /// Once the CONNECT stream is known, push this many small valid
+    /// inner datagrams toward the client independent of any echo —
+    /// sustained-RX pressure for the backpressure acceptance.
+    flood_datagrams: u32,
 }
 
 impl Default for Behavior {
@@ -118,6 +122,7 @@ impl Default for Behavior {
             post_capsule: None,
             inject_oversize_dgram: false,
             max_recv_udp_payload: None,
+            flood_datagrams: 0,
         }
     }
 }
@@ -172,6 +177,7 @@ async fn serve_echo(
     udp_echo.bind(IpListenEndpoint::from(ECHO_PORT)).unwrap();
     let udp_handle = sockets.add(udp_echo);
 
+    let mut flood_left = behavior.flood_datagrams;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     while tokio::time::Instant::now() < deadline {
         let timeout = conn
@@ -297,6 +303,36 @@ async fn serve_echo(
                     let _ = udp_socket.send_slice(&buf[..n], meta);
                 }
                 Err(_) => break,
+            }
+        }
+
+        // Sustained-RX pressure: valid inner v4 UDP datagrams aimed at
+        // the client's inner address, independent of echo traffic.
+        if let Some(expect_stream) = connect_stream {
+            while flood_left > 0 {
+                // v4 header + minimal UDP header + payload, dst client.
+                let mut pkt = vec![0u8; 20 + 8 + 4];
+                pkt[0] = 0x45;
+                let total = pkt.len() as u16;
+                pkt[2..4].copy_from_slice(&total.to_be_bytes());
+                pkt[8] = 64;
+                pkt[9] = 17;
+                pkt[12..16].copy_from_slice(&SERVER_INNER.octets());
+                pkt[16..20].copy_from_slice(&CLIENT_INNER.octets());
+                pkt[20..22].copy_from_slice(&7u16.to_be_bytes());
+                pkt[22..24].copy_from_slice(&7u16.to_be_bytes());
+                pkt[24..26].copy_from_slice(&12u16.to_be_bytes());
+                if pkt.len() + 16 > dg_scratch.len() {
+                    dg_scratch.resize(pkt.len() + 16, 0);
+                }
+                let Ok(frame) = encode_ip_datagram_into(expect_stream, &pkt, &mut dg_scratch)
+                else {
+                    break;
+                };
+                if peer.dgram_send(&dg_scratch[..frame]).is_err() {
+                    break;
+                }
+                flood_left -= 1;
             }
         }
 
@@ -965,6 +1001,153 @@ async fn frozen_mtu_drives_udp_payload_cap() {
         .expect("echo within deadline — association survived the oversize rejection")
         .expect("read");
     assert_eq!(&buf[..n], b"still-healthy");
+    tx.send(MasqueMsg::Shutdown).await.ok();
+    fixture.server.abort();
+}
+
+
+// ── §3 backpressure acceptance (P1-3) ──
+
+/// A send-throttling `SocketIo`: while the flag is set every send
+/// answers `Pending` — the `try_send` noop-poll maps that to
+/// `WouldBlock`, exactly the wedged-endpoint shape the review demands.
+struct ThrottledIo {
+    inner: UdpSocket,
+    blocked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl meow_transport::datagram::SocketIo for ThrottledIo {
+    fn poll_send(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.blocked.load(std::sync::atomic::Ordering::Relaxed) {
+            return std::task::Poll::Pending;
+        }
+        use tokio::net::UdpSocket as U;
+        U::poll_send(&self.inner, cx, buf)
+    }
+    fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use tokio::net::UdpSocket as U;
+        U::poll_recv(&self.inner, cx, buf)
+    }
+    fn local_addr_hint(&self) -> Option<SocketAddr> {
+        self.inner.local_addr().ok()
+    }
+}
+
+/// Sustained RX + blocked TX + command pressure at once: the session
+/// keeps answering local commands, never dies of starved timers, and
+/// the datagrams queued through the block flush in exact FIFO order
+/// once the endpoint unwedges — the queue-head retry contract.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stress_blocked_tx_rx_flood_and_commands() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = start_fixture_with(Behavior {
+        flood_datagrams: 400,
+        ..Behavior::default()
+    })
+    .await;
+    let blocked = Arc::new(AtomicBool::new(false));
+    let raw = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    raw.connect(fixture.endpoint).await.unwrap();
+    let io = ThrottledIo {
+        inner: raw,
+        blocked: Arc::clone(&blocked),
+    };
+    let (tx, _handle, verdict) = spawn_driver(DriverInput {
+        name: "loopback-stress".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: identity(),
+        pin: fixture.pin(),
+        socket: super::driver::MasqueSocket::Io { io: Box::new(io) },
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_timeout: Duration::from_secs(8),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+
+    // Reach Ready first: bind and echo once.
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    conn.write_packet(b"pre-block", &target).await.expect("write");
+    let mut buf = [0u8; 64];
+    tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
+        .await
+        .expect("pre-block echo")
+        .expect("read");
+
+    // Wedge the endpoint. Under sustained RX flood + a full write pipe:
+    // command pressure must still be answered — UDP binds are local
+    // admissions, so their replies prove the mailbox rounds and pass
+    // structure survive.
+    blocked.store(true, Ordering::Relaxed);
+    for i in 0..4u8 {
+        let (reply, answer) = oneshot::channel();
+        tx.send(MasqueMsg::UdpBind {
+            has_v4: true,
+            has_v6: false,
+            reply,
+        })
+        .await
+        .expect("mailbox open");
+        tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .unwrap_or_else(|_| panic!("command {i} answered under blocked TX"))
+            .expect("reply channel")
+            .expect("bind succeeds under pressure");
+    }
+
+    // Queue the ordering probe through the block: ten datagrams whose
+    // echo sequence must come back in exact FIFO order — the TX queue
+    // head is retried, never dropped or reordered.
+    for i in 0..10u8 {
+        conn.write_packet(&[b's', i], &target)
+            .await
+            .expect("write during block");
+    }
+    // Hold the wedge long enough that starved timers would cost the
+    // session, then release.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        verdict.class(),
+        ExitClass::Running,
+        "the session must survive the pressure window"
+    );
+    blocked.store(false, Ordering::Relaxed);
+
+    for i in 0..10u8 {
+        let (n, _) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("echo {i} arrives after release"))
+            .expect("read");
+        assert_eq!(&buf[..n], &[b's', i], "FIFO head-retry order at {i}");
+    }
+
+    assert_eq!(verdict.class(), ExitClass::Running);
     tx.send(MasqueMsg::Shutdown).await.ok();
     fixture.server.abort();
 }

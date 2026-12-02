@@ -58,6 +58,18 @@ const RX_BATCH: usize = 256;
 /// Spec §3 ingress bound: packets held across the device queues, the
 /// single-task equivalent of the spec's 256-deep receive channel.
 const RX_INGRESS_PACKETS: usize = 256;
+/// Hard bound on QUIC ciphertext waiting for the endpoint socket —
+/// past it `flush_quic` stops pulling, so backpressure reaches the
+/// QUIC loss/flow-control machinery instead of staging unbounded
+/// memory behind a blocked wire.
+const OUTBOX_CAP_PACKETS: usize = 64;
+/// Mailbox items serviced per pass — a continuously refilled mailbox
+/// may never postpone the wire, timers or socket service.
+const MAILBOX_ROUND_CAP: usize = 64;
+/// CONNECT-body bytes the capsule drain consumes per pass; the H3 DATA
+/// event re-fires for the remainder, so large peer capsules stream
+/// across rounds without stalling timers.
+const CAPSULE_DRAIN_ROUND_BYTES: usize = 256 * 1024;
 const RX_PASS_CAP: usize = 8 * RX_BATCH;
 
 /// Egress inner-packet drain bound per pass — the WG pump's ratio.
@@ -269,6 +281,28 @@ enum Stage {
     Ready,
 }
 
+/// Spec §4 keepalive cadence: 30 seconds at most, halved to the
+/// negotiated idle timeout when the peer's transport parameter is
+/// shorter — a fixed 15 s ping still arrives too late for a peer
+/// enforcing 10 s. Zero peer timeout means the peer never times out,
+/// so the cap governs.
+fn keepalive_interval(conn: &quiche::Connection) -> Duration {
+    let peer_idle_ms = conn
+        .peer_transport_params()
+        .map(|p| p.max_idle_timeout)
+        .unwrap_or(0);
+    keepalive_interval_from(peer_idle_ms)
+}
+
+fn keepalive_interval_from(peer_idle_ms: u64) -> Duration {
+    const CAP: Duration = Duration::from_secs(30);
+    if peer_idle_ms == 0 {
+        return CAP;
+    }
+    let half = Duration::from_millis(peer_idle_ms) / 2;
+    half.min(CAP).max(Duration::from_millis(250))
+}
+
 /// RFC 9000 varint length for a value — the freeze subtracts the exact
 /// framing overhead of this connection's quarter-stream id.
 pub(crate) fn varint_len(value: u64) -> usize {
@@ -337,7 +371,7 @@ struct MasqueWire {
     /// QUIC wire packets `conn.send` produced but the endpoint could
     /// not take yet — generated exactly once, so a stuffed kernel
     /// buffer requeues, never drops.
-    outbox: VecDeque<Bytes>,
+    outbox: VecDeque<(Bytes, Option<StdInstant>)>,
     recv_buf: Vec<u8>,
     send_buf: Vec<u8>,
     dgram_scratch: Vec<u8>,
@@ -639,9 +673,15 @@ impl MasqueWire {
         self.tx_front_processed = false;
     }
 
-    /// Outbox flush, non-blocking — the WG pump's proven shape.
+    /// Outbox flush, non-blocking — the WG pump's proven shape, plus
+    /// the pacing gate: a head whose `SendInfo.at` is still in the
+    /// future stops the drain (and the run loop arms a wake for it,
+    /// never an actor-exclusive sleep).
     fn flush_outbox(&mut self) {
-        while let Some(front) = self.outbox.front() {
+        while let Some((front, at)) = self.outbox.front() {
+            if at.is_some_and(|at| at > StdInstant::now()) {
+                return;
+            }
             match self.socket.try_send(front) {
                 Ok(_) => {
                     self.service_bytes += front.len();
@@ -657,11 +697,23 @@ impl MasqueWire {
         }
     }
 
-    /// Produce everything quiche wants on the wire into the outbox,
-    /// then flush it.
+    /// Produce what quiche wants on the wire into the outbox, then
+    /// flush it. Two hard stops make the queue bounded: the packet cap
+    /// — a blocked socket must throttle further growth at the quiche
+    /// boundary, where loss recovery and flow control apply the
+    /// backpressure — and the pacing instant, since pulling past a
+    /// future `at` would only requeue the same bytes further out.
     fn flush_quic(&mut self) {
         loop {
-            let (write, _info) = match self.conn.send(&mut self.send_buf) {
+            if self.outbox.len() >= OUTBOX_CAP_PACKETS {
+                break;
+            }
+            if let Some((_, Some(at))) = self.outbox.back() {
+                if *at > StdInstant::now() {
+                    break;
+                }
+            }
+            let (write, info) = match self.conn.send(&mut self.send_buf) {
                 Ok(v) => v,
                 Err(quiche::Error::Done) => break,
                 Err(e) => {
@@ -669,8 +721,9 @@ impl MasqueWire {
                     break;
                 }
             };
+            let at = (info.at > StdInstant::now()).then_some(info.at);
             self.outbox
-                .push_back(Bytes::copy_from_slice(&self.send_buf[..write]));
+                .push_back((Bytes::copy_from_slice(&self.send_buf[..write]), at));
         }
         self.flush_outbox();
     }
@@ -921,21 +974,32 @@ impl MasqueWire {
     ) -> Option<ExitClass> {
         let mut buf = [0u8; 8192];
         let mut events = Vec::new();
+        // Spec §5: the drain has a per-round byte budget — the
+        // remainder keeps the stream readable, so the DATA event
+        // re-fires next pass and a large peer capsule streams across
+        // rounds without postponing timers.
+        let mut round_bytes = 0usize;
         loop {
+            if round_bytes >= CAPSULE_DRAIN_ROUND_BYTES {
+                break;
+            }
             events.clear();
             match h3.recv_body(conn, stream_id, &mut buf) {
-                Ok(read) if read > 0 => match parser.feed(&buf[..read], &mut events) {
-                    Ok(()) => {
-                        // Control capsules are advisory for this client
-                        // in phase 2 — parsed for protocol correctness,
-                        // not acted on; the initial ROUTE_ADVERTISEMENT
-                        // is the only send-side contract.
+                Ok(read) if read > 0 => {
+                    round_bytes += read;
+                    match parser.feed(&buf[..read], &mut events) {
+                        Ok(()) => {
+                            // Control capsules are advisory for this client
+                            // in phase 2 — parsed for protocol correctness,
+                            // not acted on; the initial ROUTE_ADVERTISEMENT
+                            // is the only send-side contract.
+                        }
+                        Err(e) => {
+                            warn!("masque {name}: capsule protocol error: {e}");
+                            return Some(ExitClass::Incompatible);
+                        }
                     }
-                    Err(e) => {
-                        warn!("masque {name}: capsule protocol error: {e}");
-                        return Some(ExitClass::Incompatible);
-                    }
-                },
+                }
                 _ => break,
             }
         }
@@ -1302,7 +1366,8 @@ impl MasqueDriver {
         let timer = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(timer);
         let mut armed = None;
-        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        let mut keepalive_period = keepalive_interval(&self.wire.conn);
+        let mut keepalive = tokio::time::interval(keepalive_period);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         'outer: loop {
             let pass_bytes = self.last_service_bytes + self.wire.service_bytes;
@@ -1340,8 +1405,10 @@ impl MasqueDriver {
             self.wire.drain_wire_flood(&mut self.device);
 
             // Mailbox drain — the heartbeat between items keeps the
-            // wire serviced through a dial burst.
-            loop {
+            // wire serviced through a dial burst, and the round cap
+            // keeps a continuously refilled command channel from
+            // postponing timers and socket service.
+            for _ in 0..MAILBOX_ROUND_CAP {
                 self.wire.rx_heartbeat(&mut self.device);
                 match self.rx.try_recv() {
                     Ok(MasqueMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -1396,6 +1463,28 @@ impl MasqueDriver {
                 armed = deadline;
             }
 
+            // The peer's idle-timeout transport parameter arrives with
+            // the handshake — retune the keepalive once it does, so a
+            // shorter negotiated timeout halves the ping cadence rather
+            // than discovering the timeout passively.
+            let want_keepalive = keepalive_interval(&self.wire.conn);
+            if want_keepalive != keepalive_period {
+                keepalive_period = want_keepalive;
+                keepalive = tokio::time::interval(keepalive_period);
+                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            }
+
+            // Pacing wake: the outbox head held for a future
+            // `SendInfo.at` arms an interruptible deadline — never an
+            // actor-exclusive sleep.
+            let pace_at = self
+                .wire
+                .outbox
+                .front()
+                .and_then(|(_, at)| *at)
+                .filter(|at| *at > StdInstant::now())
+                .map(|at| tokio::time::Instant::from_std(at));
+
             let delay = self.pass_delay(pass_bytes);
             tokio::select! {
                 biased;
@@ -1421,10 +1510,16 @@ impl MasqueDriver {
                     self.wire.conn.on_timeout();
                 },
                 _ = tokio::time::sleep(delay) => {},
+                _ = async {
+                    match pace_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {},
                 _ = keepalive.tick() => {
                     // Ping only a quiet wire — active sessions need no
                     // keepalive traffic of their own.
-                    if self.wire.last_wire_activity.elapsed() >= KEEPALIVE_INTERVAL {
+                    if self.wire.last_wire_activity.elapsed() >= keepalive_period {
                         let _ = self.wire.conn.send_ack_eliciting();
                     }
                 },
@@ -1546,6 +1641,22 @@ mod settings_gate_tests {
     fn rejects_missing_transport_datagram() {
         let err = evaluate_peer_settings(&[(FINAL, 1)], true, None).unwrap_err();
         assert_eq!(err, SettingsRejection::NoTransportDatagram);
+    }
+
+    /// §4 keepalive: 30 s ceiling, half the peer idle timeout when
+    /// shorter — the fixed 15 s cadence the review indicted loses to
+    /// any peer enforcing less than 30 s.
+    #[test]
+    fn keepalive_adapts_to_peer_idle_timeout() {
+        // No peer timeout (0 or not yet arrived): the 30 s cap.
+        assert_eq!(keepalive_interval_from(0), Duration::from_secs(30));
+        // Long peer timeout: still the cap.
+        assert_eq!(keepalive_interval_from(120_000), Duration::from_secs(30));
+        // Shorter peer timeout: exactly half.
+        assert_eq!(keepalive_interval_from(10_000), Duration::from_secs(5));
+        assert_eq!(keepalive_interval_from(20_000), Duration::from_secs(10));
+        // Floor keeps degenerate values sane.
+        assert_eq!(keepalive_interval_from(100), Duration::from_millis(250));
     }
 
     /// §6 freeze arithmetic: `min(configured, budget - varint(qsid) -
