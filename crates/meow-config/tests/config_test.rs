@@ -4445,6 +4445,41 @@ proxy-providers:
         );
     }
 
+    /// #1034: `network`/`ws-opts` are known Trojan keys; unknown ws-opts
+    /// subkeys stay warn-only and name their exact field path.
+    #[cfg(feature = "trojan")]
+    #[test]
+    fn trojan_ws_keys_and_unknown_subkey_warns() {
+        let (_config, logs) = load_and_capture_warns(
+            r#"
+proxies:
+  - name: t
+    type: trojan
+    server: example.org
+    port: 443
+    password: pw
+    network: ws
+    ws-opts:
+      path: /ws
+      bogus-ws-key: 1
+rules:
+  - MATCH,t
+"#,
+        );
+        assert!(
+            logs.contains("ws-opts.bogus-ws-key"),
+            "unknown subkey warning must carry the field path: {logs}"
+        );
+        assert!(
+            !logs.contains("unknown keys in proxy 't': network"),
+            "network is a known Trojan key: {logs}"
+        );
+        assert!(
+            !logs.contains("unknown keys in proxy 't': ws-opts"),
+            "ws-opts is a known Trojan key: {logs}"
+        );
+    }
+
     /// TV-2: a rebuild (the `PUT`/`PATCH /configs` path) re-emits — warns
     /// are not one-shot startup noise.
     #[test]
@@ -6132,5 +6167,396 @@ fn skip_safe_path_warning_never_echoes_tls_material() {
             !logs.contains(fragment),
             "the warning leaks fragment {fragment:?} of the key: {logs}"
         );
+    }
+}
+
+// ── Trojan WebSocket transport config contract (issue #1034) ─────────────
+#[cfg(feature = "trojan")]
+mod trojan_ws_config {
+    use super::assert_dead_placeholder;
+    use meow_config::load_config_from_str;
+
+    const PASSWORD: &str = "tr0jan-ws-secret-9f27";
+    const HEADER_SECRET: &str = "header-secret-4d2c";
+    const PATH_SECRET: &str = "path-secret-81aa";
+
+    fn document(network_line: &str, ws_opts: &str) -> String {
+        format!(
+            "proxies:\n  - name: trojan-ws\n    type: trojan\n    server: edge.example.org\n    port: 443\n    password: {PASSWORD}\n    sni: sni.example.org\n{network_line}{ws_opts}rules:\n  - MATCH,trojan-ws\n"
+        )
+    }
+
+    fn ws_document(ws_opts_body: &str) -> String {
+        let ws_opts = if ws_opts_body.is_empty() {
+            String::new()
+        } else {
+            format!("    ws-opts:\n{ws_opts_body}")
+        };
+        document("    network: ws\n", &ws_opts)
+    }
+
+    fn assert_live(config: &meow_config::Config, name: &str) {
+        let proxy = config
+            .proxies
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} must bind"));
+        assert!(proxy.alive(), "{name} must be a live Trojan adapter");
+        assert_eq!(proxy.adapter_type(), meow_common::AdapterType::Trojan);
+    }
+
+    async fn assert_invalid(yaml: &str, needles: &[&str]) {
+        let config = load_config_from_str(yaml)
+            .await
+            .expect("lenient load must bind a failed Trojan node as a placeholder");
+        assert_dead_placeholder(&config, "trojan-ws", meow_common::AdapterType::Trojan);
+        let proxy = config.proxies.get("trojan-ws").unwrap();
+        let dial_error = proxy
+            .dial_tcp(&meow_common::Metadata::default())
+            .await
+            .err()
+            .expect("the placeholder must fail closed")
+            .to_string();
+        assert!(
+            dial_error.contains("invalid configuration"),
+            "placeholder class must be InvalidConfiguration: {dial_error}"
+        );
+        for needle in needles {
+            assert!(
+                dial_error.contains(needle),
+                "placeholder error misses {needle:?}: {dial_error}"
+            );
+        }
+
+        let strict = format!("strict: true\n{yaml}");
+        let strict_error = load_config_from_str(&strict)
+            .await
+            .err()
+            .expect("strict load must reject the invalid Trojan WS node")
+            .to_string();
+        for needle in needles {
+            assert!(
+                strict_error.contains(needle),
+                "strict error misses {needle:?}: {strict_error}"
+            );
+        }
+        for forbidden in [PASSWORD, HEADER_SECRET, PATH_SECRET] {
+            assert!(
+                !dial_error.contains(forbidden) && !strict_error.contains(forbidden),
+                "diagnostics leak credential-bearing input {forbidden:?}: \
+                 dial={dial_error} strict={strict_error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_network_spellings_and_empty_tcp_ws_opts_load() {
+        for (network_line, ws_opts) in [
+            ("", ""),
+            ("    network: tcp\n", ""),
+            ("    network: ''\n", ""),
+            ("    network: tcp\n", "    ws-opts: {}\n"),
+        ] {
+            let yaml = document(network_line, ws_opts);
+            let config = load_config_from_str(&yaml)
+                .await
+                .unwrap_or_else(|e| panic!("valid network spelling must load: {e}"));
+            assert_live(&config, "trojan-ws");
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_ws_options_load_leniently_and_strictly() {
+        let yaml = ws_document(
+            "      path: /ws?x=1&x=%65%64&foo=%65%64\n      headers:\n        Host: cdn.example.org:8443\n        X-Custom: present\n      max-early-data: 2048\n      early-data-header-name: X-Early-Data\n      v2ray-http-upgrade: false\n      v2ray-http-upgrade-fast-open: false\n",
+        );
+        let config = load_config_from_str(&yaml)
+            .await
+            .expect("valid Trojan WS config must load");
+        assert_live(&config, "trojan-ws");
+        let strict = format!("strict: true\n{yaml}");
+        let strict_config = load_config_from_str(&strict)
+            .await
+            .expect("strict load must accept valid Trojan WS options");
+        assert_live(&strict_config, "trojan-ws");
+    }
+
+    #[tokio::test]
+    async fn valid_ws_edge_forms_load() {
+        for body in [
+            // `ed` in a query VALUE is not the deferred v2ray URL shorthand.
+            "      path: /ws?foo=%65%64\n",
+            // Explicit authorities, including a port and bracketed IPv6.
+            "      headers:\n        Host: cdn.example.org:443\n",
+            "      headers:\n        Host: '[2001:db8::10]:8443'\n",
+            // Above-ceiling early data keeps the VMess warn-and-clamp contract.
+            "      max-early-data: 4096\n",
+            // The default early-data header is also legal when explicit.
+            "      max-early-data: 16\n      early-data-header-name: Sec-WebSocket-Protocol\n",
+            // A custom early-data header is legal when it does not collide.
+            "      max-early-data: 16\n      early-data-header-name: X-Early-Data\n",
+            // Both deferred HTTP-upgrade modes are accepted only as explicit false.
+            "      v2ray-http-upgrade: false\n      v2ray-http-upgrade-fast-open: false\n",
+        ] {
+            let yaml = ws_document(body);
+            let config = load_config_from_str(&yaml)
+                .await
+                .unwrap_or_else(|e| panic!("valid ws-opts must load: {body}: {e}"));
+            assert_live(&config, "trojan-ws");
+        }
+    }
+
+    async fn load_file_provider_group(provider_body: &str) -> meow_config::Config {
+        let directory = tempfile::tempdir().expect("provider tempdir");
+        std::fs::write(directory.path().join("nodes.yaml"), provider_body)
+            .expect("write provider payload");
+        let raw = meow_config::parse_raw_yaml(
+            "proxy-providers:
+  p:
+    type: file
+    path: nodes.yaml
+proxy-groups:
+  - name: g
+    type: select
+    use: [p]
+rules:
+  - MATCH,g
+",
+        )
+        .expect("provider config yaml");
+        // Keep the tempdir alive for the synchronous load: file providers are
+        // ingested during build_config, before the returned Config is used.
+        meow_config::build_config(raw, Some(directory.path()))
+            .await
+            .expect("provider config must build")
+    }
+
+    fn assert_group_leaf_is_live_trojan(config: &meow_config::Config) {
+        let group = config.proxies.get("g").expect("provider group binds");
+        let leaf = group
+            .unwrap_proxy(&meow_common::Metadata::default(), false)
+            .expect("provider group must unwrap to a leaf");
+        assert_eq!(leaf.adapter_type(), meow_common::AdapterType::Trojan);
+        assert!(leaf.alive(), "provider Trojan WS leaf must be live");
+    }
+
+    #[tokio::test]
+    async fn valid_yaml_provider_trojan_ws_node_loads() {
+        let config = load_file_provider_group(
+            "proxies:
+  - name: provider-ws
+    type: trojan
+    server: edge.example.org
+    port: 443
+    password: provider-secret
+    sni: sni.example.org
+    network: ws
+    ws-opts:
+      path: /provider-ws
+      headers:
+        Host: cdn.example.org
+",
+        )
+        .await;
+        assert_group_leaf_is_live_trojan(&config);
+    }
+
+    #[tokio::test]
+    async fn valid_trojan_share_link_ws_import_loads() {
+        let config = load_file_provider_group(
+            "trojan://provider-secret@edge.example.org:443?type=ws&path=%2Flinked-ws%3Fx%3D1&host=cdn.example.org&sni=sni.example.org#linked-ws
+",
+        )
+        .await;
+        assert_group_leaf_is_live_trojan(&config);
+    }
+
+    #[tokio::test]
+    async fn invalid_network_values_are_invalid_configuration() {
+        for network_line in [
+            "    network: wss\n",
+            "    network: WS\n",
+            "    network: null\n",
+            "    network: 1\n",
+        ] {
+            let yaml = document(network_line, "");
+            assert_invalid(&yaml, &["trojan-ws", "network"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_opts_shape_and_tcp_misuse_are_invalid_configuration() {
+        for (network_line, ws_opts, needle) in [
+            ("    network: ws\n", "    ws-opts: null\n", "ws-opts"),
+            ("    network: ws\n", "    ws-opts: []\n", "ws-opts"),
+            ("    network: ws\n", "    ws-opts: true\n", "ws-opts"),
+            (
+                "    network: tcp\n",
+                "    ws-opts:\n      path: /ws\n",
+                "network",
+            ),
+            (
+                "    network: ''\n",
+                "    ws-opts:\n      path: /ws\n",
+                "network",
+            ),
+        ] {
+            let yaml = document(network_line, ws_opts);
+            assert_invalid(&yaml, &["trojan-ws", needle]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_ws_paths_are_invalid_configuration() {
+        for (path_line, needle) in [
+            ("      path: ''\n", "ws-opts.path"),
+            ("      path: relative\n", "ws-opts.path"),
+            ("      path: 'http://cdn.example.org/ws'\n", "ws-opts.path"),
+            ("      path: //cdn.example.org/ws\n", "ws-opts.path"),
+            ("      path: /ws#fragment\n", "ws-opts.path"),
+            ("      path: '/ws with space'\n", "ws-opts.path"),
+            ("      path: \"/ws\\ny\"\n", "ws-opts.path"),
+            ("      path: /ws%zz\n", "ws-opts.path"),
+            ("      path: /ws%2\n", "ws-opts.path"),
+            ("      path: '/ws\\\\x'\n", "ws-opts.path"),
+            ("      path: '/ws\"quoted\"'\n", "ws-opts.path"),
+            ("      path: /ws?ed=32\n", "max-early-data"),
+            ("      path: /ws?%65%64=32\n", "max-early-data"),
+        ] {
+            let yaml = ws_document(path_line);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.path", needle]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_ws_header_shapes_and_duplicates_are_invalid_configuration() {
+        for body in [
+            "      headers:\n        X-Test: 1\n",
+            "      headers:\n        X-Test: true\n",
+            "      headers:\n        X-Test: null\n",
+            "      headers:\n        X-Test: []\n",
+            "      headers:\n        X-Test: {}\n",
+            "      headers: []\n",
+            "      headers: null\n",
+            "      headers:\n        'Bad Header': x\n",
+            "      headers:\n        X-Test: \"a\\r\\nb\"\n",
+            "      headers:\n        Host: cdn.example.org\n        host: cdn.example.org\n",
+            "      headers:\n        X-Dupe: one\n        x-dupe: two\n",
+        ] {
+            let yaml = ws_document(body);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.headers"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_ws_headers_are_rejected() {
+        for header in [
+            "Connection",
+            "Upgrade",
+            "Sec-WebSocket-Key",
+            "Sec-WebSocket-Version",
+            "Sec-WebSocket-Extensions",
+            "Sec-WebSocket-Protocol",
+            "Content-Length",
+            "Transfer-Encoding",
+        ] {
+            let body = format!("      headers:\n        {header}: forbidden\n");
+            let yaml = ws_document(&body);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.headers"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_ws_host_authorities_are_invalid_configuration() {
+        for host in [
+            "",
+            "user@cdn.example.org",
+            "cdn.example.org/path",
+            "cdn.example.org?query",
+            "cdn.example.org#fragment",
+            "cdn example.org",
+            "cdn.example.org:abc",
+            "cdn.example.org:",
+            "2001:db8::1",
+        ] {
+            let body = format!("      headers:\n        Host: '{host}'\n");
+            let yaml = ws_document(&body);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.headers.Host"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_max_early_data_types_are_invalid_configuration() {
+        for line in [
+            "      max-early-data: -1\n",
+            "      max-early-data: 1.5\n",
+            "      max-early-data: '128'\n",
+            "      max-early-data: null\n",
+            "      max-early-data: true\n",
+        ] {
+            let yaml = ws_document(line);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.max-early-data"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_early_data_header_names_are_invalid_configuration() {
+        for name in [
+            "",
+            "Bad Header",
+            "Host",
+            "Connection",
+            "Upgrade",
+            "Sec-WebSocket-Key",
+            "Sec-WebSocket-Version",
+            "Sec-WebSocket-Extensions",
+            "Content-Length",
+            "Transfer-Encoding",
+        ] {
+            let body = format!("      early-data-header-name: '{name}'\n");
+            let yaml = ws_document(&body);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.early-data-header-name"]).await;
+        }
+
+        let conflict = ws_document(
+            "      early-data-header-name: X-Early-Data\n      headers:\n        x-early-data: present\n",
+        );
+        assert_invalid(&conflict, &["trojan-ws", "ws-opts.early-data-header-name"]).await;
+
+        for line in [
+            "      early-data-header-name: null\n",
+            "      early-data-header-name: 7\n",
+        ] {
+            let yaml = ws_document(line);
+            assert_invalid(&yaml, &["trojan-ws", "ws-opts.early-data-header-name"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_http_upgrade_flags_are_invalid_when_enabled_or_nonboolean() {
+        for key in ["v2ray-http-upgrade", "v2ray-http-upgrade-fast-open"] {
+            for value in ["true", "'yes'", "1", "null"] {
+                let yaml = ws_document(&format!("      {key}: {value}\n"));
+                let needle = format!("ws-opts.{key}");
+                assert_invalid(&yaml, &["trojan-ws", needle.as_str()]).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_do_not_leak_headers_url_or_password_material() {
+        let yaml = ws_document(&format!(
+            "      path: '/ws?token={PATH_SECRET}'\n      headers:\n        X-Test: \"a\\r\\n{HEADER_SECRET}\"\n"
+        ));
+        // The CRLF header value is invalid before the otherwise-valid path is
+        // consumed; both inputs must stay out of every diagnostic regardless.
+        assert_invalid(&yaml, &["trojan-ws", "ws-opts.headers"]).await;
+    }
+
+    #[tokio::test]
+    async fn invalid_ws_node_with_dialer_proxy_stays_fail_closed() {
+        let yaml = format!(
+            "proxies:\n  - name: front\n    type: direct\n  - name: trojan-ws\n    type: trojan\n    server: edge.example.org\n    port: 443\n    password: {PASSWORD}\n    dialer-proxy: front\n    network: ws\n    ws-opts:\n      path: relative\nrules:\n  - MATCH,trojan-ws\n"
+        );
+        assert_invalid(&yaml, &["trojan-ws", "ws-opts.path"]).await;
     }
 }
