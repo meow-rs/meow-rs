@@ -127,7 +127,7 @@ pub use socks5_adapter::Socks5Adapter;
 pub use stream_conn::StreamConn;
 pub use transport_chain::TransportChain;
 #[cfg(feature = "trojan")]
-pub use trojan::TrojanAdapter;
+pub use trojan::{TrojanAdapter, TrojanTransportMode};
 pub use unavailable::{UnavailableAdapter, UnavailableCause};
 
 #[cfg(feature = "vless")]
