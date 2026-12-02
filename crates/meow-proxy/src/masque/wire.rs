@@ -93,6 +93,67 @@ pub(crate) fn encode_ip_datagram(stream_id: u64, packet: &[u8]) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Write the DATAGRAM payload for one inner IP packet — `varint(stream
+/// / 4) || varint(0) || packet`, shortest legal encoding — into a
+/// reusable scratch, returning the frame length. The hot-path encoder:
+/// no allocation, no copy beyond the one the payload itself needs.
+/// `scratch` must hold `packet.len() + 16` — the two varints are at most
+/// 8 bytes each even for absurd stream ids, and CONNECT streams are
+/// small (ids are `[0,16)`) in practice.
+pub(crate) fn encode_ip_datagram_into(
+    stream_id: u64,
+    packet: &[u8],
+    scratch: &mut [u8],
+) -> Result<usize, WireError> {
+    let mut head = write_varint(stream_id / 4, scratch)?;
+    head += write_varint(0, &mut scratch[head..])?;
+    let total = head + packet.len();
+    if scratch.len() < total {
+        return Err(WireError::Truncated);
+    }
+    scratch[head..total].copy_from_slice(packet);
+    Ok(total)
+}
+
+/// Shortest-form varint straight into a caller buffer — the hot-path
+/// companion of [`encode_varint`]; returns the byte count written.
+fn write_varint(value: u64, out: &mut [u8]) -> Result<usize, WireError> {
+    let (len, tag) = if value < 64 {
+        (1usize, 0u8)
+    } else if value < 16_384 {
+        (2, 0x40)
+    } else if value < 1_073_741_824 {
+        (4, 0x80)
+    } else if value < 4_611_686_018_427_387_904 {
+        (8, 0xc0)
+    } else {
+        return Err(WireError::TooLarge);
+    };
+    if out.len() < len {
+        return Err(WireError::Truncated);
+    }
+    // The tag constant is the first byte's high two bits already in
+    // place for a single byte (0x00/0x40/0x80/0xc0 in bits 6-7); the
+    // multi-byte forms are the big-endian value with those same two
+    // bits OR-ed into the most significant byte.
+    match len {
+        1 => out[0] = value as u8,
+        2 => {
+            let v = (value as u16) | ((tag as u16) << 8);
+            out[..2].copy_from_slice(&v.to_be_bytes());
+        }
+        4 => {
+            let v = (value as u32) | ((tag as u32) << 24);
+            out[..4].copy_from_slice(&v.to_be_bytes());
+        }
+        _ => {
+            let v = value | ((tag as u64) << 56);
+            out[..8].copy_from_slice(&v.to_be_bytes());
+        }
+    }
+    Ok(len)
+}
+
 pub(crate) fn decode_ip_datagram(input: &[u8]) -> Result<(u64, &[u8]), WireError> {
     let (qsid, used) = decode_varint(input)?;
     if qsid > (MAX_VARINT / 4) {

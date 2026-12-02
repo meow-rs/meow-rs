@@ -1,10 +1,11 @@
 //! Cloudflare WARP MASQUE (`cf-connect-ip`) outbound wire support.
-#![allow(
-    dead_code,
-    reason = "phase-1 wire spike scaffolding; the phase-2 driver consumes these items"
-)]
-
+// The driver is fully wired internally and loopback-tested; its public
+// surface gains a non-test consumer with the adapter facade in the next
+// phase-2 commit, which drops this allowance.
+#![allow(dead_code, reason = "adapter facade lands in the next phase-2 commit")]
+mod driver;
 mod keys;
+mod loopback_test;
 #[cfg(test)]
 mod mock;
 mod spike;

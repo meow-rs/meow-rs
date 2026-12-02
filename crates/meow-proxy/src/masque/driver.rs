@@ -1,0 +1,1023 @@
+//! The MASQUE driver: a single-actor loop that owns the QUIC connection
+//! to the Cloudflare WARP server, the HTTP/3 extended-CONNECT session
+//! riding it, and the smoltcp outbound stack whose inner IP packets
+//! travel as QUIC DATAGRAM payloads.
+//!
+//! The actor shape deliberately mirrors the WireGuard pump (#899): same
+//! mailbox/conn-channel discipline, same pass ordering, same RX-service
+//! heartbeat — DATAGRAM frames are unreliable by design (RFC 9297: no
+//! retransmission), so a wire datagram dropped to a stuffed kernel
+//! buffer is exactly the unrecoverable inner-TCP hole the WG pump's
+//! drain ordering was measured against. The wire half
+//! ([`MasqueWire`]) and the shared socket table borrow disjointly, the
+//! same split the WG pump carries.
+
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant as StdInstant};
+
+use bytes::Bytes;
+use meow_common::{ProxyConn, ProxyPacketConn, Result};
+use meow_transport::datagram::{try_poll_recv_once, SocketIo};
+use meow_wgstack::outbound::{OutboundConfig, OutboundStack};
+use meow_wgstack::ChannelDevice;
+use quiche::h3::{self, NameValue as _};
+use smoltcp::iface::{Config as IfaceConfig, Interface};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpCidr};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, warn};
+
+use super::tls::build_quiche_config;
+use super::wire::{
+    decode_ip_datagram, encode_ip_datagram_into, route_advertisement_capsule, CapsuleParser,
+};
+use super::{ClientIdentity, ServerPin};
+
+const CONNECT_AUTHORITY: &[u8] = b"cloudflareaccess.com";
+const CONNECT_PATH: &[u8] = b"/";
+const CONNECT_PROTOCOL: &[u8] = b"cf-connect-ip";
+const CAPSULE_PROTOCOL: &[u8] = b"?1";
+const H3_DATAGRAM_DRAFT_SETTING: u64 = 0x276;
+const H3_DATAGRAM_FINAL_SETTING: u64 = 0x33;
+
+/// Mailbox capacity — the WG pump's shape: a burst of parallel dials
+/// stays non-blocking well beyond realistic fan-out.
+const ACTOR_MAILBOX: usize = 64;
+
+/// Wire ingress batch per drain call and the per-pass livelock cap —
+/// the WG pump's values re-based for one-datagram-at-a-time reads (the
+/// endpoint here is a connected UDP socket, not the WG batch machinery):
+/// DATAGRAM frames are not retransmitted, so ingress must always
+/// outpace everything lossless.
+const RX_BATCH: usize = 256;
+const RX_PASS_CAP: usize = 8 * RX_BATCH;
+
+/// Egress inner-packet drain bound per pass — the WG pump's ratio.
+const TX_DRAIN_BUDGET: usize = 4 * RX_BATCH;
+
+/// D3 — the same wire-service interval the WG pump enforces: a wire
+/// datagram lost to a full kernel buffer is an inner-TCP hole, every
+/// other backlog form waits losslessly.
+const RX_SERVICE_INTERVAL: Duration = Duration::from_micros(500);
+
+/// Worker-fairness bounds — the WG pump's values, same shared-worker
+/// reasoning (perf-7 P7-2).
+const SERVICE_YIELD_THRESHOLD: usize = 1024 * 1024;
+const SERVICE_YIELD_PASS_LIMIT: usize = 32;
+
+/// Once the session is Ready, a TCP connect may wait out the adapter's
+/// outer dial deadline; the driver gives up one step earlier so the
+/// reply error beats the caller's timeout — the WG pump's 25 s shape.
+const TCP_CONNECT_LIMIT: Duration = Duration::from_secs(25);
+
+/// Idle `select!` sleep when neither quiche nor smoltcp report a nearer
+/// deadline; every event source breaks it early.
+const IDLE_SLEEP: Duration = Duration::from_millis(10);
+
+/// How the actor ended — the adapter's retry verdict depends on the
+/// class: deterministic incompatibility (pin, ALPN, wire-contract
+/// rejection) must not burn redials; network loss must.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum ExitClass {
+    /// Still running (the shared atomic's initial value).
+    Running = 0,
+    /// Clean shutdown or mailbox close.
+    Shutdown = 1,
+    /// Network/path failure — redial is worthwhile.
+    Network = 2,
+    /// Leaf pin mismatch — deterministic, never redial within a config
+    /// generation.
+    PinMismatch = 3,
+    /// The peer broke the wire contract (non-2xx auth-class rejection,
+    /// missing DATAGRAM settings, capsule/protocol violation) —
+    /// deterministic for this server generation.
+    Incompatible = 4,
+}
+
+impl ExitClass {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Shutdown,
+            2 => Self::Network,
+            3 => Self::PinMismatch,
+            4 => Self::Incompatible,
+            _ => Self::Running,
+        }
+    }
+}
+
+/// Shared cell the adapter reads the exit verdict from — separate from
+/// the `JoinHandle` so a still-shutting-down actor already reports its
+/// class.
+#[derive(Clone, Default)]
+pub(crate) struct ExitVerdict(Arc<AtomicU8>);
+
+impl ExitVerdict {
+    pub(crate) fn class(&self) -> ExitClass {
+        ExitClass::from_u8(self.0.load(Ordering::Acquire))
+    }
+
+    fn mark(&self, class: ExitClass) {
+        self.0.store(class as u8, Ordering::Release);
+    }
+}
+
+/// Messages into the driver actor — the WG pump's mailbox shape.
+pub(crate) enum MasqueMsg {
+    DialTcp {
+        remote: SocketAddr,
+        display: String,
+        reply: oneshot::Sender<Result<Box<dyn ProxyConn>>>,
+    },
+    UdpBind {
+        has_v4: bool,
+        has_v6: bool,
+        reply: oneshot::Sender<Result<Box<dyn ProxyPacketConn>>>,
+    },
+    Shutdown,
+}
+
+/// The UDP endpoint the driver talks QUIC over. `Raw` is a connected
+/// kernel socket; `Io` is an injected `dialer-proxy` front UDP
+/// association whose peer is implicit — the same split hysteria2's
+/// driver carries, over the same `SocketIo` contract.
+pub(crate) enum MasqueSocket {
+    Raw(UdpSocket),
+    Io { io: Box<dyn SocketIo> },
+}
+
+impl MasqueSocket {
+    async fn recv(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Raw(socket) => socket.recv(buf).await,
+            Self::Io { io } => {
+                let mut rb = tokio::io::ReadBuf::new(buf);
+                std::future::poll_fn(|cx| io.poll_recv(cx, &mut rb)).await?;
+                Ok(rb.filled().len())
+            }
+        }
+    }
+
+    /// Non-blocking companion for drain passes; `Ok(None)` ends the
+    /// batch.
+    fn try_recv(&mut self, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
+        match self {
+            Self::Raw(socket) => match socket.try_recv(buf) {
+                Ok(n) => Ok(Some(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
+            },
+            Self::Io { io } => try_poll_recv_once(&mut **io, buf),
+        }
+    }
+
+    /// Non-blocking write. QUIC wire bytes are generated once by
+    /// `conn.send` — a `WouldBlock` here must requeue, never drop. The
+    /// `Io` arm polls once under a noop waker: `Pending` maps to
+    /// `WouldBlock`, and the pass loop's idle-sleep cap re-attempts the
+    /// outbox within milliseconds (the WG pump's answer to the same
+    /// wake-source question).
+    fn try_send(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Raw(socket) => socket.try_send(buf),
+            Self::Io { io } => {
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                match io.poll_send(&mut cx, buf) {
+                    std::task::Poll::Ready(r) => r,
+                    std::task::Poll::Pending => Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "injected endpoint send would block",
+                    )),
+                }
+            }
+        }
+    }
+}
+
+/// Everything the driver needs at construction — resolved, parsed and
+/// validated upstream so the actor never re-validates.
+pub(crate) struct DriverInput {
+    pub(crate) name: String,
+    pub(crate) sni: String,
+    pub(crate) identity: ClientIdentity,
+    pub(crate) pin: ServerPin,
+    pub(crate) socket: MasqueSocket,
+    pub(crate) peer: SocketAddr,
+    /// Tunnel source addresses per family (client-configured `ip`/`ipv6`).
+    pub(crate) src_v4: Option<Ipv4Addr>,
+    pub(crate) src_v6: Option<Ipv6Addr>,
+    /// Inner MTU — config `mtu` within the spec range.
+    pub(crate) inner_mtu: usize,
+    /// Total session-establishment budget (spec `handshake-timeout`).
+    pub(crate) handshake_timeout: Duration,
+    /// TCP socket buffer bytes per direction.
+    pub(crate) tcp_socket_buf: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Handshake,
+    AwaitSettings,
+    AwaitResponse,
+    Advertising,
+    Ready,
+}
+
+/// The wire half: everything QUIC/H3/DATAGRAM — the transport-agnostic
+/// socket table never sees it, and it never touches the table except
+/// through the `device` ingress the pass lends in (the WG pump's
+/// ownership split, so the heartbeat closure can interleave wire
+/// service into the long synchronous socket scans).
+struct MasqueWire {
+    name: String,
+    conn: quiche::Connection,
+    pin_failure: super::tls::PinFailure,
+    socket: MasqueSocket,
+    peer: SocketAddr,
+    local: SocketAddr,
+    h3: Option<h3::Connection>,
+    stage: Stage,
+    connect_stream: Option<u64>,
+    capsule_parser: CapsuleParser,
+    route: Vec<u8>,
+    route_offset: usize,
+    /// QUIC wire packets `conn.send` produced but the endpoint could
+    /// not take yet — generated exactly once, so a stuffed kernel
+    /// buffer requeues, never drops.
+    outbox: VecDeque<Bytes>,
+    recv_buf: Vec<u8>,
+    send_buf: Vec<u8>,
+    dgram_scratch: Vec<u8>,
+    rx_last_service: StdInstant,
+    /// Wire-side payload bytes for the service-yield budget.
+    service_bytes: usize,
+    ready_since: Option<StdInstant>,
+    /// The spec's per-reason DATAGRAM drop counters.
+    dg_unknown_stream: u64,
+    dg_malformed: u64,
+    dg_oversize_tx: u64,
+    dg_tx_queue_full: u64,
+}
+
+impl MasqueWire {
+    /// Feed one wire datagram into quiche. The pin callback fires
+    /// inside the TLS handshake *within* `recv` — the run loop checks
+    /// it before any close classification, so a pin failure never
+    /// surfaces as a generic network error.
+    fn accept_wire(&mut self, n: usize) {
+        let info = quiche::RecvInfo {
+            from: self.peer,
+            to: self.local,
+        };
+        if let Err(e) = self.conn.recv(&mut self.recv_buf[..n], info) {
+            if !self.pin_failure.mismatched() {
+                debug!("masque {}: quiche recv error: {e}", self.name);
+            }
+        }
+        self.service_bytes += n;
+    }
+
+    /// Move every complete received QUIC DATAGRAM into the inner
+    /// stack. Unknown-stream, malformed, truncated or empty datagrams
+    /// drop individually with reason counters — one bad frame never
+    /// poisons the session (RFC 9297's unreliable-fragment contract).
+    fn drain_datagrams(&mut self, device: &mut ChannelDevice) {
+        while let Ok(n) = self.conn.dgram_recv(&mut self.dgram_scratch) {
+            match decode_ip_datagram(&self.dgram_scratch[..n]) {
+                Ok((stream, packet)) if Some(stream) == self.connect_stream => {
+                    if packet.is_empty() {
+                        self.dg_malformed += 1;
+                        continue;
+                    }
+                    // `Bytes::copy_from_slice` — the device queue owns
+                    // refcounted storage and smoltcp offers no
+                    // borrowed-packet ingress; the scratch must stay
+                    // reusable for the next frame.
+                    let len = packet.len();
+                    device.push_rx(Bytes::copy_from_slice(packet));
+                    self.service_bytes += len;
+                }
+                Ok(_) => self.dg_unknown_stream += 1,
+                Err(_) => self.dg_malformed += 1,
+            }
+        }
+    }
+
+    /// One non-blocking ingress batch. A short batch is the endpoint
+    /// reporting quiet — the everyday exit.
+    fn drain_wire(&mut self, device: &mut ChannelDevice) -> usize {
+        let mut spent = 0usize;
+        for _ in 0..RX_BATCH {
+            match self.socket.try_recv(&mut self.recv_buf) {
+                Ok(Some(n)) => {
+                    spent += 1;
+                    self.accept_wire(n);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    debug!("masque {}: endpoint recv error: {e}", self.name);
+                    break;
+                }
+            }
+        }
+        if spent > 0 {
+            self.drain_datagrams(device);
+        }
+        spent
+    }
+
+    /// The flood loop — drain until quiet, bounded against livelock.
+    fn drain_wire_flood(&mut self, device: &mut ChannelDevice) -> usize {
+        let mut spent = 0usize;
+        loop {
+            let got = self.drain_wire(device);
+            spent += got;
+            if got < RX_BATCH || spent >= RX_PASS_CAP {
+                self.rx_last_service = StdInstant::now();
+                return spent;
+            }
+        }
+    }
+
+    fn rx_heartbeat(&mut self, device: &mut ChannelDevice) {
+        if self.rx_last_service.elapsed() >= RX_SERVICE_INTERVAL {
+            self.drain_wire_flood(device);
+        }
+    }
+
+    /// `device.tx_queue` → QUIC DATAGRAM frames. Encoding is
+    /// `varint(stream/4) || varint(0) || packet` in shortest legal
+    /// form, written into the reusable scratch — the hot path
+    /// allocates nothing per packet. Flow control (`Done`) leaves the
+    /// queue head in place (lossless backpressure); an oversize
+    /// packet drops with its reason counter rather than wedging every
+    /// successor behind it.
+    fn drain_device_tx(&mut self, device: &mut ChannelDevice) {
+        let Some(stream) = self.connect_stream else {
+            // Pre-Ready inner packets park in tx_queue — the WG pump's
+            // pre-handshake shape.
+            return;
+        };
+        let Some(budget) = self.conn.dgram_max_writable_len() else {
+            return;
+        };
+        for _ in 0..TX_DRAIN_BUDGET {
+            let Some(pkt) = device.tx_queue.front() else {
+                break;
+            };
+            if pkt.len() + 16 > self.dgram_scratch.len() {
+                self.dgram_scratch.resize(pkt.len() + 16, 0);
+            }
+            let Ok(frame) = encode_ip_datagram_into(stream, pkt, &mut self.dgram_scratch) else {
+                let dropped = device.tx_queue.pop_front().expect("front checked");
+                self.dg_oversize_tx += 1;
+                device.return_tx_buf(dropped);
+                continue;
+            };
+            if frame > budget {
+                // Permanently oversize for this path — drop with the
+                // reason counted; inner TCP retransmits, UDP loss is
+                // the contract.
+                let dropped = device.tx_queue.pop_front().expect("front checked");
+                self.dg_oversize_tx += 1;
+                device.return_tx_buf(dropped);
+                continue;
+            }
+            match self.conn.dgram_send(&self.dgram_scratch[..frame]) {
+                Ok(()) => {
+                    let sent = device.tx_queue.pop_front().expect("front checked");
+                    self.service_bytes += sent.len();
+                    device.return_tx_buf(sent);
+                }
+                Err(quiche::Error::Done) => {
+                    self.dg_tx_queue_full += 1;
+                    break;
+                }
+                Err(quiche::Error::BufferTooShort) => {
+                    let dropped = device.tx_queue.pop_front().expect("front checked");
+                    self.dg_oversize_tx += 1;
+                    device.return_tx_buf(dropped);
+                }
+                Err(e) => {
+                    debug!("masque {}: dgram_send error: {e}", self.name);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Outbox flush, non-blocking — the WG pump's proven shape.
+    fn flush_outbox(&mut self) {
+        while let Some(front) = self.outbox.front() {
+            match self.socket.try_send(front) {
+                Ok(_) => {
+                    self.service_bytes += front.len();
+                    self.outbox.pop_front();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) => {
+                    debug!("masque {}: endpoint send error: {e}", self.name);
+                    self.outbox.pop_front();
+                }
+            }
+        }
+    }
+
+    /// Produce everything quiche wants on the wire into the outbox,
+    /// then flush it.
+    fn flush_quic(&mut self) {
+        loop {
+            let (write, _info) = match self.conn.send(&mut self.send_buf) {
+                Ok(v) => v,
+                Err(quiche::Error::Done) => break,
+                Err(e) => {
+                    debug!("masque {}: quiche send error: {e}", self.name);
+                    break;
+                }
+            };
+            self.outbox
+                .push_back(Bytes::copy_from_slice(&self.send_buf[..write]));
+        }
+        self.flush_outbox();
+    }
+
+    /// Poll H3 events and advance the session stage machine. Returns
+    /// the exit verdict when the session is definitively over.
+    fn pump_h3(&mut self) -> Option<ExitClass> {
+        if self.conn.is_established() && self.h3.is_none() {
+            if self.conn.application_proto() != b"h3" {
+                warn!("masque {}: ALPN is not h3", self.name);
+                return Some(ExitClass::Incompatible);
+            }
+            let mut h3_config = match h3::Config::new() {
+                Ok(c) => c,
+                Err(e) => {
+                    debug!("masque {}: h3 config: {e}", self.name);
+                    return Some(ExitClass::Network);
+                }
+            };
+            h3_config.enable_extended_connect(true);
+            match h3::Connection::with_transport(&mut self.conn, &h3_config) {
+                Ok(h) => {
+                    self.h3 = Some(h);
+                    self.stage = Stage::AwaitSettings;
+                }
+                Err(e) => {
+                    debug!("masque {}: h3 setup: {e}", self.name);
+                    return Some(ExitClass::Network);
+                }
+            }
+        }
+        let h3 = self.h3.as_mut()?;
+        loop {
+            match h3.poll(&mut self.conn) {
+                Ok((stream_id, h3::Event::Headers { list, .. })) => {
+                    if Some(stream_id) != self.connect_stream {
+                        continue;
+                    }
+                    let Some(status) = header_u16(&list, b":status") else {
+                        warn!("masque {}: CONNECT response has no status", self.name);
+                        return Some(ExitClass::Incompatible);
+                    };
+                    if (100..200).contains(&status) {
+                        continue;
+                    }
+                    if !(200..300).contains(&status) {
+                        warn!("masque {}: CONNECT returned status {status}", self.name);
+                        return Some(if status == 401 || status == 403 {
+                            ExitClass::Incompatible
+                        } else {
+                            ExitClass::Network
+                        });
+                    }
+                    debug!(
+                        "masque {}: CONNECT established (status {status})",
+                        self.name
+                    );
+                    self.stage = Stage::Advertising;
+                }
+                Ok((stream_id, h3::Event::Data)) => {
+                    if Some(stream_id) != self.connect_stream {
+                        continue;
+                    }
+                    let class = Self::drain_capsules(
+                        &self.name,
+                        h3,
+                        &mut self.conn,
+                        &mut self.capsule_parser,
+                        stream_id,
+                    );
+                    if class.is_some() {
+                        return class;
+                    }
+                }
+                Ok((stream_id, h3::Event::Finished)) => {
+                    if Some(stream_id) == self.connect_stream {
+                        debug!("masque {}: CONNECT stream finished", self.name);
+                        return Some(ExitClass::Network);
+                    }
+                }
+                Ok((stream_id, h3::Event::Reset(_))) => {
+                    if Some(stream_id) == self.connect_stream {
+                        debug!("masque {}: CONNECT stream reset", self.name);
+                        return Some(ExitClass::Network);
+                    }
+                }
+                Ok((_, h3::Event::GoAway)) => {
+                    debug!("masque {}: H3 GOAWAY", self.name);
+                    return Some(ExitClass::Network);
+                }
+                Ok((_, h3::Event::PriorityUpdate)) => {}
+                Err(h3::Error::Done) => break,
+                Err(e) => {
+                    warn!("masque {}: malformed H3 wire input: {e}", self.name);
+                    return Some(ExitClass::Incompatible);
+                }
+            }
+        }
+
+        // Settings → send CONNECT. The peer's settings must carry a
+        // DATAGRAM token or the session can never forward.
+        if self.stage == Stage::AwaitSettings && h3.peer_settings_raw().is_some() {
+            let settings = h3.peer_settings_raw().unwrap_or_default().to_vec();
+            let dgram_ok = settings
+                .iter()
+                .any(|(id, v)| *id == H3_DATAGRAM_FINAL_SETTING && *v == 1)
+                || settings
+                    .iter()
+                    .any(|(id, v)| *id == H3_DATAGRAM_DRAFT_SETTING && *v == 1);
+            if !dgram_ok {
+                warn!(
+                    "masque {}: peer settings carry no H3 DATAGRAM token",
+                    self.name
+                );
+                return Some(ExitClass::Incompatible);
+            }
+            let headers = connect_headers();
+            match h3.send_request(&mut self.conn, &headers, false) {
+                Ok(stream) => {
+                    self.connect_stream = Some(stream);
+                    self.stage = Stage::AwaitResponse;
+                }
+                Err(h3::Error::StreamBlocked) => {}
+                Err(e) => {
+                    debug!("masque {}: CONNECT send failed: {e}", self.name);
+                    return Some(ExitClass::Network);
+                }
+            }
+        }
+
+        // ROUTE_ADVERTISEMENT — exactly one per connection, both
+        // families always, as capsule bytes down the CONNECT body.
+        if self.stage == Stage::Advertising {
+            while self.route_offset < self.route.len() {
+                match h3.send_body(
+                    &mut self.conn,
+                    self.connect_stream
+                        .expect("advertising implies connect stream"),
+                    &self.route[self.route_offset..],
+                    false,
+                ) {
+                    Ok(written) => {
+                        self.route_offset += written;
+                        if written == 0 {
+                            break;
+                        }
+                    }
+                    Err(h3::Error::Done) => break,
+                    Err(e) => {
+                        debug!("masque {}: ROUTE_ADVERTISEMENT send failed: {e}", self.name);
+                        return Some(ExitClass::Network);
+                    }
+                }
+            }
+            if self.route_offset == self.route.len() {
+                self.stage = Stage::Ready;
+                if self.ready_since.is_none() {
+                    self.ready_since = Some(StdInstant::now());
+                    debug!("masque {}: session Ready", self.name);
+                }
+            }
+        }
+        None
+    }
+
+    /// Feed the CONNECT stream's body bytes into the incremental
+    /// capsule parser: state survives DATA fragmentation, unknown
+    /// capsules stream-skip, a FIN inside an incomplete TLV is a
+    /// protocol error. An associated function over split borrows —
+    /// `pump_h3` already holds `h3` when it calls in.
+    fn drain_capsules(
+        name: &str,
+        h3: &mut h3::Connection,
+        conn: &mut quiche::Connection,
+        parser: &mut CapsuleParser,
+        stream_id: u64,
+    ) -> Option<ExitClass> {
+        let mut buf = [0u8; 8192];
+        let mut events = Vec::new();
+        loop {
+            events.clear();
+            match h3.recv_body(conn, stream_id, &mut buf) {
+                Ok(read) if read > 0 => match parser.feed(&buf[..read], &mut events) {
+                    Ok(()) => {
+                        // Control capsules are advisory for this client
+                        // in phase 2 — parsed for protocol correctness,
+                        // not acted on; the initial ROUTE_ADVERTISEMENT
+                        // is the only send-side contract.
+                    }
+                    Err(e) => {
+                        warn!("masque {name}: capsule protocol error: {e}");
+                        return Some(ExitClass::Incompatible);
+                    }
+                },
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
+/// The actor. Constructed by [`spawn_driver`] before the `tokio::spawn`
+/// so setup failures reach the caller — the WG pump's shape.
+pub(crate) struct MasqueDriver {
+    wire: MasqueWire,
+    device: ChannelDevice,
+    stack: OutboundStack,
+    rx: mpsc::Receiver<MasqueMsg>,
+    wake: Arc<tokio::sync::Notify>,
+    verdict: ExitVerdict,
+    handshake_deadline: StdInstant,
+    handshake_timeout: Duration,
+    /// Socket-service payload bytes since the last yield; the yield
+    /// check sums it with the wire half's counter — exactly the
+    /// single-counter total the WG pump accumulates.
+    last_service_bytes: usize,
+    last_service_passes: usize,
+}
+
+impl MasqueDriver {
+    fn new(
+        input: DriverInput,
+        rx: mpsc::Receiver<MasqueMsg>,
+        verdict: ExitVerdict,
+    ) -> std::io::Result<Self> {
+        let local = match &input.socket {
+            MasqueSocket::Raw(socket) => socket.local_addr()?,
+            // The injected association owns no local tuple the peer
+            // could dial back to; quiche only uses the pair for path
+            // identity, so the hint-or-unspecified placeholder of the
+            // peer's family suffices — the trait's own documented
+            // fallback.
+            MasqueSocket::Io { io } => io.local_addr_hint().unwrap_or_else(|| {
+                if input.peer.is_ipv4() {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                } else {
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                }
+            }),
+        };
+        let (mut config, pin_failure) = build_quiche_config(&input.identity, &input.pin)?;
+        let scid = rand::random::<[u8; quiche::MAX_CONN_ID_LEN]>();
+        let dcid = rand::random::<[u8; quiche::MAX_CONN_ID_LEN]>();
+        let scid = quiche::ConnectionId::from_ref(&scid);
+        let dcid = quiche::ConnectionId::from_ref(&dcid);
+        let conn = quiche::connect_with_dcid(
+            Some(&input.sni),
+            &scid,
+            &dcid,
+            local,
+            input.peer,
+            &mut config,
+        )
+        .map_err(|e| std::io::Error::other(format!("MASQUE QUIC setup failed: {e}")))?;
+
+        let inner_mtu = input.inner_mtu.max(576);
+        let mut device = ChannelDevice::new(inner_mtu);
+        let mut iface_config = IfaceConfig::new(HardwareAddress::Ip);
+        iface_config.random_seed = rand::random();
+        let mut iface = Interface::new(iface_config, &mut device, SmolInstant::now());
+        iface.update_ip_addrs(|addrs| {
+            if let Some(ip) = input.src_v4 {
+                let _ = addrs.push(IpCidr::new(ip.into(), 32));
+            }
+            if let Some(ip) = input.src_v6 {
+                let _ = addrs.push(IpCidr::new(ip.into(), 128));
+            }
+        });
+        let stack = OutboundStack::new(
+            iface,
+            OutboundConfig {
+                label: "masque",
+                name: input.name.clone(),
+                tcp_socket_buf: input.tcp_socket_buf,
+                inner_mtu,
+                src_v4: input.src_v4.map(Into::into),
+                src_v6: input.src_v6.map(Into::into),
+                max_tcp: None,
+                max_udp: None,
+            },
+        );
+        let wake = stack.wake();
+
+        Ok(Self {
+            wire: MasqueWire {
+                name: input.name.clone(),
+                conn,
+                pin_failure,
+                socket: input.socket,
+                peer: input.peer,
+                local,
+                h3: None,
+                stage: Stage::Handshake,
+                connect_stream: None,
+                capsule_parser: CapsuleParser::new(),
+                route: route_advertisement_capsule(),
+                route_offset: 0,
+                outbox: VecDeque::new(),
+                recv_buf: vec![0u8; 65535],
+                send_buf: vec![0u8; 2048],
+                dgram_scratch: vec![0u8; inner_mtu + 16],
+                rx_last_service: StdInstant::now(),
+                service_bytes: 0,
+                ready_since: None,
+                dg_unknown_stream: 0,
+                dg_malformed: 0,
+                dg_oversize_tx: 0,
+                dg_tx_queue_full: 0,
+            },
+            device,
+            stack,
+            rx,
+            wake,
+            verdict,
+            handshake_deadline: StdInstant::now() + input.handshake_timeout,
+            handshake_timeout: input.handshake_timeout,
+            last_service_bytes: 0,
+            last_service_passes: 0,
+        })
+    }
+
+    fn service_sockets(&mut self) {
+        let limit = if self.wire.stage == Stage::Ready {
+            TCP_CONNECT_LIMIT
+        } else {
+            // Pre-Ready dials share the session budget: whatever is
+            // left of the handshake timeout is all a pending connect
+            // may wait.
+            self.handshake_deadline
+                .saturating_duration_since(StdInstant::now())
+                .max(Duration::from_millis(1))
+        };
+        let MasqueDriver {
+            wire,
+            device,
+            stack,
+            last_service_bytes,
+            ..
+        } = &mut *self;
+        stack.service_sockets(device, limit, last_service_bytes, &mut |dev| {
+            wire.rx_heartbeat(dev);
+        });
+    }
+
+    fn service_yield_due(&self) -> bool {
+        self.last_service_bytes + self.wire.service_bytes >= SERVICE_YIELD_THRESHOLD
+            || self.last_service_passes >= SERVICE_YIELD_PASS_LIMIT
+    }
+
+    /// The pass ordering the WG pump measured: socket service, the
+    /// fairness yield, the mid-pass wire drain, the interface poll, a
+    /// second service, the drop tally, the egress seal.
+    async fn service_pass(&mut self) {
+        self.service_sockets();
+        self.last_service_passes += 1;
+        if self.service_yield_due() {
+            tokio::task::yield_now().await;
+            self.last_service_bytes = 0;
+            self.wire.service_bytes = 0;
+            self.last_service_passes = 0;
+        }
+        self.stack.scan_udp_offered(&self.device);
+        self.wire.drain_wire_flood(&mut self.device);
+        {
+            let MasqueDriver {
+                wire,
+                device,
+                stack,
+                ..
+            } = &mut *self;
+            let now = SmolInstant::now();
+            stack.poll_stack(device, now, &mut |dev| {
+                wire.rx_heartbeat(dev);
+            });
+        }
+        self.service_sockets();
+        self.stack.account_udp_drops(&self.device);
+        self.wire.drain_device_tx(&mut self.device);
+        self.stack.log_socket_stats();
+    }
+
+    fn pass_delay(&mut self, pass_bytes: usize) -> Duration {
+        if self.last_service_bytes + self.wire.service_bytes == pass_bytes
+            && self.device.rx_hold.is_empty()
+        {
+            let smol = self
+                .stack
+                .poll_delay(SmolInstant::now())
+                .unwrap_or(IDLE_SLEEP);
+            smol.min(IDLE_SLEEP)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn handle_msg(&mut self, msg: MasqueMsg) {
+        match msg {
+            MasqueMsg::DialTcp {
+                remote,
+                display,
+                reply,
+            } => self.stack.dial_tcp(remote, display, reply),
+            MasqueMsg::UdpBind {
+                has_v4,
+                has_v6,
+                reply,
+            } => {
+                // cf-connect-ip is a full tunnel — the advertised
+                // routes cover everything, so the allowed table is the
+                // catch-all pair and per-datagram policy is the family
+                // check alone.
+                let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec![
+                    "0.0.0.0/0".parse().expect("static"),
+                    "::/0".parse().expect("static"),
+                ]);
+                self.stack.udp_bind(allowed, has_v4, has_v6, reply);
+            }
+            MasqueMsg::Shutdown => {}
+        }
+    }
+
+    async fn run(mut self) {
+        // The first flight leaves immediately — handshake overlap is
+        // the whole point of actor-first construction.
+        self.wire.flush_quic();
+        let mut exit = ExitClass::Shutdown;
+        // quiche's timer, re-armed only when its deadline moves — the
+        // hysteria2 driver's pattern: `on_timeout` must fire on the
+        // connection's own cadence, not the pass cadence.
+        let timer = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(timer);
+        let mut armed = None;
+        'outer: loop {
+            let pass_bytes = self.last_service_bytes + self.wire.service_bytes;
+
+            if self.wire.stage != Stage::Ready && StdInstant::now() >= self.handshake_deadline {
+                warn!(
+                    "masque {}: session did not establish within {:?}",
+                    self.wire.name, self.handshake_timeout
+                );
+                exit = if self.wire.pin_failure.mismatched() {
+                    ExitClass::PinMismatch
+                } else {
+                    ExitClass::Network
+                };
+                break 'outer;
+            }
+            // The pin callback fires inside conn.recv during the TLS
+            // handshake — check before any close classification, or a
+            // deterministic mismatch redials forever.
+            if self.wire.pin_failure.mismatched() {
+                warn!("masque {}: leaf pin mismatch", self.wire.name);
+                exit = ExitClass::PinMismatch;
+                break 'outer;
+            }
+            if self.wire.conn.is_closed() || self.wire.conn.is_timed_out() {
+                debug!("masque {}: QUIC connection closed", self.wire.name);
+                exit = if self.wire.pin_failure.mismatched() {
+                    ExitClass::PinMismatch
+                } else {
+                    ExitClass::Network
+                };
+                break 'outer;
+            }
+
+            self.wire.drain_wire_flood(&mut self.device);
+
+            // Mailbox drain — the heartbeat between items keeps the
+            // wire serviced through a dial burst.
+            loop {
+                self.wire.rx_heartbeat(&mut self.device);
+                match self.rx.try_recv() {
+                    Ok(MasqueMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                        break 'outer
+                    }
+                    Ok(_) if self.rx.is_closed() => break 'outer,
+                    Ok(msg) => self.handle_msg(msg),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+
+            if let Some(class) = self.wire.pump_h3() {
+                exit = class;
+                break 'outer;
+            }
+
+            self.service_pass().await;
+            self.wire.flush_quic();
+
+            // Re-arm quiche's timer when its deadline moved.
+            let deadline = self.wire.conn.timeout_instant();
+            if deadline != armed {
+                if let Some(after) = self.wire.conn.timeout() {
+                    timer.as_mut().reset(tokio::time::Instant::now() + after);
+                }
+                armed = deadline;
+            }
+
+            let delay = self.pass_delay(pass_bytes);
+            tokio::select! {
+                biased;
+                msg = self.rx.recv() => match msg {
+                    None | Some(MasqueMsg::Shutdown) => break 'outer,
+                    Some(_) if self.rx.is_closed() => break 'outer,
+                    Some(m) => self.handle_msg(m),
+                },
+                r = self.wire.socket.recv(&mut self.wire.recv_buf) => match r {
+                    Ok(n) => {
+                        self.wire.accept_wire(n);
+                        self.wire.drain_datagrams(&mut self.device);
+                    }
+                    Err(e) => {
+                        warn!("masque {}: endpoint dead ({e}), stopping driver", self.wire.name);
+                        exit = ExitClass::Network;
+                        break 'outer;
+                    }
+                },
+                _ = self.wake.notified() => {},
+                () = &mut timer, if armed.is_some() => {
+                    armed = None;
+                    self.wire.conn.on_timeout();
+                },
+                _ = tokio::time::sleep(delay) => {},
+            }
+        }
+        self.verdict.mark(exit);
+        debug!("masque {}: driver stopped ({exit:?})", self.wire.name);
+    }
+}
+
+fn header_u16(list: &[h3::Header], name: &[u8]) -> Option<u16> {
+    list.iter()
+        .find(|h| h.name() == name)
+        .and_then(|h| std::str::from_utf8(h.value()).ok())
+        .and_then(|v| v.parse().ok())
+}
+
+fn connect_headers() -> Vec<h3::Header> {
+    vec![
+        h3::Header::new(b":method", b"CONNECT"),
+        h3::Header::new(b":scheme", b"https"),
+        h3::Header::new(b":authority", CONNECT_AUTHORITY),
+        h3::Header::new(b":path", CONNECT_PATH),
+        h3::Header::new(b":protocol", CONNECT_PROTOCOL),
+        h3::Header::new(b"capsule-protocol", CAPSULE_PROTOCOL),
+    ]
+}
+
+/// Spawn the driver actor as a tokio task — the WG pump's shape: built
+/// synchronously so setup failures reach the caller, then the task
+/// owns everything.
+pub(crate) fn spawn_driver(
+    input: DriverInput,
+) -> std::io::Result<(
+    mpsc::Sender<MasqueMsg>,
+    tokio::task::JoinHandle<()>,
+    ExitVerdict,
+)> {
+    let (tx, rx) = mpsc::channel::<MasqueMsg>(ACTOR_MAILBOX);
+    let verdict = ExitVerdict::default();
+    let driver = MasqueDriver::new(input, rx, verdict.clone())?;
+    let handle = tokio::spawn(driver.run());
+    Ok((tx, handle, verdict))
+}
+
+/// Bind and connect the raw kernel endpoint for a peer — the direct
+/// path construction the adapter uses when no `dialer-proxy` chain is
+/// in play.
+pub(crate) async fn raw_socket_for(peer: SocketAddr) -> std::io::Result<MasqueSocket> {
+    let bind = if peer.is_ipv6() {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    let socket = UdpSocket::bind(bind).await?;
+    socket.connect(peer).await?;
+    Ok(MasqueSocket::Raw(socket))
+}

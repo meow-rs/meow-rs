@@ -1,0 +1,460 @@
+//! Gate-2 loopback driver tests: the real [`spawn_driver`] against an
+//! in-process H3 server that forwards inner IP traffic into a
+//! server-side smoltcp echo end — the full client path (smoltcp →
+//! tx_queue → DATAGRAM encode → QUIC → wire → QUIC → DATAGRAM decode →
+//! server smoltcp → echo → back) with no production encoder sharing on
+//! the assert side.
+
+#![cfg(test)]
+
+use super::driver::{raw_socket_for, spawn_driver, DriverInput, ExitClass, MasqueMsg};
+use super::wire::{decode_ip_datagram, encode_ip_datagram_into};
+use super::{ClientIdentity, ServerPin};
+use base64::Engine as _;
+use boring::ec::{EcGroup, EcKey};
+use boring::nid::Nid;
+use bytes::Bytes;
+use meow_wgstack::ChannelDevice;
+use quiche::h3::{self, NameValue as _};
+use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
+use smoltcp::socket::{tcp, udp};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{HardwareAddress, IpCidr, IpListenEndpoint};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+
+const SERVER_INNER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+const CLIENT_INNER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+const ECHO_PORT: u16 = 7;
+
+fn p256_sec1() -> Vec<u8> {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    EcKey::generate(&group)
+        .unwrap()
+        .private_key_to_der()
+        .unwrap()
+}
+
+fn identity() -> ClientIdentity {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(p256_sec1());
+    ClientIdentity::parse_base64(&b64).unwrap()
+}
+
+fn pin_of(identity: &ClientIdentity) -> ServerPin {
+    let spki = identity
+        .certificate()
+        .public_key()
+        .unwrap()
+        .public_key_to_der()
+        .unwrap();
+    ServerPin::parse_base64(&base64::engine::general_purpose::STANDARD.encode(spki)).unwrap()
+}
+
+fn server_config(server: &ClientIdentity) -> quiche::Config {
+    let mut ssl = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls()).unwrap();
+    ssl.set_certificate(server.certificate()).unwrap();
+    ssl.set_private_key(server.key()).unwrap();
+    ssl.check_private_key().unwrap();
+    let mut config =
+        quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ssl).unwrap();
+    config.set_application_protos(&[b"h3"]).unwrap();
+    config.set_max_idle_timeout(10_000);
+    config.set_initial_max_data(4 * 1024 * 1024);
+    config.set_initial_max_stream_data_bidi_local(1024 * 1024);
+    config.set_initial_max_stream_data_bidi_remote(1024 * 1024);
+    config.set_initial_max_stream_data_uni(1024 * 1024);
+    config.set_initial_max_streams_bidi(16);
+    config.set_initial_max_streams_uni(16);
+    config.enable_dgram(true, 256, 256);
+    config.set_max_send_udp_payload_size(1452);
+    config
+}
+
+#[derive(Default)]
+struct Capture {
+    connect_stream: Option<u64>,
+    request_headers: Vec<(Vec<u8>, Vec<u8>)>,
+    body: Vec<u8>,
+    rx_datagrams: u64,
+    tx_datagrams: u64,
+}
+
+/// The echo-end mock: terminates QUIC+H3 exactly like the gate-1 mock,
+/// then forwards inner IP traffic both ways through a server-side
+/// smoltcp stack echoing TCP/UDP on `SERVER_INNER:ECHO_PORT`.
+async fn serve_echo(
+    socket: UdpSocket,
+    server_identity: ClientIdentity,
+    capture: Arc<Mutex<Capture>>,
+) {
+    let local = socket.local_addr().unwrap();
+    let mut config = server_config(&server_identity);
+    let mut h3_config = h3::Config::new().unwrap();
+    h3_config.enable_extended_connect(true);
+    let mut conn: Option<quiche::Connection> = None;
+    let mut h3conn: Option<h3::Connection> = None;
+    let mut incoming = vec![0u8; 65535];
+    let mut outgoing = vec![0u8; 1500];
+    let mut dg_scratch = vec![0u8; 2048];
+    let mut body = vec![0u8; 8192];
+
+    // Server-side smoltcp echo end.
+    let mut device = ChannelDevice::new(1280);
+    let mut iface_config = IfaceConfig::new(HardwareAddress::Ip);
+    iface_config.random_seed = rand::random();
+    let mut iface = Interface::new(iface_config, &mut device, SmolInstant::now());
+    iface.update_ip_addrs(|addrs| {
+        addrs.push(IpCidr::new(SERVER_INNER.into(), 32)).unwrap();
+    });
+    let mut sockets = SocketSet::new(vec![]);
+    let mut tcp_echo = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 65536]),
+        tcp::SocketBuffer::new(vec![0; 65536]),
+    );
+    tcp_echo.listen(ECHO_PORT).unwrap();
+    let tcp_handle = sockets.add(tcp_echo);
+    let mut udp_echo = udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 65536]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 65536]),
+    );
+    udp_echo.bind(IpListenEndpoint::from(ECHO_PORT)).unwrap();
+    let udp_handle = sockets.add(udp_echo);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline {
+        let timeout = conn
+            .as_ref()
+            .and_then(quiche::Connection::timeout)
+            .unwrap_or(Duration::from_millis(2))
+            .min(Duration::from_millis(2));
+        tokio::select! {
+            result = socket.recv_from(&mut incoming) => {
+                let Ok((n, from)) = result else { continue };
+                if conn.is_none() {
+                    let Ok(header) =
+                        quiche::Header::from_slice(&mut incoming[..n], quiche::MAX_CONN_ID_LEN)
+                    else {
+                        continue;
+                    };
+                    if header.ty != quiche::Type::Initial {
+                        continue;
+                    }
+                    conn = Some(
+                        quiche::accept(&header.dcid, None, local, from, &mut config).unwrap(),
+                    );
+                }
+                let peer = conn.as_mut().unwrap();
+                let info = quiche::RecvInfo { from, to: local };
+                let _ = peer.recv(&mut incoming[..n], info);
+                if peer.is_established() && h3conn.is_none() {
+                    h3conn = Some(h3::Connection::with_transport(peer, &h3_config).unwrap());
+                }
+            }
+            () = tokio::time::sleep(timeout) => {
+                if let Some(peer) = conn.as_mut() {
+                    peer.on_timeout();
+                }
+            }
+        }
+        let Some(peer) = conn.as_mut() else { continue };
+
+        // H3 events: capture the CONNECT, answer 200, absorb the body.
+        if let Some(h3c) = h3conn.as_mut() {
+            loop {
+                match h3c.poll(peer) {
+                    Ok((stream, h3::Event::Headers { list, .. })) => {
+                        {
+                            let mut c = capture.lock().unwrap();
+                            c.connect_stream = Some(stream);
+                            c.request_headers = list
+                                .iter()
+                                .map(|h| (h.name().to_vec(), h.value().to_vec()))
+                                .collect();
+                        }
+                        let response = vec![
+                            h3::Header::new(b":status", b"200"),
+                            h3::Header::new(b"capsule-protocol", b"?1"),
+                        ];
+                        h3c.send_response(peer, stream, &response, false).unwrap();
+                    }
+                    Ok((stream, h3::Event::Data)) => {
+                        while let Ok(read) = h3c.recv_body(peer, stream, &mut body) {
+                            capture
+                                .lock()
+                                .unwrap()
+                                .body
+                                .extend_from_slice(&body[..read]);
+                            if read == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // Inner ingress: DATAGRAM frames → server smoltcp.
+        let connect_stream = capture.lock().unwrap().connect_stream;
+        if let Some(expect_stream) = connect_stream {
+            while let Ok(n) = peer.dgram_recv(&mut dg_scratch) {
+                let Ok((stream, packet)) = decode_ip_datagram(&dg_scratch[..n]) else {
+                    continue;
+                };
+                if stream != expect_stream || packet.is_empty() {
+                    continue;
+                }
+                capture.lock().unwrap().rx_datagrams += 1;
+                device.push_rx(Bytes::copy_from_slice(packet));
+            }
+        }
+
+        // Poll the echo stack.
+        iface.poll(SmolInstant::now(), &mut device, &mut sockets);
+
+        // TCP echo service.
+        let tcp_socket = sockets.get_mut::<tcp::Socket>(tcp_handle);
+        if tcp_socket.can_recv() {
+            let mut buf = [0u8; 2048];
+            if let Ok(n) = tcp_socket.recv_slice(&mut buf) {
+                if n > 0 && tcp_socket.can_send() {
+                    let _ = tcp_socket.send_slice(&buf[..n]);
+                }
+            }
+        }
+        // UDP echo service.
+        let udp_socket = sockets.get_mut::<udp::Socket>(udp_handle);
+        while udp_socket.can_recv() {
+            let mut buf = [0u8; 2048];
+            match udp_socket.recv_slice(&mut buf) {
+                Ok((n, meta)) => {
+                    let _ = udp_socket.send_slice(&buf[..n], meta);
+                }
+                Err(_) => break,
+            }
+        }
+
+        // Inner egress: echo responses → DATAGRAM frames.
+        if let Some(expect_stream) = connect_stream {
+            while let Some(pkt) = device.tx_queue.pop_front() {
+                if pkt.len() + 16 > dg_scratch.len() {
+                    dg_scratch.resize(pkt.len() + 16, 0);
+                }
+                let Ok(frame) = encode_ip_datagram_into(expect_stream, &pkt, &mut dg_scratch)
+                else {
+                    continue;
+                };
+                if peer.dgram_send(&dg_scratch[..frame]).is_ok() {
+                    capture.lock().unwrap().tx_datagrams += 1;
+                }
+            }
+        }
+
+        // Flush QUIC.
+        while let Ok((written, info)) = peer.send(&mut outgoing) {
+            let _ = socket.send_to(&outgoing[..written], info.to).await;
+        }
+    }
+}
+
+struct Fixture {
+    endpoint: SocketAddr,
+    capture: Arc<Mutex<Capture>>,
+    server: tokio::task::JoinHandle<()>,
+    pin: ServerPin,
+}
+
+async fn start_fixture() -> Fixture {
+    let server_identity = identity();
+    let pin = pin_of(&server_identity);
+    let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let endpoint = socket.local_addr().unwrap();
+    let capture = Arc::new(Mutex::new(Capture::default()));
+    let server = tokio::spawn(serve_echo(socket, server_identity, Arc::clone(&capture)));
+    Fixture {
+        endpoint,
+        capture,
+        server,
+        pin,
+    }
+}
+
+impl Fixture {
+    fn pin(&self) -> ServerPin {
+        self.pin.clone()
+    }
+}
+
+async fn spawn_test_driver(fixture: &Fixture) -> mpsc::Sender<MasqueMsg> {
+    let socket = raw_socket_for(fixture.endpoint).await.unwrap();
+    let (tx, _handle, _verdict) = spawn_driver(DriverInput {
+        name: "loopback-test".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: identity(),
+        pin: fixture.pin(),
+        socket,
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_timeout: Duration::from_secs(8),
+        tcp_socket_buf: 64 * 1024,
+    })
+    .expect("driver construction");
+    tx
+}
+
+async fn dial_tcp(
+    tx: &mpsc::Sender<MasqueMsg>,
+    remote: SocketAddr,
+) -> Box<dyn meow_common::ProxyConn> {
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::DialTcp {
+        remote,
+        display: remote.to_string(),
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("dial reply within deadline")
+        .expect("reply channel")
+        .expect("dial succeeds")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_establishes_session_and_echoes_tcp() {
+    let fixture = start_fixture().await;
+    let tx = spawn_test_driver(&fixture).await;
+
+    // The dial is issued before the session is Ready on purpose: the
+    // pre-Ready parking path is part of the contract under test.
+    let remote = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    let mut conn = dial_tcp(&tx, remote).await;
+
+    conn.write_all(b"meow-masque-echo")
+        .await
+        .expect("echo write");
+    let mut buf = [0u8; 16];
+    tokio::time::timeout(Duration::from_secs(8), conn.read_exact(&mut buf))
+        .await
+        .expect("echo read within deadline")
+        .expect("echo read");
+    assert_eq!(&buf, b"meow-masque-echo");
+
+    // Session artifacts on the wire side — scoped so the guard never
+    // crosses the shutdown await below.
+    {
+        let captured = fixture.capture.lock().unwrap();
+        assert!(
+            captured.connect_stream.is_some(),
+            "CONNECT reached the mock"
+        );
+        assert!(
+            captured.rx_datagrams > 0,
+            "mock saw inner DATAGRAM frames from the client"
+        );
+        assert!(
+            captured.tx_datagrams > 0,
+            "mock sent inner DATAGRAM frames toward the client"
+        );
+        // The exact CONNECT header contract the real endpoint demands.
+        let headers: Vec<(&[u8], &[u8])> = captured
+            .request_headers
+            .iter()
+            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                (b":method".as_slice(), b"CONNECT".as_slice()),
+                (b":scheme".as_slice(), b"https".as_slice()),
+                (b":authority".as_slice(), b"cloudflareaccess.com".as_slice()),
+                (b":path".as_slice(), b"/".as_slice()),
+                (b":protocol".as_slice(), b"cf-connect-ip".as_slice()),
+                (b"capsule-protocol".as_slice(), b"?1".as_slice()),
+            ]
+        );
+    }
+
+    tx.send(MasqueMsg::Shutdown).await.ok();
+    fixture.server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_echoes_udp() {
+    let fixture = start_fixture().await;
+    let tx = spawn_test_driver(&fixture).await;
+
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply within deadline")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    conn.write_packet(b"meow-masque-udp", &target)
+        .await
+        .expect("udp write");
+    let mut buf = [0u8; 64];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
+        .await
+        .expect("udp read within deadline")
+        .expect("udp read");
+    assert_eq!(&buf[..n], b"meow-masque-udp");
+    assert_eq!(from, target);
+
+    tx.send(MasqueMsg::Shutdown).await.ok();
+    fixture.server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_pin_classifies_pin_mismatch() {
+    let fixture = start_fixture().await;
+    // The client pins a DIFFERENT identity's SPKI — the deterministic
+    // rejection must classify PinMismatch, never network.
+    let wrong = pin_of(&identity());
+    let socket = raw_socket_for(fixture.endpoint).await.unwrap();
+    let (_tx, handle, verdict) = spawn_driver(DriverInput {
+        name: "pin-test".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: identity(),
+        pin: wrong,
+        socket,
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_timeout: Duration::from_secs(4),
+        tcp_socket_buf: 64 * 1024,
+    })
+    .expect("driver construction");
+
+    tokio::time::timeout(Duration::from_secs(6), handle)
+        .await
+        .expect("driver exits within deadline")
+        .expect("driver task joins");
+    assert_eq!(
+        verdict.class(),
+        ExitClass::PinMismatch,
+        "wrong pin must classify PinMismatch, got {:?}",
+        verdict.class()
+    );
+    fixture.server.abort();
+}

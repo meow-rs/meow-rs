@@ -86,6 +86,9 @@ masque = [
     "quiche/custom-client-dcid",
     "dep:boring",
     "meow-transport/datagram",
+    "dep:meow-wgstack",
+    "dep:smoltcp",
+    "dep:ipnet",
 ]
 # sing-mux connection multiplexing for VLESS/Trojan/Shadowsocks/VMess. Pulls h2 + yamux +
 # tokio-util/compat — opt-out in `minimal` builds (ADR-0007 binary-size caps).
