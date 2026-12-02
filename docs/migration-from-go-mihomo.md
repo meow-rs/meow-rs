@@ -246,9 +246,19 @@ external-subprocess semantics; without it the node fails naming
 
 ### Trojan
 
-Fully supported. TLS via BoringSSL. WebSocket transport via the
-built-in transport layer. gRPC transport is available through the shared
-transport layer.
+Trojan outbound supports BoringSSL TLS. The default `network: tcp` is raw
+TLS Trojan; `network: ws` is a standard WebSocket upgrade inside TLS and
+carries TCP plus native UDP relay when `udp: true` is enabled. `ws-opts`
+supports `path`, `headers`, `max-early-data`, and
+`early-data-header-name`; the HTTP Host defaults to the explicit non-empty
+`sni`, falling back to `server`.
+
+Trojan gRPC and the V2Ray HTTPUpgrade modes are not implemented. WS early
+data is disabled by default (`max-early-data: 0`): when enabled, the
+upgrade header can expose part or all of the Trojan password digest to
+HTTP-terminating intermediaries. The default early-data subprotocol also
+requires the server to echo it; stock mihomo inbound currently omits that
+echo, so use `max-early-data: 0` for that server combination.
 
 ### VLESS
 

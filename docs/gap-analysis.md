@@ -37,7 +37,7 @@ Upstream lives in `adapter/outbound/`. Current Rust adapters live in `crates/meo
 | Pass            | Yes      | No        | **Gap** | Enum variant only |
 | Shadowsocks     | Yes      | Yes       | OK      | Built on the `shadowsocks` crate |
 | ShadowsocksR    | Yes      | No        | **Gap** | Legacy; low priority |
-| Trojan          | Yes      | Yes       | OK      | Includes rustls TLS |
+| Trojan          | Yes      | Yes       | OK      | BoringSSL TLS; raw TCP and WS transports |
 | VMess           | Yes      | No        | **Excluded** | Dropped from M1 2026-04-11 — use VLESS. Spec preserved as design record. |
 | VLESS           | Yes      | Yes       | OK      | Includes XTLS Vision and REALITY |
 | Snell           | Yes      | No        | **Gap** | Medium priority |
@@ -73,11 +73,11 @@ feature — `simple-obfs` behind `ss-obfs`, `v2ray-plugin` behind
 
 | Transport        | Upstream | Rust | Status |
 |------------------|:--------:|:----:|--------|
-| WebSocket (ws)   | Yes      | Yes (v2ray-plugin, gost-plugin) | Partial — not yet a reusable transport attachable to VMess/VLESS/Trojan |
-| TLS              | Yes      | Yes (Trojan, v2ray-plugin, gost-plugin) | Partial — no reusable layer |
-| gRPC             | Yes      | No   | **Gap** |
-| HTTP/2           | Yes      | No   | **Gap** |
-| HTTP upgrade     | Yes      | No   | **Gap** |
+| WebSocket (ws)   | Yes      | Yes | OK — shared transport layer used by VMess/VLESS/Trojan and the WS SS plugins |
+| TLS              | Yes      | Yes | OK — shared BoringSSL transport layer used by Trojan/VMess/VLESS and TLS plugins |
+| gRPC             | Yes      | Yes | Partial — shared transport used by VLESS; Trojan gRPC remains a gap |
+| HTTP/2           | Yes      | Yes | Partial — shared transport used by VLESS; not a Trojan transport |
+| HTTP upgrade     | Yes      | Yes | Partial — shared transport used by VLESS; Trojan HTTPUpgrade modes remain deferred |
 | ShadowTLS        | Yes      | Yes (SS plugin, v1–v3) | OK |
 | restls           | Yes      | Yes (SS plugin, tls12/tls13) | OK |
 | jls              | Yes      | Yes (SS plugin) | OK |
@@ -369,7 +369,7 @@ High-impact items the PM should consider first for the roadmap:
 
 1. **VLESS outbound** — the primary modern subscription protocol. VMess dropped from M1 (2026-04-11); VLESS carries M1.B priority alone.
 2. **Load-balance and Relay groups** — small, self-contained, unlocks real-world configs.
-3. **Reusable transport layer (ws, grpc, h2, tls)** — prerequisite for effective VMess/VLESS/Trojan feature parity.
+3. **Transport coverage on every outbound** — the shared ws/grpc/h2/tls layers exist; remaining work is attaching the missing combinations (notably Trojan gRPC/HTTPUpgrade).
 4. **REST API completeness**: `auth`, `delay` endpoints, `logs`/`memory` websockets, `providers/*`. Required by Clash Dashboard / Yacd / ClashX compat.
 5. **GEOIP parser + shared MMDB loader + GeoSite DB** — large ecosystem rule-set coverage.
 6. **DNS policy, default-nameserver, DoH/DoT client, nameserver-policy** — matches real deployments.
