@@ -38,6 +38,62 @@ still used internally so rules and proxies can resolve names.
 | `store-fake-ip` | bool | `false` | Persist the fake-IP map across restarts |
 | `use-hosts` | bool | `true` | Honor the top-level `hosts:` map |
 | `use-system-hosts` | bool | `true` | Merge the OS hosts file (`/etc/hosts`, or `%SystemRoot%\System32\drivers\etc\hosts` on Windows) |
+| `respect-rules` | bool | `false` | Dial untagged upstreams through the rule engine (mihomo parity; requires `proxy-server-nameserver`) |
+
+## Rule-routed upstreams (`respect-rules`)
+
+`dns.respect-rules: true` dials every nameserver entry that carries no explicit
+`?proxy=`/`#PROXY` tag through the tunnel's rule engine, matching mihomo's
+`respect-rules`. The rules see the **upstream DNS server** — its address and
+port, with `metadata.type = inner` — not the domain being queried, so a
+`GEOIP,CN,DIRECT` rule keeps a domestic upstream on the local link while
+`8.8.8.8` rides a node:
+
+```yaml
+dns:
+  enable: true
+  respect-rules: true
+  nameserver: [223.5.5.5, 8.8.8.8]
+  proxy-server-nameserver: [223.5.5.5]   # required
+rules:
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY
+```
+
+- An entry that carries its own `?proxy=`/`#PROXY` tag keeps it; the flag only
+  fills the untagged ones.
+- `proxy-server-nameserver` is **required** (as in mihomo). It resolves
+  proxy-server hostnames for the rule-routed dial, which is what keeps that
+  dial from re-entering the resolver it serves. `proxy-server-nameserver` and
+  `direct-nameserver` are themselves never rule-routed.
+- Hostname upstreams (`https://dns.google/dns-query`) are resolved **per
+  dial**, like mihomo's `DNSDialer`: the address is looked up through the
+  `default-nameserver` bootstrap resolver — the same view mihomo's
+  `defaultResolver` gives every list — never through the rule-routed
+  `nameserver` and never through `proxy-server-nameserver` (a different view
+  that exists for *node* hostnames). The query name is kept for `DOMAIN`
+  rules while the address feeds `IP-CIDR`/`GEOIP`; a name that cannot be
+  resolved aborts the dial before the rule scan. The bootstrap resolver is
+  dual-stack regardless of the `ipv6` flag (DNS infrastructure must stay
+  reachable for AAAA-only names). Because the resolution happens at dial
+  time — when meow's own listener may already be the system resolver — there
+  is deliberately no system-DNS fallback: `respect-rules` with a hostname
+  upstream and an empty `default-nameserver` is a config error at load
+  (IP-literal-only configs and entries with a resolvable explicit proxy tag
+  need no bootstrap and stay valid). When the dial
+  routes to a direct/L3 terminal, the upstream is dialed at the bootstrap
+  answer — the direct-nameserver split view is deliberately not honored for
+  DNS-infrastructure upstreams, exactly as mihomo's TCP path already does.
+- `DNS over QUIC` hostname upstreams work under the respect-rules sentinel:
+  the dialer resolves the host locally before the rule scan and the QUIC peer
+  is pinned to the answer ahead of the handshake. An explicit `?proxy=`/
+  `#PROXY` tag on a QUIC *hostname* is still a config error — a remote
+  proxy cannot know the peer before the handshake either.
+- The decision is made per dial against the live route table, so `rules:` /
+  `proxies:` edits apply to the next query without rebuilding the resolver —
+  the rule-routed dialer reads the live cell rather than capturing adapter
+  snapshots, so unlike an explicit `#PROXY` tag it does not force a resolver
+  rebuild on `PUT /configs`.
 
 ## Ordered response rules
 

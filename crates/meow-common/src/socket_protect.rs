@@ -191,6 +191,32 @@ pub async fn dns_via_proxy_dial_scope<F: std::future::Future>(fut: F) -> F::Outp
     IN_DNS_VIA_PROXY_DIAL.scope((), fut).await
 }
 
+tokio::task_local! {
+    /// Set while a proxy-server hostname is being resolved through the
+    /// fence-exempt path below.
+    static IN_PROXY_SERVER_RESOLUTION: ();
+}
+
+/// True when the current task is already resolving a proxy server hostname
+/// through [`proxy_server_resolution_scope`].
+///
+/// The DNS-via-proxy fence exists to stop a resolver from re-entering its own
+/// in-flight lookup (`in_dns_via_proxy_dial`). It is deliberately coarse: it
+/// also degrades the *proxy server* lookup a rule-routed nameserver dial
+/// needs, which is exactly what `dns.proxy-server-nameserver` is for. The
+/// resolution path therefore re-enters the pipeline once for that lookup, and
+/// this flag bounds it to one level: a proxy-server resolver that itself dials
+/// a proxied node degrades the second level instead of recursing.
+pub fn in_proxy_server_resolution() -> bool {
+    IN_PROXY_SERVER_RESOLUTION.try_with(|()| ()).is_ok()
+}
+
+/// Run `fut` with [`in_proxy_server_resolution`] set — the fencing the
+/// fence-exempt proxy-server lookup is allowed to take.
+pub async fn proxy_server_resolution_scope<F: std::future::Future>(fut: F) -> F::Output {
+    IN_PROXY_SERVER_RESOLUTION.scope((), fut).await
+}
+
 // ─── Per-node dialer options (issue #974) ──────────────────────────────────
 //
 // mihomo's per-`proxies:`-entry dialer fields — `routing-mark`,

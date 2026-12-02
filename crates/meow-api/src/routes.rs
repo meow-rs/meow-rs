@@ -3080,6 +3080,26 @@ pub async fn reconcile_dns_config(
     })
 }
 
+/// Publish a generation's `dns.respect-rules` dialer into its cell.
+///
+/// Deliberately **not** part of [`install_resolver_everywhere`]: the resolver
+/// swap must precede the route publish (a retained `#name` upstream would
+/// fail closed otherwise), while the rule-routed dialer must come *after* it —
+/// a dial landing between the two would otherwise route the new upstreams
+/// through the old rule table. Until this runs the cell is empty and such a
+/// dial fails closed, which is the contract the cell exists for.
+///
+/// Callers must hold the `CONFIG_MUTATION` lane, like the installs.
+pub fn publish_respect_rules(dns: &meow_config::DnsConfig, tunnel: &Tunnel) {
+    debug_assert!(
+        CONFIG_MUTATION.try_lock().is_err(),
+        "caller must hold the CONFIG_MUTATION lane"
+    );
+    if let Some(cell) = &dns.respect_rules_cell {
+        meow_tunnel::rules_dialer::publish(cell, tunnel, dns.respect_rules_bootstrap.clone());
+    }
+}
+
 /// Publish `dns.resolver` to every consumer that must not lag a route
 /// swap: the tunnel slot, the process-wide host-resolver hook, and a live
 /// standalone `dns.listen` server's resolver slot.
@@ -4920,6 +4940,17 @@ async fn swap_config_and_reconcile_tun(
         if let Some(ka) = keepalive {
             meow_common::set_outbound_tcp_keepalive(ka);
         }
+        // DNS install stays ahead of the route swap (a retained `#name`
+        // upstream must not outlive its registry cell), but the generation is
+        // kept: `dns.respect-rules` is published only *after* the route swap
+        // (`publish_respect_rules`), so a dial in between fails closed instead
+        // of dialling the new upstreams through the old rule table.
+        let dns = if let Some((dns, plan)) = dns {
+            install_dns_publish(&state.tunnel, &state.dns_server, &dns, plan);
+            Some(dns)
+        } else {
+            None
+        };
         if let Some(routing) = routing {
             // Selection-persistence commit BEFORE the route swap exposes
             // the candidate's groups (issue #974 review): the epoch flip
@@ -4944,9 +4975,6 @@ async fn swap_config_and_reconcile_tun(
             // verdict (enabled bit included) must still land or a
             // verbatim `dns.enable: false` commit leaves the old enabled
             // generation answering (issue #974 review).
-            if let Some((dns, plan)) = dns {
-                install_dns_publish(&state.tunnel, &state.dns_server, &dns, plan);
-            }
             dropped = match routing.install {
                 RouteInstall::KeepTrackedTcp => {
                     state.tunnel.update_routing(
@@ -4974,6 +5002,11 @@ async fn swap_config_and_reconcile_tun(
                     n
                 }
             };
+            // Route table published: the rule-routed dialer can now read a
+            // generation that matches the resolver that was just installed.
+            if let Some(dns) = &dns {
+                publish_respect_rules(dns, &state.tunnel);
+            }
             state.tunnel.set_connection_notes(routing.connection_notes);
             meow_tunnel::nftset::install(&state.tunnel, routing.nftset);
             state.tunnel.set_tcp_idle_timeout(routing.tcp_idle_timeout);
@@ -4995,8 +5028,9 @@ async fn swap_config_and_reconcile_tun(
                 &state.proxy_provider_refresh,
             );
             routing.dropped_providers.record();
-        } else if let Some((dns, plan)) = dns {
-            install_dns_publish(&state.tunnel, &state.dns_server, &dns, plan);
+        } else if let Some(dns) = &dns {
+            // No route swap: the live table already matches this generation.
+            publish_respect_rules(dns, &state.tunnel);
         }
         // The (re)spawned listener's device already runs — its handle
         // joins the published runtime; a replaced straggler tears down
@@ -7325,6 +7359,69 @@ mod tests {
         // `len` differs, so this is the `ma.len() == mb.len()` guard's pin.
         assert!(!dns_inputs_equal(&raw_ab, &raw_a));
         assert!(!dns_inputs_equal(&raw_a, &raw_ab));
+    }
+
+    /// `dns.respect-rules` binds the resolver to the route generation at dial
+    /// time, so `dns_uses_proxy_refs` must report it: a commit that swaps the
+    /// generation has to rebuild the resolver, and flipping the key itself is
+    /// a DNS-input change.
+    #[test]
+    fn dns_inputs_equal_sees_respect_rules() {
+        let off: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n  proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        let on: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  nameserver: [1.1.1.1]\n  proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        assert!(!dns_inputs_equal(&off, &on));
+        assert!(!dns_inputs_equal(&on, &off));
+        // Deliberately NOT a runtime ref: the resolver's nameserver holds a
+        // forwarding cell whose dialer re-reads the live route table per dial
+        // (`meow_tunnel::rules_dialer`), so a retained resolver stays correct
+        // across a `rules:`/`proxies:` swap. Reporting it here would rebuild
+        // DNS (and re-run the bootstrap lookups) on every commit.
+        assert!(!dns_uses_proxy_refs(&off));
+        assert!(!dns_uses_proxy_refs(&on));
+    }
+
+    /// The runtime contract the flag depends on: installing a DNS generation
+    /// fills its cell before the generation becomes reachable.
+    #[tokio::test]
+    async fn install_resolver_everywhere_publishes_the_respect_rules_dialer() {
+        use parking_lot::RwLock as PlRwLock;
+        let raw: RawConfig = meow_config::parse_raw_yaml(
+            "mode: rule\nrules:\n  - MATCH,DIRECT\ndns:\n  enable: true\n  respect-rules: true\n  \
+             nameserver: [1.1.1.1]\n  proxy-server-nameserver: [223.5.5.5]\n",
+        )
+        .unwrap();
+        let dns = meow_config::parse_dns_from_raw(
+            &raw,
+            None,
+            &std::collections::HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("dns build");
+        let cell = dns
+            .respect_rules_cell
+            .clone()
+            .expect("cell for respect-rules");
+        let tunnel = Tunnel::new(std::sync::Arc::clone(&dns.resolver));
+        let dns_server = PlRwLock::new(None);
+        let _mutation = CONFIG_MUTATION.lock().await;
+        install_resolver_everywhere(&tunnel, &dns_server, &dns);
+        assert!(
+            cell.read().is_none(),
+            "the install must not publish: the dialer lands after the route swap"
+        );
+        publish_respect_rules(&dns, &tunnel);
+        let published = cell.read().clone().expect("cell must be published");
+        assert_eq!(published.name(), meow_dns::RESPECT_RULES_PROXY);
     }
 
     /// Issue #533 review: `swap_config_and_reconcile_tun` compares the TUN

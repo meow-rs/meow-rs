@@ -562,6 +562,57 @@ impl ProxyAdapter for RelayGroup {
             .is_ok_and(|hops| udp_exit(&hops).is_some_and(|exit| exit.support_udp()))
     }
 
+    /// Probe of the chain's real terminal — the question `unwrap_proxy`
+    /// cannot answer, because that API reports rematch leaves only.
+    ///
+    /// UDP: when the hops collapse onto a direct-class leaf (an
+    /// all-transparent chain dials the first hop outright), that leaf
+    /// locally re-resolves a retained hostname through the
+    /// `dns.direct-nameserver` view. A genuinely proxied exit — or a
+    /// multi-proxy-hop chain, whose UDP dial fails closed anyway — answers
+    /// `false`: the host is forwarded upstream or the dial never happens.
+    ///
+    /// TCP: hop 0 dials the *next non-transparent hop's* server, or the
+    /// final target verbatim when no non-transparent hop remains
+    /// (`metadata_for_next_hop`). So a retained hostname is locally
+    /// re-resolved exactly when the whole chain is transparent — the first
+    /// DIRECT hop receives the final target with host and `dst_ip` both set
+    /// and prefers re-resolution. Any non-transparent hop answers `false`:
+    /// the host rides the chain to the proxy that resolves it remotely.
+    /// An entry-position `DialerProxyAdapter` is never a transparent no-op,
+    /// even when its inner reads `Direct`: flattening keeps the wrapper at
+    /// hop 0 precisely because its `dial_tcp` traverses the configured
+    /// front. Non-entry wrappers stay transparent — `connect_over`
+    /// delegates to the inner adapter. (WireGuard counts as non-transparent
+    /// here exactly as the leaf classification counts it as local: its
+    /// tunnel needs only `dst_ip`, which the dialer always fills, so either
+    /// answer is inert for it.)
+    ///
+    /// Peeked (`touch = false`) so the probe costs no usage counters, same
+    /// as `support_udp`.
+    fn terminal_is_local_resolution(&self, metadata: &Metadata) -> bool {
+        let Ok(hops) = flatten_hops(&self.proxies, metadata, false) else {
+            return false;
+        };
+        match metadata.network {
+            meow_common::Network::Udp => {
+                let Some(exit) = udp_exit(&hops) else {
+                    return false;
+                };
+                matches!(
+                    exit.adapter_type(),
+                    AdapterType::Direct | AdapterType::Compatible | AdapterType::WireGuard
+                )
+            }
+            _ => {
+                !hops.is_empty()
+                    && hops.iter().enumerate().all(|(i, hop)| {
+                        is_transparent_hop(hop) && !(i == 0 && is_dialer_proxy(hop))
+                    })
+            }
+        }
+    }
+
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
         relay_tcp(&self.proxies, metadata, None).await
     }
@@ -2041,6 +2092,41 @@ mod tests {
         assert!(
             group.is_dialer_proxy_non_transparent(),
             "the entry DPA's forced count manufactured the no-exit — Unusable"
+        );
+    }
+
+    /// The TCP terminal probe applies the same entry-position DPA carve-out
+    /// as `udp_exit`: the wrapper reads `Direct` through its inner, but hop 0
+    /// dials through its configured front rather than passing the chain
+    /// through unchanged. A non-entry wrapper stays a transparent no-op.
+    #[test]
+    fn relay_tcp_entry_transparent_dpa_is_not_a_local_terminal() {
+        let entry_dpa: Arc<dyn Proxy> = Arc::new(DialerProxyAdapter::new(
+            MockProxy::direct(),
+            crate::dialer::DialerTarget::new(
+                "front-never-resolved",
+                &crate::dialer::ProxyRegistry::default(),
+            ),
+        ));
+        let chained = RelayGroup::new("tcp-dpa-direct", vec![entry_dpa, MockProxy::direct()]);
+        let meta = Metadata {
+            network: meow_common::Network::Tcp,
+            host: "target.example".into(),
+            dst_ip: Some("192.0.2.53".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(
+            !chained.terminal_is_local_resolution(&meta),
+            "the entry DPA's front dial must not read as a direct collapse"
+        );
+
+        let plain = RelayGroup::new(
+            "tcp-direct-direct",
+            vec![MockProxy::direct(), MockProxy::direct()],
+        );
+        assert!(
+            plain.terminal_is_local_resolution(&meta),
+            "a bare all-direct chain remains the local-terminal control"
         );
     }
 

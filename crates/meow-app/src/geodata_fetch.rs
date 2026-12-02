@@ -125,7 +125,17 @@ async fn republish_dns_for_geo_dbs(
     // matching the pre-download table (issue #543 follow-up).
     tunnel.update_rules_with_sub_rules(rules, sub_rules);
     match parsed {
-        Ok(Ok(dns)) => meow_api::routes::publish_dns(tunnel, dns_server, &dns).await,
+        Ok(Ok(dns)) => {
+            meow_api::routes::publish_dns(tunnel, dns_server, &dns).await;
+            // The DNS-only install path never passes through
+            // `install_resolver_everywhere`'s callers' respect-rules step,
+            // so publish the dialer here: the fresh generation's cell is
+            // empty otherwise and every rule-routed upstream dial fails
+            // closed until the next full config publish. Ordering is the
+            // contract `publish_respect_rules` documents — the rules commit
+            // above has already swapped the route table.
+            meow_api::routes::publish_respect_rules(&dns, tunnel);
+        }
         Ok(Err(e)) => warn!("{label}: dns republish skipped: {e:#}"),
         Err(e) => warn!("{label}: dns republish task failed: {e}"),
     }
@@ -560,6 +570,99 @@ mod tests {
         // `publish_dns` installs the process-global host resolver for an
         // enabled `dns:` section — clear it so sibling tests observe a
         // clean global.
+        meow_common::clear_host_resolver();
+    }
+
+    /// The DNS-only install path must fill the new generation's
+    /// respect-rules cell too: before the fix a geo-DB refresh left every
+    /// rule-routed upstream dial failing closed ("not been installed yet")
+    /// until the next full config publish.
+    #[tokio::test]
+    async fn republish_dns_for_geo_dbs_publishes_the_respect_rules_dialer() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver:
+    - 127.0.0.1
+  proxy-server-nameserver:
+    - 127.0.0.1
+rules:
+  - MATCH,DIRECT
+",
+        )
+        .unwrap();
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec!["127.0.0.1:53".parse().unwrap()],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let dir = tempfile::tempdir().unwrap();
+        let rebuild = meow_config::rebuild_from_raw_with_resolver(
+            &raw,
+            Some(&tunnel.resolver_slot()),
+            Some(dir.path()),
+            &HashMap::new(),
+            None,
+            &tunnel.selection_backing(),
+        )
+        .unwrap();
+        let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
+            Arc::new(RwLock::new(None));
+
+        let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
+        republish_dns_for_geo_dbs(
+            &raw,
+            Some(dir.path()),
+            &rebuild.rule_providers,
+            &[],
+            &HashMap::new(),
+            rebuild.rules,
+            rebuild.sub_rules,
+            &tunnel,
+            &dns_server,
+            "test",
+        )
+        .await;
+
+        // The republished generation's rule-routed upstream must reach the
+        // rule scan: MATCH,REJECT refuses the dial itself, so the short
+        // error chain proves the dialer was published — an empty cell would
+        // fail with "has not been installed yet" before any rule ran.
+        let resolver = tunnel.resolver();
+        let client = &resolver.main_nameservers()[0];
+        let proxy = client.proxy().expect("rule-routed upstream");
+        let metadata = meow_common::Metadata {
+            network: meow_common::Network::Udp,
+            host: "127.0.0.1".into(),
+            dst_ip: Some("127.0.0.1".parse().unwrap()),
+            dst_port: 53,
+            ..Default::default()
+        };
+        // A filled cell reaches the rule scan: MATCH,DIRECT dials a real
+        // (unbound, offline-safe) UDP socket. An empty cell fails before any
+        // of that with "has not been installed yet". No reads here — an
+        // unanswered socket would pend forever.
+        let err = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            proxy.dial_udp(&metadata),
+        )
+        .await
+        {
+            Ok(Ok(_conn)) => None,
+            Ok(Err(err)) => Some(err.to_string()),
+            Err(_) => Some("dial timed out".to_string()),
+        };
+        if let Some(err) = err {
+            assert!(
+                !err.contains("has not been installed yet"),
+                "the geo-DB republish left the respect-rules cell empty: {err}"
+            );
+        }
         meow_common::clear_host_resolver();
     }
 

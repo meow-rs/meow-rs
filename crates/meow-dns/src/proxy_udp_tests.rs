@@ -14,6 +14,10 @@ use tokio::sync::Notify;
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Valid,
+    /// One well-formed reply, no adversarial prelude — the domain-target
+    /// path cannot verify a peer (the adapter owns the destination), so it
+    /// has nothing to discriminate the decoys by.
+    ValidDomain,
     Unspecified,
     Mapped,
     MappedUnspecified,
@@ -39,6 +43,7 @@ struct State {
 struct TestProxy {
     state: Arc<State>,
     health: ProxyHealth,
+    name: &'static str,
 }
 struct Packet(Arc<State>);
 
@@ -60,6 +65,10 @@ impl ProxyPacketConn for Packet {
         response.metadata.message_type = MessageType::Response;
         response.metadata.truncation = self.0.mode == Mode::Truncated;
         let mut replies = self.0.replies.lock().unwrap();
+        if self.0.mode == Mode::ValidDomain {
+            replies.push_back((response.to_bytes().unwrap(), *addr));
+            return Ok(wire.len());
+        }
         // A wrong peer, malformed payload, wrong ID, or wrong question must
         // never finish the exchange (nor cause a TCP retry if TC is set).
         let mut bad = response.clone();
@@ -112,7 +121,7 @@ impl ProxyPacketConn for Packet {
 #[async_trait::async_trait]
 impl ProxyAdapter for TestProxy {
     fn name(&self) -> &str {
-        "DNS fixture"
+        self.name
     }
     fn adapter_type(&self) -> AdapterType {
         AdapterType::Direct
@@ -193,6 +202,7 @@ fn fixture(mode: Mode, udp: bool, tcp: bool) -> (DnsClient, Arc<State>) {
         client.with_proxy(Arc::new(TestProxy {
             state: Arc::clone(&state),
             health: ProxyHealth::new(),
+            name: "DNS fixture",
         })),
         state,
     )
@@ -241,6 +251,7 @@ async fn udp_proxy_mapped_nameserver_dials_canonical_ip() {
         DnsClient::udp("[::ffff:192.0.2.1]:53".parse().unwrap()).with_proxy(Arc::new(TestProxy {
             state: Arc::clone(&state),
             health: ProxyHealth::new(),
+            name: "DNS fixture",
         }));
     client.query("fixture.test", RecordType::A).await.unwrap();
     let seen = state.seen.lock().unwrap();
@@ -303,24 +314,40 @@ async fn udp_proxy_truncated_valid_answer_uses_same_proxy_tcp() {
     );
     assert_eq!(state.tcp.load(Ordering::SeqCst), 1);
     assert_eq!(state.closed.load(Ordering::SeqCst), 1);
-    assert_eq!(state.seen.lock().unwrap().len(), 2);
+    let seen = state.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    // The UDP association dial reads UDP; the truncation retry is a real
+    // TCP exchange and must read TCP — mihomo redials truncated answers
+    // with `network = "tcp"`, so the TCP rule chain picks the adapter.
+    assert_eq!(seen[0].network, Network::Udp);
+    assert_eq!(seen[1].network, Network::Tcp);
 }
 
+/// An adapter without UDP still tunnels the query over TCP, but the metadata
+/// keeps the *upstream* transport: a `NETWORK,UDP` rule must match a UDP
+/// nameserver whether or not the adapter can carry datagrams. A TCP upstream
+/// over the same adapter reads `NETWORK,TCP`, as before.
 #[tokio::test]
-async fn udp_proxy_tcp_only_and_explicit_tcp_preserve_compatibility() {
-    for (udp, tcp) in [(false, false), (true, true)] {
+async fn udp_proxy_tcp_only_keeps_udp_metadata_over_tcp_framing() {
+    for (udp, tcp, expected) in [(false, false, Network::Udp), (true, true, Network::Tcp)] {
         let (client, state) = fixture(Mode::Valid, udp, tcp);
         client.query("fixture.test", RecordType::A).await.unwrap();
         assert_eq!(state.tcp.load(Ordering::SeqCst), 1);
         assert_eq!(state.sent.load(Ordering::SeqCst), 0);
         assert_eq!(state.closed.load(Ordering::SeqCst), 0);
-        assert_eq!(state.seen.lock().unwrap()[0].network, Network::Tcp);
+        assert_eq!(state.seen.lock().unwrap()[0].network, expected);
     }
 }
 
+/// A hostname upstream over an explicitly tagged proxy keeps TCP framing:
+/// adapters without a domain UDP form (TrustTunnel, VLESS-mux, WireGuard)
+/// reject a bare domain write target, so the UDP-associate path is reserved
+/// for the respect-rules sentinel, whose dialer resolves the name before
+/// the rule scan and pins writes to the answer.
 #[tokio::test]
-async fn udp_proxy_hostname_keeps_remote_resolution_over_tcp() {
-    let (client, state) = fixture(Mode::Valid, true, false);
+async fn udp_proxy_hostname_uses_udp_only_for_the_respect_rules_sentinel() {
+    // Explicit tag: TCP framing, domain carried to the remote side.
+    let (client, state) = fixture(Mode::ValidDomain, true, false);
     client
         .with_proxy_target(Arc::from("resolver.example"), 5353)
         .query("fixture.test", RecordType::A)
@@ -328,8 +355,40 @@ async fn udp_proxy_hostname_keeps_remote_resolution_over_tcp() {
         .unwrap();
     assert_eq!(state.sent.load(Ordering::SeqCst), 0);
     assert_eq!(state.tcp.load(Ordering::SeqCst), 1);
+    {
+        let seen = state.seen.lock().unwrap();
+        assert_eq!(seen[0].network, Network::Udp);
+        assert_eq!(seen[0].host, "resolver.example");
+        assert_eq!(seen[0].dst_ip, None);
+        assert_eq!(seen[0].dst_port, 5353);
+    }
+
+    // The sentinel: UDP associate with the domain write target — its
+    // dialer never forwards the bare name to the adapter.
+    let state = Arc::new(State {
+        mode: Mode::ValidDomain,
+        udp: true,
+        closed: 0.into(),
+        tcp: 0.into(),
+        sent: 0.into(),
+        read: 0.into(),
+        started: Notify::new(),
+        seen: Mutex::new(vec![]),
+        replies: Mutex::new(VecDeque::new()),
+    });
+    let client = DnsClient::udp("192.0.2.1:53".parse().unwrap()).with_proxy(Arc::new(TestProxy {
+        state: Arc::clone(&state),
+        health: ProxyHealth::new(),
+        name: crate::RESPECT_RULES_PROXY,
+    }));
+    client
+        .with_proxy_target(Arc::from("resolver.example"), 5353)
+        .query("fixture.test", RecordType::A)
+        .await
+        .unwrap();
+    assert_eq!(state.sent.load(Ordering::SeqCst), 1);
+    assert_eq!(state.tcp.load(Ordering::SeqCst), 0);
     let seen = state.seen.lock().unwrap();
+    assert_eq!(seen[0].network, Network::Udp);
     assert_eq!(seen[0].host, "resolver.example");
-    assert_eq!(seen[0].dst_ip, None);
-    assert_eq!(seen[0].dst_port, 5353);
 }

@@ -221,6 +221,19 @@ pub struct DnsConfig {
     /// `ProxyServerHostResolver`). `None` when the option is unset or DNS is
     /// disabled — proxy server hostnames then resolve via `resolver`.
     pub proxy_resolver: Option<Arc<Resolver>>,
+    /// `dns.respect-rules` indirection. `Some` when the option is on: every
+    /// rule-routed nameserver dials through the proxy published here, and the
+    /// owning application must install its tunnel-backed dialer (startup and
+    /// each DNS install) or those dials fail.
+    pub respect_rules_cell: Option<meow_dns::RespectRulesCell>,
+    /// `dns.respect-rules` bootstrap resolver built from
+    /// `dns.default-nameserver` — the resolver the rule-routed dialer uses
+    /// for a hostname upstream's dial-time resolution (mihomo hands every
+    /// list's clients the one `defaultResolver`). `None` when the flag is
+    /// off or no default-nameserver is configured — in the empty case load
+    /// validation already failed any config carrying a rule-routed hostname
+    /// upstream, so the missing resolver is unreachable.
+    pub respect_rules_bootstrap: Option<Arc<Resolver>>,
 }
 
 /// Listener specification — the `type:` field of a `listeners:` entry together

@@ -1605,6 +1605,30 @@ pub struct RawDns {
     /// If true, `nameserver-policy` also applies to `direct-nameserver`
     /// lookups (mihomo `direct-nameserver-follow-policy`, default false).
     pub direct_nameserver_follow_policy: Option<bool>,
+    /// mihomo `respect-rules`: dial every nameserver entry that carries no
+    /// explicit `?proxy=`/`#PROXY` tag through the tunnel's rule engine.
+    ///
+    /// The rules are matched against the **upstream DNS server** (its address
+    /// and port, `metadata.type = inner`), not the queried domain — the same
+    /// decision mihomo's `DNSDialer` makes. An entry whose tag names a proxy
+    /// keeps that proxy; `proxy-server-nameserver` and `direct-nameserver` are
+    /// never rule-routed (they are the bootstrap path that would otherwise
+    /// recurse).
+    ///
+    /// Hostname nameserver URLs are resolved **per dial** through the
+    /// `default-nameserver` bootstrap resolver (mihomo's `defaultResolver`
+    /// parity — every list shares its DNS view), keeping `Host` for domain
+    /// rules while filling the address for IP/GEOIP rules; a resolution
+    /// failure aborts the dial before the rule scan. The bootstrap resolver
+    /// is dual-stack regardless of the `ipv6` flag (DNS-infrastructure
+    /// connectivity invariant). Because resolution happens at dial time —
+    /// when meow's own listener may already be the system resolver — there
+    /// is deliberately no system-DNS fallback: a rule-routed hostname
+    /// upstream with an empty `default-nameserver` fails validation at load
+    /// (mihomo hard-requires default-nameserver for any `dns.enable`).
+    /// `proxy-server-nameserver` is a different view —
+    /// it exists for *node* hostnames — and is deliberately not used here.
+    pub respect_rules: Option<bool>,
     pub fake_ip_filter: Option<Vec<String>>,
     /// If false, the hosts trie lookup is skipped entirely at query time.
     pub use_hosts: Option<bool>,

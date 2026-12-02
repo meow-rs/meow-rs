@@ -1755,6 +1755,20 @@ async fn run(
     );
     tunnel.spawn_background_tasks();
 
+    // `dns.respect-rules`: hand the resolver generation its rule-routed
+    // dialer. The dialer keeps a weak tunnel handle and consults the live
+    // route table on every upstream dial, so later commits need no republish
+    // (`publish_respect_rules` re-runs after a commit's route swap only
+    // when the DNS build hands out a fresh cell).
+    // `publish_respect_rules` asserts the `CONFIG_MUTATION` discipline the
+    // commit lanes follow; startup takes the lane for this one call so the
+    // invariant holds on every call site (nothing else can mutate config
+    // before the listeners exist).
+    {
+        let _config_lane = meow_api::routes::CONFIG_MUTATION.lock().await;
+        meow_api::routes::publish_respect_rules(&config.dns, &tunnel);
+    }
+
     // Spawn periodic health checks for fallback / url-test proxy groups.
     // The supervisor lives on the tunnel so config reloads can reconcile
     // the task set (issue #514).

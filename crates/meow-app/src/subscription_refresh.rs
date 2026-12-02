@@ -427,6 +427,12 @@ pub async fn run_loop(
                                 new_sub_rules,
                                 new_registry,
                             );
+                            // `dns.respect-rules`: publish after the route
+                            // swap so a rule-routed upstream dial can never
+                            // read the new resolver against the old table.
+                            if let Some(dns) = &dns {
+                                meow_api::routes::publish_respect_rules(dns, &tunnel);
+                            }
                             // Commit point: the candidate's provider sets —
                             // already referenced by the rules and DNS
                             // `rule-set:` matchers — become the live

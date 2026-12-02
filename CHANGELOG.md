@@ -10,6 +10,22 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- `dns.respect-rules` — mihomo's key, now honoured: every nameserver entry
+  without an explicit `?proxy=`/`#PROXY` tag dials through the tunnel's rule
+  engine, with the rules matched against the upstream DNS server itself
+  (`metadata.type = inner`), exactly as mihomo's `DNSDialer` does.
+  `proxy-server-nameserver` is required (mihomo parity) and is the resolver
+  that keeps a rule-routed DNS dial from re-entering itself; the node policy,
+  `proxy-server-nameserver`, and `direct-nameserver` are themselves never
+  rule-routed. An explicit tag still wins; hostname
+  upstreams are resolved per dial through the `default-nameserver` bootstrap resolver (dual-stack regardless of `ipv6`; a hostname upstream with an empty `default-nameserver` fails validation at load — no system-DNS fallback, since dial-time resolution could re-enter meow's own listener), keeping
+  the name for `DOMAIN` rules while the address feeds `IP-CIDR`/`GEOIP`; a
+  UDP upstream keeps its UDP associate (a hostname target rides the adapter's
+  write target) instead of silently being re-framed as TCP, and `NETWORK`
+  rules match the upstream transport. The resolver holds a forwarding cell that the
+  application fills with a weak-handle dialer *after* the route swap, so
+  rule/proxy edits apply per dial while a dial landing mid-commit fails closed
+  instead of reading the old rule table.
 - Proxy-provider payloads that are not YAML are retried as share-link
   lists: the body is base64-decoded when needed and each line is parsed as
   `ss://`, `vmess://`, `vless://`, `trojan://`, `hysteria2://`/`hy2://` or
