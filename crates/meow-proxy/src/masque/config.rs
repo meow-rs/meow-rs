@@ -16,7 +16,7 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The WG pump's chained-path buffer size: a MASQUE session is always
 /// a chained transport (the endpoint itself is UDP), so the smaller
 /// per-direction TCP buffer applies — 64 KiB.
-pub(crate) const TCP_SOCKET_BUF: usize = 64 * 1024;
+pub(crate) const TCP_SOCKET_BUF: usize = 256 * 1024;
 
 pub struct MasqueConfig {
     pub name: String,

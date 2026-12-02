@@ -3,6 +3,7 @@
 mod adapter;
 mod config;
 mod driver;
+mod ipproc;
 mod keys;
 mod loopback_test;
 #[cfg(test)]

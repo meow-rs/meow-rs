@@ -31,6 +31,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
+use super::ipproc::{process_outbound, validate_inbound, IP_REJECTION_KINDS};
 use super::tls::build_quiche_config;
 use super::wire::{
     decode_ip_datagram, encode_ip_datagram_into, route_advertisement_capsule, CapsuleParser,
@@ -284,6 +285,16 @@ struct MasqueWire {
     dg_malformed: u64,
     dg_oversize_tx: u64,
     dg_tx_queue_full: u64,
+    /// The session's inner addresses, for the inbound destination
+    /// check before packets enter the shared Device.
+    inner_addrs: [Option<IpAddr>; 2],
+    /// `true` once the `tx_queue` head has been validated and
+    /// TTL-processed — flow-control retries re-encode the finished
+    /// packet rather than decrementing it twice (spec §5). Cleared on
+    /// every pop.
+    tx_front_processed: bool,
+    /// Per-reason IP validation drops, indexed by `IpRejection::index`.
+    ip_drops: [u64; IP_REJECTION_KINDS],
 }
 
 impl MasqueWire {
@@ -315,6 +326,15 @@ impl MasqueWire {
                 Ok((stream, packet)) if Some(stream) == self.connect_stream => {
                     if packet.is_empty() {
                         self.dg_malformed += 1;
+                        continue;
+                    }
+                    // Structural validation and the session-address
+                    // check complete before the packet enters the
+                    // shared Device (spec §5) — smoltcp's own ingress
+                    // would drop most of these silently, but the spec
+                    // wants the reasons counted here.
+                    if let Err(reason) = validate_inbound(packet, &self.inner_addrs) {
+                        self.ip_drops[reason.index()] += 1;
                         continue;
                     }
                     // `Bytes::copy_from_slice` — the device queue owns
@@ -390,6 +410,24 @@ impl MasqueWire {
             return;
         };
         for _ in 0..TX_DRAIN_BUDGET {
+            // Validate and TTL-process the queue head exactly once —
+            // the in-place mutation survives flow-control retries
+            // because the same Vec stays at the head, so a `Done`
+            // retry re-encodes the finished packet rather than
+            // decrementing it twice (spec §5).
+            if !self.tx_front_processed {
+                let Some(pkt) = device.tx_queue.front_mut() else {
+                    break;
+                };
+                match process_outbound(pkt) {
+                    Ok(()) => self.tx_front_processed = true,
+                    Err(reason) => {
+                        self.ip_drops[reason.index()] += 1;
+                        self.pop_tx_head(device);
+                        continue;
+                    }
+                }
+            }
             let Some(pkt) = device.tx_queue.front() else {
                 break;
             };
@@ -397,34 +435,31 @@ impl MasqueWire {
                 self.dgram_scratch.resize(pkt.len() + 16, 0);
             }
             let Ok(frame) = encode_ip_datagram_into(stream, pkt, &mut self.dgram_scratch) else {
-                let dropped = device.tx_queue.pop_front().expect("front checked");
                 self.dg_oversize_tx += 1;
-                device.return_tx_buf(dropped);
+                self.pop_tx_head(device);
                 continue;
             };
             if frame > budget {
                 // Permanently oversize for this path — drop with the
                 // reason counted; inner TCP retransmits, UDP loss is
                 // the contract.
-                let dropped = device.tx_queue.pop_front().expect("front checked");
                 self.dg_oversize_tx += 1;
-                device.return_tx_buf(dropped);
+                self.pop_tx_head(device);
                 continue;
             }
             match self.conn.dgram_send(&self.dgram_scratch[..frame]) {
                 Ok(()) => {
-                    let sent = device.tx_queue.pop_front().expect("front checked");
-                    self.service_bytes += sent.len();
-                    device.return_tx_buf(sent);
+                    let sent_len = device.tx_queue.front().expect("front checked").len();
+                    self.service_bytes += sent_len;
+                    self.pop_tx_head(device);
                 }
                 Err(quiche::Error::Done) => {
                     self.dg_tx_queue_full += 1;
                     break;
                 }
                 Err(quiche::Error::BufferTooShort) => {
-                    let dropped = device.tx_queue.pop_front().expect("front checked");
                     self.dg_oversize_tx += 1;
-                    device.return_tx_buf(dropped);
+                    self.pop_tx_head(device);
                 }
                 Err(e) => {
                     debug!("masque {}: dgram_send error: {e}", self.name);
@@ -432,6 +467,16 @@ impl MasqueWire {
                 }
             }
         }
+    }
+
+    /// Remove the `tx_queue` head, return its buffer to the pool and
+    /// mark the next head unprocessed — the single pop path every
+    /// drain outcome shares, so the process-once flag can never leak
+    /// across packets.
+    fn pop_tx_head(&mut self, device: &mut ChannelDevice) {
+        let dropped = device.tx_queue.pop_front().expect("front checked");
+        device.return_tx_buf(dropped);
+        self.tx_front_processed = false;
     }
 
     /// Outbox flush, non-blocking — the WG pump's proven shape.
@@ -762,8 +807,10 @@ impl MasqueDriver {
                 inner_mtu,
                 src_v4: input.src_v4.map(Into::into),
                 src_v6: input.src_v6.map(Into::into),
-                max_tcp: None,
-                max_udp: None,
+                // Spec §3 session resource bounds — saturation is a
+                // local resource error, never an unbounded wait queue.
+                max_tcp: Some(128),
+                max_udp: Some(256),
             },
         );
         let wake = stack.wake();
@@ -793,6 +840,9 @@ impl MasqueDriver {
                 dg_malformed: 0,
                 dg_oversize_tx: 0,
                 dg_tx_queue_full: 0,
+                inner_addrs: [input.src_v4.map(IpAddr::V4), input.src_v6.map(IpAddr::V6)],
+                tx_front_processed: false,
+                ip_drops: [0; IP_REJECTION_KINDS],
                 last_wire_activity: StdInstant::now(),
             },
             device,
