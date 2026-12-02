@@ -8,6 +8,7 @@
 #[cfg(any(target_os = "linux", test))]
 pub mod arp;
 pub mod geodata_fetch;
+pub mod log_sanitizer;
 pub mod subscription_refresh;
 
 /// launchd label for the macOS user agent plist.

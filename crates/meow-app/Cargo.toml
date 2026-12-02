@@ -179,6 +179,7 @@ base64 = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
+tracing-log = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 parking_lot = { workspace = true }
@@ -231,6 +232,9 @@ smol_str = { workspace = true }
 meow-transport = { workspace = true, features = ["reality"] }
 x25519-dalek = { workspace = true }
 rcgen = "0.13"
+tokio-tungstenite = { workspace = true }
+http = { workspace = true }
+futures-util = { workspace = true }
 
 [lints]
 workspace = true

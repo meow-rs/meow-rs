@@ -15,7 +15,7 @@ use meow_common::{
 };
 use meow_transport::{
     tls::{TlsConfig, TlsLayer},
-    Stream as TransportStream, Transport,
+    Stream as TransportStream,
 };
 use sha2::{Digest, Sha224};
 use smol_str::SmolStr;
@@ -27,7 +27,7 @@ use tracing::debug;
 #[cfg(feature = "mux")]
 use crate::mux::{MuxClient, MuxOptions};
 use crate::stream_conn::StreamConn;
-use crate::transport_to_proxy_err;
+use crate::transport_chain::TransportChain;
 use std::sync::Arc;
 
 /// SOCKS5-style command bytes used inside the Trojan request header.
@@ -41,6 +41,17 @@ const ATYP_IPV6: u8 = 0x04;
 const MAX_DOMAIN_LEN: usize = u8::MAX as usize;
 const TROJAN_HEADER_BUF_SIZE: usize = 320;
 
+/// Physical transport carrying the always-TLS Trojan stream.
+///
+/// `Tcp` is raw TLS Trojan; `WebSocket` performs the WS upgrade inside TLS.
+/// The mode is explicit because only WS requires the post-header flush that
+/// drives a deferred early-data upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrojanTransportMode {
+    Tcp,
+    WebSocket,
+}
+
 pub struct TrojanAdapter {
     name: SmolStr,
     server: SmolStr,
@@ -49,7 +60,8 @@ pub struct TrojanAdapter {
     hex_password: SmolStr,
     support_udp: bool,
     health: ProxyHealth,
-    tls_layer: Arc<TlsLayer>,
+    transport: Arc<TransportChain>,
+    transport_mode: TrojanTransportMode,
     /// Pluggable TCP dialer for the underlying connection to the proxy
     /// server (direct or via dialer-proxy).
     dialer: Arc<dyn crate::dialer::TcpDialer>,
@@ -73,11 +85,6 @@ impl TrojanAdapter {
         udp: bool,
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Self {
-        // SHA-224 hash of password, hex-encoded = 56 chars.
-        let mut hasher = Sha224::new();
-        hasher.update(password.as_bytes());
-        let hex_password = hex::encode(hasher.finalize());
-
         // Config resolves effective SNI: explicit sni if set, else server hostname.
         let effective_sni = if sni.is_empty() {
             server.to_string()
@@ -93,6 +100,43 @@ impl TrojanAdapter {
         let tls_layer = TlsLayer::new(&tls_config)
             .expect("TrojanAdapter: failed to build TlsLayer — check SNI/cert config");
 
+        let mut chain = TransportChain::empty();
+        chain.push(Box::new(tls_layer));
+        Self::with_transport_chain(
+            name,
+            server,
+            port,
+            password,
+            udp,
+            chain,
+            TrojanTransportMode::Tcp,
+            dialer,
+        )
+    }
+
+    /// Construct a Trojan adapter over an already validated transport chain.
+    /// The chain must terminate in this Trojan server's TLS endpoint; `mode`
+    /// names the outermost Trojan transport so the dial path knows whether
+    /// the request header must be flushed through a deferred WS upgrade.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "constructor parity with the TLS-only compatibility entry"
+    )]
+    pub fn with_transport_chain(
+        name: &str,
+        server: &str,
+        port: u16,
+        password: &str,
+        udp: bool,
+        transport: TransportChain,
+        transport_mode: TrojanTransportMode,
+        dialer: Arc<dyn crate::dialer::TcpDialer>,
+    ) -> Self {
+        // SHA-224 hash of password, hex-encoded = 56 chars.
+        let mut hasher = Sha224::new();
+        hasher.update(password.as_bytes());
+        let hex_password = hex::encode(hasher.finalize());
+
         Self {
             name: SmolStr::from(name),
             server: SmolStr::from(server),
@@ -102,7 +146,8 @@ impl TrojanAdapter {
             dialer,
             support_udp: udp,
             health: ProxyHealth::new(),
-            tls_layer: Arc::new(tls_layer),
+            transport: Arc::new(transport),
+            transport_mode,
             #[cfg(feature = "mux")]
             mux: None,
         }
@@ -119,13 +164,14 @@ impl TrojanAdapter {
         let server = self.server.clone();
         let port = self.port;
         let hex_password = self.hex_password.clone();
-        let tls_layer = Arc::clone(&self.tls_layer);
+        let transport = Arc::clone(&self.transport);
+        let transport_mode = self.transport_mode;
         let dialer = Arc::clone(&self.dialer);
 
         let dial: crate::mux::DialFn = Arc::new(move || {
             let server = server.clone();
             let hex_password = hex_password.clone();
-            let tls_layer = Arc::clone(&tls_layer);
+            let transport = Arc::clone(&transport);
             let dialer = Arc::clone(&dialer);
             Box::pin(async move {
                 // Build the mux-destination request header.
@@ -158,11 +204,7 @@ impl TrojanAdapter {
                     .dial(&server, port, false)
                     .await
                     .map_err(MeowError::Io)?;
-                let mut stream = tls_layer
-                    .connect(tcp)
-                    .await
-                    .map_err(transport_to_proxy_err)?;
-                stream.write_all(header).await.map_err(MeowError::Io)?;
+                let stream = transport_header_over(&transport, tcp, header, transport_mode).await?;
                 Ok(Box::new(StreamConn(stream)) as Box<dyn ProxyConn>)
             })
         });
@@ -190,8 +232,8 @@ impl TrojanAdapter {
         Ok(&out[..pos])
     }
 
-    /// Open a TLS stream and write the Trojan request header.
-    async fn open_tls_with_header(
+    /// Open the configured transport and write the Trojan request header.
+    async fn open_transport_with_header(
         &self,
         metadata: &Metadata,
         cmd: u8,
@@ -201,14 +243,14 @@ impl TrojanAdapter {
             .dial(&self.server, self.port, metadata.is_internal())
             .await
             .map_err(MeowError::Io)?;
-        self.tls_header_over(tcp, metadata, cmd).await
+        self.transport_header_over(tcp, metadata, cmd).await
     }
 
-    /// TLS-wrap `stream` and write the Trojan request header targeting
+    /// Transport-wrap `stream` and write the Trojan request header targeting
     /// `metadata`.  `stream` must already terminate at this Trojan server —
     /// `dial_tcp`/`dial_udp` obtain it from `dialer.dial`, `connect_over`
     /// receives it from the relay chain.
-    async fn tls_header_over(
+    async fn transport_header_over(
         &self,
         stream: Box<dyn TransportStream>,
         metadata: &Metadata,
@@ -216,16 +258,26 @@ impl TrojanAdapter {
     ) -> Result<Box<dyn TransportStream>> {
         let mut hdr_buf = [0u8; TROJAN_HEADER_BUF_SIZE];
         let header = self.build_header(metadata, cmd, &mut hdr_buf)?;
-
-        let mut stream = self
-            .tls_layer
-            .connect(stream)
-            .await
-            .map_err(transport_to_proxy_err)?;
-
-        stream.write_all(header).await.map_err(MeowError::Io)?;
-        Ok(stream)
+        transport_header_over(&self.transport, stream, header, self.transport_mode).await
     }
+}
+
+/// Apply the physical transport chain and write the Trojan request header.
+/// WS requires an explicit flush: when the whole header fits in early data it
+/// is only buffered until that flush, which also drives and validates the
+/// upgrade. Raw TLS deliberately keeps its historic write-only behavior.
+async fn transport_header_over(
+    transport: &TransportChain,
+    stream: Box<dyn TransportStream>,
+    header: &[u8],
+    mode: TrojanTransportMode,
+) -> Result<Box<dyn TransportStream>> {
+    let mut stream = transport.connect(stream).await?;
+    stream.write_all(header).await.map_err(MeowError::Io)?;
+    if mode == TrojanTransportMode::WebSocket {
+        stream.flush().await.map_err(MeowError::Io)?;
+    }
+    Ok(stream)
 }
 
 fn encode_socks5_addr_from_metadata_buf(
@@ -556,7 +608,9 @@ impl ProxyAdapter for TrojanAdapter {
             let conn = mux.open_stream_for(metadata, "trojan").await?;
             return Ok(Box::new(conn));
         }
-        let stream = self.open_tls_with_header(metadata, CMD_CONNECT).await?;
+        let stream = self
+            .open_transport_with_header(metadata, CMD_CONNECT)
+            .await?;
         Ok(Box::new(StreamConn(stream)))
     }
 
@@ -573,7 +627,7 @@ impl ProxyAdapter for TrojanAdapter {
             debug!("Trojan mux bypassed on relay-supplied stream (single-use)");
         }
         let stream = self
-            .tls_header_over(Box::new(stream), metadata, CMD_CONNECT)
+            .transport_header_over(Box::new(stream), metadata, CMD_CONNECT)
             .await?;
         Ok(Box::new(StreamConn(stream)))
     }
@@ -618,7 +672,7 @@ impl ProxyAdapter for TrojanAdapter {
             None => None,
         };
         let stream = self
-            .open_tls_with_header(metadata, CMD_UDP_ASSOCIATE)
+            .open_transport_with_header(metadata, CMD_UDP_ASSOCIATE)
             .await?;
         Ok(Box::new(TrojanPacketConn::new(stream, write_target)))
     }

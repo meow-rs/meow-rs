@@ -816,6 +816,108 @@ async fn config_test_rejects_static_bad_ss_cipher_even_when_lenient() {
     assert!(!logs.contains("test-secret"), "{logs}");
 }
 
+/// Trojan WS validation errors are terminal static-leaf failures under
+/// `-t` as well, and the field-path diagnostic must not echo the password,
+/// request target, or custom header material (issue #1034/#1047).
+#[cfg(feature = "trojan")]
+#[tokio::test]
+async fn config_test_rejects_static_bad_trojan_ws_without_leaks() {
+    const PASSWORD: &str = "pX7qZ9mK2vQw";
+    const PATH_SECRET: &str = "uR8tY4xN6qwe";
+    const HEADER_SECRET: &str = "zM5vB1xC7asd";
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("bad-trojan-ws.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "strict: false\nproxies:\n  - name: bad-trojan-ws\n    type: trojan\n    server: trojan.test\n    port: 443\n    password: {PASSWORD}\n    network: ws\n    ws-opts:\n      path: '/ws?token={PATH_SECRET}'\n      headers:\n        X-Test: \"a\\r\\n{HEADER_SECRET}\"\nrules: ['MATCH,bad-trojan-ws']\n"
+        ),
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "a terminal Trojan WS static-leaf failure must fail validation: {logs}"
+    );
+    assert!(logs.contains("bad-trojan-ws"), "{logs}");
+    assert!(logs.contains("ws-opts.headers"), "{logs}");
+    assert!(
+        !logs.contains("Configuration test passed"),
+        "a failed validation must not print the success banner: {logs}"
+    );
+    for secret in [PASSWORD, PATH_SECRET, HEADER_SECRET] {
+        assert!(
+            !logs.contains(secret),
+            "validation leaks {secret:?}: {logs}"
+        );
+        for window in secret.as_bytes().windows(4) {
+            let fragment = std::str::from_utf8(window).unwrap();
+            assert!(
+                !logs.contains(fragment),
+                "validation leaks fragment {fragment:?}: {logs}"
+            );
+        }
+    }
+}
+
+/// The default Trojan WS Host is derived from `sni` (or `server`): a value
+/// carrying a path would rewrite the upgrade request target, so `-t` must
+/// reject it exactly like an invalid explicit `headers.Host` (issue #1034).
+#[cfg(feature = "trojan")]
+#[tokio::test]
+async fn config_test_rejects_trojan_ws_derived_host_injection() {
+    for (server, sni_line, needle) in [
+        ("trojan.test", "    sni: front.example/path\n", "sni"),
+        ("trojan.test/x", "", "server"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("bad-trojan-ws-host.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "strict: false\nproxies:\n  - name: bad-trojan-ws\n    type: trojan\n    server: {server}\n    port: 443\n    password: test\n{sni_line}    network: ws\n    ws-opts:\n      path: /ws\nrules: ['MATCH,bad-trojan-ws']\n"
+            ),
+        )
+        .unwrap();
+        let output = run_offline(directory.path(), &config).await;
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "a derived-Host injection must fail validation: {logs}"
+        );
+        assert!(logs.contains("bad-trojan-ws"), "{logs}");
+        assert!(logs.contains(needle), "{logs}");
+        assert!(
+            !logs.contains("Configuration test passed"),
+            "a failed validation must not print the success banner: {logs}"
+        );
+    }
+
+    // A valid derived Host still validates green, proving the authority
+    // check rejects malformed values rather than the derivation itself.
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("good-trojan-ws-host.yaml");
+    std::fs::write(
+        &config,
+        "strict: true\nproxies:\n  - name: good-trojan-ws\n    type: trojan\n    server: trojan.test\n    port: 443\n    password: test\n    sni: cdn.example.org\n    network: ws\n    ws-opts:\n      path: /ws\nrules: ['MATCH,good-trojan-ws']\n",
+    )
+    .unwrap();
+    let output = run_offline(directory.path(), &config).await;
+    assert!(
+        output.status.success(),
+        "a valid derived Host must validate: {output:?}"
+    );
+}
+
 #[cfg(feature = "listener-shadowsocks")]
 #[tokio::test]
 async fn config_test_rejects_ss_listener_cipher_and_key_material() {

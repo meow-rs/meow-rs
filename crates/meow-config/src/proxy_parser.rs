@@ -5,14 +5,16 @@ use meow_common::{
 };
 #[cfg(feature = "ss")]
 use meow_proxy::ShadowsocksAdapter;
-#[cfg(feature = "trojan")]
-use meow_proxy::TrojanAdapter;
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
+use meow_proxy::TransportChain;
 use meow_proxy::{
     DirectAdapter, FallbackGroup, HttpAdapter, LbStrategy, LoadBalanceGroup, RelayGroup,
     SelectorGroup, Socks5Adapter, UrlTestGroup,
 };
+#[cfg(feature = "trojan")]
+use meow_proxy::{TrojanAdapter, TrojanTransportMode};
 #[cfg(feature = "vless")]
-use meow_proxy::{TransportChain, VlessAdapter, VlessFlow};
+use meow_proxy::{VlessAdapter, VlessFlow};
 #[cfg(feature = "wireguard")]
 use meow_proxy::{WireGuardAdapter, WireGuardConfig};
 use smol_str::SmolStr;
@@ -1088,16 +1090,51 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
                 .get("udp")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            let network = match config.get("network") {
+                None => "tcp",
+                Some(serde_json::Value::String(value)) if value.is_empty() || value == "tcp" => {
+                    "tcp"
+                }
+                Some(serde_json::Value::String(value)) if value == "ws" => "ws",
+                Some(_) => {
+                    return Err(StaticProxyError::invalid(
+                        "trojan: network must be `tcp`, `ws`, or an explicit empty string",
+                    ));
+                }
+            };
+            let ws_opts = config.get("ws-opts");
+            validate_trojan_network_and_ws_opts_shape(network, ws_opts)?;
+
+            let effective_sni = if sni.is_empty() { server } else { sni };
+            let mut tls_cfg = meow_transport::tls::TlsConfig::new(effective_sni);
+            tls_cfg.skip_cert_verify = skip_verify;
+            tls_cfg.alpn = default_transport_alpn(network, vec![]);
+            let tls_layer = meow_transport::tls::TlsLayer::new(&tls_cfg)
+                .map_err(|e| format!("trojan: TLS layer error: {e}"))?;
+            let mut chain = TransportChain::empty();
+            chain.push(Box::new(tls_layer));
+            let transport_mode = match network {
+                "tcp" => TrojanTransportMode::Tcp,
+                "ws" => {
+                    use meow_transport::ws::WsLayer;
+                    let ws_config = parse_trojan_ws_options(name, ws_opts, server, sni)?;
+                    let ws_layer = WsLayer::new(ws_config)
+                        .map_err(|e| format!("trojan: ws-opts invalid: {e}"))?;
+                    chain.push(Box::new(ws_layer));
+                    TrojanTransportMode::WebSocket
+                }
+                _ => unreachable!("trojan network is exhaustively validated"),
+            };
 
             #[cfg_attr(not(feature = "mux"), allow(unused_mut))]
-            let mut adapter = TrojanAdapter::new(
+            let mut adapter = TrojanAdapter::with_transport_chain(
                 name,
                 server,
                 port,
                 password,
-                sni,
-                skip_verify,
                 udp,
+                chain,
+                transport_mode,
                 Arc::clone(dialer),
             );
             #[cfg(feature = "mux")]
@@ -3240,10 +3277,418 @@ pub(crate) fn parse_lb_strategy(strategy: Option<&str>) -> std::result::Result<L
     }
 }
 
+// ─── Trojan WebSocket options (issue #1034) ─────────────────────────────────
+
+#[cfg(feature = "trojan")]
+fn trojan_ws_invalid<T>(field: &str, reason: &str) -> std::result::Result<T, StaticProxyError> {
+    Err(StaticProxyError::invalid(format!(
+        "trojan: {field} {reason}"
+    )))
+}
+
+#[cfg(feature = "trojan")]
+fn valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+#[cfg(feature = "trojan")]
+fn valid_http_header_value(value: &str) -> bool {
+    value.chars().all(|ch| ch == '\t' || !ch.is_control())
+}
+
+#[cfg(feature = "trojan")]
+fn valid_percent_escapes(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos] == b'%' {
+            if pos + 2 >= bytes.len()
+                || !bytes[pos + 1].is_ascii_hexdigit()
+                || !bytes[pos + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            pos += 3;
+        } else {
+            pos += 1;
+        }
+    }
+    true
+}
+
+#[cfg(feature = "trojan")]
+fn validate_trojan_ws_path(path: &str) -> std::result::Result<(), StaticProxyError> {
+    const FIELD: &str = "ws-opts.path";
+    if path.is_empty() || !path.starts_with('/') || path.starts_with("//") {
+        return trojan_ws_invalid(
+            FIELD,
+            "must be an origin-form request target starting with `/`",
+        );
+    }
+    if path.contains('#') {
+        return trojan_ws_invalid(FIELD, "must not contain a URI fragment");
+    }
+    if !path.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+                    | b'?'
+                    | b'%'
+            )
+    }) {
+        return trojan_ws_invalid(FIELD, "must contain only valid HTTP URI characters");
+    }
+    if !valid_percent_escapes(path) {
+        return trojan_ws_invalid(FIELD, "contains an invalid percent escape");
+    }
+
+    // Validate with a throwaway absolute base only after the origin-form
+    // lexical checks above; never echo the request target into diagnostics.
+    let base = url::Url::parse("http://ws.invalid").expect("static base URL");
+    let parsed = base.join(path).map_err(|_| {
+        StaticProxyError::invalid("trojan: ws-opts.path is not a valid HTTP request target")
+    })?;
+    if parsed.host_str() != Some("ws.invalid") {
+        return trojan_ws_invalid(FIELD, "must stay in origin form");
+    }
+    if let Some(query) = parsed.query() {
+        let has_ed_key = url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "ed");
+        if has_ed_key {
+            return trojan_ws_invalid(
+                FIELD,
+                "uses the deferred `ed` URL shorthand; configure ws-opts.max-early-data instead",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "trojan")]
+fn valid_reg_name(host: &str) -> bool {
+    !host.is_empty()
+        && valid_percent_escapes(host)
+        && host.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'.'
+                        | b'_'
+                        | b'~'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                        | b'%'
+                )
+        })
+}
+
+#[cfg(feature = "trojan")]
+fn valid_authority_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+#[cfg(feature = "trojan")]
+fn valid_http_authority(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || !ch.is_ascii())
+        || authority.contains(['/', '?', '#', '@'])
+    {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        if rest[..end].parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let tail = &rest[end + 1..];
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_authority_port);
+    }
+    if authority.contains(['[', ']']) {
+        return false;
+    }
+    if authority.matches(':').count() > 1 {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    valid_reg_name(host) && port.is_none_or(valid_authority_port)
+}
+
+#[cfg(feature = "trojan")]
+fn bracketed_host_if_ipv6(host: &str) -> String {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if unbracketed.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{unbracketed}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+#[cfg(feature = "trojan")]
+fn reserved_ws_header(name: &str) -> bool {
+    matches!(
+        name,
+        "connection"
+            | "upgrade"
+            | "sec-websocket-key"
+            | "sec-websocket-version"
+            | "sec-websocket-extensions"
+            | "sec-websocket-protocol"
+            | "content-length"
+            | "transfer-encoding"
+    )
+}
+
+#[cfg(feature = "trojan")]
+fn parse_trojan_ws_options(
+    name: &str,
+    ws_opts: Option<&serde_json::Value>,
+    server: &str,
+    sni: &str,
+) -> std::result::Result<meow_transport::ws::WsConfig, StaticProxyError> {
+    let empty;
+    let opts = match ws_opts {
+        None => {
+            empty = serde_json::Map::new();
+            &empty
+        }
+        Some(serde_json::Value::Object(map)) => map,
+        Some(_) => return trojan_ws_invalid("ws-opts", "must be a mapping"),
+    };
+
+    const KNOWN: &[&str] = &[
+        "path",
+        "headers",
+        "max-early-data",
+        "early-data-header-name",
+        "v2ray-http-upgrade",
+        "v2ray-http-upgrade-fast-open",
+    ];
+    for key in opts.keys() {
+        if !KNOWN.contains(&key.as_str()) {
+            tracing::warn!(
+                proxy = %name,
+                key = %format_args!("ws-opts.{key}"),
+                "unknown Trojan ws-opts key ignored"
+            );
+        }
+    }
+
+    let path = match opts.get("path") {
+        None => "/".to_owned(),
+        Some(serde_json::Value::String(path)) => path.clone(),
+        Some(_) => return trojan_ws_invalid("ws-opts.path", "must be a string"),
+    };
+    validate_trojan_ws_path(&path)?;
+
+    let mut host_header = None;
+    let mut extra_headers = Vec::new();
+    let mut seen_headers = std::collections::HashSet::new();
+    if let Some(headers_value) = opts.get("headers") {
+        let serde_json::Value::Object(headers) = headers_value else {
+            return trojan_ws_invalid("ws-opts.headers", "must be a string-to-string mapping");
+        };
+        for (header_name, header_value) in headers {
+            if !valid_http_header_name(header_name) {
+                return trojan_ws_invalid(
+                    "ws-opts.headers",
+                    "contains an invalid HTTP header name",
+                );
+            }
+            let lower = header_name.to_ascii_lowercase();
+            if !seen_headers.insert(lower.clone()) {
+                return trojan_ws_invalid(
+                    "ws-opts.headers",
+                    "contains case-insensitive duplicate header names",
+                );
+            }
+            let serde_json::Value::String(value) = header_value else {
+                return trojan_ws_invalid("ws-opts.headers", "values must be strings");
+            };
+            if !valid_http_header_value(value) {
+                return trojan_ws_invalid(
+                    "ws-opts.headers",
+                    "contains an invalid HTTP header value",
+                );
+            }
+            if lower == "host" {
+                host_header = Some(value.clone());
+            } else {
+                if reserved_ws_header(&lower) {
+                    return trojan_ws_invalid(
+                        "ws-opts.headers",
+                        "must not override a reserved WebSocket or message-framing header",
+                    );
+                }
+                extra_headers.push((header_name.clone(), value.clone()));
+            }
+        }
+    }
+
+    let max_early_data = match opts.get("max-early-data") {
+        None => 0,
+        Some(value @ serde_json::Value::Number(_)) => {
+            if value.as_u64().is_none() {
+                return trojan_ws_invalid(
+                    "ws-opts.max-early-data",
+                    "must be a non-negative integer",
+                );
+            }
+            ws_max_early_data(Some(
+                &serde_json::json!({ "max-early-data": value.clone() }),
+            ))
+        }
+        Some(_) => {
+            return trojan_ws_invalid("ws-opts.max-early-data", "must be a non-negative integer")
+        }
+    };
+
+    let early_data_header_name = match opts.get("early-data-header-name") {
+        None => "Sec-WebSocket-Protocol".to_owned(),
+        Some(serde_json::Value::String(header)) => header.clone(),
+        Some(_) => return trojan_ws_invalid("ws-opts.early-data-header-name", "must be a string"),
+    };
+    let early_lower = early_data_header_name.to_ascii_lowercase();
+    if !valid_http_header_name(&early_data_header_name) {
+        return trojan_ws_invalid(
+            "ws-opts.early-data-header-name",
+            "must be a valid non-empty HTTP header name",
+        );
+    }
+    if early_lower == "host"
+        || (reserved_ws_header(&early_lower) && early_lower != "sec-websocket-protocol")
+    {
+        return trojan_ws_invalid(
+            "ws-opts.early-data-header-name",
+            "must not use Host, a reserved WebSocket header, or a message-framing header",
+        );
+    }
+    if seen_headers.contains(&early_lower) {
+        return trojan_ws_invalid(
+            "ws-opts.early-data-header-name",
+            "conflicts with a user-supplied header of the same name",
+        );
+    }
+
+    for key in ["v2ray-http-upgrade", "v2ray-http-upgrade-fast-open"] {
+        if let Some(value) = opts.get(key) {
+            let field = format!("ws-opts.{key}");
+            let Some(enabled) = value.as_bool() else {
+                return trojan_ws_invalid(&field, "must be boolean");
+            };
+            if enabled {
+                return trojan_ws_invalid(
+                    &field,
+                    "selects a deferred HTTPUpgrade wire mode that is not implemented",
+                );
+            }
+        }
+    }
+
+    // Authority-check the *final* Host exactly once, no matter where it
+    // came from: an explicit `headers.Host` is user-controlled, but the
+    // derived fallback is just as attacker-influenceable — a subscription
+    // `sni: front.example/path` would otherwise interpolate into the
+    // upgrade URI as `ws://front.example/path/ws`, rewriting the request
+    // target and emitting an invalid `Host` header.
+    let default_host_source = if sni.is_empty() { server } else { sni };
+    let (host_header, host_field) = match host_header {
+        Some(host) => (host, "ws-opts.headers.Host"),
+        None => (
+            bracketed_host_if_ipv6(default_host_source),
+            if sni.is_empty() { "server" } else { "sni" },
+        ),
+    };
+    if !valid_http_authority(&host_header) {
+        return trojan_ws_invalid(
+            host_field,
+            "is not a valid non-empty HTTP authority for the WebSocket Host header",
+        );
+    }
+    Ok(meow_transport::ws::WsConfig {
+        path,
+        host_header: Some(host_header),
+        extra_headers,
+        max_early_data,
+        early_data_header_name: Some(early_data_header_name),
+    })
+}
+
+#[cfg(feature = "trojan")]
+fn validate_trojan_network_and_ws_opts_shape(
+    network: &str,
+    ws_opts: Option<&serde_json::Value>,
+) -> std::result::Result<(), StaticProxyError> {
+    match ws_opts {
+        None => Ok(()),
+        Some(serde_json::Value::Object(map)) if network == "ws" || map.is_empty() => Ok(()),
+        Some(serde_json::Value::Object(_)) => Err(StaticProxyError::invalid(
+            "trojan: ws-opts is only valid with network: ws (use network: ws or remove ws-opts)",
+        )),
+        Some(_) => trojan_ws_invalid("ws-opts", "must be a mapping"),
+    }
+}
+
 /// Parse `ws-opts.max-early-data`: absent → `0` (disabled); a value above
 /// the ceiling clamps with a warning (`meow-transport` re-clamps at
 /// connect for programmatic configs — issue #648).
-#[cfg(any(feature = "vless", feature = "vmess"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn ws_max_early_data(ws_opts: Option<&serde_json::Value>) -> usize {
     ws_opts
         .and_then(|o| o.get("max-early-data"))
@@ -3932,10 +4377,7 @@ fn parse_mux_options_impl(
     quiet: bool,
 ) -> std::result::Result<(), String> {
     if let Some(mux_cfg) = mux_config_block(name, config, quiet)? {
-        let enabled = mux_cfg
-            .get("enabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+        let enabled = mux_bool_field(name, mux_cfg, "enabled", false)?;
         if enabled && !quiet {
             tracing::warn!(
                 proxy = %name,
@@ -3986,14 +4428,11 @@ fn mux_config_block<'a>(
     Ok(Some(block))
 }
 
-#[cfg(all(
-    feature = "mux",
-    any(
-        feature = "trojan",
-        feature = "vless",
-        feature = "ss",
-        feature = "vmess"
-    )
+#[cfg(any(
+    feature = "trojan",
+    feature = "vless",
+    feature = "ss",
+    feature = "vmess"
 ))]
 fn mux_bool_field(
     name: &str,
@@ -4457,7 +4896,7 @@ fn decode_raw_url_base64_lenient(s: &str) -> Option<Vec<u8>> {
 /// on HTTP/2 and many servers — xray REALITY in particular — reject a client
 /// that does not offer `h2` (issue #377). An explicit `alpn:` always wins.
 /// upstream: mihomo forces `h2` in its gun (gRPC) transport TLS config.
-#[cfg(any(feature = "vless", feature = "vmess"))]
+#[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
 fn default_transport_alpn(network: &str, alpn: Vec<String>) -> Vec<String> {
     if !alpn.is_empty() {
         return alpn;
@@ -5625,6 +6064,66 @@ mod tests {
         assert_eq!(decoded.len(), 32);
         // Garbage is still rejected.
         assert!(decode_raw_url_base64_lenient("!!!not base64!!!").is_none());
+    }
+
+    // ─── Trojan ws-opts normalization (issue #1034) ─────────────────────
+
+    #[cfg(feature = "trojan")]
+    fn trojan_ws_value(yaml: &str) -> serde_json::Value {
+        serde_saphyr::from_str(yaml).unwrap()
+    }
+
+    #[cfg(feature = "trojan")]
+    #[test]
+    fn trojan_ws_host_derivation_and_override() {
+        let absent: &[(&str, &str, &str)] = &[
+            ("edge.example.org", "sni.example.org", "sni.example.org"),
+            ("edge.example.org", "", "edge.example.org"),
+            ("2001:db8::1", "", "[2001:db8::1]"),
+            ("edge.example.org", "2001:db8::2", "[2001:db8::2]"),
+        ];
+        for (server, sni, expected) in absent {
+            let ws = parse_trojan_ws_options("t", None, server, sni).unwrap();
+            assert_eq!(ws.host_header.as_deref(), Some(*expected));
+        }
+
+        for yaml in [
+            "headers:\n  Host: cdn.example.org:8443\n",
+            "headers:\n  host: '[2001:db8::3]:443'\n",
+        ] {
+            let value = trojan_ws_value(yaml);
+            let ws =
+                parse_trojan_ws_options("t", Some(&value), "edge.example.org", "sni.example.org")
+                    .unwrap();
+            assert!(ws.host_header.is_some());
+        }
+        let value = trojan_ws_value("headers:\n  Host: cdn.example.org:8443\n");
+        let ws = parse_trojan_ws_options("t", Some(&value), "edge.example.org", "sni.example.org")
+            .unwrap();
+        assert_eq!(ws.host_header.as_deref(), Some("cdn.example.org:8443"));
+    }
+
+    #[cfg(feature = "trojan")]
+    #[test]
+    fn trojan_ws_defaults_custom_headers_and_query_are_preserved() {
+        let value = trojan_ws_value(
+            "path: /ws?x=1&x=%65%64\nheaders:\n  X-Custom: present\n  X-Other: ''\n",
+        );
+        let ws = parse_trojan_ws_options("t", Some(&value), "edge.example.org", "sni.example.org")
+            .unwrap();
+        assert_eq!(ws.path, "/ws?x=1&x=%65%64");
+        assert_eq!(ws.max_early_data, 0);
+        assert_eq!(
+            ws.early_data_header_name.as_deref(),
+            Some("Sec-WebSocket-Protocol")
+        );
+        assert_eq!(
+            ws.extra_headers,
+            vec![
+                ("X-Custom".to_owned(), "present".to_owned()),
+                ("X-Other".to_owned(), String::new()),
+            ]
+        );
     }
 
     // ─── global-client-fingerprint (issue #974) ─────────────────────────

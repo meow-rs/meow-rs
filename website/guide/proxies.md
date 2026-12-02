@@ -224,7 +224,36 @@ exactly as upstream (upstream itself flattens `nodelay` to a bool).
 | `password` | string | ✓ | — | |
 | `sni` | string | | server addr | TLS SNI |
 | `skip-cert-verify` | bool | | `false` | Disable cert validation |
-| `udp` | bool | | `false` | UDP relay over the TLS tunnel |
+| `udp` | bool | | `false` | Native UDP relay over the TLS tunnel |
+| `network` | string | | `tcp` | `tcp` or `ws` |
+| `ws-opts` | map | | — | WebSocket options (`network: ws` only) |
+
+For `network: ws`, `ws-opts` supports `path` (default `/`), a string-valued
+`headers` map, `max-early-data` (default `0`, capped at 2048), and
+`early-data-header-name` (default `Sec-WebSocket-Protocol`). The HTTP `Host`
+defaults to the explicit non-empty `sni`, then to `server`; set
+`headers.Host` to override it. TLS ALPN defaults to `http/1.1` on this
+transport.
+
+```yaml
+- name: trojan-wss
+  type: trojan
+  server: edge.example.com
+  port: 443
+  password: example-password
+  sni: tls.example.com
+  network: ws
+  ws-opts:
+    path: /trojan
+    headers:
+      Host: cdn.example.com
+```
+
+Early data stays disabled by default. Enabling it places Trojan bytes in an
+HTTP upgrade header, where TLS-terminating intermediaries can log a password
+digest. Stock mihomo inbound also omits the `Sec-WebSocket-Protocol` echo
+required for the default early-data mode; use `max-early-data: 0` with that
+combination. Trojan gRPC and the V2Ray HTTPUpgrade modes are not implemented.
 
 ---
 
@@ -281,10 +310,11 @@ authentication error rather than silently connecting to the wrong target.
 
 ### Transport options
 
-These sub-blocks apply to VLESS (and, where noted, VMess) when `network` selects them:
+These sub-blocks apply to VLESS (and, where noted, VMess or Trojan) when `network` selects them:
 
-- **`ws-opts`** — `path` (default `/`), `headers` map (`Host` defaults to server addr),
-  `max-early-data`, `early-data-header-name`.
+- **`ws-opts`** — `path` (default `/`), `headers` map (`Host` defaults to server addr
+  for VLESS/VMess, and to the effective SNI for Trojan), `max-early-data`,
+  `early-data-header-name`.
 - **`grpc-opts`** — `grpc-service-name` (default `GunService`).
 - **`h2-opts`** — `path` (default `/`), `host` list (authorities, must be non-empty).
 - **`http-upgrade-opts`** — `path` (default `/`), `host`, extra `headers`.

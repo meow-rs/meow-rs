@@ -221,6 +221,8 @@ const TROJAN_NODE_KEYS: &[&str] = &[
     "password",
     "sni",
     "skip-cert-verify",
+    "network",
+    "ws-opts",
     "udp",
     "smux",
     "mux",
