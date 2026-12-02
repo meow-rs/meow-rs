@@ -56,6 +56,15 @@ const MAX_STREAMS_PER_SESSION: usize = 128;
 /// of the session on a wedged peer.
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Writer encode scratch starts at exactly one maximum-size frame. Once its
+/// capacity exceeds the four-frame retain limit, larger encodes renew a short
+/// retention deadline; expiry replaces the empty scratch rather than pinning a
+/// pooled session's largest historical batch.
+const ENCODE_SCRATCH_BASELINE: usize =
+    crate::session::writer::MAX_FRAME_PAYLOAD + HEADER_OVERHEAD_SIZE;
+const ENCODE_SCRATCH_RETAIN_LIMIT: usize = 4 * ENCODE_SCRATCH_BASELINE;
+const ENCODE_SCRATCH_COOLDOWN: Duration = Duration::from_millis(100);
+
 /// Inbound-budget counters shared between one stream's receive-slot and
 /// every payload it admitted: `session` points at the session-wide byte
 /// counter so a queued item releases both scopes in one Drop. `frames`
@@ -308,6 +317,9 @@ pub struct Session {
 
     // Heartbeat configuration (client side)
     heartbeat: Option<Arc<HeartbeatState>>,
+    // Set after an existing control-path timer completes; data-only writes
+    // must not create the first timer themselves.
+    time_driver_proven: std::sync::atomic::AtomicBool,
     close_notify: Arc<Notify>,
 
     // Session-level SYN watchdog (upstream `synDone` parity): while a
@@ -406,6 +418,11 @@ pub struct Session {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+
+    /// Test hook: report the writer scratch as `(capacity, start pointer)`
+    /// after each completed batch and after a retention trim.
+    #[cfg(test)]
+    scratch_probe: std::sync::Mutex<Option<mpsc::UnboundedSender<(usize, usize)>>>,
 }
 
 impl Session {
@@ -479,6 +496,7 @@ impl Session {
             on_new_stream: None,
             server_settings: None,
             heartbeat: heartbeat_state,
+            time_driver_proven: std::sync::atomic::AtomicBool::new(false),
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
             pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -504,6 +522,8 @@ impl Session {
             frame_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             post_fin_write_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            scratch_probe: std::sync::Mutex::new(None),
         }
     }
 
@@ -547,6 +567,7 @@ impl Session {
             on_new_stream: None,
             server_settings: None,
             heartbeat: None,
+            time_driver_proven: std::sync::atomic::AtomicBool::new(false),
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
             pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -572,6 +593,8 @@ impl Session {
             frame_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
             post_fin_write_hold: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            scratch_probe: std::sync::Mutex::new(None),
         }
     }
 
@@ -2144,13 +2167,15 @@ impl Session {
 
         let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut guard = AbandonOnDrop(Some(Arc::clone(&abandoned)));
-        match tokio::time::timeout(
+        let result = tokio::time::timeout(
             CONTROL_WRITE_TIMEOUT,
             self.stream_data_tx
                 .write_frame_cancellable(frame, owner, Some(abandoned)),
         )
-        .await
-        {
+        .await;
+        self.time_driver_proven
+            .store(true, std::sync::atomic::Ordering::Release);
+        match result {
             Ok(result) => {
                 guard.0 = None;
                 result
@@ -2260,7 +2285,10 @@ impl Session {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if force_deadline || self.stream_data_tx.has_pending_controls() {
-                return match time::timeout(CONTROL_WRITE_TIMEOUT, &mut fut).await {
+                let result = time::timeout(CONTROL_WRITE_TIMEOUT, &mut fut).await;
+                self.time_driver_proven
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return match result {
                     Ok(Ok(v)) => Ok(v),
                     Ok(Err(e)) => Err(AnyTlsError::Io(e)),
                     Err(_) => Err(AnyTlsError::Protocol("control write deadline".into())),
@@ -2581,6 +2609,13 @@ impl Session {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn report_encode_scratch(&self, encode_scratch: &BytesMut) {
+        if let Some(probe) = self.scratch_probe.lock().unwrap().as_ref() {
+            let _ = probe.send((encode_scratch.capacity(), encode_scratch.as_ptr() as usize));
+        }
+    }
+
     /// Run the sole wire writer. Cancelling a producer never cancels a frame.
     ///
     /// Each turn drains one physical batch: `recv` for the first request,
@@ -2597,7 +2632,9 @@ impl Session {
         // non-vectored and padding write paths fill.
         let mut requests: Vec<WriteRequest> = Vec::new();
         let mut frames: Vec<WireFrame> = Vec::new();
-        let mut encode_scratch = BytesMut::with_capacity(64 * 1024);
+        let mut encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
+        let mut scratch_retention_deadline = None;
+        let mut scratch_fallback_deadline = None;
         loop {
             let closed = self.close_notify.notified();
             tokio::pin!(closed);
@@ -2605,9 +2642,40 @@ impl Session {
             if self.is_closed() {
                 break;
             }
+            if encode_scratch.capacity() > ENCODE_SCRATCH_RETAIN_LIMIT
+                && let Some(deadline) = scratch_fallback_deadline
+                && (Instant::now() >= deadline || receiver.is_empty())
+            {
+                // Without a proven time driver the writer cannot be woken
+                // after going idle. Busy batches still observe the wall-clock
+                // grace here; an empty queue trims immediately instead of
+                // pinning the allocation until unrelated writer activity.
+                scratch_fallback_deadline = None;
+                encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
+                #[cfg(test)]
+                self.report_encode_scratch(&encode_scratch);
+                continue;
+            }
+            let retention_deadline = scratch_retention_deadline;
             let first = tokio::select! {
                 biased;
                 _ = &mut closed => break,
+                // A None deadline parks this arm without creating a timer.
+                // Once armed it is biased ahead of recv, so continuously
+                // ready small requests cannot starve the trim.
+                _ = async move {
+                    if let Some(deadline) = retention_deadline {
+                        time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    scratch_retention_deadline = None;
+                    encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
+                    #[cfg(test)]
+                    self.report_encode_scratch(&encode_scratch);
+                    continue;
+                },
                 request = receiver.recv() => match request {
                     Some(request) => request,
                     None => break,
@@ -2633,6 +2701,44 @@ impl Session {
             };
             requests.clear();
             frames.clear();
+            if let Ok(scratch_encoded) = &result {
+                #[cfg(test)]
+                self.report_encode_scratch(&encode_scratch);
+                // Only a completed scratch encode larger than one baseline
+                // frame renews retention. Small, vectored, and flush-only
+                // batches leave an already-armed deadline untouched.
+                if encode_scratch.capacity() > ENCODE_SCRATCH_RETAIN_LIMIT {
+                    if self
+                        .time_driver_proven
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        scratch_fallback_deadline = None;
+                        if *scratch_encoded > ENCODE_SCRATCH_BASELINE
+                            || scratch_retention_deadline.is_none()
+                        {
+                            scratch_retention_deadline =
+                                Some(Instant::now() + ENCODE_SCRATCH_COOLDOWN);
+                        }
+                    } else {
+                        // Tokio has no stable way to ask whether this runtime
+                        // enabled time, and constructing Sleep without one
+                        // panics. Control writes prove the driver through
+                        // their pre-existing timeout. Until then keep the
+                        // wall-clock grace across ready batches, but never
+                        // create the timer arm below.
+                        scratch_retention_deadline = None;
+                        if *scratch_encoded > ENCODE_SCRATCH_BASELINE
+                            || scratch_fallback_deadline.is_none()
+                        {
+                            scratch_fallback_deadline =
+                                Some(Instant::now() + ENCODE_SCRATCH_COOLDOWN);
+                        }
+                    }
+                } else {
+                    scratch_retention_deadline = None;
+                    scratch_fallback_deadline = None;
+                }
+            }
             if let Err(error) = &result {
                 tracing::debug!(session_id = self.id(), %error, "AnyTLS session writer failed");
             }
@@ -2653,12 +2759,15 @@ impl Session {
     /// immediately (the old `write_frame_inner` contract); `self.buffer`
     /// always leads the wire image; FIN and Flush markers disable
     /// buffering exactly where they sit in the queue.
+    ///
+    /// On success, returns the accepted byte count encoded through scratch
+    /// before padding (zero when scratch was unused) with scratch empty.
     async fn write_batch(
         &self,
         requests: &mut Vec<WriteRequest>,
         frames: &mut Vec<WireFrame>,
         encode_scratch: &mut BytesMut,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         frames.reserve(requests.len());
         let mut flush_waiters: Vec<FlushCommitToken> = Vec::new();
         let mut needs_flush = false;
@@ -2754,7 +2863,7 @@ impl Session {
             std::mem::take(&mut *self.buffer.lock().await)
         };
         if buffered.is_empty() && frames.is_empty() && !needs_flush {
-            return Ok(());
+            return Ok(0);
         }
         let padding_factory = if self.send_padding {
             let pf = self.padding.read().await.clone();
@@ -2768,7 +2877,7 @@ impl Session {
         // after dispatching them, under the same writer lock as its I/O.
         let mut fin_streams: Vec<(u32, Option<std::sync::Weak<Stream>>)> = Vec::new();
         let mut rejected = Vec::new();
-        let result: Result<()> = loop {
+        let result: Result<usize> = loop {
             let mut writer = self.writer.lock().await;
             let needs_commit_check = frames.iter().any(|f| {
                 matches!(
@@ -2816,26 +2925,32 @@ impl Session {
 
             break if buffered.is_empty() && frames.is_empty() {
                 if needs_flush {
-                    self.drive_io(writer.flush(), force_deadline).await
+                    self.drive_io(writer.flush(), force_deadline)
+                        .await
+                        .map(|()| 0)
                 } else {
-                    Ok(())
+                    Ok(0)
                 }
             } else if padding_factory.is_some() {
                 encode_scratch.clear();
-                encode_scratch.reserve(
-                    buffered.len() + frames.iter().map(WireFrame::wire_len).sum::<usize>(),
-                );
+                let encoded_len =
+                    buffered.len() + frames.iter().map(WireFrame::wire_len).sum::<usize>();
+                encode_scratch.reserve(encoded_len);
                 encode_scratch.extend_from_slice(&buffered);
                 for frame in frames.iter() {
                     frame.encode_into(encode_scratch);
                 }
-                self.write_with_padding_locked(
-                    &mut **writer,
-                    padding_factory.as_deref(),
-                    encode_scratch.split(),
-                    force_deadline,
-                )
-                .await
+                let pre_split_capacity = encode_scratch.capacity();
+                let result = self
+                    .write_with_padding_locked(
+                        &mut **writer,
+                        padding_factory.as_deref(),
+                        encode_scratch.split(),
+                        force_deadline,
+                    )
+                    .await;
+                let _ = encode_scratch.try_reclaim(pre_split_capacity);
+                result.map(|()| encoded_len)
             } else {
                 self.write_wire_locked(
                     &mut **writer,
@@ -2931,6 +3046,8 @@ impl Session {
     }
 
     /// Unpadded batch write under an already-held writer lock + one flush.
+    /// Returns the byte count encoded through scratch; the vectored path
+    /// never uses scratch and reports zero.
     async fn write_wire_locked(
         &self,
         writer: &mut (dyn AsyncWrite + Send + Unpin),
@@ -2938,9 +3055,9 @@ impl Session {
         frames: &[WireFrame],
         encode_scratch: &mut BytesMut,
         force_deadline: bool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         use std::io::IoSlice;
-        if writer.is_write_vectored() {
+        let encoded_len = if writer.is_write_vectored() {
             let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(1 + frames.len() * 2);
             if !buffered.is_empty() {
                 slices.push(IoSlice::new(buffered));
@@ -2969,18 +3086,23 @@ impl Session {
                 }
                 IoSlice::advance_slices(&mut pending, n);
             }
+            0
         } else {
             encode_scratch.clear();
-            encode_scratch
-                .reserve(buffered.len() + frames.iter().map(WireFrame::wire_len).sum::<usize>());
+            let encoded_len =
+                buffered.len() + frames.iter().map(WireFrame::wire_len).sum::<usize>();
+            encode_scratch.reserve(encoded_len);
             encode_scratch.extend_from_slice(buffered);
             for frame in frames {
                 frame.encode_into(encode_scratch);
             }
             self.write_all_progress(writer, &encode_scratch[..], force_deadline)
                 .await?;
-        }
-        self.drive_io(writer.flush(), force_deadline).await
+            encode_scratch.clear();
+            encoded_len
+        };
+        self.drive_io(writer.flush(), force_deadline).await?;
+        Ok(encoded_len)
     }
 
     /// Get session sequence number
@@ -3248,9 +3370,9 @@ impl WireFrame {
 
 /// One batch outcome fans out to every waiter of the drain;
 /// `AnyTlsError` is not `Clone`, so each waiter gets an equivalent error.
-pub(super) fn clone_result(result: &Result<()>) -> Result<()> {
+pub(super) fn clone_result<T>(result: &Result<T>) -> Result<()> {
     match result {
-        Ok(()) => Ok(()),
+        Ok(_) => Ok(()),
         Err(e) => Err(match e {
             AnyTlsError::Io(e) => AnyTlsError::Io(std::io::Error::new(e.kind(), e.to_string())),
             AnyTlsError::Protocol(s) => AnyTlsError::Protocol(s.clone()),
@@ -3263,6 +3385,7 @@ pub(super) fn clone_result(result: &Result<()>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::padding::PaddingFactory;
+    use crate::session::writer::{MAX_FRAME_PAYLOAD, QUEUED_FRAMES};
     use tokio::io::{DuplexStream, duplex};
 
     /// 创建一对连接的双工流（用于测试）
@@ -3696,6 +3819,246 @@ mod tests {
             session.close().await.unwrap();
             task.await.unwrap().unwrap();
         }
+    }
+
+    const BASELINE_SCRATCH: usize = MAX_FRAME_PAYLOAD + HEADER_OVERHEAD_SIZE;
+    const FULL_BURST_WIRE: usize = QUEUED_FRAMES * BASELINE_SCRATCH;
+    const SCRATCH_COOLDOWN: Duration = Duration::from_millis(100);
+
+    fn nonvectored_recording_writer() -> RecordingWriter {
+        RecordingWriter {
+            bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+            writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            flushes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            vectored: false,
+        }
+    }
+
+    fn scratch_test_session(writer: RecordingWriter, padded: bool) -> Arc<Session> {
+        let padding = create_test_padding();
+        let stop = padding.stop();
+        let session = Session::new_client(tokio::io::empty(), writer, padding.into_shared(), None);
+        if !padded {
+            session
+                .pkt_counter
+                .store(stop, std::sync::atomic::Ordering::Relaxed);
+        }
+        Arc::new(session)
+    }
+
+    fn scratch_timer_test_session(writer: RecordingWriter, padded: bool) -> Arc<Session> {
+        let session = scratch_test_session(writer, padded);
+        session
+            .time_driver_proven
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        session
+    }
+
+    fn install_scratch_probe(session: &Session) -> mpsc::UnboundedReceiver<(usize, usize)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *session.scratch_probe.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    async fn scratch_report(
+        rx: &mut mpsc::UnboundedReceiver<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        for _ in 0..100 {
+            if let Ok(report) = rx.try_recv() {
+                return Some(report);
+            }
+            tokio::task::yield_now().await;
+        }
+        None
+    }
+
+    async fn require_scratch_report(
+        rx: &mut mpsc::UnboundedReceiver<(usize, usize)>,
+    ) -> (usize, usize) {
+        scratch_report(rx)
+            .await
+            .expect("writer did not report scratch state")
+    }
+
+    fn bulk_stream(session: &Arc<Session>) -> crate::session::StreamIo {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (stream, _) = Stream::new(
+            1,
+            crate::session::StreamReader::new(1, rx),
+            session.stream_data_tx.clone(),
+        );
+        crate::session::StreamIo::new(Arc::new(stream))
+    }
+
+    async fn submit_max_frame_burst(stream: &mut crate::session::StreamIo, frames: usize) {
+        let payload = vec![1u8; frames * MAX_FRAME_PAYLOAD];
+        let mut slot = Some(BytesMut::from(&payload[..]));
+        // Nonzero payload cannot be mistaken for caller-reserved headroom, so
+        // the atomic multi-frame admission stays on the Split-frame path that
+        // encodes through the session scratch.
+        std::future::poll_fn(|cx| stream.poll_write_bytes_data(cx, &mut slot))
+            .await
+            .unwrap();
+        assert!(slot.is_none());
+    }
+
+    async fn submit_full_burst(stream: &mut crate::session::StreamIo) {
+        submit_max_frame_burst(stream, QUEUED_FRAMES).await;
+    }
+
+    async fn submit_small_write(session: &Session) {
+        session
+            .stream_data_tx
+            .enqueue_frame(Frame::data(1, Bytes::from_static(b"x")))
+            .await
+            .unwrap();
+    }
+
+    fn spawn_scratch_writer(session: &Arc<Session>) -> tokio::task::JoinHandle<Result<()>> {
+        let worker = Arc::clone(session);
+        tokio::spawn(async move { worker.process_stream_data().await })
+    }
+
+    /// A maximum-size drain may keep its large allocation through back-to-back
+    /// bursts, but small writes must not renew that retention forever: after
+    /// the cooldown the scratch returns to baseline and subsequent small
+    /// batches reuse the replacement without reallocating it.
+    #[tokio::test(start_paused = true)]
+    async fn burst_then_small_write() {
+        let writer = nonvectored_recording_writer();
+        let session = scratch_timer_test_session(writer, false);
+        let mut scratch_rx = install_scratch_probe(&session);
+        let mut bulk = bulk_stream(&session);
+
+        submit_full_burst(&mut bulk).await;
+        let task = spawn_scratch_writer(&session);
+        let burst = require_scratch_report(&mut scratch_rx).await;
+        assert!(
+            burst.0 >= FULL_BURST_WIRE,
+            "64 maximum-size frames must grow scratch to the full batch: {burst:?}"
+        );
+
+        submit_small_write(&session).await;
+        let small = require_scratch_report(&mut scratch_rx).await;
+        assert_eq!(
+            small, burst,
+            "a small write inside the grace period must reuse the burst allocation"
+        );
+
+        time::advance(SCRATCH_COOLDOWN / 2).await;
+        tokio::task::yield_now().await;
+        submit_full_burst(&mut bulk).await;
+        let second_burst = require_scratch_report(&mut scratch_rx).await;
+        assert_eq!(
+            second_burst, burst,
+            "a second burst inside the grace period must reuse the same scratch"
+        );
+
+        time::advance(SCRATCH_COOLDOWN - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        submit_small_write(&session).await;
+        let within_grace = require_scratch_report(&mut scratch_rx).await;
+        assert_eq!(
+            within_grace, burst,
+            "the renewed deadline must survive the first burst's original expiry"
+        );
+
+        time::advance(Duration::from_millis(2)).await;
+        let trimmed = require_scratch_report(&mut scratch_rx).await;
+        assert_eq!(trimmed.0, BASELINE_SCRATCH);
+
+        submit_small_write(&session).await;
+        let first_small = require_scratch_report(&mut scratch_rx).await;
+        assert_eq!(
+            first_small.0, BASELINE_SCRATCH,
+            "small writes past the cooldown must not retain the burst allocation"
+        );
+        submit_small_write(&session).await;
+        let second_small = require_scratch_report(&mut scratch_rx).await;
+        assert_eq!(
+            second_small, first_small,
+            "baseline scratch must have a stable allocation across small writes"
+        );
+
+        session.close().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    /// The idle-pool case: no later write is needed to trigger expiry, the
+    /// writer loop trims retained scratch while waiting for the next batch.
+    #[tokio::test(start_paused = true)]
+    async fn burst_then_silence_trims_writer_scratch() {
+        let writer = nonvectored_recording_writer();
+        let session = scratch_timer_test_session(writer, false);
+        let mut scratch_rx = install_scratch_probe(&session);
+        let mut bulk = bulk_stream(&session);
+
+        submit_full_burst(&mut bulk).await;
+        let task = spawn_scratch_writer(&session);
+        let burst = require_scratch_report(&mut scratch_rx).await;
+        assert!(burst.0 >= FULL_BURST_WIRE);
+
+        time::advance(SCRATCH_COOLDOWN + Duration::from_millis(1)).await;
+        let trimmed = require_scratch_report(&mut scratch_rx).await;
+        assert_eq!(trimmed.0, BASELINE_SCRATCH);
+
+        session.close().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    /// A data-only writer batch must not be the first timer use in the
+    /// process: direct library callers may run Tokio without enable_time.
+    /// The control paths already have their own timeout contract, but these
+    /// five PUSH frames and their flush do not.
+    #[test]
+    fn data_only_burst_does_not_require_time_driver() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let writer = nonvectored_recording_writer();
+            let writes = Arc::clone(&writer.writes);
+            let session = scratch_test_session(writer, false);
+            let mut bulk = bulk_stream(&session);
+
+            submit_max_frame_burst(&mut bulk, 5).await;
+            let task = spawn_scratch_writer(&session);
+            bulk.flush().await.unwrap();
+            assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+                assert!(
+                    !task.is_finished(),
+                    "data-only writer must not panic without a Tokio time driver"
+                );
+            }
+        });
+    }
+
+    /// Padding consumes the split wire image, but once that handle is dropped
+    /// the empty tail must reclaim the whole backing allocation; otherwise the
+    /// probe would see a zero-capacity tail hiding the same 4 MiB allocation.
+    #[tokio::test(start_paused = true)]
+    async fn padded_burst_reclaims_split_tail() {
+        let writer = nonvectored_recording_writer();
+        let session = scratch_timer_test_session(writer, true);
+        let mut scratch_rx = install_scratch_probe(&session);
+        let mut bulk = bulk_stream(&session);
+
+        submit_full_burst(&mut bulk).await;
+        let task = spawn_scratch_writer(&session);
+        let burst = require_scratch_report(&mut scratch_rx).await;
+        assert!(
+            burst.0 >= FULL_BURST_WIRE,
+            "the empty post-split tail must reclaim the padded batch allocation: {burst:?}"
+        );
+
+        time::advance(SCRATCH_COOLDOWN + Duration::from_millis(1)).await;
+        let trimmed = require_scratch_report(&mut scratch_rx).await;
+        assert_eq!(trimmed.0, BASELINE_SCRATCH);
+
+        session.close().await.unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
