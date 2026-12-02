@@ -450,6 +450,10 @@ pub(crate) enum TryRecvError {
 }
 
 impl WriteReceiver {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.queue.state.lock().unwrap().requests.is_empty()
+    }
+
     pub(crate) fn try_recv(&self) -> std::result::Result<WriteRequest, TryRecvError> {
         let mut state = self.0.queue.state.lock().unwrap();
         if let Some(request) = state.requests.pop_front() {

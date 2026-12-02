@@ -317,6 +317,9 @@ pub struct Session {
 
     // Heartbeat configuration (client side)
     heartbeat: Option<Arc<HeartbeatState>>,
+    // Set after an existing control-path timer completes; data-only writes
+    // must not create the first timer themselves.
+    time_driver_proven: std::sync::atomic::AtomicBool,
     close_notify: Arc<Notify>,
 
     // Session-level SYN watchdog (upstream `synDone` parity): while a
@@ -493,6 +496,7 @@ impl Session {
             on_new_stream: None,
             server_settings: None,
             heartbeat: heartbeat_state,
+            time_driver_proven: std::sync::atomic::AtomicBool::new(false),
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
             pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -563,6 +567,7 @@ impl Session {
             on_new_stream: None,
             server_settings: None,
             heartbeat: None,
+            time_driver_proven: std::sync::atomic::AtomicBool::new(false),
             close_notify: Arc::new(Notify::new()),
             syn_watchdog: std::sync::Mutex::new(None),
             pending_in: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2162,13 +2167,15 @@ impl Session {
 
         let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut guard = AbandonOnDrop(Some(Arc::clone(&abandoned)));
-        match tokio::time::timeout(
+        let result = tokio::time::timeout(
             CONTROL_WRITE_TIMEOUT,
             self.stream_data_tx
                 .write_frame_cancellable(frame, owner, Some(abandoned)),
         )
-        .await
-        {
+        .await;
+        self.time_driver_proven
+            .store(true, std::sync::atomic::Ordering::Release);
+        match result {
             Ok(result) => {
                 guard.0 = None;
                 result
@@ -2278,7 +2285,10 @@ impl Session {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if force_deadline || self.stream_data_tx.has_pending_controls() {
-                return match time::timeout(CONTROL_WRITE_TIMEOUT, &mut fut).await {
+                let result = time::timeout(CONTROL_WRITE_TIMEOUT, &mut fut).await;
+                self.time_driver_proven
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return match result {
                     Ok(Ok(v)) => Ok(v),
                     Ok(Err(e)) => Err(AnyTlsError::Io(e)),
                     Err(_) => Err(AnyTlsError::Protocol("control write deadline".into())),
@@ -2624,12 +2634,27 @@ impl Session {
         let mut frames: Vec<WireFrame> = Vec::new();
         let mut encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
         let mut scratch_retention_deadline = None;
+        let mut scratch_fallback_deadline = None;
         loop {
             let closed = self.close_notify.notified();
             tokio::pin!(closed);
             closed.as_mut().enable();
             if self.is_closed() {
                 break;
+            }
+            if encode_scratch.capacity() > ENCODE_SCRATCH_RETAIN_LIMIT
+                && let Some(deadline) = scratch_fallback_deadline
+                && (Instant::now() >= deadline || receiver.is_empty())
+            {
+                // Without a proven time driver the writer cannot be woken
+                // after going idle. Busy batches still observe the wall-clock
+                // grace here; an empty queue trims immediately instead of
+                // pinning the allocation until unrelated writer activity.
+                scratch_fallback_deadline = None;
+                encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
+                #[cfg(test)]
+                self.report_encode_scratch(&encode_scratch);
+                continue;
             }
             let retention_deadline = scratch_retention_deadline;
             let first = tokio::select! {
@@ -2683,13 +2708,35 @@ impl Session {
                 // frame renews retention. Small, vectored, and flush-only
                 // batches leave an already-armed deadline untouched.
                 if encode_scratch.capacity() > ENCODE_SCRATCH_RETAIN_LIMIT {
-                    if *scratch_encoded > ENCODE_SCRATCH_BASELINE
-                        || scratch_retention_deadline.is_none()
+                    if self
+                        .time_driver_proven
+                        .load(std::sync::atomic::Ordering::Acquire)
                     {
-                        scratch_retention_deadline = Some(Instant::now() + ENCODE_SCRATCH_COOLDOWN);
+                        scratch_fallback_deadline = None;
+                        if *scratch_encoded > ENCODE_SCRATCH_BASELINE
+                            || scratch_retention_deadline.is_none()
+                        {
+                            scratch_retention_deadline =
+                                Some(Instant::now() + ENCODE_SCRATCH_COOLDOWN);
+                        }
+                    } else {
+                        // Tokio has no stable way to ask whether this runtime
+                        // enabled time, and constructing Sleep without one
+                        // panics. Control writes prove the driver through
+                        // their pre-existing timeout. Until then keep the
+                        // wall-clock grace across ready batches, but never
+                        // create the timer arm below.
+                        scratch_retention_deadline = None;
+                        if *scratch_encoded > ENCODE_SCRATCH_BASELINE
+                            || scratch_fallback_deadline.is_none()
+                        {
+                            scratch_fallback_deadline =
+                                Some(Instant::now() + ENCODE_SCRATCH_COOLDOWN);
+                        }
                     }
                 } else {
                     scratch_retention_deadline = None;
+                    scratch_fallback_deadline = None;
                 }
             }
             if let Err(error) = &result {
@@ -3799,6 +3846,14 @@ mod tests {
         Arc::new(session)
     }
 
+    fn scratch_timer_test_session(writer: RecordingWriter, padded: bool) -> Arc<Session> {
+        let session = scratch_test_session(writer, padded);
+        session
+            .time_driver_proven
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        session
+    }
+
     fn install_scratch_probe(session: &Session) -> mpsc::UnboundedReceiver<(usize, usize)> {
         let (tx, rx) = mpsc::unbounded_channel();
         *session.scratch_probe.lock().unwrap() = Some(tx);
@@ -3835,8 +3890,8 @@ mod tests {
         crate::session::StreamIo::new(Arc::new(stream))
     }
 
-    async fn submit_full_burst(stream: &mut crate::session::StreamIo) {
-        let payload = vec![1u8; QUEUED_FRAMES * MAX_FRAME_PAYLOAD];
+    async fn submit_max_frame_burst(stream: &mut crate::session::StreamIo, frames: usize) {
+        let payload = vec![1u8; frames * MAX_FRAME_PAYLOAD];
         let mut slot = Some(BytesMut::from(&payload[..]));
         // Nonzero payload cannot be mistaken for caller-reserved headroom, so
         // the atomic multi-frame admission stays on the Split-frame path that
@@ -3845,6 +3900,10 @@ mod tests {
             .await
             .unwrap();
         assert!(slot.is_none());
+    }
+
+    async fn submit_full_burst(stream: &mut crate::session::StreamIo) {
+        submit_max_frame_burst(stream, QUEUED_FRAMES).await;
     }
 
     async fn submit_small_write(session: &Session) {
@@ -3867,7 +3926,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn burst_then_small_write() {
         let writer = nonvectored_recording_writer();
-        let session = scratch_test_session(writer, false);
+        let session = scratch_timer_test_session(writer, false);
         let mut scratch_rx = install_scratch_probe(&session);
         let mut bulk = bulk_stream(&session);
 
@@ -3886,6 +3945,8 @@ mod tests {
             "a small write inside the grace period must reuse the burst allocation"
         );
 
+        time::advance(SCRATCH_COOLDOWN / 2).await;
+        tokio::task::yield_now().await;
         submit_full_burst(&mut bulk).await;
         let second_burst = require_scratch_report(&mut scratch_rx).await;
         assert_eq!(
@@ -3899,13 +3960,12 @@ mod tests {
         let within_grace = require_scratch_report(&mut scratch_rx).await;
         assert_eq!(
             within_grace, burst,
-            "small writes inside the grace period must not trim or reallocate scratch"
+            "the renewed deadline must survive the first burst's original expiry"
         );
 
         time::advance(Duration::from_millis(2)).await;
-        if let Some(trimmed) = scratch_report(&mut scratch_rx).await {
-            assert_eq!(trimmed.0, BASELINE_SCRATCH);
-        }
+        let trimmed = require_scratch_report(&mut scratch_rx).await;
+        assert_eq!(trimmed.0, BASELINE_SCRATCH);
 
         submit_small_write(&session).await;
         let first_small = require_scratch_report(&mut scratch_rx).await;
@@ -3929,7 +3989,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn burst_then_silence_trims_writer_scratch() {
         let writer = nonvectored_recording_writer();
-        let session = scratch_test_session(writer, false);
+        let session = scratch_timer_test_session(writer, false);
         let mut scratch_rx = install_scratch_probe(&session);
         let mut bulk = bulk_stream(&session);
 
@@ -3946,13 +4006,42 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    /// A data-only writer batch must not be the first timer use in the
+    /// process: direct library callers may run Tokio without enable_time.
+    /// The control paths already have their own timeout contract, but these
+    /// five PUSH frames and their flush do not.
+    #[test]
+    fn data_only_burst_does_not_require_time_driver() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let writer = nonvectored_recording_writer();
+            let writes = Arc::clone(&writer.writes);
+            let session = scratch_test_session(writer, false);
+            let mut bulk = bulk_stream(&session);
+
+            submit_max_frame_burst(&mut bulk, 5).await;
+            let task = spawn_scratch_writer(&session);
+            bulk.flush().await.unwrap();
+            assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+                assert!(
+                    !task.is_finished(),
+                    "data-only writer must not panic without a Tokio time driver"
+                );
+            }
+        });
+    }
+
     /// Padding consumes the split wire image, but once that handle is dropped
     /// the empty tail must reclaim the whole backing allocation; otherwise the
     /// probe would see a zero-capacity tail hiding the same 4 MiB allocation.
     #[tokio::test(start_paused = true)]
     async fn padded_burst_reclaims_split_tail() {
         let writer = nonvectored_recording_writer();
-        let session = scratch_test_session(writer, true);
+        let session = scratch_timer_test_session(writer, true);
         let mut scratch_rx = install_scratch_probe(&session);
         let mut bulk = bulk_stream(&session);
 
