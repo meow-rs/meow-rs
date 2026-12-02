@@ -129,6 +129,10 @@ pub struct UdpState {
     pub rx_dequeued: u64,
     /// The `rx_sockbuf_dropped` subset confirmed for this socket.
     pub rx_sockbuf_dropped: u64,
+    /// Shared with the conn's close bit: `close()`/drop set it even
+    /// when the write channel is full, and the service loop treats it
+    /// as conn-gone — actor-visible close independent of the queue.
+    pub closed: Arc<AtomicBool>,
 }
 
 /// Construction contract for one transport's outbound stack. Buffer
@@ -152,6 +156,14 @@ pub struct OutboundConfig {
     pub max_tcp: Option<usize>,
     /// Hard cap on simultaneously open UDP sockets.
     pub max_udp: Option<usize>,
+    /// Per-packet UDP payload ceilings by family (spec §6 for MASQUE:
+    /// `effective_mtu - 28` / `- 48`). `None` — the WG shape — skips the
+    /// check entirely. Oversize writes fail pre-enqueue with a
+    /// single-packet `InvalidInput` io error instead of copying the
+    /// datagram into the queue and reporting success for a packet the
+    /// wire drain would later drop.
+    pub udp_max_payload_v4: Option<usize>,
+    pub udp_max_payload_v6: Option<usize>,
 }
 
 /// The shared outbound socket table. See the module docs for the
@@ -181,6 +193,8 @@ pub struct OutboundStack {
     tcp_socket_buf: usize,
     max_tcp: Option<usize>,
     max_udp: Option<usize>,
+    udp_max_payload_v4: Option<usize>,
+    udp_max_payload_v6: Option<usize>,
 }
 
 impl OutboundStack {
@@ -207,6 +221,8 @@ impl OutboundStack {
             tcp_socket_buf: config.tcp_socket_buf,
             max_tcp: config.max_tcp,
             max_udp: config.max_udp,
+            udp_max_payload_v4: config.udp_max_payload_v4,
+            udp_max_payload_v6: config.udp_max_payload_v6,
         }
     }
 
@@ -260,17 +276,18 @@ impl OutboundStack {
             ))));
             return;
         };
+        // Capacity refusal is a *local* admission limit, never member
+        // health: the typed io error keeps group dead-marking from
+        // blackholing a healthy node under load (spec §8).
         if self.max_tcp.is_some_and(|max| self.tcp.len() >= max) {
-            let _ = reply.send(Err(MeowError::Proxy(format!(
-                "{} {}: tcp socket capacity exhausted",
-                self.label, self.name
+            let _ = reply.send(Err(MeowError::Io(meow_common::local_resource_limit(
+                "tcp socket capacity exhausted",
             ))));
             return;
         }
         let Some(port) = self.alloc_port() else {
-            let _ = reply.send(Err(MeowError::Proxy(format!(
-                "{} {}: ephemeral ports exhausted",
-                self.label, self.name
+            let _ = reply.send(Err(MeowError::Io(meow_common::local_resource_limit(
+                "ephemeral ports exhausted",
             ))));
             return;
         };
@@ -340,16 +357,14 @@ impl OutboundStack {
         reply: oneshot::Sender<Result<Box<dyn ProxyPacketConn>>>,
     ) {
         if self.max_udp.is_some_and(|max| self.udp.len() >= max) {
-            let _ = reply.send(Err(MeowError::Proxy(format!(
-                "{} {}: udp socket capacity exhausted",
-                self.label, self.name
+            let _ = reply.send(Err(MeowError::Io(meow_common::local_resource_limit(
+                "udp socket capacity exhausted",
             ))));
             return;
         }
         let Some(port) = self.alloc_port() else {
-            let _ = reply.send(Err(MeowError::Proxy(format!(
-                "{} {}: ephemeral ports exhausted",
-                self.label, self.name
+            let _ = reply.send(Err(MeowError::Io(meow_common::local_resource_limit(
+                "ephemeral ports exhausted",
             ))));
             return;
         };
@@ -381,6 +396,13 @@ impl OutboundStack {
                 .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), IpAddr::from),
             port,
         );
+        // The close bit is shared with the socket state: the actor reads
+        // it directly, so `close()` reaches the service loop even when
+        // the write queue is too full for the `UdpIo::Close` marker to
+        // enqueue — the spec §3 reclamation guarantee MASQUE needs,
+        // harmless to WG's best-effort contract (conn-drop already
+        // reaped immediately, dropping queued datagrams the same way).
+        let closed = Arc::new(AtomicBool::new(false));
         self.udp.insert(
             handle,
             UdpState {
@@ -391,6 +413,7 @@ impl OutboundStack {
                 rx_offered: 0,
                 rx_dequeued: 0,
                 rx_sockbuf_dropped: 0,
+                closed: Arc::clone(&closed),
             },
         );
         let conn = UdpPacketConn {
@@ -399,10 +422,12 @@ impl OutboundStack {
             rx: tokio::sync::Mutex::new(read_rx),
             tx: write_tx,
             wake: Arc::clone(&self.wake),
-            closed: AtomicBool::new(false),
+            closed,
             allowed,
             has_v4,
             has_v6,
+            max_payload_v4: self.udp_max_payload_v4,
+            max_payload_v6: self.udp_max_payload_v6,
         };
         let _ = reply.send(Ok(Box::new(conn) as Box<dyn ProxyPacketConn>));
     }
@@ -854,8 +879,13 @@ impl OutboundStack {
             // dropped while `out` sat at the cap never surfaces
             // `Disconnected` to the gated drain — and a socket wedged on
             // `BufferFull` would pin the flow, its socket and its port
-            // forever.
+            // forever. The close bit is the third signal: `close()` with
+            // a full write queue cannot enqueue the marker, so the actor
+            // reads the shared bit instead — reclamation never depends on
+            // queue free slots. Reaping is immediate (queued datagrams
+            // drop), the same shape conn-drop always had.
             conn_gone |= st.write_rx.is_closed();
+            conn_gone |= st.closed.load(Ordering::Relaxed);
             if conn_gone {
                 dead_udp.push(handle);
             }
@@ -1129,10 +1159,14 @@ pub struct UdpPacketConn {
     pub rx: tokio::sync::Mutex<mpsc::Receiver<(Bytes, SocketAddr)>>,
     pub tx: mpsc::Sender<UdpIo>,
     pub wake: Arc<tokio::sync::Notify>,
-    pub closed: AtomicBool,
+    pub closed: Arc<AtomicBool>,
     pub allowed: Arc<Vec<ipnet::IpNet>>,
     pub has_v4: bool,
     pub has_v6: bool,
+    /// Per-packet payload ceilings by family (MASQUE spec §6); `None`
+    /// skips the check — the WG shape.
+    pub max_payload_v4: Option<usize>,
+    pub max_payload_v6: Option<usize>,
 }
 
 #[async_trait::async_trait]
@@ -1180,6 +1214,20 @@ impl ProxyPacketConn for UdpPacketConn {
                 self.label
             )));
         }
+        // Oversize for this family's frozen path budget: fail the single
+        // datagram before it copies into the queue. `InvalidInput` is
+        // per-packet — the tunnel relay keeps the NAT entry, so legal
+        // packets behind it still use this healthy association.
+        let cap = match ip {
+            IpAddr::V4(_) => self.max_payload_v4,
+            IpAddr::V6(_) => self.max_payload_v6,
+        };
+        if cap.is_some_and(|cap| buf.len() > cap) {
+            return Err(MeowError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} udp: datagram exceeds path payload budget", self.label),
+            )));
+        }
         let len = buf.len();
         self.tx
             .send(UdpIo::SendTo {
@@ -1211,5 +1259,288 @@ impl Drop for UdpPacketConn {
             let _ = self.tx.try_send(UdpIo::Close);
             self.wake.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChannelDevice, TCP_SOCKET_BUF};
+    use smoltcp::iface::{Config as IfaceConfig, Interface};
+    use smoltcp::time::Instant as SmolInstant;
+    use smoltcp::wire::HardwareAddress;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    fn test_stack(max_tcp: Option<usize>, max_udp: Option<usize>) -> OutboundStack {
+        let mut device = ChannelDevice::new(1280);
+        let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
+        cfg.random_seed = 0;
+        let mut iface = Interface::new(cfg, &mut device, SmolInstant::now());
+        iface.update_ip_addrs(|a| {
+            a.push(smoltcp::wire::IpCidr::new(
+                smoltcp::wire::IpAddress::v4(10, 0, 0, 2),
+                32,
+            ))
+            .unwrap();
+        });
+        OutboundStack::new(
+            iface,
+            OutboundConfig {
+                label: "test",
+                name: "t".into(),
+                tcp_socket_buf: 4096,
+                inner_mtu: 1280,
+                src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
+                src_v6: None,
+                max_tcp,
+                max_udp,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+            },
+        )
+    }
+
+    fn noop_heartbeat() -> impl FnMut(&mut ChannelDevice) {
+        |_| {}
+    }
+
+    /// TCP socket capacity exhaustion is a *local* resource error, not a
+    /// member-health failure — a group must not dead-mark a healthy node
+    /// whose in-flight load simply hit the session bound.
+    #[test]
+    fn tcp_capacity_exhaustion_is_local_resource_error() {
+        let mut stack = test_stack(Some(1), None);
+        let remote: SocketAddr = "203.0.113.7:443".parse().unwrap();
+        for i in 0..2 {
+            let (reply, rx) = oneshot::channel();
+            stack.dial_tcp(remote, format!("t{i}"), reply);
+            if i == 0 {
+                // The first dial occupies the single slot.
+                assert_eq!(stack.tcp.len(), 1);
+                drop(rx);
+            } else {
+                let err = match rx.blocking_recv().expect("reply") {
+                    Err(e) => e,
+                    Ok(_) => panic!("second dial must fail at capacity"),
+                };
+                assert!(
+                    err.is_local_resource_error(),
+                    "capacity error must classify local-resource, got {err:?}"
+                );
+            }
+        }
+    }
+
+    /// UDP socket capacity exhaustion classifies the same way.
+    #[test]
+    fn udp_capacity_exhaustion_is_local_resource_error() {
+        let mut stack = test_stack(None, Some(0));
+        let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec!["0.0.0.0/0".parse().unwrap()]);
+        let (reply, rx) = oneshot::channel();
+        stack.udp_bind(allowed, true, false, reply);
+        let err = match rx.blocking_recv().expect("reply") {
+            Err(e) => e,
+            Ok(_) => panic!("bind must fail at capacity"),
+        };
+        assert!(
+            err.is_local_resource_error(),
+            "capacity error must classify local-resource, got {err:?}"
+        );
+    }
+
+    /// A full write queue must not swallow `close()`: the close bit is
+    /// actor-visible independent of the queue, so the socket is reaped,
+    /// its port freed, and the reader/writer unblock even though the
+    /// conn object is still held.
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_close_reaps_with_full_write_queue() {
+        let mut stack = test_stack(None, None);
+        let mut device = ChannelDevice::new(1280);
+        let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec!["0.0.0.0/0".parse().unwrap()]);
+        let (reply, rx) = oneshot::channel();
+        stack.udp_bind(allowed, true, false, reply);
+        let conn = rx.await.expect("reply").expect("bind succeeds");
+        let local = conn.local_addr().unwrap();
+        let target: SocketAddr = "203.0.113.7:53".parse().unwrap();
+
+        // Saturate the conn→actor write channel: the smoltcp socket
+        // never drains it here, so UDP_WRITE_QUEUE items pile up and a
+        // queued Close marker would never even enqueue.
+        for _ in 0..UDP_WRITE_QUEUE {
+            conn.write_packet(b"ab", &target).await.expect("write");
+        }
+
+        // Close with the conn still held — reads and writes must
+        // unblock, and the service pass must reap the socket.
+        conn.close().expect("close");
+        let err = conn
+            .write_packet(b"ab", &target)
+            .await
+            .expect_err("write after close");
+        assert!(
+            matches!(err, MeowError::Proxy(_)),
+            "write after close errors, got {err:?}"
+        );
+
+        let mut hb = noop_heartbeat();
+        stack.service_sockets(&mut device, Duration::from_secs(30), &mut 0usize, &mut hb);
+        assert!(stack.udp.is_empty(), "closed socket must be reaped");
+        assert!(
+            !stack.used_ports.contains(&local.port()),
+            "the port must return to the pool"
+        );
+
+        // The reader unblocks with a closed error rather than hanging.
+        let mut buf = [0u8; 16];
+        let err = conn
+            .read_packet(&mut buf)
+            .await
+            .expect_err("read after reap");
+        assert!(
+            matches!(err, MeowError::Proxy(_)),
+            "read after reap errors, got {err:?}"
+        );
+    }
+
+    /// Without close the same saturated queue keeps the socket alive —
+    /// pinning that the bit, not the drain, drove the reclamation above.
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_socket_survives_saturated_queue_without_close() {
+        let mut stack = test_stack(None, None);
+        let mut device = ChannelDevice::new(1280);
+        let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec!["0.0.0.0/0".parse().unwrap()]);
+        let (reply, rx) = oneshot::channel();
+        stack.udp_bind(allowed, true, false, reply);
+        let conn = rx.await.expect("reply").expect("bind succeeds");
+        let target: SocketAddr = "203.0.113.7:53".parse().unwrap();
+        for _ in 0..UDP_WRITE_QUEUE {
+            conn.write_packet(b"ab", &target).await.expect("write");
+        }
+        let mut hb = noop_heartbeat();
+        stack.service_sockets(&mut device, Duration::from_secs(30), &mut 0usize, &mut hb);
+        assert_eq!(stack.udp.len(), 1, "live conn must keep its socket");
+        conn.close().ok();
+    }
+
+    /// The per-family UDP payload caps reject oversize datagrams before
+    /// they enqueue — a single-packet `InvalidInput` that must not cost
+    /// the association — while legal datagrams still pass.
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_write_payload_cap_is_per_packet_invalid_input() {
+        let mut device = ChannelDevice::new(1280);
+        let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
+        cfg.random_seed = 0;
+        let mut iface = Interface::new(cfg, &mut device, SmolInstant::now());
+        iface.update_ip_addrs(|a| {
+            a.push(smoltcp::wire::IpCidr::new(
+                smoltcp::wire::IpAddress::v4(10, 0, 0, 2),
+                32,
+            ))
+            .unwrap();
+        });
+        let mut stack = OutboundStack::new(
+            iface,
+            OutboundConfig {
+                label: "test",
+                name: "t".into(),
+                tcp_socket_buf: 4096,
+                inner_mtu: 1280,
+                src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
+                src_v6: None,
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: Some(1200),
+                udp_max_payload_v6: None,
+            },
+        );
+        let _ = &mut stack;
+        let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec!["0.0.0.0/0".parse().unwrap()]);
+        let (reply, rx) = oneshot::channel();
+        stack.udp_bind(allowed, true, false, reply);
+        let conn = rx.await.expect("reply").expect("bind succeeds");
+        let target: SocketAddr = "203.0.113.7:53".parse().unwrap();
+
+        let big = vec![0u8; 1201];
+        let err = conn
+            .write_packet(&big, &target)
+            .await
+            .expect_err("oversize must fail before enqueue");
+        let MeowError::Io(e) = err else {
+            panic!("oversize must be an io error, got {err:?}");
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+
+        // A legal datagram still writes — the association is intact.
+        let n = conn.write_packet(&vec![0u8; 1200], &target).await.expect("legal write");
+        assert_eq!(n, 1200);
+        conn.close().ok();
+    }
+
+    /// v6 targets draw the v6 cap, and a v4 cap never leaks across.
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_write_payload_cap_is_family_scoped() {
+        let mut device = ChannelDevice::new(1280);
+        let mut cfg = IfaceConfig::new(HardwareAddress::Ip);
+        cfg.random_seed = 0;
+        let iface = Interface::new(cfg, &mut device, SmolInstant::now());
+        let mut stack = OutboundStack::new(
+            iface,
+            OutboundConfig {
+                label: "test",
+                name: "t".into(),
+                tcp_socket_buf: 4096,
+                inner_mtu: 1280,
+                src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
+                src_v6: Some("2001:db8::2".parse().unwrap()),
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: Some(100),
+                udp_max_payload_v6: Some(40),
+            },
+        );
+        let _ = &mut stack;
+        let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec![
+            "0.0.0.0/0".parse().unwrap(),
+            "::/0".parse().unwrap(),
+        ]);
+        let (reply, rx) = oneshot::channel();
+        stack.udp_bind(allowed, true, true, reply);
+        let conn = rx.await.expect("reply").expect("bind succeeds");
+        let v4: SocketAddr = "203.0.113.7:53".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::7]:53".parse().unwrap();
+
+        // 41–100 bytes: legal on v4, oversize on v6.
+        let mid = vec![0u8; 60];
+        conn.write_packet(&mid, &v4).await.expect("v4 legal");
+        let err = conn.write_packet(&mid, &v6).await.expect_err("v6 oversize");
+        assert!(
+            matches!(&err, MeowError::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "v6 oversize must be InvalidInput io, got {err:?}"
+        );
+        conn.close().ok();
+    }
+
+    /// The WG shape: no payload caps configured means no oversize check
+    /// fires — WG transports keep their historical pass-through.
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_write_without_caps_passes_oversize() {
+        let mut stack = test_stack(None, None);
+        let _ = &mut stack;
+        let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec!["0.0.0.0/0".parse().unwrap()]);
+        let (reply, rx) = oneshot::channel();
+        stack.udp_bind(allowed, true, false, reply);
+        let conn = rx.await.expect("reply").expect("bind succeeds");
+        let target: SocketAddr = "203.0.113.7:53".parse().unwrap();
+        let big = vec![0u8; 2048];
+        let n = conn.write_packet(&big, &target).await.expect("uncapped write");
+        assert_eq!(n, 2048);
+        conn.close().ok();
+    }
+
+    /// silence unused-import warnings for helpers used across tests
+    #[test]
+    fn helpers_compile() {
+        let _ = Ipv4Addr::LOCALHOST;
+        let _ = TCP_SOCKET_BUF;
     }
 }

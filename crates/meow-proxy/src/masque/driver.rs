@@ -811,6 +811,8 @@ impl MasqueDriver {
                 // local resource error, never an unbounded wait queue.
                 max_tcp: Some(128),
                 max_udp: Some(256),
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
             },
         );
         let wake = stack.wake();

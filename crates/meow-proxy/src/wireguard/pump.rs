@@ -1103,6 +1103,8 @@ impl WgPump {
                 src_v6: config.ipv6.map(Into::into),
                 max_tcp: None,
                 max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
             },
         );
         let wake = stack.wake();
