@@ -103,6 +103,10 @@ struct Behavior {
     /// larger than the client's receive scratch ahead of legal echo
     /// traffic — the BufferTooShort drain regression.
     inject_oversize_dgram: bool,
+    /// Override the server transport's max recv UDP payload — the
+    /// client's `dgram_max_writable_len` derives from it, so this is
+    /// how the mock narrows the path budget for the §6 freeze.
+    max_recv_udp_payload: Option<usize>,
 }
 
 impl Default for Behavior {
@@ -113,6 +117,7 @@ impl Default for Behavior {
             capsule_header: Some("?1"),
             post_capsule: None,
             inject_oversize_dgram: false,
+            max_recv_udp_payload: None,
         }
     }
 }
@@ -130,6 +135,9 @@ async fn serve_echo(
     let mut config = server_config(&server_identity);
     if !behavior.transport_dgram {
         config.enable_dgram(false, 0, 0);
+    }
+    if let Some(size) = behavior.max_recv_udp_payload {
+        config.set_max_recv_udp_payload_size(size);
     }
     let mut h3_config = h3::Config::new().unwrap();
     if behavior.extended_connect {
@@ -374,6 +382,26 @@ impl Fixture {
 async fn spawn_test_driver_verdict(
     fixture: &Fixture,
 ) -> (mpsc::Sender<MasqueMsg>, super::driver::ExitVerdict) {
+    spawn_driver_verdict_families(fixture, Some(CLIENT_INNER), None).await
+}
+
+async fn spawn_driver_verdict_families(
+    fixture: &Fixture,
+    src_v4: Option<Ipv4Addr>,
+    src_v6: Option<std::net::Ipv6Addr>,
+) -> (mpsc::Sender<MasqueMsg>, super::driver::ExitVerdict) {
+    spawn_driver_full(fixture, src_v4, src_v6, 1280).await
+}
+
+/// PMTUD keeps the quiche path budget optimistic on loopback, so the
+/// freeze's narrow-path cases drive the other side of the `min()` —
+/// the configured MTU — which is the exact same arithmetic end to end.
+async fn spawn_driver_full(
+    fixture: &Fixture,
+    src_v4: Option<Ipv4Addr>,
+    src_v6: Option<std::net::Ipv6Addr>,
+    inner_mtu: usize,
+) -> (mpsc::Sender<MasqueMsg>, super::driver::ExitVerdict) {
     let socket = raw_socket_for(fixture.endpoint).await.unwrap();
     let (tx, _handle, verdict) = spawn_driver(DriverInput {
         name: "loopback-test".into(),
@@ -382,9 +410,9 @@ async fn spawn_test_driver_verdict(
         pin: fixture.pin(),
         socket,
         peer: fixture.endpoint,
-        src_v4: Some(CLIENT_INNER),
-        src_v6: None,
-        inner_mtu: 1280,
+        src_v4,
+        src_v6,
+        inner_mtu,
         handshake_timeout: Duration::from_secs(8),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
@@ -819,6 +847,124 @@ async fn oversize_datagram_does_not_stall_legal_frames() {
         .expect("udp read");
     assert_eq!(&buf[..n], b"after-oversize");
     assert_eq!(from, target);
+    tx.send(MasqueMsg::Shutdown).await.ok();
+    fixture.server.abort();
+}
+
+
+// ── §6 freeze negative paths (P1-2) ──
+
+/// A v6-only node whose path budget never reaches the 1280 floor fails
+/// establishment deterministically instead of blackholing every inner
+/// packet — and the window closing is what ends the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_only_node_below_floor_fails_establishment() {
+    let fixture = start_fixture().await;
+    let (_tx, verdict) = spawn_driver_full(
+        &fixture,
+        None,
+        Some("2001:db8::2".parse().unwrap()),
+        1000,
+    )
+    .await;
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    assert!(!verdict.was_ready(), "the session must never publish Ready");
+    fixture.server.abort();
+}
+
+/// The same narrow path with a dual-stack node degrades to a v4-only
+/// Ready — IPv4 traffic flows, proving the freeze did not kill the
+/// session and the v6 window ended in the v4 judgement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_stack_narrow_path_degrades_to_v4_ready() {
+    let fixture = start_fixture().await;
+    let (tx, _verdict) = spawn_driver_full(
+        &fixture,
+        Some(CLIENT_INNER),
+        Some("2001:db8::2".parse().unwrap()),
+        1000,
+    )
+    .await;
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    conn.write_packet(b"v4-degraded", &target).await.expect("write");
+    let mut buf = [0u8; 64];
+    let (n, _from) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
+        .await
+        .expect("echo within deadline")
+        .expect("read");
+    assert_eq!(&buf[..n], b"v4-degraded");
+    tx.send(MasqueMsg::Shutdown).await.ok();
+    fixture.server.abort();
+}
+
+/// The frozen budget drives the per-family UDP payload ceilings: on
+/// the narrow path the v4 ceiling is `effective - 28`, an oversize
+/// datagram fails pre-enqueue with InvalidInput, and the association
+/// stays healthy for legal datagrams behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_mtu_drives_udp_payload_cap() {
+    let fixture = start_fixture().await;
+    let (tx, _verdict) =
+        spawn_driver_full(&fixture, Some(CLIENT_INNER), None, 1000).await;
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    // effective = min(1000, budget-side) = 1000 exactly, so the v4
+    // ceiling is 1000 - 28 = 972 — one byte past it must fail.
+    let oversize = vec![0u8; 973];
+    let err = conn
+        .write_packet(&oversize, &target)
+        .await
+        .expect_err("oversize must fail before enqueue");
+    assert!(
+        matches!(err, meow_common::MeowError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "expected per-packet InvalidInput, got {err:?}"
+    );
+    // Legal datagrams still pass on the same healthy association.
+    conn.write_packet(&vec![7u8; 972], &target)
+        .await
+        .expect("legal-size write");
+    // The first echo proves the legal-size datagram transited; drain it
+    // before the small-packet assertion.
+    let mut big = [0u8; 1100];
+    let (n, _from) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut big))
+        .await
+        .expect("first echo within deadline")
+        .expect("read");
+    assert_eq!(n, 972);
+    conn.write_packet(b"still-healthy", &target)
+        .await
+        .expect("small write");
+    let mut buf = [0u8; 64];
+    let (n, _from) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
+        .await
+        .expect("echo within deadline — association survived the oversize rejection")
+        .expect("read");
+    assert_eq!(&buf[..n], b"still-healthy");
     tx.send(MasqueMsg::Shutdown).await.ok();
     fixture.server.abort();
 }

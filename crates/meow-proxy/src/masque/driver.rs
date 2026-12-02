@@ -55,6 +55,9 @@ const ACTOR_MAILBOX: usize = 64;
 /// DATAGRAM frames are not retransmitted, so ingress must always
 /// outpace everything lossless.
 const RX_BATCH: usize = 256;
+/// Spec §3 ingress bound: packets held across the device queues, the
+/// single-task equivalent of the spec's 256-deep receive channel.
+const RX_INGRESS_PACKETS: usize = 256;
 const RX_PASS_CAP: usize = 8 * RX_BATCH;
 
 /// Egress inner-packet drain bound per pass — the WG pump's ratio.
@@ -123,23 +126,41 @@ impl ExitClass {
 /// the `JoinHandle` so a still-shutting-down actor already reports its
 /// class.
 #[derive(Clone, Default)]
-pub(crate) struct ExitVerdict(Arc<AtomicU8>);
+pub(crate) struct ExitVerdict {
+    class: Arc<AtomicU8>,
+    /// §6 shrink memory: the inner-payload ceiling observed when the
+    /// path budget collapsed under the freeze — the next session for
+    /// the same endpoint/transport clamps its configured MTU to this
+    /// instead of re-blackholing. Zero means no hint.
+    shrink_hint: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 impl ExitVerdict {
     pub(crate) fn class(&self) -> ExitClass {
-        ExitClass::from_u8(self.0.load(Ordering::Acquire) & 0x7f)
+        ExitClass::from_u8(self.class.load(Ordering::Acquire) & 0x7f)
+    }
+
+    pub(crate) fn record_shrink_hint(&self, inner: usize) {
+        self.shrink_hint.store(inner, Ordering::Release);
+    }
+
+    pub(crate) fn shrink_hint(&self) -> Option<usize> {
+        match self.shrink_hint.load(Ordering::Acquire) {
+            0 => None,
+            v => Some(v),
+        }
     }
 
     /// Whether the session reached Ready before exiting — the adapter's
     /// backoff policy keys on it: a proven-then-lost session redials
     /// immediately, an establishment failure caches.
     pub(crate) fn was_ready(&self) -> bool {
-        self.0.load(Ordering::Acquire) & 0x80 != 0
+        self.class.load(Ordering::Acquire) & 0x80 != 0
     }
 
     fn mark(&self, class: ExitClass, was_ready: bool) {
         let ready_bit = if was_ready { 0x80 } else { 0 };
-        self.0.store(class as u8 | ready_bit, Ordering::Release);
+        self.class.store(class as u8 | ready_bit, Ordering::Release);
     }
 }
 
@@ -248,6 +269,53 @@ enum Stage {
     Ready,
 }
 
+/// RFC 9000 varint length for a value — the freeze subtracts the exact
+/// framing overhead of this connection's quarter-stream id.
+pub(crate) fn varint_len(value: u64) -> usize {
+    match value {
+        0..=63 => 1,
+        64..=16383 => 2,
+        16384..=1_073_741_823 => 4,
+        _ => 8,
+    }
+}
+
+/// The §6 freeze: inner MTU and viable families fixed at Ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FreezeOutcome {
+    pub(crate) effective_mtu: usize,
+    pub(crate) v4: bool,
+    pub(crate) v6: bool,
+}
+
+/// `effective_mtu = min(configured, budget - varint(qsid) - varint(0))`
+/// with checked subtraction; v4 viable at 576, v6 at 1280. Error when
+/// no configured family is viable — the dual-stack degradation is a
+/// successful outcome with `v6` false, never an error.
+pub(crate) fn compute_freeze(
+    configured_mtu: usize,
+    budget: Option<usize>,
+    qsid: u64,
+    want_v4: bool,
+    want_v6: bool,
+) -> std::result::Result<FreezeOutcome, ()> {
+    let Some(budget) = budget else { return Err(()) };
+    let Some(inner) = budget.checked_sub(varint_len(qsid) + varint_len(0)) else {
+        return Err(());
+    };
+    let effective_mtu = configured_mtu.min(inner);
+    let v4 = want_v4 && effective_mtu >= 576;
+    let v6 = want_v6 && effective_mtu >= 1280;
+    if !v4 && !v6 {
+        return Err(());
+    }
+    Ok(FreezeOutcome {
+        effective_mtu,
+        v4,
+        v6,
+    })
+}
+
 /// The wire half: everything QUIC/H3/DATAGRAM — the transport-agnostic
 /// socket table never sees it, and it never touches the table except
 /// through the `device` ingress the pass lends in (the WG pump's
@@ -288,6 +356,14 @@ struct MasqueWire {
     /// The §6 freeze, measured at Ready — `None` while the session is
     /// still establishing, so pre-freeze ingress skips the ceiling.
     frozen_mtu: Option<usize>,
+    /// The config-side inner MTU the freeze mins against the path.
+    configured_mtu: usize,
+    /// When the stage entered Advertising — the one-second IPv6 window
+    /// runs from here, bounded externally by the session deadline.
+    advertising_since: Option<StdInstant>,
+    /// The outcome the driver applies to the netstack once — set at the
+    /// Ready transition, consumed by the same pass.
+    pending_freeze: Option<FreezeOutcome>,
     dg_tx_queue_full: u64,
     /// The session's inner addresses, for the inbound destination
     /// check before packets enter the shared Device.
@@ -403,6 +479,11 @@ impl MasqueWire {
                 Ok((stream, packet)) if Some(stream) == self.connect_stream => {
                     if packet.is_empty() {
                         self.dg_malformed += 1;
+                        continue;
+                    }
+                    // Spec §4: no inner receive before Ready — nothing
+                    // may stage inbound traffic past authentication.
+                    if self.stage != Stage::Ready {
                         continue;
                     }
                     // Structural validation and the session-address
@@ -665,6 +746,7 @@ impl MasqueWire {
                         self.name
                     );
                     self.stage = Stage::Advertising;
+                    self.advertising_since = Some(StdInstant::now());
                 }
                 Ok((stream_id, h3::Event::Data)) => {
                     if Some(stream_id) != self.connect_stream {
@@ -774,10 +856,51 @@ impl MasqueWire {
                 }
             }
             if self.route_offset == self.route.len() {
-                self.stage = Stage::Ready;
-                if self.ready_since.is_none() {
-                    self.ready_since = Some(StdInstant::now());
-                    debug!("masque {}: session Ready", self.name);
+                let qsid = self.connect_stream.expect("advertising implies stream") / 4;
+                let want_v4 = self.inner_addrs[0].is_some();
+                let want_v6 = self.inner_addrs[1].is_some();
+                let outcome = compute_freeze(
+                    self.configured_mtu,
+                    self.conn.dgram_max_writable_len(),
+                    qsid,
+                    want_v4,
+                    want_v6,
+                );
+                let v6_viable = outcome.as_ref().ok().is_some_and(|o| o.v6);
+                // Spec §6: with IPv6 configured, keep driving probes,
+                // ACKs and timers inside Advertising for up to one
+                // second — PMTUD growth past the 1280 floor publishes
+                // immediately; the window ending judges by the current
+                // capability. The session deadline bounds the wait.
+                let window_open = want_v6
+                    && !v6_viable
+                    && self
+                        .advertising_since
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+                if !window_open {
+                    match outcome {
+                        Ok(freeze) => {
+                            self.pending_freeze = Some(freeze);
+                            self.stage = Stage::Ready;
+                            if self.ready_since.is_none() {
+                                self.ready_since = Some(StdInstant::now());
+                                debug!(
+                                    "masque {}: session Ready (inner mtu {}, v4 {}, v6 {})",
+                                    self.name,
+                                    freeze.effective_mtu,
+                                    freeze.v4,
+                                    freeze.v6
+                                );
+                            }
+                        }
+                        Err(()) => {
+                            warn!(
+                                "masque {}: path budget supports no configured family",
+                                self.name
+                            );
+                            return Some(ExitClass::Incompatible);
+                        }
+                    }
                 }
             }
         }
@@ -836,6 +959,15 @@ pub(crate) struct MasqueDriver {
     /// single-counter total the WG pump accumulates.
     last_service_bytes: usize,
     last_service_passes: usize,
+    /// Admissions held before Ready — the spec §4 session boundary.
+    /// Bounded like the mailbox; overflow is a local resource error,
+    /// never an unbounded wait. Replayed in order at the freeze.
+    pending_admissions: VecDeque<MasqueMsg>,
+    /// Configured inner addresses and TCP buffer sizing, retained for
+    /// the freeze-time netstack construction.
+    input_src_v4: Option<Ipv4Addr>,
+    input_src_v6: Option<Ipv6Addr>,
+    tcp_socket_buf: usize,
 }
 
 impl MasqueDriver {
@@ -937,6 +1069,9 @@ impl MasqueDriver {
                 dg_oversize_tx: 0,
                 dg_oversize_rx: 0,
                 frozen_mtu: None,
+                configured_mtu: inner_mtu,
+                advertising_since: None,
+                pending_freeze: None,
                 dg_tx_queue_full: 0,
                 inner_addrs: [input.src_v4.map(IpAddr::V4), input.src_v6.map(IpAddr::V6)],
                 tx_front_processed: false,
@@ -952,7 +1087,83 @@ impl MasqueDriver {
             handshake_timeout: input.handshake_timeout,
             last_service_bytes: 0,
             last_service_passes: 0,
+            pending_admissions: VecDeque::new(),
+            input_src_v4: input.src_v4,
+            input_src_v6: input.src_v6,
+            tcp_socket_buf: input.tcp_socket_buf,
         })
+    }
+
+    /// Apply the §6 freeze once: rebuild the netstack with the frozen
+    /// MTU, the viable families and the per-family UDP payload ceilings,
+    /// drop the non-viable family from inbound validation, then replay
+    /// the held admissions in order. Nothing inner exists before this
+    /// point — admissions were held, pre-Ready datagrams dropped — so
+    /// the rebuild loses no state.
+    fn apply_freeze(&mut self) {
+        let Some(freeze) = self.wire.pending_freeze.take() else {
+            return;
+        };
+        if !freeze.v6 {
+            if self.wire.inner_addrs[1].is_some() {
+                debug!(
+                    "masque {}: path budget below the IPv6 floor — publishing v4-only Ready",
+                    self.wire.name
+                );
+            }
+            self.wire.inner_addrs[1] = None;
+        }
+        if !freeze.v4 {
+            self.wire.inner_addrs[0] = None;
+        }
+        self.wire.frozen_mtu = Some(freeze.effective_mtu);
+        self.wire.dgram_scratch = vec![0u8; freeze.effective_mtu + 16];
+
+        let src_v4 = if freeze.v4 {
+            // inner_addrs still carries the configured addresses — the
+            // freeze only ever clears them.
+            self.input_src_v4
+        } else {
+            None
+        };
+        let src_v6 = if freeze.v6 { self.input_src_v6 } else { None };
+        let mut device = ChannelDevice::new_capped(
+            freeze.effective_mtu,
+            RX_INGRESS_PACKETS,
+            RX_INGRESS_PACKETS * freeze.effective_mtu,
+        );
+        let mut iface_config = IfaceConfig::new(HardwareAddress::Ip);
+        iface_config.random_seed = rand::random();
+        let mut iface = Interface::new(iface_config, &mut device, SmolInstant::now());
+        iface.update_ip_addrs(|addrs| {
+            if let Some(ip) = src_v4 {
+                let _ = addrs.push(IpCidr::new(ip.into(), 32));
+            }
+            if let Some(ip) = src_v6 {
+                let _ = addrs.push(IpCidr::new(ip.into(), 128));
+            }
+        });
+        self.stack = OutboundStack::new(
+            iface,
+            OutboundConfig {
+                label: "masque",
+                name: self.wire.name.clone(),
+                tcp_socket_buf: self.tcp_socket_buf,
+                inner_mtu: freeze.effective_mtu,
+                src_v4: src_v4.map(Into::into),
+                src_v6: src_v6.map(Into::into),
+                max_tcp: Some(128),
+                max_udp: Some(256),
+                udp_max_payload_v4: Some(freeze.effective_mtu - 28),
+                udp_max_payload_v6: freeze.v6.then_some(freeze.effective_mtu - 48),
+            },
+        );
+        self.device = device;
+        self.wake = self.stack.wake();
+
+        while let Some(msg) = self.pending_admissions.pop_front() {
+            self.handle_msg(msg);
+        }
     }
 
     fn service_sockets(&mut self) {
@@ -1030,6 +1241,31 @@ impl MasqueDriver {
     }
 
     fn handle_msg(&mut self, msg: MasqueMsg) {
+        // Spec §4: no socket admission before Ready. Commands are held
+        // in order and replayed at the freeze; the cap is the local
+        // resource contract — overflow fails fast, never queues without
+        // bound.
+        if self.wire.stage != Stage::Ready {
+            match msg {
+                MasqueMsg::DialTcp { reply, .. } if self.pending_admissions.len() >= 64 => {
+                    let _ = reply.send(Err(meow_common::MeowError::Io(meow_common::local_resource_limit(
+                        "pending admission capacity exhausted",
+                    ))));
+                    return;
+                }
+                MasqueMsg::UdpBind { reply, .. } if self.pending_admissions.len() >= 64 => {
+                    let _ = reply.send(Err(meow_common::MeowError::Io(meow_common::local_resource_limit(
+                        "pending admission capacity exhausted",
+                    ))));
+                    return;
+                }
+                MasqueMsg::DialTcp { .. } | MasqueMsg::UdpBind { .. } => {
+                    self.pending_admissions.push_back(msg);
+                    return;
+                }
+                MasqueMsg::Shutdown => return,
+            }
+        }
         match msg {
             MasqueMsg::DialTcp {
                 remote,
@@ -1120,6 +1356,32 @@ impl MasqueDriver {
             if let Some(class) = self.wire.pump_h3() {
                 exit = class;
                 break 'outer;
+            }
+            self.apply_freeze();
+
+            // §6 runtime shrink: a path budget collapsing below the
+            // frozen value ends the session — the hint travels with the
+            // verdict so the next dial clamps instead of rediscovering
+            // the ceiling one blackholed packet at a time.
+            if let Some(frozen) = self.wire.frozen_mtu {
+                if self.wire.stage == Stage::Ready {
+                    let qsid = self.wire.connect_stream.unwrap_or(0) / 4;
+                    if let Some(budget) = self.wire.conn.dgram_max_writable_len() {
+                        let shrink = budget
+                            .checked_sub(varint_len(qsid) + varint_len(0))
+                            .is_none_or(|inner| inner < frozen);
+                        if shrink {
+                            let inner = budget.saturating_sub(varint_len(qsid) + varint_len(0));
+                            self.verdict.record_shrink_hint(inner);
+                            debug!(
+                                "masque {}: path budget shrank below the frozen MTU",
+                                self.wire.name
+                            );
+                            exit = ExitClass::Network;
+                            break 'outer;
+                        }
+                    }
+                }
             }
 
             self.service_pass().await;
@@ -1284,6 +1546,49 @@ mod settings_gate_tests {
     fn rejects_missing_transport_datagram() {
         let err = evaluate_peer_settings(&[(FINAL, 1)], true, None).unwrap_err();
         assert_eq!(err, SettingsRejection::NoTransportDatagram);
+    }
+
+    /// §6 freeze arithmetic: `min(configured, budget - varint(qsid) -
+    /// varint(0))` with underflow rejection.
+    #[test]
+    fn freeze_arithmetic_min_and_underflow() {
+        // Ample budget — configured mtu wins.
+        let out = compute_freeze(1280, Some(1452), 0, true, false).unwrap();
+        assert_eq!(out.effective_mtu, 1280);
+        // Narrow budget — path wins: 1000 - 1 (qsid 0) - 1 (context) = 998.
+        let out = compute_freeze(1280, Some(1000), 0, true, false).unwrap();
+        assert_eq!(out.effective_mtu, 998);
+        // qsid large enough for a two-byte varint (>= 64): 1000 - 2 - 1.
+        let out = compute_freeze(1280, Some(1000), 256, true, false).unwrap();
+        assert_eq!(out.effective_mtu, 997);
+        // Underflow — the budget cannot even frame.
+        assert!(compute_freeze(1280, Some(1), 0, true, false).is_err());
+        // No transport budget at all.
+        assert!(compute_freeze(1280, None, 0, true, false).is_err());
+    }
+
+    /// §6 family viability: v4 needs 576, v6 needs 1280 — a dual node
+    /// degrades to v4-only, a single-family node below its floor fails.
+    #[test]
+    fn freeze_family_matrix() {
+        // Dual stack, ample: both.
+        let out = compute_freeze(1280, Some(1452), 0, true, true).unwrap();
+        assert!(out.v4 && out.v6);
+        // Dual stack, narrow (effective 998): v4-only.
+        let out = compute_freeze(1280, Some(1000), 0, true, true).unwrap();
+        assert!(out.v4 && !out.v6);
+        // v6-only, narrow: failure.
+        assert!(compute_freeze(1280, Some(1000), 0, false, true).is_err());
+        // v6-only, exactly 1280 effective: viable.
+        let out = compute_freeze(1280, Some(1282), 0, false, true).unwrap();
+        assert!(!out.v4 && out.v6);
+        // v6-only, one byte under: failure.
+        assert!(compute_freeze(1280, Some(1281), 0, false, true).is_err());
+        // v4-only, exactly 576 effective: viable.
+        let out = compute_freeze(576, Some(578), 0, true, false).unwrap();
+        assert!(out.v4);
+        // v4-only below 576: failure.
+        assert!(compute_freeze(1280, Some(577), 0, true, false).is_err());
     }
 
     /// The path budget must leave positive inner payload after the
