@@ -29,6 +29,8 @@ use tokio::sync::mpsc::{self, error::SendError, OwnedPermit};
 mod endpoint;
 pub use endpoint::{BatchEndpoint, BridgedEndpoint, Endpoint, ProxyEndpoint};
 
+pub mod outbound;
+
 /// actor→conn stream events per TCP flow (≈64 × 64 KiB = 4 MiB of read
 /// backpressure per flow — covers the 4 MiB smoltcp socket window so the
 /// relay read side, not the channel, is the stall point; the two layers

@@ -1,0 +1,1215 @@
+//! Transport-agnostic outbound smoltcp socket table: the per-socket TCP/UDP
+//! state machines, ephemeral port pool, dial/bind entry points, in-pass
+//! socket service and the ITEM C1 accounting the WireGuard pump built up.
+//!
+//! The module owns the `Interface`/`SocketSet`/socket tables; the caller
+//! (a transport actor — WG pump, MASQUE netstack) owns the [`ChannelDevice`]
+//! and the pass scheduling, and lends both the device and a statically
+//! dispatched heartbeat closure into the long synchronous scans so its
+//! wire-side ingress stays serviced at a bounded interval. Nothing here
+//! knows what encrypts or carries the inner IP packets.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant as StdInstant};
+
+use bytes::{Buf, Bytes};
+use meow_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
+use smoltcp::iface::{Interface, SocketHandle, SocketSet};
+use smoltcp::socket::{tcp, udp};
+use smoltcp::time::Instant as SmolInstant;
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
+use tokio::sync::{mpsc, oneshot};
+use tracing::debug;
+
+use crate::{
+    note_count, note_drop, udp_dst_port, ChannelDevice, DropStats, StreamEvent, TcpIo, WgStream,
+    TCP_READ_QUEUE, TCP_WRITE_QUEUE,
+};
+
+/// UDP conn-channel depths — the WG-measured values every transport
+/// shares unless its spec says otherwise.
+pub const UDP_READ_QUEUE: usize = 256;
+pub const UDP_WRITE_QUEUE: usize = 128;
+
+/// Per-socket UDP packet buffer shape (256 datagrams / 256 KiB each way).
+pub const UDP_SOCKET_PACKETS: usize = 256;
+pub const UDP_SOCKET_BYTES: usize = 262144;
+
+/// Socket→conn copy granularity. Paired with [`TCP_READ_QUEUE`], a full
+/// channel must cover the largest socket buffer the stack serves, or a
+/// bulk receiver with a full channel loses window it already had.
+pub const TCP_READ_CHUNK: usize = 65536;
+
+/// Dead-conn teardown grace: both conn channel halves closed starts the
+/// clock; past it the socket is aborted regardless of close state.
+pub const TCP_ORPHAN_GRACE: Duration = Duration::from_secs(2);
+
+/// Shared ephemeral port pool — the same range every transport draws
+/// inner source ports from.
+pub const EPHEMERAL_PORT_BASE: u16 = 49152;
+pub const EPHEMERAL_PORT_SPAN: u16 = 16384;
+
+/// ITEM C1 periodic DEBUG snapshot cadence.
+pub const STATS_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
+
+pub type TcpDialReply = oneshot::Sender<Result<Box<dyn ProxyConn>>>;
+
+/// conn→pump UDP items.
+#[derive(Debug)]
+pub enum UdpIo {
+    SendTo {
+        data: Bytes,
+        addr: SocketAddr,
+    },
+    /// Conn dropped or `close()`d: remove the socket.
+    Close,
+}
+
+/// A TCP flow still waiting on `Established` — or on the session to come
+/// up so the SYN can leave at all.
+pub struct PendingTcp {
+    pub reply: TcpDialReply,
+    pub read_rx: mpsc::Receiver<StreamEvent>,
+    pub write_tx: mpsc::Sender<TcpIo>,
+    pub display: String,
+    pub created: StdInstant,
+}
+
+pub struct TcpState {
+    pub pending: Option<PendingTcp>,
+    /// The ephemeral port `dial_tcp` bound this socket to. Kept in state
+    /// because smoltcp clears a socket's `tuple` when its terminal RST is
+    /// processed (peer RST in, or our own abort's RST out): past that
+    /// point `local_endpoint()` is `None` — exactly when dead-socket
+    /// cleanup needs the port back — and reading it there would leak the
+    /// port for good.
+    pub local_port: u16,
+    pub read_tx: mpsc::Sender<StreamEvent>,
+    pub write_rx: mpsc::Receiver<TcpIo>,
+    /// Ordered conn→socket items not yet accepted by `send_slice`
+    /// (shutdown/close markers ride the same queue to stay ordered).
+    pub out: VecDeque<TcpIo>,
+    /// Socket→conn chunks the conn channel had no room for; flushed ahead
+    /// of new `recv` pulls so ordering survives.
+    pub pending_read: VecDeque<StreamEvent>,
+    pub eof_sent: bool,
+    /// A `Shutdown` was already consumed: the FIN is flowing, so a later
+    /// conn-drop must not downgrade the close to `abort()` and RST the
+    /// peer mid-drain.
+    pub graceful_close: bool,
+    /// Armed when both conn channel halves report the flow task gone;
+    /// the [`TCP_ORPHAN_GRACE`] deadline after which the socket is
+    /// aborted regardless of `graceful_close` — the bound that keeps a
+    /// peer that never closes back from pinning the socket forever.
+    pub dead_since: Option<StdInstant>,
+    /// ITEM C1 stall detector: `send_queue()` at the last snapshot and
+    /// when it last moved. smoltcp 0.13 exposes no retransmit/RTO
+    /// counter, so an unmoved nonzero `send_queue` across snapshot
+    /// intervals is the observable 1 s min-RTO signature.
+    pub snap_txq: usize,
+    pub snap_txq_at: StdInstant,
+}
+
+pub struct UdpState {
+    pub read_tx: mpsc::Sender<(Bytes, SocketAddr)>,
+    pub write_rx: mpsc::Receiver<UdpIo>,
+    /// Datagrams stalled on `SendError::BufferFull`; UDP items are atomic,
+    /// so each entry is a whole datagram.
+    pub out: VecDeque<(Bytes, SocketAddr)>,
+    pub local: SocketAddr,
+    /// ITEM C1 offered-vs-dequeued bookkeeping — smoltcp's
+    /// `udp::Socket::process` drops on a full rx buffer silently (no
+    /// error upstack), so `account_udp_drops` derives the count:
+    /// `rx_offered` (pre-poll scan) − `rx_dequeued` (drain) −
+    /// `rx_sockbuf_dropped` (confirmed) = datagrams in flight or lost.
+    pub rx_offered: u64,
+    pub rx_dequeued: u64,
+    /// The `rx_sockbuf_dropped` subset confirmed for this socket.
+    pub rx_sockbuf_dropped: u64,
+}
+
+/// Construction contract for one transport's outbound stack. Buffer
+/// capacities are explicit per transport: the WG pump measures direct vs
+/// chained apart, MASQUE carries its own spec-mandated sizes.
+pub struct OutboundConfig {
+    /// Diagnostic label — the transport protocol word in user-facing
+    /// errors and log lines (`wireguard`, `masque`).
+    pub label: &'static str,
+    /// Node name, for the same diagnostics.
+    pub name: String,
+    /// Per-direction TCP socket buffer bytes for every dial.
+    pub tcp_socket_buf: usize,
+    /// Inner MTU the conn-facing copies size their scratch against.
+    pub inner_mtu: usize,
+    /// Tunnel source addresses per family (smoltcp `IpAddress`).
+    pub src_v4: Option<IpAddress>,
+    pub src_v6: Option<IpAddress>,
+    /// Hard cap on simultaneously open TCP sockets, if the transport
+    /// bounds it (MASQUE does; WG relies on the port pool).
+    pub max_tcp: Option<usize>,
+    /// Hard cap on simultaneously open UDP sockets.
+    pub max_udp: Option<usize>,
+}
+
+/// The shared outbound socket table. See the module docs for the
+/// ownership split; the pass-level orchestration (when this runs
+/// relative to wire drains) stays with the transport actor.
+pub struct OutboundStack {
+    pub iface: Interface,
+    pub sockets: SocketSet<'static>,
+    pub tcp: HashMap<SocketHandle, TcpState>,
+    pub udp: HashMap<SocketHandle, UdpState>,
+    pub used_ports: HashSet<u16>,
+    pub next_port: u16,
+    pub src_v4: Option<IpAddress>,
+    pub src_v6: Option<IpAddress>,
+    wake: Arc<tokio::sync::Notify>,
+    pub udp_scratch: Vec<u8>,
+    pub stats: DropStats,
+    /// `rx_queue` head entries already attributed by
+    /// [`scan_udp_offered`](Self::scan_udp_offered) — poll may stop
+    /// mid-queue on the egress budget, and a re-scan must not
+    /// double-offer the carry-over prefix.
+    pub rx_scan_pending: usize,
+    /// When the last [`STATS_SNAPSHOT_INTERVAL`] snapshot ran.
+    pub last_stats: StdInstant,
+    label: &'static str,
+    name: String,
+    tcp_socket_buf: usize,
+    max_tcp: Option<usize>,
+    max_udp: Option<usize>,
+}
+
+impl OutboundStack {
+    /// `iface` is built by the caller because its address programming is
+    /// transport-specific (WG programs `/32`/`/128` from config, MASQUE
+    /// freezes its families at Ready); everything socket-side is ours.
+    pub fn new(iface: Interface, config: OutboundConfig) -> Self {
+        Self {
+            iface,
+            sockets: SocketSet::new(vec![]),
+            tcp: HashMap::new(),
+            udp: HashMap::new(),
+            used_ports: HashSet::new(),
+            next_port: EPHEMERAL_PORT_BASE + rand::random::<u16>() % EPHEMERAL_PORT_SPAN,
+            src_v4: config.src_v4,
+            src_v6: config.src_v6,
+            wake: Arc::new(tokio::sync::Notify::new()),
+            udp_scratch: vec![0u8; config.inner_mtu],
+            stats: DropStats::default(),
+            rx_scan_pending: 0,
+            last_stats: StdInstant::now(),
+            label: config.label,
+            name: config.name,
+            tcp_socket_buf: config.tcp_socket_buf,
+            max_tcp: config.max_tcp,
+            max_udp: config.max_udp,
+        }
+    }
+
+    /// The conn → actor work-available signal, shared by every stream
+    /// and packet conn this stack hands out. `Notify` pulse-merges:
+    /// nudges while the actor is mid-pass collapse to one stored permit.
+    pub fn wake(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    pub fn alloc_port(&mut self) -> Option<u16> {
+        for _ in 0..EPHEMERAL_PORT_SPAN {
+            let port = self.next_port;
+            // Range is [49152, 65535]: `checked_add` wraps the u16 top back
+            // to the base; the filter re-enters the range if a corrupt
+            // `next_port` ever slipped below it.
+            self.next_port = self
+                .next_port
+                .checked_add(1)
+                .filter(|p| *p >= EPHEMERAL_PORT_BASE)
+                .unwrap_or(EPHEMERAL_PORT_BASE);
+            if self.used_ports.insert(port) {
+                return Some(port);
+            }
+        }
+        None
+    }
+
+    pub fn dial_tcp(&mut self, remote: SocketAddr, display: String, reply: TcpDialReply) {
+        // A tunnel iface carries exactly one address per family, so the
+        // same-family tunnel address is the only local endpoint this
+        // dial could ever use — pin it instead of letting smoltcp's
+        // RFC 6724 source selection run: for an IPv6 *loopback*
+        // destination that selection returns `::1`, which smoltcp 0.13
+        // (#1113) then closes on the first dispatch because `::1` is not
+        // in `ip_addrs`. A family the tunnel has no address for can never
+        // carry the flow at all — fail it here, the same contract the
+        // UDP conn's `has_v4`/`has_v6` pre-check gives, rather than let
+        // a dead-end auto-selection surface a bare "refused" after the
+        // socket's first dispatch (or the full connect limit).
+        let local_addr = match remote.ip() {
+            IpAddr::V4(_) => self.src_v4,
+            IpAddr::V6(_) => self.src_v6,
+        };
+        let Some(local_addr) = local_addr else {
+            let _ = reply.send(Err(MeowError::NotSupported(format!(
+                "{} {}: no {} tunnel address configured for {remote}",
+                self.label,
+                self.name,
+                if remote.is_ipv4() { "IPv4" } else { "IPv6" },
+            ))));
+            return;
+        };
+        if self.max_tcp.is_some_and(|max| self.tcp.len() >= max) {
+            let _ = reply.send(Err(MeowError::Proxy(format!(
+                "{} {}: tcp socket capacity exhausted",
+                self.label, self.name
+            ))));
+            return;
+        }
+        let Some(port) = self.alloc_port() else {
+            let _ = reply.send(Err(MeowError::Proxy(format!(
+                "{} {}: ephemeral ports exhausted",
+                self.label, self.name
+            ))));
+            return;
+        };
+        let sock_buf = self.tcp_socket_buf;
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; sock_buf]),
+            tcp::SocketBuffer::new(vec![0; sock_buf]),
+        );
+        // TCP_NODELAY: a proxy stream wants latency over tinygram batching.
+        socket.set_nagle_enabled(false);
+        // Delayed-ACK at 1 ms (wg-perf): smoltcp's 10 ms default holds
+        // each ACK for a full pass cadence, so a request/response flow
+        // ate it twice — first segment and FIN — on every connection.
+        socket.set_ack_delay(Some(smoltcp::time::Duration::from_millis(1)));
+        let connect = socket.connect(
+            self.iface.context(),
+            IpEndpoint::from(remote),
+            IpListenEndpoint {
+                addr: Some(local_addr),
+                port,
+            },
+        );
+        if let Err(e) = connect {
+            self.used_ports.remove(&port);
+            let _ = reply.send(Err(MeowError::Proxy(format!(
+                "{} {}: tcp connect {remote}: {e}",
+                self.label, self.name
+            ))));
+            return;
+        }
+        let (read_tx, read_rx) = mpsc::channel(TCP_READ_QUEUE);
+        let (write_tx, write_rx) = mpsc::channel(TCP_WRITE_QUEUE);
+        let handle = self.sockets.add(socket);
+        self.tcp.insert(
+            handle,
+            TcpState {
+                local_port: port,
+                pending: Some(PendingTcp {
+                    reply,
+                    read_rx,
+                    write_tx,
+                    display,
+                    created: StdInstant::now(),
+                }),
+                read_tx,
+                write_rx,
+                out: VecDeque::new(),
+                pending_read: VecDeque::new(),
+                eof_sent: false,
+                graceful_close: false,
+                dead_since: None,
+                snap_txq: 0,
+                snap_txq_at: StdInstant::now(),
+            },
+        );
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "bind-time policy and reply are independent inputs"
+    )]
+    pub fn udp_bind(
+        &mut self,
+        allowed: Arc<Vec<ipnet::IpNet>>,
+        has_v4: bool,
+        has_v6: bool,
+        reply: oneshot::Sender<Result<Box<dyn ProxyPacketConn>>>,
+    ) {
+        if self.max_udp.is_some_and(|max| self.udp.len() >= max) {
+            let _ = reply.send(Err(MeowError::Proxy(format!(
+                "{} {}: udp socket capacity exhausted",
+                self.label, self.name
+            ))));
+            return;
+        }
+        let Some(port) = self.alloc_port() else {
+            let _ = reply.send(Err(MeowError::Proxy(format!(
+                "{} {}: ephemeral ports exhausted",
+                self.label, self.name
+            ))));
+            return;
+        };
+        let mut socket = udp::Socket::new(
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; UDP_SOCKET_PACKETS],
+                vec![0; UDP_SOCKET_BYTES],
+            ),
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; UDP_SOCKET_PACKETS],
+                vec![0; UDP_SOCKET_BYTES],
+            ),
+        );
+        // Wildcard bind: a flow's packets may leave on either tunnel
+        // family; per-datagram `local_address` pins the source instead.
+        if let Err(e) = socket.bind(IpListenEndpoint::from(port)) {
+            self.used_ports.remove(&port);
+            let _ = reply.send(Err(MeowError::Proxy(format!(
+                "{} {}: udp bind :{port}: {e}",
+                self.label, self.name
+            ))));
+            return;
+        }
+        let (read_tx, read_rx) = mpsc::channel(UDP_READ_QUEUE);
+        let (write_tx, write_rx) = mpsc::channel(UDP_WRITE_QUEUE);
+        let handle = self.sockets.add(socket);
+        let local = SocketAddr::new(
+            self.src_v4
+                .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), IpAddr::from),
+            port,
+        );
+        self.udp.insert(
+            handle,
+            UdpState {
+                read_tx,
+                write_rx,
+                out: VecDeque::new(),
+                local,
+                rx_offered: 0,
+                rx_dequeued: 0,
+                rx_sockbuf_dropped: 0,
+            },
+        );
+        let conn = UdpPacketConn {
+            label: self.label,
+            local,
+            rx: tokio::sync::Mutex::new(read_rx),
+            tx: write_tx,
+            wake: Arc::clone(&self.wake),
+            closed: AtomicBool::new(false),
+            allowed,
+            has_v4,
+            has_v6,
+        };
+        let _ = reply.send(Ok(Box::new(conn) as Box<dyn ProxyPacketConn>));
+    }
+
+    /// Conn dead → drain the socket's rx to /dev/null instead of leaving
+    /// it full. An undrained rx keeps the advertised window pinned at 0:
+    /// the peer's smoltcp then holds `remote_win_len == 0`, its tx buffer
+    /// never flushes, the queued `TcpIo::Close` sits behind undrainable
+    /// `Data`, and both ends zombify (measured: `CloseWait`/`FinWait2`
+    /// pairs accumulating one per killed download, each pinning ~2 MiB).
+    /// With the buffer emptied the next ACK advertises a live window, the
+    /// peer flushes its backlog, its queued abort runs, and both sockets
+    /// reach `Closed` — a memmove-free drain since `recv` only consumes.
+    pub fn discard_socket_rx(st: &mut TcpState, socket: &mut tcp::Socket<'_>) {
+        st.pending_read.clear();
+        while socket.can_recv() {
+            if socket.recv(|data| (data.len(), ())).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Per-socket service pass: conn→socket writes, socket→conn reads, and
+    /// lifecycle (connect completion, EOF, teardown).
+    ///
+    /// `connect_limit` is the caller's current pending-dial deadline —
+    /// the WG pump derives it from session state at the same snapshot
+    /// points it always did. `service_bytes` is the transport's shared
+    /// pass-yield payload counter. `heartbeat` re-services the caller's
+    /// wire ingress between sockets; it receives the device because the
+    /// wire drain is what feeds `rx_queue`, while the socket scan itself
+    /// never touches the device.
+    pub fn service_sockets(
+        &mut self,
+        device: &mut ChannelDevice,
+        connect_limit: Duration,
+        service_bytes: &mut usize,
+        heartbeat: &mut impl FnMut(&mut ChannelDevice),
+    ) {
+        let wake = Arc::clone(&self.wake);
+        let src_v4 = self.src_v4;
+        let src_v6 = self.src_v6;
+        let mut dead_tcp: Vec<SocketHandle> = Vec::new();
+        let mut dead_udp: Vec<SocketHandle> = Vec::new();
+
+        // Collected-handle iteration (D3): `heartbeat` needs `&mut`
+        // access between sockets, which a live `&mut self.tcp` borrow
+        // forbids. Every socket is still serviced each pass — the
+        // heartbeat only interleaves wire-RX drains, never skips work.
+        let tcp_order: Vec<SocketHandle> = self.tcp.keys().copied().collect();
+        for handle in tcp_order {
+            heartbeat(device);
+            let Some(st) = self.tcp.get_mut(&handle) else {
+                continue;
+            };
+            let socket = self.sockets.get_mut::<tcp::Socket>(handle);
+
+            // ── pending dial resolution ────────────────────────────
+            if let Some(p) = st.pending.as_ref() {
+                let state = socket.state();
+                let failed = match state {
+                    tcp::State::Established => false,
+                    tcp::State::Closed => true,
+                    _ => p.created.elapsed() >= connect_limit,
+                };
+                if failed {
+                    let reason = if state == tcp::State::Closed {
+                        "connection refused/reset"
+                    } else {
+                        "timed out"
+                    };
+                    let p = st.pending.take().expect("pending checked is_some above");
+                    let _ = p.reply.send(Err(MeowError::Proxy(format!(
+                        "{} {}: connect {reason}",
+                        self.label, self.name
+                    ))));
+                    socket.abort();
+                    dead_tcp.push(handle);
+                    continue;
+                }
+                if state == tcp::State::Established {
+                    debug!("{} {}: TCP {handle:?} established", self.label, self.name);
+                    let p = st.pending.take().expect("pending checked is_some above");
+                    let stream = WgStream {
+                        remote: p.display,
+                        rx: p.read_rx,
+                        tx: p.write_tx,
+                        wake: Arc::clone(&wake),
+                        pending_read: None,
+                        pending_write: None,
+                        write_reserve: None,
+                        write_permit: None,
+                        read_eof: false,
+                        write_done: false,
+                    };
+                    let _ = p.reply.send(Ok(Box::new(stream) as Box<dyn ProxyConn>));
+                }
+            }
+
+            // ── conn→pump drain (channel disconnect = conn dropped),
+            // gated on `out` headroom: once the backlog reaches
+            // TCP_WRITE_QUEUE the channel itself must be the stall
+            // point — draining it regardless moved the bound into an
+            // unbounded VecDeque, letting a stalled socket
+            // (`can_send()` = false on a full tx window) grow `out`
+            // forever while the writer never saw `Full`.
+            while st.out.len() < TCP_WRITE_QUEUE {
+                match st.write_rx.try_recv() {
+                    Ok(io) => st.out.push_back(io),
+                    Err(_) => break,
+                }
+            }
+            // `is_closed` + `is_empty`, not the drain's `Disconnected`:
+            // a conn that dropped while `out` sat at the cap never
+            // surfaces `Disconnected` to a capped drain — and the
+            // emptiness check keeps `Close` ordered behind whatever
+            // the channel already held. The back-of-queue dedup stops
+            // a still-closed channel pushing one `Close` per pass.
+            let conn_gone = st.write_rx.is_closed() && st.write_rx.is_empty();
+            if conn_gone
+                && !st.graceful_close
+                && !matches!(st.out.back(), Some(TcpIo::Close | TcpIo::Shutdown))
+            {
+                debug!(
+                    "{} {}: TCP {handle:?} conn_gone → Close",
+                    self.label, self.name
+                );
+                st.out.push_back(TcpIo::Close);
+            }
+
+            // ── ordered writes into the smoltcp socket ─────────────
+            while let Some(front) = st.out.front_mut() {
+                match front {
+                    TcpIo::Data(b) => {
+                        if !socket.can_send() {
+                            // ITEM C1: send-side stall — tx buffer full
+                            // or remote window 0; the signature a
+                            // retransmit/RTO stall pins.
+                            note_count(
+                                &mut self.stats.tcp_tx_stall,
+                                1,
+                                format_args!(
+                                    "{} {}: TCP {handle:?} send stalled \
+                                     (txq={}/{})",
+                                    self.label,
+                                    self.name,
+                                    socket.send_queue(),
+                                    socket.send_capacity()
+                                ),
+                            );
+                            break;
+                        }
+                        match socket.send_slice(b) {
+                            Ok(0) | Err(_) => {
+                                debug!(
+                                    "{} {}: TCP {handle:?} send_slice failed (state {:?})",
+                                    self.label,
+                                    self.name,
+                                    socket.state()
+                                );
+                                break;
+                            }
+                            Ok(n) => {
+                                *service_bytes += n;
+                                b.advance(n);
+                                if b.is_empty() {
+                                    st.out.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    TcpIo::Shutdown => {
+                        socket.close();
+                        st.graceful_close = true;
+                        st.out.pop_front();
+                    }
+                    TcpIo::Close => {
+                        // A `Close` queued behind an un-consumed
+                        // `Shutdown` reaches the front only after the FIN
+                        // went out — aborting here would downgrade that
+                        // graceful close to an RST and drop tail bytes.
+                        if !st.graceful_close {
+                            socket.abort();
+                        }
+                        st.out.pop_front();
+                    }
+                }
+            }
+            // ── socket→conn reads ──────────────────────────────────
+            while let Some(ev) = st.pending_read.pop_front() {
+                match st.read_tx.try_send(ev) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(ev)) => {
+                        st.pending_read.push_front(ev);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        Self::discard_socket_rx(st, socket);
+                        break;
+                    }
+                }
+            }
+            while socket.can_recv() && st.pending_read.is_empty() {
+                let chunk = socket.recv(|data| {
+                    let n = data.len().min(TCP_READ_CHUNK);
+                    // STRUCTURAL COPY (perf-7 memcpy #6): smoltcp's `recv`
+                    // closure yields a `&[u8]` view of the socket's ring
+                    // buffer; its lifetime is bound to the SocketSet
+                    // borrow, so the bytes cannot be moved, taken, or
+                    // handed to the conn channel — only copied out.
+                    // Elimination needs a smoltcp owned-buffer take API
+                    // (e.g. `recv_owned(&mut self) -> Bytes`), which
+                    // smoltcp 0.13.1 does not provide. Do NOT replace with
+                    // an unsafe pointer cast: smoltcp's buffer management
+                    // assumes the closure never retains the slice.
+                    (n, StreamEvent::Data(Bytes::copy_from_slice(&data[..n])))
+                });
+                match chunk {
+                    Ok(ev) => {
+                        // Count the payload toward the service-yield budget
+                        // whether or not the conn channel takes it — the
+                        // smoltcp→conn copy already happened.
+                        if let StreamEvent::Data(b) = &ev {
+                            *service_bytes += b.len();
+                        }
+                        match st.read_tx.try_send(ev) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(ev)) => {
+                                st.pending_read.push_back(ev);
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                Self::discard_socket_rx(st, socket);
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            // ── EOF + teardown ─────────────────────────────────────
+            // `pending.is_none()` guards pre-Established states: in
+            // SynSent `may_recv` is already false, so an unchecked EOF
+            // here would queue `Closed` before the conn even exists.
+            if !st.eof_sent && st.pending.is_none() && !socket.can_recv() && !socket.may_recv() {
+                debug!(
+                    "{} {}: TCP {handle:?} eof (state {:?})",
+                    self.label,
+                    self.name,
+                    socket.state()
+                );
+                match st.read_tx.try_send(StreamEvent::Closed) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => st.eof_sent = true,
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                }
+            }
+            // Orphan bound: both channel halves closed means the flow
+            // task released the stream entirely — the socket's output
+            // has no consumer and its input is discard-drained. Unlike
+            // `conn_gone` the arm needs no `write_rx.is_empty()`: a
+            // jammed closed channel is equally dead, and the grace
+            // abort covers it. Give a graceful close the grace to
+            // finish, then abort whatever is still open: without it a
+            // FinWait socket under a peer that keeps streaming lives
+            // until session teardown.
+            if st.write_rx.is_closed() && st.read_tx.is_closed() {
+                match st.dead_since {
+                    None => st.dead_since = Some(StdInstant::now()),
+                    Some(t) if t.elapsed() >= TCP_ORPHAN_GRACE => {
+                        debug!(
+                            "{} {}: TCP {handle:?} conn dead past grace (state {:?}) → abort",
+                            self.label,
+                            self.name,
+                            socket.state()
+                        );
+                        socket.abort();
+                    }
+                    _ => {}
+                }
+            }
+            if !socket.is_open() {
+                debug!(
+                    "{} {}: TCP {handle:?} dead (state {:?})",
+                    self.label,
+                    self.name,
+                    socket.state()
+                );
+                dead_tcp.push(handle);
+            }
+        }
+
+        // Same collected-handle shape as the TCP loop above — `heartbeat`
+        // needs `&mut` access between sockets.
+        let udp_order: Vec<SocketHandle> = self.udp.keys().copied().collect();
+        for handle in udp_order {
+            heartbeat(device);
+            let Some(st) = self.udp.get_mut(&handle) else {
+                continue;
+            };
+            let socket = self.sockets.get_mut::<udp::Socket>(handle);
+            let mut conn_gone = false;
+            // Same gate as the TCP drain above: once the backlog reaches
+            // UDP_WRITE_QUEUE the channel itself must be the stall point,
+            // or a socket wedged on `BufferFull` grows `out` without
+            // bound while the conn never sees backpressure.
+            while st.out.len() < UDP_WRITE_QUEUE {
+                match st.write_rx.try_recv() {
+                    Ok(UdpIo::SendTo { data, addr }) => st.out.push_back((data, addr)),
+                    Ok(UdpIo::Close) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                        conn_gone = true;
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+            // ITEM C1: outer→inner no-socket-space — queued datagrams
+            // facing a full smoltcp tx buffer is the enqueue-side
+            // saturation the hypothesis hunts (backpressure, not loss:
+            // `out` holds the datagram for the next pass).
+            if !st.out.is_empty() && !socket.can_send() {
+                self.stats.tx_buf_full += 1;
+                note_drop(
+                    &self.stats.dropped_tx,
+                    1,
+                    format_args!(
+                        "{} {}: UDP {handle:?} tx socket buffer full \
+                         ({}B/{}B queued)",
+                        self.label,
+                        self.name,
+                        socket.send_queue(),
+                        socket.payload_send_capacity()
+                    ),
+                );
+            }
+            while socket.can_send() {
+                let Some((data, addr)) = st.out.front() else {
+                    break;
+                };
+                let local_address = match addr.ip() {
+                    IpAddr::V4(_) => src_v4,
+                    IpAddr::V6(_) => src_v6,
+                };
+                let meta = udp::UdpMetadata {
+                    endpoint: (*addr).into(),
+                    local_address,
+                    meta: Default::default(),
+                };
+                match socket.send_slice(data, meta) {
+                    Ok(()) => {
+                        *service_bytes += data.len();
+                        st.out.pop_front();
+                    }
+                    Err(udp::SendError::BufferFull) => {
+                        // `can_send` already gates this — the arm stays
+                        // as the belt-and-suspenders count if a race
+                        // ever fires it.
+                        self.stats.tx_buf_full += 1;
+                        note_drop(
+                            &self.stats.dropped_tx,
+                            1,
+                            format_args!(
+                                "{} {}: UDP {handle:?} send_slice BufferFull",
+                                self.label, self.name
+                            ),
+                        );
+                        break;
+                    }
+                    // Unaddressable et al.: the conn's write_packet checks
+                    // make those unreachable; drop the datagram rather than
+                    // wedge the queue behind a permanently-failing one.
+                    Err(e) => {
+                        self.stats.tx_err_dropped += 1;
+                        note_drop(
+                            &self.stats.dropped_tx,
+                            1,
+                            format_args!(
+                                "{} {}: UDP {handle:?} send_slice error \
+                                 {e} — datagram dropped",
+                                self.label, self.name
+                            ),
+                        );
+                        *service_bytes += data.len();
+                        st.out.pop_front();
+                    }
+                }
+            }
+            // ITEM C1: post-poll rx occupancy — a buffer within one
+            // datagram of capacity means smoltcp's `process` dropped
+            // inbound datagrams this ingress (the hypothesis-B drop
+            // point); `account_udp_drops` counts them exactly.
+            let occ = socket.recv_queue();
+            self.stats.rx_occ_max = self.stats.rx_occ_max.max(occ);
+            if occ >= socket.payload_recv_capacity().saturating_sub(2048) {
+                note_count(
+                    &mut self.stats.rx_buf_full_obs,
+                    1,
+                    format_args!(
+                        "{} {}: UDP {handle:?} rx socket buffer at \
+                         capacity ({}B/{}B) — in-poll drops probable",
+                        self.label,
+                        self.name,
+                        occ,
+                        socket.payload_recv_capacity()
+                    ),
+                );
+            }
+            while socket.can_recv() {
+                match socket.recv_slice(&mut self.udp_scratch) {
+                    Ok((n, meta)) => {
+                        st.rx_dequeued += 1;
+                        *service_bytes += n;
+                        let src = SocketAddr::new(meta.endpoint.addr.into(), meta.endpoint.port);
+                        // STRUCTURAL COPY (perf-7 memcpy #6, UDP twin of
+                        // the TCP `recv` note above): `recv_slice` fills
+                        // `udp_scratch` — the datagram lands in the
+                        // scratch Vec — and the conn channel needs an
+                        // owned payload, so `copy_from_slice` is the hand
+                        // off. smoltcp 0.13.1 exposes no owned-buffer take
+                        // for UDP sockets either (`recv` yields the same
+                        // borrowed slice the TCP path shows). No unsafe
+                        // pointer casts — smoltcp owns the storage.
+                        let data = Bytes::copy_from_slice(&self.udp_scratch[..n]);
+                        // Full → drop: datagram loss is the UDP contract.
+                        match st.read_tx.try_send((data, src)) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                            // ITEM C1: the conn-channel-full arm of the
+                            // inner→outer drain — counted exactly.
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                self.stats.rx_chan_dropped += 1;
+                                note_drop(
+                                    &self.stats.dropped_rx,
+                                    1,
+                                    format_args!(
+                                        "{} {}: UDP {handle:?} conn \
+                                         channel full — datagram dropped",
+                                        self.label, self.name
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            // Same fallback as the TCP conn_gone probe above: a conn that
+            // dropped while `out` sat at the cap never surfaces
+            // `Disconnected` to the gated drain — and a socket wedged on
+            // `BufferFull` would pin the flow, its socket and its port
+            // forever.
+            conn_gone |= st.write_rx.is_closed();
+            if conn_gone {
+                dead_udp.push(handle);
+            }
+        }
+
+        for handle in dead_tcp {
+            if let Some(st) = self.tcp.remove(&handle) {
+                // The port comes from `TcpState`, not the socket: smoltcp
+                // cleared the socket's `tuple` the moment its terminal RST
+                // was processed, so `local_endpoint()` is `None` on the
+                // peer-RST path — the one place the port must not leak.
+                self.used_ports.remove(&st.local_port);
+                self.sockets.remove(handle);
+                let mut st = st;
+                if let Some(p) = st.pending.take() {
+                    let _ = p.reply.send(Err(MeowError::Proxy(format!(
+                        "{} {}: connect aborted",
+                        self.label, self.name
+                    ))));
+                }
+            }
+        }
+        for handle in dead_udp {
+            if let Some(st) = self.udp.remove(&handle) {
+                self.sockets.remove(handle);
+                self.used_ports.remove(&st.local.port());
+            }
+        }
+    }
+
+    /// The interface-poll step of a service pass. Under smoltcp 0.13 one
+    /// `poll` drains socket egress internally, so the burst's extra
+    /// iterations are the bounded-budget backstop rather than the
+    /// throughput path. The loop lives stack-side so two things still
+    /// happen between iterations: `fill_rx_queue` promotes held packets
+    /// into the bounded ingress window each poll drains, and the
+    /// caller's heartbeat keeps the wire serviced while a deep burst
+    /// runs. An ingress-only poll reports `PollResult::None`, so the
+    /// quiet exit must also check `rx_hold` — leftover holds resume
+    /// next iteration instead of waiting a pass.
+    pub fn poll_stack(
+        &mut self,
+        device: &mut ChannelDevice,
+        now: SmolInstant,
+        heartbeat: &mut impl FnMut(&mut ChannelDevice),
+    ) {
+        let mut tx_bytes = 0usize;
+        let mut tx_len_before = device.tx_queue.len();
+        for _ in 0..crate::POLL_BURST {
+            device.fill_rx_queue();
+            match self.iface.poll(now, device, &mut self.sockets) {
+                smoltcp::iface::PollResult::SocketStateChanged => {
+                    for pkt in device.tx_queue.iter().skip(tx_len_before) {
+                        tx_bytes += pkt.len();
+                    }
+                    tx_len_before = device.tx_queue.len();
+                    if tx_bytes > crate::POLL_TX_BYTES_BUDGET {
+                        break;
+                    }
+                }
+                smoltcp::iface::PollResult::None if device.rx_hold.is_empty() => {
+                    break;
+                }
+                smoltcp::iface::PollResult::None => {}
+            }
+            heartbeat(device);
+        }
+    }
+
+    /// ITEM C1 pre-poll offer scan: attribute every newly arrived UDP
+    /// datagram in `device.rx_queue` to a bound socket by destination
+    /// port — the same `dst_port` demux smoltcp's `accepts` applies
+    /// (the dst-addr check it also does is skipped: every inner packet
+    /// is addressed to this iface, and `rx_udp_unclaimed` would expose
+    /// a misattribution).
+    ///
+    /// The accounting contract the scan/poll/tally trio maintains:
+    /// `offered = dequeued + dropped + (in_flight | still_queued |
+    /// in_socket)` — every datagram offered here resolves to a conn
+    /// drain, a confirmed drop inside poll, or a live residency
+    /// `account_udp_drops` can exclude. `rx_scan_pending`'s `skip()`
+    /// is what keeps the offered count honest: poll may stop
+    /// mid-queue on the egress budget, and a re-scan must not
+    /// double-offer the carry-over prefix (poll consumes
+    /// front-to-back, so carry-over is always a prefix).
+    pub fn scan_udp_offered(&mut self, device: &ChannelDevice) {
+        self.stats.rx_queue_max = self.stats.rx_queue_max.max(device.rx_queue.len());
+        for pkt in device.rx_queue.iter().skip(self.rx_scan_pending) {
+            let Some(port) = udp_dst_port(pkt) else {
+                continue;
+            };
+            match self.udp.values_mut().find(|st| st.local.port() == port) {
+                Some(st) => st.rx_offered += 1,
+                None => {
+                    note_count(
+                        &mut self.stats.rx_udp_unclaimed,
+                        1,
+                        format_args!(
+                            "{} {}: inner UDP datagram for :{port} \
+                             has no bound socket",
+                            self.label, self.name
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// ITEM C1 post-service drop tally — the exact in-poll loss count
+    /// smoltcp's `udp::Socket::process` performs silently (its rx
+    /// `PacketBuffer::enqueue` failure returns no error upstack). Per
+    /// socket, `offered − dequeued − confirmed` is in flight or lost;
+    /// datagrams still waiting in `rx_queue` or bounded inside the
+    /// socket's rx buffer are excluded, so only real drops confirm.
+    pub fn account_udp_drops(&mut self, device: &ChannelDevice) {
+        for (handle, st) in &mut self.udp {
+            let unaccounted = st
+                .rx_offered
+                .saturating_sub(st.rx_dequeued)
+                .saturating_sub(st.rx_sockbuf_dropped);
+            if unaccounted == 0 {
+                continue;
+            }
+            let still_queued = device
+                .rx_queue
+                .iter()
+                .filter(|pkt| udp_dst_port(pkt) == Some(st.local.port()))
+                .count() as u64;
+            let socket = self.sockets.get::<udp::Socket>(*handle);
+            // An upper bound on datagrams alive inside the rx buffer:
+            // slot count, or payload bytes (each datagram ≥ 1 B).
+            // Only the excess over both queues is a confirmed drop —
+            // the bound never over-counts, so the gate under-reports
+            // rather than invents loss.
+            let in_socket = if socket.can_recv() {
+                socket.packet_recv_capacity().min(socket.recv_queue()) as u64
+            } else {
+                0
+            };
+            let confirmed = unaccounted
+                .saturating_sub(still_queued)
+                .saturating_sub(in_socket);
+            if confirmed > 0 {
+                st.rx_sockbuf_dropped += confirmed;
+                self.stats.rx_sockbuf_dropped += confirmed;
+                note_drop(
+                    &self.stats.dropped_rx,
+                    confirmed,
+                    format_args!(
+                        "{} {}: UDP {handle:?} rx socket buffer full — \
+                         {confirmed} datagram(s) dropped inside poll",
+                        self.label, self.name
+                    ),
+                );
+            }
+        }
+        // Everything left in `rx_queue` was offered already.
+        self.rx_scan_pending = device.rx_queue.len();
+    }
+
+    /// ITEM C1 periodic DEBUG snapshot. smoltcp 0.13 exposes no TCP
+    /// retransmit/RTO counter, so the RTO proxy is public state: a
+    /// nonzero `send_queue` unmoved across snapshots (`snap_txq_at`)
+    /// is the ~1 s min-RTO stall signature, next to `timeout()` and
+    /// the window/occupancy surfaces the spec asks for.
+    pub fn log_socket_stats(&mut self) {
+        if self.last_stats.elapsed() < STATS_SNAPSHOT_INTERVAL {
+            return;
+        }
+        self.last_stats = StdInstant::now();
+        debug!(
+            "{} {}: C1 gate dropped_rx={} dropped_tx={} \
+             (rx_sockbuf={} rx_chan={} rx_buf_full_obs={} rx_occ_max={}B \
+             rxq_max={} | tx_buf_full={} tx_err={}) unclaimed={} \
+             tcp_tx_stall={} outbox_dropped={}",
+            self.label,
+            self.name,
+            self.stats.dropped_rx.load(Ordering::Relaxed),
+            self.stats.dropped_tx.load(Ordering::Relaxed),
+            self.stats.rx_sockbuf_dropped,
+            self.stats.rx_chan_dropped,
+            self.stats.rx_buf_full_obs,
+            self.stats.rx_occ_max,
+            self.stats.rx_queue_max,
+            self.stats.tx_buf_full,
+            self.stats.tx_err_dropped,
+            self.stats.rx_udp_unclaimed,
+            self.stats.tcp_tx_stall,
+            self.stats.outbox_dropped,
+        );
+        for (handle, st) in &mut self.tcp {
+            let socket = self.sockets.get::<tcp::Socket>(*handle);
+            let txq = socket.send_queue();
+            if txq != st.snap_txq {
+                st.snap_txq = txq;
+                st.snap_txq_at = StdInstant::now();
+            }
+            debug!(
+                "{} {}: TCP {handle:?} {:?} peer={:?} \
+                 txq={}B/{}B rxq={}B/{}B can_send={} may_send={} \
+                 can_recv={} txq_unmoved={:?} timeout={:?} \
+                 out_items={} read_backlog={}",
+                self.label,
+                self.name,
+                socket.state(),
+                socket.remote_endpoint(),
+                txq,
+                socket.send_capacity(),
+                socket.recv_queue(),
+                socket.recv_capacity(),
+                socket.can_send(),
+                socket.may_send(),
+                socket.can_recv(),
+                (txq > 0).then(|| st.snap_txq_at.elapsed()),
+                socket.timeout(),
+                st.out.len(),
+                st.pending_read.len(),
+            );
+        }
+        for (handle, st) in &self.udp {
+            let socket = self.sockets.get::<udp::Socket>(*handle);
+            debug!(
+                "{} {}: UDP {handle:?} local={} \
+                 rxq={}B/{}B txq={}B/{}B offered={} dequeued={} \
+                 out_backlog={}",
+                self.label,
+                self.name,
+                st.local,
+                socket.recv_queue(),
+                socket.payload_recv_capacity(),
+                socket.send_queue(),
+                socket.payload_send_capacity(),
+                st.rx_offered,
+                st.rx_dequeued,
+                st.out.len(),
+            );
+        }
+        // The occupancy peaks are per-window maxima — reset so each
+        // snapshot reports this interval's worst case, not the
+        // historical one.
+        self.stats.rx_occ_max = 0;
+        self.stats.rx_queue_max = 0;
+    }
+
+    /// smoltcp's next timer deadline, for the caller's park decision.
+    pub fn poll_delay(&mut self, now: SmolInstant) -> Option<Duration> {
+        self.iface
+            .poll_delay(now, &self.sockets)
+            .map(|d| Duration::from_millis(d.total_millis()))
+    }
+
+    /// Test/diagnostic accessor for the gate counters.
+    pub fn stats(&self) -> &DropStats {
+        &self.stats
+    }
+
+    /// Mutable statistics access for the wire side's own drop
+    /// accounting (`outbox_dropped` is written by the transport's
+    /// egress path, not the socket scan).
+    pub fn stats_mut(&mut self) -> &mut DropStats {
+        &mut self.stats
+    }
+}
+
+/// `ProxyPacketConn` shim for a smoltcp UDP socket. `write_packet` enqueues
+/// a datagram for the actor after policy / family pre-checks;
+/// `read_packet` drains the actor's recv channel.
+pub struct UdpPacketConn {
+    pub label: &'static str,
+    pub local: SocketAddr,
+    pub rx: tokio::sync::Mutex<mpsc::Receiver<(Bytes, SocketAddr)>>,
+    pub tx: mpsc::Sender<UdpIo>,
+    pub wake: Arc<tokio::sync::Notify>,
+    pub closed: AtomicBool,
+    pub allowed: Arc<Vec<ipnet::IpNet>>,
+    pub has_v4: bool,
+    pub has_v6: bool,
+}
+
+#[async_trait::async_trait]
+impl ProxyPacketConn for UdpPacketConn {
+    async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        let mut rx = self.rx.lock().await;
+        match rx.recv().await {
+            Some((data, addr)) => {
+                // Nudge the actor: popping frees channel room it may have a
+                // stalled write drain waiting on.
+                self.wake.notify_one();
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                Ok((n, addr))
+            }
+            None => Err(MeowError::Proxy(format!(
+                "{} udp: session closed",
+                self.label
+            ))),
+        }
+    }
+
+    async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(MeowError::Proxy(format!(
+                "{} udp: session closed",
+                self.label
+            )));
+        }
+        let ip = addr.ip();
+        let family_ok = match ip {
+            IpAddr::V4(_) => self.has_v4,
+            IpAddr::V6(_) => self.has_v6,
+        };
+        if !family_ok {
+            return Err(MeowError::NotSupported(format!(
+                "{} udp: no {} tunnel address configured",
+                self.label,
+                if ip.is_ipv4() { "IPv4" } else { "IPv6" }
+            )));
+        }
+        if !self.allowed.iter().any(|net| net.contains(&ip)) {
+            return Err(MeowError::Proxy(format!(
+                "{} udp: {ip} outside allowed-ips",
+                self.label
+            )));
+        }
+        let len = buf.len();
+        self.tx
+            .send(UdpIo::SendTo {
+                data: Bytes::copy_from_slice(buf),
+                addr: *addr,
+            })
+            .await
+            .map_err(|_| MeowError::Proxy(format!("{} udp: session closed", self.label)))?;
+        self.wake.notify_one();
+        Ok(len)
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.local)
+    }
+
+    fn close(&self) -> Result<()> {
+        if !self.closed.swap(true, Ordering::Relaxed) {
+            let _ = self.tx.try_send(UdpIo::Close);
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for UdpPacketConn {
+    fn drop(&mut self) {
+        if !self.closed.swap(true, Ordering::Relaxed) {
+            let _ = self.tx.try_send(UdpIo::Close);
+            self.wake.notify_one();
+        }
+    }
+}
