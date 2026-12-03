@@ -389,7 +389,18 @@ async fn run_udp_session(
                         }
                     }
                     Err(e) => {
-                        let _ = packets.send(Err(hy2_error("udp recv", e))).await;
+                        // Terminal receive state must not queue behind a full
+                        // adapter queue: the bridge keeps that receiver alive
+                        // while waiting for close, so unconditional delivery
+                        // deadlocks the session's own completion edge.
+                        tokio::select! {
+                            sent = packets.send(Err(hy2_error("udp recv", e))) => {
+                                if sent.is_err() {
+                                    return;
+                                }
+                            }
+                            _ = close.wait_closed() => return,
+                        }
                         return;
                     }
                 }
@@ -763,5 +774,44 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), conn.writes_quiesced())
             .await
             .unwrap();
+    }
+
+    /// A terminal receive error is association terminal state, not another
+    /// datagram that may wait behind a full inbound queue. With the queue
+    /// still full and the receiver alive, close must release the session
+    /// task rather than deadlocking the write-quiescence barrier.
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_recv_error_close_does_not_wait_for_full_packet_queue() {
+        use crate::hysteria2::{UdpCloseState, UdpSession};
+
+        let (driver_cmd_tx, _driver_cmd_rx) = mpsc::channel(1);
+        let (_adapter_cmd_tx, adapter_cmd_rx) = mpsc::channel(1);
+        let (driver_packet_tx, driver_packet_rx) = mpsc::channel(1);
+        let close = UdpCloseState::new();
+        let session_close = close.clone();
+        let session = UdpSession::new(9, driver_cmd_tx, driver_packet_rx, close.clone());
+        let (packet_tx, packet_rx) = mpsc::channel(1);
+        packet_tx
+            .try_send(Ok((
+                Bytes::from_static(b"full"),
+                "127.0.0.1:53".parse().unwrap(),
+            )))
+            .expect("fill the adapter receive queue");
+        let task = tokio::spawn(run_udp_session(session, adapter_cmd_rx, packet_tx));
+
+        tokio::task::yield_now().await;
+        drop(driver_packet_tx);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        session_close.close();
+        // The bridge keeps the receiver alive while it waits for write
+        // quiescence. That ownership must not keep the session task stuck
+        // behind terminal-error delivery.
+        let _receiver_kept_alive_by_bridge = packet_rx;
+        tokio::time::timeout(Duration::from_millis(250), task)
+            .await
+            .expect("close must release the terminal receive-error path")
+            .expect("session task joins");
     }
 }
