@@ -828,6 +828,12 @@ fn test_config(name: &str, pin: ServerPin, server_port: u16) -> MasqueConfig {
     }
 }
 
+fn fixture_config(fixture: &Fixture, name: &str) -> MasqueConfig {
+    let mut config = test_config(name, fixture.pin(), fixture.endpoint.port());
+    config.identity = fixture.client_identity.clone();
+    config
+}
+
 fn tcp_metadata(addr: SocketAddr) -> Metadata {
     Metadata {
         network: Network::Tcp,
@@ -842,7 +848,9 @@ async fn adapter_pin_failure_caches_terminal_until_reset() {
     let fixture = start_fixture().await;
     let port = fixture.endpoint.port();
     let wrong = pin_of(&identity());
-    let adapter = MasqueAdapter::new(test_config("pin-cache", wrong, port));
+    let mut pin_config = test_config("pin-cache", wrong, port);
+    pin_config.identity = fixture.client_identity.clone();
+    let adapter = MasqueAdapter::new(pin_config);
     let target = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
 
     // The first dial drives a real connection attempt that the pin
@@ -880,8 +888,8 @@ async fn adapter_pin_failure_caches_terminal_until_reset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adapter_family_precheck_never_spawns() {
     let fixture = start_fixture().await;
-    let port = fixture.endpoint.port();
-    let adapter = MasqueAdapter::new(test_config("family-check", fixture.pin(), port));
+    let _port = fixture.endpoint.port();
+    let adapter = MasqueAdapter::new(fixture_config(&fixture, "family-check"));
 
     // v4-only tunnel config; a v6 target is a capability error before
     // any endpoint work — the server must see nothing at all.
@@ -926,8 +934,8 @@ fn inner_dns_cell() -> meow_dns::DnsOutboundCell {
     cell
 }
 
-fn dual_narrow_config(name: &str, pin: ServerPin, server_port: u16) -> MasqueConfig {
-    let mut config = test_config(name, pin, server_port);
+fn dual_narrow_config(fixture: &Fixture, name: &str) -> MasqueConfig {
+    let mut config = fixture_config(fixture, name);
     config.src_v6 = Some("2001:db8::2".parse().unwrap());
     config.mtu = 1000;
     config
@@ -939,8 +947,8 @@ fn dual_narrow_config(name: &str, pin: ServerPin, server_port: u16) -> MasqueCon
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adapter_tcp_dns_uses_effective_ready_family() {
     let fixture = start_fixture().await;
-    let port = fixture.endpoint.port();
-    let adapter = MasqueAdapter::new(dual_narrow_config("effective-dns", fixture.pin(), port))
+    let _port = fixture.endpoint.port();
+    let adapter = MasqueAdapter::new(dual_narrow_config(&fixture, "effective-dns"))
         .with_destination_dns_cell(inner_dns_cell());
     let meta = Metadata {
         network: Network::Tcp,
@@ -969,8 +977,8 @@ async fn adapter_tcp_dns_uses_effective_ready_family() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adapter_udp_bind_uses_effective_ready_family() {
     let fixture = start_fixture().await;
-    let port = fixture.endpoint.port();
-    let adapter = MasqueAdapter::new(dual_narrow_config("effective-udp", fixture.pin(), port));
+    let _port = fixture.endpoint.port();
+    let adapter = MasqueAdapter::new(dual_narrow_config(&fixture, "effective-udp"));
     let meta = Metadata {
         network: Network::Udp,
         host: SERVER_INNER.to_string().into(),
@@ -996,8 +1004,8 @@ async fn adapter_udp_bind_uses_effective_ready_family() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adapter_reset_sessions_respawns_cleanly() {
     let fixture = start_fixture().await;
-    let port = fixture.endpoint.port();
-    let adapter = MasqueAdapter::new(test_config("reset-test", fixture.pin(), port));
+    let _port = fixture.endpoint.port();
+    let adapter = MasqueAdapter::new(fixture_config(&fixture, "reset-test"));
     let target = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
 
     // First session: full echo.
@@ -1044,8 +1052,8 @@ async fn adapter_reset_sessions_respawns_cleanly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reset_stops_old_generation_wire_packets() {
     let fixture = start_fixture().await;
-    let port = fixture.endpoint.port();
-    let adapter = MasqueAdapter::new(test_config("reset-wire-stop", fixture.pin(), port));
+    let _port = fixture.endpoint.port();
+    let adapter = MasqueAdapter::new(fixture_config(&fixture, "reset-wire-stop"));
     let target = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
     let mut conn = adapter.dial_tcp(&target).await.expect("dial");
     conn.write_all(b"ping").await.expect("write");
@@ -1093,6 +1101,100 @@ async fn reset_stops_old_generation_wire_packets() {
     fixture.server.abort();
 }
 
+/// Endpoint fallback is ordered teardown, not overlapping handshakes:
+/// once the second candidate's first packet reaches the real endpoint,
+/// the blackholed first candidate must already have stopped emitting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn next_endpoint_starts_only_after_prior_candidate_stops_wire_packets() {
+    use meow_common::HostResolver;
+
+    struct V6ThenV4;
+    #[async_trait::async_trait]
+    impl HostResolver for V6ThenV4 {
+        async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+            Ok(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+        }
+        async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+            Ok(vec![
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ])
+        }
+    }
+
+    // Same nominal port on the two loopback families: the resolver order
+    // makes ::1 the blackholed first candidate and 127.0.0.1 the real one.
+    let sink = UdpSocket::bind(SocketAddr::new(
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        0,
+    ))
+    .await
+    .expect("v6 loopback sink binds");
+    let port = sink.local_addr().unwrap().port();
+    let sink_packets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sink_task = {
+        let sink_packets = Arc::clone(&sink_packets);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while sink.recv(&mut buf).await.is_ok() {
+                sink_packets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+    };
+    let fixture = start_fixture_on(
+        Behavior::default(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+    )
+    .await;
+
+    let mut config = fixture_config(&fixture, "candidate-stop-order");
+    config.server = "endpoint.example".into();
+    config.handshake_timeout = Duration::from_millis(900);
+    let adapter = Arc::new(MasqueAdapter::new(config).with_resolver(Arc::new(V6ThenV4)));
+    let target = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
+    let dial = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        let target = target.clone();
+        async move { adapter.dial_tcp(&target).await }
+    });
+
+    // The first real-endpoint packet is the ordering witness: the first
+    // candidate must have been reaped before this candidate could start.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.capture.lock().unwrap().source_ports.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the second endpoint candidate starts");
+    let sink_at_second_start = sink_packets.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        sink_at_second_start > 0,
+        "the blackholed first candidate must have emitted wire packets"
+    );
+
+    let mut conn = tokio::time::timeout(Duration::from_secs(5), dial)
+        .await
+        .expect("fallback dial completes")
+        .expect("dial task joins")
+        .expect("the second candidate establishes");
+    conn.write_all(b"ping").await.expect("write");
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut buf))
+        .await
+        .expect("echo read")
+        .expect("echo");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        sink_packets.load(std::sync::atomic::Ordering::Relaxed),
+        sink_at_second_start,
+        "the first candidate must not emit after the second candidate starts"
+    );
+
+    sink_task.abort();
+    fixture.server.abort();
+}
+
 /// Close and session reset race over the same association. Either event
 /// alone must terminate the parked reader; repeating both orders checks
 /// that neither path depends on the other's command-queue slot or leaves
@@ -1101,12 +1203,8 @@ async fn reset_stops_old_generation_wire_packets() {
 async fn adapter_udp_close_races_session_reset() {
     for round in 0..6 {
         let fixture = start_fixture().await;
-        let port = fixture.endpoint.port();
-        let adapter = Arc::new(MasqueAdapter::new(test_config(
-            "close-reset-race",
-            fixture.pin(),
-            port,
-        )));
+        let _port = fixture.endpoint.port();
+        let adapter = Arc::new(MasqueAdapter::new(fixture_config(&fixture, "close-reset-race")));
         let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
         let meta = Metadata {
             network: Network::Udp,
@@ -1812,11 +1910,7 @@ async fn auth_statuses_are_typed_terminal_and_cached() {
             ..Behavior::default()
         })
         .await;
-        let adapter = MasqueAdapter::new(test_config(
-            &format!("t{status}"),
-            fixture.pin(),
-            fixture.endpoint.port(),
-        ));
+        let adapter = MasqueAdapter::new(fixture_config(&fixture, &format!("t{status}")));
         let first = adapter_dial_error(&adapter).await;
         assert!(
             matches!(first, meow_common::MeowError::ProxyAuthFailed),
@@ -1848,8 +1942,7 @@ async fn status_503_backoff_and_501_terminal_are_cached() {
             ..Behavior::default()
         })
         .await;
-        let adapter =
-            MasqueAdapter::new(test_config("t5xx", fixture.pin(), fixture.endpoint.port()));
+        let adapter = MasqueAdapter::new(fixture_config(&fixture, "t5xx"));
         let first = adapter_dial_error(&adapter).await;
         assert!(
             matches!(first, meow_common::MeowError::HttpConnectFailed(s) if s == status),
@@ -1934,7 +2027,7 @@ async fn status_429_and_503_do_not_fall_back_to_second_endpoint() {
             SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
         )
         .await;
-        let mut config = test_config("no-http-fallback", first.pin(), port);
+        let mut config = fixture_config(&first, "no-http-fallback");
         config.server = "endpoint.example".into();
         let adapter = MasqueAdapter::new(config).with_resolver(Arc::new(TwoEndpointResolver));
 
@@ -1967,21 +2060,50 @@ async fn concurrent_same_generation_dials_share_typed_round_result() {
         ..Behavior::default()
     })
     .await;
-    let adapter = std::sync::Arc::new(MasqueAdapter::new(test_config(
-        "shared-round",
-        fixture.pin(),
-        fixture.endpoint.port(),
-    )));
+    struct GatedEndpointResolver {
+        release: std::sync::Arc<tokio::sync::Notify>,
+        ip: IpAddr,
+    }
+    #[async_trait::async_trait]
+    impl meow_common::HostResolver for GatedEndpointResolver {
+        async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+            Ok(self.ip)
+        }
+        async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+            self.release.notified().await;
+            Ok(vec![self.ip])
+        }
+    }
+
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut config = fixture_config(&fixture, "shared-round");
+    config.server = "endpoint.example".into();
+    let adapter = std::sync::Arc::new(
+        MasqueAdapter::new(config).with_resolver(std::sync::Arc::new(GatedEndpointResolver {
+            release: std::sync::Arc::clone(&release),
+            ip: fixture.endpoint.ip(),
+        })),
+    );
     let meta = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
     let a = {
         let adapter = std::sync::Arc::clone(&adapter);
         let meta = meta.clone();
         tokio::spawn(async move { adapter.dial_tcp(&meta).await })
     };
+    // Deterministic interleaving: the owner is parked inside preparation,
+    // so the second dial can only join its registered round. Release the
+    // preparation gate only after that waiter exists.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let b = {
         let adapter = std::sync::Arc::clone(&adapter);
         tokio::spawn(async move { adapter.dial_tcp(&meta).await })
     };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        fixture.capture.lock().unwrap().source_ports.is_empty(),
+        "the preparation gate must hold before either dial reaches the wire"
+    );
+    release.notify_waiters();
     let Err(ra) = a.await.expect("first waiter joins") else {
         panic!("first waiter must fail")
     };

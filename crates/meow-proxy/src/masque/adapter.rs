@@ -1993,6 +1993,89 @@ mod tests {
         }
     }
 
+    /// Dropping the round owner must resolve joined waiters as
+    /// cancellation without writing the network-failure cache: the owner
+    /// vanished before adjudication, so a later dial gets a fresh round
+    /// rather than inheriting a spurious backoff.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_round_owner_cancels_joined_waiters_without_cache_poisoning() {
+        struct CountingPendingResolver {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl HostResolver for CountingPendingResolver {
+            async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+                std::future::pending().await
+            }
+            async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::pending().await
+            }
+        }
+
+        let mut config = v4_only_config();
+        config.server = "endpoint.example".into();
+        let resolver = Arc::new(CountingPendingResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let adapter = Arc::new(MasqueAdapter::new(config).with_resolver(resolver.clone()));
+        let meta = Metadata {
+            network: Network::Tcp,
+            host: "203.0.113.10".into(),
+            dst_ip: Some(IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10))),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let owner = {
+            let adapter = Arc::clone(&adapter);
+            let meta = meta.clone();
+            tokio::spawn(async move { adapter.dial_tcp(&meta).await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let joiner = {
+            let adapter = Arc::clone(&adapter);
+            let meta = meta.clone();
+            tokio::spawn(async move { adapter.dial_tcp(&meta).await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            resolver.calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the joiner must be attached to the owner's preparation round"
+        );
+
+        owner.abort();
+        let err = tokio::time::timeout(Duration::from_secs(1), joiner)
+            .await
+            .expect("owner cancellation must release the joined waiter")
+            .expect("joiner task joins");
+        let err = match err {
+            Ok(_) => panic!("a cancelled round cannot establish"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("cancelled"),
+            "joined waiter observes cancellation, got {err:?}"
+        );
+        assert!(
+            adapter.cached_failure().is_none(),
+            "owner cancellation must not write network backoff"
+        );
+
+        let later = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { adapter.dial_tcp(&meta).await })
+        };
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            resolver.calls.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "a later dial starts a fresh round rather than inheriting cancellation"
+        );
+        later.abort();
+    }
+
     /// Round-robin front groups must not reselect between the Name-first
     /// association and its `Unsupported` literal retry: both are one
     /// front lease. The first leaf refuses names and accepts literals;
