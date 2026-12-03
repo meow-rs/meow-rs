@@ -921,6 +921,11 @@ impl MasqueWire {
             }
         }
         let h3 = self.h3.as_mut()?;
+        // One pump pass shares a single capsule-drain byte quota: the
+        // resume entry and the DATA-event entry both consume from it,
+        // so a round can never move more than CAPSULE_DRAIN_ROUND_BYTES
+        // of CONNECT body no matter how the input fragments.
+        let mut capsule_budget = CAPSULE_DRAIN_ROUND_BYTES;
         if self.capsule_read_pending {
             if let Some(stream_id) = self.connect_stream {
                 let (class, pending) = Self::drain_capsules(
@@ -929,6 +934,7 @@ impl MasqueWire {
                     &mut self.conn,
                     &mut self.capsule_parser,
                     stream_id,
+                    &mut capsule_budget,
                 );
                 self.capsule_read_pending = pending;
                 if class.is_some() {
@@ -1001,6 +1007,7 @@ impl MasqueWire {
                         &mut self.conn,
                         &mut self.capsule_parser,
                         stream_id,
+                        &mut capsule_budget,
                     );
                     self.capsule_read_pending = pending;
                     if class.is_some() {
@@ -1161,6 +1168,7 @@ impl MasqueWire {
         conn: &mut quiche::Connection,
         parser: &mut CapsuleParser,
         stream_id: u64,
+        round_remaining: &mut usize,
     ) -> (Option<ExitClass>, bool) {
         let mut buf = [0u8; 8192];
         let mut events = Vec::new();
@@ -1168,15 +1176,17 @@ impl MasqueWire {
         // signal: only `recv_body` returning Done re-arms quiche's DATA
         // event. The bool therefore means "resume this stream next
         // pass", whether or not another event ever arrives.
-        let mut round_bytes = 0usize;
         loop {
-            if round_bytes >= CAPSULE_DRAIN_ROUND_BYTES {
+            if *round_remaining == 0 {
                 return (None, true);
             }
             events.clear();
-            match h3.recv_body(conn, stream_id, &mut buf) {
+            // The final read of a round is clipped to the remaining
+            // quota — the cap is on bytes consumed, not read calls.
+            let cap = buf.len().min(*round_remaining);
+            match h3.recv_body(conn, stream_id, &mut buf[..cap]) {
                 Ok(read) if read > 0 => {
-                    round_bytes += read;
+                    *round_remaining -= read;
                     match parser.feed(&buf[..read], &mut events) {
                         Ok(()) => {
                             // Control capsules are advisory for this client
@@ -1263,6 +1273,16 @@ impl MasqueDriver {
         // path budget rather than as a separate rule.
         if let MasqueSocket::Io { io } = &input.socket {
             if let Some(mtu) = io.mtu_hint() {
+                // quiche clamps anything below 1200 back up, which
+                // would silently re-inflate the outer datagram the hint
+                // promised to cap — the spec makes a smaller hint a
+                // precondition violation instead.
+                if mtu < 1200 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("MASQUE mtu_hint {mtu} below the QUIC 1200 floor"),
+                    ));
+                }
                 config.set_max_send_udp_payload_size(mtu);
             }
         }
