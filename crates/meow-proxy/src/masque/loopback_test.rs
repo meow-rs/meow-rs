@@ -777,6 +777,75 @@ async fn untrusted_client_certificate_classifies_auth_before_deadline() {
     fixture.server.abort();
 }
 
+struct StoppedWriteSocket {
+    stop: meow_transport::datagram::SocketIoStop,
+}
+
+impl meow_transport::datagram::SocketIo for StoppedWriteSocket {
+    fn poll_send(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+
+    fn poll_recv(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+
+    fn write_stop(&self) -> Option<meow_transport::datagram::SocketIoStop> {
+        Some(self.stop.clone())
+    }
+
+    fn terminal_send_error(&self) -> Option<std::io::Error> {
+        Some(std::io::Error::from_raw_os_error(libc::EPERM))
+    }
+}
+
+/// A chained front association can die outside every QUIC wakeup the
+/// driver already owns. Its explicit write-pump completion edge is a
+/// terminal session input even when no datagram ever becomes sendable.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn front_write_pump_completion_terminates_driver() {
+    let fixture = start_fixture().await;
+    let stop = meow_transport::datagram::SocketIoStop::new();
+    stop.mark();
+    let socket = Box::new(StoppedWriteSocket { stop });
+    let (_tx, handle, verdict) = spawn_driver(DriverInput {
+        name: "write-stop-test".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: fixture.client_identity.clone(),
+        pin: fixture.pin(),
+        socket: super::driver::MasqueSocket::Io { io: socket },
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_timeout: Duration::from_millis(300),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("a stopped write pump must wake the driver")
+        .expect("driver task joins");
+    assert_eq!(verdict.class(), ExitClass::Network);
+    assert_eq!(
+        verdict.io_error_detail().and_then(|e| e.raw_os_error()),
+        Some(libc::EPERM),
+        "the write-side terminal errno must outrank timeout evidence"
+    );
+    fixture.server.abort();
+}
+
 /// The accepted path uses the same real verifier rather than a bypass:
 /// the fixture client certificate is pinned by the server callback and
 /// the session reaches the normal echo path. This is covered end-to-end

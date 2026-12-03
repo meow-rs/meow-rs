@@ -24,6 +24,13 @@ use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
 use super::config::{MasqueConfig, TCP_SOCKET_BUF};
 use super::driver::{self, ExitClass, ExitVerdict, MasqueMsg, MasqueSocket};
 
+tokio::task_local! {
+    /// Establishment rounds owned by the current preparation chain. A
+    /// chained front that selects this same adapter must not join the
+    /// round whose owner is waiting for that very front association.
+    static OWNED_DIAL_ROUNDS: Arc<Mutex<Vec<usize>>>
+}
+
 /// Outer dial deadline — the WG adapter's shape: the driver answers a
 /// `DialTcp` well inside this (Established, refusal, or its own
 /// in-driver deadlines), so a timeout here means "the actor is gone or
@@ -42,7 +49,6 @@ const RETRY_BACKOFF: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum MtuEndpointKey {
     Addr(SocketAddr),
-    Host { host: String, port: u16 },
 }
 
 /// §6 shrink memory key: path truth belongs to one endpoint over one
@@ -55,7 +61,7 @@ enum MtuHintKey {
         endpoint: SocketAddr,
     },
     Chained {
-        front_instance: u64,
+        front_path: Vec<u64>,
         endpoint: MtuEndpointKey,
     },
 }
@@ -250,17 +256,49 @@ enum RoundOutcome {
 /// task outside the state lock; completion is published here exactly once.
 struct DialRound {
     outcome: watch::Sender<Option<RoundOutcome>>,
+    /// Owner cancellation edge delivered directly to the candidate
+    /// driver; mailbox close remains the independent fallback.
+    cancel: watch::Sender<u64>,
+    /// The candidate currently owned by this round. Owner cancellation
+    /// transfers its terminal-verdict barrier into adapter state so a
+    /// successor round can prove old wire emission stopped before it
+    /// sends its own first datagram.
+    candidate: Mutex<Option<ExitVerdict>>,
 }
 
 impl DialRound {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             outcome: watch::channel(None).0,
+            cancel: watch::channel(0).0,
+            candidate: Mutex::new(None),
         })
     }
 
+    fn cancel_candidates(&self) {
+        self.cancel.send_replace(1);
+    }
+
+    fn cancel_rx(&self) -> watch::Receiver<u64> {
+        self.cancel.subscribe()
+    }
+
+    fn clear_candidate(&self) {
+        self.candidate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
     fn publish(&self, outcome: RoundOutcome) {
-        let _ = self.outcome.send(Some(outcome));
+        // `send` drops the value when no waiter has subscribed yet;
+        // joined dials subscribe outside the state lock, so a fast
+        // owner could otherwise erase the round's only terminal result.
+        self.outcome.send_replace(Some(outcome));
+    }
+
+    fn key(self: &Arc<Self>) -> usize {
+        Arc::as_ptr(self) as usize
     }
 }
 
@@ -275,6 +313,13 @@ struct RoundOwner<'a> {
 
 impl Drop for RoundOwner<'_> {
     fn drop(&mut self) {
+        let key = self.round.key();
+        let _ = OWNED_DIAL_ROUNDS.try_with(|owned| {
+            owned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|owned_key| *owned_key != key);
+        });
         self.adapter.cancel_round(self.gen, &self.round);
     }
 }
@@ -315,6 +360,31 @@ async fn bounded_preparation<T>(
             Ok(v) => PrepStep::Done(v),
             Err(_) => PrepStep::TimedOut,
         },
+    }
+}
+
+/// One already-established generation's cancellation edge around a
+/// post-Ready wait. This deliberately has no success deadline of its
+/// own — DNS, command admission and the actor reply each keep their
+/// existing bounds; the generation transition is the additional truth
+/// they must observe.
+enum GenerationStep<T> {
+    Done(T),
+    Reset,
+}
+
+async fn generation_watched<T>(
+    gen_rx: &mut watch::Receiver<u64>,
+    gen: u64,
+    fut: impl std::future::Future<Output = T>,
+) -> GenerationStep<T> {
+    if *gen_rx.borrow() != gen {
+        return GenerationStep::Reset;
+    }
+    tokio::select! {
+        biased;
+        _ = gen_rx.changed() => GenerationStep::Reset,
+        out = fut => GenerationStep::Done(out),
     }
 }
 
@@ -364,6 +434,10 @@ struct SessionState {
     failure: Option<CachedFailure>,
     /// The generation's registered in-flight establishment round.
     round: Option<Arc<DialRound>>,
+    /// Candidates whose owner vanished before reaping them. They are
+    /// few by construction (one per cancelled establishment round) and
+    /// are drained before a successor may emit.
+    retired_candidates: Vec<ExitVerdict>,
     /// §6 shrink memory: inner-payload ceilings established by
     /// collapsing paths, keyed by endpoint and transport shape. Reset
     /// clears it with the generation rather than letting stale path
@@ -619,13 +693,13 @@ impl MasqueAdapter {
     ) -> Result<(
         MasqueSocket,
         SocketAddr,
-        Option<Arc<dyn meow_common::Proxy>>,
+        Vec<Arc<dyn meow_common::Proxy>>,
         Option<MtuEndpointKey>,
     )> {
-        let (result, picks) =
+        let (result, lease) =
             crate::group::with_udp_front_lease(async { self.bind_via_dialer_inner(dialer).await })
                 .await;
-        result.map(|(socket, peer, endpoint)| (socket, peer, picks.last().cloned(), endpoint))
+        result.map(|(socket, peer, endpoint)| (socket, peer, lease.path(), endpoint))
     }
 
     async fn bind_via_dialer_inner(
@@ -658,14 +732,21 @@ impl MasqueAdapter {
             match dialer.dial_udp_conn(target.clone(), false).await {
                 Ok(conn) => {
                     let peer = target.write_dst();
-                    let socket = PacketConnSocket::new_source_filtered(conn, peer, target.clone());
-                    let endpoint = match &target {
-                        UdpTarget::Name { host, port } => Some(MtuEndpointKey::Host {
-                            host: host.to_string(),
-                            port: *port,
-                        }),
-                        UdpTarget::Addr(_) => None,
-                    };
+                    let socket = PacketConnSocket::new_source_filtered(
+                        Arc::clone(&conn),
+                        peer,
+                        target.clone(),
+                    );
+                    // A hostname alone is not path truth: the front may
+                    // resolve it differently on the next association.
+                    // Only the association's attested literal destination
+                    // may enter cross-association MTU memory; an opaque
+                    // name-bound conn keeps any collapse local to itself.
+                    let endpoint = conn
+                        .local_udp_destination(peer)
+                        .filter(|actual| !actual.ip().is_unspecified())
+                        .map(meow_common::canonical_socket_addr)
+                        .map(MtuEndpointKey::Addr);
                     return Ok((
                         MasqueSocket::Io {
                             io: Box::new(socket),
@@ -814,6 +895,17 @@ impl MasqueAdapter {
             .is_some_and(|current| Arc::ptr_eq(current, round))
         {
             let round = guard.round.take().expect("identity checked");
+            round.cancel_candidates();
+            if let Some(candidate) = round
+                .candidate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                if candidate.class() == ExitClass::Running {
+                    guard.retired_candidates.push(candidate);
+                }
+            }
             round.publish(RoundOutcome::Cancelled);
         }
     }
@@ -823,17 +915,22 @@ impl MasqueAdapter {
     /// the backoff window for establishment-time network failure,
     /// terminal for deterministic rejections. A stale generation records
     /// nothing: its verdict must never overwrite the successor's state.
+    #[cfg(test)]
     fn note_dead_session(&self, handle: &SessionHandle) {
-        // §6 shrink memory is path truth, but only for this generation:
-        // harvesting a pre-reset corpse after reset would undo the
-        // operator's cache invalidation. The most conservative hint for
-        // the same key wins. Hint harvest and failure recording are one
-        // locked transition, so a reset interleaving cannot let a stale
-        // writer re-populate either after the generation moved.
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.note_dead_session_locked(&mut guard, handle);
+    }
+
+    /// §6 shrink memory is path truth, but only for this generation:
+    /// harvesting a pre-reset corpse after reset would undo the
+    /// operator's cache invalidation. The most conservative hint for
+    /// the same key wins. Callers run this in the same state-lock
+    /// acquisition that removes the corpse so a concurrent redial can
+    /// never slip a fresh round in before the hint/failure harvest.
+    fn note_dead_session_locked(&self, guard: &mut SessionState, handle: &SessionHandle) {
         let gen = *self.session_gen.borrow();
         if handle.gen != gen {
             return;
@@ -885,6 +982,12 @@ impl MasqueAdapter {
         verdict: ExitVerdict,
         mtu_key: Option<MtuHintKey>,
     ) -> Result<Arc<SessionHandle>> {
+        if !verdict.is_ready() || verdict.class() != ExitClass::Running || task.is_finished() {
+            return Err(MeowError::Proxy(format!(
+                "masque {}: session candidate exited before publication",
+                self.config.name
+            )));
+        }
         let handle = Arc::new(SessionHandle {
             tx,
             task: Some(task),
@@ -899,6 +1002,18 @@ impl MasqueAdapter {
         if *self.session_gen.borrow() != gen {
             return Err(MeowError::Proxy(format!(
                 "masque {}: sessions reset during startup",
+                self.config.name
+            )));
+        }
+        if !handle.verdict.is_ready()
+            || handle.verdict.class() != ExitClass::Running
+            || handle
+                .task
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+        {
+            return Err(MeowError::Proxy(format!(
+                "masque {}: session candidate exited before publication",
                 self.config.name
             )));
         }
@@ -983,8 +1098,11 @@ impl MasqueAdapter {
     /// abort covers an actor still parked before its first pass, and the
     /// await proves it can no longer emit old-candidate wire traffic.
     async fn reap_candidate(tx: mpsc::Sender<MasqueMsg>, mut task: tokio::task::JoinHandle<()>) {
+        // Close is the cancellation edge; aborting the driver task would
+        // bypass its endpoint teardown and leave an injected write pump
+        // racing the successor. Waiting for the actor is therefore part
+        // of the no-overlap contract, not merely task hygiene.
         drop(tx);
-        task.abort();
         let _ = (&mut task).await;
     }
 
@@ -1018,8 +1136,22 @@ impl MasqueAdapter {
             tokio::select! {
                 biased;
                 _ = gen_rx.changed() => return AttemptOutcome::Reset,
-                _ = tokio::time::sleep_until(deadline) => return AttemptOutcome::TimedOut,
                 _ = verdict.state_changed() => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    // A timer/armed-notification tie must not erase a
+                    // terminal verdict or Ready edge that was already
+                    // published. Re-adjudicate before synthesizing the
+                    // timeout instead of letting select! ordering be
+                    // the state machine.
+                    if verdict.is_ready() && verdict.class() == ExitClass::Running {
+                        return AttemptOutcome::Ready;
+                    }
+                    let class = verdict.class();
+                    if class != ExitClass::Running {
+                        return AttemptOutcome::Terminal(class);
+                    }
+                    return AttemptOutcome::TimedOut;
+                }
             }
         }
     }
@@ -1036,6 +1168,16 @@ impl MasqueAdapter {
     /// half the remaining budget, and only network-class failure may
     /// move on to the second.
     async fn ensure_session(&self) -> Result<Arc<SessionHandle>> {
+        if OWNED_DIAL_ROUNDS.try_with(|_| ()).is_ok() {
+            return self.ensure_session_inherited().await;
+        }
+        let owned = Arc::new(Mutex::new(Vec::new()));
+        OWNED_DIAL_ROUNDS
+            .scope(owned, self.ensure_session_inherited())
+            .await
+    }
+
+    async fn ensure_session_inherited(&self) -> Result<Arc<SessionHandle>> {
         let mut gen_rx = self.session_gen.subscribe();
         let entry_gen = *gen_rx.borrow();
         let reset_error = || {
@@ -1054,8 +1196,11 @@ impl MasqueAdapter {
             Joined(Arc<DialRound>),
         }
         let claim = loop {
-            let mut stale = None;
-            let claim = {
+            enum Step {
+                Claim(RoundClaim),
+                Harvested,
+            }
+            let step = {
                 let mut guard = self
                     .state
                     .lock()
@@ -1067,10 +1212,10 @@ impl MasqueAdapter {
                     if !h.is_dead() {
                         return Ok(Arc::clone(h));
                     }
-                    stale = guard.session.take();
-                }
-                if stale.is_some() {
-                    None
+                    if let Some(dead) = guard.session.take() {
+                        self.note_dead_session_locked(&mut guard, &dead);
+                    }
+                    Step::Harvested
                 } else {
                     if let Some(cached) = guard.failure.as_ref() {
                         let applies = cached.gen == entry_gen
@@ -1080,23 +1225,37 @@ impl MasqueAdapter {
                         }
                     }
                     if let Some(round) = guard.round.as_ref() {
-                        Some(RoundClaim::Joined(Arc::clone(round)))
+                        Step::Claim(RoundClaim::Joined(Arc::clone(round)))
                     } else {
                         let round = DialRound::new();
                         guard.round = Some(Arc::clone(&round));
-                        Some(RoundClaim::Owner(round))
+                        Step::Claim(RoundClaim::Owner(round))
                     }
                 }
             };
-            if let Some(dead) = stale.as_deref() {
-                self.note_dead_session(dead);
-                continue;
+            match step {
+                Step::Harvested => continue,
+                Step::Claim(claim) => break claim,
             }
-            break claim.expect("the no-stale path always claims or returns");
         };
         let round = match claim {
             RoundClaim::Owner(round) => round,
             RoundClaim::Joined(round) => {
+                let key = round.key();
+                let circular = OWNED_DIAL_ROUNDS
+                    .try_with(|owned| {
+                        owned
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains(&key)
+                    })
+                    .unwrap_or(false);
+                if circular {
+                    return Err(MeowError::Proxy(format!(
+                        "masque {}: chained front selection loops back into its own establishment round",
+                        self.config.name
+                    )));
+                }
                 return self.await_round_result(round, &mut gen_rx, entry_gen).await;
             }
         };
@@ -1105,6 +1264,12 @@ impl MasqueAdapter {
             round: Arc::clone(&round),
             gen: entry_gen,
         };
+        let _ = OWNED_DIAL_ROUNDS.try_with(|owned| {
+            owned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(round.key());
+        });
 
         let timeout_kind = |stage: &str| {
             FailureKind::timed_out(format!(
@@ -1127,7 +1292,7 @@ impl MasqueAdapter {
             Chained(
                 MasqueSocket,
                 SocketAddr,
-                Option<Arc<dyn meow_common::Proxy>>,
+                Vec<Arc<dyn meow_common::Proxy>>,
                 Option<MtuEndpointKey>,
             ),
         }
@@ -1238,7 +1403,7 @@ impl MasqueAdapter {
         // the round's final failure record may have landed while this
         // dial prepared or queued. This is what makes same-generation
         // waiters share the whole round's typed result.
-        let stale = {
+        {
             let mut guard = self
                 .state
                 .lock()
@@ -1248,11 +1413,9 @@ impl MasqueAdapter {
                     guard.session = Some(Arc::clone(&h));
                     return Ok(h);
                 }
-                dead => dead,
+                Some(dead) => self.note_dead_session_locked(&mut guard, &dead),
+                None => {}
             }
-        };
-        if let Some(dead) = stale.as_deref() {
-            self.note_dead_session(dead);
         }
         if let Some(err) = self.cached_failure() {
             return Err(err);
@@ -1276,7 +1439,7 @@ impl MasqueAdapter {
         type Candidate = (
             MasqueSocket,
             SocketAddr,
-            Option<Arc<dyn meow_common::Proxy>>,
+            Vec<Arc<dyn meow_common::Proxy>>,
             Option<MtuEndpointKey>,
         );
         let candidates: Vec<Candidate> = match prepared {
@@ -1285,9 +1448,27 @@ impl MasqueAdapter {
             }
             Prepared::Direct(v) => v
                 .into_iter()
-                .map(|(socket, peer)| (socket, peer, None, None))
+                .map(|(socket, peer)| (socket, peer, Vec::new(), None))
                 .collect(),
         };
+        let retired: Vec<ExitVerdict> = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut guard.retired_candidates)
+        };
+        for retired in retired {
+            match bounded_preparation(&mut gen_rx, tokio_deadline, retired.terminal()).await {
+                PrepStep::Done(_) => {}
+                PrepStep::Reset => return Err(reset_error()),
+                PrepStep::TimedOut => {
+                    let kind = timeout_kind("waiting for the previous candidate to stop");
+                    self.cache_round_failure(gen, kind.clone(), true);
+                    return Err(kind.rebuild());
+                }
+            }
+        }
         let two = candidates.len() > 1;
         let mut round_failure: Option<FailureKind> = None;
         for (idx, (socket, peer, front, endpoint)) in candidates.into_iter().enumerate() {
@@ -1314,9 +1495,10 @@ impl MasqueAdapter {
             };
             let attempt_deadline = StdInstant::now() + budget.min(remaining);
             let mtu_key = if chained_transport {
-                front.as_ref().and_then(|front| {
-                    endpoint.clone().map(|endpoint| MtuHintKey::Chained {
-                        front_instance: proxy_instance_id(front),
+                endpoint.clone().and_then(|endpoint| {
+                    let front_path: Vec<u64> = front.iter().map(proxy_instance_id).collect();
+                    (!front_path.is_empty()).then_some(MtuHintKey::Chained {
+                        front_path,
                         endpoint,
                     })
                 })
@@ -1356,6 +1538,7 @@ impl MasqueAdapter {
                 // between the candidate-loop check and the spawn
                 // invisible to the driver (first-Initial race).
                 Some(gen_rx.clone()),
+                Some(round.cancel_rx()),
             ) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1373,6 +1556,11 @@ impl MasqueAdapter {
                     continue;
                 }
             };
+            round
+                .candidate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(verdict.clone());
             let outcome = self
                 .await_attempt(&verdict, &mut gen_rx, gen, attempt_deadline)
                 .await;
@@ -1381,6 +1569,7 @@ impl MasqueAdapter {
                     return self.install_session(gen, tx, task, verdict, mtu_key);
                 }
                 AttemptOutcome::Terminal(class) => {
+                    round.clear_candidate();
                     let typed = self.typed_verdict_failure(class, &verdict);
                     self.harvest_candidate_hint(gen, mtu_key, &verdict);
                     drop((tx, task));
@@ -1420,6 +1609,7 @@ impl MasqueAdapter {
                 AttemptOutcome::TimedOut => {
                     self.harvest_candidate_hint(gen, mtu_key, &verdict);
                     Self::reap_candidate(tx, task).await;
+                    round.clear_candidate();
                     round_failure = Some(FailureKind::prefer(
                         round_failure,
                         timeout_kind("waiting for the session to establish"),
@@ -1427,6 +1617,7 @@ impl MasqueAdapter {
                 }
                 AttemptOutcome::Reset => {
                     Self::reap_candidate(tx, task).await;
+                    round.clear_candidate();
                     return Err(reset_error());
                 }
             }
@@ -1479,14 +1670,31 @@ impl ProxyAdapter for MasqueAdapter {
             self.check_configured_tunnel_target(addr)?;
         }
         let handle = self.ensure_session().await?;
-        let remote = self
-            .resolve_destination(
+        let mut gen_rx = self.session_gen.subscribe();
+        let reset_dial = || {
+            MeowError::Proxy(format!(
+                "masque {}: sessions reset during dial",
+                self.config.name
+            ))
+        };
+        let remote = match generation_watched(
+            &mut gen_rx,
+            handle.gen,
+            self.resolve_destination(
                 metadata,
                 handle.verdict.ready_v4(),
                 handle.verdict.ready_v6(),
-            )
-            .await?;
+            ),
+        )
+        .await
+        {
+            GenerationStep::Done(remote) => remote?,
+            GenerationStep::Reset => return Err(reset_dial()),
+        };
         self.check_effective_tunnel_target(remote, &handle.verdict)?;
+        if *gen_rx.borrow() != handle.gen {
+            return Err(reset_dial());
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         handle
             .tx
@@ -1501,7 +1709,17 @@ impl ProxyAdapter for MasqueAdapter {
                 ),
                 mpsc::error::TrySendError::Closed(_) => Self::dead_session(),
             })?;
-        match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
+        let reply = match generation_watched(
+            &mut gen_rx,
+            handle.gen,
+            tokio::time::timeout(DIAL_TIMEOUT, reply_rx),
+        )
+        .await
+        {
+            GenerationStep::Done(reply) => reply,
+            GenerationStep::Reset => return Err(reset_dial()),
+        };
+        match reply {
             Ok(Ok(conn)) => {
                 // A reply admitted just before reset may win the race
                 // against the actor's own cancellation edge. The conn
@@ -1561,7 +1779,29 @@ impl ProxyAdapter for MasqueAdapter {
                 ),
                 mpsc::error::TrySendError::Closed(_) => Self::dead_session(),
             })?;
-        match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
+        let mut gen_rx = self.session_gen.subscribe();
+        if *gen_rx.borrow() != handle.gen {
+            return Err(MeowError::Proxy(format!(
+                "masque {}: sessions reset during dial",
+                self.config.name
+            )));
+        }
+        let reply = match generation_watched(
+            &mut gen_rx,
+            handle.gen,
+            tokio::time::timeout(DIAL_TIMEOUT, reply_rx),
+        )
+        .await
+        {
+            GenerationStep::Done(reply) => reply,
+            GenerationStep::Reset => {
+                return Err(MeowError::Proxy(format!(
+                    "masque {}: sessions reset during dial",
+                    self.config.name
+                )))
+            }
+        };
+        match reply {
             Ok(Ok(conn)) => {
                 if *self.session_gen.borrow() != handle.gen {
                     return Err(MeowError::Proxy(format!(
@@ -1599,8 +1839,10 @@ impl ProxyAdapter for MasqueAdapter {
             guard.failure = None;
             guard.mtu_hints.clear();
             if let Some(round) = guard.round.take() {
+                round.cancel_candidates();
                 round.publish(RoundOutcome::Cancelled);
             }
+            guard.retired_candidates.clear();
             guard.session.take()
         };
         if let Some(handle) = handle.as_deref() {
@@ -1664,6 +1906,23 @@ mod tests {
         }
     }
 
+    /// The terminal round result is durable even when the owner wins
+    /// the race against every joined waiter: a waiter that subscribes
+    /// only after publication must still read the typed outcome rather
+    /// than observe a valueless channel and park forever.
+    #[test]
+    fn round_outcome_published_before_subscribe_is_durable() {
+        let round = DialRound::new();
+        round.publish(RoundOutcome::Failed(FailureKind::timed_out(
+            "owner finished first".into(),
+        )));
+        let rx = round.outcome.subscribe();
+        assert!(
+            matches!(rx.borrow().as_ref(), Some(RoundOutcome::Failed(_))),
+            "the terminal outcome must survive publication before subscription"
+        );
+    }
+
     /// The typed cache is classification-preserving, not a string bag:
     /// an EMFILE rebuild is still errno-backed Io (what group health's
     /// local-resource exemption reads), and a synthesized local-resource
@@ -1696,7 +1955,7 @@ mod tests {
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
         let direct = MtuHintKey::Direct { endpoint: peer };
         let chained = MtuHintKey::Chained {
-            front_instance: 7,
+            front_path: vec![7],
             endpoint: super::MtuEndpointKey::Addr(peer),
         };
         assert_ne!(direct, chained);
@@ -1722,6 +1981,61 @@ mod tests {
         }
         adapter.reset_sessions();
         assert!(adapter.state.lock().unwrap().mtu_hints.is_empty());
+    }
+
+    /// Owner cancellation must not strand a still-running candidate in a
+    /// dropped round object: the round moves it into the retire list so a
+    /// successor establishment cannot overlap its wire writes.
+    #[test]
+    fn owner_cancel_retires_running_candidate_for_successor_barrier() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let round = DialRound::new();
+        round
+            .candidate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(ExitVerdict::default());
+        adapter.state.lock().unwrap().round = Some(Arc::clone(&round));
+
+        adapter.cancel_round(0, &round);
+
+        assert_eq!(
+            *round.cancel.borrow(),
+            1,
+            "owner loss is an explicit round edge"
+        );
+        assert!(
+            matches!(
+                round.outcome.borrow().as_ref(),
+                Some(RoundOutcome::Cancelled)
+            ),
+            "owner cancellation publishes a durable terminal outcome"
+        );
+        assert_eq!(
+            adapter.state.lock().unwrap().retired_candidates.len(),
+            1,
+            "the running candidate must remain reachable for the successor barrier"
+        );
+    }
+
+    /// A preparation step that would otherwise park forever must end as
+    /// soon as reset advances the session generation. This is the edge
+    /// target DNS resolution and admission waits use instead of inventing
+    /// a second success deadline.
+    #[tokio::test]
+    async fn generation_watched_releases_pending_step_on_reset() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let mut generation = adapter.session_gen.subscribe();
+        let waiter = tokio::spawn(async move {
+            generation_watched(&mut generation, 0, std::future::pending::<()>()).await
+        });
+        tokio::task::yield_now().await;
+        adapter.reset_sessions();
+        let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("reset must release the generation-watched step")
+            .expect("waiter task joins");
+        assert!(matches!(result, GenerationStep::Reset));
     }
 
     /// A live session whose actor mailbox is already full must fail
@@ -1946,6 +2260,88 @@ mod tests {
         assert_eq!(
             targets[1],
             UdpTarget::Addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443))
+        );
+    }
+
+    /// A chained front that re-enters this same adapter must not join
+    /// the round whose owner is waiting for that front association —
+    /// that join is a control-plane cycle, not result sharing. The
+    /// loop is rejected immediately; an independent concurrent dial in
+    /// another task still joins and shares the round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chained_front_reentry_into_own_round_fails_fast() {
+        struct LoopingDialer {
+            adapter: Mutex<Option<std::sync::Weak<MasqueAdapter>>>,
+        }
+        #[async_trait::async_trait]
+        impl TcpDialer for LoopingDialer {
+            async fn dial(
+                &self,
+                _host: &str,
+                _port: u16,
+                _internal: bool,
+            ) -> std::io::Result<Box<dyn meow_transport::Stream>> {
+                Err(std::io::Error::other("tcp is unused by the loop fixture"))
+            }
+            async fn dial_udp_conn(
+                &self,
+                _remote: UdpTarget,
+                _internal: bool,
+            ) -> std::io::Result<Arc<dyn ProxyPacketConn>> {
+                let adapter = self
+                    .adapter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .expect("fixture adapter installed");
+                let meta = Metadata {
+                    network: Network::Udp,
+                    dst_ip: Some(IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 20))),
+                    dst_port: 53,
+                    ..Default::default()
+                };
+                let Err(err) = adapter.dial_udp(&meta).await else {
+                    panic!("the recursive dial must not establish")
+                };
+                Err(err.into_io_error("looping front"))
+            }
+        }
+
+        let mut config = v4_only_config();
+        config.server = "endpoint.example".into();
+        config.handshake_timeout = Duration::from_millis(300);
+        let dialer = Arc::new(LoopingDialer {
+            adapter: Mutex::new(None),
+        });
+        let adapter = Arc::new(
+            MasqueAdapter::new(config)
+                .with_dialer(Arc::<LoopingDialer>::clone(&dialer) as Arc<dyn TcpDialer>),
+        );
+        *dialer
+            .adapter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&adapter));
+
+        let meta = Metadata {
+            network: Network::Udp,
+            dst_ip: Some(IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10))),
+            dst_port: 53,
+            ..Default::default()
+        };
+        let started = StdInstant::now();
+        let Err(err) = adapter.dial_udp(&meta).await else {
+            panic!("the recursive front selection must not establish")
+        };
+        assert!(
+            err.to_string()
+                .contains("loops back into its own establishment round"),
+            "the cycle must be identified explicitly, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "the cycle must fail before the establishment deadline, took {:?}",
+            started.elapsed()
         );
     }
 

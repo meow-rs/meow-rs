@@ -159,6 +159,10 @@ pub(crate) struct ExitVerdict {
     /// can preserve local-resource and address-fallback classification
     /// instead of collapsing every network exit into a timeout.
     io_error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
+    /// The terminal write-side cause. A front write pump can die after
+    /// transient congestion was observed; its fatal errno is the cause
+    /// of session loss and must outrank that earlier recoverable noise.
+    terminal_io_error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
     /// State-transition edge for establishment waiters. `notify_one`
     /// keeps a permit when the transition lands before the waiter
     /// registers; `notify_waiters` covers the already-registered case.
@@ -210,9 +214,25 @@ impl ExitVerdict {
         }
     }
 
+    pub(crate) fn record_terminal_io_error(&self, error: &std::io::Error) {
+        *self
+            .terminal_io_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(meow_common::rebuild_io_error_preserving_type(error));
+    }
+
     /// errno/kind/message of the recorded runtime I/O error, rebuilt
     /// as a fresh `io::Error` carrying the same classification.
     pub(crate) fn io_error_detail(&self) -> Option<std::io::Error> {
+        let terminal = self
+            .terminal_io_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(error) = terminal.as_ref() {
+            return Some(meow_common::rebuild_io_error_preserving_type(error));
+        }
+        drop(terminal);
         let guard = self
             .io_error
             .lock()
@@ -254,6 +274,11 @@ impl ExitVerdict {
 
     fn mark(&self, class: ExitClass, was_ready: bool) {
         let ready_bit = if was_ready { 0x80 } else { 0 };
+        // `ready` means publishable *now*; the historical bit above is
+        // the post-mortem record. A candidate that reached Ready and
+        // then exited before installation is terminal, never a dead
+        // session the adapter may publish.
+        self.ready.store(false, Ordering::Release);
         self.class.store(class as u8 | ready_bit, Ordering::Release);
         self.notify_state();
     }
@@ -265,6 +290,20 @@ impl ExitVerdict {
 
     pub(crate) async fn state_changed(&self) {
         self.notify.notified().await;
+    }
+
+    /// Wait until the driver has published a terminal class. The mark
+    /// happens only after endpoint teardown (including an injected
+    /// write pump), so this is also the no-old-wire-emission barrier
+    /// for a successor candidate.
+    pub(crate) async fn terminal(&self) -> ExitClass {
+        loop {
+            let class = self.class();
+            if class != ExitClass::Running {
+                return class;
+            }
+            self.state_changed().await;
+        }
     }
 }
 
@@ -360,6 +399,30 @@ impl MasqueSocket {
             Self::Io { io } => io.take_send_error(),
         }
     }
+
+    fn write_stop(&self) -> Option<meow_transport::datagram::SocketIoStop> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Io { io } => io.write_stop(),
+        }
+    }
+
+    fn terminal_send_error(&mut self) -> Option<std::io::Error> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Io { io } => io.terminal_send_error(),
+        }
+    }
+
+    fn close(&mut self) {
+        if let Self::Io { io } = self {
+            io.close();
+        }
+    }
+}
+
+fn record_rejected_datagram(current: Option<usize>, rejected: usize) -> bool {
+    current.is_none_or(|current| rejected < current)
 }
 
 /// Everything the driver needs at construction — resolved, parsed and
@@ -877,7 +940,7 @@ impl MasqueWire {
     /// the pacing gate: a head whose `SendInfo.at` is still in the
     /// future stops the drain (and the run loop arms a wake for it,
     /// never an actor-exclusive sleep).
-    fn flush_outbox(&mut self) {
+    fn flush_outbox(&mut self, cancelled: &mut impl FnMut() -> bool) {
         // An asynchronous bridge reports a rejection after the datagram
         // was accepted: consume it here with the exact length the pump
         // rejected. Never charge it to the current outbox head.
@@ -887,7 +950,11 @@ impl MasqueWire {
                     "masque {}: endpoint rejected a {}-byte wire datagram as too large",
                     self.name, feedback.packet_len
                 );
-                if self.rejected_udp_len.is_none() {
+                if record_rejected_datagram(self.rejected_udp_len, feedback.packet_len) {
+                    // One pump batch can contain several size refusals.
+                    // The smallest rejected datagram is the conservative
+                    // path truth; keeping only the first can re-inflate
+                    // the shrink hint above an already proven rejection.
                     self.rejected_udp_len = Some(feedback.packet_len);
                     self.rejected_udp_error = Some(feedback.error);
                 }
@@ -903,6 +970,9 @@ impl MasqueWire {
             }
         }
         while let Some((front, at)) = self.outbox.front() {
+            if cancelled() {
+                return;
+            }
             if at.is_some_and(|at| at > StdInstant::now()) {
                 return;
             }
@@ -919,7 +989,7 @@ impl MasqueWire {
                         "masque {}: kernel rejected a {len}-byte wire datagram as too large",
                         self.name
                     );
-                    if self.rejected_udp_len.is_none() {
+                    if record_rejected_datagram(self.rejected_udp_len, len) {
                         self.rejected_udp_len = Some(len);
                         self.rejected_udp_error = Some(e);
                     }
@@ -962,8 +1032,11 @@ impl MasqueWire {
     /// boundary, where loss recovery and flow control apply the
     /// backpressure — and the pacing instant, since pulling past a
     /// future `at` would only requeue the same bytes further out.
-    fn flush_quic(&mut self) {
+    fn flush_quic(&mut self, cancelled: &mut impl FnMut() -> bool) {
         loop {
+            if cancelled() {
+                return;
+            }
             if self.outbox.len() >= OUTBOX_CAP_PACKETS {
                 break;
             }
@@ -984,7 +1057,7 @@ impl MasqueWire {
             self.outbox
                 .push_back((Bytes::copy_from_slice(&self.send_buf[..write]), at));
         }
-        self.flush_outbox();
+        self.flush_outbox(cancelled);
     }
 
     /// Poll H3 events and advance the session stage machine. Returns
@@ -1329,10 +1402,21 @@ pub(crate) struct MasqueDriver {
     /// past the value current at spawn ends this actor as Shutdown,
     /// even if a dialer still holds the mailbox sender.
     cancel: Option<tokio::sync::watch::Receiver<u64>>,
+    /// Per-round owner cancellation. Unlike mailbox close this edge is
+    /// explicit even while another clone of the sender remains alive.
+    round_cancel: Option<tokio::sync::watch::Receiver<u64>>,
+    /// Generation value the driver was spawned under, retained because a
+    /// probe cloned mid-pass must compare values rather than depend on
+    /// the clone's own observed-version state.
+    cancel_generation: Option<u64>,
     /// Latched cancellation observation — `watch::Receiver::has_changed`
     /// consumes the edge, so the first observation must stick for every
     /// later admission, reply and loop-pass check.
     cancel_observed: bool,
+    /// Injected front write-pump completion. It is a wake edge while the
+    /// driver runs and the teardown barrier before the terminal verdict
+    /// is published.
+    write_stop: Option<meow_transport::datagram::SocketIoStop>,
     /// Configured inner addresses and TCP buffer sizing, retained for
     /// the freeze-time netstack construction.
     input_src_v4: Option<Ipv4Addr>,
@@ -1346,7 +1430,9 @@ impl MasqueDriver {
         rx: mpsc::Receiver<MasqueMsg>,
         verdict: ExitVerdict,
         cancel: Option<tokio::sync::watch::Receiver<u64>>,
+        round_cancel: Option<tokio::sync::watch::Receiver<u64>>,
     ) -> std::io::Result<Self> {
+        let cancel_generation = cancel.as_ref().map(|rx| *rx.borrow());
         let local = match &input.socket {
             MasqueSocket::Raw(socket) => socket.local_addr()?,
             // The injected association owns no local tuple the peer
@@ -1435,6 +1521,7 @@ impl MasqueDriver {
             },
         );
         let wake = stack.wake();
+        let write_stop = input.socket.write_stop();
 
         Ok(Self {
             wire: MasqueWire {
@@ -1482,7 +1569,10 @@ impl MasqueDriver {
             wake,
             verdict,
             cancel,
+            round_cancel,
+            cancel_generation,
             cancel_observed: false,
+            write_stop,
             handshake_deadline: StdInstant::now() + input.handshake_timeout,
             handshake_timeout: input.handshake_timeout,
             last_service_bytes: 0,
@@ -1731,6 +1821,20 @@ impl MasqueDriver {
         }
     }
 
+    fn cancellation_probe(&self) -> impl FnMut() -> bool {
+        let observed = self.cancel_observed;
+        let generation = self.cancel_generation;
+        let mut cancel = self.cancel.clone();
+        let mut round_cancel = self.round_cancel.clone();
+        move || {
+            observed
+                || cancel.as_mut().is_some_and(|rx| {
+                    rx.has_changed().unwrap_or(true) || Some(*rx.borrow()) != generation
+                })
+                || round_cancel.as_mut().is_some_and(|rx| *rx.borrow() != 0)
+        }
+    }
+
     fn cancelled(&mut self) -> bool {
         if self.cancel_observed {
             return true;
@@ -1743,7 +1847,11 @@ impl MasqueDriver {
             || self
                 .cancel
                 .as_mut()
-                .is_some_and(|rx| rx.has_changed().unwrap_or(true));
+                .is_some_and(|rx| rx.has_changed().unwrap_or(true))
+            || self
+                .round_cancel
+                .as_mut()
+                .is_some_and(|rx| *rx.borrow() != 0);
         self.cancel_observed |= changed;
         changed
     }
@@ -1755,7 +1863,8 @@ impl MasqueDriver {
         }
         // The first flight leaves immediately — handshake overlap is
         // the whole point of actor-first construction.
-        self.wire.flush_quic();
+        let mut probe = self.cancellation_probe();
+        self.wire.flush_quic(&mut probe);
         let mut exit = ExitClass::Shutdown;
         // quiche's timer, re-armed only when its deadline moves — the
         // hysteria2 driver's pattern: `on_timeout` must fire on the
@@ -1783,7 +1892,10 @@ impl MasqueDriver {
             // frame is processed; it must outrank the candidate deadline,
             // which otherwise rewrites an explicit certificate refusal
             // into a network timeout before `is_closed` becomes true.
-            if peer_refused_client_certificate(&self.wire.conn, self.wire.ready_since.is_none()) {
+            if peer_refused_client_certificate(
+                &self.wire.conn,
+                self.wire.conn.is_established() && self.wire.ready_since.is_none(),
+            ) {
                 debug!(
                     "masque {}: peer refused the client certificate",
                     self.wire.name
@@ -1817,7 +1929,7 @@ impl MasqueDriver {
                     ExitClass::PinMismatch
                 } else if peer_refused_client_certificate(
                     &self.wire.conn,
-                    self.wire.ready_since.is_none(),
+                    self.wire.conn.is_established() && self.wire.ready_since.is_none(),
                 ) {
                     // A CRYPTO_ERROR certificate alert is the peer's
                     // explicit refusal of the presented client
@@ -1895,7 +2007,16 @@ impl MasqueDriver {
             if self.wire.last_wire_activity.elapsed() >= keepalive_period {
                 let _ = self.wire.conn.send_ack_eliciting();
             }
-            self.wire.flush_quic();
+            if self.cancelled() {
+                debug!(
+                    "masque {}: cancellation observed before wire egress",
+                    self.wire.name
+                );
+                exit = ExitClass::Shutdown;
+                break 'outer;
+            }
+            let mut probe = self.cancellation_probe();
+            self.wire.flush_quic(&mut probe);
 
             if let Some(rejected) = self.wire.rejected_udp_len.take() {
                 // Distinguish what the kernel refused. A size above the
@@ -2006,6 +2127,28 @@ impl MasqueDriver {
                         break 'outer;
                     }
                 },
+                _ = async {
+                    match self.write_stop.clone() {
+                        Some(stop) => stop.wait().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let error = self
+                        .wire
+                        .socket
+                        .terminal_send_error()
+                        .unwrap_or_else(|| std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "front UDP write pump stopped",
+                        ));
+                    warn!(
+                        "masque {}: front UDP write pump stopped ({error})",
+                        self.wire.name
+                    );
+                    self.verdict.record_terminal_io_error(&error);
+                    exit = ExitClass::Network;
+                    break 'outer;
+                },
                 _ = self.wake.notified() => {},
                 () = &mut timer, if armed.is_some() => {
                     armed = None;
@@ -2023,6 +2166,10 @@ impl MasqueDriver {
         if let Some(status) = self.wire.exit_http_status {
             self.verdict.record_http_status(status);
         }
+        self.wire.socket.close();
+        if let Some(stop) = self.write_stop.clone() {
+            stop.wait().await;
+        }
         self.verdict.mark(exit, self.wire.ready_since.is_some());
         debug!("masque {}: driver stopped ({exit:?})", self.wire.name);
     }
@@ -2033,8 +2180,10 @@ impl MasqueDriver {
 /// refused client certificate produces on cf-connect-ip) is the
 /// explicit-auth-refusal set. quiche 0.30 does not expose the close
 /// frame's packet-number space, so the driver only trusts that family in
-/// the pre-Ready authentication window; after MASQUE is carrying traffic
-/// the same code is ordinary transport failure, not certificate proof.
+/// a completed mutually authenticated handshake but before MASQUE Ready;
+/// before handshake completion the frame's protection evidence is
+/// insufficient, and after Ready the same code is ordinary transport
+/// failure, not certificate proof.
 fn peer_refused_client_certificate(conn: &quiche::Connection, authentication_window: bool) -> bool {
     if !authentication_window {
         return false;
@@ -2090,13 +2239,14 @@ pub(crate) fn spawn_driver(
     tokio::task::JoinHandle<()>,
     ExitVerdict,
 )> {
-    spawn_driver_with_cancel(input, None)
+    spawn_driver_with_cancel(input, None, None)
 }
 
 /// [`spawn_driver`] with the adapter's generation cancellation wired in.
 pub(crate) fn spawn_driver_with_cancel(
     input: DriverInput,
     cancel: Option<tokio::sync::watch::Receiver<u64>>,
+    round_cancel: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> std::io::Result<(
     mpsc::Sender<MasqueMsg>,
     tokio::task::JoinHandle<()>,
@@ -2104,7 +2254,7 @@ pub(crate) fn spawn_driver_with_cancel(
 )> {
     let (tx, rx) = mpsc::channel::<MasqueMsg>(ACTOR_MAILBOX);
     let verdict = ExitVerdict::default();
-    let driver = MasqueDriver::new(input, rx, verdict.clone(), cancel)?;
+    let driver = MasqueDriver::new(input, rx, verdict.clone(), cancel, round_cancel)?;
     let handle = tokio::spawn(driver.run());
     Ok((tx, handle, verdict))
 }
@@ -2122,6 +2272,48 @@ pub(crate) async fn raw_socket_for(peer: SocketAddr) -> std::io::Result<MasqueSo
     let socket = UdpSocket::bind(bind).await?;
     socket.connect(peer).await?;
     Ok(MasqueSocket::Raw(socket))
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::*;
+
+    /// Current readiness and historical readiness are different facts:
+    /// a candidate that exited after Ready is terminal evidence, never
+    /// a publishable session.
+    #[test]
+    fn terminal_mark_revokes_current_ready_but_keeps_history() {
+        let verdict = ExitVerdict::default();
+        verdict.mark_ready(true, false);
+        assert!(verdict.is_ready());
+        verdict.mark(ExitClass::Network, true);
+        assert!(!verdict.is_ready());
+        assert!(verdict.was_ready());
+        assert_eq!(verdict.class(), ExitClass::Network);
+    }
+
+    /// A transient pressure error observed before the write pump's
+    /// fatal refusal must not mask the errno that actually killed the
+    /// association.
+    #[cfg(unix)]
+    #[test]
+    fn terminal_write_error_outranks_transient_feedback() {
+        let verdict = ExitVerdict::default();
+        verdict.record_io_error(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+        verdict.record_terminal_io_error(&std::io::Error::from_raw_os_error(libc::EMSGSIZE));
+        let detail = verdict.io_error_detail().expect("terminal detail retained");
+        assert_eq!(detail.raw_os_error(), Some(libc::EMSGSIZE));
+    }
+
+    /// Several EMSGSIZE outcomes can arrive in one asynchronous batch;
+    /// the smallest rejected datagram is the only conservative shrink
+    /// input.
+    #[test]
+    fn rejection_batch_keeps_the_smallest_size() {
+        assert!(record_rejected_datagram(None, 1400));
+        assert!(record_rejected_datagram(Some(1400), 1200));
+        assert!(!record_rejected_datagram(Some(1200), 1400));
+    }
 }
 
 #[cfg(test)]
