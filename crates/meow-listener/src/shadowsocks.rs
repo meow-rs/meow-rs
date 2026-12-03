@@ -82,8 +82,9 @@ pub struct ShadowsocksListener {
     udp: bool,
     obfs: ObfsKind,
     max_connections: usize,
-    /// Keepalive posture applied to every accepted socket (see
-    /// [`crate::keepalive`]); `enabled: false` writes no sockopts.
+    /// Keepalive knobs applied to every accepted socket (see
+    /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
+    /// sockopts. `TCP_NODELAY` is unconditional.
     tcp_keepalive: TcpKeepaliveConfig,
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (TCP and UDP).
@@ -370,17 +371,17 @@ impl ShadowsocksListener {
         S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
         F: Fn(TcpStream) -> S + Clone + Send + Sync + 'static,
     {
-        // Wrap the codec `map` once so keepalive lands on the raw accepted
-        // socket — before obfs wrapping and SS decryption, the earliest
-        // point this listener sees the TcpStream. `ka` is Copy; `name` is
-        // an `Arc<str>` so `accept_map`'s per-connection `map.clone()` costs
-        // a refcount bump, not a heap alloc.
+        // Wrap the codec `map` once so socket posture lands on the raw
+        // accepted socket — before obfs wrapping and SS decryption, the
+        // earliest point this listener sees the TcpStream. `ka` is Copy;
+        // `name` is an `Arc<str>` so `accept_map`'s per-connection
+        // `map.clone()` costs a refcount bump, not a heap alloc.
         let map = {
             let ka = self.tcp_keepalive;
             let name: Arc<str> = self.name.as_str().into();
             let inner = map;
             move |t: TcpStream| {
-                crate::keepalive::apply(&t, ka, &name);
+                crate::tcp_posture::apply(&t, ka, &name);
                 inner(t)
             }
         };

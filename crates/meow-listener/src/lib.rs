@@ -5,7 +5,7 @@
 
 pub mod sniffer;
 
-// Inbound-socket TCP keepalive applied at accept time — compiled only when
+// Inbound-socket TCP posture applied at accept time — compiled only when
 // at least one TCP listener that calls it is enabled (a listener-less
 // build would otherwise trip dead-code lints on it).
 #[cfg(any(
@@ -15,7 +15,7 @@ pub mod sniffer;
     feature = "listener-anytls",
     feature = "listener-vless"
 ))]
-mod keepalive;
+mod tcp_posture;
 
 #[cfg(any(feature = "listener-anytls", feature = "listener-vless"))]
 mod pem;

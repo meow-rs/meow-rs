@@ -1,18 +1,18 @@
-//! Inbound-socket TCP keepalive: every TCP socket a listener *accepts* gets
-//! `SO_KEEPALIVE` plus the configured idle/interval/probe knobs applied
-//! before any handshake or relay traffic, so a silently-dead LAN peer is
-//! reaped by the kernel instead of pinning a connection (and its
-//! `max_connections` permit) forever. Mirrors the posture Go's `net`
-//! package applied implicitly to every accepted socket — lost in the
-//! tokio port — restored here as a configurable knob.
+//! Accepted-socket TCP posture: every TCP socket a listener *accepts* gets
+//! `TCP_NODELAY` plus, when configured, `SO_KEEPALIVE` and the
+//! idle/interval/probe knobs applied before any handshake or relay traffic.
+//! Nodelay keeps short proxy writes from being held behind Nagle/delayed-ACK
+//! interactions; keepalive lets the kernel reap a silently-dead LAN peer
+//! instead of pinning a connection (and its `max_connections` permit)
+//! forever.
 //!
-//! Application is best-effort: a failed `setsockopt` degrades to "no
-//! keepalive" and logs at debug, never `warn` — a lost keepalive is a soft
-//! degradation, not a misconfiguration.
+//! Application is best-effort: a failed `setsockopt` never rejects or drops
+//! the connection. Keepalive failure logs at debug, never `warn` — a lost
+//! keepalive is a soft degradation, not a misconfiguration.
 
-/// Apply `cfg`'s keepalive posture to an accepted inbound `stream`.
-/// `cfg.enabled == false` performs no `setsockopt` at all. `listener`
-/// names the owning listener so a multi-inbound failure log stays
+/// Apply the accepted-socket posture to `stream`. `TCP_NODELAY` is
+/// unconditional; `cfg.enabled == false` skips only the keepalive knobs.
+/// `listener` names the owning listener so a multi-inbound failure log stays
 /// attributable.
 #[cfg(any(unix, windows))]
 pub(crate) fn apply(
@@ -20,6 +20,7 @@ pub(crate) fn apply(
     cfg: meow_common::TcpKeepaliveConfig,
     listener: &str,
 ) {
+    let _ = stream.set_nodelay(true);
     if !cfg.enabled {
         return;
     }
@@ -70,15 +71,16 @@ pub(crate) fn apply(
     }
 }
 
-/// Non-unix/windows stub (mirrors the anytls gate): exotic targets degrade
-/// silently to no keepalive — the relay idle timeout still bounds the
-/// connection.
+/// Non-unix/windows keepalive stub (mirrors the anytls gate): exotic targets
+/// still get `TCP_NODELAY`, then degrade silently to no keepalive — the relay
+/// idle timeout still bounds the connection.
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn apply(
-    _stream: &tokio::net::TcpStream,
+    stream: &tokio::net::TcpStream,
     _cfg: meow_common::TcpKeepaliveConfig,
     _listener: &str,
 ) {
+    let _ = stream.set_nodelay(true);
 }
 
 #[cfg(test)]
@@ -127,6 +129,29 @@ mod tests {
                 meow_common::tcp_opts::DEFAULT_TCP_KEEPALIVE_PROBES
             );
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn apply_sets_nodelay_even_when_keepalive_is_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+
+        apply(
+            &accepted,
+            meow_common::TcpKeepaliveConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            "test",
+        );
+
+        assert!(
+            accepted.nodelay().unwrap(),
+            "accepted socket must report TCP_NODELAY after apply"
+        );
     }
 
     #[cfg(any(unix, windows))]

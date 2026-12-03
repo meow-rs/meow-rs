@@ -17,6 +17,9 @@ use tracing::{debug, error, info, warn};
 /// holds RSS to ~50 MB on top of an ~18 MB idle baseline.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
+#[cfg(test)]
+type AcceptedSocketInspector = Arc<dyn Fn(&tokio::net::TcpStream) + Send + Sync>;
+
 pub struct MixedListener {
     tunnel: Tunnel,
     listen_addr: SocketAddr,
@@ -24,8 +27,9 @@ pub struct MixedListener {
     name: String,
     auth: Option<Arc<AuthConfig>>,
     max_connections: usize,
-    /// Keepalive posture applied to every accepted socket (see
-    /// [`crate::keepalive`]); `enabled: false` writes no sockopts.
+    /// Keepalive knobs applied to every accepted socket (see
+    /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
+    /// sockopts. `TCP_NODELAY` is unconditional.
     tcp_keepalive: TcpKeepaliveConfig,
     /// `lan-allowed-ips`/`lan-disallowed-ips` — the shared inbound ACL
     /// checked against the remote IP right after `accept` (upstream's
@@ -41,6 +45,10 @@ pub struct MixedListener {
     /// socket itself is marked by the caller at bind; accepted sockets
     /// inherit it, the separately bound UDP relay does not). Linux only.
     routing_mark: Option<u32>,
+    /// Unit-test observer invoked after accept-time socket posture is
+    /// applied and before the stream moves into its protocol task.
+    #[cfg(test)]
+    accepted_socket_inspector: Option<AcceptedSocketInspector>,
 }
 
 impl MixedListener {
@@ -56,7 +64,15 @@ impl MixedListener {
             lan_acl: None,
             route_override: None,
             routing_mark: None,
+            #[cfg(test)]
+            accepted_socket_inspector: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_accepted_socket_inspector(mut self, inspector: AcceptedSocketInspector) -> Self {
+        self.accepted_socket_inspector = Some(inspector);
+        self
     }
 
     /// Override the cap on in-flight inbound connections (default
@@ -212,10 +228,14 @@ impl MixedListener {
                 }
             }
 
-            // Earliest point in the accepted socket's life: keepalive must
-            // be set before protocol peek/handshake/relay so a dead peer is
-            // reaped even if the conn stalls mid-handshake.
-            crate::keepalive::apply(&stream, self.tcp_keepalive, &self.name);
+            // Earliest point in the accepted socket's life: posture must be
+            // set before protocol peek/handshake/relay so nodelay covers the
+            // first bytes and a dead peer is reaped even mid-handshake.
+            crate::tcp_posture::apply(&stream, self.tcp_keepalive, &self.name);
+            #[cfg(test)]
+            if let Some(inspector) = &self.accepted_socket_inspector {
+                inspector(&stream);
+            }
 
             let tunnel = self.tunnel.clone();
             let sniffer = self.sniffer.clone();
@@ -301,5 +321,54 @@ async fn handle_connection(
             route_override.as_ref(),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    fn test_tunnel() -> Tunnel {
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        Tunnel::new(resolver)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accepted_socket_has_tcp_nodelay_enabled() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = socket.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let inspector: AcceptedSocketInspector = Arc::new(move |stream| {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(stream.nodelay().unwrap_or(false));
+            }
+        });
+        let listener = MixedListener::new(test_tunnel(), bound, "nodelay-test".into())
+            .with_accepted_socket_inspector(inspector);
+        let server = tokio::spawn(async move {
+            let _ = listener.run_on(socket).await;
+        });
+
+        let client = TcpStream::connect(bound).await.unwrap();
+        let nodelay = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .expect("mixed listener did not accept the probe connection")
+            .expect("accept observer channel closed");
+        assert!(
+            nodelay,
+            "mixed listener accepted socket must carry TCP_NODELAY"
+        );
+
+        drop(client);
+        server.abort();
     }
 }
