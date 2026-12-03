@@ -1124,11 +1124,9 @@ fn parse_masque(
     let sni = match opt_str("sni")? {
         None | Some("") => meow_proxy::masque::DEFAULT_SNI.to_string(),
         Some(s) => {
-            if s.parse::<IpAddr>().is_ok()
-                || s.contains('/')
-                || s.chars().any(|c| c.is_control() || c.is_whitespace())
-                || s.len() > 253
-            {
+            // `is_valid_host` also accepts IP literals, which an SNI
+            // ClientHello must never carry — reject them first.
+            if s.parse::<IpAddr>().is_ok() || !meow_common::is_valid_host(s) {
                 return Err(format!("{tag}: 'sni' must be a valid DNS hostname"));
             }
             s.to_string()
@@ -1143,26 +1141,40 @@ fn parse_masque(
             let map = v
                 .as_object()
                 .ok_or_else(|| format!("{tag}: 'ip-stack' must be a mapping"))?;
-            match map.get("mode").and_then(|m| m.as_str()) {
-                None | Some("") | Some("auto") | Some("mips") => {}
-                Some("gvisor") => {
-                    return Err(format!("{tag}: 'ip-stack.mode: gvisor' is not implemented"));
-                }
-                Some(other) => {
-                    return Err(format!(
-                        "{tag}: 'ip-stack.mode' {other:?} is not a valid value"
-                    ));
+            // Presence/type/value are checked per field: a wrong-typed
+            // nested value is a config error, never silent omission.
+            match map.get("mode") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(s)) => match s.as_str() {
+                    "" | "auto" | "mips" => {}
+                    "gvisor" => {
+                        return Err(format!("{tag}: 'ip-stack.mode: gvisor' is not implemented"));
+                    }
+                    other => {
+                        return Err(format!(
+                            "{tag}: 'ip-stack.mode' {other:?} is not a valid value"
+                        ));
+                    }
+                },
+                Some(_) => {
+                    return Err(format!("{tag}: 'ip-stack.mode' must be a string"));
                 }
             }
-            if map
-                .get("congestion-controller")
-                .and_then(|c| c.as_str())
-                .is_some_and(|c| !c.is_empty())
-            {
-                tracing::warn!(
-                    "{tag}: 'ip-stack.congestion-controller' is ignored — use \
-                     top-level 'congestion-controller'"
-                );
+            match map.get("congestion-controller") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(s)) => {
+                    if !s.is_empty() {
+                        tracing::warn!(
+                            "{tag}: 'ip-stack.congestion-controller' is ignored — use \
+                             top-level 'congestion-controller'"
+                        );
+                    }
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "{tag}: 'ip-stack.congestion-controller' must be a string"
+                    ));
+                }
             }
         }
     }
@@ -6338,6 +6350,68 @@ mod tests {
             static_placeholder_adapter_type(&node),
             meow_common::AdapterType::Masque
         );
+    }
+
+    /// P1-9: nested `ip-stack` fields are validated by presence, type
+    /// and value — a boolean `mode` must not collapse into `None` and
+    /// pass as "omitted", and a non-string congestion-controller is a
+    /// type error rather than a silently skipped diagnostic.
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_ip_stack_nested_fields_validate_type_and_value() {
+        // Wrong-typed `mode` — previously read through `as_str()` as None.
+        let err = parse_masque("m", &masque_node("ip-stack: {mode: true}\n")).unwrap_err();
+        assert!(err.contains("ip-stack"), "{err}");
+        let err = parse_masque("m", &masque_node("ip-stack: {mode: 7}\n")).unwrap_err();
+        assert!(err.contains("ip-stack"), "{err}");
+        // gvisor remains the known-unimplemented rejection.
+        let err = parse_masque("m", &masque_node("ip-stack: {mode: gvisor}\n")).unwrap_err();
+        assert!(err.contains("not implemented"), "{err}");
+        // Wrong-typed congestion-controller — a type error, not silence.
+        let err =
+            parse_masque("m", &masque_node("ip-stack: {congestion-controller: 1}\n")).unwrap_err();
+        assert!(err.contains("congestion-controller"), "{err}");
+        // Valid spellings still parse: absent mode, empty/auto/mips.
+        for yaml in [
+            "ip-stack: {}\n",
+            "ip-stack: {mode: ''}\n",
+            "ip-stack: {mode: auto}\n",
+            "ip-stack: {mode: mips}\n",
+            "ip-stack: {mode: mips, congestion-controller: ''}\n",
+            "ip-stack: {congestion-controller: bbr}\n",
+        ] {
+            parse_masque("m", &masque_node(yaml))
+                .unwrap_or_else(|e| panic!("{yaml:?} must parse: {e}"));
+        }
+    }
+
+    /// P1-9: `sni` reuses the shared DNS-name validation — an embedded
+    /// port (`host.example:443`) is not a hostname and must fail at
+    /// parse time, exactly like the IP/URL/control forms already do.
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_sni_rejects_embedded_port_and_non_hostnames() {
+        for bad in [
+            "sni: host.example:443\n",
+            "sni: 'host.example:443'\n",
+            "sni: https://host.example\n",
+            "sni: 192.0.2.1\n",
+            "sni: 'bad host.example'\n",
+            "sni: 'ho..st.example'\n",
+        ] {
+            assert!(
+                parse_masque("m", &masque_node(bad)).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        for good in [
+            "sni: consumer-masque.cloudflareclient.com\n",
+            "sni: host.example\n",
+            "sni: ''\n",
+        ] {
+            parse_masque("m", &masque_node(good))
+                .unwrap_or_else(|e| panic!("{good:?} must parse: {e}"));
+        }
     }
 
     /// Omitted `smux:` pool fields resolve to `MuxOptions::default` — the
