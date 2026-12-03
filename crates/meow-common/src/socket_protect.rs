@@ -1699,6 +1699,20 @@ pub async fn resolve_host_all(host: &str, port: u16) -> io::Result<Vec<SocketAdd
     resolve_addrs(host, port).await
 }
 
+/// Resolve through the platform system path only — the warm cache plus
+/// libc resolution (OpenHarmony substitutes its protected bootstrap
+/// hook), never the installed `HostResolver`. Callers that own a
+/// separate DNS namespace (e.g. an encrypted proxy's inner destination
+/// view) use this when no dedicated resolver slot exists, so the
+/// lookup neither enters the endpoint hook nor bypasses the platform's
+/// protected bootstrap.
+pub async fn resolve_host_all_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if let Some(ip) = crate::metadata_ip_literal(host) {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    resolve_addrs_system(host, port).await
+}
+
 /// Bind an outbound UDP socket to `local`. On Android, applies the
 /// installed `SocketProtector` (if any) to the socket fd before `bind()`.
 /// Desktop targets apply the installed outbound-interface binding, which is
