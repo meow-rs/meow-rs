@@ -340,18 +340,34 @@ struct UdpFrontLeaseState {
     /// to the member instance this association must keep replaying. The
     /// chronological dispatch proof is `events`; this map is not a path.
     picks: std::collections::HashMap<usize, Arc<dyn Proxy>>,
-    /// Ordered successful-dispatch traversal: every dialer root and every
-    /// first-time group pick, including transparent nested delegation.
+    /// Ordered successful-dispatch traversal: dialer roots and group picks,
+    /// including transparent nested delegation. Failed or cancelled frames
+    /// truncate their events again; the fixed picks table may survive them.
     events: Vec<Arc<dyn Proxy>>,
-    /// Root objects already present in `events`; retries replaying the same
-    /// association must not duplicate their root, while a different nested
-    /// root (a bare inner front included) must remain visible.
-    roots: Vec<Arc<dyn Proxy>>,
-    /// Transparent delegation re-enters `ProxyDialer` in the same task.
-    /// Only the outermost frame wraps the association for hop traffic;
-    /// nested frames contribute path events but must not count the same
-    /// bytes a second time.
-    dial_depth: usize,
+    /// Live `ProxyDialer` frames, innermost last. A frame boundary is what
+    /// lets nested protocol associations in one task account separately.
+    frames: Vec<UdpDialFrame>,
+}
+
+struct UdpDialFrame {
+    root: Arc<dyn Proxy>,
+    /// Index in `events` at which this frame's root was appended.
+    start: usize,
+    /// Event positions at which nested `ProxyDialer` frames started. The
+    /// first one ends this frame's own dispatch segment; later events belong
+    /// to the protocol's underlying association, not to this boundary.
+    nested_roots: Vec<usize>,
+    /// Set by a transparent shim after it forwarded a child association.
+    transparent_child: bool,
+    child_carrier: Option<Arc<dyn Proxy>>,
+    child_path: Option<Vec<Arc<dyn Proxy>>>,
+}
+
+/// The accounting and path facts one committed `ProxyDialer` frame owns.
+pub(crate) struct UdpFrontDialFacts {
+    pub(crate) carrier: Arc<dyn Proxy>,
+    pub(crate) path: Vec<Arc<dyn Proxy>>,
+    pub(crate) transparent_child: bool,
 }
 
 /// The actual UDP front path committed inside one association setup, in
@@ -370,53 +386,114 @@ impl UdpFrontLeasePath {
     }
 }
 
-/// Record the root object a UDP association is being dialed through.
-/// Re-entering through transparent `dialer-proxy` records that inner root
-/// too; repeating the same root on a retry does not duplicate it.
-pub(crate) fn note_udp_front_root(root: &Arc<dyn Proxy>) {
-    let _ = UDP_FRONT_LEASE.try_with(|lease| {
-        let mut lease = lease.borrow_mut();
-        if lease.roots.iter().any(|old| Arc::ptr_eq(old, root)) {
-            return;
-        }
-        lease.roots.push(Arc::clone(root));
-        lease.events.push(Arc::clone(root));
-    });
-}
-
-/// The terminal carrier the current lease actually dispatched through,
-/// if this task is inside one.
-pub(crate) fn leased_udp_front_carrier() -> Option<Arc<dyn Proxy>> {
-    UDP_FRONT_LEASE
-        .try_with(|lease| lease.borrow().events.last().cloned())
-        .ok()
-        .flatten()
-}
-
-/// Enter one concrete `ProxyDialer` UDP dispatch. The returned depth is 0
-/// for the outermost association owner; the guard restores the depth even
-/// when the dial future is cancelled.
-pub(crate) fn enter_udp_front_dial() -> (usize, UdpFrontDialDepthGuard) {
-    let depth = UDP_FRONT_LEASE
+/// Enter one concrete `ProxyDialer` UDP dispatch and append its root to
+/// the dispatch proof. The guard is cancellation-safe: unless it is
+/// committed, popping the frame also discards every path event the attempt
+/// added (while leaving the fixed group-pick table intact for convergence).
+pub(crate) fn enter_udp_front_dial(root: &Arc<dyn Proxy>) -> UdpFrontDialGuard {
+    let active = UDP_FRONT_LEASE
         .try_with(|lease| {
             let mut lease = lease.borrow_mut();
-            let depth = lease.dial_depth;
-            lease.dial_depth = lease.dial_depth.saturating_add(1);
-            depth
+            let start = lease.events.len();
+            lease.events.push(Arc::clone(root));
+            if let Some(parent) = lease.frames.last_mut() {
+                parent.nested_roots.push(start);
+            }
+            lease.frames.push(UdpDialFrame {
+                root: Arc::clone(root),
+                start,
+                nested_roots: Vec::new(),
+                transparent_child: false,
+                child_carrier: None,
+                child_path: None,
+            });
         })
-        .unwrap_or(0);
-    (depth, UdpFrontDialDepthGuard)
+        .is_ok();
+    UdpFrontDialGuard {
+        active,
+        committed: false,
+    }
 }
 
-pub(crate) struct UdpFrontDialDepthGuard;
+pub(crate) struct UdpFrontDialGuard {
+    active: bool,
+    committed: bool,
+}
 
-impl Drop for UdpFrontDialDepthGuard {
+impl UdpFrontDialGuard {
+    /// Commit the successful dispatch and return the facts belonging to
+    /// this frame's own protocol boundary. A transparently forwarded child
+    /// keeps the child's terminal carrier; otherwise the carrier is the
+    /// terminal object of this frame's own dispatch segment.
+    pub(crate) fn commit(mut self) -> Option<UdpFrontDialFacts> {
+        if !self.active {
+            return None;
+        }
+        let facts = UDP_FRONT_LEASE.try_with(|lease| {
+            let mut lease = lease.borrow_mut();
+            let frame = lease.frames.pop()?;
+            let len = lease.events.len();
+            let own_end = frame
+                .nested_roots
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(len)
+                .min(len);
+            let own_carrier = if own_end > frame.start {
+                Arc::clone(&lease.events[own_end - 1])
+            } else {
+                Arc::clone(&frame.root)
+            };
+            let path = lease.events.clone();
+            let transparent_child = frame.transparent_child;
+            let carrier = if transparent_child {
+                frame.child_carrier.unwrap_or(own_carrier)
+            } else {
+                own_carrier
+            };
+            let path = if transparent_child {
+                frame.child_path.unwrap_or(path)
+            } else {
+                path
+            };
+            Some(UdpFrontDialFacts {
+                carrier,
+                path,
+                transparent_child,
+            })
+        });
+        self.committed = facts.is_ok();
+        facts.ok().flatten()
+    }
+}
+
+impl Drop for UdpFrontDialGuard {
     fn drop(&mut self) {
+        if !self.active || self.committed {
+            return;
+        }
         let _ = UDP_FRONT_LEASE.try_with(|lease| {
             let mut lease = lease.borrow_mut();
-            lease.dial_depth = lease.dial_depth.saturating_sub(1);
+            if let Some(frame) = lease.frames.pop() {
+                lease.events.truncate(frame.start);
+            }
         });
     }
+}
+
+/// Mark the frame now completing as a transparent forwarder of the child
+/// association described by `carrier`/`path`. Only shims that return the
+/// child association unchanged may call this; an encapsulating protocol
+/// must create its own counted boundary instead.
+pub(crate) fn mark_udp_transparent_delegation(carrier: Arc<dyn Proxy>, path: Vec<Arc<dyn Proxy>>) {
+    let _ = UDP_FRONT_LEASE.try_with(|lease| {
+        if let Some(frame) = lease.borrow_mut().frames.last_mut() {
+            frame.transparent_child = true;
+            frame.child_carrier = Some(carrier);
+            frame.child_path = Some(path);
+        }
+    });
 }
 
 /// Run a UDP association inside the caller's lease when one exists, or
@@ -482,6 +559,30 @@ pub(crate) fn udp_pick_with_lease(
         .ok()
         .flatten();
     if let Some(existing) = existing {
+        let _ = UDP_FRONT_LEASE.try_with(|lease| {
+            let mut lease = lease.borrow_mut();
+            let (start, end) = lease
+                .frames
+                .last()
+                .map_or((0, lease.events.len()), |frame| {
+                    (
+                        frame.start,
+                        frame
+                            .nested_roots
+                            .iter()
+                            .copied()
+                            .min()
+                            .unwrap_or(lease.events.len())
+                            .min(lease.events.len()),
+                    )
+                });
+            if !lease.events[start..end]
+                .iter()
+                .any(|event| Arc::ptr_eq(event, &existing))
+            {
+                lease.events.push(Arc::clone(&existing));
+            }
+        });
         return Some(existing);
     }
     let picked = pick()?;

@@ -294,11 +294,14 @@ impl ProxyAdapter for DialerProxyAdapter {
                 }
             },
         };
-        let conn = NamedProxyDialer::new(self.dialer.clone())
-            .dial_udp_conn(target, metadata.is_internal())
+        let dispatch = NamedProxyDialer::new(self.dialer.clone())
+            .dial_udp_conn_dispatch(target, metadata.is_internal())
             .await
             .map_err(|e| MeowError::io_with("dialer-proxy udp", e))?;
-        Ok(Box::new(ArcPacketConn(conn)))
+        if let Some(carrier) = dispatch.carrier.clone() {
+            super::mark_udp_transparent_delegation(carrier, dispatch.path.clone());
+        }
+        Ok(Box::new(ArcPacketConn(dispatch.conn)))
     }
 
     /// As a relay hop the chain already defines the path; do not re-apply the

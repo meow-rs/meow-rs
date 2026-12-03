@@ -132,6 +132,30 @@ impl std::fmt::Display for UdpTarget {
     }
 }
 
+/// The result of one concrete UDP association dispatch.
+///
+/// `carrier` and `path` are instance identities, not display names: they
+/// describe the successful dispatch that produced `conn`. `transparent`
+/// means the association is a child association forwarded unchanged through
+/// groups/relays/shims, so only the child boundary may carry byte counters.
+pub struct UdpDialDispatch {
+    pub conn: Arc<dyn ProxyPacketConn>,
+    pub carrier: Option<Arc<dyn Proxy>>,
+    pub path: Vec<Arc<dyn Proxy>>,
+    pub transparent: bool,
+}
+
+impl UdpDialDispatch {
+    pub fn opaque(conn: Arc<dyn ProxyPacketConn>) -> Self {
+        Self {
+            conn,
+            carrier: None,
+            path: Vec::new(),
+            transparent: false,
+        }
+    }
+}
+
 /// A pluggable dialer for the underlying connection to a proxy server.
 ///
 /// Mirrors mihomo's `C.Dialer` interface.  Adapters call `dial()` instead of
@@ -216,6 +240,20 @@ pub trait TcpDialer: Send + Sync {
             io::ErrorKind::Unsupported,
             "dialer cannot provide a UDP endpoint",
         ))
+    }
+
+    /// [`dial_udp_conn`](Self::dial_udp_conn) plus the successful dispatch
+    /// facts the implementation can prove. Implementations with no routing
+    /// knowledge keep the default opaque result; `ProxyDialer` reports its
+    /// own boundary carrier and committed path.
+    async fn dial_udp_conn_dispatch(
+        &self,
+        remote: UdpTarget,
+        internal: bool,
+    ) -> io::Result<UdpDialDispatch> {
+        self.dial_udp_conn(remote, internal)
+            .await
+            .map(UdpDialDispatch::opaque)
     }
 
     /// Whether [`dial_udp_conn`](Self::dial_udp_conn) can succeed — the
@@ -1559,8 +1597,18 @@ impl TcpDialer for ProxyDialer {
         remote: UdpTarget,
         internal: bool,
     ) -> io::Result<Arc<dyn ProxyPacketConn>> {
+        self.dial_udp_conn_dispatch(remote, internal)
+            .await
+            .map(|dispatch| dispatch.conn)
+    }
+
+    async fn dial_udp_conn_dispatch(
+        &self,
+        remote: UdpTarget,
+        internal: bool,
+    ) -> io::Result<UdpDialDispatch> {
         let inner = async move {
-            let (udp_dial_depth, _udp_dial_depth_guard) = crate::group::enter_udp_front_dial();
+            let udp_dial_guard = crate::group::enter_udp_front_dial(&self.proxy);
             // `proxyDialer.ListenPacket` upstream: the datagram endpoint is the
             // front proxy's UDP relay association to `remote`. `ConnType::Inner`
             // like `dial()` — this is infrastructure traffic, not user inbound.
@@ -1582,9 +1630,6 @@ impl TcpDialer for ProxyDialer {
                     ..Default::default()
                 },
                 UdpTarget::Name { host, port } => {
-                    // Fold a hand-constructed `Name` carrying a bracketed
-                    // literal — `UdpTarget::named` already folds, but the
-                    // enum fields are public (#701).
                     if let Some(ip) = meow_common::metadata_ip_literal(host) {
                         Metadata {
                             network: Network::Udp,
@@ -1611,16 +1656,22 @@ impl TcpDialer for ProxyDialer {
             // `MeowError::Io` chains pass their errno through — a UDP-less
             // front or local fd exhaustion must not cost the member its
             // health (issues #663/#668).
-            crate::group::note_udp_front_root(&self.proxy);
             note_front_hop(&self.proxy, meta.remote_address(), &meta);
             let conn = self
                 .proxy
                 .dial_udp(&meta)
                 .await
                 .map_err(|e| e.into_io_error("dialer-proxy udp"))?;
-            // The lease is the successful dispatch's actual terminal carrier;
-            // a pre-dispatch peek can name a different round-robin member.
-            let counters = crate::group::leased_udp_front_carrier()
+            let facts =
+                udp_dial_guard
+                    .commit()
+                    .unwrap_or_else(|| crate::group::UdpFrontDialFacts {
+                        carrier: Arc::clone(&self.proxy),
+                        path: vec![Arc::clone(&self.proxy)],
+                        transparent_child: false,
+                    });
+            let counters = (!facts.transparent_child)
+                .then_some(&facts.carrier)
                 .filter(|carrier| {
                     !matches!(
                         carrier.adapter_type(),
@@ -1632,12 +1683,17 @@ impl TcpDialer for ProxyDialer {
                     )
                 })
                 .and_then(|carrier| self.traffic.as_deref()?.proxy_counters(carrier.name()));
-            let counters = counters.filter(|_| udp_dial_depth == 0);
-            Ok(match counters {
+            let conn = match counters {
                 Some(traffic) => {
                     Arc::new(CountedHopPacketConn::new(conn, traffic)) as Arc<dyn ProxyPacketConn>
                 }
                 None => Arc::from(conn),
+            };
+            Ok(UdpDialDispatch {
+                conn,
+                carrier: Some(facts.carrier),
+                path: facts.path,
+                transparent: facts.transparent_child,
             })
         };
         crate::group::inherit_or_scope_udp_front_lease(inner).await
@@ -2108,6 +2164,16 @@ impl TcpDialer for NamedProxyDialer {
         remote: UdpTarget,
         internal: bool,
     ) -> io::Result<Arc<dyn ProxyPacketConn>> {
+        self.dial_udp_conn_dispatch(remote, internal)
+            .await
+            .map(|dispatch| dispatch.conn)
+    }
+
+    async fn dial_udp_conn_dispatch(
+        &self,
+        remote: UdpTarget,
+        internal: bool,
+    ) -> io::Result<UdpDialDispatch> {
         // Same guard as `dial_inner`: a UDP-capable node's association
         // setup calls this through the injected dialer, so
         // `node → group → node` cycles recurse here without ever touching
@@ -2121,7 +2187,7 @@ impl TcpDialer for NamedProxyDialer {
                 ))
             },
             async {
-                let result = self.front()?.dial_udp_conn(remote, internal).await;
+                let result = self.front()?.dial_udp_conn_dispatch(remote, internal).await;
                 self.judge_front(&result);
                 result
             },
@@ -4874,6 +4940,116 @@ mod tests {
         }
     }
 
+    /// A UDP front that cannot express a domain target but accepts the
+    /// literal fallback, the shape SS/SOCKS5 chained dials retry through.
+    #[cfg(feature = "masque")]
+    struct NameRefusingUdpProxy(Arc<PipeProxy>);
+
+    #[cfg(feature = "masque")]
+    #[async_trait]
+    impl ProxyAdapter for NameRefusingUdpProxy {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn adapter_type(&self) -> AdapterType {
+            self.0.adapter_type()
+        }
+        fn addr(&self) -> &str {
+            self.0.addr()
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
+            self.0.dial_tcp(metadata).await
+        }
+        async fn dial_udp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+            if !metadata.host.is_empty() {
+                return Err(MeowError::NotSupported("test front: no UDP names".into()));
+            }
+            self.0.dial_udp(metadata).await
+        }
+        fn health(&self) -> &ProxyHealth {
+            self.0.health()
+        }
+    }
+
+    #[cfg(feature = "masque")]
+    impl Proxy for NameRefusingUdpProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    /// First UDP dial never completes; later dials delegate normally. That
+    /// gives the lease test a cancellation point after the group pick is
+    /// fixed but before any dispatch result exists.
+    #[cfg(feature = "masque")]
+    struct BlockingFirstUdpProxy {
+        inner: Arc<PipeProxy>,
+        first: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(feature = "masque")]
+    #[async_trait]
+    impl ProxyAdapter for BlockingFirstUdpProxy {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn adapter_type(&self) -> AdapterType {
+            self.inner.adapter_type()
+        }
+        fn addr(&self) -> &str {
+            self.inner.addr()
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
+            self.inner.dial_tcp(metadata).await
+        }
+        async fn dial_udp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+            if self.first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.dial_udp(metadata).await
+        }
+        fn health(&self) -> &ProxyHealth {
+            self.inner.health()
+        }
+    }
+
+    #[cfg(feature = "masque")]
+    impl Proxy for BlockingFirstUdpProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<DelayHistory> {
+            Vec::new()
+        }
+    }
+
     /// Send `ping` up `stream` and read the greeting back: 4 bytes up,
     /// [`GREETING`] down.
     async fn exchange<S>(stream: &mut S)
@@ -4997,6 +5173,323 @@ mod tests {
         );
     }
 
+    /// Server side of a real SS UDP association, sharing no code with the
+    /// client conn under test beyond the wire format. It records the exact
+    /// ciphertext sizes crossing the front association in both directions
+    /// and echoes a differently-sized plaintext reply.
+    #[cfg(feature = "ss")]
+    struct RecordingSsServerConn {
+        bound: SocketAddr,
+        context: shadowsocks::context::SharedContext,
+        method: shadowsocks::crypto::CipherKind,
+        key: Vec<u8>,
+        client_ciphertexts: Mutex<Vec<usize>>,
+        server_ciphertexts: Mutex<Vec<usize>>,
+        reply_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        reply_rx: Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+    }
+
+    #[cfg(feature = "ss")]
+    impl RecordingSsServerConn {
+        fn new(bound: SocketAddr) -> Self {
+            let method = "aes-256-gcm"
+                .parse::<shadowsocks::crypto::CipherKind>()
+                .unwrap();
+            let config = shadowsocks::config::ServerConfig::new(
+                (bound.ip().to_string().as_str(), bound.port()),
+                "password",
+                method,
+            )
+            .unwrap();
+            let (reply_tx, reply_rx) = tokio::sync::mpsc::unbounded_channel();
+            Self {
+                bound,
+                context: shadowsocks::context::Context::new_shared(
+                    shadowsocks::config::ServerType::Local,
+                ),
+                method,
+                key: config.key().to_vec(),
+                client_ciphertexts: Mutex::new(Vec::new()),
+                server_ciphertexts: Mutex::new(Vec::new()),
+                reply_tx,
+                reply_rx: Mutex::new(reply_rx),
+            }
+        }
+    }
+
+    #[cfg(feature = "ss")]
+    #[async_trait]
+    impl ProxyPacketConn for RecordingSsServerConn {
+        async fn read_packet(&self, buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            let pkt = self
+                .reply_rx
+                .lock()
+                .unwrap()
+                .try_recv()
+                .map_err(|_| MeowError::Proxy("no scripted ss reply".into()))?;
+            let n = pkt.len().min(buf.len());
+            buf[..n].copy_from_slice(&pkt[..n]);
+            Ok((n, self.bound))
+        }
+
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            use shadowsocks::relay::udprelay::crypto_io::{
+                decrypt_client_payload, encrypt_server_payload,
+            };
+            self.client_ciphertexts.lock().unwrap().push(buf.len());
+            let mut pkt = buf.to_vec();
+            let (n, target, control) =
+                decrypt_client_payload(&self.context, self.method, &self.key, &mut pkt, None)
+                    .map_err(|e| MeowError::Proxy(format!("test ss server decrypt: {e}")))?;
+            let mut reply_payload = pkt[..n].to_vec();
+            reply_payload.extend_from_slice(b"/reply");
+            let mut reply = bytes::BytesMut::new();
+            encrypt_server_payload(
+                &self.context,
+                self.method,
+                &self.key,
+                &target,
+                &control.unwrap_or_default(),
+                &reply_payload,
+                &mut reply,
+            );
+            self.server_ciphertexts.lock().unwrap().push(reply.len());
+            let _ = self.reply_tx.send(reply.to_vec());
+            Ok(buf.len())
+        }
+
+        fn local_addr(&self) -> MeowResult<SocketAddr> {
+            Ok(self.bound)
+        }
+
+        fn close(&self) -> MeowResult<()> {
+            Ok(())
+        }
+    }
+
+    /// `Box`-returning view of the shared fake server conn.
+    #[cfg(feature = "ss")]
+    struct SharedPacketConn(Arc<dyn ProxyPacketConn>);
+
+    #[cfg(feature = "ss")]
+    #[async_trait]
+    impl ProxyPacketConn for SharedPacketConn {
+        async fn read_packet(&self, buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            self.0.read_packet(buf).await
+        }
+        async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> MeowResult<usize> {
+            self.0.write_packet(buf, addr).await
+        }
+        fn tracked_write_capability(&self) -> bool {
+            self.0.tracked_write_capability()
+        }
+        async fn write_packet_tracked(
+            &self,
+            buf: &[u8],
+            addr: &SocketAddr,
+            writes: &mut Option<WritePermitBatch>,
+        ) -> MeowResult<usize> {
+            self.0.write_packet_tracked(buf, addr, writes).await
+        }
+        fn local_addr(&self) -> MeowResult<SocketAddr> {
+            self.0.local_addr()
+        }
+        fn close(&self) -> MeowResult<()> {
+            self.0.close()
+        }
+    }
+
+    /// Terminal front leaf `C` in the nested SS counting fixture.
+    #[cfg(feature = "ss")]
+    struct SsFrontLeaf {
+        conn: Arc<RecordingSsServerConn>,
+        health: ProxyHealth,
+    }
+
+    #[cfg(feature = "ss")]
+    #[async_trait]
+    impl ProxyAdapter for SsFrontLeaf {
+        fn name(&self) -> &str {
+            "C"
+        }
+        fn adapter_type(&self) -> AdapterType {
+            AdapterType::Socks5
+        }
+        fn addr(&self) -> &str {
+            "10.0.0.3:443"
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
+            Err(MeowError::NotSupported("test leaf: no TCP".into()))
+        }
+        async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+            Ok(Box::new(SharedPacketConn(Arc::clone(&self.conn) as _)))
+        }
+        fn health(&self) -> &ProxyHealth {
+            &self.health
+        }
+    }
+
+    #[cfg(feature = "ss")]
+    impl Proxy for SsFrontLeaf {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    /// Groups store `Arc<dyn Proxy>`; the fixture's real SS adapter needs
+    /// the same thin leaf wrapper the config build applies outside this crate.
+    #[cfg(feature = "ss")]
+    struct SsLeafProxy(crate::ShadowsocksAdapter);
+
+    #[cfg(feature = "ss")]
+    #[async_trait]
+    impl ProxyAdapter for SsLeafProxy {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn adapter_type(&self) -> AdapterType {
+            self.0.adapter_type()
+        }
+        fn addr(&self) -> &str {
+            self.0.addr()
+        }
+        fn support_udp(&self) -> bool {
+            self.0.support_udp()
+        }
+        async fn dial_tcp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyConn>> {
+            self.0.dial_tcp(metadata).await
+        }
+        async fn dial_udp(&self, metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
+            self.0.dial_udp(metadata).await
+        }
+        fn health(&self) -> &ProxyHealth {
+            self.0.health()
+        }
+    }
+
+    #[cfg(feature = "ss")]
+    impl Proxy for SsLeafProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    /// `MASQUE → SS B → C` is two independent protocol boundaries: B's
+    /// association counts the plaintext its caller reads/writes, while C's
+    /// association counts the ciphertext B actually submits and receives.
+    #[cfg(feature = "ss")]
+    #[tokio::test]
+    async fn nested_ss_udp_counts_each_protocol_boundary_at_its_own_wire_size() {
+        use crate::group::fallback::FallbackGroup;
+
+        let bound: SocketAddr = "127.0.0.1:8388".parse().unwrap();
+        let server = Arc::new(RecordingSsServerConn::new(bound));
+        let c: Arc<dyn Proxy> = Arc::new(SsFrontLeaf {
+            conn: Arc::clone(&server),
+            health: ProxyHealth::new(),
+        });
+        let inner: Arc<dyn Proxy> = Arc::new(FallbackGroup::new("inner", vec![c]));
+
+        let registry = ProxyRegistry::default();
+        let b_dialer = NamedProxyDialer::new(DialerTarget::new("inner", &registry));
+        let b: Arc<dyn Proxy> = Arc::new(SsLeafProxy(
+            crate::ShadowsocksAdapter::new(
+                "B",
+                "127.0.0.1",
+                8388,
+                "password",
+                "aes-256-gcm",
+                true,
+                None,
+                None,
+                None,
+                Arc::new(b_dialer),
+            )
+            .unwrap(),
+        ));
+        let b_member = Arc::clone(&b);
+        let outer: Arc<dyn Proxy> = Arc::new(FallbackGroup::new("outer", vec![b]));
+        registry.publish(Arc::new(HashMap::from([
+            (SmolStr::from("inner"), inner),
+            (SmolStr::from("outer"), outer),
+        ])));
+        let traffic = Arc::new(TestTraffic::default());
+        registry.count_traffic_into(counting_into(&traffic));
+        let dialer = NamedProxyDialer::new(DialerTarget::new("outer", &registry));
+
+        let remote: SocketAddr = "203.0.113.7:29900".parse().unwrap();
+        let dispatch = dialer
+            .dial_udp_conn_dispatch(UdpTarget::Addr(remote), false)
+            .await
+            .unwrap();
+        assert!(
+            dispatch
+                .carrier
+                .as_ref()
+                .is_some_and(|carrier| Arc::ptr_eq(carrier, &b_member)),
+            "the dispatch result names this frame's own protocol boundary"
+        );
+        assert_eq!(
+            dispatch
+                .path
+                .iter()
+                .map(|proxy| proxy.name().to_owned())
+                .collect::<Vec<_>>(),
+            vec!["outer", "B", "inner", "C"]
+        );
+        let conn = dispatch.conn;
+        let target: SocketAddr = "198.51.100.53:53".parse().unwrap();
+        conn.write_packet(b"up", &target).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = conn.read_packet(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"up/reply");
+
+        let up_cipher = server.client_ciphertexts.lock().unwrap()[0];
+        let down_cipher = server.server_ciphertexts.lock().unwrap()[0];
+        assert_ne!(up_cipher, 2, "SS overhead must make ciphertext distinct");
+        assert_ne!(
+            down_cipher, n,
+            "reply ciphertext length must be its own fact"
+        );
+        assert_eq!(
+            traffic.of("B"),
+            Some((2, n as Int)),
+            "B carries exactly the plaintext bytes crossing its association"
+        );
+        assert_eq!(
+            traffic.of("C"),
+            Some((up_cipher as Int, down_cipher as Int)),
+            "C carries exactly the ciphertext bytes B delegated to it"
+        );
+    }
+
     /// A transparent `dialer-proxy` inside the front re-enters a nested
     /// `ProxyDialer`. The association must still be charged once, to the
     /// innermost carrier the successful dispatch actually used — never once
@@ -5038,6 +5531,61 @@ mod tests {
         assert_eq!(traffic.of("transparent-direct"), None);
         assert_eq!(traffic.of("inner"), None);
         assert_eq!(traffic.of("outer"), None);
+    }
+
+    /// Relay forwarding is transparent too: `group → relay → shim → group
+    /// → C` is one association, so only C may carry its bytes even though
+    /// dispatch crosses a relay and re-enters `ProxyDialer` in one task.
+    #[tokio::test]
+    async fn relayed_transparent_udp_front_traffic_is_counted_once_at_the_inner_carrier() {
+        use crate::group::fallback::FallbackGroup;
+        use crate::group::relay::RelayGroup;
+        use crate::group::test_support::MockProxy;
+
+        let c: Arc<dyn Proxy> = PipeProxy::new("C", "10.0.0.10:443");
+        let inner_group: Arc<dyn Proxy> = Arc::new(FallbackGroup::new("inner", vec![c]));
+        let transparent: Arc<dyn Proxy> = MockProxy::new("transparent-direct");
+        let registry = ProxyRegistry::default();
+        let shim: Arc<dyn Proxy> = Arc::new(crate::DialerProxyAdapter::new(
+            Arc::clone(&transparent),
+            DialerTarget::new("inner", &registry),
+        ));
+        let relay: Arc<dyn Proxy> = Arc::new(RelayGroup::new(
+            "relay",
+            vec![shim, MockProxy::new("tail-direct")],
+        ));
+        let outer_group: Arc<dyn Proxy> = Arc::new(FallbackGroup::new("outer", vec![relay]));
+        registry.publish(Arc::new(HashMap::from([
+            (SmolStr::from("inner"), inner_group),
+            (SmolStr::from("outer"), outer_group),
+        ])));
+        let traffic = Arc::new(TestTraffic::default());
+        registry.count_traffic_into(counting_into(&traffic));
+        let dialer = NamedProxyDialer::new(DialerTarget::new("outer", &registry));
+        let remote: SocketAddr = "203.0.113.7:29900".parse().unwrap();
+
+        let conn = dialer
+            .dial_udp_conn(UdpTarget::Addr(remote), false)
+            .await
+            .unwrap();
+        conn.write_packet(b"abcdef", &remote).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = conn.read_packet(&mut buf).await.unwrap();
+
+        assert_eq!(traffic.of("C"), Some((6, n as Int)));
+        for name in [
+            "transparent-direct",
+            "tail-direct",
+            "inner",
+            "relay",
+            "outer",
+        ] {
+            assert_eq!(
+                traffic.of(name),
+                None,
+                "{name} only forwards this association"
+            );
+        }
     }
 
     /// The same nested dispatch proves its full ordered path to the lease:
@@ -5176,6 +5724,122 @@ mod tests {
         );
         assert_eq!(traffic.of("B"), None, "the outside dial is uncounted");
         assert_eq!(traffic.of("C"), None, "a fresh re-pick must not charge C");
+    }
+
+    /// A failed `Name` attempt may keep the fixed group pick for retry, but
+    /// its dispatch events and accounting attribution must be discarded.
+    /// The literal fallback therefore replays A even though round-robin
+    /// would otherwise advance to B, and the successful path contains no
+    /// failed-attempt residue.
+    #[cfg(feature = "masque")]
+    #[tokio::test]
+    async fn failed_name_udp_attempt_replays_the_fixed_member_without_path_residue() {
+        use crate::group::load_balance::{LbStrategy, LoadBalanceGroup};
+
+        let a_inner = PipeProxy::new("A", "10.0.0.1:443");
+        let a: Arc<dyn Proxy> = Arc::new(NameRefusingUdpProxy(a_inner));
+        let b: Arc<dyn Proxy> = PipeProxy::new("B", "10.0.0.2:443");
+        let lb: Arc<dyn Proxy> = Arc::new(LoadBalanceGroup::new(
+            "fast",
+            vec![a, b],
+            LbStrategy::RoundRobin,
+        ));
+        let registry = registry_of(&lb);
+        let traffic = Arc::new(TestTraffic::default());
+        registry.count_traffic_into(counting_into(&traffic));
+        let dialer = NamedProxyDialer::new(DialerTarget::new("fast", &registry));
+        let remote: SocketAddr = "203.0.113.7:29900".parse().unwrap();
+
+        crate::group::with_udp_front_lease(async {
+            let first = dialer
+                .dial_udp_conn(
+                    UdpTarget::Name {
+                        host: SmolStr::from("ss.example.com"),
+                        port: 8388,
+                    },
+                    false,
+                )
+                .await;
+            assert!(first.is_err(), "the name-only attempt must be refused");
+
+            let dispatch = dialer
+                .dial_udp_conn_dispatch(UdpTarget::Addr(remote), false)
+                .await
+                .unwrap();
+            assert_eq!(
+                dispatch
+                    .path
+                    .iter()
+                    .map(|proxy| proxy.name().to_owned())
+                    .collect::<Vec<_>>(),
+                vec!["fast", "A"],
+                "failed/cancelled dispatch evidence must not survive into the successful path"
+            );
+            dispatch.conn.write_packet(b"ok", &remote).await.unwrap();
+        })
+        .await;
+
+        assert_eq!(
+            traffic.of("A"),
+            Some((2, 0)),
+            "the literal retry must replay the member fixed by the failed Name attempt"
+        );
+        assert_eq!(traffic.of("B"), None);
+    }
+
+    /// Cancellation uses the same rule as a failed attempt: the pinned
+    /// member survives for convergence, while dispatch proof and accounting
+    /// attribution are dropped with the cancelled future.
+    #[cfg(feature = "masque")]
+    #[tokio::test]
+    async fn cancelled_udp_attempt_replays_the_fixed_member_without_path_residue() {
+        use crate::group::load_balance::{LbStrategy, LoadBalanceGroup};
+
+        let a_inner = PipeProxy::new("A", "10.0.0.1:443");
+        let a: Arc<dyn Proxy> = Arc::new(BlockingFirstUdpProxy {
+            inner: a_inner,
+            first: std::sync::atomic::AtomicBool::new(true),
+        });
+        let b: Arc<dyn Proxy> = PipeProxy::new("B", "10.0.0.2:443");
+        let lb: Arc<dyn Proxy> = Arc::new(LoadBalanceGroup::new(
+            "fast",
+            vec![a, b],
+            LbStrategy::RoundRobin,
+        ));
+        let registry = registry_of(&lb);
+        let traffic = Arc::new(TestTraffic::default());
+        registry.count_traffic_into(counting_into(&traffic));
+        let dialer = NamedProxyDialer::new(DialerTarget::new("fast", &registry));
+        let remote: SocketAddr = "203.0.113.7:29900".parse().unwrap();
+
+        crate::group::with_udp_front_lease(async {
+            let mut first = Box::pin(dialer.dial_udp_conn(UdpTarget::Addr(remote), false));
+            tokio::select! {
+                biased;
+                _ = &mut first => unreachable!("the blocking dial must not complete"),
+                _ = tokio::task::yield_now() => {}
+            }
+            drop(first);
+
+            let dispatch = dialer
+                .dial_udp_conn_dispatch(UdpTarget::Addr(remote), false)
+                .await
+                .unwrap();
+            assert_eq!(
+                dispatch
+                    .path
+                    .iter()
+                    .map(|proxy| proxy.name().to_owned())
+                    .collect::<Vec<_>>(),
+                vec!["fast", "A"],
+                "a cancelled attempt must leave no dispatch-path residue"
+            );
+            dispatch.conn.write_packet(b"z", &remote).await.unwrap();
+        })
+        .await;
+
+        assert_eq!(traffic.of("A"), Some((1, 0)));
+        assert_eq!(traffic.of("B"), None);
     }
 
     /// Outbounds that cannot take an injected dialer reach their front
