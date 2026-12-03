@@ -502,7 +502,7 @@ mod packet_conn_socket {
 
     use super::UdpTarget;
     use meow_common::PollPacketConn;
-    use meow_transport::datagram::{SocketIo, SocketSendError};
+    use meow_transport::datagram::{SocketIo, SocketIoStop, SocketSendError};
     use tokio::io::ReadBuf;
     use tokio::sync::mpsc;
 
@@ -627,6 +627,14 @@ mod packet_conn_socket {
         /// a poll-capable conn — there is no read task to abort.
         read_task: Option<tokio::task::JoinHandle<()>>,
         write_task: tokio::task::JoinHandle<()>,
+        /// Write-pump completion independent of any bounded feedback
+        /// queue. It is both the write-failure wake edge and the
+        /// teardown barrier a chained QUIC driver waits on.
+        write_stop: SocketIoStop,
+        /// Kept so teardown and a terminal write can close the front
+        /// association explicitly; aborting a pump task alone does not
+        /// run the conn's close contract.
+        conn: Arc<dyn meow_common::ProxyPacketConn>,
         /// `conn.local_addr()`, captured at construction so the QUIC drivers
         /// can stamp quiche's `to` without re-asking the (possibly dead)
         /// association later. An unspecified addr (`0.0.0.0:port`, the
@@ -656,6 +664,7 @@ mod packet_conn_socket {
                 task.abort();
             }
             self.write_task.abort();
+            let _ = self.conn.close();
         }
     }
 
@@ -743,6 +752,7 @@ mod packet_conn_socket {
             let recv_error = Arc::new(Mutex::new(None));
             let send_errors = Arc::new(Mutex::new(VecDeque::new()));
             let send_error = Arc::new(Mutex::new(None));
+            let write_stop = SocketIoStop::new();
             let (inbound, read_task) = if fast.is_none() {
                 let (in_tx, inbound) = mpsc::channel(inbound_queue);
                 let reader = Arc::clone(&conn);
@@ -786,14 +796,20 @@ mod packet_conn_socket {
             } else {
                 (None, None)
             };
+            let read_abort = read_task
+                .as_ref()
+                .map(tokio::task::JoinHandle::abort_handle);
             let pending_outbound = Arc::new(AtomicU64::new(0));
             let pending = Arc::clone(&pending_outbound);
             let pump_send_errors = Arc::clone(&send_errors);
             let pump_terminal_error = Arc::clone(&send_error);
+            let pump_write_stop = write_stop.clone();
+            let writer_conn = Arc::clone(&conn);
             let write_task = tokio::spawn(async move {
+                let _write_done = WriteStopMark(pump_write_stop);
                 while let Some(pkt) = out_rx.recv().await {
                     let packet_len = pkt.len();
-                    match conn.write_packet(&pkt, &remote).await {
+                    match writer_conn.write_packet(&pkt, &remote).await {
                         Ok(_) => {}
                         Err(e) => {
                             let recoverable = e.is_per_packet_payload_budget()
@@ -819,6 +835,17 @@ mod packet_conn_socket {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                                     Some(meow_common::rebuild_io_error_preserving_type(&io));
+                                // A dead writer kills the association,
+                                // not merely this direction: close it so
+                                // close-aware fronts unblock their read,
+                                // and abort the read pump for fronts
+                                // whose close is only a control-plane
+                                // no-op. The write-stop guard publishes
+                                // completion even when either path wedges.
+                                let _ = writer_conn.close();
+                                if let Some(abort) = &read_abort {
+                                    abort.abort();
+                                }
                                 // Release the ordering slot before leaving;
                                 // no later fast-path send may overtake even
                                 // this failed datagram while it was in flight.
@@ -836,7 +863,7 @@ mod packet_conn_socket {
                     // slot for the fast path.
                     pending.fetch_sub(1, Ordering::AcqRel);
                 }
-                let _ = conn.close();
+                let _ = writer_conn.close();
             });
 
             Self {
@@ -856,6 +883,8 @@ mod packet_conn_socket {
                 dropped_rx,
                 read_task,
                 write_task,
+                write_stop,
+                conn,
                 local_addr,
             }
         }
@@ -908,6 +937,14 @@ mod packet_conn_socket {
         #[cfg(test)]
         pub(super) fn pending_outbound(&self) -> u64 {
             self.pending_outbound.load(Ordering::Relaxed)
+        }
+    }
+
+    struct WriteStopMark(SocketIoStop);
+
+    impl Drop for WriteStopMark {
+        fn drop(&mut self) {
+            self.0.mark();
         }
     }
 
@@ -980,6 +1017,7 @@ mod packet_conn_socket {
                                     Some(meow_common::rebuild_io_error_preserving_type(&io));
                                 self.send_dead.store(true, Ordering::Relaxed);
                                 let _ = fast.close();
+                                self.write_task.abort();
                             }
                             return Poll::Ready(Err(io));
                         }
@@ -1114,6 +1152,26 @@ mod packet_conn_socket {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .pop_front()
+        }
+
+        fn write_stop(&self) -> Option<SocketIoStop> {
+            Some(self.write_stop.clone())
+        }
+
+        fn terminal_send_error(&self) -> Option<io::Error> {
+            self.send_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(meow_common::rebuild_io_error_preserving_type)
+        }
+
+        fn close(&mut self) {
+            if let Some(task) = &self.read_task {
+                task.abort();
+            }
+            self.write_task.abort();
+            let _ = self.conn.close();
         }
 
         /// The association's own `local_addr()` — quiche stamps it as this
@@ -1394,13 +1452,28 @@ impl TcpDialer for ProxyDialer {
         // `MeowError::Io` chains pass their errno through — a UDP-less
         // front or local fd exhaustion must not cost the member its
         // health (issues #663/#668).
+        crate::group::note_udp_front_root(&self.proxy);
         note_front_hop(&self.proxy, meta.remote_address(), &meta);
-        let counters = front_hop_counters(&self.proxy, &meta, self.traffic.as_deref());
         let conn = self
             .proxy
             .dial_udp(&meta)
             .await
             .map_err(|e| e.into_io_error("dialer-proxy udp"))?;
+        // The lease is the successful dispatch's actual terminal carrier;
+        // a pre-dispatch peek can name a different round-robin member.
+        let counters = crate::group::leased_udp_front_carrier()
+            .filter(|carrier| {
+                !matches!(
+                    carrier.adapter_type(),
+                    AdapterType::Reject
+                        | AdapterType::RejectDrop
+                        | AdapterType::Pass
+                        | AdapterType::PassRule
+                        | AdapterType::Rematch
+                )
+            })
+            .or_else(|| front_hop_carrier(&self.proxy, &meta))
+            .and_then(|carrier| self.traffic.as_deref()?.proxy_counters(carrier.name()));
         Ok(match counters {
             Some(traffic) => Arc::new(CountedHopPacketConn::new(conn, traffic)),
             None => Arc::from(conn),
@@ -3502,8 +3575,9 @@ mod tests {
     }
 
     /// Once the write pump dies — a `write_packet` error ends the
-    /// association — `poll_send` reports `BrokenPipe` rather than
-    /// queueing into a channel nobody drains.
+    /// association — sends stop queueing, the pump-completion edge
+    /// fires independently of the bounded feedback queue, and the
+    /// terminal write errno remains available after that queue drains.
     #[cfg(any(
         feature = "kcptun",
         feature = "hysteria2",
@@ -3511,7 +3585,7 @@ mod tests {
         feature = "masque"
     ))]
     #[tokio::test]
-    async fn packet_conn_socket_send_reports_broken_pipe_when_the_write_pump_dies() {
+    async fn packet_conn_socket_write_pump_death_has_terminal_evidence() {
         use meow_transport::datagram::SocketIo;
 
         struct FailingConn;
@@ -3521,7 +3595,7 @@ mod tests {
                 std::future::pending().await
             }
             async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
-                Err(MeowError::Proxy("write failed".into()))
+                Err(std::io::Error::from_raw_os_error(libc::EPERM).into())
             }
             fn local_addr(&self) -> MeowResult<SocketAddr> {
                 Ok("10.0.0.2:7777".parse().unwrap())
@@ -3541,19 +3615,26 @@ mod tests {
             sock.poll_send(&mut cx, b"ping"),
             std::task::Poll::Ready(Ok(4))
         ));
-        // The pump takes it, hits the write error and exits — the next
-        // send sees the closed channel as BrokenPipe.
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if let std::task::Poll::Ready(Err(e)) = sock.poll_send(&mut cx, b"ping") {
-                    assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("a dead write pump must surface BrokenPipe");
+        let stop = sock
+            .write_stop()
+            .expect("the async bridge has a write pump");
+        tokio::time::timeout(std::time::Duration::from_secs(2), stop.wait())
+            .await
+            .expect("a terminal write must publish pump completion");
+        assert!(stop.is_stopped());
+        let terminal = sock
+            .terminal_send_error()
+            .expect("the terminal write cause survives feedback drain");
+        assert_eq!(terminal.raw_os_error(), Some(libc::EPERM));
+        while sock.take_send_error().is_some() {}
+        let terminal = sock
+            .terminal_send_error()
+            .expect("draining bounded feedback must not erase the terminal cause");
+        assert_eq!(terminal.raw_os_error(), Some(libc::EPERM));
+        assert!(matches!(
+            sock.poll_send(&mut cx, b"ping"),
+            std::task::Poll::Ready(Err(_))
+        ));
     }
 
     /// The read pump's side of the same contract: an association flooding
@@ -4571,6 +4652,66 @@ mod tests {
         let (n, _) = conn.read_packet(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], GREETING);
         assert_eq!(traffic.of("HK-01"), Some((5, GREETING.len() as Int)));
+    }
+
+    /// Inside one pinned UDP-front lease, traffic must follow the member
+    /// the successful association actually replayed, not a fresh
+    /// round-robin peek. The independent spawned dial deliberately moves
+    /// the three-member group off the member a fresh pick would reach
+    /// again between the two leased dials.
+    #[cfg(feature = "masque")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leased_udp_front_traffic_follows_the_replayed_member() {
+        use crate::group::load_balance::{LbStrategy, LoadBalanceGroup};
+
+        let a: Arc<dyn Proxy> = PipeProxy::new("A", "10.0.0.1:443");
+        let b: Arc<dyn Proxy> = PipeProxy::new("B", "10.0.0.2:443");
+        let c: Arc<dyn Proxy> = PipeProxy::new("C", "10.0.0.3:443");
+        let lb: Arc<dyn Proxy> = Arc::new(LoadBalanceGroup::new(
+            "fast",
+            vec![Arc::clone(&a), Arc::clone(&b), c],
+            LbStrategy::RoundRobin,
+        ));
+        let registry = registry_of(&lb);
+        let traffic = Arc::new(TestTraffic::default());
+        registry.count_traffic_into(counting_into(&traffic));
+        let dialer = NamedProxyDialer::new(DialerTarget::new("fast", &registry));
+        let remote: SocketAddr = "203.0.113.7:29900".parse().unwrap();
+
+        crate::group::with_udp_front_lease(async {
+            let first = dialer
+                .dial_udp_conn(UdpTarget::Addr(remote), false)
+                .await
+                .unwrap();
+            first.write_packet(b"1", &remote).await.unwrap();
+
+            // A different task is outside this preparation's task-local
+            // lease: it moves round-robin to B and proves the later
+            // leased association did not merely happen to pick A again.
+            let lb_outside = Arc::clone(&lb);
+            tokio::spawn(async move {
+                let _ = ProxyDialer::new(lb_outside)
+                    .dial_udp_conn(UdpTarget::Addr(remote), false)
+                    .await;
+            })
+            .await
+            .unwrap();
+
+            let second = dialer
+                .dial_udp_conn(UdpTarget::Addr(remote), false)
+                .await
+                .unwrap();
+            second.write_packet(b"2", &remote).await.unwrap();
+        })
+        .await;
+
+        assert_eq!(
+            traffic.of("A"),
+            Some((2, 0)),
+            "both leased associations must be charged to replayed member A"
+        );
+        assert_eq!(traffic.of("B"), None, "the outside dial is uncounted");
+        assert_eq!(traffic.of("C"), None, "a fresh re-pick must not charge C");
     }
 
     /// Outbounds that cannot take an injected dialer reach their front

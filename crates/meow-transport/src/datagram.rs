@@ -8,6 +8,8 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::ReadBuf;
@@ -33,6 +35,48 @@ pub struct SocketSendError {
     pub terminal: bool,
 }
 
+/// Completion signal for an endpoint's asynchronous write pump. QUIC
+/// drivers must be able both to wake when the pump dies on its own and
+/// to wait for the pump when the endpoint is torn down; a dropped
+/// `JoinHandle` alone proves neither.
+#[derive(Clone)]
+pub struct SocketIoStop {
+    stopped: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl SocketIoStop {
+    pub fn new() -> Self {
+        Self {
+            stopped: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn mark(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+        self.notify.notify_one();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    pub async fn wait(&self) {
+        if self.is_stopped() {
+            return;
+        }
+        self.notify.notified().await;
+    }
+}
+
+impl Default for SocketIoStop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub trait SocketIo: Send + Sync {
     /// `UdpSocket::poll_send` semantics: one call = one datagram.
     fn poll_send(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
@@ -44,6 +88,20 @@ pub trait SocketIo: Send + Sync {
     fn take_send_error(&mut self) -> Option<SocketSendError> {
         None
     }
+    /// Completion of the asynchronous write pump, when the endpoint has
+    /// one. Raw sockets have none: dropping the socket is synchronous.
+    fn write_stop(&self) -> Option<SocketIoStop> {
+        None
+    }
+    /// The terminal write-side cause, rebuilt fresh for the caller.
+    /// This is independent of the bounded [`SocketSendError`] feedback
+    /// queue, which may be full or may already have been drained.
+    fn terminal_send_error(&self) -> Option<io::Error> {
+        None
+    }
+    /// Stop asynchronous pump work and close the underlying association.
+    /// The default raw-socket endpoint needs no separate close phase.
+    fn close(&mut self) {}
     /// Upstream `SetReadBuffer`/`SetWriteBuffer`/`SetDSCP`. A no-op default —
     /// tunneled endpoints have no kernel socket to tune. `dscp` is the raw
     /// TOS byte value, matching kcp-go's `SetTOS` verbatim.

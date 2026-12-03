@@ -336,26 +336,77 @@ tokio::task_local! {
 
 #[derive(Default)]
 struct UdpFrontLeaseState {
+    /// The dialer object the association was requested through. A leaf
+    /// front records no group pick, but it is still part of the actual
+    /// transport path.
+    root: Option<Arc<dyn Proxy>>,
     picks: std::collections::HashMap<usize, Arc<dyn Proxy>>,
     order: Vec<Arc<dyn Proxy>>,
 }
 
-/// Run one chained UDP association setup with a pinned-front lease.
-/// Returns the setup result plus the ordered group selections actually
-/// committed inside it; the last selection is the terminal carrier when
-/// the chain is group-nested. A fresh call is a fresh lease, so provider
-/// replacement and round-robin movement remain available to later rounds.
+/// The actual UDP front path committed inside one association setup:
+/// the root dialer object followed by the ordered group selections the
+/// setup dispatched through. Group-order state is not a substitute for
+/// this — replayed peeks and nested convergence are exactly what the
+/// lease exists to distinguish.
 #[cfg(feature = "masque")]
-pub(crate) async fn with_udp_front_lease<T>(
-    f: impl Future<Output = T>,
-) -> (T, Vec<Arc<dyn Proxy>>) {
+pub(crate) struct UdpFrontLeasePath {
+    root: Option<Arc<dyn Proxy>>,
+    picks: Vec<Arc<dyn Proxy>>,
+}
+
+#[cfg(feature = "masque")]
+impl UdpFrontLeasePath {
+    pub(crate) fn path(&self) -> Vec<Arc<dyn Proxy>> {
+        let mut path = Vec::with_capacity(self.picks.len() + usize::from(self.root.is_some()));
+        if let Some(root) = &self.root {
+            path.push(Arc::clone(root));
+        }
+        path.extend(self.picks.iter().map(Arc::clone));
+        path
+    }
+}
+
+/// Record the root object a UDP association is being dialed through.
+/// Group selections are committed later by `udp_pick_with_lease`; the
+/// root is what makes a bare leaf (DIRECT included) visible in the path.
+pub(crate) fn note_udp_front_root(root: &Arc<dyn Proxy>) {
+    let _ = UDP_FRONT_LEASE.try_with(|lease| {
+        let mut lease = lease.borrow_mut();
+        if lease.root.is_none() {
+            lease.root = Some(Arc::clone(root));
+        }
+    });
+}
+
+/// The terminal carrier the current lease actually dispatched through,
+/// if this task is inside one.
+pub(crate) fn leased_udp_front_carrier() -> Option<Arc<dyn Proxy>> {
+    UDP_FRONT_LEASE
+        .try_with(|lease| {
+            let lease = lease.borrow();
+            lease.order.last().cloned().or_else(|| lease.root.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+/// Run one chained UDP association setup with a pinned-front lease.
+/// Returns the setup result plus the actual committed front path. A
+/// fresh call is a fresh lease, so provider replacement and round-robin
+/// movement remain available to later rounds.
+#[cfg(feature = "masque")]
+pub(crate) async fn with_udp_front_lease<T>(f: impl Future<Output = T>) -> (T, UdpFrontLeasePath) {
     UDP_FRONT_LEASE
         .scope(
             std::cell::RefCell::new(UdpFrontLeaseState::default()),
             async {
                 let output = f.await;
-                let picks = UDP_FRONT_LEASE.with(|lease| lease.borrow().order.clone());
-                (output, picks)
+                let (root, picks) = UDP_FRONT_LEASE.with(|lease| {
+                    let lease = lease.borrow();
+                    (lease.root.clone(), lease.order.clone())
+                });
+                (output, UdpFrontLeasePath { root, picks })
             },
         )
         .await
