@@ -146,6 +146,10 @@ pub(crate) struct ExitVerdict {
     /// only meaningful on the way out. The adapter publishes nothing
     /// before this flips (spec §4 session boundary).
     ready: Arc<AtomicBool>,
+    /// When current readiness was first published. Eligibility for an
+    /// establishment budget uses this edge time, never the waiter's
+    /// later resume time.
+    ready_at: Arc<std::sync::Mutex<Option<StdInstant>>>,
     /// Effective inner families frozen before Ready publication. Bit 0
     /// is IPv4, bit 1 IPv6; the mask is capability state and therefore
     /// is not cleared when reset revokes publishability.
@@ -188,6 +192,15 @@ impl ExitVerdict {
     pub(crate) fn mark_ready(&self, has_v4: bool, has_v6: bool) {
         let mask = u8::from(has_v4) | (u8::from(has_v6) << 1);
         self.ready_families.store(mask, Ordering::Relaxed);
+        {
+            let mut at = self
+                .ready_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if at.is_none() {
+                *at = Some(StdInstant::now());
+            }
+        }
         self.ready.store(true, Ordering::Release);
         self.notify_state();
     }
@@ -212,6 +225,13 @@ impl ExitVerdict {
         self.ready.load(Ordering::Acquire)
     }
 
+    pub(crate) fn ready_at(&self) -> Option<StdInstant> {
+        *self
+            .ready_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn record_io_error(&self, error: std::io::Error) {
         let mut guard = self
             .io_error
@@ -231,6 +251,23 @@ impl ExitVerdict {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(meow_common::rebuild_io_error_preserving_type(error));
+        self.stamp_terminal_evidence();
+    }
+
+    /// The eligibility clock starts when outcome evidence is first
+    /// determined, not when asynchronous teardown later publishes it.
+    fn stamp_terminal_evidence(&self) {
+        self.stamp_terminal_evidence_at(StdInstant::now());
+    }
+
+    fn stamp_terminal_evidence_at(&self, when: StdInstant) {
+        let mut at = self
+            .terminal_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if at.is_none() {
+            *at = Some(when);
+        }
     }
 
     /// Keep transient send pressure as fallback evidence without giving
@@ -280,6 +317,7 @@ impl ExitVerdict {
     pub(crate) fn record_http_status(&self, status: u16) {
         self.http_status
             .store(usize::from(status), Ordering::Release);
+        self.stamp_terminal_evidence();
     }
 
     pub(crate) fn http_status(&self) -> Option<u16> {
@@ -487,8 +525,10 @@ pub(crate) struct DriverInput {
     pub(crate) src_v6: Option<Ipv6Addr>,
     /// Inner MTU — config `mtu` within the spec range.
     pub(crate) inner_mtu: usize,
-    /// Total session-establishment budget (spec `handshake-timeout`).
-    pub(crate) handshake_timeout: Duration,
+    /// Absolute session-establishment deadline. The adapter computes the
+    /// candidate budget before driver construction; construction, spawn and
+    /// first-poll latency all consume that same budget.
+    pub(crate) handshake_deadline: StdInstant,
     /// TCP socket buffer bytes per direction.
     pub(crate) tcp_socket_buf: usize,
     /// Validated quiche congestion-control name; `None` keeps the
@@ -698,6 +738,7 @@ struct MasqueWire {
     /// Final non-2xx CONNECT status that is ending establishment —
     /// copied into the verdict on exit.
     exit_http_status: Option<u16>,
+    exit_http_status_at: Option<StdInstant>,
     dg_tx_queue_full: u64,
     /// The session's inner addresses, for the inbound destination
     /// check before packets enter the shared Device.
@@ -1209,6 +1250,7 @@ impl MasqueWire {
                         // including the 501 mihomo uses for an
                         // unimplemented cf-connect-ip — is deterministic.
                         self.exit_http_status = Some(status);
+                        self.exit_http_status_at = Some(StdInstant::now());
                         return Some(match status {
                             401 | 403 | 407 => ExitClass::Auth,
                             429 => ExitClass::Network,
@@ -1630,6 +1672,7 @@ impl MasqueDriver {
                 advertising_since: None,
                 pending_freeze: None,
                 exit_http_status: None,
+                exit_http_status_at: None,
                 dg_tx_queue_full: 0,
                 inner_addrs: [input.src_v4.map(IpAddr::V4), input.src_v6.map(IpAddr::V6)],
                 tx_front_processed: false,
@@ -1650,8 +1693,10 @@ impl MasqueDriver {
             cancel_generation,
             cancel_observed: false,
             write_stop,
-            handshake_deadline: StdInstant::now() + input.handshake_timeout,
-            handshake_timeout: input.handshake_timeout,
+            handshake_deadline: input.handshake_deadline,
+            handshake_timeout: input
+                .handshake_deadline
+                .saturating_duration_since(StdInstant::now()),
             last_service_bytes: 0,
             last_service_passes: 0,
             pending_admissions: VecDeque::new(),
@@ -1934,317 +1979,323 @@ impl MasqueDriver {
     }
 
     async fn run(mut self) {
-        if self.cancelled() {
-            self.verdict.mark(ExitClass::Shutdown, false);
-            return;
-        }
-        // The first flight leaves immediately — handshake overlap is
-        // the whole point of actor-first construction.
-        let mut probe = self.cancellation_probe();
-        self.wire.flush_quic(&mut probe);
+        // Cancellation observed before the first poll still uses the same
+        // teardown path as every later exit: terminal publication, socket
+        // close, write-pump settlement, then the stopped barrier. Skipping
+        // that path here would strand every retired-candidate waiter.
+        let initially_cancelled = self.cancelled();
         let mut exit = ExitClass::Shutdown;
-        // quiche's timer, re-armed only when its deadline moves — the
-        // hysteria2 driver's pattern: `on_timeout` must fire on the
-        // connection's own cadence, not the pass cadence.
-        let timer = tokio::time::sleep(Duration::ZERO);
-        tokio::pin!(timer);
-        let mut armed = None;
-        let mut keepalive_period = keepalive_interval(&self.wire.conn);
-        'outer: loop {
-            let pass_bytes = self.last_service_bytes + self.wire.service_bytes;
+        if !initially_cancelled {
+            // The first flight leaves immediately — handshake overlap is
+            // the whole point of actor-first construction.
+            let mut probe = self.cancellation_probe();
+            self.wire.flush_quic(&mut probe);
+            // quiche's timer, re-armed only when its deadline moves — the
+            // hysteria2 driver's pattern: `on_timeout` must fire on the
+            // connection's own cadence, not the pass cadence.
+            let timer = tokio::time::sleep(Duration::ZERO);
+            tokio::pin!(timer);
+            let mut armed = None;
+            let mut keepalive_period = keepalive_interval(&self.wire.conn);
+            'outer: loop {
+                let pass_bytes = self.last_service_bytes + self.wire.service_bytes;
 
-            if self.cancelled() {
-                debug!("masque {}: generation cancelled", self.wire.name);
-                exit = ExitClass::Shutdown;
-                break 'outer;
-            }
-            if timer_deadline_expired(self.wire.conn.timeout_instant(), StdInstant::now()) {
-                self.wire.conn.on_timeout();
-                if let Some(after) = self.wire.conn.timeout() {
-                    timer.as_mut().reset(tokio::time::Instant::now() + after);
+                if self.cancelled() {
+                    debug!("masque {}: generation cancelled", self.wire.name);
+                    exit = ExitClass::Shutdown;
+                    break 'outer;
                 }
-                armed = self.wire.conn.timeout_instant();
-            }
-            // A peer CRYPTO_ERROR is meaningful as soon as the close
-            // frame is processed; it must outrank the candidate deadline,
-            // which otherwise rewrites an explicit certificate refusal
-            // into a network timeout before `is_closed` becomes true.
-            if peer_refused_client_certificate(
-                &self.wire.conn,
-                self.wire.conn.is_established()
-                    && self.wire.ready_since.is_none()
-                    && self.wire.authenticated_close_evidence,
-            ) {
-                debug!(
-                    "masque {}: peer refused the client certificate",
-                    self.wire.name
-                );
-                exit = ExitClass::Auth;
-                break 'outer;
-            }
-            if self.wire.stage != Stage::Ready && StdInstant::now() >= self.handshake_deadline {
-                warn!(
-                    "masque {}: session did not establish within {:?}",
-                    self.wire.name, self.handshake_timeout
-                );
-                exit = if self.wire.pin_failure.mismatched() {
-                    ExitClass::PinMismatch
-                } else {
-                    ExitClass::Network
-                };
-                break 'outer;
-            }
-            // The pin callback fires inside conn.recv during the TLS
-            // handshake — check before any close classification, or a
-            // deterministic mismatch redials forever.
-            if self.wire.pin_failure.mismatched() {
-                warn!("masque {}: leaf pin mismatch", self.wire.name);
-                exit = ExitClass::PinMismatch;
-                break 'outer;
-            }
-            if self.wire.conn.is_closed() || self.wire.conn.is_timed_out() {
-                debug!("masque {}: QUIC connection closed", self.wire.name);
-                exit = if self.wire.pin_failure.mismatched() {
-                    ExitClass::PinMismatch
-                } else if peer_refused_client_certificate(
+                if timer_deadline_expired(self.wire.conn.timeout_instant(), StdInstant::now()) {
+                    self.wire.conn.on_timeout();
+                    if let Some(after) = self.wire.conn.timeout() {
+                        timer.as_mut().reset(tokio::time::Instant::now() + after);
+                    }
+                    armed = self.wire.conn.timeout_instant();
+                }
+                // A peer CRYPTO_ERROR is meaningful as soon as the close
+                // frame is processed; it must outrank the candidate deadline,
+                // which otherwise rewrites an explicit certificate refusal
+                // into a network timeout before `is_closed` becomes true.
+                if peer_refused_client_certificate(
                     &self.wire.conn,
                     self.wire.conn.is_established()
                         && self.wire.ready_since.is_none()
                         && self.wire.authenticated_close_evidence,
                 ) {
-                    // A CRYPTO_ERROR certificate alert is the peer's
-                    // explicit refusal of the presented client
-                    // certificate — deterministic auth class, never the
-                    // network backoff a blackholed path earns.
-                    ExitClass::Auth
-                } else {
-                    ExitClass::Network
-                };
-                break 'outer;
-            }
-
-            self.wire.drain_wire_flood(&mut self.device);
-
-            // Mailbox drain — the heartbeat between items keeps the
-            // wire serviced through a dial burst, and the round cap
-            // keeps a continuously refilled command channel from
-            // postponing timers and socket service.
-            for _ in 0..MAILBOX_ROUND_CAP {
-                self.wire.rx_heartbeat(&mut self.device);
-                match self.rx.try_recv() {
-                    Ok(MasqueMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                        break 'outer
-                    }
-                    Ok(_) if self.rx.is_closed() => break 'outer,
-                    Ok(msg) => self.handle_msg(msg),
-                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    debug!(
+                        "masque {}: peer refused the client certificate",
+                        self.wire.name
+                    );
+                    exit = ExitClass::Auth;
+                    break 'outer;
                 }
-            }
+                if self.wire.stage != Stage::Ready && StdInstant::now() >= self.handshake_deadline {
+                    warn!(
+                        "masque {}: session did not establish within {:?}",
+                        self.wire.name, self.handshake_timeout
+                    );
+                    exit = if self.wire.pin_failure.mismatched() {
+                        ExitClass::PinMismatch
+                    } else {
+                        ExitClass::Network
+                    };
+                    break 'outer;
+                }
+                // The pin callback fires inside conn.recv during the TLS
+                // handshake — check before any close classification, or a
+                // deterministic mismatch redials forever.
+                if self.wire.pin_failure.mismatched() {
+                    warn!("masque {}: leaf pin mismatch", self.wire.name);
+                    exit = ExitClass::PinMismatch;
+                    break 'outer;
+                }
+                if self.wire.conn.is_closed() || self.wire.conn.is_timed_out() {
+                    debug!("masque {}: QUIC connection closed", self.wire.name);
+                    exit = if self.wire.pin_failure.mismatched() {
+                        ExitClass::PinMismatch
+                    } else if peer_refused_client_certificate(
+                        &self.wire.conn,
+                        self.wire.conn.is_established()
+                            && self.wire.ready_since.is_none()
+                            && self.wire.authenticated_close_evidence,
+                    ) {
+                        // A CRYPTO_ERROR certificate alert is the peer's
+                        // explicit refusal of the presented client
+                        // certificate — deterministic auth class, never the
+                        // network backoff a blackholed path earns.
+                        ExitClass::Auth
+                    } else {
+                        ExitClass::Network
+                    };
+                    break 'outer;
+                }
 
-            if let Some(class) = self.wire.pump_h3() {
-                exit = class;
-                break 'outer;
-            }
-            self.apply_freeze();
+                self.wire.drain_wire_flood(&mut self.device);
 
-            // §6 runtime shrink: a path budget collapsing below the
-            // frozen value ends the session — the hint travels with the
-            // verdict so the next dial clamps instead of rediscovering
-            // the ceiling one blackholed packet at a time.
-            if let Some(frozen) = self.wire.frozen_mtu {
-                if self.wire.stage == Stage::Ready {
-                    let qsid = self.wire.connect_stream.unwrap_or(0) / 4;
-                    if let Some(budget) = confirmed_dgram_budget(&self.wire.conn) {
-                        let shrink = budget
-                            .checked_sub(varint_len(qsid) + varint_len(0))
-                            .is_none_or(|inner| inner < frozen);
-                        if shrink {
-                            let inner = budget.saturating_sub(varint_len(qsid) + varint_len(0));
-                            self.verdict.record_shrink_hint(inner);
-                            debug!(
-                                "masque {}: path budget shrank below the frozen MTU",
-                                self.wire.name
-                            );
-                            exit = ExitClass::Network;
-                            break 'outer;
+                // Mailbox drain — the heartbeat between items keeps the
+                // wire serviced through a dial burst, and the round cap
+                // keeps a continuously refilled command channel from
+                // postponing timers and socket service.
+                for _ in 0..MAILBOX_ROUND_CAP {
+                    self.wire.rx_heartbeat(&mut self.device);
+                    match self.rx.try_recv() {
+                        Ok(MasqueMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                            break 'outer
+                        }
+                        Ok(_) if self.rx.is_closed() => break 'outer,
+                        Ok(msg) => self.handle_msg(msg),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                    }
+                }
+
+                if let Some(class) = self.wire.pump_h3() {
+                    exit = class;
+                    break 'outer;
+                }
+                self.apply_freeze();
+
+                // §6 runtime shrink: a path budget collapsing below the
+                // frozen value ends the session — the hint travels with the
+                // verdict so the next dial clamps instead of rediscovering
+                // the ceiling one blackholed packet at a time.
+                if let Some(frozen) = self.wire.frozen_mtu {
+                    if self.wire.stage == Stage::Ready {
+                        let qsid = self.wire.connect_stream.unwrap_or(0) / 4;
+                        if let Some(budget) = confirmed_dgram_budget(&self.wire.conn) {
+                            let shrink = budget
+                                .checked_sub(varint_len(qsid) + varint_len(0))
+                                .is_none_or(|inner| inner < frozen);
+                            if shrink {
+                                let inner = budget.saturating_sub(varint_len(qsid) + varint_len(0));
+                                self.verdict.record_shrink_hint(inner);
+                                debug!(
+                                    "masque {}: path budget shrank below the frozen MTU",
+                                    self.wire.name
+                                );
+                                exit = ExitClass::Network;
+                                break 'outer;
+                            }
                         }
                     }
                 }
-            }
 
-            if self.service_pass().await {
-                debug!(
-                    "masque {}: cancellation observed before egress",
-                    self.wire.name
-                );
-                exit = ExitClass::Shutdown;
-                break 'outer;
-            }
-            // Absolute keepalive point: quiet for one effective idle
-            // half-interval since the last successful wire activity.
-            // Unlike a timer tick phase, continuous event readiness or a
-            // missed tick cannot push this check another period out; the
-            // pass delay itself is capped at IDLE_SLEEP.
-            if self.wire.last_wire_activity.elapsed() >= keepalive_period {
-                let _ = self.wire.conn.send_ack_eliciting();
-            }
-            if self.cancelled() {
-                debug!(
-                    "masque {}: cancellation observed before wire egress",
-                    self.wire.name
-                );
-                exit = ExitClass::Shutdown;
-                break 'outer;
-            }
-            let mut probe = self.cancellation_probe();
-            self.wire.flush_quic(&mut probe);
-
-            if let Some(rejected) = self.wire.rejected_udp_len.take() {
-                // Distinguish what the kernel refused. A size above the
-                // path's confirmed PMTU was probe-inflated: the probe
-                // answered the question it was asking, so clamp probing
-                // just below the rejected size and keep the session —
-                // tearing it down would blackhole paths that carry the
-                // confirmed size perfectly well. A rejection at or
-                // below the confirmed ceiling invalidates capability
-                // the session already relied on: the path genuinely
-                // shrank, and the session ends so the next dial rebuilds
-                // against the hint.
-                let confirmed_pmtu = self
-                    .wire
-                    .conn
-                    .path_stats()
-                    .find(|stats| stats.active)
-                    .or_else(|| self.wire.conn.path_stats().next())
-                    .map(|stats| stats.pmtu);
-                let probe_inflated = confirmed_pmtu.is_some_and(|pmtu| rejected > pmtu);
-                if probe_inflated {
-                    self.wire.rejected_udp_error.take();
-                    // quiche cannot be re-clamped at runtime, and needs
-                    // none: the dropped probe is indistinguishable from
-                    // loss, so PMTUD never confirms the inflated size
-                    // and the session keeps flowing at the confirmed
-                    // ceiling instead of being torn down with it.
+                if self.service_pass().await {
                     debug!(
-                        "masque {}: probe-inflated {rejected}-byte datagram rejected; \
-                         session continues at the confirmed ceiling",
+                        "masque {}: cancellation observed before egress",
                         self.wire.name
                     );
-                } else {
-                    let qsid = self.wire.connect_stream.unwrap_or(0) / 4;
-                    let hint = rejected_datagram_hint(
-                        rejected,
-                        self.wire.conn.destination_id().len(),
-                        qsid,
-                    );
-                    if hint > 0 {
-                        self.verdict.record_shrink_hint(hint);
-                    }
-                    self.verdict.record_io_error(
-                        self.wire.rejected_udp_error.take().unwrap_or_else(|| {
-                            std::io::Error::from_raw_os_error({
-                                #[cfg(unix)]
-                                {
-                                    libc::EMSGSIZE
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    10040
-                                }
-                            })
-                        }),
-                    );
-                    exit = ExitClass::Network;
+                    exit = ExitClass::Shutdown;
                     break 'outer;
                 }
-            }
-
-            // Re-arm quiche's timer when its deadline moved.
-            let deadline = self.wire.conn.timeout_instant();
-            if deadline != armed {
-                if let Some(after) = self.wire.conn.timeout() {
-                    timer.as_mut().reset(tokio::time::Instant::now() + after);
+                // Absolute keepalive point: quiet for one effective idle
+                // half-interval since the last successful wire activity.
+                // Unlike a timer tick phase, continuous event readiness or a
+                // missed tick cannot push this check another period out; the
+                // pass delay itself is capped at IDLE_SLEEP.
+                if self.wire.last_wire_activity.elapsed() >= keepalive_period {
+                    let _ = self.wire.conn.send_ack_eliciting();
                 }
-                armed = deadline;
-            }
+                if self.cancelled() {
+                    debug!(
+                        "masque {}: cancellation observed before wire egress",
+                        self.wire.name
+                    );
+                    exit = ExitClass::Shutdown;
+                    break 'outer;
+                }
+                let mut probe = self.cancellation_probe();
+                self.wire.flush_quic(&mut probe);
 
-            // The peer's idle-timeout transport parameter arrives with
-            // the handshake — retune the keepalive once it does, so a
-            // shorter negotiated timeout halves the ping cadence rather
-            // than discovering the timeout passively.
-            let want_keepalive = keepalive_interval(&self.wire.conn);
-            if want_keepalive != keepalive_period {
-                keepalive_period = want_keepalive;
-            }
-
-            // Pacing wake: the outbox head held for a future
-            // `SendInfo.at` arms an interruptible deadline — never an
-            // actor-exclusive sleep.
-            let pace_at = self
-                .wire
-                .outbox
-                .front()
-                .and_then(|(_, at)| *at)
-                .filter(|at| *at > StdInstant::now())
-                .map(tokio::time::Instant::from_std);
-
-            let delay = self.pass_delay(pass_bytes);
-            tokio::select! {
-                biased;
-                msg = self.rx.recv() => match msg {
-                    None | Some(MasqueMsg::Shutdown) => break 'outer,
-                    Some(_) if self.rx.is_closed() => break 'outer,
-                    Some(m) => self.handle_msg(m),
-                },
-                r = self.wire.socket.recv(&mut self.wire.recv_buf) => match r {
-                    Ok(n) => {
-                        self.wire.accept_wire(n);
-                        self.wire.drain_datagrams(&mut self.device);
-                    }
-                    Err(e) => {
-                        warn!("masque {}: endpoint dead ({e}), stopping driver", self.wire.name);
-                        self.verdict.record_io_error(e);
+                if let Some(rejected) = self.wire.rejected_udp_len.take() {
+                    // Distinguish what the kernel refused. A size above the
+                    // path's confirmed PMTU was probe-inflated: the probe
+                    // answered the question it was asking, so clamp probing
+                    // just below the rejected size and keep the session —
+                    // tearing it down would blackhole paths that carry the
+                    // confirmed size perfectly well. A rejection at or
+                    // below the confirmed ceiling invalidates capability
+                    // the session already relied on: the path genuinely
+                    // shrank, and the session ends so the next dial rebuilds
+                    // against the hint.
+                    let confirmed_pmtu = self
+                        .wire
+                        .conn
+                        .path_stats()
+                        .find(|stats| stats.active)
+                        .or_else(|| self.wire.conn.path_stats().next())
+                        .map(|stats| stats.pmtu);
+                    let probe_inflated = confirmed_pmtu.is_some_and(|pmtu| rejected > pmtu);
+                    if probe_inflated {
+                        self.wire.rejected_udp_error.take();
+                        // quiche cannot be re-clamped at runtime, and needs
+                        // none: the dropped probe is indistinguishable from
+                        // loss, so PMTUD never confirms the inflated size
+                        // and the session keeps flowing at the confirmed
+                        // ceiling instead of being torn down with it.
+                        debug!(
+                            "masque {}: probe-inflated {rejected}-byte datagram rejected; \
+                         session continues at the confirmed ceiling",
+                            self.wire.name
+                        );
+                    } else {
+                        let qsid = self.wire.connect_stream.unwrap_or(0) / 4;
+                        let hint = rejected_datagram_hint(
+                            rejected,
+                            self.wire.conn.destination_id().len(),
+                            qsid,
+                        );
+                        if hint > 0 {
+                            self.verdict.record_shrink_hint(hint);
+                        }
+                        self.verdict.record_io_error(
+                            self.wire.rejected_udp_error.take().unwrap_or_else(|| {
+                                std::io::Error::from_raw_os_error({
+                                    #[cfg(unix)]
+                                    {
+                                        libc::EMSGSIZE
+                                    }
+                                    #[cfg(not(unix))]
+                                    {
+                                        10040
+                                    }
+                                })
+                            }),
+                        );
                         exit = ExitClass::Network;
                         break 'outer;
                     }
-                },
-                _ = async {
-                    match self.write_stop.clone() {
-                        Some(stop) => stop.wait().await,
-                        None => std::future::pending().await,
+                }
+
+                // Re-arm quiche's timer when its deadline moved.
+                let deadline = self.wire.conn.timeout_instant();
+                if deadline != armed {
+                    if let Some(after) = self.wire.conn.timeout() {
+                        timer.as_mut().reset(tokio::time::Instant::now() + after);
                     }
-                } => {
-                    let error = self
-                        .wire
-                        .socket
-                        .terminal_send_error()
-                        .unwrap_or_else(|| std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            "front UDP write pump stopped",
-                        ));
-                    warn!(
-                        "masque {}: front UDP write pump stopped ({error})",
-                        self.wire.name
-                    );
-                    self.verdict.record_terminal_io_error(&error);
-                    exit = ExitClass::Network;
-                    break 'outer;
-                },
-                _ = self.wake.notified() => {},
-                () = &mut timer, if armed.is_some() => {
-                    armed = None;
-                    self.wire.conn.on_timeout();
-                },
-                _ = tokio::time::sleep(delay) => {},
-                _ = async {
-                    match pace_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {},
+                    armed = deadline;
+                }
+
+                // The peer's idle-timeout transport parameter arrives with
+                // the handshake — retune the keepalive once it does, so a
+                // shorter negotiated timeout halves the ping cadence rather
+                // than discovering the timeout passively.
+                let want_keepalive = keepalive_interval(&self.wire.conn);
+                if want_keepalive != keepalive_period {
+                    keepalive_period = want_keepalive;
+                }
+
+                // Pacing wake: the outbox head held for a future
+                // `SendInfo.at` arms an interruptible deadline — never an
+                // actor-exclusive sleep.
+                let pace_at = self
+                    .wire
+                    .outbox
+                    .front()
+                    .and_then(|(_, at)| *at)
+                    .filter(|at| *at > StdInstant::now())
+                    .map(tokio::time::Instant::from_std);
+
+                let delay = self.pass_delay(pass_bytes);
+                tokio::select! {
+                    biased;
+                    msg = self.rx.recv() => match msg {
+                        None | Some(MasqueMsg::Shutdown) => break 'outer,
+                        Some(_) if self.rx.is_closed() => break 'outer,
+                        Some(m) => self.handle_msg(m),
+                    },
+                    r = self.wire.socket.recv(&mut self.wire.recv_buf) => match r {
+                        Ok(n) => {
+                            self.wire.accept_wire(n);
+                            self.wire.drain_datagrams(&mut self.device);
+                        }
+                        Err(e) => {
+                            warn!("masque {}: endpoint dead ({e}), stopping driver", self.wire.name);
+                            self.verdict.record_io_error(e);
+                            exit = ExitClass::Network;
+                            break 'outer;
+                        }
+                    },
+                    _ = async {
+                        match self.write_stop.clone() {
+                            Some(stop) => stop.wait().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let error = self
+                            .wire
+                            .socket
+                            .terminal_send_error()
+                            .unwrap_or_else(|| std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "front UDP write pump stopped",
+                            ));
+                        warn!(
+                            "masque {}: front UDP write pump stopped ({error})",
+                            self.wire.name
+                        );
+                        self.verdict.record_terminal_io_error(&error);
+                        exit = ExitClass::Network;
+                        break 'outer;
+                    },
+                    _ = self.wake.notified() => {},
+                    () = &mut timer, if armed.is_some() => {
+                        armed = None;
+                        self.wire.conn.on_timeout();
+                    },
+                    _ = tokio::time::sleep(delay) => {},
+                    _ = async {
+                        match pace_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {},
+                }
             }
         }
         if let Some(status) = self.wire.exit_http_status {
+            if let Some(at) = self.wire.exit_http_status_at {
+                self.verdict.stamp_terminal_evidence_at(at);
+            }
             self.verdict.record_http_status(status);
         }
         // The write side can die at the same instant its close makes the

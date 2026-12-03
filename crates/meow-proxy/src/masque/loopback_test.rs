@@ -25,7 +25,7 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{HardwareAddress, IpCidr, IpListenEndpoint};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
@@ -511,7 +511,7 @@ async fn spawn_driver_full(
         src_v4,
         src_v6,
         inner_mtu,
-        handshake_timeout: Duration::from_secs(8),
+        handshake_deadline: StdInstant::now() + Duration::from_secs(8),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -531,7 +531,7 @@ async fn spawn_test_driver(fixture: &Fixture) -> mpsc::Sender<MasqueMsg> {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1280,
-        handshake_timeout: Duration::from_secs(8),
+        handshake_deadline: StdInstant::now() + Duration::from_secs(8),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -753,7 +753,7 @@ async fn untrusted_client_certificate_classifies_auth_before_deadline() {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1280,
-        handshake_timeout: Duration::from_millis(20),
+        handshake_deadline: StdInstant::now() + Duration::from_millis(20),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -827,7 +827,7 @@ async fn front_write_pump_completion_terminates_driver() {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1280,
-        handshake_timeout: Duration::from_millis(300),
+        handshake_deadline: StdInstant::now() + Duration::from_millis(300),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -900,7 +900,7 @@ async fn simultaneous_read_close_does_not_mask_write_terminal_error() {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1280,
-        handshake_timeout: Duration::from_millis(300),
+        handshake_deadline: StdInstant::now() + Duration::from_millis(300),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -938,7 +938,7 @@ async fn terminal_class_is_published_before_write_teardown_completes() {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1280,
-        handshake_timeout: Duration::from_millis(300),
+        handshake_deadline: StdInstant::now() + Duration::from_millis(300),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -987,7 +987,7 @@ async fn wrong_pin_classifies_pin_mismatch() {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1280,
-        handshake_timeout: Duration::from_secs(4),
+        handshake_deadline: StdInstant::now() + Duration::from_secs(4),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -1029,7 +1029,7 @@ async fn post_ready_certificate_shaped_close_is_not_auth() {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1280,
-        handshake_timeout: Duration::from_secs(8),
+        handshake_deadline: StdInstant::now() + Duration::from_secs(8),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -2041,7 +2041,7 @@ async fn emsgsize_closes_network_and_records_shrink_hint() {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1280,
-        handshake_timeout: Duration::from_secs(8),
+        handshake_deadline: StdInstant::now() + Duration::from_secs(8),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -2150,7 +2150,7 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1200,
-        handshake_timeout: Duration::from_secs(8),
+        handshake_deadline: StdInstant::now() + Duration::from_secs(8),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -2273,7 +2273,7 @@ async fn async_bridge_probe_rejection_uses_exact_rejected_length() {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1200,
-        handshake_timeout: Duration::from_secs(8),
+        handshake_deadline: StdInstant::now() + Duration::from_secs(8),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })
@@ -2383,7 +2383,7 @@ async fn stress_blocked_tx_rx_flood_and_commands() {
         src_v4: Some(CLIENT_INNER),
         src_v6: None,
         inner_mtu: 1280,
-        handshake_timeout: Duration::from_secs(8),
+        handshake_deadline: StdInstant::now() + Duration::from_secs(8),
         tcp_socket_buf: 64 * 1024,
         congestion_control: None,
     })

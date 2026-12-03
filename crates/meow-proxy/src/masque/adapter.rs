@@ -878,6 +878,32 @@ impl MasqueAdapter {
         }
     }
 
+    /// Move one still-unstopped verdict into the shared write-silence
+    /// barrier set. Terminal publication is only the outcome edge; the
+    /// successor must not emit while the old socket or an injected write
+    /// pump can still carry bytes.
+    fn retire_unstopped_locked(guard: &mut SessionState, verdict: &ExitVerdict) {
+        if !verdict.is_stopped() {
+            guard.retired_candidates.push(verdict.clone());
+        }
+    }
+
+    /// Cancel a round and retire its live candidate in the same state-lock
+    /// transition. Owner cancellation and reset share this exact shape so a
+    /// late owner drop cannot bypass or duplicate the reset bookkeeping.
+    fn cancel_round_locked(guard: &mut SessionState, round: &Arc<DialRound>) {
+        round.cancel_candidates();
+        if let Some(candidate) = round
+            .candidate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            Self::retire_unstopped_locked(guard, &candidate);
+        }
+        round.publish(RoundOutcome::Cancelled);
+    }
+
     /// Owner cancellation is deliberately not a cacheable network
     /// failure: only the caller whose task vanished is responsible for
     /// the missing preparation, and a later dial may start a fresh round.
@@ -895,18 +921,7 @@ impl MasqueAdapter {
             .is_some_and(|current| Arc::ptr_eq(current, round))
         {
             let round = guard.round.take().expect("identity checked");
-            round.cancel_candidates();
-            if let Some(candidate) = round
-                .candidate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                if !candidate.is_stopped() {
-                    guard.retired_candidates.push(candidate);
-                }
-            }
-            round.publish(RoundOutcome::Cancelled);
+            Self::cancel_round_locked(&mut guard, &round);
         }
     }
 
@@ -1107,11 +1122,21 @@ impl MasqueAdapter {
         let deadline = tokio::time::Instant::now()
             + attempt_deadline.saturating_duration_since(StdInstant::now());
         loop {
-            if verdict.is_ready() {
+            // Eligibility belongs to the moment the driver established the
+            // result, not to the later instant at which this waiter happened
+            // to resume. A late Ready/terminal can otherwise consume the
+            // first candidate's half-budget after that budget is gone.
+            let ready_eligible =
+                verdict.is_ready() && verdict.ready_at().is_some_and(|at| at <= attempt_deadline);
+            if ready_eligible {
                 return AttemptOutcome::Ready;
             }
             let class = verdict.class();
-            if class != ExitClass::Running {
+            let terminal_eligible = class != ExitClass::Running
+                && verdict
+                    .terminal_at()
+                    .is_some_and(|at| at <= attempt_deadline);
+            if terminal_eligible {
                 return AttemptOutcome::Terminal(class);
             }
             if *gen_rx.borrow() != gen {
@@ -1130,11 +1155,20 @@ impl MasqueAdapter {
                     // published. Re-adjudicate before synthesizing the
                     // timeout instead of letting select! ordering be
                     // the state machine.
-                    if verdict.is_ready() && verdict.class() == ExitClass::Running {
+                    if verdict.is_ready()
+                        && verdict.class() == ExitClass::Running
+                        && verdict
+                            .ready_at()
+                            .is_some_and(|at| at <= attempt_deadline)
+                    {
                         return AttemptOutcome::Ready;
                     }
                     let class = verdict.class();
-                    if class != ExitClass::Running {
+                    if class != ExitClass::Running
+                        && verdict
+                            .terminal_at()
+                            .is_some_and(|at| at <= attempt_deadline)
+                    {
                         return AttemptOutcome::Terminal(class);
                     }
                     return AttemptOutcome::TimedOut;
@@ -1200,6 +1234,7 @@ impl MasqueAdapter {
                         return Ok(Arc::clone(h));
                     }
                     if let Some(dead) = guard.session.take() {
+                        Self::retire_unstopped_locked(&mut guard, &dead.verdict);
                         self.note_dead_session_locked(&mut guard, &dead);
                     }
                     Step::Harvested
@@ -1400,7 +1435,10 @@ impl MasqueAdapter {
                     guard.session = Some(Arc::clone(&h));
                     return Ok(h);
                 }
-                Some(dead) => self.note_dead_session_locked(&mut guard, &dead),
+                Some(dead) => {
+                    Self::retire_unstopped_locked(&mut guard, &dead.verdict);
+                    self.note_dead_session_locked(&mut guard, &dead);
+                }
                 None => {}
             }
         }
@@ -1522,7 +1560,7 @@ impl MasqueAdapter {
                     src_v4: self.config.src_v4,
                     src_v6: self.config.src_v6,
                     inner_mtu: hinted_mtu,
-                    handshake_timeout: budget.min(remaining),
+                    handshake_deadline: attempt_deadline,
                     tcp_socket_buf: TCP_SOCKET_BUF,
                     congestion_control: self.config.congestion_control,
                 },
@@ -1862,8 +1900,7 @@ impl ProxyAdapter for MasqueAdapter {
             guard.failure = None;
             guard.mtu_hints.clear();
             if let Some(round) = guard.round.take() {
-                round.cancel_candidates();
-                round.publish(RoundOutcome::Cancelled);
+                Self::cancel_round_locked(&mut guard, &round);
             }
             // Reset revokes use of the old generation; it does not erase
             // proof that an old wire has stopped. Incomplete retired
@@ -1871,7 +1908,12 @@ impl ProxyAdapter for MasqueAdapter {
             guard
                 .retired_candidates
                 .retain(|candidate| !candidate.is_stopped());
-            guard.session.take()
+            if let Some(handle) = guard.session.take() {
+                Self::retire_unstopped_locked(&mut guard, &handle.verdict);
+                Some(handle)
+            } else {
+                None
+            }
         };
         if let Some(handle) = handle.as_deref() {
             handle.verdict.revoke_ready();
@@ -1893,6 +1935,7 @@ impl Drop for MasqueAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future as _;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     /// Answers in `AAAA, A` resolver order regardless of query.
@@ -2910,5 +2953,173 @@ mod tests {
             .await
             .expect("the A answer is reachable for a v4-only node");
         assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+    }
+
+    fn poll_once<T>(
+        future: &mut std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>>,
+    ) -> std::task::Poll<T> {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        future.as_mut().poll(&mut cx)
+    }
+
+    /// The exact pre-first-poll interleaving: the owner has registered
+    /// its candidate, the driver task exists but has never run, and the
+    /// owner future is then destroyed. Cancellation must still reach the
+    /// driver's unified teardown and complete the successor write barrier.
+    #[tokio::test(flavor = "current_thread")]
+    async fn owner_drop_before_driver_first_poll_completes_retired_write_barrier() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let mut future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Arc<SessionHandle>>> + Send + '_>,
+        > = Box::pin(adapter.ensure_session());
+        for _ in 0..16 {
+            assert!(
+                poll_once(&mut future).is_pending(),
+                "the owner must still be awaiting the unpolled candidate"
+            );
+            if adapter
+                .state
+                .lock()
+                .unwrap()
+                .round
+                .as_ref()
+                .and_then(|round| round.candidate.lock().unwrap().clone())
+                .is_some()
+            {
+                break;
+            }
+        }
+        assert!(
+            adapter
+                .state
+                .lock()
+                .unwrap()
+                .round
+                .as_ref()
+                .and_then(|round| round.candidate.lock().unwrap().clone())
+                .is_some(),
+            "the owner future must reach candidate registration before it is dropped"
+        );
+        drop(future);
+
+        let retired = {
+            let guard = adapter.state.lock().unwrap();
+            guard.retired_candidates.clone()
+        };
+        assert_eq!(
+            retired.len(),
+            1,
+            "owner loss must move the unpolled candidate into the shared retired set"
+        );
+        tokio::time::timeout(Duration::from_millis(250), retired[0].quiesced())
+            .await
+            .expect("first-poll cancellation must still complete the write-stop barrier");
+    }
+
+    /// Removing a dead published session is a state transition too: a
+    /// terminal verdict is not wire silence, so the unstopped session must
+    /// remain in the shared retired set for the next establishment.
+    #[tokio::test(flavor = "current_thread")]
+    async fn harvesting_dead_session_retires_unstopped_write_barrier() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let (tx, _rx) = mpsc::channel(1);
+        let verdict = ExitVerdict::default();
+        verdict.mark(ExitClass::Network, false);
+        adapter.state.lock().unwrap().session = Some(Arc::new(SessionHandle {
+            tx,
+            task: None,
+            verdict,
+            gen: 0,
+            mtu_key: None,
+        }));
+        let mut future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Arc<SessionHandle>>> + Send + '_>,
+        > = Box::pin(adapter.ensure_session());
+        let _ = poll_once(&mut future);
+        drop(future);
+
+        assert!(
+            !adapter.state.lock().unwrap().retired_candidates.is_empty(),
+            "ordinary removal of a dead published session must preserve its write-stop barrier"
+        );
+    }
+
+    /// Reset must move both the active round's candidate and the published
+    /// session into the same retired barrier set. A later owner drop is only
+    /// a duplicate, generation-stale notification.
+    #[test]
+    fn reset_retires_active_candidate_and_published_session() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let round = DialRound::new();
+        round
+            .candidate
+            .lock()
+            .unwrap()
+            .replace(ExitVerdict::default());
+        let (tx, _rx) = mpsc::channel(1);
+        let session_verdict = ExitVerdict::default();
+        session_verdict.mark_ready(true, false);
+        session_verdict.mark(ExitClass::Network, true);
+        {
+            let mut guard = adapter.state.lock().unwrap();
+            guard.round = Some(round);
+            guard.session = Some(Arc::new(SessionHandle {
+                tx,
+                task: None,
+                verdict: session_verdict,
+                gen: 0,
+                mtu_key: None,
+            }));
+        }
+
+        adapter.reset_sessions();
+
+        assert_eq!(
+            adapter.state.lock().unwrap().retired_candidates.len(),
+            2,
+            "reset must preserve both unstopped write barriers"
+        );
+    }
+
+    /// Readiness visible only after the first candidate's half-budget is
+    /// not eligible merely because the waiter woke late. The timestamp of
+    /// the Ready edge, not the waiter's resume time, decides.
+    #[tokio::test(flavor = "current_thread")]
+    async fn late_ready_after_attempt_deadline_is_not_eligible() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let verdict = ExitVerdict::default();
+        let mut gen_rx = adapter.session_gen.subscribe();
+        let deadline = StdInstant::now() + Duration::from_millis(10);
+        let mut future = Box::pin(adapter.await_attempt(&verdict, &mut gen_rx, 0, deadline));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        std::thread::sleep(Duration::from_millis(20));
+        verdict.mark_ready(true, false);
+        assert!(matches!(
+            future.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(AttemptOutcome::TimedOut)
+        ));
+    }
+
+    /// A late terminal refusal is likewise ineligible: it must not install
+    /// a permanent HTTP/auth result after the first candidate's budget.
+    #[tokio::test(flavor = "current_thread")]
+    async fn late_terminal_after_attempt_deadline_is_not_eligible() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let verdict = ExitVerdict::default();
+        let mut gen_rx = adapter.session_gen.subscribe();
+        let deadline = StdInstant::now() + Duration::from_millis(10);
+        let mut future = Box::pin(adapter.await_attempt(&verdict, &mut gen_rx, 0, deadline));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        std::thread::sleep(Duration::from_millis(20));
+        verdict.mark(ExitClass::Auth, false);
+        assert!(matches!(
+            future.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(AttemptOutcome::TimedOut)
+        ));
     }
 }
