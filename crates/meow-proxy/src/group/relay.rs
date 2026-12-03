@@ -456,6 +456,7 @@ async fn relay_udp(
     proxies: &[Arc<dyn Proxy>],
     metadata: &Metadata,
 ) -> Result<Box<dyn ProxyPacketConn>> {
+    let lease_base = super::udp_front_lease_order_len();
     let hops = flatten_hops(proxies, metadata, true)?;
     let Some(exit) = udp_exit(&hops) else {
         debug!(
@@ -467,6 +468,7 @@ async fn relay_udp(
     if !exit.support_udp() {
         return Err(MeowError::UdpNotSupported);
     }
+    super::replace_udp_front_lease_order_from(lease_base, exit);
     debug!(
         relay.proxy = exit.name(),
         relay.target = %metadata.remote_address(),

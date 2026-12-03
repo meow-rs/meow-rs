@@ -846,6 +846,125 @@ async fn front_write_pump_completion_terminates_driver() {
     fixture.server.abort();
 }
 
+struct StoppedWriteReadErrorSocket {
+    stop: meow_transport::datagram::SocketIoStop,
+}
+
+impl meow_transport::datagram::SocketIo for StoppedWriteReadErrorSocket {
+    fn poll_send(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+
+    fn poll_recv(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "synthetic read-side close",
+        )))
+    }
+
+    fn write_stop(&self) -> Option<meow_transport::datagram::SocketIoStop> {
+        Some(self.stop.clone())
+    }
+
+    fn terminal_send_error(&self) -> Option<std::io::Error> {
+        Some(std::io::Error::from_raw_os_error(libc::EPERM))
+    }
+}
+
+/// When the write pump's fatal close and the read side's synthetic
+/// BrokenPipe are both already visible, the biased driver loop may consume
+/// the read error first. Teardown still re-checks the write endpoint, so
+/// the errno that killed the writer remains the terminal detail.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simultaneous_read_close_does_not_mask_write_terminal_error() {
+    let fixture = start_fixture().await;
+    let stop = meow_transport::datagram::SocketIoStop::new();
+    stop.mark();
+    let socket = Box::new(StoppedWriteReadErrorSocket { stop });
+    let (_tx, handle, verdict) = spawn_driver(DriverInput {
+        name: "write-read-race-test".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: fixture.client_identity.clone(),
+        pin: fixture.pin(),
+        socket: super::driver::MasqueSocket::Io { io: socket },
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_timeout: Duration::from_millis(300),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("the read-side close must end the driver")
+        .expect("driver task joins");
+    assert_eq!(verdict.class(), ExitClass::Network);
+    assert_eq!(
+        verdict.io_error_detail().and_then(|e| e.raw_os_error()),
+        Some(libc::EPERM),
+        "the original write errno must outrank the synthetic read-side close"
+    );
+    fixture.server.abort();
+}
+
+/// A definite endpoint outcome is published before asynchronous wire
+/// teardown. The write-stop barrier may still be unfinished, but session
+/// reuse/adjudication must not wait behind it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_class_is_published_before_write_teardown_completes() {
+    let fixture = start_fixture().await;
+    let stop = meow_transport::datagram::SocketIoStop::new();
+    let socket = Box::new(StoppedWriteReadErrorSocket { stop: stop.clone() });
+    let (_tx, handle, verdict) = spawn_driver(DriverInput {
+        name: "early-terminal-publication".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: fixture.client_identity.clone(),
+        pin: fixture.pin(),
+        socket: super::driver::MasqueSocket::Io { io: socket },
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_timeout: Duration::from_millis(300),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while verdict.class() == ExitClass::Running {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the known terminal class must not wait for write-pump teardown");
+    assert_eq!(verdict.class(), ExitClass::Network);
+    assert!(verdict.terminal_at().is_some());
+    assert!(!verdict.is_stopped());
+    assert!(!handle.is_finished());
+
+    stop.mark();
+    tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("marking write-stop releases teardown")
+        .expect("driver task joins");
+    assert!(verdict.is_stopped());
+    fixture.server.abort();
+}
+
 /// The accepted path uses the same real verifier rather than a bypass:
 /// the fixture client certificate is pinned by the server callback and
 /// the session reaches the normal echo path. This is covered end-to-end

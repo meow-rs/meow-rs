@@ -163,6 +163,17 @@ pub(crate) struct ExitVerdict {
     /// transient congestion was observed; its fatal errno is the cause
     /// of session loss and must outrank that earlier recoverable noise.
     terminal_io_error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
+    /// Recoverable send pressure/budget evidence. It is fallback detail
+    /// when the session never reaches a causal terminal error, but it may
+    /// never mask a later fatal endpoint error.
+    recoverable_io_error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
+    /// When the terminal class was determined. This is intentionally
+    /// separate from the write-stop barrier: an owner whose deadline
+    /// expired during asynchronous teardown can still adjudicate the
+    /// outcome that was known before that deadline.
+    terminal_at: Arc<std::sync::Mutex<Option<StdInstant>>>,
+    /// Completion of wire teardown, independently of the terminal class.
+    stop: meow_transport::datagram::SocketIoStop,
     /// State-transition edge for establishment waiters. `notify_one`
     /// keeps a permit when the transition lands before the waiter
     /// registers; `notify_waiters` covers the already-registered case.
@@ -222,24 +233,37 @@ impl ExitVerdict {
             Some(meow_common::rebuild_io_error_preserving_type(error));
     }
 
-    /// errno/kind/message of the recorded runtime I/O error, rebuilt
-    /// as a fresh `io::Error` carrying the same classification.
-    pub(crate) fn io_error_detail(&self) -> Option<std::io::Error> {
-        let terminal = self
-            .terminal_io_error
+    /// Keep transient send pressure as fallback evidence without giving
+    /// it first-error precedence over the endpoint error that later ends
+    /// the session.
+    pub(crate) fn record_recoverable_io_error(&self, error: std::io::Error) {
+        let mut guard = self
+            .recoverable_io_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(error) = terminal.as_ref() {
-            return Some(meow_common::rebuild_io_error_preserving_type(error));
+        if guard.is_none() {
+            *guard = Some(error);
         }
-        drop(terminal);
-        let guard = self
-            .io_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .as_ref()
-            .map(meow_common::rebuild_io_error_preserving_type)
+    }
+
+    /// errno/kind/message of the recorded runtime I/O error, rebuilt
+    /// as a fresh `io::Error` carrying the same classification. Fatal
+    /// write evidence outranks fatal read/endpoint evidence, which in
+    /// turn outranks recoverable pressure observed along the way.
+    pub(crate) fn io_error_detail(&self) -> Option<std::io::Error> {
+        for slot in [
+            &self.terminal_io_error,
+            &self.io_error,
+            &self.recoverable_io_error,
+        ] {
+            let guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(error) = guard.as_ref() {
+                return Some(meow_common::rebuild_io_error_preserving_type(error));
+            }
+        }
+        None
     }
 
     pub(crate) fn record_shrink_hint(&self, inner: usize) {
@@ -272,15 +296,46 @@ impl ExitVerdict {
         self.class.load(Ordering::Acquire) & 0x80 != 0
     }
 
-    fn mark(&self, class: ExitClass, was_ready: bool) {
+    pub(crate) fn mark(&self, class: ExitClass, was_ready: bool) {
         let ready_bit = if was_ready { 0x80 } else { 0 };
         // `ready` means publishable *now*; the historical bit above is
-        // the post-mortem record. A candidate that reached Ready and
-        // then exited before installation is terminal, never a dead
-        // session the adapter may publish.
+        // the post-mortem record. Publication and dial eligibility end
+        // before asynchronous wire teardown, while the stop barrier is
+        // tracked independently below.
         self.ready.store(false, Ordering::Release);
+        {
+            let mut at = self
+                .terminal_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if at.is_none() {
+                *at = Some(StdInstant::now());
+            }
+        }
         self.class.store(class as u8 | ready_bit, Ordering::Release);
         self.notify_state();
+    }
+
+    pub(crate) fn terminal_at(&self) -> Option<StdInstant> {
+        *self
+            .terminal_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn mark_stopped(&self) {
+        self.stop.mark();
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stop.is_stopped()
+    }
+
+    /// Wait until endpoint teardown — including an injected write pump —
+    /// has completed. Unlike [`terminal`](Self::terminal), this is the
+    /// no-old-wire-emission barrier for a successor candidate.
+    pub(crate) async fn quiesced(&self) {
+        self.stop.wait().await;
     }
 
     fn notify_state(&self) {
@@ -290,20 +345,6 @@ impl ExitVerdict {
 
     pub(crate) async fn state_changed(&self) {
         self.notify.notified().await;
-    }
-
-    /// Wait until the driver has published a terminal class. The mark
-    /// happens only after endpoint teardown (including an injected
-    /// write pump), so this is also the no-old-wire-emission barrier
-    /// for a successor candidate.
-    pub(crate) async fn terminal(&self) -> ExitClass {
-        loop {
-            let class = self.class();
-            if class != ExitClass::Running {
-                return class;
-            }
-            self.state_changed().await;
-        }
     }
 }
 
@@ -397,6 +438,13 @@ impl MasqueSocket {
         match self {
             Self::Raw(_) => None,
             Self::Io { io } => io.take_send_error(),
+        }
+    }
+
+    fn take_size_rejection(&mut self) -> Option<meow_transport::datagram::SocketSendError> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Io { io } => io.take_size_rejection(),
         }
     }
 
@@ -936,6 +984,37 @@ impl MasqueWire {
         self.tx_front_processed = false;
     }
 
+    fn note_async_send_feedback(
+        &mut self,
+        feedback: meow_transport::datagram::SocketSendError,
+    ) -> bool {
+        if is_message_too_large(&feedback.error) {
+            debug!(
+                "masque {}: endpoint rejected a {}-byte wire datagram as too large",
+                self.name, feedback.packet_len
+            );
+            if record_rejected_datagram(self.rejected_udp_len, feedback.packet_len) {
+                // One pump batch can contain several size refusals.
+                // The smallest rejected datagram is the conservative
+                // path truth; keeping only the first can re-inflate
+                // the shrink hint above an already proven rejection.
+                self.rejected_udp_len = Some(feedback.packet_len);
+                self.rejected_udp_error = Some(feedback.error);
+            }
+        } else {
+            debug!(
+                "masque {}: asynchronous endpoint send error: {}",
+                self.name, feedback.error
+            );
+            if feedback.terminal {
+                self.verdict.record_io_error(feedback.error);
+            } else {
+                self.verdict.record_recoverable_io_error(feedback.error);
+            }
+        }
+        feedback.terminal
+    }
+
     /// Outbox flush, non-blocking — the WG pump's proven shape, plus
     /// the pacing gate: a head whose `SendInfo.at` is still in the
     /// future stops the drain (and the run loop arms a wake for it,
@@ -945,29 +1024,15 @@ impl MasqueWire {
         // was accepted: consume it here with the exact length the pump
         // rejected. Never charge it to the current outbox head.
         while let Some(feedback) = self.socket.take_send_error() {
-            if is_message_too_large(&feedback.error) {
-                debug!(
-                    "masque {}: endpoint rejected a {}-byte wire datagram as too large",
-                    self.name, feedback.packet_len
-                );
-                if record_rejected_datagram(self.rejected_udp_len, feedback.packet_len) {
-                    // One pump batch can contain several size refusals.
-                    // The smallest rejected datagram is the conservative
-                    // path truth; keeping only the first can re-inflate
-                    // the shrink hint above an already proven rejection.
-                    self.rejected_udp_len = Some(feedback.packet_len);
-                    self.rejected_udp_error = Some(feedback.error);
-                }
-            } else {
-                debug!(
-                    "masque {}: asynchronous endpoint send error: {}",
-                    self.name, feedback.error
-                );
-                self.verdict.record_io_error(feedback.error);
-            }
-            if feedback.terminal {
+            if self.note_async_send_feedback(feedback) {
                 return;
             }
+        }
+        // Size refusals additionally live outside the bounded ordinary
+        // feedback queue; a full queue must not erase the smallest PMTU
+        // rejection before QUIC consumes it.
+        while let Some(feedback) = self.socket.take_size_rejection() {
+            let _ = self.note_async_send_feedback(feedback);
         }
         while let Some((front, at)) = self.outbox.front() {
             if cancelled() {
@@ -1005,7 +1070,7 @@ impl MasqueWire {
                         // association: UDP loss semantics, then the next
                         // packet gets its chance.
                         debug!("masque {}: endpoint payload-budget refusal: {e}", self.name);
-                        self.verdict.record_io_error(e);
+                        self.verdict.record_recoverable_io_error(e);
                         self.outbox.pop_front();
                         continue;
                     }
@@ -1015,7 +1080,7 @@ impl MasqueWire {
                         // can recover rather than converting it to loss or
                         // a terminal remote failure.
                         debug!("masque {}: endpoint local send pressure: {e}", self.name);
-                        self.verdict.record_io_error(e);
+                        self.verdict.record_recoverable_io_error(e);
                         return;
                     }
                     debug!("masque {}: endpoint send error: {e}", self.name);
@@ -2166,11 +2231,20 @@ impl MasqueDriver {
         if let Some(status) = self.wire.exit_http_status {
             self.verdict.record_http_status(status);
         }
+        // The write side can die at the same instant its close makes the
+        // read side report a synthetic BrokenPipe. Preserve the original
+        // write errno no matter which select arm won the race.
+        if let Some(error) = self.wire.socket.terminal_send_error() {
+            self.verdict.record_terminal_io_error(&error);
+        }
+        // Publication and dial eligibility end as soon as the outcome is
+        // known. The wire-silence barrier below is separate evidence.
+        self.verdict.mark(exit, self.wire.ready_since.is_some());
         self.wire.socket.close();
         if let Some(stop) = self.write_stop.clone() {
             stop.wait().await;
         }
-        self.verdict.mark(exit, self.wire.ready_since.is_some());
+        self.verdict.mark_stopped();
         debug!("masque {}: driver stopped ({exit:?})", self.wire.name);
     }
 }
@@ -2303,6 +2377,41 @@ mod verdict_tests {
         verdict.record_terminal_io_error(&std::io::Error::from_raw_os_error(libc::EMSGSIZE));
         let detail = verdict.io_error_detail().expect("terminal detail retained");
         assert_eq!(detail.raw_os_error(), Some(libc::EMSGSIZE));
+    }
+
+    /// Recoverable pressure is useful fallback detail but not a first-error
+    /// prison: a later fatal endpoint error outranks it, while it remains
+    /// visible when no fatal error ever arrives.
+    #[cfg(unix)]
+    #[test]
+    fn fatal_endpoint_error_outranks_recoverable_pressure_without_erasing_it() {
+        let fallback = ExitVerdict::default();
+        fallback.record_recoverable_io_error(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+        assert_eq!(
+            fallback.io_error_detail().and_then(|e| e.raw_os_error()),
+            Some(libc::ENOBUFS)
+        );
+
+        let verdict = ExitVerdict::default();
+        verdict.record_recoverable_io_error(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+        verdict.record_io_error(std::io::Error::from_raw_os_error(libc::ECONNRESET));
+        assert_eq!(
+            verdict.io_error_detail().and_then(|e| e.raw_os_error()),
+            Some(libc::ECONNRESET)
+        );
+    }
+
+    /// The terminal class becomes visible before endpoint teardown while
+    /// the stop barrier stays unfinished until the write side is done.
+    #[test]
+    fn terminal_publication_and_wire_stop_are_separate() {
+        let verdict = ExitVerdict::default();
+        verdict.mark(ExitClass::Auth, false);
+        assert_eq!(verdict.class(), ExitClass::Auth);
+        assert!(verdict.terminal_at().is_some());
+        assert!(!verdict.is_stopped());
+        verdict.mark_stopped();
+        assert!(verdict.is_stopped());
     }
 
     /// Several EMSGSIZE outcomes can arrive in one asynchronous batch;

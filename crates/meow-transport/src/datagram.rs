@@ -88,6 +88,14 @@ pub trait SocketIo: Send + Sync {
     fn take_send_error(&mut self) -> Option<SocketSendError> {
         None
     }
+    /// Take the smallest unconsumed datagram-size rejection, if the
+    /// endpoint retained one independently of the bounded feedback queue.
+    /// PMTU shrinking is cumulative: losing the smallest rejection because
+    /// ordinary congestion filled the queue would leave QUIC probing above
+    /// a size the path has already refused.
+    fn take_size_rejection(&mut self) -> Option<SocketSendError> {
+        None
+    }
     /// Completion of the asynchronous write pump, when the endpoint has
     /// one. Raw sockets have none: dropping the socket is synchronous.
     fn write_stop(&self) -> Option<SocketIoStop> {

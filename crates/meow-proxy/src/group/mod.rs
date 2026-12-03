@@ -391,6 +391,37 @@ pub(crate) fn leased_udp_front_carrier() -> Option<Arc<dyn Proxy>> {
         .flatten()
 }
 
+/// Run a UDP association inside the caller's lease when one exists, or
+/// create the leaf scope every direct `ProxyDialer` UDP dispatch needs.
+/// The scope is what turns group selection into dispatch evidence; without
+/// it callers would have to re-read mutable round-robin state afterwards.
+pub(crate) async fn inherit_or_scope_udp_front_lease<T>(f: impl Future<Output = T>) -> T {
+    if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() {
+        f.await
+    } else {
+        UDP_FRONT_LEASE
+            .scope(RefCell::new(UdpFrontLeaseState::default()), f)
+            .await
+    }
+}
+
+pub(crate) fn udp_front_lease_order_len() -> usize {
+    UDP_FRONT_LEASE
+        .try_with(|lease| lease.borrow().order.len())
+        .unwrap_or(0)
+}
+
+/// Relay flattening commits speculative member resolutions only so retries
+/// converge. Once the relay independently chooses its UDP exit, that exit
+/// — not the last speculative transparent pick — is the local dispatch fact.
+pub(crate) fn replace_udp_front_lease_order_from(len: usize, exit: &Arc<dyn Proxy>) {
+    let _ = UDP_FRONT_LEASE.try_with(|lease| {
+        let mut lease = lease.borrow_mut();
+        lease.order.truncate(len);
+        lease.order.push(Arc::clone(exit));
+    });
+}
+
 /// Run one chained UDP association setup with a pinned-front lease.
 /// Returns the setup result plus the actual committed front path. A
 /// fresh call is a fresh lease, so provider replacement and round-robin

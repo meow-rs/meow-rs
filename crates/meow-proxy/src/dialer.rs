@@ -609,6 +609,10 @@ mod packet_conn_socket {
         /// Original terminal write error, used after `send_dead` so callers
         /// do not receive a synthetic BrokenPipe in place of the real errno.
         send_error: Arc<Mutex<Option<io::Error>>>,
+        /// Smallest unconsumed size refusal and its errno. PMTU evidence is
+        /// cumulative, so unlike ordinary feedback it must survive a full
+        /// queue; a smaller refusal replaces a larger one before consumption.
+        size_rejection: Arc<Mutex<Option<(usize, io::Error)>>>,
         /// Datagrams dropped by [`SocketIo::poll_send`] under the default
         /// UDP-like full-queue policy — retryable MASQUE congestion is not
         /// a drop and does not increment this. Per socket, never global.
@@ -752,6 +756,7 @@ mod packet_conn_socket {
             let recv_error = Arc::new(Mutex::new(None));
             let send_errors = Arc::new(Mutex::new(VecDeque::new()));
             let send_error = Arc::new(Mutex::new(None));
+            let size_rejection = Arc::new(Mutex::new(None));
             let write_stop = SocketIoStop::new();
             let (inbound, read_task) = if fast.is_none() {
                 let (in_tx, inbound) = mpsc::channel(inbound_queue);
@@ -803,10 +808,15 @@ mod packet_conn_socket {
             let pending = Arc::clone(&pending_outbound);
             let pump_send_errors = Arc::clone(&send_errors);
             let pump_terminal_error = Arc::clone(&send_error);
+            let pump_size_rejection = Arc::clone(&size_rejection);
             let pump_write_stop = write_stop.clone();
             let writer_conn = Arc::clone(&conn);
+            // The completion owner must already be a captured field of the
+            // spawned future. Constructing it in the future body instead
+            // leaves an abort-before-first-poll with nothing to drop.
+            let write_done = WriteStopMark(pump_write_stop);
             let write_task = tokio::spawn(async move {
-                let _write_done = WriteStopMark(pump_write_stop);
+                let _write_done = write_done;
                 while let Some(pkt) = out_rx.recv().await {
                     let packet_len = pkt.len();
                     match writer_conn.write_packet(&pkt, &remote).await {
@@ -817,6 +827,17 @@ mod packet_conn_socket {
                                 || e.is_io_kind(io::ErrorKind::WouldBlock)
                                 || matches!(&e, meow_common::MeowError::Io(ioe) if is_message_too_large(ioe));
                             let io = e.into_io_error("udp endpoint send");
+                            if is_message_too_large(&io) {
+                                let mut retained = pump_size_rejection
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if retained.as_ref().is_none_or(|(len, _)| packet_len < *len) {
+                                    *retained = Some((
+                                        packet_len,
+                                        meow_common::rebuild_io_error_preserving_type(&io),
+                                    ));
+                                }
+                            }
                             let feedback = SocketSendError {
                                 packet_len,
                                 error: meow_common::rebuild_io_error_preserving_type(&io),
@@ -879,6 +900,7 @@ mod packet_conn_socket {
                 recv_error,
                 send_errors,
                 send_error,
+                size_rejection,
                 dropped_tx: AtomicU64::new(0),
                 dropped_rx,
                 read_task,
@@ -1154,6 +1176,19 @@ mod packet_conn_socket {
                 .pop_front()
         }
 
+        fn take_size_rejection(&mut self) -> Option<SocketSendError> {
+            let taken = self
+                .size_rejection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            taken.map(|(packet_len, error)| SocketSendError {
+                packet_len,
+                error,
+                terminal: false,
+            })
+        }
+
         fn write_stop(&self) -> Option<SocketIoStop> {
             Some(self.write_stop.clone())
         }
@@ -1402,82 +1437,86 @@ impl TcpDialer for ProxyDialer {
         remote: UdpTarget,
         internal: bool,
     ) -> io::Result<Arc<dyn ProxyPacketConn>> {
-        // `proxyDialer.ListenPacket` upstream: the datagram endpoint is the
-        // front proxy's UDP relay association to `remote`. `ConnType::Inner`
-        // like `dial()` — this is infrastructure traffic, not user inbound.
-        //
-        // A `Name` target populates `host` alone (`dst_ip` absent): the
-        // front binds an association to the *name*, resolving with its own
-        // resolver view — the front's server view, where the front's
-        // protocol can carry the domain — so the UDP leg lands on the same
-        // endpoint as the chained TCP/control leg (issue #657). Fronts
-        // that cannot express a domain target refuse with `NotSupported`,
-        // and the caller falls back to a local-resolution `Addr` dial.
-        let meta = match &remote {
-            UdpTarget::Addr(addr) => Metadata {
-                network: Network::Udp,
-                conn_type: ConnType::Inner,
-                dst_ip: Some(addr.ip()),
-                dst_port: addr.port(),
-                internal,
-                ..Default::default()
-            },
-            UdpTarget::Name { host, port } => {
-                // Fold a hand-constructed `Name` carrying a bracketed
-                // literal — `UdpTarget::named` already folds, but the
-                // enum fields are public (#701).
-                if let Some(ip) = meow_common::metadata_ip_literal(host) {
-                    Metadata {
-                        network: Network::Udp,
-                        conn_type: ConnType::Inner,
-                        dst_ip: Some(ip),
-                        dst_port: *port,
-                        internal,
-                        ..Default::default()
-                    }
-                } else {
-                    Metadata {
-                        network: Network::Udp,
-                        conn_type: ConnType::Inner,
-                        host: host.clone(),
-                        dst_port: *port,
-                        internal,
-                        ..Default::default()
+        let inner = async move {
+            // `proxyDialer.ListenPacket` upstream: the datagram endpoint is the
+            // front proxy's UDP relay association to `remote`. `ConnType::Inner`
+            // like `dial()` — this is infrastructure traffic, not user inbound.
+            //
+            // A `Name` target populates `host` alone (`dst_ip` absent): the
+            // front binds an association to the *name*, resolving with its own
+            // resolver view — the front's server view, where the front's
+            // protocol can carry the domain — so the UDP leg lands on the same
+            // endpoint as the chained TCP/control leg (issue #657). Fronts
+            // that cannot express a domain target refuse with `NotSupported`,
+            // and the caller falls back to a local-resolution `Addr` dial.
+            let meta = match &remote {
+                UdpTarget::Addr(addr) => Metadata {
+                    network: Network::Udp,
+                    conn_type: ConnType::Inner,
+                    dst_ip: Some(addr.ip()),
+                    dst_port: addr.port(),
+                    internal,
+                    ..Default::default()
+                },
+                UdpTarget::Name { host, port } => {
+                    // Fold a hand-constructed `Name` carrying a bracketed
+                    // literal — `UdpTarget::named` already folds, but the
+                    // enum fields are public (#701).
+                    if let Some(ip) = meow_common::metadata_ip_literal(host) {
+                        Metadata {
+                            network: Network::Udp,
+                            conn_type: ConnType::Inner,
+                            dst_ip: Some(ip),
+                            dst_port: *port,
+                            internal,
+                            ..Default::default()
+                        }
+                    } else {
+                        Metadata {
+                            network: Network::Udp,
+                            conn_type: ConnType::Inner,
+                            host: host.clone(),
+                            dst_port: *port,
+                            internal,
+                            ..Default::default()
+                        }
                     }
                 }
-            }
-        };
-        // Capability errors keep their class across the `io::Error`
-        // boundary so the adapter can reconstitute `NotSupported`, and
-        // `MeowError::Io` chains pass their errno through — a UDP-less
-        // front or local fd exhaustion must not cost the member its
-        // health (issues #663/#668).
-        crate::group::note_udp_front_root(&self.proxy);
-        note_front_hop(&self.proxy, meta.remote_address(), &meta);
-        let conn = self
-            .proxy
-            .dial_udp(&meta)
-            .await
-            .map_err(|e| e.into_io_error("dialer-proxy udp"))?;
-        // The lease is the successful dispatch's actual terminal carrier;
-        // a pre-dispatch peek can name a different round-robin member.
-        let counters = crate::group::leased_udp_front_carrier()
-            .filter(|carrier| {
-                !matches!(
-                    carrier.adapter_type(),
-                    AdapterType::Reject
-                        | AdapterType::RejectDrop
-                        | AdapterType::Pass
-                        | AdapterType::PassRule
-                        | AdapterType::Rematch
-                )
+            };
+            // Capability errors keep their class across the `io::Error`
+            // boundary so the adapter can reconstitute `NotSupported`, and
+            // `MeowError::Io` chains pass their errno through — a UDP-less
+            // front or local fd exhaustion must not cost the member its
+            // health (issues #663/#668).
+            crate::group::note_udp_front_root(&self.proxy);
+            note_front_hop(&self.proxy, meta.remote_address(), &meta);
+            let conn = self
+                .proxy
+                .dial_udp(&meta)
+                .await
+                .map_err(|e| e.into_io_error("dialer-proxy udp"))?;
+            // The lease is the successful dispatch's actual terminal carrier;
+            // a pre-dispatch peek can name a different round-robin member.
+            let counters = crate::group::leased_udp_front_carrier()
+                .filter(|carrier| {
+                    !matches!(
+                        carrier.adapter_type(),
+                        AdapterType::Reject
+                            | AdapterType::RejectDrop
+                            | AdapterType::Pass
+                            | AdapterType::PassRule
+                            | AdapterType::Rematch
+                    )
+                })
+                .and_then(|carrier| self.traffic.as_deref()?.proxy_counters(carrier.name()));
+            Ok(match counters {
+                Some(traffic) => {
+                    Arc::new(CountedHopPacketConn::new(conn, traffic)) as Arc<dyn ProxyPacketConn>
+                }
+                None => Arc::from(conn),
             })
-            .or_else(|| front_hop_carrier(&self.proxy, &meta))
-            .and_then(|carrier| self.traffic.as_deref()?.proxy_counters(carrier.name()));
-        Ok(match counters {
-            Some(traffic) => Arc::new(CountedHopPacketConn::new(conn, traffic)),
-            None => Arc::from(conn),
-        })
+        };
+        crate::group::inherit_or_scope_udp_front_lease(inner).await
     }
 
     fn supports_udp(&self) -> bool {
@@ -3574,6 +3613,84 @@ mod tests {
         );
     }
 
+    /// The bounded feedback queue may be full of ordinary congestion when
+    /// the path's smallest size refusal arrives. That refusal is cumulative
+    /// PMTU evidence, so the bridge retains it independently until consumed.
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
+    #[tokio::test]
+    async fn packet_conn_socket_retains_smallest_size_rejection_when_feedback_is_full() {
+        use futures::future::poll_fn;
+        use meow_transport::datagram::SocketIo;
+
+        struct RejectingConn {
+            writes: Mutex<usize>,
+        }
+        #[async_trait]
+        impl ProxyPacketConn for RejectingConn {
+            async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+                let mut writes = self.writes.lock().unwrap();
+                *writes += 1;
+                if *writes <= 8 {
+                    Err(std::io::Error::from_raw_os_error(libc::ENOBUFS).into())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE).into())
+                }
+            }
+            fn local_addr(&self) -> MeowResult<SocketAddr> {
+                Ok("10.0.0.2:7777".parse().unwrap())
+            }
+            fn close(&self) -> MeowResult<()> {
+                Ok(())
+            }
+        }
+
+        let remote: SocketAddr = "10.0.0.1:7777".parse().unwrap();
+        let conn = Arc::new(RejectingConn {
+            writes: Mutex::new(0),
+        });
+        let conn_dyn = Arc::clone(&conn);
+        let conn_dyn: Arc<dyn ProxyPacketConn> = conn_dyn;
+        let mut sock =
+            super::packet_conn_socket::PacketConnSocket::with_queue(conn_dyn, remote, 2, 16);
+        for len in [100usize; 8].into_iter().chain(std::iter::once(1200usize)) {
+            poll_fn(|cx| sock.poll_send(cx, &vec![0u8; len]))
+                .await
+                .expect("recoverable write feedback is still accepted as UDP loss");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if *conn.writes.lock().unwrap() == 9 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("write pump must consume every feedback probe");
+
+        let mut drained = 0;
+        while sock.take_send_error().is_some() {
+            drained += 1;
+        }
+        assert_eq!(
+            drained, 8,
+            "the bounded queue retained only congestion feedback"
+        );
+        let rejection = sock
+            .take_size_rejection()
+            .expect("the smallest size refusal must survive a full feedback queue");
+        assert_eq!(rejection.packet_len, 1200);
+        assert_eq!(rejection.error.raw_os_error(), Some(libc::EMSGSIZE));
+    }
+
     /// Once the write pump dies — a `write_packet` error ends the
     /// association — sends stop queueing, the pump-completion edge
     /// fires independently of the bounded feedback queue, and the
@@ -3635,6 +3752,50 @@ mod tests {
             sock.poll_send(&mut cx, b"ping"),
             std::task::Poll::Ready(Err(_))
         ));
+    }
+
+    /// Closing the bridge before the runtime has ever polled its write
+    /// pump is still a completed write-side barrier: cancellation drops
+    /// the pump future, so the completion owner must already live in the
+    /// future the spawn captured. A current-thread runtime makes the
+    /// interleaving exact — no yield between construction and close means
+    /// the pump cannot have had its first poll.
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn packet_conn_socket_close_before_first_write_poll_marks_stop() {
+        use meow_transport::datagram::SocketIo;
+
+        struct PendingConn;
+        #[async_trait]
+        impl ProxyPacketConn for PendingConn {
+            async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+                std::future::pending().await
+            }
+            fn local_addr(&self) -> MeowResult<SocketAddr> {
+                Ok("10.0.0.2:7777".parse().unwrap())
+            }
+            fn close(&self) -> MeowResult<()> {
+                Ok(())
+            }
+        }
+
+        let remote: SocketAddr = "10.0.0.1:7777".parse().unwrap();
+        let conn: Arc<dyn ProxyPacketConn> = Arc::new(PendingConn);
+        let mut sock = super::packet_conn_socket::PacketConnSocket::with_queue(conn, remote, 2, 2);
+        let stop = sock.write_stop().expect("the bridge has a write pump");
+        sock.close();
+        tokio::time::timeout(std::time::Duration::from_millis(100), stop.wait())
+            .await
+            .expect("cancelling the pump before its first poll must still publish completion");
+        assert!(stop.is_stopped());
     }
 
     /// The read pump's side of the same contract: an association flooding
@@ -4652,6 +4813,45 @@ mod tests {
         let (n, _) = conn.read_packet(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], GREETING);
         assert_eq!(traffic.of("HK-01"), Some((5, GREETING.len() as Int)));
+    }
+
+    /// Ordinary chained UDP has no MASQUE preparation lease, yet its
+    /// traffic still belongs to the member the serial dispatch actually
+    /// used. Re-reading round-robin after that dial would charge the next
+    /// member instead.
+    #[tokio::test]
+    async fn ordinary_udp_front_traffic_follows_the_dispatched_member() {
+        use crate::group::load_balance::{LbStrategy, LoadBalanceGroup};
+
+        let a: Arc<dyn Proxy> = PipeProxy::new("A", "10.0.0.1:443");
+        let b: Arc<dyn Proxy> = PipeProxy::new("B", "10.0.0.2:443");
+        let lb: Arc<dyn Proxy> = Arc::new(LoadBalanceGroup::new(
+            "fast",
+            vec![a, b],
+            LbStrategy::RoundRobin,
+        ));
+        let registry = registry_of(&lb);
+        let traffic = Arc::new(TestTraffic::default());
+        registry.count_traffic_into(counting_into(&traffic));
+        let dialer = NamedProxyDialer::new(DialerTarget::new("fast", &registry));
+        let remote: SocketAddr = "203.0.113.7:29900".parse().unwrap();
+
+        let conn = dialer
+            .dial_udp_conn(UdpTarget::Addr(remote), false)
+            .await
+            .unwrap();
+        conn.write_packet(b"query", &remote).await.unwrap();
+
+        assert_eq!(
+            traffic.of("A"),
+            Some((5, 0)),
+            "the serial round-robin dial dispatched through A"
+        );
+        assert_eq!(
+            traffic.of("B"),
+            None,
+            "the next round-robin member carried nothing"
+        );
     }
 
     /// Inside one pinned UDP-front lease, traffic must follow the member

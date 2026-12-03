@@ -902,7 +902,7 @@ impl MasqueAdapter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take()
             {
-                if candidate.class() == ExitClass::Running {
+                if !candidate.is_stopped() {
                     guard.retired_candidates.push(candidate);
                 }
             }
@@ -1091,19 +1091,6 @@ impl MasqueAdapter {
                 }
             }
         }
-    }
-
-    /// Revoke and reap an unReady candidate before another endpoint may
-    /// start. Closing the mailbox is the driver's cancellation edge; the
-    /// abort covers an actor still parked before its first pass, and the
-    /// await proves it can no longer emit old-candidate wire traffic.
-    async fn reap_candidate(tx: mpsc::Sender<MasqueMsg>, mut task: tokio::task::JoinHandle<()>) {
-        // Close is the cancellation edge; aborting the driver task would
-        // bypass its endpoint teardown and leave an injected write pump
-        // racing the successor. Waiting for the actor is therefore part
-        // of the no-overlap contract, not merely task hygiene.
-        drop(tx);
-        let _ = (&mut task).await;
     }
 
     /// Wait one establishment attempt to its outcome: Ready, a typed
@@ -1452,14 +1439,14 @@ impl MasqueAdapter {
                 .collect(),
         };
         let retired: Vec<ExitVerdict> = {
-            let mut guard = self
+            let guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut guard.retired_candidates)
+            guard.retired_candidates.clone()
         };
         for retired in retired {
-            match bounded_preparation(&mut gen_rx, tokio_deadline, retired.terminal()).await {
+            match bounded_preparation(&mut gen_rx, tokio_deadline, retired.quiesced()).await {
                 PrepStep::Done(_) => {}
                 PrepStep::Reset => return Err(reset_error()),
                 PrepStep::TimedOut => {
@@ -1469,6 +1456,14 @@ impl MasqueAdapter {
                 }
             }
         }
+        // Cancellation of this successor must never lose the shared
+        // barrier list. Entries therefore stay in state until they have
+        // actually stopped; a successful wait only prunes completed ones.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retired_candidates
+            .retain(|candidate| !candidate.is_stopped());
         let two = candidates.len() > 1;
         let mut round_failure: Option<FailureKind> = None;
         for (idx, (socket, peer, front, endpoint)) in candidates.into_iter().enumerate() {
@@ -1561,18 +1556,51 @@ impl MasqueAdapter {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .replace(verdict.clone());
-            let outcome = self
+            let mut outcome = self
                 .await_attempt(&verdict, &mut gen_rx, gen, attempt_deadline)
                 .await;
+            let mut tx = Some(tx);
+            let mut task = Some(task);
+            if !matches!(outcome, AttemptOutcome::Ready) {
+                // Terminal publication precedes teardown, but endpoint
+                // replacement may not. Reap every non-Ready candidate
+                // before adjudicating or starting the next one; when the
+                // owner itself is cancelled here, RoundOwner preserves
+                // the still-running verdict in retired_candidates.
+                drop(tx.take());
+                if let Some(mut driver_task) = task.take() {
+                    let _ = (&mut driver_task).await;
+                }
+                round.clear_candidate();
+                self.harvest_candidate_hint(gen, mtu_key.clone(), &verdict);
+                if matches!(outcome, AttemptOutcome::TimedOut) {
+                    let class = verdict.class();
+                    if class != ExitClass::Running
+                        && verdict
+                            .terminal_at()
+                            .is_some_and(|at| at <= attempt_deadline)
+                    {
+                        // The deadline fired while asynchronous teardown
+                        // was still in flight, not before the driver knew
+                        // the answer. Reaping exposed that answer; use it
+                        // rather than synthesizing a timeout over an HTTP
+                        // refusal or a local-resource errno.
+                        outcome = AttemptOutcome::Terminal(class);
+                    }
+                }
+            }
             match outcome {
                 AttemptOutcome::Ready => {
-                    return self.install_session(gen, tx, task, verdict, mtu_key);
+                    return self.install_session(
+                        gen,
+                        tx.take().expect("ready candidate retains its mailbox"),
+                        task.take().expect("ready candidate retains its task"),
+                        verdict,
+                        mtu_key,
+                    );
                 }
                 AttemptOutcome::Terminal(class) => {
-                    round.clear_candidate();
                     let typed = self.typed_verdict_failure(class, &verdict);
-                    self.harvest_candidate_hint(gen, mtu_key, &verdict);
-                    drop((tx, task));
                     match typed {
                         Some((kind, true, true)) => {
                             // Endpoint-I/O/no-response/timeout failure
@@ -1607,17 +1635,12 @@ impl MasqueAdapter {
                     }
                 }
                 AttemptOutcome::TimedOut => {
-                    self.harvest_candidate_hint(gen, mtu_key, &verdict);
-                    Self::reap_candidate(tx, task).await;
-                    round.clear_candidate();
                     round_failure = Some(FailureKind::prefer(
                         round_failure,
                         timeout_kind("waiting for the session to establish"),
                     ));
                 }
                 AttemptOutcome::Reset => {
-                    Self::reap_candidate(tx, task).await;
-                    round.clear_candidate();
                     return Err(reset_error());
                 }
             }
@@ -1842,7 +1865,12 @@ impl ProxyAdapter for MasqueAdapter {
                 round.cancel_candidates();
                 round.publish(RoundOutcome::Cancelled);
             }
-            guard.retired_candidates.clear();
+            // Reset revokes use of the old generation; it does not erase
+            // proof that an old wire has stopped. Incomplete retired
+            // candidates remain shared state until their teardown finishes.
+            guard
+                .retired_candidates
+                .retain(|candidate| !candidate.is_stopped());
             guard.session.take()
         };
         if let Some(handle) = handle.as_deref() {
@@ -2016,6 +2044,58 @@ mod tests {
             1,
             "the running candidate must remain reachable for the successor barrier"
         );
+    }
+
+    /// Terminal publication and wire silence are separate facts. A
+    /// candidate whose refusal is already known but whose write teardown
+    /// is incomplete still belongs on the successor barrier list.
+    #[test]
+    fn owner_cancel_retires_terminal_candidate_until_wire_teardown_stops() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let round = DialRound::new();
+        let verdict = ExitVerdict::default();
+        verdict.mark(ExitClass::Auth, false);
+        round
+            .candidate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(verdict.clone());
+        adapter.state.lock().unwrap().round = Some(Arc::clone(&round));
+
+        adapter.cancel_round(0, &round);
+
+        assert_eq!(
+            adapter.state.lock().unwrap().retired_candidates.len(),
+            1,
+            "a terminal class is not the wire-stop barrier"
+        );
+        verdict.mark_stopped();
+        adapter.cancel_round(0, &round);
+        assert_eq!(
+            adapter.state.lock().unwrap().retired_candidates.len(),
+            1,
+            "cancellation never drops the shared barrier list; completion pruning is separate"
+        );
+    }
+
+    /// Reset revokes the generation, but it must not erase unfinished
+    /// no-old-wire-emission barriers. Completed entries may be pruned;
+    /// incomplete ones survive for the next establishment round.
+    #[test]
+    fn reset_preserves_incomplete_retired_candidate_barriers() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let incomplete = ExitVerdict::default();
+        incomplete.mark(ExitClass::Network, false);
+        let complete = ExitVerdict::default();
+        complete.mark(ExitClass::Network, false);
+        complete.mark_stopped();
+        adapter.state.lock().unwrap().retired_candidates = vec![incomplete, complete];
+
+        adapter.reset_sessions();
+
+        let retired = adapter.state.lock().unwrap().retired_candidates.clone();
+        assert_eq!(retired.len(), 1);
+        assert!(!retired[0].is_stopped());
     }
 
     /// A preparation step that would otherwise park forever must end as
