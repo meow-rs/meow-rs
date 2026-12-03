@@ -1457,6 +1457,110 @@ async fn emsgsize_closes_network_and_records_shrink_hint() {
     fixture.server.abort();
 }
 
+/// The verdict's EMSGSIZE distinction: a path that carries the
+/// confirmed 1200-byte ceiling but rejects probe-inflated sizes must
+/// not lose the session — the refused probe is loss to PMTUD, and
+/// traffic at the confirmed size keeps flowing. Before the probe /
+/// confirmed split, any rejection tore the session down network-class.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ProbeRejectingIo {
+        inner: UdpSocket,
+        reject: Arc<AtomicBool>,
+    }
+    impl meow_transport::datagram::SocketIo for ProbeRejectingIo {
+        fn poll_send(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            // Everything above the QUIC floor is refused from the very
+            // first flight: handshake Initials are exactly-floor padded
+            // and pass, PMTUD probes never leave the host.
+            if self.reject.load(Ordering::Relaxed) && buf.len() > 1200 {
+                return std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(
+                    libc::EMSGSIZE,
+                )));
+            }
+            use tokio::net::UdpSocket as U;
+            U::poll_send(&self.inner, cx, buf)
+        }
+        fn poll_recv(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use tokio::net::UdpSocket as U;
+            U::poll_recv(&self.inner, cx, buf)
+        }
+        fn local_addr_hint(&self) -> Option<SocketAddr> {
+            self.inner.local_addr().ok()
+        }
+    }
+
+    let fixture = start_fixture().await;
+    let reject = Arc::new(AtomicBool::new(true));
+    let raw = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    raw.connect(fixture.endpoint).await.unwrap();
+    let io = ProbeRejectingIo {
+        inner: raw,
+        reject: Arc::clone(&reject),
+    };
+    let (tx, _handle, verdict) = spawn_driver(DriverInput {
+        name: "loopback-emsg-probe".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: identity(),
+        pin: fixture.pin(),
+        socket: super::driver::MasqueSocket::Io { io: Box::new(io) },
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1200,
+        handshake_timeout: Duration::from_secs(8),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+
+    // Give PMTUD time to probe past the floor and eat the rejections,
+    // then prove the session still carries confirmed-size traffic.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    conn.write_packet(&vec![9u8; 600], &target)
+        .await
+        .expect("write at the confirmed size");
+    let mut buf = [0u8; 1024];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
+        .await
+        .expect("echo must still arrive after probe rejections")
+        .expect("read");
+    assert_eq!(n, 600);
+    assert_eq!(
+        verdict.class(),
+        ExitClass::Running,
+        "probe-inflated rejections must not end the session"
+    );
+    fixture.server.abort();
+}
+
 // ── §3 backpressure acceptance (P1-3) ──
 
 /// A send-throttling `SocketIo`: while the flag is set every send
