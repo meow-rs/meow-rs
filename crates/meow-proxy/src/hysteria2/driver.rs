@@ -43,7 +43,7 @@ pub(crate) enum Cmd {
         permit: OwnedSemaphorePermit,
     },
     RegisterUdp {
-        reply: oneshot::Sender<(u32, mpsc::Receiver<UdpMessage>)>,
+        reply: oneshot::Sender<Result<(u32, mpsc::Receiver<UdpMessage>)>>,
         close: UdpCloseState,
     },
     UnregisterUdp {
@@ -354,7 +354,9 @@ struct State {
     next_stream_id: u64,
     udp_sessions: HashMap<u32, UdpSessionEntry>,
     queued_udp_writes: VecDeque<QueuedUdpWrite>,
-    next_udp_session_id: u32,
+    /// Monotonic for the connection lifetime: an id may still name queued
+    /// or in-flight datagrams after its association unregisters.
+    next_udp_session_id: Option<u32>,
     next_packet_id: u16,
     /// Datagrams dropped on this connection's UDP path — send-side
     /// backpressure, encode/queue failures and full per-session
@@ -414,7 +416,7 @@ pub(crate) async fn spawn(
         next_stream_id: FIRST_PROXY_STREAM_ID,
         udp_sessions: HashMap::new(),
         queued_udp_writes: VecDeque::new(),
-        next_udp_session_id: 0,
+        next_udp_session_id: Some(0),
         next_packet_id: 0,
         dropped_udp: AtomicU64::new(0),
         coalesce,
@@ -715,12 +717,15 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
             }
         }
         Cmd::RegisterUdp { reply, close } => {
-            let session_id = st.next_udp_session_id;
-            st.next_udp_session_id = st.next_udp_session_id.wrapping_add(1);
+            let Some(session_id) = st.next_udp_session_id else {
+                let _ = reply.send(Err(Error::Quic("UDP session id space exhausted".into())));
+                return;
+            };
+            st.next_udp_session_id = session_id.checked_add(1);
             let (tx, rx) = mpsc::channel(UDP_SESSION_QUEUE);
             st.udp_sessions
                 .insert(session_id, UdpSessionEntry { tx, close });
-            let _ = reply.send((session_id, rx));
+            let _ = reply.send(Ok((session_id, rx)));
         }
         Cmd::UnregisterUdp { session_id } => {
             if let Some(entry) = st.udp_sessions.remove(&session_id) {

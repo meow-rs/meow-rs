@@ -28,6 +28,78 @@ async fn raw_udp_round_trip_without_http3_datagrams() {
     }
 }
 
+async fn registration_test_state(next_udp_session_id: u32) -> (State, quiche::Connection) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = socket.local_addr().unwrap();
+    let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let cfg = Config {
+        server_addr: peer.to_string(),
+        server_name: "localhost".into(),
+        insecure: true,
+        ..Config::default()
+    };
+    let mut quic_config = super::super::tls::build_quiche_config(&cfg).unwrap();
+    let scid = quiche::ConnectionId::from_ref(&[17u8; quiche::MAX_CONN_ID_LEN]);
+    let conn = quiche::connect(Some("localhost"), &scid, local, peer, &mut quic_config).unwrap();
+    let (cmd_tx, cmd_rx) = mpsc::channel(1);
+    (
+        State {
+            socket: DriverSocket::Raw(socket),
+            local,
+            obfs: None,
+            hop: None,
+            cmd_tx: cmd_tx.downgrade(),
+            cmd_rx,
+            read_notify: Arc::new(Notify::new()),
+            streams: HashMap::new(),
+            next_stream_id: FIRST_PROXY_STREAM_ID,
+            udp_sessions: HashMap::new(),
+            queued_udp_writes: VecDeque::new(),
+            next_udp_session_id: Some(next_udp_session_id),
+            next_packet_id: 0,
+            dropped_udp: AtomicU64::new(0),
+            coalesce: AckCoalesce::default(),
+            closed: Arc::new(AtomicBool::new(false)),
+        },
+        conn,
+    )
+}
+
+/// A wire UDP session id can still name old datagrams after its association
+/// unregisters: fragments may sit in quiche, in the socket or in the network.
+/// The id space is therefore monotonic for the life of one QUIC connection;
+/// after `u32::MAX` the driver must refuse another association rather than
+/// wrap back to zero.
+#[tokio::test]
+async fn udp_session_ids_do_not_wrap_for_the_life_of_a_connection() {
+    let (mut st, mut conn) = registration_test_state(u32::MAX).await;
+
+    let (first_tx, first_rx) = oneshot::channel();
+    handle_cmd(
+        &mut st,
+        &mut conn,
+        Cmd::RegisterUdp {
+            reply: first_tx,
+            close: UdpCloseState::new(),
+        },
+    );
+    assert_eq!(first_rx.await.unwrap().unwrap().0, u32::MAX);
+
+    let (second_tx, second_rx) = oneshot::channel();
+    handle_cmd(
+        &mut st,
+        &mut conn,
+        Cmd::RegisterUdp {
+            reply: second_tx,
+            close: UdpCloseState::new(),
+        },
+    );
+    assert!(
+        matches!(second_rx.await.unwrap(), Err(Error::Quic(_))),
+        "wrapping would let a new association receive or race datagrams from id 0"
+    );
+}
+
 struct Peer {
     addr: SocketAddr,
     read_payload: Arc<AtomicBool>,
