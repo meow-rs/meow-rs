@@ -15,6 +15,7 @@ use super::{ClientIdentity, ServerPin};
 use base64::Engine as _;
 use boring::ec::{EcGroup, EcKey};
 use boring::nid::Nid;
+use boring::ssl::SslVerifyMode;
 use bytes::Bytes;
 use meow_wgstack::{outbound::UDP_WRITE_QUEUE, ChannelDevice};
 use quiche::h3::{self, NameValue as _};
@@ -56,11 +57,22 @@ fn pin_of(identity: &ClientIdentity) -> ServerPin {
     ServerPin::parse_base64(&base64::engine::general_purpose::STANDARD.encode(spki)).unwrap()
 }
 
-fn server_config(server: &ClientIdentity) -> quiche::Config {
+fn server_config(server: &ClientIdentity, client: &ClientIdentity) -> quiche::Config {
     let mut ssl = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls()).unwrap();
     ssl.set_certificate(server.certificate()).unwrap();
     ssl.set_private_key(server.key()).unwrap();
     ssl.check_private_key().unwrap();
+    let expected_client = client.certificate().to_der().unwrap();
+    ssl.set_verify_callback(
+        SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+        move |_preverify_ok, ctx| {
+            ctx.error_depth() == 0
+                && ctx
+                    .current_cert()
+                    .and_then(|cert| cert.to_der().ok())
+                    .is_some_and(|der| der == expected_client)
+        },
+    );
     let mut config =
         quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ssl).unwrap();
     config.set_application_protos(&[b"h3"]).unwrap();
@@ -142,11 +154,12 @@ impl Default for Behavior {
 async fn serve_echo(
     socket: UdpSocket,
     server_identity: ClientIdentity,
+    client_identity: ClientIdentity,
     capture: Arc<Mutex<Capture>>,
     behavior: Behavior,
 ) {
     let local = socket.local_addr().unwrap();
-    let mut config = server_config(&server_identity);
+    let mut config = server_config(&server_identity, &client_identity);
     if !behavior.transport_dgram {
         config.enable_dgram(false, 0, 0);
     }
@@ -407,6 +420,7 @@ struct Fixture {
     capture: Arc<Mutex<Capture>>,
     server: tokio::task::JoinHandle<()>,
     pin: ServerPin,
+    client_identity: ClientIdentity,
 }
 
 async fn start_fixture() -> Fixture {
@@ -423,6 +437,7 @@ async fn start_fixture_at(behavior: Behavior, ip: Ipv4Addr, port: u16) -> Fixtur
 
 async fn start_fixture_on(behavior: Behavior, bind: SocketAddr) -> Fixture {
     let server_identity = identity();
+    let client_identity = identity();
     let pin = pin_of(&server_identity);
     let socket = UdpSocket::bind(bind).await.unwrap();
     let endpoint = socket.local_addr().unwrap();
@@ -430,6 +445,7 @@ async fn start_fixture_on(behavior: Behavior, bind: SocketAddr) -> Fixture {
     let server = tokio::spawn(serve_echo(
         socket,
         server_identity,
+        client_identity.clone(),
         Arc::clone(&capture),
         behavior,
     ));
@@ -438,6 +454,7 @@ async fn start_fixture_on(behavior: Behavior, bind: SocketAddr) -> Fixture {
         capture,
         server,
         pin,
+        client_identity,
     }
 }
 
@@ -474,7 +491,7 @@ async fn spawn_driver_full(
     let (tx, _handle, verdict) = spawn_driver(DriverInput {
         name: "loopback-test".into(),
         sni: "consumer-masque.cloudflareclient.com".into(),
-        identity: identity(),
+        identity: fixture.client_identity.clone(),
         pin: fixture.pin(),
         socket,
         peer: fixture.endpoint,
@@ -494,7 +511,7 @@ async fn spawn_test_driver(fixture: &Fixture) -> mpsc::Sender<MasqueMsg> {
     let (tx, _handle, _verdict) = spawn_driver(DriverInput {
         name: "loopback-test".into(),
         sni: "consumer-masque.cloudflareclient.com".into(),
-        identity: identity(),
+        identity: fixture.client_identity.clone(),
         pin: fixture.pin(),
         socket,
         peer: fixture.endpoint,
@@ -703,6 +720,54 @@ async fn driver_close_with_full_udp_write_queue_reaps_and_unblocks_reader() {
     tx.send(MasqueMsg::Shutdown).await.ok();
     fixture.server.abort();
 }
+
+/// The server fixture requires the exact fixture client certificate. An
+/// independently generated client proves key possession but is not trusted;
+/// the TLS refusal must classify Auth even with a tiny candidate deadline,
+/// never be rewritten as network timeout, and must not attract a second
+/// connection attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn untrusted_client_certificate_classifies_auth_before_deadline() {
+    let fixture = start_fixture().await;
+    let socket = raw_socket_for(fixture.endpoint).await.unwrap();
+    let (_tx, handle, verdict) = spawn_driver(DriverInput {
+        name: "mtls-reject-test".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: identity(),
+        pin: fixture.pin(),
+        socket,
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_timeout: Duration::from_millis(20),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+
+    tokio::time::timeout(Duration::from_secs(4), handle)
+        .await
+        .expect("certificate refusal exits promptly")
+        .expect("driver task joins");
+    assert_eq!(
+        verdict.class(),
+        ExitClass::Auth,
+        "untrusted client certificate is explicit auth refusal, got {:?}",
+        verdict.class()
+    );
+    assert_eq!(
+        fixture.capture.lock().unwrap().source_ports.len(),
+        1,
+        "certificate refusal must not produce repeated connection attempts"
+    );
+    fixture.server.abort();
+}
+
+/// The accepted path uses the same real verifier rather than a bypass:
+/// the fixture client certificate is pinned by the server callback and
+/// the session reaches the normal echo path. This is covered end-to-end
+/// by `driver_echoes_udp` after the fixture upgrade.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_pin_classifies_pin_mismatch() {
@@ -1415,7 +1480,7 @@ async fn emsgsize_closes_network_and_records_shrink_hint() {
     let (tx, _handle, verdict) = spawn_driver(DriverInput {
         name: "loopback-emsg".into(),
         sni: "consumer-masque.cloudflareclient.com".into(),
-        identity: identity(),
+        identity: fixture.client_identity.clone(),
         pin: fixture.pin(),
         socket: super::driver::MasqueSocket::Io { io: Box::new(io) },
         peer: fixture.endpoint,
@@ -1524,7 +1589,7 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
     let (tx, _handle, verdict) = spawn_driver(DriverInput {
         name: "loopback-emsg-probe".into(),
         sni: "consumer-masque.cloudflareclient.com".into(),
-        identity: identity(),
+        identity: fixture.client_identity.clone(),
         pin: fixture.pin(),
         socket: super::driver::MasqueSocket::Io { io: Box::new(io) },
         peer: fixture.endpoint,
@@ -1637,7 +1702,7 @@ async fn stress_blocked_tx_rx_flood_and_commands() {
     let (tx, _handle, verdict) = spawn_driver(DriverInput {
         name: "loopback-stress".into(),
         sni: "consumer-masque.cloudflareclient.com".into(),
-        identity: identity(),
+        identity: fixture.client_identity.clone(),
         pin: fixture.pin(),
         socket: super::driver::MasqueSocket::Io { io: Box::new(io) },
         peer: fixture.endpoint,
