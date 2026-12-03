@@ -72,7 +72,7 @@ pub use chain_health::{
 pub use conn::{PollPacketConn, ProxyConn, ProxyPacketConn, UdpPacket, WriteBytes};
 pub use dial::{with_dial_timeout, DIAL_TIMEOUT};
 pub use dns_mode::DnsMode;
-pub use error::{local_resource_limit, MeowError, Result};
+pub use error::{local_resource_limit, per_packet_payload_budget_error, MeowError, Result};
 pub use fs_util::{sweep_scratch_siblings, sweep_scratch_siblings_excluding, SCRATCH_STALE_AGE};
 pub use home_dir::{meow_home_dir, resolved_home_dir, set_home_dir, xdg_home_dir};
 pub use inbound::InboundRouteOverride;

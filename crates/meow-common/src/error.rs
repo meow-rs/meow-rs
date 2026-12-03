@@ -18,6 +18,24 @@ fn is_local_limit(e: &io::Error) -> bool {
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<LocalResourceLimit>)
 }
 
+/// Explicit single-datagram size refusal. The type marker lets relay
+/// policy distinguish a healthy association's oversize packet from the
+/// whole `InvalidInput` class without matching text.
+#[derive(Debug, Error)]
+#[error("{0} udp: datagram exceeds path payload budget")]
+struct PerPacketPayloadBudget(&'static str);
+
+/// A per-packet payload-budget refusal: drop this datagram, keep the
+/// association. Only transport TX validators may construct it.
+pub fn per_packet_payload_budget_error(label: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, PerPacketPayloadBudget(label))
+}
+
+fn is_payload_budget(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<PerPacketPayloadBudget>)
+}
+
 #[derive(Error, Debug)]
 pub enum MeowError {
     #[error("IO error: {0}")]
@@ -99,15 +117,26 @@ impl MeowError {
     }
 
     /// True when the error is an io error of exactly `kind`, at any
-    /// [`RelayHopFailed`] depth — the relay NAT path uses it to tell a
-    /// per-packet `InvalidInput` refusal (drop the datagram, keep the
-    /// association) from upstream death (evict).
+    /// [`RelayHopFailed`] depth.
     ///
     /// [`RelayHopFailed`]: MeowError::RelayHopFailed
     pub fn is_io_kind(&self, kind: io::ErrorKind) -> bool {
         match self {
             Self::Io(e) => e.kind() == kind,
             Self::RelayHopFailed { source, .. } => source.is_io_kind(kind),
+            _ => false,
+        }
+    }
+
+    /// True only for the typed single-datagram payload-budget refusal,
+    /// at any [`RelayHopFailed`] depth. Generic `InvalidInput` remains
+    /// upstream failure policy.
+    ///
+    /// [`RelayHopFailed`]: MeowError::RelayHopFailed
+    pub fn is_per_packet_payload_budget(&self) -> bool {
+        match self {
+            Self::Io(e) => is_payload_budget(e),
+            Self::RelayHopFailed { source, .. } => source.is_per_packet_payload_budget(),
             _ => false,
         }
     }
@@ -258,6 +287,25 @@ pub type Result<T> = std::result::Result<T, MeowError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_budget_marker_survives_relay_hops_and_stays_narrow() {
+        let error = MeowError::Io(per_packet_payload_budget_error("masque"));
+        assert!(error.is_per_packet_payload_budget());
+        let nested = MeowError::RelayHopFailed {
+            hop: 1,
+            source: Box::new(error),
+        };
+        assert!(nested.is_per_packet_payload_budget());
+        assert!(nested.is_io_kind(io::ErrorKind::InvalidInput));
+
+        let generic = MeowError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "generic invalid input",
+        ));
+        assert!(!generic.is_per_packet_payload_budget());
+        assert!(generic.is_io_kind(io::ErrorKind::InvalidInput));
+    }
 
     #[test]
     fn explicit_admission_limit_survives_context_and_relay_hops() {

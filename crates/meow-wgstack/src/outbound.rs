@@ -1241,9 +1241,8 @@ impl ProxyPacketConn for UdpPacketConn {
             IpAddr::V6(_) => self.max_payload_v6,
         };
         if cap.is_some_and(|cap| buf.len() > cap) {
-            return Err(MeowError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} udp: datagram exceeds path payload budget", self.label),
+            return Err(MeowError::Io(meow_common::per_packet_payload_budget_error(
+                self.label,
             )));
         }
         let len = buf.len();

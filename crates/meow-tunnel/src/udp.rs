@@ -449,10 +449,10 @@ pub async fn handle_udp(
                 }
             }
             if let Err(e) = winner.conn.write_packet(data, &dst_addr).await {
-                // Same per-packet rule as the fast path: an
-                // `InvalidInput` refusal is the datagram's problem, not
+                // Same per-packet rule as the fast path: the typed
+                // payload-budget refusal is the datagram's problem, not
                 // the fresh association's.
-                if meow_common::MeowError::is_io_kind(&e, std::io::ErrorKind::InvalidInput) {
+                if e.is_per_packet_payload_budget() {
                     debug!(
                         "UDP initial write per-packet rejection for {} -> {}: {}",
                         src, dst_addr, e
@@ -498,12 +498,12 @@ async fn forward_nat_hit(tunnel: &TunnelInner, key: (SocketAddr, SocketAddr), da
         return false;
     };
     if let Err(e) = session.conn.write_packet(data, &dst_addr).await {
-        // A per-packet `InvalidInput` — the MASQUE frozen-MTU payload
-        // cap's oversize refusal — condemns only the datagram that
+        // The typed per-packet budget refusal — the MASQUE frozen-MTU
+        // payload cap's oversize marker — condemns only the datagram that
         // produced it: the association is healthy, later legal packets
         // must keep using it. Every other write error is upstream death
         // and still evicts (compare-and-remove as before).
-        if meow_common::MeowError::is_io_kind(&e, std::io::ErrorKind::InvalidInput) {
+        if e.is_per_packet_payload_budget() {
             debug!(
                 "UDP per-packet rejection for {} -> {}: {}",
                 src, dst_addr, e
@@ -1027,12 +1027,34 @@ mod tests {
             self.writes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if buf.len() > 100 {
-                return Err(MeowError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "datagram exceeds path payload budget",
+                return Err(MeowError::Io(meow_common::per_packet_payload_budget_error(
+                    "test",
                 )));
             }
             Ok(buf.len())
+        }
+        fn local_addr(&self) -> MeowResult<SocketAddr> {
+            Ok("0.0.0.0:0".parse().unwrap())
+        }
+        fn close(&self) -> MeowResult<()> {
+            Ok(())
+        }
+    }
+
+    /// Same `InvalidInput` kind but without the typed per-packet budget
+    /// marker — the exemption must not cover the whole error class.
+    struct GenericInvalidInputPacketConn;
+
+    #[async_trait]
+    impl ProxyPacketConn for GenericInvalidInputPacketConn {
+        async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+            Ok((0, "0.0.0.0:0".parse().unwrap()))
+        }
+        async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+            Err(MeowError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "generic invalid input",
+            )))
         }
         fn local_addr(&self) -> MeowResult<SocketAddr> {
             Ok("0.0.0.0:0".parse().unwrap())
@@ -1478,7 +1500,7 @@ mod tests {
     /// entry: later legal datagrams keep the healthy association. Any
     /// other write error still evicts as before.
     #[tokio::test]
-    async fn invalid_input_write_does_not_evict_nat_entry() {
+    async fn payload_budget_write_does_not_evict_nat_entry() {
         let tunnel = mk_tunnel();
         let inner = tunnel.inner();
         let key = mk_key(7);
@@ -1495,7 +1517,7 @@ mod tests {
         assert!(forward_nat_hit(inner, key, &[0u8; 101]).await);
         assert!(
             inner.nat_table.contains_key(&key),
-            "per-packet InvalidInput must not evict the NAT entry"
+            "typed payload-budget refusal must not evict the NAT entry"
         );
         // Legal datagram behind it still uses the same session.
         assert!(forward_nat_hit(inner, key, &[0u8; 50]).await);
@@ -1513,6 +1535,27 @@ mod tests {
         assert!(
             !inner.nat_table.contains_key(&key2),
             "upstream-death errors must still evict"
+        );
+    }
+
+    /// Narrowing negative: an errno-less generic `InvalidInput` is not
+    /// proof of a per-packet size refusal and still means upstream death.
+    #[tokio::test]
+    async fn generic_invalid_input_write_still_evicts_nat_entry() {
+        let tunnel = mk_tunnel();
+        let inner = tunnel.inner();
+        let key = mk_key(9);
+        inner.nat_table.insert(
+            key,
+            Arc::new(UdpSession::new(
+                Box::new(GenericInvalidInputPacketConn),
+                Arc::from("test"),
+            )),
+        );
+        assert!(forward_nat_hit(inner, key, &[0u8; 101]).await);
+        assert!(
+            !inner.nat_table.contains_key(&key),
+            "generic InvalidInput must keep the upstream-death eviction semantics"
         );
     }
 
