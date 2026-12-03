@@ -447,6 +447,54 @@ pub(crate) fn compute_freeze(
     })
 }
 
+/// Short-header, packet-number, AEAD and DATAGRAM-frame overhead in
+/// quiche 0.30's `dgram_max_writable_len` arithmetic. quiche does not
+/// expose the peer's DATAGRAM frame parameter directly, but the
+/// optimistic answer already includes that clamp; because a confirmed
+/// PMTU is never larger than the probe-inflated recovery size, taking
+/// the minimum preserves the peer clamp exactly.
+fn confirmed_budget_from(optimistic: Option<usize>, pmtu: usize, dcid_len: usize) -> Option<usize> {
+    let optimistic = optimistic?;
+    let overhead = 1 + dcid_len + 4 + 16 + 3;
+    let confirmed = pmtu.checked_sub(overhead)?;
+    Some(optimistic.min(confirmed))
+}
+
+/// DATAGRAM payload budget derived from the confirmed path MTU rather
+/// than `recovery.max_datagram_size()`, which PMTUD inflates with
+/// still-unacknowledged probes.
+fn confirmed_dgram_budget(conn: &quiche::Connection) -> Option<usize> {
+    let optimistic = conn.dgram_max_writable_len()?;
+    let mut paths = conn.path_stats();
+    let active = paths
+        .find(|stats| stats.active)
+        .or_else(|| conn.path_stats().next())?;
+    confirmed_budget_from(Some(optimistic), active.pmtu, conn.destination_id().len())
+}
+
+#[cfg(unix)]
+fn is_message_too_large(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EMSGSIZE)
+}
+
+#[cfg(windows)]
+fn is_message_too_large(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(10040)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_message_too_large(_: &std::io::Error) -> bool {
+    false
+}
+
+/// Inner-payload ceiling strictly below a kernel-rejected wire size.
+/// The subtraction order matters: EMSGSIZE proves the failing size is
+/// not viable, so the hint starts at `udp_len - 1`, then removes QUIC,
+/// DATAGRAM-frame and MASQUE varint overhead.
+fn rejected_datagram_hint(udp_len: usize, dcid_len: usize, qsid: u64) -> usize {
+    udp_len.saturating_sub(1 + (1 + dcid_len + 4 + 16 + 3) + varint_len(qsid) + varint_len(0))
+}
+
 /// The wire half: everything QUIC/H3/DATAGRAM — the transport-agnostic
 /// socket table never sees it, and it never touches the table except
 /// through the `device` ingress the pass lends in (the WG pump's
@@ -513,6 +561,9 @@ struct MasqueWire {
     tx_front_processed: bool,
     /// Per-reason IP validation drops, indexed by `IpRejection::index`.
     ip_drops: [u64; IP_REJECTION_KINDS],
+    /// Wire-packet length whose send the kernel rejected as too large.
+    /// The run loop turns it into the session-ending shrink verdict.
+    rejected_udp_len: Option<usize>,
 }
 
 /// Why the peer's H3 settings block the CONNECT — the spec §5 gate
@@ -704,7 +755,7 @@ impl MasqueWire {
             // pre-handshake shape.
             return;
         };
-        let Some(budget) = self.conn.dgram_max_writable_len() else {
+        let Some(budget) = confirmed_dgram_budget(&self.conn) else {
             return;
         };
         for _ in 0..TX_DRAIN_BUDGET {
@@ -793,6 +844,16 @@ impl MasqueWire {
                     self.outbox.pop_front();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) if is_message_too_large(&e) => {
+                    let len = front.len();
+                    debug!(
+                        "masque {}: kernel rejected a {len}-byte wire datagram as too large",
+                        self.name
+                    );
+                    self.rejected_udp_len = Some(len);
+                    self.outbox.pop_front();
+                    return;
+                }
                 Err(e) => {
                     debug!("masque {}: endpoint send error: {e}", self.name);
                     self.outbox.pop_front();
@@ -994,7 +1055,7 @@ impl MasqueWire {
         if self.stage == Stage::AwaitSettings && h3.peer_settings_raw().is_some() {
             let settings = h3.peer_settings_raw().unwrap_or_default().to_vec();
             let extended = h3.extended_connect_enabled_by_peer();
-            let budget = self.conn.dgram_max_writable_len();
+            let budget = confirmed_dgram_budget(&self.conn);
             if let Err(reason) = evaluate_peer_settings(&settings, extended, budget) {
                 warn!(
                     "masque {}: peer settings fail the CONNECT gate: {reason:?}",
@@ -1046,7 +1107,7 @@ impl MasqueWire {
                 let want_v6 = self.inner_addrs[1].is_some();
                 let outcome = compute_freeze(
                     self.configured_mtu,
-                    self.conn.dgram_max_writable_len(),
+                    confirmed_dgram_budget(&self.conn),
                     qsid,
                     want_v4,
                     want_v6,
@@ -1292,6 +1353,7 @@ impl MasqueDriver {
                 inner_addrs: [input.src_v4.map(IpAddr::V4), input.src_v6.map(IpAddr::V6)],
                 tx_front_processed: false,
                 ip_drops: [0; IP_REJECTION_KINDS],
+                rejected_udp_len: None,
                 last_wire_activity: StdInstant::now(),
             },
             device,
@@ -1632,7 +1694,7 @@ impl MasqueDriver {
             if let Some(frozen) = self.wire.frozen_mtu {
                 if self.wire.stage == Stage::Ready {
                     let qsid = self.wire.connect_stream.unwrap_or(0) / 4;
-                    if let Some(budget) = self.wire.conn.dgram_max_writable_len() {
+                    if let Some(budget) = confirmed_dgram_budget(&self.wire.conn) {
                         let shrink = budget
                             .checked_sub(varint_len(qsid) + varint_len(0))
                             .is_none_or(|inner| inner < frozen);
@@ -1660,6 +1722,17 @@ impl MasqueDriver {
                 let _ = self.wire.conn.send_ack_eliciting();
             }
             self.wire.flush_quic();
+
+            if let Some(rejected) = self.wire.rejected_udp_len.take() {
+                let qsid = self.wire.connect_stream.unwrap_or(0) / 4;
+                let hint =
+                    rejected_datagram_hint(rejected, self.wire.conn.destination_id().len(), qsid);
+                if hint > 0 {
+                    self.verdict.record_shrink_hint(hint);
+                }
+                exit = ExitClass::Network;
+                break 'outer;
+            }
 
             // Re-arm quiche's timer when its deadline moved.
             let deadline = self.wire.conn.timeout_instant();
@@ -1943,6 +2016,41 @@ mod settings_gate_tests {
             saw_congestion,
             "a full MASQUE bridge queue must surface retryable WouldBlock, not false success"
         );
+    }
+
+    /// The confirmed budget substitutes the confirmed PMTU into
+    /// quiche's own overhead arithmetic while keeping the peer-frame
+    /// clamp represented by the optimistic answer.
+    #[test]
+    fn confirmed_budget_uses_pmtu_not_probe_inflation() {
+        // dcid 8: 1+8 short header, 4 packet number, 16 AEAD, 3
+        // DATAGRAM frame overhead = 32 bytes below the UDP payload.
+        assert_eq!(confirmed_budget_from(Some(1170), 1200, 8), Some(1168));
+        // A lower optimistic answer is the peer DATAGRAM-frame clamp
+        // and remains authoritative.
+        assert_eq!(confirmed_budget_from(Some(1100), 1200, 8), Some(1100));
+        assert_eq!(confirmed_budget_from(Some(100), 20, 8), None);
+        assert_eq!(confirmed_budget_from(None, 1200, 8), None);
+    }
+
+    /// EMSGSIZE proves only that the failing size is too large, so the
+    /// stored inner ceiling is derived from one byte below that wire
+    /// size, never from the failing size itself.
+    #[test]
+    fn emsgsize_hint_is_strictly_below_rejected_wire_size() {
+        assert_eq!(rejected_datagram_hint(1000, 8, 0), 965);
+        assert_eq!(rejected_datagram_hint(20, 8, 0), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emsgsize_errno_is_detected() {
+        assert!(is_message_too_large(&std::io::Error::from_raw_os_error(
+            libc::EMSGSIZE
+        )));
+        assert!(!is_message_too_large(&std::io::Error::from_raw_os_error(
+            libc::EHOSTUNREACH
+        )));
     }
 
     /// Both h3 stream-credit errors are recoverable establishment

@@ -1349,6 +1349,109 @@ async fn frozen_mtu_drives_udp_payload_cap() {
     fixture.server.abort();
 }
 
+/// A socket that starts rejecting sends with EMSGSIZE only after the
+/// session is Ready — the runtime path-shrink signal, not a handshake
+/// failure.
+#[cfg(unix)]
+struct SizeRejectingIo {
+    inner: UdpSocket,
+    reject: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+impl meow_transport::datagram::SocketIo for SizeRejectingIo {
+    fn poll_send(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.reject.load(std::sync::atomic::Ordering::Relaxed) && buf.len() > 800 {
+            return std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE)));
+        }
+        use tokio::net::UdpSocket as U;
+        U::poll_send(&self.inner, cx, buf)
+    }
+    fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use tokio::net::UdpSocket as U;
+        U::poll_recv(&self.inner, cx, buf)
+    }
+    fn local_addr_hint(&self) -> Option<SocketAddr> {
+        self.inner.local_addr().ok()
+    }
+}
+
+/// EMSGSIZE is not a per-packet drop for MASQUE: the kernel has
+/// contradicted the path budget, so the session closes network-class
+/// and publishes a strict shrink hint for the next establishment.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emsgsize_closes_network_and_records_shrink_hint() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = start_fixture().await;
+    let reject = Arc::new(AtomicBool::new(false));
+    let raw = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    raw.connect(fixture.endpoint).await.unwrap();
+    let io = SizeRejectingIo {
+        inner: raw,
+        reject: Arc::clone(&reject),
+    };
+    let (tx, _handle, verdict) = spawn_driver(DriverInput {
+        name: "loopback-emsg".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: identity(),
+        pin: fixture.pin(),
+        socket: super::driver::MasqueSocket::Io { io: Box::new(io) },
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_timeout: Duration::from_secs(8),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    conn.write_packet(b"pre", &target).await.expect("pre write");
+    let mut buf = [0u8; 64];
+    tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
+        .await
+        .expect("pre echo")
+        .expect("read");
+
+    reject.store(true, Ordering::Relaxed);
+    conn.write_packet(&vec![7u8; 900], &target)
+        .await
+        .expect("the datagram is admitted before the kernel rejection is known");
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Network);
+    let hint = verdict
+        .shrink_hint()
+        .expect("EMSGSIZE must publish shrink memory");
+    assert!(
+        (576..1000).contains(&hint),
+        "hint must be a plausible strict ceiling below the rejected packet, got {hint}"
+    );
+    fixture.server.abort();
+}
+
 // ── §3 backpressure acceptance (P1-3) ──
 
 /// A send-throttling `SocketIo`: while the flag is set every send

@@ -8,6 +8,7 @@
 //! terminal until reset), and relays dial/bind over the actor mailbox.
 //! All QUIC/H3/smoltcp state lives inside the driver task.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
@@ -35,6 +36,31 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// attempt.
 const RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
+/// §6 shrink memory key: path truth belongs to one endpoint over one
+/// transport shape. A chained front adds encapsulation and can have a
+/// different ceiling even when the ultimate MASQUE peer is identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MtuHintKey {
+    peer: SocketAddr,
+    chained: bool,
+}
+
+impl MtuHintKey {
+    fn direct(peer: SocketAddr) -> Self {
+        Self {
+            peer,
+            chained: false,
+        }
+    }
+
+    fn chained(peer: SocketAddr) -> Self {
+        Self {
+            peer,
+            chained: true,
+        }
+    }
+}
+
 /// A live session: the mailbox, the task handle and the exit verdict
 /// the driver publishes on its way out. Never awaited — dropping the
 /// handle detaches (a `JoinHandle` drop is not an abort), the WG
@@ -47,6 +73,7 @@ struct SessionHandle {
     /// and install races check it so an old generation never overwrites
     /// a newer one's state (spec §4 reset semantics).
     gen: u64,
+    mtu_key: MtuHintKey,
 }
 
 impl SessionHandle {
@@ -252,11 +279,11 @@ pub struct MasqueAdapter {
     session_gen: watch::Sender<u64>,
     /// The per-generation typed failure cache.
     failure: Mutex<Option<CachedFailure>>,
-    /// §6 shrink memory: the inner-payload ceiling a collapsing path
-    /// budget established — the next session clamps its configured MTU
-    /// to it instead of re-blackholing. Path truth, not failure policy:
-    /// deliberately survives reset and generation turnover.
-    mtu_hint: Mutex<Option<usize>>,
+    /// §6 shrink memory: inner-payload ceilings established by
+    /// collapsing paths, keyed by endpoint and transport shape. Reset
+    /// clears it with the generation rather than letting stale path
+    /// state pin every future session forever.
+    mtu_hints: Mutex<HashMap<MtuHintKey, usize>>,
     health: ProxyHealth,
 }
 
@@ -286,7 +313,7 @@ impl MasqueAdapter {
             spawn_lock: tokio::sync::Mutex::new(()),
             session_gen: watch::channel(0).0,
             failure: Mutex::new(None),
-            mtu_hint: Mutex::new(None),
+            mtu_hints: Mutex::new(HashMap::new()),
             health: ProxyHealth::new(),
         }
     }
@@ -565,20 +592,23 @@ impl MasqueAdapter {
     /// terminal for deterministic rejections. A stale generation records
     /// nothing: its verdict must never overwrite the successor's state.
     fn note_dead_session(&self, handle: &SessionHandle) {
-        // §6 shrink memory is harvested before the generation check —
-        // it is path truth about this endpoint/transport, not failure
-        // policy. Keying/reset semantics for it are P1-6 and remain
-        // deliberately unchanged here.
-        if let Some(hint) = handle.verdict.shrink_hint() {
-            let mut guard = self
-                .mtu_hint
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_none_or(|cur| hint < cur) {
-                *guard = Some(hint);
+        // §6 shrink memory is path truth, but only for this generation:
+        // harvesting a pre-reset corpse after reset would undo the
+        // operator's cache invalidation. The most conservative hint for
+        // the same key wins.
+        let gen = *self.session_gen.borrow();
+        if handle.gen == gen {
+            if let Some(hint) = handle.verdict.shrink_hint() {
+                let mut guard = self
+                    .mtu_hints
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard
+                    .entry(handle.mtu_key)
+                    .and_modify(|cur| *cur = (*cur).min(hint))
+                    .or_insert(hint);
             }
         }
-        let gen = *self.session_gen.borrow();
         if handle.gen != gen || handle.verdict.was_ready() {
             return;
         }
@@ -613,12 +643,14 @@ impl MasqueAdapter {
         tx: mpsc::Sender<MasqueMsg>,
         task: tokio::task::JoinHandle<()>,
         verdict: ExitVerdict,
+        mtu_key: MtuHintKey,
     ) -> Result<Arc<SessionHandle>> {
         let handle = Arc::new(SessionHandle {
             tx,
             task: Some(task),
             verdict,
             gen,
+            mtu_key,
         });
         let mut guard = self
             .session
@@ -852,6 +884,7 @@ impl MasqueAdapter {
         let gen = entry_gen;
 
         // ── Establishment attempts: spawns and verdict waits only ──
+        let chained_transport = matches!(&prepared, Prepared::Chained(_, _));
         let candidates: Vec<(MasqueSocket, SocketAddr)> = match prepared {
             Prepared::Chained(socket, peer) => vec![(socket, peer)],
             Prepared::Direct(v) => v,
@@ -878,6 +911,18 @@ impl MasqueAdapter {
                 remaining
             };
             let attempt_deadline = StdInstant::now() + budget.min(remaining);
+            let mtu_key = if chained_transport {
+                MtuHintKey::chained(peer)
+            } else {
+                MtuHintKey::direct(peer)
+            };
+            let hinted_mtu = self
+                .mtu_hints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&mtu_key)
+                .copied()
+                .map_or(self.config.mtu, |hint| self.config.mtu.min(hint));
             let (tx, task, verdict) = match driver::spawn_driver_with_cancel(
                 driver::DriverInput {
                     name: self.config.name.clone(),
@@ -888,11 +933,7 @@ impl MasqueAdapter {
                     peer,
                     src_v4: self.config.src_v4,
                     src_v6: self.config.src_v6,
-                    inner_mtu: self
-                        .mtu_hint
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .map_or(self.config.mtu, |hint| self.config.mtu.min(hint)),
+                    inner_mtu: hinted_mtu,
                     handshake_timeout: budget.min(remaining),
                     tcp_socket_buf: TCP_SOCKET_BUF,
                     congestion_control: self.config.congestion_control,
@@ -920,7 +961,7 @@ impl MasqueAdapter {
                 .await;
             match outcome {
                 AttemptOutcome::Ready => {
-                    return self.install_session(gen, tx, task, verdict);
+                    return self.install_session(gen, tx, task, verdict, mtu_key);
                 }
                 AttemptOutcome::Terminal(class) => {
                     let typed = self.typed_verdict_failure(class, &verdict);
@@ -1112,6 +1153,10 @@ impl ProxyAdapter for MasqueAdapter {
             .failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.mtu_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -1193,6 +1238,39 @@ mod tests {
         assert!(!rebuilt.is_errno_backed());
     }
 
+    /// §6 shrink memory is path truth for one endpoint over one
+    /// transport shape: direct and chained sessions to the same peer do
+    /// not share hints, and reset clears the table with the generation.
+    #[test]
+    fn mtu_hints_are_keyed_and_cleared_on_reset() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let direct = MtuHintKey::direct(peer);
+        let chained = MtuHintKey::chained(peer);
+        assert_ne!(direct, chained);
+
+        for (key, hint) in [(direct, 1100usize), (chained, 1000usize)] {
+            let (tx, _rx) = mpsc::channel(1);
+            let verdict = ExitVerdict::default();
+            verdict.record_shrink_hint(hint);
+            let handle = SessionHandle {
+                tx,
+                task: None,
+                verdict,
+                gen: 0,
+                mtu_key: key,
+            };
+            adapter.note_dead_session(&handle);
+        }
+        {
+            let hints = adapter.mtu_hints.lock().unwrap();
+            assert_eq!(hints.get(&direct), Some(&1100));
+            assert_eq!(hints.get(&chained), Some(&1000));
+        }
+        adapter.reset_sessions();
+        assert!(adapter.mtu_hints.lock().unwrap().is_empty());
+    }
+
     /// A live session whose actor mailbox is already full must fail
     /// admission immediately as typed local-resource pressure. Waiting
     /// `.send().await` here is what let commands accumulate outside the
@@ -1212,6 +1290,7 @@ mod tests {
             task: Some(task),
             verdict,
             gen: 0,
+            mtu_key: MtuHintKey::direct(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)),
         });
         *adapter.session.lock().unwrap() = Some(handle);
         let meta = Metadata {
