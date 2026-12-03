@@ -1741,6 +1741,126 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
     fixture.server.abort();
 }
 
+/// The same probe survival contract through the production async-only
+/// bridge: no `PollPacketConn` fast lane exists here, so every send is
+/// accepted by `PacketConnSocket`'s write pump and EMSGSIZE arrives later
+/// through `SocketSendError`. The exact rejected length is what lets the
+/// driver classify this as probe-inflated loss rather than path shrinkage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_bridge_probe_rejection_uses_exact_rejected_length() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct AsyncProbeConn {
+        inner: UdpSocket,
+        reject: Arc<AtomicBool>,
+        rejections: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl meow_common::ProxyPacketConn for AsyncProbeConn {
+        async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+            self.inner
+                .recv(buf)
+                .await
+                .map(|n| (n, self.inner.peer_addr().unwrap()))
+                .map_err(meow_common::MeowError::Io)
+        }
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> meow_common::Result<usize> {
+            if self.reject.load(Ordering::Relaxed) && buf.len() > 1200 {
+                self.rejections.fetch_add(1, Ordering::Relaxed);
+                return Err(meow_common::MeowError::Io(
+                    std::io::Error::from_raw_os_error(libc::EMSGSIZE),
+                ));
+            }
+            self.inner
+                .send(buf)
+                .await
+                .map_err(meow_common::MeowError::Io)
+        }
+        fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+            self.inner.local_addr().map_err(meow_common::MeowError::Io)
+        }
+        fn close(&self) -> meow_common::Result<()> {
+            Ok(())
+        }
+    }
+
+    let fixture = start_fixture().await;
+    let reject = Arc::new(AtomicBool::new(true));
+    let rejections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let raw = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    raw.connect(fixture.endpoint).await.unwrap();
+    let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::new(AsyncProbeConn {
+        inner: raw,
+        reject,
+        rejections: Arc::clone(&rejections),
+    });
+    assert!(
+        conn.clone().poll_packet_conn().is_none(),
+        "this regression must exercise the async pump lane"
+    );
+    let bridge = crate::dialer::PacketConnSocket::new_source_filtered(
+        conn,
+        fixture.endpoint,
+        crate::dialer::UdpTarget::Addr(fixture.endpoint),
+    );
+    let (tx, _handle, verdict) = spawn_driver(DriverInput {
+        name: "loopback-async-emsg-probe".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: fixture.client_identity.clone(),
+        pin: fixture.pin(),
+        socket: super::driver::MasqueSocket::Io {
+            io: Box::new(bridge),
+        },
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1200,
+        handshake_timeout: Duration::from_secs(8),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rejections.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the async pump must report a probe-size EMSGSIZE rejection");
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    conn.write_packet(&vec![9u8; 600], &target)
+        .await
+        .expect("write at the confirmed size");
+    let mut buf = [0u8; 1024];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
+        .await
+        .expect("echo must still arrive after asynchronous probe feedback")
+        .expect("read");
+    assert_eq!(n, 600);
+    assert_eq!(
+        verdict.class(),
+        ExitClass::Running,
+        "exact probe-length feedback must keep the session alive"
+    );
+    fixture.server.abort();
+}
+
 // ── §3 backpressure acceptance (P1-3) ──
 
 /// A send-throttling `SocketIo`: while the flag is set every send
