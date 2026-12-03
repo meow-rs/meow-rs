@@ -272,24 +272,38 @@ pub struct MasqueAdapter {
     /// association wrapped in a [`PacketConnSocket`] becomes the
     /// driver's `SocketIo` endpoint.
     dialer: Option<Arc<dyn TcpDialer>>,
-    /// The session actor, lazily spawned; at most one published Ready
-    /// session per adapter instance (spec §4).
-    session: Mutex<Option<Arc<SessionHandle>>>,
+    /// Session state mutated as one synchronous transition: the live
+    /// session, the per-generation failure cache and the MTU hints all
+    /// move under this single lock, and the generation watch is only
+    /// advanced while holding it — so a writer validating its
+    /// generation inside the lock can never be overtaken by a reset
+    /// interleaving between separate field updates.
+    state: Mutex<SessionState>,
     /// Serializes cold-start spawns: a burst of concurrent first dials
     /// must open exactly one QUIC connection — the WG adapter's
     /// spawn-lock discipline, same rate-limit reasoning.
     spawn_lock: tokio::sync::Mutex<()>,
-    /// Advanced by `reset_sessions`; every preparation wait and every
-    /// driver spawned for the generation observes the same watch edge.
+    /// Generation notification mirror: advanced once per reset, always
+    /// inside the `state` lock. Its value is the cancellation edge
+    /// preparation waits and drivers observe; authoritative generation
+    /// validation happens inside the state lock where the value cannot
+    /// move mid-check.
     session_gen: watch::Sender<u64>,
-    /// The per-generation typed failure cache.
-    failure: Mutex<Option<CachedFailure>>,
+    health: ProxyHealth,
+}
+
+/// The mutex-shared half of the adapter's session machine. Nothing in
+/// here has independent mutability: a generation's Ready publication,
+/// its final typed failure and its path-memory hints are one state.
+#[derive(Default)]
+struct SessionState {
+    session: Option<Arc<SessionHandle>>,
+    failure: Option<CachedFailure>,
     /// §6 shrink memory: inner-payload ceilings established by
     /// collapsing paths, keyed by endpoint and transport shape. Reset
     /// clears it with the generation rather than letting stale path
     /// state pin every future session forever.
-    mtu_hints: Mutex<HashMap<MtuHintKey, usize>>,
-    health: ProxyHealth,
+    mtu_hints: HashMap<MtuHintKey, usize>,
 }
 
 impl std::fmt::Debug for MasqueAdapter {
@@ -315,11 +329,9 @@ impl MasqueAdapter {
             resolver: None,
             destination_dns: None,
             dialer: None,
-            session: Mutex::new(None),
+            state: Mutex::new(SessionState::default()),
             spawn_lock: tokio::sync::Mutex::new(()),
             session_gen: watch::channel(0).0,
-            failure: Mutex::new(None),
-            mtu_hints: Mutex::new(HashMap::new()),
             health: ProxyHealth::new(),
         }
     }
@@ -529,23 +541,66 @@ impl MasqueAdapter {
         &self,
         dialer: &Arc<dyn TcpDialer>,
     ) -> Result<(MasqueSocket, SocketAddr)> {
-        // MASQUE pins one literal QUIC endpoint for the whole session.
-        // Resolve locally first and give the front only `Addr` targets:
-        // unlike the WireGuard name-first policy, a name-bound association
-        // would leave the driver without a canonical endpoint identity and
-        // weaken source filtering to port-only.
-        let endpoints = if let Some(ip) = meow_common::metadata_ip_literal(&self.config.server) {
+        // `UdpTarget::named` collapses an IP-literal server to `Addr`
+        // and delegates a domain to the front's own resolver view —
+        // the original-spec chaining contract: a front that can carry
+        // the name resolves private/zero-view names the local bootstrap
+        // cannot, and the bound association needs no second local
+        // lookup. MASQUE-specific difference from the WG shape: quiche
+        // pins one fixed path tuple for the session, so a name-bound
+        // association uses the target's placeholder as the path
+        // identity — inert, because a name-bound conn ignores the
+        // stamped write address — while the source filter keeps the
+        // `Name` port-only semantics. A front that cannot carry a
+        // domain refuses `Unsupported` and the caller-side fallback
+        // resolves locally and redials each literal candidate through
+        // the same front. An explicit endpoint-family constraint
+        // (`ip-version` not dual) takes the literal path directly: the
+        // front's own resolution view cannot be trusted to honor it.
+        let target = UdpTarget::named(&self.config.server, self.config.port);
+        let family_constrained =
+            meow_common::dialer_opts().ip_version != meow_common::IpVersion::Dual;
+        let name_first = matches!(target, UdpTarget::Name { .. }) && !family_constrained;
+
+        let mut last_err: Option<std::io::Error> = None;
+        if name_first {
+            match dialer.dial_udp_conn(target.clone(), false).await {
+                Ok(conn) => {
+                    let peer = target.write_dst();
+                    let socket =
+                        PacketConnSocket::new_source_filtered(conn, peer, target.clone());
+                    return Ok((
+                        MasqueSocket::Io {
+                            io: Box::new(socket),
+                        },
+                        peer,
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+                Err(e) => return Err(MeowError::Io(e)),
+            }
+        }
+
+        // The literal path: literal servers directly, domains after a
+        // refused `Name` or when the family constraint requires a
+        // verifiable literal. Resolution stays in this dial's task
+        // scope — never inside the session lock.
+        let literals: Vec<SocketAddr> = if let Some(ip) =
+            meow_common::metadata_ip_literal(&self.config.server)
+        {
             vec![SocketAddr::new(ip, self.config.port)]
         } else {
             self.resolve_checked(&self.config.server, self.config.port)
                 .await?
         };
-        let mut last_err: Option<std::io::Error> = None;
-        for addr in endpoints {
+        for addr in literals {
             match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
                 Ok(conn) => {
-                    let socket =
-                        PacketConnSocket::new_source_filtered(conn, addr, UdpTarget::Addr(addr));
+                    let socket = PacketConnSocket::new_source_filtered(
+                        conn,
+                        addr,
+                        UdpTarget::Addr(addr),
+                    );
                     return Ok((
                         MasqueSocket::Io {
                             io: Box::new(socket),
@@ -579,10 +634,18 @@ impl MasqueAdapter {
             ExitClass::Network => Some((
                 status.map_or_else(
                     || {
-                        FailureKind::timed_out(format!(
-                            "masque {}: session establishment timed out or the path failed",
-                            self.config.name
-                        ))
+                        // A runtime I/O error keeps its errno/kind
+                        // through the typed rebuild — ENOBUFS-style
+                        // local resource pressure must stay visible to
+                        // group health instead of flattening into the
+                        // timeout/backoff a blackholed path earns.
+                        match verdict.io_error_detail() {
+                            Some(e) => FailureKind::capture_io(&e),
+                            None => FailureKind::timed_out(format!(
+                                "masque {}: session establishment timed out or the path failed",
+                                self.config.name
+                            )),
+                        }
                     },
                     FailureKind::HttpStatus,
                 ),
@@ -610,13 +673,17 @@ impl MasqueAdapter {
     /// waiter that queued behind the round re-reads this same typed
     /// result instead of observing a per-candidate partial failure.
     fn cache_round_failure(&self, gen: u64, kind: FailureKind, network_class: bool) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The watch can only advance inside this same lock, so the
+        // validation and the write are one indivisible generation
+        // transition — a reset can never slip in between.
         if *self.session_gen.borrow() != gen {
             return;
         }
-        *self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedFailure {
+        guard.failure = Some(CachedFailure {
             gen,
             until: network_class.then(|| StdInstant::now() + RETRY_BACKOFF),
             kind,
@@ -632,38 +699,46 @@ impl MasqueAdapter {
         // §6 shrink memory is path truth, but only for this generation:
         // harvesting a pre-reset corpse after reset would undo the
         // operator's cache invalidation. The most conservative hint for
-        // the same key wins.
+        // the same key wins. Hint harvest and failure recording are one
+        // locked transition, so a reset interleaving cannot let a stale
+        // writer re-populate either after the generation moved.
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let gen = *self.session_gen.borrow();
-        if handle.gen == gen {
-            if let Some(hint) = handle.verdict.shrink_hint() {
-                let mut guard = self
-                    .mtu_hints
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard
-                    .entry(handle.mtu_key)
-                    .and_modify(|cur| *cur = (*cur).min(hint))
-                    .or_insert(hint);
-            }
+        if handle.gen != gen {
+            return;
         }
-        if handle.gen != gen || handle.verdict.was_ready() {
+        if let Some(hint) = handle.verdict.shrink_hint() {
+            guard
+                .mtu_hints
+                .entry(handle.mtu_key)
+                .and_modify(|cur| *cur = (*cur).min(hint))
+                .or_insert(hint);
+        }
+        if handle.verdict.was_ready() {
             return;
         }
         if let Some((kind, network_class)) =
             self.typed_verdict_failure(handle.verdict.class(), &handle.verdict)
         {
-            self.cache_round_failure(gen, kind, network_class);
+            guard.failure = Some(CachedFailure {
+                gen,
+                until: network_class.then(|| StdInstant::now() + RETRY_BACKOFF),
+                kind,
+            });
         }
     }
 
     /// The cached failure for this generation, if it still applies.
     fn cached_failure(&self) -> Option<MeowError> {
-        let gen = *self.session_gen.borrow();
         let guard = self
-            .failure
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cached = guard.as_ref()?;
+        let gen = *self.session_gen.borrow();
+        let cached = guard.failure.as_ref()?;
         if cached.gen != gen {
             return None;
         }
@@ -690,7 +765,7 @@ impl MasqueAdapter {
             mtu_key,
         });
         let mut guard = self
-            .session
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *self.session_gen.borrow() != gen {
@@ -699,11 +774,34 @@ impl MasqueAdapter {
                 self.config.name
             )));
         }
-        if let Some(existing) = guard.as_ref() {
+        if let Some(existing) = guard.session.as_ref() {
             return Ok(Arc::clone(existing));
         }
-        *guard = Some(Arc::clone(&handle));
+        guard.session = Some(Arc::clone(&handle));
         Ok(handle)
+    }
+
+    /// Harvest a failed candidate's path memory before its verdict is
+    /// dropped: EMSGSIZE shrink truth belongs to the generation's hint
+    /// table no matter which establishment stage observed it — a
+    /// pre-Ready rejection must constrain the next dial exactly like a
+    /// post-Ready collapse, or every redial re-probes the same ceiling.
+    fn harvest_candidate_hint(&self, gen: u64, mtu_key: MtuHintKey, verdict: &ExitVerdict) {
+        let Some(hint) = verdict.shrink_hint() else {
+            return;
+        };
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *self.session_gen.borrow() != gen {
+            return;
+        }
+        guard
+            .mtu_hints
+            .entry(mtu_key)
+            .and_modify(|cur| *cur = (*cur).min(hint))
+            .or_insert(hint);
     }
 
     /// Wait one establishment attempt to its outcome: Ready, a typed
@@ -756,10 +854,10 @@ impl MasqueAdapter {
     async fn ensure_session(&self) -> Result<Arc<SessionHandle>> {
         {
             let guard = self
-                .session
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(h) = guard.as_ref() {
+            if let Some(h) = guard.session.as_ref() {
                 if !h.is_dead() {
                     return Ok(Arc::clone(h));
                 }
@@ -798,24 +896,36 @@ impl MasqueAdapter {
             Direct(Vec<(MasqueSocket, SocketAddr)>),
             Chained(MasqueSocket, SocketAddr),
         }
-        let prepared: Prepared = if let Some(dialer) = &self.dialer {
-            match bounded_preparation(&mut gen_rx, tokio_deadline, self.bind_via_dialer(dialer))
+        // Preparation failures are not cached here: writing the round
+        // record before lock admission would let a failing dial
+        // contradict a concurrent round's success — or overwrite its
+        // permanent rejection with a short-backoff result. The outcome
+        // travels into the same single-flight adjudication every
+        // handshake result uses; only reset terminates the dial
+        // immediately, since reset invalidates the round itself.
+        enum Prep {
+            Prepared(Prepared),
+            Failed(FailureKind),
+        }
+        let prep: Prep = 'prep: {
+            if let Some(dialer) = &self.dialer {
+                break 'prep match bounded_preparation(
+                    &mut gen_rx,
+                    tokio_deadline,
+                    self.bind_via_dialer(dialer),
+                )
                 .await
-            {
-                PrepStep::Done(Ok((socket, peer))) => Prepared::Chained(socket, peer),
-                PrepStep::Done(Err(e)) => {
-                    let kind = FailureKind::capture(&e);
-                    self.cache_round_failure(entry_gen, kind.clone(), true);
-                    return Err(kind.rebuild());
-                }
-                PrepStep::Reset => return Err(reset_error()),
-                PrepStep::TimedOut => {
-                    let kind = timeout_kind("waiting for the front association");
-                    self.cache_round_failure(entry_gen, kind.clone(), true);
-                    return Err(kind.rebuild());
-                }
+                {
+                    PrepStep::Done(Ok((socket, peer))) => {
+                        Prep::Prepared(Prepared::Chained(socket, peer))
+                    }
+                    PrepStep::Done(Err(e)) => Prep::Failed(FailureKind::capture(&e)),
+                    PrepStep::Reset => return Err(reset_error()),
+                    PrepStep::TimedOut => {
+                        Prep::Failed(timeout_kind("waiting for the front association"))
+                    }
+                };
             }
-        } else {
             let endpoints = match bounded_preparation(
                 &mut gen_rx,
                 tokio_deadline,
@@ -825,15 +935,11 @@ impl MasqueAdapter {
             {
                 PrepStep::Done(Ok(v)) => v,
                 PrepStep::Done(Err(e)) => {
-                    let kind = FailureKind::capture(&e);
-                    self.cache_round_failure(entry_gen, kind.clone(), true);
-                    return Err(kind.rebuild());
+                    break 'prep Prep::Failed(FailureKind::capture(&e));
                 }
                 PrepStep::Reset => return Err(reset_error()),
                 PrepStep::TimedOut => {
-                    let kind = timeout_kind("resolving the endpoint");
-                    self.cache_round_failure(entry_gen, kind.clone(), true);
-                    return Err(kind.rebuild());
+                    break 'prep Prep::Failed(timeout_kind("resolving the endpoint"));
                 }
             };
             // At most the first two candidates enter the fallback
@@ -870,16 +976,14 @@ impl MasqueAdapter {
                 }
             }
             if candidates.is_empty() {
-                let kind = bind_failure.unwrap_or_else(|| FailureKind::Io {
+                break 'prep Prep::Failed(bind_failure.unwrap_or_else(|| FailureKind::Io {
                     errno: None,
                     kind: std::io::ErrorKind::Other,
                     local_limit: false,
                     message: format!("masque {}: no bindable endpoint address", self.config.name),
-                });
-                self.cache_round_failure(entry_gen, kind.clone(), true);
-                return Err(kind.rebuild());
+                }));
             }
-            Prepared::Direct(candidates)
+            Prep::Prepared(Prepared::Direct(candidates))
         };
 
         // Lock admission deliberately has no per-dial deadline: the
@@ -901,12 +1005,12 @@ impl MasqueAdapter {
         // waiters share the whole round's typed result.
         let stale = {
             let mut guard = self
-                .session
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match guard.take() {
+            match guard.session.take() {
                 Some(h) if !h.is_dead() => {
-                    *guard = Some(Arc::clone(&h));
+                    guard.session = Some(Arc::clone(&h));
                     return Ok(h);
                 }
                 dead => dead,
@@ -919,6 +1023,18 @@ impl MasqueAdapter {
             return Err(err);
         }
         let gen = entry_gen;
+        // Single adjudication point: a failed preparation becomes the
+        // round's typed outcome only here — after the winner's session
+        // and the earlier round's final record have had their claim —
+        // so concurrent same-generation dials can never observe
+        // contradictory results.
+        let prepared = match prep {
+            Prep::Prepared(p) => p,
+            Prep::Failed(kind) => {
+                self.cache_round_failure(gen, kind.clone(), true);
+                return Err(kind.rebuild());
+            }
+        };
 
         // ── Establishment attempts: spawns and verdict waits only ──
         let chained_transport = matches!(&prepared, Prepared::Chained(_, _));
@@ -940,10 +1056,13 @@ impl MasqueAdapter {
                 ));
                 break;
             }
-            // The first of two candidates gets half the remaining
-            // budget; anything later gets whatever is left.
+            // The first of two candidates gets half the actual
+            // remaining budget — no floor: when DNS has consumed most
+            // of the round, a fixed minimum would hand the first
+            // candidate every millisecond that is left and the second
+            // address would never be tried.
             let budget = if idx == 0 && two {
-                (remaining / 2).max(Duration::from_millis(200))
+                remaining / 2
             } else {
                 remaining
             };
@@ -954,9 +1073,10 @@ impl MasqueAdapter {
                 MtuHintKey::direct(peer)
             };
             let hinted_mtu = self
-                .mtu_hints
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .mtu_hints
                 .get(&mtu_key)
                 .copied()
                 .map_or(self.config.mtu, |hint| self.config.mtu.min(hint));
@@ -975,7 +1095,13 @@ impl MasqueAdapter {
                     tcp_socket_buf: TCP_SOCKET_BUF,
                     congestion_control: self.config.congestion_control,
                 },
-                Some(self.session_gen.subscribe()),
+                // The receiver subscribed before preparation began —
+                // every reset since is a visible change in it. A fresh
+                // subscribe here would start up-to-date with the
+                // current generation and make a reset that landed
+                // between the candidate-loop check and the spawn
+                // invisible to the driver (first-Initial race).
+                Some(gen_rx.clone()),
             ) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1002,6 +1128,7 @@ impl MasqueAdapter {
                 }
                 AttemptOutcome::Terminal(class) => {
                     let typed = self.typed_verdict_failure(class, &verdict);
+                    self.harvest_candidate_hint(gen, mtu_key, &verdict);
                     drop((tx, task));
                     match typed {
                         Some((kind, true)) => {
@@ -1030,6 +1157,7 @@ impl MasqueAdapter {
                     }
                 }
                 AttemptOutcome::TimedOut => {
+                    self.harvest_candidate_hint(gen, mtu_key, &verdict);
                     drop((tx, task));
                     round_failure = Some(FailureKind::prefer(
                         round_failure,
@@ -1176,24 +1304,24 @@ impl ProxyAdapter for MasqueAdapter {
     /// slot. Waiting dials terminate with their replies; old streams
     /// end (read EOF, write broken pipe) as their channels close.
     fn reset_sessions(&self) {
-        self.session_gen.send_modify(|gen| *gen += 1);
-        let handle = self
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        // One synchronous transition: the generation edge is published
+        // inside the same lock acquisition that retires the session,
+        // clears the failure cache and drops the path memory, so no
+        // writer validated against the old generation can land a write
+        // after any part of the reset is visible.
+        let handle = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.session_gen.send_modify(|gen| *gen += 1);
+            guard.failure = None;
+            guard.mtu_hints.clear();
+            guard.session.take()
+        };
         if let Some(handle) = handle.as_deref() {
             handle.verdict.revoke_ready();
         }
-        drop(handle);
-        *self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.mtu_hints
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
     }
 
     fn health(&self) -> &ProxyHealth {
@@ -1300,12 +1428,13 @@ mod tests {
             adapter.note_dead_session(&handle);
         }
         {
-            let hints = adapter.mtu_hints.lock().unwrap();
+            let hints = adapter.state.lock().unwrap();
+            let hints = &hints.mtu_hints;
             assert_eq!(hints.get(&direct), Some(&1100));
             assert_eq!(hints.get(&chained), Some(&1000));
         }
         adapter.reset_sessions();
-        assert!(adapter.mtu_hints.lock().unwrap().is_empty());
+        assert!(adapter.state.lock().unwrap().mtu_hints.is_empty());
     }
 
     /// A live session whose actor mailbox is already full must fail
@@ -1329,7 +1458,7 @@ mod tests {
             gen: 0,
             mtu_key: MtuHintKey::direct(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)),
         });
-        *adapter.session.lock().unwrap() = Some(handle);
+        adapter.state.lock().unwrap().session = Some(handle);
         let meta = Metadata {
             network: Network::Tcp,
             host: "203.0.113.10".into(),
@@ -1418,9 +1547,11 @@ mod tests {
     }
 
     /// Records UDP association targets, then fails — enough to observe
-    /// which identity MASQUE delegates to the front.
+    /// which identity MASQUE delegates to the front. `refuse_names`
+    /// mimics a front that cannot carry domain targets.
     struct TargetCapturingDialer {
         targets: Mutex<Vec<UdpTarget>>,
+        refuse_names: bool,
     }
 
     #[async_trait::async_trait]
@@ -1442,10 +1573,17 @@ mod tests {
             remote: UdpTarget,
             _internal: bool,
         ) -> std::io::Result<Arc<dyn ProxyPacketConn>> {
+            let refuse = self.refuse_names && matches!(remote, UdpTarget::Name { .. });
             self.targets
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(remote);
+            if refuse {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "this front cannot carry domain targets",
+                ));
+            }
             Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionRefused,
                 "capture only",
@@ -1453,29 +1591,71 @@ mod tests {
         }
     }
 
-    /// Unlike WireGuard's name-first chain contract, MASQUE resolves the
-    /// endpoint before the front association and dials `UdpTarget::Addr`:
-    /// the QUIC endpoint identity pinned by the session must be literal.
+    /// Spec §7 chaining contract: an unconstrained domain endpoint is
+    /// delegated to the front as `UdpTarget::Name` first — the front's
+    /// own resolver view carries private names the local bootstrap
+    /// cannot, and no local lookup is needed for the association. Only
+    /// a front that refuses `Unsupported` falls back to locally
+    /// resolved literal candidates retried through the same front.
     #[tokio::test]
-    async fn chained_endpoint_association_is_literal_first() {
+    async fn chained_endpoint_association_is_name_first_with_literal_fallback() {
         let mut config = v4_only_config();
         config.server = "endpoint.example".into();
-        let adapter = MasqueAdapter::new(config).with_resolver(Arc::new(V6FirstResolver));
+
+        // Name-first: the very first association target delegates the
+        // name, and the dialer erroring out ends the attempt without a
+        // local-resolution retry.
+        let adapter = MasqueAdapter::new({
+            let mut c = v4_only_config();
+            c.server = "endpoint.example".into();
+            c
+        })
+        .with_resolver(Arc::new(V6FirstResolver));
         let dialer = Arc::new(TargetCapturingDialer {
             targets: Mutex::new(Vec::new()),
+            refuse_names: false,
+        });
+        let dialer_dyn: Arc<dyn TcpDialer> = Arc::<TargetCapturingDialer>::clone(&dialer);
+        let _ = adapter.bind_via_dialer(&dialer_dyn).await;
+        {
+            let targets = dialer.targets.lock().unwrap();
+            assert_eq!(
+                targets.as_slice(),
+                &[UdpTarget::Name {
+                    host: "endpoint.example".into(),
+                    port: 443,
+                }],
+                "an unconstrained domain endpoint must delegate the name first, got {targets:?}"
+            );
+        }
+
+        // `Unsupported` from the front: resolve locally and retry each
+        // literal candidate through the same front.
+        let adapter = MasqueAdapter::new({
+            let mut c = v4_only_config();
+            c.server = "endpoint.example".into();
+            c
+        })
+        .with_resolver(Arc::new(V6FirstResolver));
+        let dialer = Arc::new(TargetCapturingDialer {
+            targets: Mutex::new(Vec::new()),
+            refuse_names: true,
         });
         let dialer_dyn: Arc<dyn TcpDialer> = Arc::<TargetCapturingDialer>::clone(&dialer);
         let _ = adapter.bind_via_dialer(&dialer_dyn).await;
         let targets = dialer.targets.lock().unwrap();
-        assert!(!targets.is_empty(), "the front must be dialed");
         assert!(
-            targets
+            matches!(targets.first(), Some(UdpTarget::Name { .. })),
+            "the name attempt comes first, got {targets:?}"
+        );
+        assert!(
+            targets[1..]
                 .iter()
                 .all(|target| matches!(target, UdpTarget::Addr(_))),
-            "every MASQUE chained association target must be literal, got {targets:?}"
+            "the fallback retries are literal, got {targets:?}"
         );
         assert_eq!(
-            targets[0],
+            targets[1],
             UdpTarget::Addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443))
         );
     }

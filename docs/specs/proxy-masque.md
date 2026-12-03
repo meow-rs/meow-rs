@@ -150,12 +150,18 @@ by TCP DNS selection and UDP socket construction, even when narrower
 than the configured families.
 
 A chained transport's `mtu_hint` caps the outer QUIC datagram before
-the same freeze calculation. `EMSGSIZE` or a confirmed-budget collapse
-below the frozen inner payload ends the session as network-class loss.
-The resulting inner-payload ceiling is remembered only for the same
-endpoint and transport shape (direct versus chained) in the same config
-generation, using the most conservative observed value. Reset clears
-that memory.
+the same freeze calculation; a hint below the QUIC 1200 floor is a
+construction-time precondition failure rather than a silent clamp back
+up. `EMSGSIZE` is adjudicated against the path's confirmed PMTU: a
+rejected probe-inflated size only answers the probe — the dropped
+datagram is loss to PMTUD and the session continues at the confirmed
+ceiling — while a rejection at or below the confirmed ceiling, or a
+confirmed-budget collapse below the frozen inner payload, ends the
+session as network-class loss. The resulting inner-payload ceiling is
+remembered only for the same endpoint and transport shape (direct
+versus chained) in the same config generation, harvested from failed
+candidates exactly as from published sessions, using the most
+conservative observed value. Reset clears that memory.
 
 ## 7. DNS and `dialer-proxy` namespaces
 
@@ -167,12 +173,20 @@ time so later dials observe config reloads and resolver generation
 swaps. A standalone adapter outside the config wiring falls back to the
 system resolver; it must not reuse the endpoint hook for inner names.
 
-With `dialer-proxy`, the MASQUE endpoint is resolved before opening the
-front UDP association. The front receives literal `UdpTarget::Addr`
-candidates, and the selected association is source-filtered to the same
-literal endpoint. This preserves one canonical endpoint identity for
-the QUIC session; unlike WireGuard's name-first policy, a port-only
-name binding is not acceptable here.
+With `dialer-proxy`, chaining follows the original WireGuard name-first
+contract with MASQUE-specific identity rules. A domain endpoint with no
+explicit endpoint-family constraint is first delegated to the front as
+`UdpTarget::Name`: fronts that resolve through their own view can carry
+private names the local bootstrap cannot, and the bound association
+needs no second local lookup. The QUIC session pins the target's
+unspecified placeholder tuple as its fixed path identity — inert,
+because a name-bound association ignores the stamped write address —
+while source filtering keeps the `Name` port-only semantics. A front
+that refuses the name with `Unsupported` falls back to locally resolved
+literal candidates retried through the same front; literal endpoints
+and explicit endpoint-family constraints take the verifiable literal
+path directly. `Addr` associations are source-filtered to the exact
+canonical endpoint.
 
 ## 8. UDP relay error semantics
 
