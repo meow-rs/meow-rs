@@ -414,11 +414,17 @@ async fn start_fixture() -> Fixture {
 }
 
 async fn start_fixture_with(behavior: Behavior) -> Fixture {
+    start_fixture_at(behavior, Ipv4Addr::LOCALHOST, 0).await
+}
+
+async fn start_fixture_at(behavior: Behavior, ip: Ipv4Addr, port: u16) -> Fixture {
+    start_fixture_on(behavior, SocketAddr::new(IpAddr::V4(ip), port)).await
+}
+
+async fn start_fixture_on(behavior: Behavior, bind: SocketAddr) -> Fixture {
     let server_identity = identity();
     let pin = pin_of(&server_identity);
-    let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-        .await
-        .unwrap();
+    let socket = UdpSocket::bind(bind).await.unwrap();
     let endpoint = socket.local_addr().unwrap();
     let capture = Arc::new(Mutex::new(Capture::default()));
     let server = tokio::spawn(serve_echo(
@@ -1826,6 +1832,62 @@ async fn status_503_backoff_and_501_terminal_are_cached() {
             );
         }
         fixture.server.abort();
+    }
+}
+
+/// Spec §4: 429/non-deterministic 5xx are backoff-class, but they are
+/// still definitive server responses. They must not be treated as an
+/// endpoint-address failure that legitimizes trying the next resolved
+/// address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_429_and_503_do_not_fall_back_to_second_endpoint() {
+    use meow_common::HostResolver;
+
+    struct TwoEndpointResolver;
+    #[async_trait::async_trait]
+    impl HostResolver for TwoEndpointResolver {
+        async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+            Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        }
+        async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+            Ok(vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            ])
+        }
+    }
+
+    for status in [429u16, 503] {
+        let first = start_fixture_with(Behavior {
+            connect_status: status,
+            ..Behavior::default()
+        })
+        .await;
+        let port = first.endpoint.port();
+        let second = start_fixture_on(
+            Behavior::default(),
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port),
+        )
+        .await;
+        let mut config = test_config("no-http-fallback", first.pin(), port);
+        config.server = "endpoint.example".into();
+        let adapter = MasqueAdapter::new(config).with_resolver(Arc::new(TwoEndpointResolver));
+
+        let err = adapter_dial_error(&adapter).await;
+        assert!(
+            matches!(err, meow_common::MeowError::HttpConnectFailed(s) if s == status),
+            "status {status} must remain typed, got {err:?}"
+        );
+        assert!(
+            !first.capture.lock().unwrap().source_ports.is_empty(),
+            "status {status}: the first endpoint must have received the attempt"
+        );
+        assert!(
+            second.capture.lock().unwrap().source_ports.is_empty(),
+            "status {status}: a definitive server response must not fall back to endpoint two"
+        );
+        first.server.abort();
+        second.server.abort();
     }
 }
 
