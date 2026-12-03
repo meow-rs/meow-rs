@@ -3299,6 +3299,10 @@ mod tests {
             conn.write_packet(b"x", &dst).now_or_never().is_none(),
             "the write queue must be full before close"
         );
+        let writer_conn = Arc::clone(&conn);
+        let writer = tokio::spawn(async move { writer_conn.write_packet(b"pending", &dst).await });
+        tokio::task::yield_now().await;
+        assert!(!writer.is_finished(), "the writer must remain pending");
 
         let reader_conn = Arc::clone(&conn);
         let reader = tokio::spawn(async move {
@@ -3322,6 +3326,15 @@ mod tests {
         assert!(
             !reader.is_finished(),
             "the parked reader stays parked while the socket lives"
+        );
+        let parked_write = tokio::time::timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("the pending writer must be released")
+            .expect("writer task joins");
+        assert_eq!(
+            parked_write.expect("WG's admitted writer reports the enqueue"),
+            b"pending".len(),
+            "WG's best-effort close must not rewrite an admitted write into a close error"
         );
         reader.abort();
         let _ = reader.await;
@@ -3480,6 +3493,7 @@ mod tests {
             // are the MASQUE-only pre-enqueue refusal.
             max_payload_v4: None,
             max_payload_v6: None,
+            close_reaps: false,
         };
         let outside = "8.8.8.8:53".parse().unwrap();
         let err = conn.write_packet(b"x", &outside).await.unwrap_err();

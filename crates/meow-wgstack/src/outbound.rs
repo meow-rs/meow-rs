@@ -129,10 +129,10 @@ pub struct UdpState {
     pub rx_dequeued: u64,
     /// The `rx_sockbuf_dropped` subset confirmed for this socket.
     pub rx_sockbuf_dropped: u64,
-    /// Shared with the conn's close bit: `close()`/drop set it even
-    /// when the write channel is full, and the service loop treats it
-    /// as conn-gone — actor-visible close independent of the queue.
-    pub closed: Arc<AtomicBool>,
+    /// Shared with the conn's close bit only for transports that opt
+    /// into actor-visible close (MASQUE). WireGuard keeps its original
+    /// queued-marker/drop lifecycle and therefore carries no actor bit.
+    pub closed: Option<Arc<AtomicBool>>,
 }
 
 /// Construction contract for one transport's outbound stack. Buffer
@@ -403,16 +403,12 @@ impl OutboundStack {
                 .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), IpAddr::from),
             port,
         );
-        // MASQUE opts into actor-visible close; transports keeping the
-        // WG best-effort contract get an unshared state bit, so `close()`
-        // still fails subsequent writes locally without letting the actor
-        // reap ahead of the queued close marker or the conn drop.
+        // MASQUE opts into actor-visible close. Transports keeping the
+        // WG best-effort contract carry no actor bit at all: their close
+        // still fails subsequent writes locally, but only the queued
+        // marker or the conn drop retires the socket.
         let closed = Arc::new(AtomicBool::new(false));
-        let state_closed = if self.udp_close_reaps {
-            Arc::clone(&closed)
-        } else {
-            Arc::new(AtomicBool::new(false))
-        };
+        let state_closed = self.udp_close_reaps.then(|| Arc::clone(&closed));
         self.udp.insert(
             handle,
             UdpState {
@@ -438,6 +434,7 @@ impl OutboundStack {
             has_v6,
             max_payload_v4: self.udp_max_payload_v4,
             max_payload_v6: self.udp_max_payload_v6,
+            close_reaps: self.udp_close_reaps,
         };
         let _ = reply.send(Ok(Box::new(conn) as Box<dyn ProxyPacketConn>));
     }
@@ -746,7 +743,7 @@ impl OutboundStack {
             // releases capacity: a writer parked on the full channel must
             // fail instead of slipping one last datagram into a socket
             // this same pass is about to reap.
-            if st.closed.load(Ordering::Relaxed) {
+            if st.closed.as_ref().is_some_and(|bit| bit.load(Ordering::Relaxed)) {
                 st.write_rx.close();
                 conn_gone = true;
             }
@@ -903,7 +900,7 @@ impl OutboundStack {
             // queue free slots. Reaping is immediate (queued datagrams
             // drop), the same shape conn-drop always had.
             conn_gone |= st.write_rx.is_closed();
-            conn_gone |= st.closed.load(Ordering::Relaxed);
+            conn_gone |= st.closed.as_ref().is_some_and(|bit| bit.load(Ordering::Relaxed));
             if conn_gone {
                 dead_udp.push(handle);
             }
@@ -1185,6 +1182,11 @@ pub struct UdpPacketConn {
     /// skips the check — the WG shape.
     pub max_payload_v4: Option<usize>,
     pub max_payload_v6: Option<usize>,
+    /// MASQUE-only close semantics: a writer released from a full queue
+    /// after actor-visible close must not report success for a datagram
+    /// the same reap can drop. WG's best-effort close keeps the queued
+    /// admission result instead.
+    pub close_reaps: bool,
 }
 
 #[async_trait::async_trait]
@@ -1257,7 +1259,7 @@ impl ProxyPacketConn for UdpPacketConn {
         // channel can be released by the drain that precedes the close
         // reap. Re-check after the wait: that admitted writer reports the
         // close instead of success for a datagram the reap may drop.
-        if self.closed.load(Ordering::Relaxed) {
+        if self.close_reaps && self.closed.load(Ordering::Relaxed) {
             return Err(MeowError::Proxy(format!(
                 "{} udp: session closed",
                 self.label

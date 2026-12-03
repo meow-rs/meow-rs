@@ -1532,7 +1532,7 @@ impl MasqueDriver {
             sockets: self.stack.udp.len(),
             port_in_use: self.stack.used_ports.contains(&port),
             write_queue_len: state.map(|state| state.write_rx.len()),
-            close_bit: state.map(|state| state.closed.load(Ordering::Relaxed)),
+            close_bit: state.and_then(|state| state.closed.as_ref().map(|bit| bit.load(Ordering::Relaxed))),
         });
     }
 
