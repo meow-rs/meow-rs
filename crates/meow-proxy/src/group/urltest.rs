@@ -400,6 +400,12 @@ impl ProxyAdapter for UrlTestGroup {
         // upstream `Unwrap` → `fast(touch)`: `touch` gates only usage
         // recording — the recompute and the `fastest` update happen on
         // peeks too, so the probe can never disagree with the next dial.
+        if metadata.network == meow_common::Network::Udp && touch {
+            let lease_key = self as *const Self as usize;
+            return super::udp_pick_with_lease(lease_key, || {
+                self.pick_for(metadata, false).map(|(pick, _)| pick)
+            });
+        }
         self.pick_for(metadata, false).map(|(pick, _)| pick)
     }
 

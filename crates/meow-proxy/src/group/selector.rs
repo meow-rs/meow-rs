@@ -218,7 +218,11 @@ impl ProxyAdapter for SelectorGroup {
         proxy.dial_udp(metadata).await
     }
 
-    fn unwrap_proxy(&self, _metadata: &Metadata, _touch: bool) -> Option<Arc<dyn Proxy>> {
+    fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
+        if metadata.network == meow_common::Network::Udp && touch {
+            let lease_key = self as *const Self as usize;
+            return super::udp_pick_with_lease(lease_key, || self.selected_proxy());
+        }
         self.selected_proxy()
     }
 

@@ -424,7 +424,11 @@ impl ProxyAdapter for LoadBalanceGroup {
         // from UDP-capable members only (upstream LB does not filter by UDP,
         // so this asymmetry is local — keep probe and dial consistent).
         if metadata.network == meow_common::Network::Udp {
-            return self.pick(metadata, true, touch);
+            if touch {
+                let lease_key = self as *const Self as usize;
+                return super::udp_pick_with_lease(lease_key, || self.pick(metadata, true, true));
+            }
+            return self.pick(metadata, true, false);
         }
         self.pick_for(metadata, touch).map(|(pick, _)| pick)
     }

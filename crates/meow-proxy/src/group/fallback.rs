@@ -298,6 +298,12 @@ impl ProxyAdapter for FallbackGroup {
         if touch {
             self.usage.touch_user_traffic(metadata);
         }
+        if metadata.network == meow_common::Network::Udp && touch {
+            let lease_key = self as *const Self as usize;
+            return super::udp_pick_with_lease(lease_key, || {
+                self.pick_for(metadata, false).map(|(pick, _)| pick)
+            });
+        }
         self.pick_for(metadata, false).map(|(pick, _)| pick)
     }
 

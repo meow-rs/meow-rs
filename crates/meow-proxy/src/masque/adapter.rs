@@ -2029,7 +2029,11 @@ mod tests {
                 &self.name
             }
             fn adapter_type(&self) -> AdapterType {
-                AdapterType::Trojan
+                if self.name == "DIRECT" {
+                    AdapterType::Direct
+                } else {
+                    AdapterType::Trojan
+                }
             }
             fn addr(&self) -> &str {
                 "front.invalid:443"
@@ -2136,6 +2140,109 @@ mod tests {
         assert!(
             !b.seen.lock().unwrap().is_empty(),
             "the next lease must be free to use the next round-robin member"
+        );
+
+        // Provider replacement is instance substitution, not a rename.
+        // Swap the slot after the Name refusal but before local DNS
+        // answers: the in-flight literal must still reach the old Arc,
+        // while the next fresh lease sees the replacement.
+        let old_a = leaf("A");
+        let new_a = leaf("A");
+        let slot: meow_common::ProviderSlot = Arc::new(parking_lot::RwLock::new(vec![
+            old_a.clone() as Arc<dyn meow_common::Proxy>,
+        ]));
+        let provider_group: Arc<dyn meow_common::Proxy> =
+            Arc::new(crate::LoadBalanceGroup::new_with_providers(
+                "provider-front",
+                vec![],
+                crate::LbStrategy::RoundRobin,
+                vec![slot.clone()],
+            ));
+        registry.publish(Arc::new(std::collections::HashMap::from([(
+            smol_str::SmolStr::from("provider-front"),
+            provider_group,
+        )])));
+        struct ReplacingResolver {
+            slot: meow_common::ProviderSlot,
+            replacement: Arc<LeaseLeaf>,
+        }
+        #[async_trait::async_trait]
+        impl HostResolver for ReplacingResolver {
+            async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+                Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            }
+            async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+                *self.slot.write() = vec![self.replacement.clone() as Arc<dyn meow_common::Proxy>];
+                Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+            }
+        }
+        let provider_dialer: Arc<dyn TcpDialer> = Arc::new(crate::dialer::NamedProxyDialer::new(
+            crate::dialer::DialerTarget::new("provider-front", &registry),
+        ));
+        let mut provider_config = v4_only_config();
+        provider_config.server = "endpoint.example".into();
+        let provider_adapter =
+            MasqueAdapter::new(provider_config).with_resolver(Arc::new(ReplacingResolver {
+                slot: slot.clone(),
+                replacement: new_a.clone(),
+            }));
+        let _ = provider_adapter
+            .bind_via_dialer(&provider_dialer)
+            .await
+            .expect("the leased provider member remains usable after replacement");
+        assert_eq!(
+            old_a.seen.lock().unwrap().as_slice(),
+            ["name:endpoint.example", "addr:127.0.0.1"],
+            "the in-flight lease pins the replaced member instance"
+        );
+        assert!(
+            new_a.seen.lock().unwrap().is_empty(),
+            "the replacement must not join an already committed lease"
+        );
+        let _ = provider_adapter.bind_via_dialer(&provider_dialer).await;
+        assert!(
+            !new_a.seen.lock().unwrap().is_empty(),
+            "a fresh lease observes the provider replacement"
+        );
+
+        // Relay splices a group through `unwrap_proxy` and then dials the
+        // leaf directly, bypassing `LoadBalanceGroup::dial_udp`; the lease
+        // therefore has to capture the real UDP unwrap pick too.
+        let relay_a = leaf("RA");
+        let relay_b = leaf("RB");
+        let relay_lb: Arc<dyn meow_common::Proxy> = Arc::new(crate::LoadBalanceGroup::new(
+            "relay-lb",
+            vec![relay_a.clone(), relay_b.clone()],
+            crate::LbStrategy::RoundRobin,
+        ));
+        let direct: Arc<dyn meow_common::Proxy> = leaf("DIRECT");
+        let relay: Arc<dyn meow_common::Proxy> = Arc::new(crate::RelayGroup::new(
+            "relay-front",
+            vec![direct, relay_lb],
+        ));
+        registry.publish(Arc::new(std::collections::HashMap::from([(
+            smol_str::SmolStr::from("relay-front"),
+            relay,
+        )])));
+        let relay_dialer: Arc<dyn TcpDialer> = Arc::new(crate::dialer::NamedProxyDialer::new(
+            crate::dialer::DialerTarget::new("relay-front", &registry),
+        ));
+        let mut relay_config = v4_only_config();
+        relay_config.server = "endpoint.example".into();
+        let relay_adapter =
+            MasqueAdapter::new(relay_config).with_resolver(Arc::new(LeaseEndpointResolver));
+        let _ = relay_adapter
+            .bind_via_dialer(&relay_dialer)
+            .await
+            .expect("relay exit literal fallback succeeds");
+        assert_eq!(
+            relay_a.seen.lock().unwrap().as_slice(),
+            ["name:endpoint.example", "addr:127.0.0.1"],
+            "relay unwrap replay must keep the literal retry on the first exit"
+        );
+        assert!(
+            relay_b.seen.lock().unwrap().is_empty(),
+            "a relay-spliced round-robin group must not advance inside the lease"
         );
     }
 
