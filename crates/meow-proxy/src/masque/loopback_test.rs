@@ -1470,6 +1470,7 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
     struct ProbeRejectingIo {
         inner: UdpSocket,
         reject: Arc<AtomicBool>,
+        rejections: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl meow_transport::datagram::SocketIo for ProbeRejectingIo {
         fn poll_send(
@@ -1481,6 +1482,7 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
             // first flight: handshake Initials are exactly-floor padded
             // and pass, PMTUD probes never leave the host.
             if self.reject.load(Ordering::Relaxed) && buf.len() > 1200 {
+                self.rejections.fetch_add(1, Ordering::Relaxed);
                 return std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(
                     libc::EMSGSIZE,
                 )));
@@ -1503,6 +1505,7 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
 
     let fixture = start_fixture().await;
     let reject = Arc::new(AtomicBool::new(true));
+    let rejections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let raw = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await
         .unwrap();
@@ -1510,6 +1513,7 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
     let io = ProbeRejectingIo {
         inner: raw,
         reject: Arc::clone(&reject),
+        rejections: Arc::clone(&rejections),
     };
     let (tx, _handle, verdict) = spawn_driver(DriverInput {
         name: "loopback-emsg-probe".into(),
@@ -1540,9 +1544,16 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
         .expect("reply channel")
         .expect("udp bind succeeds");
 
-    // Give PMTUD time to probe past the floor and eat the rejections,
-    // then prove the session still carries confirmed-size traffic.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Give PMTUD time to probe past the floor. The echo assertion is
+    // meaningful only after at least one inflated datagram was actually
+    // refused; merely waiting three seconds could pass with PMTUD silent.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rejections.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the test must observe a probe-size EMSGSIZE rejection");
     let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
     conn.write_packet(&vec![9u8; 600], &target)
         .await

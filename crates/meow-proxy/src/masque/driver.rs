@@ -1597,9 +1597,10 @@ impl MasqueDriver {
     }
 
     /// The pass ordering the WG pump measured: socket service, the
-    /// fairness yield, the mid-pass wire drain, the interface poll, a
-    /// second service, the drop tally, the egress seal.
-    async fn service_pass(&mut self) {
+    /// fairness yield, cancellation revalidation, the mid-pass wire drain,
+    /// the interface poll, a second service, the drop tally, the egress
+    /// seal. Returns true when cancellation was observed before egress.
+    async fn service_pass(&mut self) -> bool {
         self.service_sockets();
         self.last_service_passes += 1;
         if self.service_yield_due() {
@@ -1607,6 +1608,9 @@ impl MasqueDriver {
             self.last_service_bytes = 0;
             self.wire.service_bytes = 0;
             self.last_service_passes = 0;
+            if self.cancelled() {
+                return true;
+            }
         }
         self.stack.scan_udp_offered(&self.device);
         self.wire.drain_wire_flood(&mut self.device);
@@ -1626,6 +1630,7 @@ impl MasqueDriver {
         self.stack.account_udp_drops(&self.device);
         self.wire.drain_device_tx(&mut self.device);
         self.stack.log_socket_stats();
+        false
     }
 
     fn pass_delay(&mut self, pass_bytes: usize) -> Duration {
@@ -1730,10 +1735,15 @@ impl MasqueDriver {
         if self.cancel_observed {
             return true;
         }
-        let changed = self
-            .cancel
-            .as_mut()
-            .is_some_and(|rx| rx.has_changed().unwrap_or(true));
+        // Mailbox close is the per-candidate revocation edge: a timed-out
+        // candidate drops its sender before the adapter aborts/reaps it,
+        // while generation reset advances the watch. Either must prevent
+        // both a first Initial and post-yield egress.
+        let changed = self.rx.is_closed()
+            || self
+                .cancel
+                .as_mut()
+                .is_some_and(|rx| rx.has_changed().unwrap_or(true));
         self.cancel_observed |= changed;
         changed
     }
@@ -1774,7 +1784,10 @@ impl MasqueDriver {
             // which otherwise rewrites an explicit certificate refusal
             // into a network timeout before `is_closed` becomes true.
             if peer_refused_client_certificate(&self.wire.conn) {
-                debug!("masque {}: peer refused the client certificate", self.wire.name);
+                debug!(
+                    "masque {}: peer refused the client certificate",
+                    self.wire.name
+                );
                 exit = ExitClass::Auth;
                 break 'outer;
             }
@@ -1863,7 +1876,14 @@ impl MasqueDriver {
                 }
             }
 
-            self.service_pass().await;
+            if self.service_pass().await {
+                debug!(
+                    "masque {}: cancellation observed before egress",
+                    self.wire.name
+                );
+                exit = ExitClass::Shutdown;
+                break 'outer;
+            }
             // Absolute keepalive point: quiet for one effective idle
             // half-interval since the last successful wire activity.
             // Unlike a timer tick phase, continuous event readiness or a
