@@ -3675,9 +3675,10 @@ mod tests {
             .expect("tcp state")
             .out
             .push_back(TcpIo::Data(Bytes::from(vec![0xAB; 32 * 1024])));
-        pump.service_sockets(); // the conn→socket drain fills the tx buffer
-        // The same poll step `run()` executes — the pin is on the
-        // service-pass poll loop, not on `poll_burst` the helper.
+        // The conn→socket drain fills the tx buffer. Use the same poll
+        // step `run()` executes — the pin is on the service-pass poll
+        // loop, not on `poll_burst` the helper.
+        pump.service_sockets();
         pump.poll_stack(SmolInstant::now());
         assert!(
             pump.device.tx_queue.len() >= 10,

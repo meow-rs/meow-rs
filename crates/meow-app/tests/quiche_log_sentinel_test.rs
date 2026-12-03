@@ -57,10 +57,8 @@ fn dependency_trace_sentinels_reach_neither_log_exit() {
                 .with_filter(LevelFilter::TRACE),
         )
         .with(broadcast);
-    log::set_boxed_logger(Box::new(
-        meow_app::log_sanitizer::SanitizingLogTracer::new(),
-    ))
-    .expect("install sanitizing bridge");
+    log::set_boxed_logger(Box::new(meow_app::log_sanitizer::SanitizingLogTracer::new()))
+        .expect("install sanitizing bridge");
     tracing::subscriber::set_global_default(subscriber).expect("install subscriber");
     log::set_max_level(log::LevelFilter::Trace);
 
