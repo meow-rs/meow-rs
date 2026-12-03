@@ -371,6 +371,15 @@ def unfavorable_delta(current, reference, higher_is_better):
     return (current - reference) / reference
 
 
+def rolling_threshold_description(threshold):
+    if threshold == SIDECAR_ROLLING_THRESHOLD:
+        return f"{threshold * 100:.0f}% threshold"
+    return (
+        f"rolling thresholds (headline {threshold * 100:g}%, "
+        f"sidecar {SIDECAR_ROLLING_THRESHOLD * 100:g}%)"
+    )
+
+
 def compare_sidecar_metrics(baseline_path, current_path, rows, regressions):
     """Append rolling sidecar rows, with per-metric independent coverage."""
     prior_files = prior_result_files(baseline_path, current_path)
@@ -641,13 +650,14 @@ def compare(baseline_path, current_path, threshold, anchor_path=None):
             "WARNING: no comparable metrics — nothing was compared",
             file=sys.stderr,
         )
+    threshold_description = rolling_threshold_description(threshold)
     if regressions:
-        print(f"FAIL: {len(regressions)} regression(s) beyond {threshold*100:.0f}% threshold:")
+        print(f"FAIL: {len(regressions)} regression(s) beyond {threshold_description}:")
         for r in regressions:
             print(f"  - {r}")
         sys.exit(1)
     else:
-        print(f"PASS: no regressions beyond {threshold*100:.0f}% threshold.")
+        print(f"PASS: no regressions beyond {threshold_description}.")
 
 
 def main():

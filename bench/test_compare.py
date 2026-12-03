@@ -105,14 +105,14 @@ def write_neutral_run(directory, conn_rate=NEUTRAL["conn_rate"], **sidecar_overr
     )
 
 
-def run_compare(baseline, current, *extra_args):
+def run_compare(baseline, current, *extra_args, threshold="0.20"):
     cmd = [
         sys.executable,
         str(COMPARE),
         str(baseline),
         str(current),
         "--threshold",
-        "0.20",
+        threshold,
         *extra_args,
     ]
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -460,6 +460,20 @@ class CompareTest(unittest.TestCase):
 
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("coverage: reload pre rate (conns/s) skipped - zero reference median", proc.stdout)
+
+    def test_sidecar_rolling_threshold_stays_20_with_lower_headline_threshold(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"run{i}", results=results_doc(), idle={"bytes_per_idle_conn": 100.0})
+            current = write_run(root / "current", results=results_doc(), idle={"bytes_per_idle_conn": 110.0})
+
+            proc = run_compare(history, current, threshold="0.05")
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertRegex(proc.stdout, r"idle bytes/conn\s+100\.00\s+110\.00\s+\+10\.0%\s+ok")
+            self.assertIn("PASS: no regressions beyond rolling thresholds (headline 5%, sidecar 20%).", proc.stdout)
 
     def test_gradual_drift_anchor_line_when_rolling_is_quiet(self):
         with tempfile.TemporaryDirectory() as td:
