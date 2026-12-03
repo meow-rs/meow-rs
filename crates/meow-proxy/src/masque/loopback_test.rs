@@ -739,7 +739,7 @@ async fn wrong_pin_classifies_pin_mismatch() {
 
 use super::adapter::MasqueAdapter;
 use super::config::MasqueConfig;
-use meow_common::{HostResolver, Metadata, Network, ProxyAdapter as _};
+use meow_common::{Metadata, Network, ProxyAdapter as _};
 
 fn test_config(name: &str, pin: ServerPin, server_port: u16) -> MasqueConfig {
     MasqueConfig {
@@ -834,20 +834,26 @@ async fn adapter_family_precheck_never_spawns() {
     fixture.server.abort();
 }
 
-/// Answers `AAAA, A` for inner names, with the A being the echo end.
-struct InnerV4SecondResolver;
-
-#[async_trait::async_trait]
-impl HostResolver for InnerV4SecondResolver {
-    async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
-        Ok(IpAddr::V4(SERVER_INNER))
-    }
-    async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
-        Ok(vec![
+fn inner_dns_cell() -> meow_dns::DnsOutboundCell {
+    let mut hosts = meow_trie::DomainTrie::new();
+    assert!(hosts.insert(
+        "inner.example",
+        meow_dns::HostEntry::Addresses(vec![
             IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
             IpAddr::V4(SERVER_INNER),
-        ])
-    }
+        ]),
+    ));
+    let resolver = meow_dns::Resolver::new(
+        vec![],
+        vec![],
+        meow_common::DnsMode::Normal,
+        hosts,
+        true,
+        true,
+    );
+    let cell = meow_dns::new_dns_outbound_cell();
+    *cell.write() = Some(meow_dns::new_resolver_slot(Arc::new(resolver)));
+    cell
 }
 
 fn dual_narrow_config(name: &str, pin: ServerPin, server_port: u16) -> MasqueConfig {
@@ -865,7 +871,7 @@ async fn adapter_tcp_dns_uses_effective_ready_family() {
     let fixture = start_fixture().await;
     let port = fixture.endpoint.port();
     let adapter = MasqueAdapter::new(dual_narrow_config("effective-dns", fixture.pin(), port))
-        .with_resolver(Arc::new(InnerV4SecondResolver));
+        .with_destination_dns_cell(inner_dns_cell());
     let meta = Metadata {
         network: Network::Tcp,
         host: "inner.example".into(),

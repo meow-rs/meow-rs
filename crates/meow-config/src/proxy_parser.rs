@@ -916,9 +916,10 @@ pub fn parse_proxy_with_dialer(
 /// names the field and a fixed reason; key-material errors never carry
 /// DER bytes or base64 payloads into the message.
 #[cfg(feature = "masque")]
-fn parse_masque(
+fn parse_masque_with_destination(
     name: &str,
     config: &HashMap<String, serde_json::Value>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
 ) -> std::result::Result<MasqueAdapter, String> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -988,7 +989,7 @@ fn parse_masque(
     // `server`: DNS hostname or IP literal — reject URLs, embedded
     // ports, IPv6 zones and control characters (spec §2).
     let server = required_str("server")?;
-    if server.chars().any(|c| c.is_control()) || server.contains('/') || server.contains('%') {
+    if server.chars().any(char::is_control) || server.contains('/') || server.contains('%') {
         return Err(format!(
             "{tag}: 'server' must be a DNS hostname or IP literal"
         ));
@@ -1259,7 +1260,7 @@ fn parse_masque(
         tracing::warn!("{tag}: 'tfo'/'mptcp' have no effect on a QUIC/UDP transport");
     }
 
-    Ok(MasqueAdapter::new(meow_proxy::masque::MasqueConfig {
+    let adapter = MasqueAdapter::new(meow_proxy::masque::MasqueConfig {
         name: name.to_string(),
         server: server.to_string(),
         port,
@@ -1272,7 +1273,19 @@ fn parse_masque(
         udp,
         handshake_timeout: std::time::Duration::from_secs(timeout_secs),
         congestion_control,
-    }))
+    });
+    Ok(match dns_cell {
+        Some(cell) => adapter.with_destination_dns_cell(std::sync::Arc::clone(cell)),
+        None => adapter,
+    })
+}
+
+#[cfg(all(feature = "masque", test))]
+fn parse_masque(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<MasqueAdapter, String> {
+    parse_masque_with_destination(name, config, None)
 }
 
 /// [`parse_proxy_with_dialer`] honoring the config's top-level
@@ -1688,7 +1701,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         // QUIC/UDP transport rides the front hop's UDP association.
         #[cfg(feature = "masque")]
         "masque" => {
-            let adapter = parse_masque(name, config)?;
+            let adapter = parse_masque_with_destination(name, config, dns_cell)?;
             let adapter = if dialer.is_proxy() {
                 adapter.with_dialer(Arc::clone(dialer))
             } else {
@@ -6182,6 +6195,19 @@ mod tests {
     fn masque_minimal_node_parses() {
         let node = masque_node("");
         parse_masque("m", &node).expect("minimal valid node parses");
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_binds_the_destination_dns_cell() {
+        let cell = meow_dns::new_dns_outbound_cell();
+        let node = masque_node("");
+        let adapter =
+            parse_masque_with_destination("m", &node, Some(&cell)).expect("valid node parses");
+        assert!(
+            adapter.shares_destination_dns_cell(&cell),
+            "the parser must thread the live destination resolver cell"
+        );
     }
 
     #[cfg(feature = "masque")]

@@ -261,7 +261,12 @@ pub struct MasqueAdapter {
     config: MasqueConfig,
     /// `server:port` display form for `addr()`.
     addr: String,
+    /// Endpoint resolver hook — the proxy-server resolution view. Inner
+    /// destination names deliberately do not use it.
     resolver: Option<Arc<dyn HostResolver>>,
+    /// Live inner destination resolver view, populated through the
+    /// config/provider DNS cell so hot swaps are observed per dial.
+    destination_dns: Option<meow_dns::DnsOutboundCell>,
     /// Optional `dialer-proxy` dialer the endpoint's QUIC/UDP transport
     /// dials through — the hysteria2 injection shape: a bound UDP
     /// association wrapped in a [`PacketConnSocket`] becomes the
@@ -308,6 +313,7 @@ impl MasqueAdapter {
             config,
             addr,
             resolver: None,
+            destination_dns: None,
             dialer: None,
             session: Mutex::new(None),
             spawn_lock: tokio::sync::Mutex::new(()),
@@ -323,6 +329,21 @@ impl MasqueAdapter {
     pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
         self.resolver = Some(resolver);
         self
+    }
+
+    /// Bind the live inner-DNS indirection. The cell is read at dial
+    /// time, so adapters parsed before the DNS build still observe the
+    /// populated and later hot-swapped resolver generation.
+    pub fn with_destination_dns_cell(mut self, cell: meow_dns::DnsOutboundCell) -> Self {
+        self.destination_dns = Some(cell);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn shares_destination_dns_cell(&self, cell: &meow_dns::DnsOutboundCell) -> bool {
+        self.destination_dns
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, cell))
     }
 
     /// Inject the `dialer-proxy` dialer the endpoint transport dials
@@ -348,6 +369,49 @@ impl MasqueAdapter {
                 MeowError::Dns(format!("{host}:{port}: {e}"))
             }
         })
+    }
+
+    fn destination_resolver(&self) -> Option<Arc<meow_dns::Resolver>> {
+        let slot = self.destination_dns.as_ref()?.read().clone()?;
+        let resolver = Arc::clone(&slot.read().resolver);
+        Some(resolver)
+    }
+
+    /// Resolve an inner destination through the tunnel resolver view.
+    /// Without that view (standalone/tests) use the system resolver —
+    /// never the endpoint hook, whose proxy-server policy and bootstrap
+    /// exemptions belong to a different namespace.
+    async fn resolve_inner_checked(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        if let Some(resolver) = self.destination_resolver() {
+            return match resolver.resolve_ips(host).await {
+                Ok(Some(ips)) if !ips.is_empty() => Ok(ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()),
+                Ok(_) => Err(MeowError::Dns(format!(
+                    "masque {}: {host} resolved to no addresses",
+                    self.config.name
+                ))),
+                Err(e) => Err(MeowError::Io(e)),
+            };
+        }
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| {
+                if meow_common::MeowError::io_errno_backed(&e) {
+                    MeowError::Io(e)
+                } else {
+                    MeowError::Dns(format!("{host}:{port}: {e}"))
+                }
+            })?
+            .collect();
+        if addrs.is_empty() {
+            return Err(MeowError::Dns(format!(
+                "masque {}: {host} resolved to no addresses",
+                self.config.name
+            )));
+        }
+        Ok(addrs)
     }
 
     /// Resolve the dial destination to a literal `SocketAddr` — the WG
@@ -378,7 +442,7 @@ impl MasqueAdapter {
         };
         let resolved = meow_common::dialer_opts_scope(
             unfiltered,
-            self.resolve_checked(host, metadata.dst_port),
+            self.resolve_inner_checked(host, metadata.dst_port),
         )
         .await?;
         // Spec §7: answers are selected against the node's effective
@@ -465,67 +529,40 @@ impl MasqueAdapter {
         &self,
         dialer: &Arc<dyn TcpDialer>,
     ) -> Result<(MasqueSocket, SocketAddr)> {
-        let target = UdpTarget::named(&self.config.server, self.config.port);
-        // `internal` stays false — the WG adapter's lazy-front
-        // accounting rule: this association is the only dial signal a
-        // lazy front sees for the tunnel's whole lifetime.
-        let (conn, endpoint_addr, filter_target) =
-            match dialer.dial_udp_conn(target.clone(), false).await {
+        // MASQUE pins one literal QUIC endpoint for the whole session.
+        // Resolve locally first and give the front only `Addr` targets:
+        // unlike the WireGuard name-first policy, a name-bound association
+        // would leave the driver without a canonical endpoint identity and
+        // weaken source filtering to port-only.
+        let endpoints = if let Some(ip) = meow_common::metadata_ip_literal(&self.config.server) {
+            vec![SocketAddr::new(ip, self.config.port)]
+        } else {
+            self.resolve_checked(&self.config.server, self.config.port)
+                .await?
+        };
+        let mut last_err: Option<std::io::Error> = None;
+        for addr in endpoints {
+            match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
                 Ok(conn) => {
-                    // A Name-bound success must not trigger a redundant
-                    // local DNS lookup (spec §8): the front resolved the
-                    // name on its own path and the conn ignores the write
-                    // addr, so the unspecified-port placeholder is the
-                    // correct write destination. The source check carries
-                    // the target's own `src_matches` semantics instead —
-                    // full canonical match for a literal, port-level for a
-                    // name.
-                    let endpoint_addr = target.write_dst();
-                    (conn, endpoint_addr, target.clone())
+                    let socket =
+                        PacketConnSocket::new_source_filtered(conn, addr, UdpTarget::Addr(addr));
+                    return Ok((
+                        MasqueSocket::Io {
+                            io: Box::new(socket),
+                        },
+                        addr,
+                    ));
                 }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::Unsupported
-                        && matches!(target, UdpTarget::Name { .. }) =>
-                {
-                    let endpoints = self
-                        .resolve_checked(&self.config.server, self.config.port)
-                        .await?;
-                    let mut last_err: Option<std::io::Error> = None;
-                    let mut bound = None;
-                    for addr in endpoints {
-                        match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
-                            Ok(conn) => {
-                                bound = Some((conn, addr));
-                                break;
-                            }
-                            Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
-                        }
-                    }
-                    match bound {
-                        // The fallback dialed a literal — the filter takes
-                        // the stricter full canonical match of what was
-                        // actually dialed, not the name's port semantics.
-                        Some((conn, addr)) => (conn, addr, UdpTarget::Addr(addr)),
-                        None => {
-                            return Err(match last_err {
-                                Some(e) => MeowError::Io(e),
-                                None => MeowError::Proxy(format!(
-                                    "masque {}: no usable endpoint address",
-                                    self.config.name
-                                )),
-                            })
-                        }
-                    }
-                }
-                Err(e) => return Err(MeowError::Io(e)),
-            };
-        let socket = PacketConnSocket::new_source_filtered(conn, endpoint_addr, filter_target);
-        Ok((
-            MasqueSocket::Io {
-                io: Box::new(socket),
-            },
-            endpoint_addr,
-        ))
+                Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
+            }
+        }
+        Err(match last_err {
+            Some(e) => MeowError::Io(e),
+            None => MeowError::Proxy(format!(
+                "masque {}: no usable endpoint address",
+                self.config.name
+            )),
+        })
     }
 
     /// The typed establishment failure a terminal driver verdict
@@ -1325,6 +1362,124 @@ mod tests {
         }
     }
 
+    fn hosts_resolver_ips(host: &str, ips: Vec<IpAddr>) -> meow_dns::Resolver {
+        let mut hosts = meow_trie::DomainTrie::new();
+        assert!(hosts.insert(host, meow_dns::HostEntry::Addresses(ips),));
+        meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        )
+    }
+
+    fn hosts_resolver(host: &str, ip: IpAddr) -> meow_dns::Resolver {
+        hosts_resolver_ips(host, vec![ip])
+    }
+
+    /// Inner destination answers come from the tunnel resolver generation,
+    /// not the endpoint hook: the endpoint resolver exists for the proxy
+    /// server name, while inner names follow the live DNS cell and observe
+    /// its hot-swapped generation.
+    #[tokio::test]
+    async fn destination_resolution_uses_live_dns_cell_not_endpoint_hook() {
+        let cell = meow_dns::new_dns_outbound_cell();
+        *cell.write() = Some(meow_dns::new_resolver_slot(Arc::new(hosts_resolver(
+            "inner.example",
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+        ))));
+        let adapter = MasqueAdapter::new(v4_only_config())
+            .with_resolver(Arc::new(V6FirstResolver))
+            .with_destination_dns_cell(cell.clone());
+        let meta = Metadata {
+            network: Network::Tcp,
+            host: "inner.example".into(),
+            dst_ip: None,
+            dst_port: 443,
+            ..Default::default()
+        };
+        let first = adapter
+            .resolve_destination(&meta, true, true)
+            .await
+            .expect("destination resolver answer");
+        assert_eq!(first.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
+
+        *cell.write() = Some(meow_dns::new_resolver_slot(Arc::new(hosts_resolver(
+            "inner.example",
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)),
+        ))));
+        let second = adapter
+            .resolve_destination(&meta, true, true)
+            .await
+            .expect("hot-swapped destination resolver answer");
+        assert_eq!(second.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8)));
+    }
+
+    /// Records UDP association targets, then fails — enough to observe
+    /// which identity MASQUE delegates to the front.
+    struct TargetCapturingDialer {
+        targets: Mutex<Vec<UdpTarget>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TcpDialer for TargetCapturingDialer {
+        async fn dial(
+            &self,
+            _host: &str,
+            _port: u16,
+            _internal: bool,
+        ) -> std::io::Result<Box<dyn meow_transport::Stream>> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no tcp in capture dialer",
+            ))
+        }
+
+        async fn dial_udp_conn(
+            &self,
+            remote: UdpTarget,
+            _internal: bool,
+        ) -> std::io::Result<Arc<dyn ProxyPacketConn>> {
+            self.targets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(remote);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "capture only",
+            ))
+        }
+    }
+
+    /// Unlike WireGuard's name-first chain contract, MASQUE resolves the
+    /// endpoint before the front association and dials `UdpTarget::Addr`:
+    /// the QUIC endpoint identity pinned by the session must be literal.
+    #[tokio::test]
+    async fn chained_endpoint_association_is_literal_first() {
+        let mut config = v4_only_config();
+        config.server = "endpoint.example".into();
+        let adapter = MasqueAdapter::new(config).with_resolver(Arc::new(V6FirstResolver));
+        let dialer = Arc::new(TargetCapturingDialer {
+            targets: Mutex::new(Vec::new()),
+        });
+        let dialer_dyn: Arc<dyn TcpDialer> = dialer.clone();
+        let _ = adapter.bind_via_dialer(&dialer_dyn).await;
+        let targets = dialer.targets.lock().unwrap();
+        assert!(!targets.is_empty(), "the front must be dialed");
+        assert!(
+            targets
+                .iter()
+                .all(|target| matches!(target, UdpTarget::Addr(_))),
+            "every MASQUE chained association target must be literal, got {targets:?}"
+        );
+        assert_eq!(
+            targets[0],
+            UdpTarget::Addr(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443))
+        );
+    }
+
     /// Spec §4: reset terminates even a dial still inside endpoint
     /// preparation. The waiter must wake with a terminal reset error;
     /// the old generation cannot keep preparation alive behind it.
@@ -1362,7 +1517,15 @@ mod tests {
     /// the reachable target as a family mismatch.
     #[tokio::test]
     async fn dns_selection_filters_to_effective_families() {
-        let adapter = MasqueAdapter::new(v4_only_config()).with_resolver(Arc::new(V6FirstResolver));
+        let cell = meow_dns::new_dns_outbound_cell();
+        *cell.write() = Some(meow_dns::new_resolver_slot(Arc::new(hosts_resolver_ips(
+            "dual.example",
+            vec![
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            ],
+        ))));
+        let adapter = MasqueAdapter::new(v4_only_config()).with_destination_dns_cell(cell);
         let meta = Metadata {
             network: Network::Tcp,
             host: "dual.example".into(),
