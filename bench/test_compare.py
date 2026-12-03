@@ -349,6 +349,69 @@ class CompareTest(unittest.TestCase):
                 r"conn_rate \(conns/s\)\s+200\.00\s+200\.00\s+\+0\.0%",
             )
 
+    def test_partial_high_attempt_does_not_evict_complete_low_attempt(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            run_id = "12345"
+            write_run(
+                history / run_id / f"bench-daily-{run_id}-9",
+                results=results_doc(conn_rate=100.0),
+                idle={"bytes_per_idle_conn": 100.0},
+            )
+            partial_high = history / run_id / f"bench-daily-{run_id}-10"
+            partial_high.mkdir(parents=True)
+            write_json(partial_high / "reload.json", dict(SIDECAR_NEUTRAL["reload"]))
+            current = write_run(root / "current", results=results_doc(conn_rate=100.0))
+
+            proc = run_compare(history, current)
+
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertEqual(proc.stdout.count("baseline: per-metric median over 1 previous run(s)"), 2)
+            self.assertRegex(
+                proc.stdout,
+                r"conn_rate \(conns/s\)\s+100\.00\s+100\.00\s+\+0\.0%",
+            )
+            self.assertIn(
+                "coverage: idle bytes/conn skipped - only 1 usable prior value(s) (need 3)",
+                proc.stdout,
+            )
+
+    def test_selected_attempt_never_mixes_sidecar_from_older_attempt(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            mixed_run = "12345"
+            write_run(
+                history / mixed_run / f"bench-daily-{mixed_run}-9",
+                results=results_doc(conn_rate=100.0),
+                idle={"bytes_per_idle_conn": 100.0},
+            )
+            write_run(
+                history / mixed_run / f"bench-daily-{mixed_run}-10",
+                results=results_doc(conn_rate=200.0),
+            )
+            for run_id in ("22345", "32345"):
+                write_run(
+                    history / run_id / f"bench-daily-{run_id}-1",
+                    results=results_doc(conn_rate=200.0),
+                    idle={"bytes_per_idle_conn": 100.0},
+                )
+            current = write_run(
+                root / "current",
+                results=results_doc(conn_rate=200.0),
+                idle={"bytes_per_idle_conn": 100.0},
+            )
+
+            proc = run_compare(history, current)
+
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn(
+                "coverage: idle bytes/conn skipped - only 2 usable prior value(s) (need 3)",
+                proc.stdout,
+            )
+            self.assertNotRegex(proc.stdout, r"idle bytes/conn\s+100\.00\s+100\.00")
+
     def test_sidecar_higher_is_worse_exact_threshold_does_not_trigger(self):
         for current_value, expect_regression in ((120.0, False), (121.0, True)):
             with self.subTest(current_value=current_value), tempfile.TemporaryDirectory() as td:
@@ -373,6 +436,28 @@ class CompareTest(unittest.TestCase):
                     self.assertNotIn("idle bytes/conn", "\n".join(
                         line for line in proc.stdout.splitlines() if "REGRESSED" in line
                     ))
+
+    def test_fractional_exact_rolling_boundary_uses_decimal_not_float(self):
+        for current_value, expect_regression in ((120.12, False), (120.1200001001, True)):
+            with self.subTest(current_value=current_value), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                history = root / "history"
+                for i in range(3):
+                    write_run(history / f"run{i}", results=results_doc(), idle={"bytes_per_idle_conn": 100.1})
+                current = write_run(
+                    root / "current",
+                    results=results_doc(),
+                    idle={"bytes_per_idle_conn": current_value},
+                )
+
+                proc = run_compare(history, current)
+
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                regression_lines = [
+                    line for line in proc.stdout.splitlines()
+                    if line.startswith("idle bytes/conn ") and "REGRESSED" in line
+                ]
+                self.assertEqual(bool(regression_lines), expect_regression, proc.stdout)
 
     def test_sidecar_lower_is_worse_exact_threshold_does_not_trigger(self):
         for current_value, expect_regression in ((80.0, False), (79.0, True)):
@@ -620,6 +705,30 @@ class CompareTest(unittest.TestCase):
                 drift_lines = [
                     line for line in proc.stdout.splitlines()
                     if line.startswith(f"anchor drift: {label} ")
+                ]
+                self.assertEqual(bool(drift_lines), should_drift, proc.stdout)
+
+    def test_fractional_exact_anchor_boundary_uses_decimal_not_float(self):
+        for current_value, should_drift in ((1.1, False), (1.1000000001, True)):
+            with self.subTest(current_value=current_value), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                history = root / "empty-history"
+                history.mkdir()
+                current = write_neutral_run(
+                    root / "current",
+                    idle={"bytes_per_idle_conn": current_value},
+                )
+                anchor = write_anchor(
+                    root / "anchor.json",
+                    overrides={"idle.bytes_per_idle_conn": 1.0},
+                )
+
+                proc = run_compare(history, current, "--anchor", str(anchor))
+
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                drift_lines = [
+                    line for line in proc.stdout.splitlines()
+                    if line.startswith("anchor drift: idle bytes/conn ")
                 ]
                 self.assertEqual(bool(drift_lines), should_drift, proc.stdout)
 

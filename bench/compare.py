@@ -30,6 +30,7 @@ import re
 import statistics
 import sys
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Optional
 
@@ -201,38 +202,54 @@ def get_throughput(rust_obj, label):
     return None
 
 
-def artifact_attempt_identity(path):
-    """Return ``(run_id, attempt)`` for a downloaded bench artifact path."""
-    for part in reversed(Path(path).parent.parts):
-        match = ARTIFACT_DIR_RE.fullmatch(part)
+def artifact_attempt_location(path):
+    """Return ``(run_id, attempt, artifact_dir)`` for a downloaded artifact path."""
+    directory = Path(path).parent
+    while True:
+        match = ARTIFACT_DIR_RE.fullmatch(directory.name)
         if match:
-            return int(match.group(1)), int(match.group(2))
-    return None
+            return int(match.group(1)), int(match.group(2)), directory
+        if directory.parent == directory:
+            return None
+        directory = directory.parent
 
 
 def dedupe_retry_artifacts(files):
-    """Keep at most one artifact directory per run id.
+    """Keep one complete results-bearing artifact directory per run id.
 
     GitHub retains artifacts from every attempt of a retried run. The highest
-    attempt is the final attempt — for the successful runs selected by the
-    workflow, that is the successful artifact — so lower attempts must not
-    become independent rolling-history samples. Paths without the artifact
-    directory shape (for example hand-built local history) are left untouched.
+    attempt *that contains results.json* owns the run: a partial retry artifact
+    with only sidecars must not evict the complete earlier attempt, and files
+    from different attempts must never be mixed into one synthetic run. Paths
+    without the artifact directory shape (for example hand-built local history)
+    are left untouched.
     """
-    selected = {}
+    grouped = {}
     unlabeled = []
     for path in files:
-        identity = artifact_attempt_identity(path)
-        if identity is None:
+        location = artifact_attempt_location(path)
+        if location is None:
             unlabeled.append(path)
             continue
-        run_id, attempt = identity
-        selected.setdefault(run_id, []).append((attempt, path))
+        run_id, attempt, artifact_dir = location
+        grouped.setdefault(run_id, {}).setdefault((attempt, artifact_dir), []).append(path)
 
     labeled = []
-    for attempts in selected.values():
-        highest_attempt = max(attempt for attempt, _path in attempts)
-        labeled.extend(path for attempt, path in attempts if attempt == highest_attempt)
+    for run_groups in grouped.values():
+        results_locations = [
+            (attempt, artifact_dir)
+            for (attempt, artifact_dir), paths in run_groups.items()
+            if any(p.name == "results.json" and Path(p).parent == artifact_dir for p in paths)
+        ]
+        if not results_locations:
+            continue
+        highest_attempt = max(attempt for attempt, _artifact_dir in results_locations)
+        selected_dir = sorted(
+            artifact_dir for attempt, artifact_dir in results_locations if attempt == highest_attempt
+        )[0]
+        for (attempt, artifact_dir), paths in run_groups.items():
+            if attempt == highest_attempt and artifact_dir == selected_dir:
+                labeled.extend(paths)
     return sorted(unlabeled + labeled)
 
 
@@ -314,7 +331,7 @@ def compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions):
             continue
 
         delta = (curr_val - base_val) / abs(base_val)
-        regressed = (delta < -threshold) if higher_is_better else (delta > threshold)
+        regressed = exceeds_threshold_exactly(curr_val, base_val, higher_is_better, threshold)
         flag = "REGRESSED" if regressed else "ok"
         rows.append((f"{prefix}{label}", base_val, curr_val, delta * 100, flag))
         if regressed:
@@ -325,7 +342,7 @@ def compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions):
     curr_tp = get_throughput(curr_obj, THROUGHPUT_LABEL)
     if base_tp and curr_tp and base_tp != 0:
         delta = (curr_tp - base_tp) / abs(base_tp)
-        regressed = delta < -threshold
+        regressed = exceeds_threshold_exactly(curr_tp, base_tp, True, threshold)
         flag = "REGRESSED" if regressed else "ok"
         rows.append((f"{prefix}throughput {THROUGHPUT_LABEL} (Gbps)", base_tp, curr_tp, delta * 100, flag))
         if regressed:
@@ -417,10 +434,45 @@ def prior_result_files(baseline, current_path):
     return files
 
 
-def unfavorable_delta(current, reference, higher_is_better):
-    if higher_is_better:
-        return (reference - current) / reference
-    return (current - reference) / reference
+def exact_decimal(value):
+    """Convert a finite JSON number to the decimal value it denotes."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        if not math.isfinite(value):
+            return None
+    except (OverflowError, ValueError):
+        return None
+    try:
+        return Decimal(str(value))
+    except ValueError:
+        return None
+
+
+def exceeds_threshold_exactly(current, reference, higher_is_better, threshold):
+    """Whether the unfavorable change is strictly beyond ``threshold``.
+
+    Cross-multiplying exact decimal values avoids binary-float division at the
+    boundary: 120.12 versus 100.1 is exactly 20%, not ``0.20000000000000012``.
+    """
+    current_decimal = exact_decimal(current)
+    reference_decimal = exact_decimal(reference)
+    threshold_decimal = exact_decimal(threshold)
+    if current_decimal is None or reference_decimal is None or threshold_decimal is None:
+        return False
+    if reference_decimal <= 0:
+        return False
+    with localcontext() as context:
+        # JSON floats carry at most 17 significant digits, but aligning a
+        # near-f64-max integer with a subnormal-scale fraction can need a few
+        # hundred digits. 1000 keeps these small arithmetic operations exact.
+        context.prec = 1000
+        if higher_is_better:
+            unfavorable_amount = reference_decimal - current_decimal
+        else:
+            unfavorable_amount = current_decimal - reference_decimal
+        threshold_amount = threshold_decimal * reference_decimal
+        return unfavorable_amount > threshold_amount
 
 
 def rolling_threshold_description(threshold):
@@ -467,9 +519,11 @@ def compare_sidecar_metrics(baseline_path, current_path, rows, regressions):
             continue
 
         delta = (current_value - reference) / reference
-        regressed = (
-            unfavorable_delta(current_value, reference, metric.higher_is_better)
-            > SIDECAR_ROLLING_THRESHOLD
+        regressed = exceeds_threshold_exactly(
+            current_value,
+            reference,
+            metric.higher_is_better,
+            SIDECAR_ROLLING_THRESHOLD,
         )
         flag = "REGRESSED" if regressed else "ok"
         rows.append((metric.label, reference, current_value, delta * 100, flag))
@@ -647,9 +701,14 @@ def compare_anchor(anchor_path, current, current_path):
             continue
 
         change = (current_value - reference) / reference
-        unfavorable = unfavorable_delta(current_value, reference, metric.higher_is_better)
+        drifted = exceeds_threshold_exactly(
+            current_value,
+            reference,
+            metric.higher_is_better,
+            metric.anchor_threshold,
+        )
         compared += 1
-        if unfavorable > metric.anchor_threshold:
+        if drifted:
             drifts += 1
             direction = "higher is better" if metric.higher_is_better else "lower is better"
             print(
