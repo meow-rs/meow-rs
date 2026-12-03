@@ -25,7 +25,7 @@ use meow_common::conn_note;
 use meow_common::traffic::{ProxyTraffic, ProxyTrafficSource};
 use meow_common::{
     AdapterType, Blame, ChainTarget, ConnType, MeowError, Metadata, Network, PollPacketConn, Proxy,
-    ProxyConn, ProxyPacketConn,
+    ProxyConn, ProxyPacketConn, WritePermitBatch,
 };
 use meow_transport::Stream;
 use smol_str::SmolStr;
@@ -364,6 +364,22 @@ impl ProxyPacketConn for ConnectedUdpConn {
         self.socket.send(buf).await.map_err(MeowError::Io)
     }
 
+    fn tracked_write_capability(&self) -> bool {
+        true
+    }
+
+    async fn write_packet_tracked(
+        &self,
+        buf: &[u8],
+        addr: &SocketAddr,
+        writes: &mut Option<WritePermitBatch>,
+    ) -> meow_common::Result<usize> {
+        let writes = writes.take().unwrap_or_default();
+        let result = self.write_packet(buf, addr).await;
+        drop(writes);
+        result
+    }
+
     fn local_addr(&self) -> meow_common::Result<SocketAddr> {
         self.socket.local_addr().map_err(MeowError::Io)
     }
@@ -501,7 +517,7 @@ mod packet_conn_socket {
     use std::task::{Context, Poll};
 
     use super::UdpTarget;
-    use meow_common::PollPacketConn;
+    use meow_common::{PollPacketConn, WritePermitBatch, WriteTracker};
     use meow_transport::datagram::{SocketIo, SocketIoStop, SocketSendError};
     use tokio::io::ReadBuf;
     use tokio::sync::mpsc;
@@ -531,6 +547,37 @@ mod packet_conn_socket {
     /// fragment drops the whole QUIC packet. 1280 keeps datagram + front
     /// overhead under any standards-compliant path MTU.
     const FRONT_PATH_MTU: usize = 1280;
+
+    /// Object-safe tracked-write extension implemented by injected endpoints
+    /// that can carry settlement obligations beyond enqueueing. Kept in this
+    /// crate because `meow-transport` is a leaf and cannot name proxy/common
+    /// write types.
+    pub(crate) trait TrackedSocketIo: SocketIo {
+        fn tracked_write_capability(&self) -> bool {
+            false
+        }
+
+        /// `poll_send` plus movable write obligations. On `Pending` or a
+        /// retryable error the slot stays populated; once the datagram is
+        /// accepted or deterministically discarded the receiver takes and
+        /// forwards/settles it.
+        fn poll_send_tracked(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+            _writes: &mut Option<WritePermitBatch>,
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "datagram endpoint cannot track asynchronous writes",
+            )))
+        }
+    }
+
+    struct OutboundPacket {
+        data: Vec<u8>,
+        writes: WritePermitBatch,
+    }
 
     /// What a full outbound queue means to this socket's consumer.
     /// QUIC drivers that poll synchronously and retain their own
@@ -564,7 +611,7 @@ mod packet_conn_socket {
         /// source-filtered construction opts into retryable congestion
         /// because its driver polls once non-blockingly and retains the
         /// ciphertext outbox head itself.
-        outbound: mpsc::Sender<Vec<u8>>,
+        outbound: mpsc::Sender<OutboundPacket>,
         /// The conn's synchronous-poll view, detected once at
         /// construction (`ProxyPacketConn::poll_packet_conn`). `Some`
         /// means every poll direction the conn can do inline bypasses
@@ -590,6 +637,11 @@ mod packet_conn_socket {
         /// (Single-producer — only the `SocketIo` caller ever enqueues —
         /// so its view of the counter is never stale-low.)
         pending_outbound: Arc<AtomicU64>,
+        /// Aggregate settlement state for writes this bridge accepted. Even
+        /// a caller without its own association voucher gets a pump-local
+        /// permit, so `write_stop` proves final lower acceptance rather than
+        /// merely the write task's queue drain.
+        write_tracker: WriteTracker,
         /// Terminal send-side error on the fast path — mirrors the write
         /// pump dying on a `write_packet` error: every later send reports
         /// BrokenPipe rather than queueing into a dead association.
@@ -744,7 +796,7 @@ mod packet_conn_socket {
             // socket plus sync crypto) gets the no-copy/no-wake fast path;
             // an async-only conn keeps the full pump bridge below.
             let fast = Arc::clone(&conn).poll_packet_conn();
-            let (outbound, mut out_rx) = mpsc::channel::<Vec<u8>>(outbound_queue);
+            let (outbound, mut out_rx) = mpsc::channel::<OutboundPacket>(outbound_queue);
 
             let dropped_rx = Arc::new(AtomicU64::new(0));
             // The read pump exists only for async conns — the channel
@@ -805,6 +857,7 @@ mod packet_conn_socket {
                 .as_ref()
                 .map(tokio::task::JoinHandle::abort_handle);
             let pending_outbound = Arc::new(AtomicU64::new(0));
+            let write_tracker = WriteTracker::new();
             let pending = Arc::clone(&pending_outbound);
             let pump_send_errors = Arc::clone(&send_errors);
             let pump_terminal_error = Arc::clone(&send_error);
@@ -819,13 +872,26 @@ mod packet_conn_socket {
             let write_done = WriteStopMark {
                 stop: pump_write_stop,
                 conn: Arc::clone(&conn),
+                tracker: write_tracker.clone(),
                 runtime: tokio::runtime::Handle::current(),
             };
             let write_task = tokio::spawn(async move {
                 let _write_done = write_done;
                 while let Some(pkt) = out_rx.recv().await {
-                    let packet_len = pkt.len();
-                    match writer_conn.write_packet(&pkt, &remote).await {
+                    let packet_len = pkt.data.len();
+                    let mut writes = Some(pkt.writes);
+                    let result = if writer_conn.tracked_write_capability() {
+                        writer_conn
+                            .write_packet_tracked(&pkt.data, &remote, &mut writes)
+                            .await
+                    } else {
+                        writer_conn.write_packet(&pkt.data, &remote).await
+                    };
+                    // Whatever remains here was not taken by a tracked lower
+                    // hop; the pump-owned datagram has reached its locally
+                    // final outcome by this point.
+                    drop(writes);
+                    match result {
                         Ok(_) => {}
                         Err(e) => {
                             let recoverable = e.is_per_packet_payload_budget()
@@ -901,6 +967,7 @@ mod packet_conn_socket {
                 src_filter,
                 full_policy,
                 pending_outbound,
+                write_tracker,
                 send_dead: AtomicBool::new(false),
                 recv_dead: AtomicBool::new(false),
                 recv_error,
@@ -966,11 +1033,106 @@ mod packet_conn_socket {
         pub(super) fn pending_outbound(&self) -> u64 {
             self.pending_outbound.load(Ordering::Relaxed)
         }
+
+        /// Shared send logic. `writes` is taken only when the datagram is
+        /// accepted by a final synchronous write, queued for the pump, or
+        /// deterministically discarded; retryable congestion leaves it with
+        /// the caller so the queue-full outcome can be retried.
+        fn poll_send_inner(
+            &mut self,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+            writes: &mut Option<WritePermitBatch>,
+        ) -> Poll<io::Result<usize>> {
+            if self.send_dead.load(Ordering::Relaxed) {
+                return Poll::Ready(Err(stored_or_closed(&self.send_error)));
+            }
+            let permit = self.write_tracker.permit();
+            match writes {
+                Some(batch) => batch.push(permit),
+                None => *writes = Some(WritePermitBatch::single(permit)),
+            }
+            // Inline send: only while nothing sits between this datagram
+            // and the wire — a queued or in-flight write must land first
+            // (wire order), so `pending_outbound == 0` is the gate.
+            if let Some(fast) = &self.fast {
+                if self.pending_outbound.load(Ordering::Acquire) == 0 {
+                    match fast.poll_write_packet(cx, buf, &self.remote) {
+                        Poll::Ready(Ok(n)) => {
+                            drop(writes.take());
+                            return Poll::Ready(Ok(n));
+                        }
+                        Poll::Ready(Err(e)) => {
+                            drop(writes.take());
+                            let recoverable = e.is_per_packet_payload_budget()
+                                || e.is_local_resource_error()
+                                || e.is_io_kind(io::ErrorKind::WouldBlock)
+                                || matches!(&e, meow_common::MeowError::Io(ioe) if is_message_too_large(ioe));
+                            let io = e.into_io_error("udp endpoint send");
+                            if !recoverable {
+                                *self
+                                    .send_error
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(meow_common::rebuild_io_error_preserving_type(&io));
+                                self.send_dead.store(true, Ordering::Relaxed);
+                                let _ = fast.close();
+                                self.write_task.abort();
+                            }
+                            return Poll::Ready(Err(io));
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+            }
+            // A full queue is congestion, not a dead socket. Retryable
+            // callers keep the batch; UDP-like callers deterministically
+            // discard both datagram and batch.
+            if self.outbound.capacity() == 0 && !self.outbound.is_closed() {
+                if self.full_policy == FullQueuePolicy::RetryableCongestion {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "packet conn write queue full",
+                    )));
+                }
+                drop(writes.take());
+                note_drop(&self.dropped_tx, "write queue full");
+                return Poll::Ready(Ok(buf.len()));
+            }
+            self.pending_outbound.fetch_add(1, Ordering::AcqRel);
+            let batch = writes.take().unwrap_or_default();
+            let packet = OutboundPacket {
+                data: buf.to_vec(),
+                writes: batch,
+            };
+            match self.outbound.try_send(packet) {
+                Ok(()) => Poll::Ready(Ok(buf.len())),
+                Err(mpsc::error::TrySendError::Full(packet)) => {
+                    self.pending_outbound.fetch_sub(1, Ordering::AcqRel);
+                    if self.full_policy == FullQueuePolicy::RetryableCongestion {
+                        *writes = Some(packet.writes);
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "packet conn write queue full",
+                        )));
+                    }
+                    drop(packet);
+                    note_drop(&self.dropped_tx, "write queue full");
+                    Poll::Ready(Ok(buf.len()))
+                }
+                Err(mpsc::error::TrySendError::Closed(packet)) => {
+                    self.pending_outbound.fetch_sub(1, Ordering::AcqRel);
+                    drop(packet);
+                    Poll::Ready(Err(closed()))
+                }
+            }
+        }
     }
 
     struct WriteStopMark {
         stop: SocketIoStop,
         conn: Arc<dyn meow_common::ProxyPacketConn>,
+        tracker: WriteTracker,
         runtime: tokio::runtime::Handle,
     }
 
@@ -979,7 +1141,9 @@ mod packet_conn_socket {
             let _ = self.conn.close();
             let conn = Arc::clone(&self.conn);
             let stop = self.stop.clone();
+            let tracker = self.tracker.clone();
             self.runtime.spawn(async move {
+                tracker.quiesced().await;
                 conn.writes_quiesced().await;
                 stop.mark();
             });
@@ -1024,91 +1188,8 @@ mod packet_conn_socket {
 
     impl SocketIo for PacketConnSocket {
         fn poll_send(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-            if self.send_dead.load(Ordering::Relaxed) {
-                return Poll::Ready(Err(stored_or_closed(&self.send_error)));
-            }
-            // Inline send: only while nothing sits between this datagram
-            // and the wire — a queued or in-flight write must land first
-            // (wire order), so `pending_outbound == 0` is the gate. The
-            // `Pending` arm falls through to the queue: the socket told
-            // us it cannot take the datagram right now, and this call
-            // still answers `Ready` after enqueueing — the driver never
-            // parks, and the waker the poll just registered is superseded
-            // by the write pump's the moment the queued datagram reaches
-            // `write_packet` (a parked pump `write` holds the waker slot
-            // it needs itself; the driver never parks on it either way).
-            if let Some(fast) = &self.fast {
-                if self.pending_outbound.load(Ordering::Acquire) == 0 {
-                    match fast.poll_write_packet(cx, buf, &self.remote) {
-                        Poll::Ready(Ok(n)) => return Poll::Ready(Ok(n)),
-                        Poll::Ready(Err(e)) => {
-                            let recoverable = e.is_per_packet_payload_budget()
-                                || e.is_local_resource_error()
-                                || e.is_io_kind(io::ErrorKind::WouldBlock)
-                                || matches!(&e, meow_common::MeowError::Io(ioe) if is_message_too_large(ioe));
-                            let io = e.into_io_error("udp endpoint send");
-                            if !recoverable {
-                                *self
-                                    .send_error
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(meow_common::rebuild_io_error_preserving_type(&io));
-                                self.send_dead.store(true, Ordering::Relaxed);
-                                let _ = fast.close();
-                                self.write_task.abort();
-                            }
-                            return Poll::Ready(Err(io));
-                        }
-                        Poll::Pending => {}
-                    }
-                }
-            }
-            // A full queue is congestion, not a dead socket: drop the
-            // datagram as UDP would and let the transport's loss recovery
-            // resend — quic-go's `sendQueue.Add` contract. Returning
-            // `Pending` here instead was the deadlock: the QUIC driver's
-            // one task suspended on send backpressure could not run the
-            // inbound drain that would have let the queue empty.
-            //
-            // Skip the per-datagram copy when the queue is a known full —
-            // the `UdpSession::send` guard (hysteria2 `udp.rs`): a dropped
-            // receiver drains its queue and returns the permits, so
-            // `capacity() == 0` on a live channel really is full.
-            if self.outbound.capacity() == 0 && !self.outbound.is_closed() {
-                if self.full_policy == FullQueuePolicy::RetryableCongestion {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "packet conn write queue full",
-                    )));
-                }
-                note_drop(&self.dropped_tx, "write queue full");
-                return Poll::Ready(Ok(buf.len()));
-            }
-            // Count before the datagram becomes dequeueable: the pump
-            // decrements only after its `write_packet` resolves, so
-            // `pending_outbound` covers "in queue" and "in-flight write"
-            // alike, and a fast-path send can never see 0 while the pump
-            // still owes the wire a datagram. Rolled back on a failed
-            // enqueue (there is nothing to decrement for).
-            self.pending_outbound.fetch_add(1, Ordering::AcqRel);
-            match self.outbound.try_send(buf.to_vec()) {
-                Ok(()) => Poll::Ready(Ok(buf.len())),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.pending_outbound.fetch_sub(1, Ordering::AcqRel);
-                    if self.full_policy == FullQueuePolicy::RetryableCongestion {
-                        return Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            "packet conn write queue full",
-                        )));
-                    }
-                    note_drop(&self.dropped_tx, "write queue full");
-                    Poll::Ready(Ok(buf.len()))
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.pending_outbound.fetch_sub(1, Ordering::AcqRel);
-                    Poll::Ready(Err(closed()))
-                }
-            }
+            let mut writes = Some(WritePermitBatch::new());
+            self.poll_send_inner(cx, buf, &mut writes)
         }
 
         fn poll_recv(
@@ -1239,6 +1320,31 @@ mod packet_conn_socket {
         }
     }
 
+    impl TrackedSocketIo for PacketConnSocket {
+        fn tracked_write_capability(&self) -> bool {
+            // A synchronous-poll conn is itself the final local-socket
+            // boundary, so it is settlement-capable even though it has no
+            // tracked async entry point. An async-only conn must explicitly
+            // promise forwarding through every nested queue.
+            self.fast.is_some() || self.conn.tracked_write_capability()
+        }
+
+        fn poll_send_tracked(
+            &mut self,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+            writes: &mut Option<WritePermitBatch>,
+        ) -> Poll<io::Result<usize>> {
+            if !self.tracked_write_capability() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "udp endpoint cannot track asynchronous writes",
+                )));
+            }
+            self.poll_send_inner(cx, buf, writes)
+        }
+    }
+
     fn closed() -> io::Error {
         io::Error::new(io::ErrorKind::BrokenPipe, "udp endpoint closed")
     }
@@ -1250,7 +1356,7 @@ mod packet_conn_socket {
     feature = "trusttunnel-h3",
     feature = "masque"
 ))]
-pub(crate) use packet_conn_socket::PacketConnSocket;
+pub(crate) use packet_conn_socket::{PacketConnSocket, TrackedSocketIo};
 
 /// Add the front hop of a `dialer-proxy` dial to the current connection's
 /// notes, e.g. `Dialing ss.example.com:8443 via dialer-proxy fast → HK-01
@@ -2222,6 +2328,21 @@ impl ProxyPacketConn for CountedHopPacketConn {
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> meow_common::Result<usize> {
         let n = self.conn.write_packet(buf, addr).await?;
+        self.traffic.add_upload(n as Int);
+        Ok(n)
+    }
+
+    fn tracked_write_capability(&self) -> bool {
+        self.conn.tracked_write_capability()
+    }
+
+    async fn write_packet_tracked(
+        &self,
+        buf: &[u8],
+        addr: &SocketAddr,
+        writes: &mut Option<WritePermitBatch>,
+    ) -> meow_common::Result<usize> {
+        let n = self.conn.write_packet_tracked(buf, addr, writes).await?;
         self.traffic.add_upload(n as Int);
         Ok(n)
     }

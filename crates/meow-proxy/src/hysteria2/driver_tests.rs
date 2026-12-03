@@ -849,6 +849,10 @@ struct BridgedConn {
     remote: SocketAddr,
     closed: AtomicBool,
     write_gate: Option<Arc<tokio::sync::Mutex<()>>>,
+    /// Every async write attempt, including one parked behind `write_gate`.
+    /// Tests use the edge to prove a ciphertext is already inside the lower
+    /// front before an association close starts.
+    write_calls: Arc<AtomicUsize>,
     /// Association-death button: `notify_waiters` ends a parked
     /// `read_packet`, the way a dead front conn ends the pump, and
     /// `killed` fails every subsequent call so the error is permanent.
@@ -880,6 +884,7 @@ impl meow_common::ProxyPacketConn for BridgedConn {
                 "front association died".into(),
             ));
         }
+        self.write_calls.fetch_add(1, Ordering::Relaxed);
         let _gate = match &self.write_gate {
             Some(gate) => Some(gate.lock().await),
             None => None,
@@ -888,6 +893,20 @@ impl meow_common::ProxyPacketConn for BridgedConn {
             .send(buf)
             .await
             .map_err(meow_common::MeowError::Io)
+    }
+    fn tracked_write_capability(&self) -> bool {
+        true
+    }
+    async fn write_packet_tracked(
+        &self,
+        buf: &[u8],
+        addr: &SocketAddr,
+        writes: &mut Option<meow_common::WritePermitBatch>,
+    ) -> meow_common::Result<usize> {
+        let writes = writes.take().unwrap_or_default();
+        let result = self.write_packet(buf, addr).await;
+        drop(writes);
+        result
     }
     fn local_addr(&self) -> meow_common::Result<SocketAddr> {
         self.socket.local_addr().map_err(meow_common::MeowError::Io)
@@ -904,6 +923,7 @@ impl meow_common::ProxyPacketConn for BridgedConn {
 struct BridgingDialer {
     dials: std::sync::Mutex<Vec<(crate::dialer::UdpTarget, bool)>>,
     write_gate: Option<Arc<tokio::sync::Mutex<()>>>,
+    write_calls: Arc<AtomicUsize>,
     /// One death switch per produced conn — the test kills a single
     /// association without poisoning the one its redial creates.
     conns: std::sync::Mutex<Vec<(Arc<tokio::sync::Notify>, Arc<AtomicBool>)>>,
@@ -953,6 +973,7 @@ impl crate::dialer::TcpDialer for BridgingDialer {
             remote,
             closed: AtomicBool::new(false),
             write_gate: self.write_gate.clone(),
+            write_calls: Arc::clone(&self.write_calls),
             kill,
             killed,
         }))
@@ -969,6 +990,7 @@ async fn quic_transport_rides_injected_socket_io() {
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
         write_gate: None,
+        write_calls: Arc::new(AtomicUsize::new(0)),
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(
@@ -1024,6 +1046,7 @@ async fn injected_socket_mtu_hint_caps_client_datagrams() {
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
         write_gate: None,
+        write_calls: Arc::new(AtomicUsize::new(0)),
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(
@@ -1081,6 +1104,7 @@ async fn udp_close_revokes_unsettled_fragments_before_they_complete() {
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
         write_gate: Some(Arc::clone(&gate)),
+        write_calls: Arc::new(AtomicUsize::new(0)),
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(
@@ -1121,6 +1145,65 @@ async fn udp_close_revokes_unsettled_fragments_before_they_complete() {
     );
 }
 
+/// Once a QUIC ciphertext has crossed into the asynchronous front, close can
+/// no longer revoke it. The association barrier must instead wait for the
+/// front's write path to prove final local acceptance; the write pump being
+/// parked inside the lower conn is exactly the state that must not complete.
+#[tokio::test]
+async fn udp_close_waits_for_front_write_already_in_flight() {
+    let peer = peer(true, Some(0), 16).await;
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let dialer = Arc::new(BridgingDialer {
+        dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: Some(Arc::clone(&gate)),
+        write_calls: Arc::new(AtomicUsize::new(0)),
+        conns: std::sync::Mutex::new(Vec::new()),
+    });
+    #[allow(
+        clippy::clone_on_ref_ptr,
+        reason = "the Arc<BridgingDialer> → Arc<dyn TcpDialer> unsize cannot ride Arc::clone(&_)"
+    )]
+    let dialer_dyn: Arc<dyn crate::dialer::TcpDialer> = dialer.clone();
+    let client = ReconnectableClient::with_dialer(
+        Config {
+            server_addr: peer.addr.to_string(),
+            server_name: "localhost".into(),
+            insecure: true,
+            fast_open: true,
+            ..Config::default()
+        },
+        dialer_dyn,
+        1,
+    );
+    let udp = timeout(TEST_TIMEOUT, client.udp()).await.unwrap().unwrap();
+    let close_state = udp.close_state();
+    let closer = udp.closer();
+
+    let before = dialer.write_calls.load(Ordering::Relaxed);
+    let block = gate.lock().await;
+    udp.send(&vec![0x44; 1024], TARGET).unwrap();
+    timeout(TEST_TIMEOUT, async {
+        while dialer.write_calls.load(Ordering::Relaxed) == before {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the UDP ciphertext must reach the front conn write");
+
+    closer.close();
+    close_state.mark_session_done();
+    assert!(
+        timeout(Duration::from_millis(80), close_state.quiesced())
+            .await
+            .is_err(),
+        "the barrier completed while the front write was still in flight"
+    );
+    drop(block);
+    timeout(TEST_TIMEOUT, close_state.quiesced())
+        .await
+        .expect("the barrier completes after final front write acceptance");
+}
+
 /// `DriverSocket::Io` semantics at the seam: `send_to` ignores `dest` on a
 /// bound endpoint and `recv_from`/`try_recv_from` report the association
 /// peer — never a per-packet source.
@@ -1136,6 +1219,7 @@ async fn io_socket_reports_the_bound_peer() {
         remote: peer_addr,
         closed: AtomicBool::new(false),
         write_gate: None,
+        write_calls: Arc::new(AtomicUsize::new(0)),
         kill: Arc::new(tokio::sync::Notify::new()),
         killed: Arc::new(AtomicBool::new(false)),
     });
@@ -1196,6 +1280,7 @@ async fn dead_front_association_redials_a_fresh_association() {
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
         write_gate: None,
+        write_calls: Arc::new(AtomicUsize::new(0)),
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(
@@ -1791,6 +1876,7 @@ async fn pool_slots_bind_their_own_front_associations() {
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
         write_gate: None,
+        write_calls: Arc::new(AtomicUsize::new(0)),
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(

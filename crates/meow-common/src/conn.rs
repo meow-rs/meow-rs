@@ -2,9 +2,10 @@ use crate::error::Result;
 use bytes::{Bytes, BytesMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 
 /// An owned-buffer write path for a connection whose downstream carries
 /// `Bytes` buffers end to end — the channel-backed userspace streams
@@ -94,6 +95,173 @@ impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
     }
 }
 
+struct WriteTrackerInner {
+    pending: Mutex<usize>,
+    changed: watch::Sender<usize>,
+}
+
+impl WriteTrackerInner {
+    fn add(&self, n: usize) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pending = pending.checked_add(n).expect("write tracker overflow");
+        self.changed.send_replace(*pending);
+    }
+
+    fn sub_one(&self) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(*pending > 0, "write permit settled twice");
+        *pending -= 1;
+        self.changed.send_replace(*pending);
+    }
+}
+
+/// Settlement state shared by the write obligations of one association.
+/// A barrier waits for the pending count to reach zero after admission has
+/// been closed; individual bytes may still be moving through nested queues
+/// until then.
+#[derive(Clone)]
+pub struct WriteTracker {
+    inner: Arc<WriteTrackerInner>,
+}
+
+impl WriteTracker {
+    pub fn new() -> Self {
+        let (changed, _) = watch::channel(0usize);
+        Self {
+            inner: Arc::new(WriteTrackerInner {
+                pending: Mutex::new(0),
+                changed,
+            }),
+        }
+    }
+
+    /// Start one independently settleable write obligation.
+    pub fn permit(&self) -> WritePermit {
+        self.inner.add(1);
+        WritePermit {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    pub fn is_quiesced(&self) -> bool {
+        *self
+            .inner
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == 0
+    }
+
+    /// Wait until every permit minted from this tracker has been dropped.
+    /// The watch channel is persistent: registering before or after the last
+    /// settlement observes the same final state.
+    pub async fn quiesced(&self) {
+        let mut rx = self.inner.changed.subscribe();
+        loop {
+            if *rx.borrow_and_update() == 0 {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl Default for WriteTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One movable write-settlement obligation. Dropping it is the settlement
+/// primitive: the owner has either handed the bytes to the final local
+/// socket or irreversibly discarded them. `Clone` is deliberate branching —
+/// each clone is another outstanding branch and the tracker reaches zero
+/// only after every branch settles.
+pub struct WritePermit {
+    inner: Arc<WriteTrackerInner>,
+}
+
+impl Clone for WritePermit {
+    fn clone(&self) -> Self {
+        self.inner.add(1);
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Drop for WritePermit {
+    fn drop(&mut self) {
+        self.inner.sub_one();
+    }
+}
+
+/// The permits travelling with one datagram batch. QUIC ciphertext may mix
+/// associations, so one output can carry obligations from several trackers;
+/// obfuscation can then branch the batch with the output copies.
+#[derive(Default)]
+pub struct WritePermitBatch {
+    permits: Vec<WritePermit>,
+}
+
+impl Clone for WritePermitBatch {
+    fn clone(&self) -> Self {
+        Self {
+            permits: self.permits.clone(),
+        }
+    }
+}
+
+impl WritePermitBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn single(permit: WritePermit) -> Self {
+        Self {
+            permits: vec![permit],
+        }
+    }
+
+    pub fn push(&mut self, permit: WritePermit) {
+        self.permits.push(permit);
+    }
+
+    pub fn merge(&mut self, mut other: Self) {
+        self.permits.append(&mut other.permits);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.permits.is_empty()
+    }
+
+    /// Split this responsibility into `branches` independently settleable
+    /// copies. Dropping unused branches is the deterministic-discard half of
+    /// the contract; delivering all branches is the other.
+    pub fn into_branches(self, branches: usize) -> Vec<Self> {
+        match branches {
+            0 => Vec::new(),
+            1 => vec![self],
+            n => {
+                let mut out = Vec::with_capacity(n);
+                for _ in 1..n {
+                    out.push(self.clone());
+                }
+                out.push(self);
+                out
+            }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait ProxyPacketConn: Send + Sync {
     /// Per-packet conns return the real wire source; bound conns may
@@ -103,6 +271,33 @@ pub trait ProxyPacketConn: Send + Sync {
     /// addresses or they would wedge bound conns.
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)>;
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize>;
+
+    /// Whether this conn can carry write-settlement obligations through to
+    /// final local socket acceptance (or forward them to a conn that can).
+    /// `false` is the honest default for stream-framed and actor-backed conns
+    /// whose legacy `write_packet` completion only proves handoff.
+    fn tracked_write_capability(&self) -> bool {
+        false
+    }
+
+    /// `write_packet` plus a movable settlement batch. The slot is the
+    /// caller's ownership cell: while the method leaves it `Some`, nothing
+    /// was accepted and the caller still decides retry versus drop. An
+    /// implementation that accepts the bytes must take the batch and either
+    /// forward it with those bytes or settle it after a locally final
+    /// outcome. Implementations without [`tracked_write_capability`] return
+    /// `NotSupported` without taking the slot.
+    async fn write_packet_tracked(
+        &self,
+        _buf: &[u8],
+        _addr: &SocketAddr,
+        _writes: &mut Option<WritePermitBatch>,
+    ) -> Result<usize> {
+        Err(crate::error::MeowError::NotSupported(
+            "UDP conn cannot track asynchronous writes".into(),
+        ))
+    }
+
     fn local_addr(&self) -> Result<SocketAddr>;
     fn close(&self) -> Result<()>;
 
@@ -192,4 +387,34 @@ pub trait PollPacketConn: ProxyPacketConn {
 pub struct UdpPacket {
     pub data: Bytes,
     pub addr: SocketAddr,
+}
+
+#[cfg(test)]
+mod write_settlement_tests {
+    use super::*;
+
+    #[test]
+    fn branched_batch_settles_only_after_every_branch_drops() {
+        let tracker = WriteTracker::new();
+        let batch = WritePermitBatch::single(tracker.permit());
+        let branches = batch.into_branches(3);
+        assert!(!tracker.is_quiesced());
+        let mut branches = branches;
+        drop(branches.remove(0));
+        assert!(!tracker.is_quiesced());
+        drop(branches.remove(0));
+        assert!(!tracker.is_quiesced());
+        drop(branches.remove(0));
+        assert!(tracker.is_quiesced());
+    }
+
+    #[tokio::test]
+    async fn quiesced_is_persistent_after_the_last_settlement() {
+        let tracker = WriteTracker::new();
+        let permit = tracker.permit();
+        drop(permit);
+        tokio::time::timeout(std::time::Duration::from_millis(20), tracker.quiesced())
+            .await
+            .expect("a registered-after-settlement waiter must observe the final state");
+    }
 }

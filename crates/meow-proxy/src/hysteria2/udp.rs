@@ -6,6 +6,7 @@
 use super::driver::Cmd;
 use super::proto::{UdpMessage, MAX_UDP_SIZE};
 use super::{Error, Result};
+use meow_common::{WritePermit, WritePermitBatch, WriteTracker};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -28,6 +29,8 @@ pub(crate) struct UdpCloseState {
 struct UdpCloseInner {
     bits: AtomicU64,
     changed: watch::Sender<u8>,
+    admission_open: std::sync::Mutex<bool>,
+    write_tracker: WriteTracker,
 }
 
 impl UdpCloseState {
@@ -37,6 +40,8 @@ impl UdpCloseState {
             inner: std::sync::Arc::new(UdpCloseInner {
                 bits: AtomicU64::new(0),
                 changed,
+                admission_open: std::sync::Mutex::new(true),
+                write_tracker: WriteTracker::new(),
             }),
         }
     }
@@ -51,7 +56,48 @@ impl UdpCloseState {
     }
 
     pub(crate) fn close(&self) {
+        // The mutex is the admission barrier: once close holds it and flips
+        // the flag, no later send can mint a write permit. A permit already
+        // minted is in flight and owns the settlement barrier.
+        *self
+            .inner
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
         self.set(CLOSE_BIT);
+    }
+
+    /// Admit one outbound datagram into the settlement domain. `None` means
+    /// close already won the admission race; the datagram must not enter any
+    /// downstream queue.
+    pub(crate) fn begin_write(&self) -> Option<WritePermit> {
+        let open = self
+            .inner
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (*open).then(|| self.inner.write_tracker.permit())
+    }
+
+    async fn wait_session_done(&self) {
+        if self.bits() & SESSION_DONE_BIT != 0 {
+            return;
+        }
+        let mut rx = self.inner.changed.subscribe();
+        while self.bits() & SESSION_DONE_BIT == 0 {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The driver-local half of the barrier: no new datagrams may be admitted
+    /// (session completion implies close/admission closure), and every permit
+    /// already admitted must have reached final socket acceptance or discard.
+    pub(crate) async fn finish_driver_writes(&self) {
+        self.wait_session_done().await;
+        self.inner.write_tracker.quiesced().await;
+        self.mark_driver_done();
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -84,15 +130,17 @@ impl UdpCloseState {
 
     pub(crate) async fn quiesced(&self) {
         const DONE: u8 = SESSION_DONE_BIT | DRIVER_DONE_BIT;
-        if self.bits() & DONE == DONE {
-            return;
-        }
-        let mut rx = self.inner.changed.subscribe();
-        while self.bits() & DONE != DONE {
-            if rx.changed().await.is_err() {
-                return;
+        if self.bits() & DONE != DONE {
+            let mut rx = self.inner.changed.subscribe();
+            while self.bits() & DONE != DONE {
+                if rx.changed().await.is_err() {
+                    return;
+                }
             }
         }
+        // Even a legacy direct `mark_driver_done` cannot bypass obligations
+        // already transferred into nested async front queues.
+        self.inner.write_tracker.quiesced().await;
     }
 }
 
@@ -128,6 +176,7 @@ pub struct UdpSession {
     cmd_tx: mpsc::Sender<Cmd>,
     packets: mpsc::Receiver<UdpMessage>,
     close: UdpCloseState,
+    tracked_writes: bool,
     defragger: UdpDefragger,
     /// This session's dropped-datagram count — see [`note_drop`].
     dropped: AtomicU64,
@@ -139,12 +188,14 @@ impl UdpSession {
         cmd_tx: mpsc::Sender<Cmd>,
         packets: mpsc::Receiver<UdpMessage>,
         close: UdpCloseState,
+        tracked_writes: bool,
     ) -> Self {
         Self {
             session_id,
             cmd_tx,
             packets,
             close,
+            tracked_writes,
             defragger: UdpDefragger::new(),
             dropped: AtomicU64::new(0),
         }
@@ -162,10 +213,28 @@ impl UdpSession {
         self.close.clone()
     }
 
+    pub(crate) fn tracked_write_capability(&self) -> bool {
+        self.tracked_writes
+    }
+
+    #[cfg(test)]
     pub fn send(&self, data: &[u8], addr: &str) -> Result<()> {
-        if self.close.is_closed() {
+        self.send_tracked(data, addr, WritePermitBatch::new())
+    }
+
+    /// `send` with obligations inherited from an upper encapsulating session.
+    /// Dropping the datagram at any later queue is legal UDP loss, but only
+    /// because dropping the batch settles those obligations deterministically.
+    pub(crate) fn send_tracked(
+        &self,
+        data: &[u8],
+        addr: &str,
+        mut inherited: WritePermitBatch,
+    ) -> Result<()> {
+        let Some(permit) = self.close.begin_write() else {
             return Err(Error::Closed);
-        }
+        };
+        inherited.push(permit);
         if data.len() > MAX_UDP_SIZE {
             // Too big for the protocol: drop it as a link would, rather
             // than fail the whole association (same teardown as `Full`).
@@ -189,6 +258,7 @@ impl UdpSession {
             addr: addr.to_string(),
             data: data.to_vec(),
             close: self.close.clone(),
+            writes: inherited,
         }) {
             // A full driver queue is congestion, not a dead session: drop
             // the datagram as UDP would (reported on OpenWrt). Reporting
@@ -357,7 +427,7 @@ mod tests {
     fn send_drops_on_full_queue_and_fails_only_when_closed() {
         let (tx, rx) = mpsc::channel(1);
         let (_ptx, prx) = mpsc::channel(1);
-        let session = UdpSession::new(7, tx, prx, UdpCloseState::new());
+        let session = UdpSession::new(7, tx, prx, UdpCloseState::new(), true);
         session.send(b"a", "1.2.3.4:5").expect("queued");
         session
             .send(b"b", "1.2.3.4:5")

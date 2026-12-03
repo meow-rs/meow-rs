@@ -20,7 +20,7 @@ use std::time::{Duration, Instant as StdInstant};
 
 use bytes::Bytes;
 use meow_common::{ProxyConn, ProxyPacketConn, Result};
-use meow_transport::datagram::{try_poll_recv_once, SocketIo};
+use meow_transport::datagram::try_poll_recv_once;
 use meow_wgstack::outbound::{OutboundConfig, OutboundStack};
 use meow_wgstack::ChannelDevice;
 use quiche::h3::{self, NameValue as _};
@@ -30,6 +30,8 @@ use smoltcp::wire::{HardwareAddress, IpCidr};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
+
+use crate::dialer::TrackedSocketIo;
 
 use super::ipproc::{process_outbound, validate_inbound, IP_REJECTION_KINDS};
 use super::tls::{build_quiche_config, LOCAL_IDLE_TIMEOUT_MS};
@@ -421,7 +423,7 @@ pub(crate) enum MasqueMsg {
 /// driver carries, over the same `SocketIo` contract.
 pub(crate) enum MasqueSocket {
     Raw(UdpSocket),
-    Io { io: Box<dyn SocketIo> },
+    Io { io: Box<dyn TrackedSocketIo> },
 }
 
 impl MasqueSocket {
@@ -1574,6 +1576,12 @@ impl MasqueDriver {
         // so the hint enters the inner-MTU decision through the same
         // path budget rather than as a separate rule.
         if let MasqueSocket::Io { io } = &input.socket {
+            if !io.tracked_write_capability() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "MASQUE front cannot prove asynchronous write settlement",
+                ));
+            }
             if let Some(mtu) = io.mtu_hint() {
                 // quiche clamps anything below 1200 back up, which
                 // would silently re-inflate the outer datagram the hint
