@@ -188,6 +188,15 @@ impl ExitVerdict {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct TestUdpSnapshot {
+    pub(crate) sockets: usize,
+    pub(crate) port_in_use: bool,
+    pub(crate) write_queue_len: Option<usize>,
+    pub(crate) close_bit: Option<bool>,
+}
+
 /// Messages into the driver actor — the WG pump's mailbox shape.
 pub(crate) enum MasqueMsg {
     DialTcp {
@@ -201,6 +210,11 @@ pub(crate) enum MasqueMsg {
         reply: oneshot::Sender<Result<Box<dyn ProxyPacketConn>>>,
     },
     Shutdown,
+    #[cfg(test)]
+    TestUdpSnapshot {
+        port: u16,
+        reply: oneshot::Sender<TestUdpSnapshot>,
+    },
 }
 
 /// The UDP endpoint the driver talks QUIC over. `Raw` is a connected
@@ -1331,6 +1345,21 @@ impl MasqueDriver {
         }
     }
 
+    #[cfg(test)]
+    fn answer_test_udp_snapshot(&self, port: u16, reply: oneshot::Sender<TestUdpSnapshot>) {
+        let state = self
+            .stack
+            .udp
+            .values()
+            .find(|state| state.local.port() == port);
+        let _ = reply.send(TestUdpSnapshot {
+            sockets: self.stack.udp.len(),
+            port_in_use: self.stack.used_ports.contains(&port),
+            write_queue_len: state.map(|state| state.write_rx.len()),
+            close_bit: state.map(|state| state.closed.load(Ordering::Relaxed)),
+        });
+    }
+
     fn handle_msg(&mut self, msg: MasqueMsg) {
         // Spec §4: no socket admission before Ready. Commands are held
         // in order and replayed at the freeze; the cap is the local
@@ -1355,6 +1384,11 @@ impl MasqueDriver {
                     return;
                 }
                 MasqueMsg::Shutdown => return,
+                #[cfg(test)]
+                MasqueMsg::TestUdpSnapshot { port, reply } => {
+                    self.answer_test_udp_snapshot(port, reply);
+                    return;
+                }
             }
         }
         match msg {
@@ -1379,6 +1413,10 @@ impl MasqueDriver {
                 self.stack.udp_bind(allowed, has_v4, has_v6, reply);
             }
             MasqueMsg::Shutdown => {}
+            #[cfg(test)]
+            MasqueMsg::TestUdpSnapshot { port, reply } => {
+                self.answer_test_udp_snapshot(port, reply);
+            }
         }
     }
 

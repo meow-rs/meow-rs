@@ -7,14 +7,16 @@
 
 #![cfg(test)]
 
-use super::driver::{raw_socket_for, spawn_driver, DriverInput, ExitClass, MasqueMsg};
+use super::driver::{
+    DriverInput, ExitClass, MasqueMsg, TestUdpSnapshot, raw_socket_for, spawn_driver,
+};
 use super::wire::{decode_ip_datagram, encode_ip_datagram_into};
 use super::{ClientIdentity, ServerPin};
 use base64::Engine as _;
 use boring::ec::{EcGroup, EcKey};
 use boring::nid::Nid;
 use bytes::Bytes;
-use meow_wgstack::ChannelDevice;
+use meow_wgstack::{ChannelDevice, outbound::UDP_WRITE_QUEUE};
 use quiche::h3::{self, NameValue as _};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
 use smoltcp::socket::{tcp, udp};
@@ -480,6 +482,17 @@ async fn spawn_test_driver(fixture: &Fixture) -> mpsc::Sender<MasqueMsg> {
     tx
 }
 
+async fn test_udp_snapshot(tx: &mpsc::Sender<MasqueMsg>, port: u16) -> TestUdpSnapshot {
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::TestUdpSnapshot { port, reply })
+        .await
+        .expect("snapshot mailbox open");
+    tokio::time::timeout(Duration::from_secs(5), answer)
+        .await
+        .expect("snapshot reply within deadline")
+        .expect("snapshot reply channel")
+}
+
 async fn dial_tcp(
     tx: &mpsc::Sender<MasqueMsg>,
     remote: SocketAddr,
@@ -588,6 +601,77 @@ async fn driver_echoes_udp() {
         .expect("udp read");
     assert_eq!(&buf[..n], b"meow-masque-udp");
     assert_eq!(from, target);
+
+    tx.send(MasqueMsg::Shutdown).await.ok();
+    fixture.server.abort();
+}
+
+/// P1-7: a close issued with the conn→actor write queue full must reach
+/// the actor through the close bit, not through a queue slot. The real
+/// driver run loop reaps the socket, frees the port and drops the read
+/// side, so an already-parked `read_packet` terminates.
+#[tokio::test(flavor = "current_thread")]
+async fn driver_close_with_full_udp_write_queue_reaps_and_unblocks_reader() {
+    use futures::FutureExt as _;
+
+    let fixture = start_fixture().await;
+    let tx = spawn_test_driver(&fixture).await;
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply within deadline")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+    let conn = Arc::new(conn);
+    let local = conn.local_addr().expect("local addr");
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+
+    let reader_conn = Arc::clone(&conn);
+    let reader = tokio::spawn(async move {
+        let mut buf = [0u8; 32];
+        reader_conn.read_packet(&mut buf).await
+    });
+    tokio::task::yield_now().await;
+    assert!(!reader.is_finished(), "reader must be parked before close");
+
+    // current_thread plus immediately-ready mpsc sends: no yield means
+    // the actor cannot drain between items. The 129th write must park.
+    for _ in 0..UDP_WRITE_QUEUE {
+        conn.write_packet(b"x", &target)
+            .await
+            .expect("fill write queue");
+    }
+    assert!(
+        conn.write_packet(b"x", &target).now_or_never().is_none(),
+        "the write queue must be full before close"
+    );
+
+    conn.close().expect("close");
+    let read_result = tokio::time::timeout(Duration::from_secs(5), reader)
+        .await
+        .expect("parked read must unblock")
+        .expect("reader task joins");
+    let err = read_result.expect_err("closed UDP conn must not produce a packet");
+    assert!(
+        err.to_string().contains("session closed"),
+        "read termination must be the closed-session error: {err}"
+    );
+
+    // The read half only terminates when the actor drops UdpState. Query
+    // after that point: socket entry and ephemeral port are both gone even
+    // though the conn object itself is still alive here.
+    let snapshot = test_udp_snapshot(&tx, local.port()).await;
+    assert_eq!(snapshot.sockets, 0, "actor reaped the UDP socket");
+    assert!(!snapshot.port_in_use, "actor returned the ephemeral port");
+    assert_eq!(snapshot.write_queue_len, None);
+    assert_eq!(snapshot.close_bit, None);
 
     tx.send(MasqueMsg::Shutdown).await.ok();
     fixture.server.abort();
@@ -763,6 +847,72 @@ async fn adapter_reset_sessions_respawns_cleanly() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     fixture.server.abort();
+}
+
+/// Close and session reset race over the same association. Either event
+/// alone must terminate the parked reader; repeating both orders checks
+/// that neither path depends on the other's command-queue slot or leaves
+/// the conn stuck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adapter_udp_close_races_session_reset() {
+    for round in 0..6 {
+        let fixture = start_fixture().await;
+        let port = fixture.endpoint.port();
+        let adapter = Arc::new(MasqueAdapter::new(test_config(
+            "close-reset-race",
+            fixture.pin(),
+            port,
+        )));
+        let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+        let meta = Metadata {
+            network: Network::Udp,
+            dst_ip: Some(target.ip()),
+            dst_port: target.port(),
+            ..Default::default()
+        };
+        let conn = adapter.dial_udp(&meta).await.expect("udp bind");
+        let conn = Arc::new(conn);
+        let reader_conn = Arc::clone(&conn);
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            reader_conn.read_packet(&mut buf).await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !reader.is_finished(),
+            "round {round}: reader must be parked"
+        );
+
+        let close_conn = Arc::clone(&conn);
+        let close_task = tokio::spawn(async move {
+            close_conn.close().expect("close");
+        });
+        let reset_adapter = Arc::clone(&adapter);
+        let reset_task = tokio::spawn(async move {
+            if round % 2 == 0 {
+                tokio::task::yield_now().await;
+            }
+            reset_adapter.reset_sessions();
+        });
+        let (close_join, reset_join) = tokio::join!(close_task, reset_task);
+        close_join.expect("close task joins");
+        reset_join.expect("reset task joins");
+
+        let read_result = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: close/reset left read_packet parked"))
+            .expect("reader task joins");
+        assert!(
+            read_result.is_err(),
+            "round {round}: terminated conn must not yield a packet"
+        );
+        let write_result = conn.write_packet(b"after", &target).await;
+        assert!(
+            write_result.is_err(),
+            "round {round}: writes must fail after close/reset"
+        );
+        fixture.server.abort();
+    }
 }
 
 // ── Wire-deviation negative paths (P1-5): each drives the production
