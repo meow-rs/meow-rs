@@ -94,13 +94,6 @@ const TCP_CONNECT_LIMIT: Duration = Duration::from_secs(25);
 /// deadline; every event source breaks it early.
 const IDLE_SLEEP: Duration = Duration::from_millis(10);
 
-/// Spec §4 idle keepalive: capped at 30 s, halved when the negotiated
-/// idle timeout is shorter. quiche 0.30 does not expose the negotiated
-/// value, so the tick is half the 30 s this client advertises — a
-/// server negotiating lower idles the connection out as a network
-/// exit, which the redial policy then handles (documented divergence).
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-
 /// How the actor ended — the adapter's retry verdict depends on the
 /// class: deterministic incompatibility (pin, ALPN, wire-contract
 /// rejection) must not burn redials; network loss must.
