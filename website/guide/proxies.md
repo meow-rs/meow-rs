@@ -37,7 +37,7 @@ These always exist and need no definition:
 | `dialer-proxy` | string | — | Reach this server *through* another proxy/group (chained dialing). UDP-capable transports (e.g. kcptun's KCP sessions) tunnel their datagrams over the front proxy's UDP association too. Static-config cycles are rejected at load; a cycle that only forms through dynamic provider group membership fails the dial with a named error at 16 hops. Also honoured on provider-sourced nodes and via `override.dialer-proxy` on the provider; the value must name a top-level `proxies:`/`proxy-groups:` entry — provider node names are not valid targets |
 
 Several protocols are gated behind Cargo features (`ss`, `trojan`, `vless`, `vmess`,
-`hysteria2`, `snell`, `anytls`). Default builds enable the common set.
+`hysteria2`, `snell`, `anytls`, `masque`). Default builds enable the common set.
 
 ---
 
@@ -431,6 +431,51 @@ ignoring them would send the SNI in the clear or skip client auth
 `jls-opts`, `client-metadata`, `idle-session-check-interval`,
 `idle-session-timeout`, `min-idle-session` and `disable-reuse` are ignored
 with a load-time warning naming them.
+
+---
+
+## Cloudflare WARP MASQUE — `masque`
+
+Cloudflare WARP `cf-connect-ip` outbound over QUIC/HTTP/3 DATAGRAM
+(requires the `masque` feature; in `full`, not `minimal`). The key pair
+is WARP registration material: a P-256 client `private-key` and the
+server leaf SPKI `public-key` pin.
+
+| Field | Type | Required | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `server` | string | ✓ | — | WARP endpoint host or IP |
+| `port` | u16 | ✓ | — | Endpoint UDP port |
+| `private-key` | base64 | ✓ | — | DER SEC1 or unencrypted PKCS#8 P-256 key |
+| `public-key` | base64 | ✓ | — | DER P-256 SubjectPublicKeyInfo pin |
+| `ip` | string | ✓* | — | IPv4 tunnel address/CIDR |
+| `ipv6` | string | ✓* | — | IPv6 tunnel address/CIDR |
+| `mtu` | int | | `1280` | Inner MTU, 576–9000 (≥1280 with IPv6) |
+| `udp` | bool | | `false` | Enable UDP over the tunnel |
+| `sni` | string | | `consumer-masque.cloudflareclient.com` | TLS SNI only |
+| `handshake-timeout` | int | | `10` | Seconds for the whole lazy session bootstrap |
+| `congestion-controller` | string | | quiche default | `bbr`/`bbr_meta_v2`, `cubic`, or `new_reno` |
+
+\* At least one of `ip` and `ipv6` is required. `network` must be
+`quic`; `h2` and `h3-l4proxy` are known but unimplemented.
+`remote-dns-resolve: true`, per-node `dns`, custom `uri`, non-empty
+`bbr-profile`, certificate-verification overrides and nonzero `cwnd`
+are explicit errors rather than silently ignored options.
+
+```yaml
+- name: warp
+  type: masque
+  server: engage.cloudflareclient.com
+  port: 443
+  private-key: "•••"   # WARP registration client key
+  public-key: "•••"    # server leaf SPKI pin
+  ip: 172.16.0.2/32
+  ipv6: 2606:4700:110:8a1c:abcd:ef01:2345:6789/128
+  udp: true
+```
+
+Endpoint bootstrapping uses the proxy-server DNS view; inner destination
+names use the live tunnel DNS resolver. The full operational contract is
+in [`docs/masque.md`](https://github.com/madeye/meow-rs/blob/main/docs/masque.md).
 
 ---
 

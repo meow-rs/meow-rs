@@ -949,10 +949,19 @@ meow-rs uses Cargo feature flags where Go mihomo uses build tags:
 | Minimal app bundle | `meow-app/minimal` | off |
 | AnyTLS outbound | `meow-app/anytls` (in `full`, not in `minimal`) | on |
 | WireGuard outbound | `meow-proxy/wireguard` (in `full`, not in `minimal`) | on |
+| Cloudflare WARP MASQUE outbound | `meow-app/masque` (in `full`, not in `minimal`) | on |
 | Logbook (bundles SQLite) | `meow-app/logbook` (in `full`, not in `minimal`) | on |
 | Traffic ledger (SQLite + public-suffix list) | `meow-app/traffic-ledger` (in `full`, not in `minimal`) | on |
 | Shadowsocks inbound (`listeners:` `type: shadowsocks`) | `meow-app/listener-shadowsocks` (in `full`, not in `minimal`) | on |
 | VLESS Vision inbound (`listeners:` `type: vless`) | `meow-app/listener-vless` (in `full`, not in `minimal`) | on |
+
+MASQUE nodes use the mihomo-style `type: masque` surface with WARP's
+P-256 registration `private-key` and server SPKI `public-key`; they work
+in `full` release binaries. `network: h2`/`h3-l4proxy`,
+`remote-dns-resolve: true`, per-node `dns`, a custom `uri` and a
+non-empty `bbr-profile` are explicit unsupported-value errors rather
+than silent degradation. See [`docs/masque.md`](masque.md) for the full
+field matrix.
 
 To build without encrypted DNS (smaller binary):
 

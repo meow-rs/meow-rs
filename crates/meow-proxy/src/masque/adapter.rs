@@ -419,7 +419,7 @@ impl MasqueAdapter {
     /// domains need the resolver. MASQUE carries any family the tunnel
     /// has an address for; there is no `remote-dns-resolve` (spec §2:
     /// `true` is a parse-time unimplemented error), so domain targets
-    /// resolve locally through the same hooks.
+    /// resolve locally through the live destination resolver view.
     async fn resolve_destination(
         &self,
         metadata: &Metadata,

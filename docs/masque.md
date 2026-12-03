@@ -92,20 +92,45 @@ rejected. A dial target of a family with no configured tunnel address
 fails as a capability error, per request — it never falls back to
 DIRECT.
 
-Endpoint bootstrap resolution follows the standard `respect-rules` /
-`#PROXY` mechanisms; the endpoint's own DNS upstream must not depend on
-the WARP session being up first.
+Endpoint bootstrap resolution and inner destination resolution are
+separate namespaces. The endpoint follows the standard
+`respect-rules` / `#PROXY` proxy-server mechanisms, so its DNS upstream
+must not depend on the WARP session being up first. With `dialer-proxy`,
+the endpoint is resolved before the front association and the front is
+asked for literal UDP targets; the session keeps one canonical endpoint
+and strict source filtering instead of delegating a port-only name
+binding. Inner destination names use the tunnel's live destination DNS
+cell, read at dial time, so config reloads and DNS generation swaps are
+observed by later dials. A standalone adapter outside the config wiring
+falls back to the system resolver rather than reusing the endpoint hook.
+
+The session freezes its inner path shape at Ready. quiche's confirmed
+path MTU — not a probe-inflated writable length — bounds the DATAGRAM
+payload; after exact stream/frame overhead, the result is clamped by
+`mtu`. IPv4 is viable at an effective MTU of at least 576 and IPv6 at
+at least 1280. With IPv6 configured the driver gives quiche's PMTUD up
+to one second inside the advertisement window to grow past the IPv6
+floor. A dual-stack node whose path only supports IPv4 degrades to
+IPv4 Ready; if no configured family is viable the session is a
+deterministic incompatibility. Once published, the effective family set
+and MTU are the dial view until that session ends. An `EMSGSIZE` or a
+later path-budget collapse is network-class session loss; the observed
+inner ceiling is remembered for the same endpoint and transport shape
+(direct versus chained) within the config generation, and
+`reset_sessions` clears it.
+
+Keepalive is emission-based rather than a fixed tick: the effective
+interval is half the smaller of the local 30 s advertisement and the
+peer's nonzero idle timeout, capped at 30 s and floored at 250 ms.
+The driver compares an absolute last-wire-activity point each pass, so
+continuous event readiness cannot starve it.
 
 ## Known limitations (first version)
 
 - `network: h2` and `h3-l4proxy`, `remote-dns-resolve`, per-node `dns`,
   custom `uri` and `bbr-profile` parse as explicit unimplemented errors
   rather than silent degradation.
-- Idle keepalive runs at a fixed 15 s tick — half the 30 s idle timeout
-  the client advertises. quiche 0.30 does not expose the negotiated
-  value, so a server negotiating a shorter timeout will idle the
-  connection out (handled as a network-class redial).
-- The path-budget probing window of spec §6 (PMTUD freeze/narrowing)
-  is not yet implemented; the session uses the configured `mtu` bounded
-  by quiche's DATAGRAM writable length, and oversize inner packets drop
-  with a counter rather than fragmenting.
+- QUIC DATAGRAM is unreliable and inner packets are not fragmented by
+  the adapter. Oversize inner TCP/UDP packets drop individually with
+  reason counters; an oversize UDP payload is a typed per-packet refusal
+  that does not condemn the otherwise healthy relay association.
