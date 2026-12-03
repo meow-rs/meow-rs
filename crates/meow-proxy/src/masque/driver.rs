@@ -716,6 +716,11 @@ struct MasqueWire {
     /// `rejected_udp_len` — retained separately because probe-inflated
     /// refusals are dropped as loss and must not poison the exit verdict.
     rejected_udp_error: Option<std::io::Error>,
+    /// Set only when the ingress datagram that produced `peer_error`
+    /// provably contained no Initial or 0-RTT packet. quiche does not
+    /// expose a close frame's packet-number space, so mixed or unknown
+    /// provenance must never be promoted into permanent auth evidence.
+    authenticated_close_evidence: bool,
     /// Shared verdict cell used to preserve the first typed endpoint
     /// error before bridge teardown can replace it with BrokenPipe.
     verdict: ExitVerdict,
@@ -792,10 +797,16 @@ impl MasqueWire {
             from: self.peer,
             to: self.local,
         };
+        let had_peer_error = self.conn.peer_error().is_some();
+        let provenance_safe =
+            !had_peer_error && close_provenance_excludes_initial(&self.recv_buf[..n]);
         if let Err(e) = self.conn.recv(&mut self.recv_buf[..n], info) {
             if !self.pin_failure.mismatched() {
                 debug!("masque {}: quiche recv error: {e}", self.name);
             }
+        }
+        if !had_peer_error && self.conn.peer_error().is_some() {
+            self.authenticated_close_evidence = provenance_safe;
         }
         self.service_bytes += n;
         self.last_wire_activity = StdInstant::now();
@@ -1625,6 +1636,7 @@ impl MasqueDriver {
                 ip_drops: [0; IP_REJECTION_KINDS],
                 rejected_udp_len: None,
                 rejected_udp_error: None,
+                authenticated_close_evidence: false,
                 verdict: verdict.clone(),
                 last_wire_activity: StdInstant::now(),
             },
@@ -1959,7 +1971,9 @@ impl MasqueDriver {
             // into a network timeout before `is_closed` becomes true.
             if peer_refused_client_certificate(
                 &self.wire.conn,
-                self.wire.conn.is_established() && self.wire.ready_since.is_none(),
+                self.wire.conn.is_established()
+                    && self.wire.ready_since.is_none()
+                    && self.wire.authenticated_close_evidence,
             ) {
                 debug!(
                     "masque {}: peer refused the client certificate",
@@ -1994,7 +2008,9 @@ impl MasqueDriver {
                     ExitClass::PinMismatch
                 } else if peer_refused_client_certificate(
                     &self.wire.conn,
-                    self.wire.conn.is_established() && self.wire.ready_since.is_none(),
+                    self.wire.conn.is_established()
+                        && self.wire.ready_since.is_none()
+                        && self.wire.authenticated_close_evidence,
                 ) {
                     // A CRYPTO_ERROR certificate alert is the peer's
                     // explicit refusal of the presented client
@@ -2247,6 +2263,78 @@ impl MasqueDriver {
         self.verdict.mark_stopped();
         debug!("masque {}: driver stopped ({exit:?})", self.wire.name);
     }
+}
+
+fn read_quic_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let first = *buf.get(*pos)?;
+    let len = 1usize << (first >> 6);
+    if buf.len().checked_sub(*pos)? < len {
+        return None;
+    }
+    let mut value = u64::from(first & 0x3f);
+    for b in &buf[*pos + 1..*pos + len] {
+        value = (value << 8) | u64::from(*b);
+    }
+    *pos += len;
+    Some(value)
+}
+
+/// Conservative QUIC-v1 datagram provenance check. Header protection
+/// hides packet-number details, but the long-header type, CID fields and
+/// length varints are outside that mask. A close whose producing ingress
+/// contains an Initial/0-RTT packet (or a layout this parser cannot
+/// bound) cannot be attributed to an authenticated packet number space.
+fn close_provenance_excludes_initial(buf: &[u8]) -> bool {
+    fn parse(buf: &[u8]) -> Option<bool> {
+        let mut pos = 0usize;
+        let mut saw_packet = false;
+        while pos < buf.len() {
+            let first = buf[pos];
+            pos += 1;
+            if first & 0x80 == 0 {
+                // A 1-RTT packet consumes the remainder of a coalesced
+                // datagram; any close it yields is already authenticated.
+                return Some(true);
+            }
+            if buf.len().checked_sub(pos)? < 4 {
+                return Some(false);
+            }
+            let version = u32::from_be_bytes(buf[pos..pos + 4].try_into().ok()?);
+            pos += 4;
+            if version != 0x0000_0001 {
+                return Some(false);
+            }
+            let dcid_len = usize::from(*buf.get(pos)?);
+            pos += 1;
+            if buf.len().checked_sub(pos)? < dcid_len + 1 {
+                return Some(false);
+            }
+            pos += dcid_len;
+            let scid_len = usize::from(*buf.get(pos)?);
+            pos += 1;
+            if buf.len().checked_sub(pos)? < scid_len {
+                return Some(false);
+            }
+            pos += scid_len;
+            match (first & 0x30) >> 4 {
+                2 => {
+                    let packet_len = usize::try_from(read_quic_varint(buf, &mut pos)?).ok()?;
+                    if packet_len == 0 || buf.len().checked_sub(pos)? < packet_len {
+                        return Some(false);
+                    }
+                    pos += packet_len;
+                    saw_packet = true;
+                }
+                // Initial/0-RTT provenance is not authentication evidence,
+                // Retry has no coalesced length boundary, and every other
+                // long-header type is ambiguous here.
+                _ => return Some(false),
+            }
+        }
+        Some(saw_packet)
+    }
+
+    parse(buf).unwrap_or(false)
 }
 
 /// QUIC CRYPTO_ERROR codes are `0x0100 + TLS alert`; the certificate
@@ -2684,6 +2772,42 @@ mod settings_gate_tests {
         assert!(out.v4);
         // v4-only below 576: failure.
         assert!(compute_freeze(1280, Some(577), 0, true, false).is_err());
+    }
+
+    fn v1_long_header(ty: u8, payload_len: usize) -> Vec<u8> {
+        let mut out = vec![0xc0 | (ty << 4), 0, 0, 0, 1, 1, 8, 1, 8];
+        assert!(payload_len < 64);
+        if ty == 0 {
+            out.push(0);
+        }
+        out.push(payload_len as u8);
+        out.resize(out.len() + payload_len, 0);
+        out
+    }
+
+    #[test]
+    fn close_provenance_accepts_only_authenticated_layouts() {
+        assert!(close_provenance_excludes_initial(&v1_long_header(2, 20)));
+        let mut handshake_then_short = v1_long_header(2, 20);
+        handshake_then_short.extend_from_slice(&[0x40, 1, 2]);
+        assert!(close_provenance_excludes_initial(&handshake_then_short));
+        assert!(close_provenance_excludes_initial(&[0x40, 1, 2]));
+    }
+
+    #[test]
+    fn close_provenance_rejects_initial_zero_rtt_and_ambiguity() {
+        assert!(!close_provenance_excludes_initial(&v1_long_header(0, 20)));
+        assert!(!close_provenance_excludes_initial(&v1_long_header(1, 20)));
+        let mut mixed = v1_long_header(0, 20);
+        mixed.extend_from_slice(&v1_long_header(2, 20));
+        assert!(!close_provenance_excludes_initial(&mixed));
+        let mut truncated = v1_long_header(2, 20);
+        truncated.pop();
+        assert!(!close_provenance_excludes_initial(&truncated));
+        assert!(!close_provenance_excludes_initial(&[]));
+        let mut bad_version = v1_long_header(2, 20);
+        bad_version[4] = 9;
+        assert!(!close_provenance_excludes_initial(&bad_version));
     }
 
     /// The path budget must leave positive inner payload after the
