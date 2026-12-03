@@ -211,8 +211,8 @@ impl ProxyAdapter for SelectorGroup {
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
-        let proxy = self
-            .selected_proxy()
+        let lease_key = self as *const Self as usize;
+        let proxy = super::udp_pick_with_lease(lease_key, || self.selected_proxy())
             .ok_or_else(|| MeowError::Proxy("no proxy selected".into()))?;
         super::note_dial_pick(&proxy);
         proxy.dial_udp(metadata).await

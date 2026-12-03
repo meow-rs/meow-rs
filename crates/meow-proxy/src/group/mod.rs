@@ -326,6 +326,66 @@ pub(crate) fn last_pick_is(name: &str) -> bool {
 }
 
 tokio::task_local! {
+    /// One chained UDP preparation's pinned front selections. The scope
+    /// belongs to a single association setup: a group records the exact
+    /// member instance its first real UDP dispatch chose, and every
+    /// same-scope retry replays that instance instead of advancing the
+    /// group's strategy again.
+    static UDP_FRONT_LEASE: std::cell::RefCell<UdpFrontLeaseState>;
+}
+
+#[derive(Default)]
+struct UdpFrontLeaseState {
+    picks: std::collections::HashMap<usize, Arc<dyn Proxy>>,
+    order: Vec<Arc<dyn Proxy>>,
+}
+
+/// Run one chained UDP association setup with a pinned-front lease.
+/// Returns the setup result plus the ordered group selections actually
+/// committed inside it; the last selection is the terminal carrier when
+/// the chain is group-nested. A fresh call is a fresh lease, so provider
+/// replacement and round-robin movement remain available to later rounds.
+pub(crate) async fn with_udp_front_lease<T>(
+    f: impl Future<Output = T>,
+) -> (T, Vec<Arc<dyn Proxy>>) {
+    UDP_FRONT_LEASE
+        .scope(
+            std::cell::RefCell::new(UdpFrontLeaseState::default()),
+            async {
+                let output = f.await;
+                let picks = UDP_FRONT_LEASE.with(|lease| lease.borrow().order.clone());
+                (output, picks)
+            },
+        )
+        .await
+}
+
+/// Replay `key`'s leased UDP pick when one exists, otherwise commit and
+/// remember `pick`'s result. `key` is the group object's allocation
+/// identity for the lifetime of the lease; the value is the strong member
+/// instance itself, so provider-slot replacement cannot substitute a
+/// same-name member into an in-flight association.
+pub(crate) fn udp_pick_with_lease(
+    key: usize,
+    pick: impl FnOnce() -> Option<Arc<dyn Proxy>>,
+) -> Option<Arc<dyn Proxy>> {
+    let existing = UDP_FRONT_LEASE
+        .try_with(|lease| lease.borrow().picks.get(&key).cloned())
+        .ok()
+        .flatten();
+    if let Some(existing) = existing {
+        return Some(existing);
+    }
+    let picked = pick()?;
+    let _ = UDP_FRONT_LEASE.try_with(|lease| {
+        let mut lease = lease.borrow_mut();
+        lease.picks.insert(key, Arc::clone(&picked));
+        lease.order.push(Arc::clone(&picked));
+    });
+    Some(picked)
+}
+
+tokio::task_local! {
     /// Set by [`watch_dial_pick`] for one connection's dial.
     static DIAL_PICK: DialPick;
 }

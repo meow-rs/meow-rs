@@ -36,29 +36,47 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// attempt.
 const RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
-/// §6 shrink memory key: path truth belongs to one endpoint over one
-/// transport shape. A chained front adds encapsulation and can have a
-/// different ceiling even when the ultimate MASQUE peer is identical.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct MtuHintKey {
-    peer: SocketAddr,
-    chained: bool,
+/// §6 shrink memory endpoint identity. A literal association uses only
+/// locally attested destination evidence; a name-bound association keys
+/// the delegated endpoint name the front actually accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum MtuEndpointKey {
+    Addr(SocketAddr),
+    Host { host: String, port: u16 },
 }
 
-impl MtuHintKey {
-    fn direct(peer: SocketAddr) -> Self {
-        Self {
-            peer,
-            chained: false,
-        }
-    }
+/// §6 shrink memory key: path truth belongs to one endpoint over one
+/// transport path. Chained keys carry a process-local instance id of the
+/// selected carrier, not merely its display name, so provider replacement
+/// with a same-name member cannot inherit the old path's ceiling.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum MtuHintKey {
+    Direct {
+        endpoint: SocketAddr,
+    },
+    Chained {
+        front_instance: u64,
+        endpoint: MtuEndpointKey,
+    },
+}
 
-    fn chained(peer: SocketAddr) -> Self {
-        Self {
-            peer,
-            chained: true,
-        }
+type ProxyInstanceIds = Mutex<Vec<(std::sync::Weak<dyn meow_common::Proxy>, u64)>>;
+
+fn proxy_instance_id(proxy: &Arc<dyn meow_common::Proxy>) -> u64 {
+    static IDS: std::sync::OnceLock<ProxyInstanceIds> = std::sync::OnceLock::new();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let ids = IDS.get_or_init(|| Mutex::new(Vec::new()));
+    let weak = Arc::downgrade(proxy);
+    let mut ids = ids
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ids.retain(|(old, _)| old.upgrade().is_some());
+    if let Some((_, id)) = ids.iter().find(|(old, _)| old.ptr_eq(&weak)) {
+        return *id;
     }
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ids.push((weak, id));
+    id
 }
 
 /// A live session: the mailbox, the task handle and the exit verdict
@@ -73,7 +91,7 @@ struct SessionHandle {
     /// and install races check it so an old generation never overwrites
     /// a newer one's state (spec §4 reset semantics).
     gen: u64,
-    mtu_key: MtuHintKey,
+    mtu_key: Option<MtuHintKey>,
 }
 
 impl SessionHandle {
@@ -587,7 +605,22 @@ impl MasqueAdapter {
     async fn bind_via_dialer(
         &self,
         dialer: &Arc<dyn TcpDialer>,
-    ) -> Result<(MasqueSocket, SocketAddr)> {
+    ) -> Result<(
+        MasqueSocket,
+        SocketAddr,
+        Option<Arc<dyn meow_common::Proxy>>,
+        Option<MtuEndpointKey>,
+    )> {
+        let (result, picks) =
+            crate::group::with_udp_front_lease(async { self.bind_via_dialer_inner(dialer).await })
+                .await;
+        result.map(|(socket, peer, endpoint)| (socket, peer, picks.last().cloned(), endpoint))
+    }
+
+    async fn bind_via_dialer_inner(
+        &self,
+        dialer: &Arc<dyn TcpDialer>,
+    ) -> Result<(MasqueSocket, SocketAddr, Option<MtuEndpointKey>)> {
         // `UdpTarget::named` collapses an IP-literal server to `Addr`
         // and delegates a domain to the front's own resolver view —
         // the original-spec chaining contract: a front that can carry
@@ -615,11 +648,19 @@ impl MasqueAdapter {
                 Ok(conn) => {
                     let peer = target.write_dst();
                     let socket = PacketConnSocket::new_source_filtered(conn, peer, target.clone());
+                    let endpoint = match &target {
+                        UdpTarget::Name { host, port } => Some(MtuEndpointKey::Host {
+                            host: host.to_string(),
+                            port: *port,
+                        }),
+                        UdpTarget::Addr(_) => None,
+                    };
                     return Ok((
                         MasqueSocket::Io {
                             io: Box::new(socket),
                         },
                         peer,
+                        endpoint,
                     ));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
@@ -641,6 +682,11 @@ impl MasqueAdapter {
         for addr in literals {
             match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
                 Ok(conn) => {
+                    let endpoint = conn
+                        .local_udp_destination(addr)
+                        .filter(|actual| !actual.ip().is_unspecified())
+                        .map(meow_common::canonical_socket_addr)
+                        .map(MtuEndpointKey::Addr);
                     let socket =
                         PacketConnSocket::new_source_filtered(conn, addr, UdpTarget::Addr(addr));
                     return Ok((
@@ -648,6 +694,7 @@ impl MasqueAdapter {
                             io: Box::new(socket),
                         },
                         addr,
+                        endpoint,
                     ));
                 }
                 Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
@@ -780,10 +827,10 @@ impl MasqueAdapter {
         if handle.gen != gen {
             return;
         }
-        if let Some(hint) = handle.verdict.shrink_hint() {
+        if let (Some(hint), Some(key)) = (handle.verdict.shrink_hint(), handle.mtu_key.clone()) {
             guard
                 .mtu_hints
-                .entry(handle.mtu_key)
+                .entry(key)
                 .and_modify(|cur| *cur = (*cur).min(hint))
                 .or_insert(hint);
         }
@@ -825,7 +872,7 @@ impl MasqueAdapter {
         tx: mpsc::Sender<MasqueMsg>,
         task: tokio::task::JoinHandle<()>,
         verdict: ExitVerdict,
-        mtu_key: MtuHintKey,
+        mtu_key: Option<MtuHintKey>,
     ) -> Result<Arc<SessionHandle>> {
         let handle = Arc::new(SessionHandle {
             tx,
@@ -859,8 +906,8 @@ impl MasqueAdapter {
     /// table no matter which establishment stage observed it — a
     /// pre-Ready rejection must constrain the next dial exactly like a
     /// post-Ready collapse, or every redial re-probes the same ceiling.
-    fn harvest_candidate_hint(&self, gen: u64, mtu_key: MtuHintKey, verdict: &ExitVerdict) {
-        let Some(hint) = verdict.shrink_hint() else {
+    fn harvest_candidate_hint(&self, gen: u64, mtu_key: Option<MtuHintKey>, verdict: &ExitVerdict) {
+        let (Some(hint), Some(mtu_key)) = (verdict.shrink_hint(), mtu_key) else {
             return;
         };
         let mut guard = self
@@ -1066,7 +1113,12 @@ impl MasqueAdapter {
 
         enum Prepared {
             Direct(Vec<(MasqueSocket, SocketAddr)>),
-            Chained(MasqueSocket, SocketAddr),
+            Chained(
+                MasqueSocket,
+                SocketAddr,
+                Option<Arc<dyn meow_common::Proxy>>,
+                Option<MtuEndpointKey>,
+            ),
         }
         // Preparation failures are not cached here: writing the round
         // record before lock admission would let a failing dial
@@ -1088,8 +1140,8 @@ impl MasqueAdapter {
                 )
                 .await
                 {
-                    PrepStep::Done(Ok((socket, peer))) => {
-                        Prep::Prepared(Prepared::Chained(socket, peer))
+                    PrepStep::Done(Ok((socket, peer, front, endpoint))) => {
+                        Prep::Prepared(Prepared::Chained(socket, peer, front, endpoint))
                     }
                     PrepStep::Done(Err(e)) => Prep::Failed(FailureKind::capture(&e)),
                     PrepStep::Reset => return Err(reset_error()),
@@ -1209,14 +1261,25 @@ impl MasqueAdapter {
         };
 
         // ── Establishment attempts: spawns and verdict waits only ──
-        let chained_transport = matches!(&prepared, Prepared::Chained(_, _));
-        let candidates: Vec<(MasqueSocket, SocketAddr)> = match prepared {
-            Prepared::Chained(socket, peer) => vec![(socket, peer)],
-            Prepared::Direct(v) => v,
+        let chained_transport = matches!(&prepared, Prepared::Chained(_, _, _, _));
+        type Candidate = (
+            MasqueSocket,
+            SocketAddr,
+            Option<Arc<dyn meow_common::Proxy>>,
+            Option<MtuEndpointKey>,
+        );
+        let candidates: Vec<Candidate> = match prepared {
+            Prepared::Chained(socket, peer, front, endpoint) => {
+                vec![(socket, peer, front, endpoint)]
+            }
+            Prepared::Direct(v) => v
+                .into_iter()
+                .map(|(socket, peer)| (socket, peer, None, None))
+                .collect(),
         };
         let two = candidates.len() > 1;
         let mut round_failure: Option<FailureKind> = None;
-        for (idx, (socket, peer)) in candidates.into_iter().enumerate() {
+        for (idx, (socket, peer, front, endpoint)) in candidates.into_iter().enumerate() {
             if *gen_rx.borrow() != gen {
                 return Err(reset_error());
             }
@@ -1240,17 +1303,25 @@ impl MasqueAdapter {
             };
             let attempt_deadline = StdInstant::now() + budget.min(remaining);
             let mtu_key = if chained_transport {
-                MtuHintKey::chained(peer)
+                front.as_ref().and_then(|front| {
+                    endpoint.clone().map(|endpoint| MtuHintKey::Chained {
+                        front_instance: proxy_instance_id(front),
+                        endpoint,
+                    })
+                })
             } else {
-                MtuHintKey::direct(peer)
+                Some(MtuHintKey::Direct { endpoint: peer })
             };
-            let hinted_mtu = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .mtu_hints
-                .get(&mtu_key)
-                .copied()
+            let hinted_mtu = mtu_key
+                .as_ref()
+                .and_then(|key| {
+                    self.state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .mtu_hints
+                        .get(key)
+                        .copied()
+                })
                 .map_or(self.config.mtu, |hint| self.config.mtu.min(hint));
             let (tx, task, verdict) = match driver::spawn_driver_with_cancel(
                 driver::DriverInput {
@@ -1612,11 +1683,14 @@ mod tests {
     fn mtu_hints_are_keyed_and_cleared_on_reset() {
         let adapter = MasqueAdapter::new(v4_only_config());
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
-        let direct = MtuHintKey::direct(peer);
-        let chained = MtuHintKey::chained(peer);
+        let direct = MtuHintKey::Direct { endpoint: peer };
+        let chained = MtuHintKey::Chained {
+            front_instance: 7,
+            endpoint: super::MtuEndpointKey::Addr(peer),
+        };
         assert_ne!(direct, chained);
 
-        for (key, hint) in [(direct, 1100usize), (chained, 1000usize)] {
+        for (key, hint) in [(direct.clone(), 1100usize), (chained.clone(), 1000usize)] {
             let (tx, _rx) = mpsc::channel(1);
             let verdict = ExitVerdict::default();
             verdict.record_shrink_hint(hint);
@@ -1625,7 +1699,7 @@ mod tests {
                 task: None,
                 verdict,
                 gen: 0,
-                mtu_key: key,
+                mtu_key: Some(key),
             };
             adapter.note_dead_session(&handle);
         }
@@ -1658,7 +1732,9 @@ mod tests {
             task: Some(task),
             verdict,
             gen: 0,
-            mtu_key: MtuHintKey::direct(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)),
+            mtu_key: Some(MtuHintKey::Direct {
+                endpoint: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+            }),
         });
         adapter.state.lock().unwrap().session = Some(handle);
         let meta = Metadata {
@@ -1915,6 +1991,152 @@ mod tests {
                 .expect("dial task joins");
             assert!(result.is_err(), "the reset generation cannot dial");
         }
+    }
+
+    /// Round-robin front groups must not reselect between the Name-first
+    /// association and its `Unsupported` literal retry: both are one
+    /// front lease. The first leaf refuses names and accepts literals;
+    /// the second would accept the literal if the group advanced.
+    #[tokio::test]
+    async fn chained_literal_fallback_replays_the_same_front_member() {
+        use meow_common::{DelayHistory, Proxy, ProxyHealth};
+
+        struct IdlePacketConn;
+        #[async_trait::async_trait]
+        impl ProxyPacketConn for IdlePacketConn {
+            async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
+                Ok(buf.len())
+            }
+            fn local_addr(&self) -> Result<SocketAddr> {
+                Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345))
+            }
+            fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct LeaseLeaf {
+            name: String,
+            health: ProxyHealth,
+            seen: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl ProxyAdapter for LeaseLeaf {
+            fn name(&self) -> &str {
+                &self.name
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Trojan
+            }
+            fn addr(&self) -> &str {
+                "front.invalid:443"
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+                Err(MeowError::NotSupported("no tcp in lease leaf".into()))
+            }
+            async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+                if !metadata.host.is_empty() {
+                    self.seen
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(format!("name:{}", metadata.host));
+                    return Err(MeowError::NotSupported(
+                        "front cannot carry domain UDP targets".into(),
+                    ));
+                }
+                self.seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(format!(
+                        "addr:{}",
+                        metadata.dst_ip.expect("literal fallback carries dst_ip")
+                    ));
+                Ok(Box::new(IdlePacketConn))
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+        }
+        impl Proxy for LeaseLeaf {
+            fn alive(&self) -> bool {
+                self.health.alive()
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                self.health.alive()
+            }
+            fn last_delay(&self) -> u16 {
+                1
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                1
+            }
+            fn delay_history(&self) -> Vec<DelayHistory> {
+                Vec::new()
+            }
+        }
+        fn leaf(name: &str) -> Arc<LeaseLeaf> {
+            Arc::new(LeaseLeaf {
+                name: name.into(),
+                health: ProxyHealth::new(),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        let a = leaf("A");
+        let b = leaf("B");
+        let group: Arc<dyn meow_common::Proxy> = Arc::new(crate::LoadBalanceGroup::new(
+            "front",
+            vec![a.clone(), b.clone()],
+            crate::LbStrategy::RoundRobin,
+        ));
+        let registry = crate::dialer::ProxyRegistry::default();
+        registry.publish(Arc::new(std::collections::HashMap::from([(
+            smol_str::SmolStr::from("front"),
+            group,
+        )])));
+        let dialer: Arc<dyn TcpDialer> = Arc::new(crate::dialer::NamedProxyDialer::new(
+            crate::dialer::DialerTarget::new("front", &registry),
+        ));
+        let mut config = v4_only_config();
+        config.server = "endpoint.example".into();
+        struct LeaseEndpointResolver;
+        #[async_trait::async_trait]
+        impl HostResolver for LeaseEndpointResolver {
+            async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+                Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            }
+            async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+                Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+            }
+        }
+        let adapter = MasqueAdapter::new(config).with_resolver(Arc::new(LeaseEndpointResolver));
+        let _ = adapter
+            .bind_via_dialer(&dialer)
+            .await
+            .expect("the literal fallback through the pinned member succeeds");
+        assert_eq!(
+            a.seen.lock().unwrap().as_slice(),
+            ["name:endpoint.example", "addr:127.0.0.1"],
+            "the literal retry must replay the member that refused Name"
+        );
+        assert!(
+            b.seen.lock().unwrap().is_empty(),
+            "round-robin must not advance to B inside one front lease"
+        );
+
+        // A separate preparation round is a fresh lease: round-robin may
+        // legitimately move to B there.
+        let _ = adapter.bind_via_dialer(&dialer).await;
+        assert!(
+            !b.seen.lock().unwrap().is_empty(),
+            "the next lease must be free to use the next round-robin member"
+        );
     }
 
     /// Spec §4: reset terminates even a dial still inside endpoint

@@ -375,6 +375,10 @@ impl ProxyPacketConn for ConnectedUdpConn {
         Ok(())
     }
 
+    fn local_udp_destination(&self, _requested: SocketAddr) -> Option<SocketAddr> {
+        Some(self.remote)
+    }
+
     /// A connected raw UDP socket is the canonical poll-capable
     /// transport — one `poll_send`/`poll_recv` per datagram, nothing to
     /// queue for.
