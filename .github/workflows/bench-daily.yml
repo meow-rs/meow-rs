@@ -80,6 +80,9 @@ jobs:
           command -v sing-box
 
       - name: Run benchmark harness
+        # Explicit bash enables pipefail (`--noprofile --norc -eo pipefail`),
+        # so a bench.sh failure is not masked by `tee` in the pipeline below.
+        shell: bash
         env:
           DURATION: ${{ github.event.inputs.duration || '30' }}
           # bench.sh uses `gh release download` to fetch the Go mihomo binary
