@@ -535,6 +535,12 @@ mod packet_conn_socket {
     /// drop-or-park deadlock documented on `outbound`.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FullQueuePolicy {
+        #[cfg(any(
+            test,
+            feature = "kcptun",
+            feature = "hysteria2",
+            feature = "trusttunnel-h3"
+        ))]
         DropAsUdp,
         RetryableCongestion,
     }
@@ -650,6 +656,12 @@ mod packet_conn_socket {
     }
 
     impl PacketConnSocket {
+        #[cfg(any(
+            test,
+            feature = "kcptun",
+            feature = "hysteria2",
+            feature = "trusttunnel-h3"
+        ))]
         pub fn new(conn: Arc<dyn meow_common::ProxyPacketConn>, remote: SocketAddr) -> Self {
             Self::with_queue(conn, remote, INBOUND_QUEUE, OUTBOUND_QUEUE)
         }
@@ -676,6 +688,12 @@ mod packet_conn_socket {
 
         /// `new` with explicit queue depths — tests shrink the channels
         /// to reach the drop path deterministically.
+        #[cfg(any(
+            test,
+            feature = "kcptun",
+            feature = "hysteria2",
+            feature = "trusttunnel-h3"
+        ))]
         pub(super) fn with_queue(
             conn: Arc<dyn meow_common::ProxyPacketConn>,
             remote: SocketAddr,
@@ -922,8 +940,7 @@ mod packet_conn_socket {
         slot.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(meow_common::rebuild_io_error_preserving_type)
-            .unwrap_or_else(closed)
+            .map_or_else(closed, meow_common::rebuild_io_error_preserving_type)
     }
 
     impl SocketIo for PacketConnSocket {
@@ -4099,6 +4116,101 @@ mod tests {
             1,
             "a terminal error does not re-poll the conn"
         );
+    }
+
+    /// A recoverable kernel-size refusal must not kill the production
+    /// poll-capable bridge: the refused probe is one dropped datagram,
+    /// while a later confirmed-size datagram still uses the association.
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn packet_conn_socket_fast_emsgsize_is_per_packet() {
+        use meow_transport::datagram::SocketIo;
+
+        struct SizeOnceConn {
+            remote: SocketAddr,
+            reject: std::sync::atomic::AtomicBool,
+            written: Mutex<Vec<Vec<u8>>>,
+        }
+        #[async_trait]
+        impl ProxyPacketConn for SizeOnceConn {
+            async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+                self.written.lock().unwrap().push(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn local_addr(&self) -> MeowResult<SocketAddr> {
+                Ok(self.remote)
+            }
+            fn close(&self) -> MeowResult<()> {
+                Ok(())
+            }
+            fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn meow_common::PollPacketConn>> {
+                Some(self)
+            }
+        }
+        impl meow_common::PollPacketConn for SizeOnceConn {
+            fn poll_read_packet(
+                &self,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut [u8],
+            ) -> std::task::Poll<MeowResult<(usize, SocketAddr)>> {
+                std::task::Poll::Pending
+            }
+            fn poll_write_packet(
+                &self,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+                _addr: &SocketAddr,
+            ) -> std::task::Poll<MeowResult<usize>> {
+                if buf.len() > 1200
+                    && self
+                        .reject
+                        .swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    return std::task::Poll::Ready(Err(MeowError::Io(
+                        std::io::Error::from_raw_os_error(libc::EMSGSIZE),
+                    )));
+                }
+                self.written.lock().unwrap().push(buf.to_vec());
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+        }
+
+        let remote: SocketAddr = "10.0.0.1:7777".parse().unwrap();
+        let conn = Arc::new(SizeOnceConn {
+            remote,
+            reject: std::sync::atomic::AtomicBool::new(true),
+            written: Mutex::new(Vec::new()),
+        });
+        #[allow(
+            clippy::clone_on_ref_ptr,
+            reason = "the concrete Arc → Arc<dyn ProxyPacketConn> unsize cannot ride Arc::clone"
+        )]
+        let conn_dyn: Arc<dyn ProxyPacketConn> = conn.clone();
+        let mut sock = super::packet_conn_socket::PacketConnSocket::new(conn_dyn, remote);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match sock.poll_send(&mut cx, &vec![1u8; 1300]) {
+            std::task::Poll::Ready(Err(e)) => {
+                assert_eq!(e.raw_os_error(), Some(libc::EMSGSIZE));
+            }
+            other => panic!("the probe rejection must surface with its errno: {other:?}"),
+        }
+        assert!(
+            matches!(
+                sock.poll_send(&mut cx, b"legal"),
+                std::task::Poll::Ready(Ok(5))
+            ),
+            "a probe-only rejection must leave the association writable"
+        );
+        assert_eq!(conn.written.lock().unwrap().as_slice(), &[b"legal"]);
     }
 
     /// Same terminal contract on the read side: a fast-path read error
