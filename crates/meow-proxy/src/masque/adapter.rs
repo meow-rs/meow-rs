@@ -637,7 +637,6 @@ impl MasqueAdapter {
             Prepared::Direct(v) => v,
         };
         let two = candidates.len() > 1;
-        let mut last_network = true;
         for (idx, (socket, peer)) in candidates.into_iter().enumerate() {
             let remaining = deadline.saturating_duration_since(StdInstant::now());
             if remaining.is_zero() {
@@ -678,7 +677,6 @@ impl MasqueAdapter {
                         "masque {}: driver spawn failed for a candidate: {e}",
                         self.config.name
                     );
-                    last_network = true;
                     continue;
                 }
             };
@@ -708,7 +706,6 @@ impl MasqueAdapter {
                     if class != ExitClass::Network {
                         return Err(typed);
                     }
-                    last_network = true;
                     // network-class: the fallback loop continues
                 }
                 AttemptOutcome::TimedOut => {
@@ -716,7 +713,6 @@ impl MasqueAdapter {
                     // treat as network-class — the path blackholed.
                     drop((tx, task));
                     self.cache_network_failure(gen);
-                    last_network = true;
                 }
                 AttemptOutcome::Reset => {
                     drop((tx, task));
@@ -726,7 +722,6 @@ impl MasqueAdapter {
                     )));
                 }
             }
-            let _ = last_network;
         }
         Err(self.cached_failure().unwrap_or_else(|| {
             MeowError::Proxy(format!(
