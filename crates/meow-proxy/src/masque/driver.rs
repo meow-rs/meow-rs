@@ -154,6 +154,11 @@ pub(crate) struct ExitVerdict {
     /// did — the typed detail the adapter rebuilds HTTP/auth errors
     /// from. Zero means none recorded.
     http_status: Arc<std::sync::atomic::AtomicUsize>,
+    /// The runtime I/O error that ended the session, when one did —
+    /// errno/kind survive here so the adapter's typed failure rebuild
+    /// can preserve local-resource and address-fallback classification
+    /// instead of collapsing every network exit into a timeout.
+    io_error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
     /// State-transition edge for establishment waiters. `notify_one`
     /// keeps a permit when the transition lands before the waiter
     /// registers; `notify_waiters` covers the already-registered case.
@@ -190,6 +195,28 @@ impl ExitVerdict {
 
     pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn record_io_error(&self, error: std::io::Error) {
+        *self
+            .io_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+    }
+
+    /// errno/kind/message of the recorded runtime I/O error, rebuilt
+    /// as a fresh `io::Error` carrying the same classification.
+    pub(crate) fn io_error_detail(&self) -> Option<std::io::Error> {
+        let guard = self
+            .io_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let e = guard.as_ref()?;
+        let mut rebuilt = std::io::Error::new(e.kind(), e.to_string());
+        if let Some(errno) = e.raw_os_error() {
+            rebuilt = std::io::Error::from_raw_os_error(errno);
+        }
+        Some(rebuilt)
     }
 
     pub(crate) fn record_shrink_hint(&self, inner: usize) {
@@ -1235,6 +1262,10 @@ pub(crate) struct MasqueDriver {
     /// past the value current at spawn ends this actor as Shutdown,
     /// even if a dialer still holds the mailbox sender.
     cancel: Option<tokio::sync::watch::Receiver<u64>>,
+    /// Latched cancellation observation — `watch::Receiver::has_changed`
+    /// consumes the edge, so the first observation must stick for every
+    /// later admission, reply and loop-pass check.
+    cancel_observed: bool,
     /// Configured inner addresses and TCP buffer sizing, retained for
     /// the freeze-time netstack construction.
     input_src_v4: Option<Ipv4Addr>,
@@ -1382,6 +1413,7 @@ impl MasqueDriver {
             wake,
             verdict,
             cancel,
+            cancel_observed: false,
             handshake_deadline: StdInstant::now() + input.handshake_timeout,
             handshake_timeout: input.handshake_timeout,
             last_service_bytes: 0,
@@ -1557,6 +1589,14 @@ impl MasqueDriver {
     }
 
     fn handle_msg(&mut self, msg: MasqueMsg) {
+        // Generation validation at admission and reply delivery alike:
+        // once the generation has advanced, no new socket is admitted
+        // and no success reply may leave the actor — the adapter's
+        // waiter observes the dropped reply channel as the dead-session
+        // edge instead of inheriting a conn the reset already ended.
+        if self.cancelled() {
+            return;
+        }
         // Spec §4: no socket admission before Ready. Commands are held
         // in order and replayed at the freeze; the cap is the local
         // resource contract — overflow fails fast, never queues without
@@ -1617,9 +1657,15 @@ impl MasqueDriver {
     }
 
     fn cancelled(&mut self) -> bool {
-        self.cancel
+        if self.cancel_observed {
+            return true;
+        }
+        let changed = self
+            .cancel
             .as_mut()
-            .is_some_and(|rx| rx.has_changed().unwrap_or(true))
+            .is_some_and(|rx| rx.has_changed().unwrap_or(true));
+        self.cancel_observed |= changed;
+        changed
     }
 
     async fn run(mut self) {
@@ -1677,6 +1723,12 @@ impl MasqueDriver {
                 debug!("masque {}: QUIC connection closed", self.wire.name);
                 exit = if self.wire.pin_failure.mismatched() {
                     ExitClass::PinMismatch
+                } else if peer_refused_client_certificate(&self.wire.conn) {
+                    // A CRYPTO_ERROR certificate alert is the peer's
+                    // explicit refusal of the presented client
+                    // certificate — deterministic auth class, never the
+                    // network backoff a blackholed path earns.
+                    ExitClass::Auth
                 } else {
                     ExitClass::Network
                 };
@@ -1744,14 +1796,54 @@ impl MasqueDriver {
             self.wire.flush_quic();
 
             if let Some(rejected) = self.wire.rejected_udp_len.take() {
-                let qsid = self.wire.connect_stream.unwrap_or(0) / 4;
-                let hint =
-                    rejected_datagram_hint(rejected, self.wire.conn.destination_id().len(), qsid);
-                if hint > 0 {
-                    self.verdict.record_shrink_hint(hint);
+                // Distinguish what the kernel refused. A size above the
+                // path's confirmed PMTU was probe-inflated: the probe
+                // answered the question it was asking, so clamp probing
+                // just below the rejected size and keep the session —
+                // tearing it down would blackhole paths that carry the
+                // confirmed size perfectly well. A rejection at or
+                // below the confirmed ceiling invalidates capability
+                // the session already relied on: the path genuinely
+                // shrank, and the session ends so the next dial rebuilds
+                // against the hint.
+                let confirmed_pmtu = self
+                    .wire
+                    .conn
+                    .path_stats()
+                    .find(|stats| stats.active)
+                    .or_else(|| self.wire.conn.path_stats().next())
+                    .map(|stats| stats.pmtu);
+                let probe_inflated = confirmed_pmtu.is_some_and(|pmtu| rejected > pmtu);
+                if probe_inflated {
+                    // quiche cannot be re-clamped at runtime, and needs
+                    // none: the dropped probe is indistinguishable from
+                    // loss, so PMTUD never confirms the inflated size
+                    // and the session keeps flowing at the confirmed
+                    // ceiling instead of being torn down with it.
+                    debug!(
+                        "masque {}: probe-inflated {rejected}-byte datagram rejected; \
+                         session continues at the confirmed ceiling",
+                        self.wire.name
+                    );
+                } else {
+                    let qsid = self.wire.connect_stream.unwrap_or(0) / 4;
+                    let hint = rejected_datagram_hint(
+                        rejected,
+                        self.wire.conn.destination_id().len(),
+                        qsid,
+                    );
+                    if hint > 0 {
+                        self.verdict.record_shrink_hint(hint);
+                    }
+                    self.verdict.record_io_error(std::io::Error::from_raw_os_error(
+                        #[cfg(unix)]
+                        libc::EMSGSIZE,
+                        #[cfg(not(unix))]
+                        10040,
+                    ));
+                    exit = ExitClass::Network;
+                    break 'outer;
                 }
-                exit = ExitClass::Network;
-                break 'outer;
             }
 
             // Re-arm quiche's timer when its deadline moved.
@@ -1798,6 +1890,7 @@ impl MasqueDriver {
                     }
                     Err(e) => {
                         warn!("masque {}: endpoint dead ({e}), stopping driver", self.wire.name);
+                        self.verdict.record_io_error(e);
                         exit = ExitClass::Network;
                         break 'outer;
                     }
@@ -1822,6 +1915,36 @@ impl MasqueDriver {
         self.verdict.mark(exit, self.wire.ready_since.is_some());
         debug!("masque {}: driver stopped ({exit:?})", self.wire.name);
     }
+}
+
+/// QUIC CRYPTO_ERROR codes are `0x0100 + TLS alert`; the certificate
+/// alert family (plus `access_denied`, the handshake-failure shape a
+/// refused client certificate produces on cf-connect-ip) is the
+/// explicit-auth-refusal set.
+fn peer_refused_client_certificate(conn: &quiche::Connection) -> bool {
+    let Some(err) = conn.peer_error() else {
+        return false;
+    };
+    if err.is_app {
+        return false;
+    }
+    let Some(alert) = err.error_code.checked_sub(0x100) else {
+        return false;
+    };
+    matches!(
+        alert,
+        42 // bad_certificate
+        | 43 // unsupported_certificate
+        | 44 // certificate_revoked
+        | 45 // certificate_expired
+        | 46 // certificate_unknown
+        | 47 // illegal_parameter
+        | 48 // unknown_ca
+        | 49 // access_denied
+        | 50 // decode_error
+        | 51 // decrypt_error
+        | 116 // certificate_required
+    ) && err.error_code < 0x200
 }
 
 fn header_u16(list: &[h3::Header], name: &[u8]) -> Option<u16> {
