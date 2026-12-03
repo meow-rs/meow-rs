@@ -329,14 +329,16 @@ impl MasqueAdapter {
     /// has an address for; there is no `remote-dns-resolve` (spec §2:
     /// `true` is a parse-time unimplemented error), so domain targets
     /// resolve locally through the same hooks.
-    async fn resolve_destination(&self, metadata: &Metadata) -> Result<SocketAddr> {
-        if let Some(ip) = metadata.dst_ip {
-            return Ok(SocketAddr::new(ip, metadata.dst_port));
+    async fn resolve_destination(
+        &self,
+        metadata: &Metadata,
+        has_v4: bool,
+        has_v6: bool,
+    ) -> Result<SocketAddr> {
+        if let Some(addr) = Self::literal_destination(metadata) {
+            return Ok(addr);
         }
         let host = metadata.host.as_str();
-        if let Some(ip) = meow_common::metadata_ip_literal(host) {
-            return Ok(SocketAddr::new(ip, metadata.dst_port));
-        }
         if host.is_empty() {
             return Err(MeowError::Dns(format!(
                 "masque {}: empty dial destination",
@@ -359,31 +361,34 @@ impl MasqueAdapter {
         // the usable families the resolver's own order is preserved.
         resolved
             .into_iter()
-            .find(|addr| {
-                if addr.ip().is_ipv4() {
-                    self.config.src_v4.is_some()
-                } else {
-                    self.config.src_v6.is_some()
-                }
-            })
+            .find(|addr| if addr.ip().is_ipv4() { has_v4 } else { has_v6 })
             .ok_or_else(|| {
                 MeowError::Dns(format!(
-                    "masque {}: {host} resolved to no address in the configured families",
+                    "masque {}: {host} resolved to no address in the effective tunnel families",
                     self.config.name
                 ))
             })
     }
 
+    fn literal_destination(metadata: &Metadata) -> Option<SocketAddr> {
+        if let Some(ip) = metadata.dst_ip {
+            return Some(SocketAddr::new(ip, metadata.dst_port));
+        }
+        meow_common::metadata_ip_literal(metadata.host.as_str())
+            .map(|ip| SocketAddr::new(ip, metadata.dst_port))
+    }
+
     /// cf-connect-ip is a full tunnel — the ROUTE_ADVERTISEMENT covers
     /// everything — so per-target policy is the family check alone
     /// (spec §2: a target of a disabled family is a capability error).
-    fn check_tunnel_target(&self, addr: SocketAddr) -> Result<()> {
+    fn check_tunnel_target_families(
+        &self,
+        addr: SocketAddr,
+        has_v4: bool,
+        has_v6: bool,
+    ) -> Result<()> {
         let ip = addr.ip();
-        let has_family = if ip.is_ipv4() {
-            self.config.src_v4.is_some()
-        } else {
-            self.config.src_v6.is_some()
-        };
+        let has_family = if ip.is_ipv4() { has_v4 } else { has_v6 };
         if !has_family {
             return Err(MeowError::NotSupported(format!(
                 "masque {}: no {} tunnel address configured",
@@ -392,6 +397,18 @@ impl MasqueAdapter {
             )));
         }
         Ok(())
+    }
+
+    fn check_configured_tunnel_target(&self, addr: SocketAddr) -> Result<()> {
+        self.check_tunnel_target_families(
+            addr,
+            self.config.src_v4.is_some(),
+            self.config.src_v6.is_some(),
+        )
+    }
+
+    fn check_effective_tunnel_target(&self, addr: SocketAddr, verdict: &ExitVerdict) -> Result<()> {
+        self.check_tunnel_target_families(addr, verdict.ready_v4(), verdict.ready_v6())
     }
 
     /// Bind + connect the raw endpoint socket through the outbound
@@ -988,9 +1005,21 @@ impl ProxyAdapter for MasqueAdapter {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
-        let remote = self.resolve_destination(metadata).await?;
-        self.check_tunnel_target(remote)?;
+        // Literal configured-family mismatches still fail before any
+        // endpoint work. Domain destinations cannot be family-filtered
+        // until Ready because only the freeze knows the effective mask.
+        if let Some(addr) = Self::literal_destination(metadata) {
+            self.check_configured_tunnel_target(addr)?;
+        }
         let handle = self.ensure_session().await?;
+        let remote = self
+            .resolve_destination(
+                metadata,
+                handle.verdict.ready_v4(),
+                handle.verdict.ready_v6(),
+            )
+            .await?;
+        self.check_effective_tunnel_target(remote, &handle.verdict)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         handle
             .tx
@@ -1030,15 +1059,21 @@ impl ProxyAdapter for MasqueAdapter {
             )));
         }
         if let Some(ip) = metadata.dst_ip {
-            self.check_tunnel_target(SocketAddr::new(ip, metadata.dst_port))?;
+            self.check_configured_tunnel_target(SocketAddr::new(ip, metadata.dst_port))?;
         }
         let handle = self.ensure_session().await?;
+        if let Some(ip) = metadata.dst_ip {
+            self.check_effective_tunnel_target(
+                SocketAddr::new(ip, metadata.dst_port),
+                &handle.verdict,
+            )?;
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         handle
             .tx
             .try_send(MasqueMsg::UdpBind {
-                has_v4: self.config.src_v4.is_some(),
-                has_v6: self.config.src_v6.is_some(),
+                has_v4: handle.verdict.ready_v4(),
+                has_v6: handle.verdict.ready_v6(),
                 reply: reply_tx,
             })
             .map_err(|e| match e {
@@ -1170,10 +1205,12 @@ mod tests {
             tx.try_send(MasqueMsg::Shutdown).expect("fill test mailbox");
         }
         let task = tokio::spawn(async { std::future::pending::<()>().await });
+        let verdict = ExitVerdict::default();
+        verdict.mark_ready(true, false);
         let handle = Arc::new(SessionHandle {
             tx,
             task: Some(task),
-            verdict: ExitVerdict::default(),
+            verdict,
             gen: 0,
         });
         *adapter.session.lock().unwrap() = Some(handle);
@@ -1245,7 +1282,7 @@ mod tests {
     /// order must select the `A` — the old head-first logic rejected
     /// the reachable target as a family mismatch.
     #[tokio::test]
-    async fn dns_selection_filters_to_configured_families() {
+    async fn dns_selection_filters_to_effective_families() {
         let adapter = MasqueAdapter::new(v4_only_config()).with_resolver(Arc::new(V6FirstResolver));
         let meta = Metadata {
             network: Network::Tcp,
@@ -1255,7 +1292,7 @@ mod tests {
             ..Default::default()
         };
         let addr = adapter
-            .resolve_destination(&meta)
+            .resolve_destination(&meta, true, false)
             .await
             .expect("the A answer is reachable for a v4-only node");
         assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));

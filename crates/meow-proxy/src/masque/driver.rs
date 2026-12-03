@@ -146,6 +146,10 @@ pub(crate) struct ExitVerdict {
     /// only meaningful on the way out. The adapter publishes nothing
     /// before this flips (spec §4 session boundary).
     ready: Arc<AtomicBool>,
+    /// Effective inner families frozen before Ready publication. Bit 0
+    /// is IPv4, bit 1 IPv6; the mask is capability state and therefore
+    /// is not cleared when reset revokes publishability.
+    ready_families: Arc<AtomicU8>,
     /// Final non-2xx CONNECT status that ended establishment, if one
     /// did — the typed detail the adapter rebuilds HTTP/auth errors
     /// from. Zero means none recorded.
@@ -161,9 +165,19 @@ impl ExitVerdict {
         ExitClass::from_u8(self.class.load(Ordering::Acquire) & 0x7f)
     }
 
-    pub(crate) fn mark_ready(&self) {
+    pub(crate) fn mark_ready(&self, has_v4: bool, has_v6: bool) {
+        let mask = u8::from(has_v4) | (u8::from(has_v6) << 1);
+        self.ready_families.store(mask, Ordering::Relaxed);
         self.ready.store(true, Ordering::Release);
         self.notify_state();
+    }
+
+    pub(crate) fn ready_v4(&self) -> bool {
+        self.ready_families.load(Ordering::Acquire) & 1 != 0
+    }
+
+    pub(crate) fn ready_v6(&self) -> bool {
+        self.ready_families.load(Ordering::Acquire) & 2 != 0
     }
 
     /// Generation reset revokes readiness independently of the actor's
@@ -1364,7 +1378,7 @@ impl MasqueDriver {
         );
         self.device = device;
         self.wake = self.stack.wake();
-        self.verdict.mark_ready();
+        self.verdict.mark_ready(freeze.v4, freeze.v6);
 
         while let Some(msg) = self.pending_admissions.pop_front() {
             self.handle_msg(msg);

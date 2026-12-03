@@ -739,7 +739,7 @@ async fn wrong_pin_classifies_pin_mismatch() {
 
 use super::adapter::MasqueAdapter;
 use super::config::MasqueConfig;
-use meow_common::{Metadata, Network, ProxyAdapter as _};
+use meow_common::{HostResolver, Metadata, Network, ProxyAdapter as _};
 
 fn test_config(name: &str, pin: ServerPin, server_port: u16) -> MasqueConfig {
     MasqueConfig {
@@ -830,6 +830,89 @@ async fn adapter_family_precheck_never_spawns() {
     assert!(
         fixture.capture.lock().unwrap().source_ports.is_empty(),
         "the precheck must fire before any session spawn"
+    );
+    fixture.server.abort();
+}
+
+/// Answers `AAAA, A` for inner names, with the A being the echo end.
+struct InnerV4SecondResolver;
+
+#[async_trait::async_trait]
+impl HostResolver for InnerV4SecondResolver {
+    async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+        Ok(IpAddr::V4(SERVER_INNER))
+    }
+    async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+        Ok(vec![
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            IpAddr::V4(SERVER_INNER),
+        ])
+    }
+}
+
+fn dual_narrow_config(name: &str, pin: ServerPin, server_port: u16) -> MasqueConfig {
+    let mut config = test_config(name, pin, server_port);
+    config.src_v6 = Some("2001:db8::2".parse().unwrap());
+    config.mtu = 1000;
+    config
+}
+
+/// A dual-stack node narrowed by the freeze to v4-only must resolve TCP
+/// destinations against the effective family, not the configured one:
+/// the unusable leading AAAA is skipped and the echo end's A is dialed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adapter_tcp_dns_uses_effective_ready_family() {
+    let fixture = start_fixture().await;
+    let port = fixture.endpoint.port();
+    let adapter = MasqueAdapter::new(dual_narrow_config("effective-dns", fixture.pin(), port))
+        .with_resolver(Arc::new(InnerV4SecondResolver));
+    let meta = Metadata {
+        network: Network::Tcp,
+        host: "inner.example".into(),
+        dst_ip: None,
+        dst_port: ECHO_PORT,
+        ..Default::default()
+    };
+    let mut conn = tokio::time::timeout(Duration::from_secs(5), adapter.dial_tcp(&meta))
+        .await
+        .expect("the effective-family dial must not take the wrong-family timeout")
+        .expect("the A answer must be selected and connect");
+    conn.write_all(b"effective").await.expect("write");
+    let mut buf = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(8), conn.read_exact(&mut buf))
+        .await
+        .expect("echo read")
+        .expect("echo");
+    assert_eq!(&buf, b"effective");
+    fixture.server.abort();
+}
+
+/// UDP policy bits sent with the bind are the freeze result. On a
+/// v4-only effective session a v6 datagram must fail locally instead of
+/// being accepted into a blackhole because config still mentions v6.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adapter_udp_bind_uses_effective_ready_family() {
+    let fixture = start_fixture().await;
+    let port = fixture.endpoint.port();
+    let adapter = MasqueAdapter::new(dual_narrow_config("effective-udp", fixture.pin(), port));
+    let meta = Metadata {
+        network: Network::Udp,
+        host: SERVER_INNER.to_string().into(),
+        dst_ip: Some(IpAddr::V4(SERVER_INNER)),
+        dst_port: ECHO_PORT,
+        ..Default::default()
+    };
+    let conn = adapter.dial_udp(&meta).await.expect("udp bind");
+    let err = conn
+        .write_packet(
+            b"v6-blackhole",
+            &SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), ECHO_PORT),
+        )
+        .await
+        .expect_err("the frozen v6 family must be rejected locally");
+    assert!(
+        matches!(err, meow_common::MeowError::NotSupported(_)),
+        "family rejection must be typed, got {err:?}"
     );
     fixture.server.abort();
 }
@@ -1169,7 +1252,7 @@ async fn v6_only_node_below_floor_fails_establishment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_stack_narrow_path_degrades_to_v4_ready() {
     let fixture = start_fixture().await;
-    let (tx, _verdict) = spawn_driver_full(
+    let (tx, verdict) = spawn_driver_full(
         &fixture,
         Some(CLIENT_INNER),
         Some("2001:db8::2".parse().unwrap()),
@@ -1199,6 +1282,11 @@ async fn dual_stack_narrow_path_degrades_to_v4_ready() {
         .expect("echo within deadline")
         .expect("read");
     assert_eq!(&buf[..n], b"v4-degraded");
+    assert!(verdict.ready_v4(), "the freeze must publish effective IPv4");
+    assert!(
+        !verdict.ready_v6(),
+        "the below-floor IPv6 family must not publish as Ready"
+    );
     tx.send(MasqueMsg::Shutdown).await.ok();
     fixture.server.abort();
 }
