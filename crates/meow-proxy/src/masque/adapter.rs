@@ -178,10 +178,11 @@ impl FailureKind {
     }
 
     fn capture_io(e: &std::io::Error) -> Self {
+        let typed = MeowError::Io(meow_common::rebuild_io_error_preserving_type(e));
         Self::Io {
             errno: e.raw_os_error(),
             kind: e.kind(),
-            local_limit: false,
+            local_limit: typed.is_local_resource_error(),
             message: e.to_string(),
         }
     }
@@ -616,14 +617,16 @@ impl MasqueAdapter {
     }
 
     /// The typed establishment failure a terminal driver verdict
-    /// carries, plus whether it is network-class. `false` in the second
-    /// position means deterministic-terminal cache treatment; HTTP
-    /// detail survives either way so the outward error keeps its status.
+    /// carries, with cache treatment and endpoint-fallback eligibility
+    /// kept separate. A definitive HTTP 429/non-deterministic 5xx is
+    /// network-class for backoff, but it is still a server response —
+    /// spec §4 does not permit blaming the endpoint address and trying
+    /// the next one.
     fn typed_verdict_failure(
         &self,
         class: ExitClass,
         verdict: &ExitVerdict,
-    ) -> Option<(FailureKind, bool)> {
+    ) -> Option<(FailureKind, bool, bool)> {
         let status = verdict.http_status();
         match class {
             ExitClass::Network => Some((
@@ -645,8 +648,9 @@ impl MasqueAdapter {
                     FailureKind::HttpStatus,
                 ),
                 true,
+                status.is_none(),
             )),
-            ExitClass::PinMismatch | ExitClass::Auth => Some((FailureKind::Auth, false)),
+            ExitClass::PinMismatch | ExitClass::Auth => Some((FailureKind::Auth, false, false)),
             ExitClass::Incompatible => Some((
                 status.map_or_else(
                     || {
@@ -657,6 +661,7 @@ impl MasqueAdapter {
                     },
                     FailureKind::HttpStatus,
                 ),
+                false,
                 false,
             )),
             ExitClass::Running | ExitClass::Shutdown => None,
@@ -715,7 +720,7 @@ impl MasqueAdapter {
         if handle.verdict.was_ready() {
             return;
         }
-        if let Some((kind, network_class)) =
+        if let Some((kind, network_class, _fallback)) =
             self.typed_verdict_failure(handle.verdict.class(), &handle.verdict)
         {
             guard.failure = Some(CachedFailure {
@@ -1126,14 +1131,21 @@ impl MasqueAdapter {
                     self.harvest_candidate_hint(gen, mtu_key, &verdict);
                     drop((tx, task));
                     match typed {
-                        Some((kind, true)) => {
-                            // Network-class failure is the only class
-                            // eligible to fall through to the next
-                            // endpoint candidate; the cache is written
-                            // once, when the whole round concludes.
+                        Some((kind, true, true)) => {
+                            // Endpoint-I/O/no-response/timeout failure
+                            // may fall through to the next endpoint
+                            // candidate; the cache is written once,
+                            // when the whole round concludes.
                             round_failure = Some(FailureKind::prefer(round_failure, kind));
                         }
-                        Some((kind, false)) => {
+                        Some((kind, true, false)) => {
+                            // 429/non-deterministic 5xx still earns the
+                            // short backoff, but a definitive server
+                            // response ends endpoint-address fallback.
+                            round_failure = Some(FailureKind::prefer(round_failure, kind));
+                            break;
+                        }
+                        Some((kind, false, _)) => {
                             self.cache_round_failure(gen, kind.clone(), false);
                             return Err(kind.rebuild());
                         }

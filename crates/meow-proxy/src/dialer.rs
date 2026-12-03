@@ -489,6 +489,7 @@ mod packet_conn_socket {
     //! QUIC drivers — none of which pulls the others' crypto deps (the
     //! module is pure tokio/mpsc, so `hysteria2` gets no kcptun crypto).
 
+    use std::collections::VecDeque;
     use std::io;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -497,7 +498,7 @@ mod packet_conn_socket {
 
     use super::UdpTarget;
     use meow_common::PollPacketConn;
-    use meow_transport::datagram::SocketIo;
+    use meow_transport::datagram::{SocketIo, SocketSendError};
     use tokio::io::ReadBuf;
     use tokio::sync::mpsc;
 
@@ -585,8 +586,19 @@ mod packet_conn_socket {
         send_dead: AtomicBool,
         /// Terminal read-side error on the fast path — mirrors the read
         /// pump's exit closing the inbound channel: every later recv
-        /// reports BrokenPipe.
+        /// reports the stored original error when one exists.
         recv_dead: AtomicBool,
+        /// Original terminal read error captured before a pump/fast-path
+        /// close can synthesize BrokenPipe behind it.
+        recv_error: Arc<Mutex<Option<io::Error>>>,
+        /// Bounded asynchronous write outcomes. Eight is ample for QUIC's
+        /// control loop to consume probe/path feedback; once full the oldest
+        /// information is intentionally retained and later duplicates drop,
+        /// because the first causal error outranks repeated consequences.
+        send_errors: Arc<Mutex<VecDeque<SocketSendError>>>,
+        /// Original terminal write error, used after `send_dead` so callers
+        /// do not receive a synthetic BrokenPipe in place of the real errno.
+        send_error: Arc<Mutex<Option<io::Error>>>,
         /// Datagrams dropped by [`SocketIo::poll_send`] under the default
         /// UDP-like full-queue policy — retryable MASQUE congestion is not
         /// a drop and does not increment this. Per socket, never global.
@@ -706,16 +718,31 @@ mod packet_conn_socket {
             // is the ordering (no queue for an inline read to overtake),
             // there is no second task to steal the socket's single read
             // waker, and `SO_RCVBUF` does the absorbing.
+            let recv_error = Arc::new(Mutex::new(None));
+            let send_errors = Arc::new(Mutex::new(VecDeque::new()));
+            let send_error = Arc::new(Mutex::new(None));
             let (inbound, read_task) = if fast.is_none() {
                 let (in_tx, inbound) = mpsc::channel(inbound_queue);
                 let reader = Arc::clone(&conn);
                 let read_dropped = Arc::clone(&dropped_rx);
                 let pump_filter = src_filter.clone();
+                let pump_recv_error = Arc::clone(&recv_error);
                 let read_task = tokio::spawn(async move {
                     let mut buf = vec![0u8; 65536];
                     // try_send drops on a full queue: the transport retransmits,
                     // same as a full kernel socket buffer upstream.
-                    while let Ok((n, src)) = reader.read_packet(&mut buf).await {
+                    loop {
+                        let (n, src) = match reader.read_packet(&mut buf).await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let io = e.into_io_error("udp endpoint recv");
+                                *pump_recv_error
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(meow_common::rebuild_io_error_preserving_type(&io));
+                                break;
+                            }
+                        };
                         // MASQUE-contract source check: a foreign
                         // datagram is dropped here, never occupying an
                         // inbound queue slot.
@@ -739,10 +766,49 @@ mod packet_conn_socket {
             };
             let pending_outbound = Arc::new(AtomicU64::new(0));
             let pending = Arc::clone(&pending_outbound);
+            let pump_send_errors = Arc::clone(&send_errors);
+            let pump_terminal_error = Arc::clone(&send_error);
             let write_task = tokio::spawn(async move {
                 while let Some(pkt) = out_rx.recv().await {
-                    if conn.write_packet(&pkt, &remote).await.is_err() {
-                        break;
+                    let packet_len = pkt.len();
+                    match conn.write_packet(&pkt, &remote).await {
+                        Ok(_) => {}
+                        Err(e) => {
+                            let recoverable = e.is_per_packet_payload_budget()
+                                || e.is_local_resource_error()
+                                || e.is_io_kind(io::ErrorKind::WouldBlock)
+                                || matches!(&e, meow_common::MeowError::Io(ioe) if is_message_too_large(ioe));
+                            let io = e.into_io_error("udp endpoint send");
+                            let feedback = SocketSendError {
+                                packet_len,
+                                error: meow_common::rebuild_io_error_preserving_type(&io),
+                                terminal: !recoverable,
+                            };
+                            {
+                                let mut queue = pump_send_errors
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if queue.len() < 8 {
+                                    queue.push_back(feedback);
+                                }
+                            }
+                            if !recoverable {
+                                *pump_terminal_error
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(meow_common::rebuild_io_error_preserving_type(&io));
+                                // Release the ordering slot before leaving;
+                                // no later fast-path send may overtake even
+                                // this failed datagram while it was in flight.
+                                pending.fetch_sub(1, Ordering::AcqRel);
+                                break;
+                            }
+                            // A per-packet refusal or transient local
+                            // pressure drops that datagram as UDP loss; the
+                            // association itself stays usable.
+                            pending.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
                     }
                     // The datagram is on the wire — release one ordering
                     // slot for the fast path.
@@ -761,6 +827,9 @@ mod packet_conn_socket {
                 pending_outbound,
                 send_dead: AtomicBool::new(false),
                 recv_dead: AtomicBool::new(false),
+                recv_error,
+                send_errors,
+                send_error,
                 dropped_tx: AtomicU64::new(0),
                 dropped_rx,
                 read_task,
@@ -834,10 +903,33 @@ mod packet_conn_socket {
         }
     }
 
+    #[cfg(unix)]
+    fn is_message_too_large(e: &io::Error) -> bool {
+        e.raw_os_error() == Some(libc::EMSGSIZE)
+    }
+
+    #[cfg(windows)]
+    fn is_message_too_large(e: &io::Error) -> bool {
+        e.raw_os_error() == Some(10040)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn is_message_too_large(_: &io::Error) -> bool {
+        false
+    }
+
+    fn stored_or_closed(slot: &Mutex<Option<io::Error>>) -> io::Error {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(meow_common::rebuild_io_error_preserving_type)
+            .unwrap_or_else(closed)
+    }
+
     impl SocketIo for PacketConnSocket {
         fn poll_send(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             if self.send_dead.load(Ordering::Relaxed) {
-                return Poll::Ready(Err(closed()));
+                return Poll::Ready(Err(stored_or_closed(&self.send_error)));
             }
             // Inline send: only while nothing sits between this datagram
             // and the wire — a queued or in-flight write must land first
@@ -854,12 +946,21 @@ mod packet_conn_socket {
                     match fast.poll_write_packet(cx, buf, &self.remote) {
                         Poll::Ready(Ok(n)) => return Poll::Ready(Ok(n)),
                         Poll::Ready(Err(e)) => {
-                            // Same terminal contract as a `write_packet`
-                            // error killing the pump: the association is
-                            // dead and every later send sees BrokenPipe.
-                            self.send_dead.store(true, Ordering::Relaxed);
-                            let _ = fast.close();
-                            return Poll::Ready(Err(e.into_io_error("udp endpoint send")));
+                            let recoverable = e.is_per_packet_payload_budget()
+                                || e.is_local_resource_error()
+                                || e.is_io_kind(io::ErrorKind::WouldBlock)
+                                || matches!(&e, meow_common::MeowError::Io(ioe) if is_message_too_large(ioe));
+                            let io = e.into_io_error("udp endpoint send");
+                            if !recoverable {
+                                *self
+                                    .send_error
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(meow_common::rebuild_io_error_preserving_type(&io));
+                                self.send_dead.store(true, Ordering::Relaxed);
+                                let _ = fast.close();
+                            }
+                            return Poll::Ready(Err(io));
                         }
                         Poll::Pending => {}
                     }
@@ -924,7 +1025,7 @@ mod packet_conn_socket {
                 // not-ready; `Ready(Err)` is terminal like the pump's
                 // exit was.
                 if self.recv_dead.load(Ordering::Relaxed) {
-                    return Poll::Ready(Err(closed()));
+                    return Poll::Ready(Err(stored_or_closed(&self.recv_error)));
                 }
                 // Datagram semantics: an oversized packet truncates —
                 // the queued path's `min(remaining)` cut, kept.
@@ -952,9 +1053,15 @@ mod packet_conn_socket {
                             return Poll::Ready(Ok(()));
                         }
                         Poll::Ready(Err(e)) => {
+                            let io = e.into_io_error("udp endpoint recv");
+                            *self
+                                .recv_error
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(meow_common::rebuild_io_error_preserving_type(&io));
                             self.recv_dead.store(true, Ordering::Relaxed);
                             let _ = fast.close();
-                            return Poll::Ready(Err(e.into_io_error("udp endpoint recv")));
+                            return Poll::Ready(Err(io));
                         }
                         Poll::Pending => return Poll::Pending,
                     }
@@ -974,10 +1081,18 @@ mod packet_conn_socket {
                     buf.put_slice(&pkt[..n]);
                     Poll::Ready(Ok(()))
                 }
-                // The read pump exited — the association is gone.
-                Poll::Ready(None) => Poll::Ready(Err(closed())),
+                // The read pump exited — surface the causal error rather
+                // than the channel-close BrokenPipe it provoked.
+                Poll::Ready(None) => Poll::Ready(Err(stored_or_closed(&self.recv_error))),
                 Poll::Pending => Poll::Pending,
             }
+        }
+
+        fn take_send_error(&mut self) -> Option<SocketSendError> {
+            self.send_errors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
         }
 
         /// The association's own `local_addr()` — quiche stamps it as this
@@ -3290,13 +3405,20 @@ mod tests {
             .expect("truncated recv");
         assert_eq!(rb2.filled().len(), 16);
 
-        // Dead read pump (channel closed) → recv errors BrokenPipe.
+        // Dead read pump (channel closed) → recv keeps the causal pump
+        // error instead of replacing it with the channel-close BrokenPipe.
         drop(tx);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let mut sink = [0u8; 64];
         let mut rb3 = ReadBuf::new(&mut sink);
-        let r = poll_fn(|cx| sock.poll_recv(cx, &mut rb3)).await;
-        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        let err = poll_fn(|cx| sock.poll_recv(cx, &mut rb3))
+            .await
+            .unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(
+            err.to_string().contains("mock conn closed"),
+            "the original pump error must survive close: {err}"
+        );
     }
 
     /// The send side's contract under congestion: a full outbound queue
@@ -3964,9 +4086,13 @@ mod tests {
         ));
         match sock.poll_send(&mut cx, b"ping") {
             std::task::Poll::Ready(Err(e)) => {
-                assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+                assert_ne!(e.kind(), std::io::ErrorKind::BrokenPipe);
+                assert!(
+                    e.to_string().contains("poll write failed"),
+                    "the terminal errno/message must survive dead association replay: {e}"
+                );
             }
-            other => panic!("a dead association must report BrokenPipe: {other:?}"),
+            other => panic!("a dead association must report its terminal error: {other:?}"),
         }
         assert_eq!(
             PollableConn::calls(&conn.poll_write_calls),
@@ -4010,9 +4136,13 @@ mod tests {
         let mut rb2 = ReadBuf::new(&mut raw);
         match sock.poll_recv(&mut cx, &mut rb2) {
             std::task::Poll::Ready(Err(e)) => {
-                assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+                assert_ne!(e.kind(), std::io::ErrorKind::BrokenPipe);
+                assert!(
+                    e.to_string().contains("poll read failed"),
+                    "the terminal errno/message must survive dead association replay: {e}"
+                );
             }
-            other => panic!("a dead association must report BrokenPipe: {other:?}"),
+            other => panic!("a dead association must report its terminal error: {other:?}"),
         }
         assert_eq!(
             PollableConn::calls(&conn.poll_read_calls),

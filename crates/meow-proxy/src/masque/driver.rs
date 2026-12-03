@@ -198,10 +198,16 @@ impl ExitVerdict {
     }
 
     pub(crate) fn record_io_error(&self, error: std::io::Error) {
-        *self
+        let mut guard = self
             .io_error
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The first causal socket truth wins: bridge teardown otherwise
+        // replaces ENOBUFS/EMSGSIZE with a synthetic BrokenPipe before the
+        // asynchronous receive side ever reports it.
+        if guard.is_none() {
+            *guard = Some(error);
+        }
     }
 
     /// errno/kind/message of the recorded runtime I/O error, rebuilt
@@ -211,12 +217,9 @@ impl ExitVerdict {
             .io_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let e = guard.as_ref()?;
-        let mut rebuilt = std::io::Error::new(e.kind(), e.to_string());
-        if let Some(errno) = e.raw_os_error() {
-            rebuilt = std::io::Error::from_raw_os_error(errno);
-        }
-        Some(rebuilt)
+        guard
+            .as_ref()
+            .map(meow_common::rebuild_io_error_preserving_type)
     }
 
     pub(crate) fn record_shrink_hint(&self, inner: usize) {
@@ -348,6 +351,13 @@ impl MasqueSocket {
                     )),
                 }
             }
+        }
+    }
+
+    fn take_send_error(&mut self) -> Option<meow_transport::datagram::SocketSendError> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Io { io } => io.take_send_error(),
         }
     }
 }
@@ -591,6 +601,13 @@ struct MasqueWire {
     /// Wire-packet length whose send the kernel rejected as too large.
     /// The run loop turns it into the session-ending shrink verdict.
     rejected_udp_len: Option<usize>,
+    /// Original EMSGSIZE/transport refusal belonging to
+    /// `rejected_udp_len` — retained separately because probe-inflated
+    /// refusals are dropped as loss and must not poison the exit verdict.
+    rejected_udp_error: Option<std::io::Error>,
+    /// Shared verdict cell used to preserve the first typed endpoint
+    /// error before bridge teardown can replace it with BrokenPipe.
+    verdict: ExitVerdict,
 }
 
 /// Why the peer's H3 settings block the CONNECT — the spec §5 gate
@@ -740,6 +757,7 @@ impl MasqueWire {
                 Ok(None) => break,
                 Err(e) => {
                     debug!("masque {}: endpoint recv error: {e}", self.name);
+                    self.verdict.record_io_error(e);
                     break;
                 }
             }
@@ -860,6 +878,30 @@ impl MasqueWire {
     /// future stops the drain (and the run loop arms a wake for it,
     /// never an actor-exclusive sleep).
     fn flush_outbox(&mut self) {
+        // An asynchronous bridge reports a rejection after the datagram
+        // was accepted: consume it here with the exact length the pump
+        // rejected. Never charge it to the current outbox head.
+        while let Some(feedback) = self.socket.take_send_error() {
+            if is_message_too_large(&feedback.error) {
+                debug!(
+                    "masque {}: endpoint rejected a {}-byte wire datagram as too large",
+                    self.name, feedback.packet_len
+                );
+                if self.rejected_udp_len.is_none() {
+                    self.rejected_udp_len = Some(feedback.packet_len);
+                    self.rejected_udp_error = Some(feedback.error);
+                }
+            } else {
+                debug!(
+                    "masque {}: asynchronous endpoint send error: {}",
+                    self.name, feedback.error
+                );
+                self.verdict.record_io_error(feedback.error);
+            }
+            if feedback.terminal {
+                return;
+            }
+        }
         while let Some((front, at)) = self.outbox.front() {
             if at.is_some_and(|at| at > StdInstant::now()) {
                 return;
@@ -877,12 +919,37 @@ impl MasqueWire {
                         "masque {}: kernel rejected a {len}-byte wire datagram as too large",
                         self.name
                     );
-                    self.rejected_udp_len = Some(len);
+                    if self.rejected_udp_len.is_none() {
+                        self.rejected_udp_len = Some(len);
+                        self.rejected_udp_error = Some(e);
+                    }
                     self.outbox.pop_front();
                     return;
                 }
                 Err(e) => {
+                    let typed = meow_common::MeowError::Io(
+                        meow_common::rebuild_io_error_preserving_type(&e),
+                    );
+                    if typed.is_per_packet_payload_budget() {
+                        // The front refused this datagram's shape, not the
+                        // association: UDP loss semantics, then the next
+                        // packet gets its chance.
+                        debug!("masque {}: endpoint payload-budget refusal: {e}", self.name);
+                        self.verdict.record_io_error(e);
+                        self.outbox.pop_front();
+                        continue;
+                    }
+                    if typed.is_local_resource_error() {
+                        // Kernel/front pressure is transient congestion:
+                        // leave the datagram at the head so the association
+                        // can recover rather than converting it to loss or
+                        // a terminal remote failure.
+                        debug!("masque {}: endpoint local send pressure: {e}", self.name);
+                        self.verdict.record_io_error(e);
+                        return;
+                    }
                     debug!("masque {}: endpoint send error: {e}", self.name);
+                    self.verdict.record_io_error(e);
                     self.outbox.pop_front();
                 }
             }
@@ -1405,6 +1472,8 @@ impl MasqueDriver {
                 tx_front_processed: false,
                 ip_drops: [0; IP_REJECTION_KINDS],
                 rejected_udp_len: None,
+                rejected_udp_error: None,
+                verdict: verdict.clone(),
                 last_wire_activity: StdInstant::now(),
             },
             device,
@@ -1700,6 +1769,15 @@ impl MasqueDriver {
                 }
                 armed = self.wire.conn.timeout_instant();
             }
+            // A peer CRYPTO_ERROR is meaningful as soon as the close
+            // frame is processed; it must outrank the candidate deadline,
+            // which otherwise rewrites an explicit certificate refusal
+            // into a network timeout before `is_closed` becomes true.
+            if peer_refused_client_certificate(&self.wire.conn) {
+                debug!("masque {}: peer refused the client certificate", self.wire.name);
+                exit = ExitClass::Auth;
+                break 'outer;
+            }
             if self.wire.stage != Stage::Ready && StdInstant::now() >= self.handshake_deadline {
                 warn!(
                     "masque {}: session did not establish within {:?}",
@@ -1816,6 +1894,7 @@ impl MasqueDriver {
                     .map(|stats| stats.pmtu);
                 let probe_inflated = confirmed_pmtu.is_some_and(|pmtu| rejected > pmtu);
                 if probe_inflated {
+                    self.wire.rejected_udp_error.take();
                     // quiche cannot be re-clamped at runtime, and needs
                     // none: the dropped probe is indistinguishable from
                     // loss, so PMTUD never confirms the inflated size
@@ -1836,13 +1915,20 @@ impl MasqueDriver {
                     if hint > 0 {
                         self.verdict.record_shrink_hint(hint);
                     }
-                    self.verdict
-                        .record_io_error(std::io::Error::from_raw_os_error(
-                            #[cfg(unix)]
-                            libc::EMSGSIZE,
-                            #[cfg(not(unix))]
-                            10040,
-                        ));
+                    self.verdict.record_io_error(
+                        self.wire.rejected_udp_error.take().unwrap_or_else(|| {
+                            std::io::Error::from_raw_os_error({
+                                #[cfg(unix)]
+                                {
+                                    libc::EMSGSIZE
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    10040
+                                }
+                            })
+                        }),
+                    );
                     exit = ExitClass::Network;
                     break 'outer;
                 }
@@ -1940,11 +2026,8 @@ fn peer_refused_client_certificate(conn: &quiche::Connection) -> bool {
         | 44 // certificate_revoked
         | 45 // certificate_expired
         | 46 // certificate_unknown
-        | 47 // illegal_parameter
         | 48 // unknown_ca
         | 49 // access_denied
-        | 50 // decode_error
-        | 51 // decrypt_error
         | 116 // certificate_required
     ) && err.error_code < 0x200
 }

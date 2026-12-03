@@ -20,11 +20,30 @@ use tokio::net::UdpSocket;
 /// (`dialer-proxy` chains, where a raw UDP socket would leak the real source
 /// path) implement this over `ProxyPacketConn` inside `meow-proxy` — the
 /// transport crate stays free of proxy-layer types.
+/// A send outcome reported after the datagram was accepted for an
+/// asynchronous pump. `packet_len` is the wire datagram length that was
+/// actually rejected; it deliberately is not inferred from whatever packet
+/// a caller happens to be sending when the feedback is observed.
+pub struct SocketSendError {
+    pub packet_len: usize,
+    pub error: io::Error,
+    /// `false` for per-packet/congestion refusals the association survives
+    /// (`EMSGSIZE`, explicit payload-budget refusal, transient local
+    /// pressure); `true` when the write side itself is terminal.
+    pub terminal: bool,
+}
+
 pub trait SocketIo: Send + Sync {
     /// `UdpSocket::poll_send` semantics: one call = one datagram.
     fn poll_send(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
     /// `UdpSocket::poll_recv` semantics: fills `buf` with one datagram.
     fn poll_recv(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>>;
+    /// Take the oldest asynchronous send failure, if one has been reported.
+    /// Synchronous `poll_send` errors are returned directly instead. The
+    /// default raw-socket path has no asynchronous pump and therefore none.
+    fn take_send_error(&mut self) -> Option<SocketSendError> {
+        None
+    }
     /// Upstream `SetReadBuffer`/`SetWriteBuffer`/`SetDSCP`. A no-op default —
     /// tunneled endpoints have no kernel socket to tune. `dscp` is the raw
     /// TOS byte value, matching kcp-go's `SetTOS` verbatim.

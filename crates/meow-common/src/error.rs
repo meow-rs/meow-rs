@@ -36,6 +36,32 @@ fn is_payload_budget(e: &io::Error) -> bool {
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<PerPacketPayloadBudget>)
 }
 
+/// Rebuild an `io::Error` across a storage/clone boundary without erasing
+/// the classification producers attached to it. `std::io::Error` is not
+/// cloneable, and `Error::new(kind, message)` would strip the private typed
+/// markers group health and relay policy read; raw errnos, explicit local
+/// admission pressure, typed per-packet budget refusals and errno-less
+/// `OutOfMemory` therefore round-trip through their original constructors.
+/// Other synthesized errors keep kind and display text.
+pub fn rebuild_io_error_preserving_type(e: &io::Error) -> io::Error {
+    if let Some(errno) = e.raw_os_error() {
+        return io::Error::from_raw_os_error(errno);
+    }
+    if let Some(inner) = e
+        .get_ref()
+        .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<LocalResourceLimit>)
+    {
+        return io::Error::new(e.kind(), LocalResourceLimit(inner.0));
+    }
+    if let Some(inner) = e
+        .get_ref()
+        .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<PerPacketPayloadBudget>)
+    {
+        return io::Error::new(e.kind(), PerPacketPayloadBudget(inner.0));
+    }
+    io::Error::new(e.kind(), e.to_string())
+}
+
 #[derive(Error, Debug)]
 pub enum MeowError {
     #[error("IO error: {0}")]
