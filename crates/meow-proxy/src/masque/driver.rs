@@ -376,6 +376,16 @@ fn timer_deadline_expired(deadline: Option<StdInstant>, now: StdInstant) -> bool
     deadline.is_some_and(|deadline| deadline <= now)
 }
 
+/// Stream-credit exhaustion is recoverable inside the session's total
+/// establishment deadline. quiche surfaces it either as h3's own
+/// `StreamBlocked` or as the transport `StreamLimit` wrapped by h3.
+fn is_stream_credit_blocked(err: &h3::Error) -> bool {
+    matches!(
+        err,
+        h3::Error::StreamBlocked | h3::Error::TransportError(quiche::Error::StreamLimit)
+    )
+}
+
 /// RFC 9000 varint length for a value — the freeze subtracts the exact
 /// framing overhead of this connection's quarter-stream id.
 pub(crate) fn varint_len(value: u64) -> usize {
@@ -439,6 +449,10 @@ struct MasqueWire {
     stage: Stage,
     connect_stream: Option<u64>,
     capsule_parser: CapsuleParser,
+    /// A CONNECT DATA drain stopped at the pass byte quota before
+    /// `recv_body` reached Done. quiche does not re-arm the DATA event
+    /// in that state, so the next pass must actively resume the stream.
+    capsule_read_pending: bool,
     route: Vec<u8>,
     route_offset: usize,
     /// QUIC wire packets `conn.send` produced but the endpoint could
@@ -832,6 +846,23 @@ impl MasqueWire {
             }
         }
         let h3 = self.h3.as_mut()?;
+        if self.capsule_read_pending {
+            if let Some(stream_id) = self.connect_stream {
+                let (class, pending) = Self::drain_capsules(
+                    &self.name,
+                    h3,
+                    &mut self.conn,
+                    &mut self.capsule_parser,
+                    stream_id,
+                );
+                self.capsule_read_pending = pending;
+                if class.is_some() {
+                    return class;
+                }
+            } else {
+                self.capsule_read_pending = false;
+            }
+        }
         loop {
             match h3.poll(&mut self.conn) {
                 Ok((stream_id, h3::Event::Headers { list, .. })) => {
@@ -889,19 +920,21 @@ impl MasqueWire {
                     if Some(stream_id) != self.connect_stream {
                         continue;
                     }
-                    let class = Self::drain_capsules(
+                    let (class, pending) = Self::drain_capsules(
                         &self.name,
                         h3,
                         &mut self.conn,
                         &mut self.capsule_parser,
                         stream_id,
                     );
+                    self.capsule_read_pending = pending;
                     if class.is_some() {
                         return class;
                     }
                 }
                 Ok((stream_id, h3::Event::Finished)) => {
                     if Some(stream_id) == self.connect_stream {
+                        self.capsule_read_pending = false;
                         // Spec section 5: a FIN landing inside an
                         // incomplete capsule TLV is a protocol error,
                         // not a clean session end. `finish` adjudicates
@@ -922,6 +955,7 @@ impl MasqueWire {
                 }
                 Ok((stream_id, h3::Event::Reset(_))) => {
                     if Some(stream_id) == self.connect_stream {
+                        self.capsule_read_pending = false;
                         debug!("masque {}: CONNECT stream reset", self.name);
                         return Some(ExitClass::Network);
                     }
@@ -960,7 +994,7 @@ impl MasqueWire {
                     self.connect_stream = Some(stream);
                     self.stage = Stage::AwaitResponse;
                 }
-                Err(h3::Error::StreamBlocked) => {}
+                Err(e) if is_stream_credit_blocked(&e) => {}
                 Err(e) => {
                     debug!("masque {}: CONNECT send failed: {e}", self.name);
                     return Some(ExitClass::Network);
@@ -1052,17 +1086,17 @@ impl MasqueWire {
         conn: &mut quiche::Connection,
         parser: &mut CapsuleParser,
         stream_id: u64,
-    ) -> Option<ExitClass> {
+    ) -> (Option<ExitClass>, bool) {
         let mut buf = [0u8; 8192];
         let mut events = Vec::new();
-        // Spec §5: the drain has a per-round byte budget — the
-        // remainder keeps the stream readable, so the DATA event
-        // re-fires next pass and a large peer capsule streams across
-        // rounds without postponing timers.
+        // The byte quota bounds one pass, but it is not a completion
+        // signal: only `recv_body` returning Done re-arms quiche's DATA
+        // event. The bool therefore means "resume this stream next
+        // pass", whether or not another event ever arrives.
         let mut round_bytes = 0usize;
         loop {
             if round_bytes >= CAPSULE_DRAIN_ROUND_BYTES {
-                break;
+                return (None, true);
             }
             events.clear();
             match h3.recv_body(conn, stream_id, &mut buf) {
@@ -1077,14 +1111,18 @@ impl MasqueWire {
                         }
                         Err(e) => {
                             warn!("masque {name}: capsule protocol error: {e}");
-                            return Some(ExitClass::Incompatible);
+                            return (Some(ExitClass::Incompatible), false);
                         }
                     }
                 }
-                _ => break,
+                Ok(_) => {}
+                Err(h3::Error::Done) => return (None, false),
+                Err(e) => {
+                    warn!("masque {name}: CONNECT body read error: {e}");
+                    return (Some(ExitClass::Incompatible), false);
+                }
             }
         }
-        None
     }
 }
 
@@ -1217,6 +1255,7 @@ impl MasqueDriver {
                 stage: Stage::Handshake,
                 connect_stream: None,
                 capsule_parser: CapsuleParser::new(),
+                capsule_read_pending: false,
                 route: route_advertisement_capsule(),
                 route_offset: 0,
                 outbox: VecDeque::new(),
@@ -1890,6 +1929,20 @@ mod settings_gate_tests {
             saw_congestion,
             "a full MASQUE bridge queue must surface retryable WouldBlock, not false success"
         );
+    }
+
+    /// Both h3 stream-credit errors are recoverable establishment
+    /// waits: quiche may report the dedicated h3 variant or wrap its
+    /// transport `StreamLimit`, depending on where credit ran out.
+    #[test]
+    fn stream_credit_errors_are_recoverable() {
+        assert!(is_stream_credit_blocked(&h3::Error::StreamBlocked));
+        assert!(is_stream_credit_blocked(&h3::Error::TransportError(
+            quiche::Error::StreamLimit
+        )));
+        assert!(!is_stream_credit_blocked(&h3::Error::TransportError(
+            quiche::Error::FlowControl
+        )));
     }
 
     /// The pass loop's timer starvation guard is a pure deadline check:

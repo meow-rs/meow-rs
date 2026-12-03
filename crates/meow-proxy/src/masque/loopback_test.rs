@@ -10,7 +10,7 @@
 use super::driver::{
     raw_socket_for, spawn_driver, DriverInput, ExitClass, MasqueMsg, TestUdpSnapshot,
 };
-use super::wire::{decode_ip_datagram, encode_ip_datagram_into};
+use super::wire::{decode_ip_datagram, encode_ip_datagram_into, encode_varint};
 use super::{ClientIdentity, ServerPin};
 use base64::Engine as _;
 use boring::ec::{EcGroup, EcKey};
@@ -187,6 +187,8 @@ async fn serve_echo(
     let udp_handle = sockets.add(udp_echo);
 
     let mut flood_left = behavior.flood_datagrams;
+    let mut capsule_stream = None;
+    let mut capsule_offset = 0usize;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     while tokio::time::Instant::now() < deadline {
         let timeout = conn
@@ -250,14 +252,9 @@ async fn serve_echo(
                             response.push(h3::Header::new(b"capsule-protocol", value.as_bytes()));
                         }
                         h3c.send_response(peer, stream, &response, false).unwrap();
-                        if let Some(capsule) = &behavior.post_capsule {
-                            let mut off = 0;
-                            while off < capsule.len() {
-                                match h3c.send_body(peer, stream, &capsule[off..], false) {
-                                    Ok(w) => off += w,
-                                    Err(_) => break,
-                                }
-                            }
+                        if behavior.post_capsule.is_some() {
+                            capsule_stream = Some(stream);
+                            capsule_offset = 0;
                         }
                     }
                     Ok((stream, h3::Event::Data)) => {
@@ -274,6 +271,24 @@ async fn serve_echo(
                     }
                     Ok(_) => {}
                     Err(_) => break,
+                }
+            }
+        }
+
+        // Continue large capsule injection across stream-flow-control
+        // turns. The client side is what this harness pressures; the
+        // server must not itself stop after the first partial write.
+        if let (Some(h3c), Some(stream)) = (h3conn.as_mut(), capsule_stream) {
+            if let Some(capsule) = &behavior.post_capsule {
+                while capsule_offset < capsule.len() {
+                    match h3c.send_body(peer, stream, &capsule[capsule_offset..], false) {
+                        Ok(0) => break,
+                        Ok(w) => capsule_offset += w,
+                        Err(_) => break,
+                    }
+                }
+                if capsule_offset == capsule.len() {
+                    capsule_stream = None;
                 }
             }
         }
@@ -1019,6 +1034,30 @@ async fn capsule_protocol_zero_response_is_incompatible() {
     assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
     // The CONNECT did reach the peer — the refusal is response-driven.
     assert!(fixture.capture.lock().unwrap().connect_stream.is_some());
+    fixture.server.abort();
+}
+
+/// A capsule larger than one 256 KiB drain round must not strand the
+/// CONNECT stream: quiche does not re-arm DATA until recv_body reaches
+/// Done, so the driver has to resume the pending stream across passes.
+/// The malformed trailing TLV is the sentinel proving the tail arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_capsule_drain_resumes_across_rounds() {
+    let body_len = 300_000u64;
+    let mut capsule = Vec::new();
+    encode_varint(0x1f, &mut capsule).unwrap();
+    encode_varint(body_len, &mut capsule).unwrap();
+    capsule.resize(capsule.len() + body_len as usize, 0);
+    // Known ROUTE_ADVERTISEMENT type, one-byte body: structurally
+    // impossible and therefore a deterministic terminal sentinel.
+    capsule.extend_from_slice(&[0x03, 0x01, 0x04]);
+    let fixture = start_fixture_with(Behavior {
+        post_capsule: Some(capsule),
+        ..Behavior::default()
+    })
+    .await;
+    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
     fixture.server.abort();
 }
 
