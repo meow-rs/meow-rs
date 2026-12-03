@@ -989,6 +989,19 @@ const RELOAD_PROBE_PORT: u16 = 17895;
 /// `DST-PORT,17895,bench-direct-foo` must not count as the probe rule.
 const RELOAD_PROBE_RULE: &str = "- DST-PORT,17895,bench-direct";
 
+/// Hard correctness gate for the reload workload. Probe errors are fatal
+/// even when the successful probe rate is nonzero: one isolated echo failure
+/// means the datapath dropped traffic, and a pre-probe error means the parity
+/// baseline was not clean.
+fn reload_hard_failure(result: &bench_reload::ReloadResult) -> bool {
+    result.reloads_ok < result.reloads_attempted
+        || result.datapath_verify_failures > 0
+        || result.pre_reload_errors > 0
+        || result.post_reload_errors > 0
+        || (result.pre_reload_conns_per_sec > 0.0
+            && result.post_reload_conns_per_sec < 0.5 * result.pre_reload_conns_per_sec)
+}
+
 /// Standalone config-reload workload (`--only reload`, #558): steady echo
 /// load while `PUT /configs` runs `args.reloads` times, alternating
 /// between `--reload-config` and a generated REJECT-probe variant, then
@@ -1110,17 +1123,63 @@ async fn run_reload_test(args: &Args) -> anyhow::Result<()> {
     }
 
     // Hard failure signals: any rejected reload means the rebuild chain
-    // broke under load — that's a regression, not a measurement.  A
-    // datapath that fails verification (204s whose routing never landed),
-    // a datapath dead after commit, or a post-rate far below the
-    // pre-reload baseline are the same class of failure.
-    if result.reloads_ok < result.reloads_attempted
-        || result.datapath_verify_failures > 0
-        || (result.post_reload_conns_per_sec == 0.0 && result.post_reload_errors > 0)
-        || (result.pre_reload_conns_per_sec > 0.0
-            && result.post_reload_conns_per_sec < 0.5 * result.pre_reload_conns_per_sec)
-    {
+    // broke under load — that's a regression, not a measurement.  Probe
+    // errors are fatal even in isolation: a nonzero post-probe count means
+    // the committed datapath dropped traffic, while a nonzero pre-probe
+    // count means the parity baseline itself was corrupt.  Verification
+    // failures and a post-rate far below that clean baseline are the same
+    // class of failure.
+    if reload_hard_failure(&result) {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bench_reload::ReloadResult;
+
+    fn clean_reload_result() -> ReloadResult {
+        ReloadResult {
+            reloads_attempted: 4,
+            reloads_ok: 4,
+            mean_reload_ms: 10.0,
+            p95_reload_ms: 20.0,
+            load_conns_ok: 100,
+            load_conns_failed: 0,
+            pre_reload_conns_per_sec: 100.0,
+            pre_reload_errors: 0,
+            post_reload_conns_per_sec: 100.0,
+            post_reload_errors: 0,
+            datapath_verify_failures: 0,
+        }
+    }
+
+    #[test]
+    fn isolated_post_probe_error_is_fatal() {
+        let mut result = clean_reload_result();
+        result.post_reload_errors = 1;
+
+        assert!(super::reload_hard_failure(&result));
+    }
+
+    #[test]
+    fn nonzero_pre_probe_error_is_fatal() {
+        let mut result = clean_reload_result();
+        result.pre_reload_errors = 1;
+
+        assert!(super::reload_hard_failure(&result));
+    }
+
+    #[test]
+    fn clean_probe_errors_and_parity_are_not_fatal() {
+        assert!(!super::reload_hard_failure(&clean_reload_result()));
+    }
+
+    #[test]
+    fn serializes_pre_probe_error_count() {
+        let value = serde_json::to_value(clean_reload_result()).expect("reload result serializes");
+
+        assert_eq!(value.get("pre_reload_errors"), Some(&serde_json::json!(0)));
+    }
 }
