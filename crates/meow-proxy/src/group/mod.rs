@@ -336,46 +336,51 @@ tokio::task_local! {
 
 #[derive(Default)]
 struct UdpFrontLeaseState {
-    /// The dialer object the association was requested through. A leaf
-    /// front records no group pick, but it is still part of the actual
-    /// transport path.
-    root: Option<Arc<dyn Proxy>>,
+    /// Convergence state only: the group object's allocation identity maps
+    /// to the member instance this association must keep replaying. The
+    /// chronological dispatch proof is `events`; this map is not a path.
     picks: std::collections::HashMap<usize, Arc<dyn Proxy>>,
-    order: Vec<Arc<dyn Proxy>>,
+    /// Ordered successful-dispatch traversal: every dialer root and every
+    /// first-time group pick, including transparent nested delegation.
+    events: Vec<Arc<dyn Proxy>>,
+    /// Root objects already present in `events`; retries replaying the same
+    /// association must not duplicate their root, while a different nested
+    /// root (a bare inner front included) must remain visible.
+    roots: Vec<Arc<dyn Proxy>>,
+    /// Transparent delegation re-enters `ProxyDialer` in the same task.
+    /// Only the outermost frame wraps the association for hop traffic;
+    /// nested frames contribute path events but must not count the same
+    /// bytes a second time.
+    dial_depth: usize,
 }
 
-/// The actual UDP front path committed inside one association setup:
-/// the root dialer object followed by the ordered group selections the
-/// setup dispatched through. Group-order state is not a substitute for
-/// this — replayed peeks and nested convergence are exactly what the
-/// lease exists to distinguish.
+/// The actual UDP front path committed inside one association setup, in
+/// dispatch order. Group-order state is not a substitute for this —
+/// replayed peeks and nested convergence are exactly what the lease exists
+/// to distinguish.
 #[cfg(feature = "masque")]
 pub(crate) struct UdpFrontLeasePath {
-    root: Option<Arc<dyn Proxy>>,
-    picks: Vec<Arc<dyn Proxy>>,
+    events: Vec<Arc<dyn Proxy>>,
 }
 
 #[cfg(feature = "masque")]
 impl UdpFrontLeasePath {
     pub(crate) fn path(&self) -> Vec<Arc<dyn Proxy>> {
-        let mut path = Vec::with_capacity(self.picks.len() + usize::from(self.root.is_some()));
-        if let Some(root) = &self.root {
-            path.push(Arc::clone(root));
-        }
-        path.extend(self.picks.iter().map(Arc::clone));
-        path
+        self.events.clone()
     }
 }
 
 /// Record the root object a UDP association is being dialed through.
-/// Group selections are committed later by `udp_pick_with_lease`; the
-/// root is what makes a bare leaf (DIRECT included) visible in the path.
+/// Re-entering through transparent `dialer-proxy` records that inner root
+/// too; repeating the same root on a retry does not duplicate it.
 pub(crate) fn note_udp_front_root(root: &Arc<dyn Proxy>) {
     let _ = UDP_FRONT_LEASE.try_with(|lease| {
         let mut lease = lease.borrow_mut();
-        if lease.root.is_none() {
-            lease.root = Some(Arc::clone(root));
+        if lease.roots.iter().any(|old| Arc::ptr_eq(old, root)) {
+            return;
         }
+        lease.roots.push(Arc::clone(root));
+        lease.events.push(Arc::clone(root));
     });
 }
 
@@ -383,12 +388,35 @@ pub(crate) fn note_udp_front_root(root: &Arc<dyn Proxy>) {
 /// if this task is inside one.
 pub(crate) fn leased_udp_front_carrier() -> Option<Arc<dyn Proxy>> {
     UDP_FRONT_LEASE
-        .try_with(|lease| {
-            let lease = lease.borrow();
-            lease.order.last().cloned().or_else(|| lease.root.clone())
-        })
+        .try_with(|lease| lease.borrow().events.last().cloned())
         .ok()
         .flatten()
+}
+
+/// Enter one concrete `ProxyDialer` UDP dispatch. The returned depth is 0
+/// for the outermost association owner; the guard restores the depth even
+/// when the dial future is cancelled.
+pub(crate) fn enter_udp_front_dial() -> (usize, UdpFrontDialDepthGuard) {
+    let depth = UDP_FRONT_LEASE
+        .try_with(|lease| {
+            let mut lease = lease.borrow_mut();
+            let depth = lease.dial_depth;
+            lease.dial_depth = lease.dial_depth.saturating_add(1);
+            depth
+        })
+        .unwrap_or(0);
+    (depth, UdpFrontDialDepthGuard)
+}
+
+pub(crate) struct UdpFrontDialDepthGuard;
+
+impl Drop for UdpFrontDialDepthGuard {
+    fn drop(&mut self) {
+        let _ = UDP_FRONT_LEASE.try_with(|lease| {
+            let mut lease = lease.borrow_mut();
+            lease.dial_depth = lease.dial_depth.saturating_sub(1);
+        });
+    }
 }
 
 /// Run a UDP association inside the caller's lease when one exists, or
@@ -407,7 +435,7 @@ pub(crate) async fn inherit_or_scope_udp_front_lease<T>(f: impl Future<Output = 
 
 pub(crate) fn udp_front_lease_order_len() -> usize {
     UDP_FRONT_LEASE
-        .try_with(|lease| lease.borrow().order.len())
+        .try_with(|lease| lease.borrow().events.len())
         .unwrap_or(0)
 }
 
@@ -417,8 +445,8 @@ pub(crate) fn udp_front_lease_order_len() -> usize {
 pub(crate) fn replace_udp_front_lease_order_from(len: usize, exit: &Arc<dyn Proxy>) {
     let _ = UDP_FRONT_LEASE.try_with(|lease| {
         let mut lease = lease.borrow_mut();
-        lease.order.truncate(len);
-        lease.order.push(Arc::clone(exit));
+        lease.events.truncate(len);
+        lease.events.push(Arc::clone(exit));
     });
 }
 
@@ -433,11 +461,8 @@ pub(crate) async fn with_udp_front_lease<T>(f: impl Future<Output = T>) -> (T, U
             std::cell::RefCell::new(UdpFrontLeaseState::default()),
             async {
                 let output = f.await;
-                let (root, picks) = UDP_FRONT_LEASE.with(|lease| {
-                    let lease = lease.borrow();
-                    (lease.root.clone(), lease.order.clone())
-                });
-                (output, UdpFrontLeasePath { root, picks })
+                let events = UDP_FRONT_LEASE.with(|lease| lease.borrow().events.clone());
+                (output, UdpFrontLeasePath { events })
             },
         )
         .await
@@ -463,7 +488,7 @@ pub(crate) fn udp_pick_with_lease(
     let _ = UDP_FRONT_LEASE.try_with(|lease| {
         let mut lease = lease.borrow_mut();
         lease.picks.insert(key, Arc::clone(&picked));
-        lease.order.push(Arc::clone(&picked));
+        lease.events.push(Arc::clone(&picked));
     });
     Some(picked)
 }

@@ -1454,6 +1454,7 @@ impl TcpDialer for ProxyDialer {
         internal: bool,
     ) -> io::Result<Arc<dyn ProxyPacketConn>> {
         let inner = async move {
+            let (udp_dial_depth, _udp_dial_depth_guard) = crate::group::enter_udp_front_dial();
             // `proxyDialer.ListenPacket` upstream: the datagram endpoint is the
             // front proxy's UDP relay association to `remote`. `ConnType::Inner`
             // like `dial()` — this is infrastructure traffic, not user inbound.
@@ -1525,6 +1526,7 @@ impl TcpDialer for ProxyDialer {
                     )
                 })
                 .and_then(|carrier| self.traffic.as_deref()?.proxy_counters(carrier.name()));
+            let counters = counters.filter(|_| udp_dial_depth == 0);
             Ok(match counters {
                 Some(traffic) => {
                     Arc::new(CountedHopPacketConn::new(conn, traffic)) as Arc<dyn ProxyPacketConn>
@@ -4872,6 +4874,127 @@ mod tests {
             None,
             "the next round-robin member carried nothing"
         );
+    }
+
+    /// A transparent `dialer-proxy` inside the front re-enters a nested
+    /// `ProxyDialer`. The association must still be charged once, to the
+    /// innermost carrier the successful dispatch actually used — never once
+    /// per nesting level and never to the transparent wrapper.
+    #[tokio::test]
+    async fn nested_transparent_udp_front_traffic_is_counted_once_at_the_inner_carrier() {
+        use crate::group::fallback::FallbackGroup;
+        use crate::group::test_support::MockProxy;
+
+        let x: Arc<dyn Proxy> = PipeProxy::new("X", "10.0.0.9:443");
+        let inner_group: Arc<dyn Proxy> = Arc::new(FallbackGroup::new("inner", vec![x]));
+        let transparent: Arc<dyn Proxy> = MockProxy::new("transparent-direct");
+        let registry = ProxyRegistry::default();
+        let wrapper: Arc<dyn Proxy> = Arc::new(crate::DialerProxyAdapter::new(
+            transparent,
+            DialerTarget::new("inner", &registry),
+        ));
+        let outer_group: Arc<dyn Proxy> = Arc::new(FallbackGroup::new("outer", vec![wrapper]));
+        registry.publish(Arc::new(HashMap::from([
+            (SmolStr::from("inner"), inner_group),
+            (SmolStr::from("outer"), outer_group),
+        ])));
+        let traffic = Arc::new(TestTraffic::default());
+        registry.count_traffic_into(counting_into(&traffic));
+        let dialer = NamedProxyDialer::new(DialerTarget::new("outer", &registry));
+        let remote: SocketAddr = "203.0.113.7:29900".parse().unwrap();
+
+        let conn = dialer
+            .dial_udp_conn(UdpTarget::Addr(remote), false)
+            .await
+            .unwrap();
+        conn.write_packet(b"abcd", &remote).await.unwrap();
+
+        assert_eq!(
+            traffic.of("X"),
+            Some((4, 0)),
+            "transparent nesting must not double-count the same association"
+        );
+        assert_eq!(traffic.of("transparent-direct"), None);
+        assert_eq!(traffic.of("inner"), None);
+        assert_eq!(traffic.of("outer"), None);
+    }
+
+    /// The same nested dispatch proves its full ordered path to the lease:
+    /// outer group → transparent wrapper → bare inner root. Omitting the
+    /// inner root would make same-name replacement invisible to MTU keys.
+    #[cfg(feature = "masque")]
+    #[tokio::test]
+    async fn nested_transparent_udp_lease_path_includes_the_bare_inner_root() {
+        use crate::group::fallback::FallbackGroup;
+        use crate::group::test_support::MockProxy;
+
+        let x: Arc<dyn Proxy> = PipeProxy::new("X", "10.0.0.9:443");
+        let transparent: Arc<dyn Proxy> = MockProxy::new("transparent-direct");
+        let registry = ProxyRegistry::default();
+        let wrapper: Arc<dyn Proxy> = Arc::new(crate::DialerProxyAdapter::new(
+            transparent,
+            DialerTarget::new("inner", &registry),
+        ));
+        let outer_group: Arc<dyn Proxy> = Arc::new(FallbackGroup::new("outer", vec![wrapper]));
+        registry.publish(Arc::new(HashMap::from([
+            (SmolStr::from("inner"), Arc::clone(&x)),
+            (SmolStr::from("outer"), outer_group),
+        ])));
+        let dialer = NamedProxyDialer::new(DialerTarget::new("outer", &registry));
+        let remote: SocketAddr = "203.0.113.7:29900".parse().unwrap();
+
+        let ((result,), path) = crate::group::with_udp_front_lease(async {
+            (dialer.dial_udp_conn(UdpTarget::Addr(remote), false).await,)
+        })
+        .await;
+        result.unwrap();
+        let names = path
+            .path()
+            .iter()
+            .map(|proxy| proxy.name().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["outer", "transparent-direct", "X"]);
+    }
+
+    /// Nested group delegation must preserve every real dispatch segment in
+    /// order: outer group → transparent wrapper → inner group → inner member.
+    /// Display names alone cannot prove this because the wrapper borrows the
+    /// transparent inner adapter's name.
+    #[cfg(feature = "masque")]
+    #[tokio::test]
+    async fn nested_transparent_udp_lease_path_preserves_nested_group_order() {
+        use crate::group::fallback::FallbackGroup;
+        use crate::group::test_support::MockProxy;
+
+        let x: Arc<dyn Proxy> = PipeProxy::new("X", "10.0.0.9:443");
+        let inner_group: Arc<dyn Proxy> =
+            Arc::new(FallbackGroup::new("inner", vec![Arc::clone(&x)]));
+        let transparent: Arc<dyn Proxy> = MockProxy::new("transparent-direct");
+        let registry = ProxyRegistry::default();
+        let wrapper: Arc<dyn Proxy> = Arc::new(crate::DialerProxyAdapter::new(
+            transparent,
+            DialerTarget::new("inner", &registry),
+        ));
+        let outer_group: Arc<dyn Proxy> =
+            Arc::new(FallbackGroup::new("outer", vec![Arc::clone(&wrapper)]));
+        registry.publish(Arc::new(HashMap::from([
+            (SmolStr::from("inner"), Arc::clone(&inner_group)),
+            (SmolStr::from("outer"), Arc::clone(&outer_group)),
+        ])));
+        let dialer = NamedProxyDialer::new(DialerTarget::new("outer", &registry));
+        let remote: SocketAddr = "203.0.113.7:29900".parse().unwrap();
+
+        let ((result,), path) = crate::group::with_udp_front_lease(async {
+            (dialer.dial_udp_conn(UdpTarget::Addr(remote), false).await,)
+        })
+        .await;
+        result.unwrap();
+        let path = path.path();
+        assert_eq!(path.len(), 4);
+        assert!(Arc::ptr_eq(&path[0], &outer_group));
+        assert!(Arc::ptr_eq(&path[1], &wrapper));
+        assert!(Arc::ptr_eq(&path[2], &inner_group));
+        assert!(Arc::ptr_eq(&path[3], &x));
     }
 
     /// Inside one pinned UDP-front lease, traffic must follow the member

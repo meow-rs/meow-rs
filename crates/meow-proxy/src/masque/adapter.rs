@@ -1974,6 +1974,29 @@ mod tests {
         assert!(!rebuilt.is_errno_backed());
     }
 
+    /// MTU identity is instance truth, not display-name truth: replacing a
+    /// member with a same-name instance must miss the old path's hint,
+    /// while the same instance keeps its identity stable.
+    #[test]
+    fn mtu_path_instance_identity_distinguishes_same_name_replacement() {
+        let first: Arc<dyn meow_common::Proxy> = crate::group::test_support::MockProxy::new("same");
+        let replacement: Arc<dyn meow_common::Proxy> =
+            crate::group::test_support::MockProxy::new("same");
+        assert_eq!(proxy_instance_id(&first), proxy_instance_id(&first));
+        assert_ne!(proxy_instance_id(&first), proxy_instance_id(&replacement));
+    }
+
+    /// Canonical endpoint evidence folds IPv4-mapped IPv6 literals into the
+    /// IPv4 key before hint lookup or harvest.
+    #[test]
+    fn mtu_endpoint_identity_canonicalizes_ipv4_mapped_literals() {
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:443".parse().unwrap();
+        assert_eq!(
+            meow_common::canonical_socket_addr(mapped),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443)
+        );
+    }
+
     /// §6 shrink memory is path truth for one endpoint over one
     /// transport shape: direct and chained sessions to the same peer do
     /// not share hints, and reset clears the table with the generation.
