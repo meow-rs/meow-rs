@@ -1815,7 +1815,10 @@ impl MasqueDriver {
                 debug!("masque {}: QUIC connection closed", self.wire.name);
                 exit = if self.wire.pin_failure.mismatched() {
                     ExitClass::PinMismatch
-                } else if peer_refused_client_certificate(&self.wire.conn, self.wire.ready_since.is_none()) {
+                } else if peer_refused_client_certificate(
+                    &self.wire.conn,
+                    self.wire.ready_since.is_none(),
+                ) {
                     // A CRYPTO_ERROR certificate alert is the peer's
                     // explicit refusal of the presented client
                     // certificate — deterministic auth class, never the

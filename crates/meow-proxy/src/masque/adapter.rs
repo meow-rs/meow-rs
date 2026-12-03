@@ -430,6 +430,17 @@ impl MasqueAdapter {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn live_session_task_finished(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session
+            .as_ref()
+            .and_then(|handle| handle.task.as_ref())
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+    }
+
     /// `resolve_host_all` with the WG adapter's re-entrancy scoping.
     async fn resolve_all(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
         if let Some(resolver) = &self.resolver {

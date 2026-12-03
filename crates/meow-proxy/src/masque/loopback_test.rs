@@ -208,6 +208,7 @@ async fn serve_echo(
     let mut flood_left = behavior.flood_datagrams;
     let mut capsule_stream = None;
     let mut capsule_offset = 0usize;
+    let mut peer_addr = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     while tokio::time::Instant::now() < deadline {
         let timeout = conn
@@ -223,18 +224,21 @@ async fn serve_echo(
                     captured.source_ports.insert(from);
                     *captured.packets_by_port.entry(from).or_insert(0) += 1;
                 }
-                if conn.is_none() {
-                    let Ok(header) =
-                        quiche::Header::from_slice(&mut incoming[..n], quiche::MAX_CONN_ID_LEN)
-                    else {
-                        continue;
-                    };
+                let header = quiche::Header::from_slice(&mut incoming[..n], quiche::MAX_CONN_ID_LEN).ok();
+                let replacement_initial = matches!(header.as_ref().map(|h| h.ty), Some(quiche::Type::Initial))
+                    && peer_addr != Some(from);
+                if conn.is_none() || replacement_initial {
+                    let Some(header) = header else { continue };
                     if header.ty != quiche::Type::Initial {
                         continue;
                     }
                     conn = Some(
                         quiche::accept(&header.dcid, None, local, from, &mut config).unwrap(),
                     );
+                    peer_addr = Some(from);
+                    h3conn = None;
+                    capsule_stream = None;
+                    capsule_offset = 0;
                 }
                 let peer = conn.as_mut().unwrap();
                 let info = quiche::RecvInfo { from, to: local };
@@ -870,6 +874,202 @@ async fn post_ready_certificate_shaped_close_is_not_auth() {
     fixture.server.abort();
 }
 
+/// End-to-end chained-path shrink memory. The front conn is deliberately
+/// async-only, so the production `PacketConnSocket` bridge — not a
+/// poll-capable shortcut — carries the EMSGSIZE back into the QUIC driver.
+/// After A's path collapses, the same provider instance and literal endpoint
+/// must redial with the inherited inner-MTU clamp: small echo traffic
+/// recovers while a payload between the inherited ceiling and the originally
+/// configured ceiling is rejected before another wire probe.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chained_async_front_reuses_shrink_hint_on_the_same_path() {
+    use meow_common::{
+        DelayHistory, MeowError, Metadata, Network, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
+        ProxyPacketConn,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ScriptedFrontConn {
+        socket: UdpSocket,
+        remote: SocketAddr,
+        reject: Arc<AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl ProxyPacketConn for ScriptedFrontConn {
+        async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+            let n = self.socket.recv(buf).await?;
+            Ok((n, self.remote))
+        }
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> meow_common::Result<usize> {
+            if self.reject.load(Ordering::Relaxed) && buf.len() > 800 && buf.len() != 1200 {
+                return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE).into());
+            }
+            Ok(self.socket.send(buf).await?)
+        }
+        fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+            Ok(self.socket.local_addr()?)
+        }
+        fn close(&self) -> meow_common::Result<()> {
+            Ok(())
+        }
+        fn local_udp_destination(&self, _requested: SocketAddr) -> Option<SocketAddr> {
+            Some(self.remote)
+        }
+    }
+
+    struct ScriptedLeaf {
+        health: ProxyHealth,
+        remote: SocketAddr,
+        reject: Arc<AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl ProxyAdapter for ScriptedLeaf {
+        fn name(&self) -> &str {
+            "A"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Trojan
+        }
+        fn addr(&self) -> &str {
+            "front.invalid:443"
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, _metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+            Err(MeowError::NotSupported("udp-only scripted front".into()))
+        }
+        async fn dial_udp(
+            &self,
+            metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+            if !metadata.host.is_empty() {
+                return Err(MeowError::NotSupported(
+                    "front cannot carry domain UDP targets".into(),
+                ));
+            }
+            let socket =
+                UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+            socket.connect(self.remote).await?;
+            Ok(Box::new(ScriptedFrontConn {
+                socket,
+                remote: self.remote,
+                reject: Arc::clone(&self.reject),
+            }))
+        }
+        fn health(&self) -> &ProxyHealth {
+            &self.health
+        }
+    }
+    impl Proxy for ScriptedLeaf {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            self.health.alive()
+        }
+        fn last_delay(&self) -> u16 {
+            1
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            1
+        }
+        fn delay_history(&self) -> Vec<DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    struct LoopbackResolver;
+    #[async_trait::async_trait]
+    impl meow_common::HostResolver for LoopbackResolver {
+        async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+            Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        }
+        async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        }
+    }
+
+    let fixture = start_fixture().await;
+    let reject = Arc::new(AtomicBool::new(false));
+    let leaf: Arc<dyn Proxy> = Arc::new(ScriptedLeaf {
+        health: ProxyHealth::new(),
+        remote: fixture.endpoint,
+        reject: Arc::clone(&reject),
+    });
+    let group: Arc<dyn Proxy> = Arc::new(crate::SelectorGroup::new("front", vec![leaf]));
+    let registry = crate::dialer::ProxyRegistry::default();
+    registry.publish(Arc::new(std::collections::HashMap::from([(
+        smol_str::SmolStr::from("front"),
+        group,
+    )])));
+    let dialer: Arc<dyn crate::dialer::TcpDialer> = Arc::new(crate::dialer::NamedProxyDialer::new(
+        crate::dialer::DialerTarget::new("front", &registry),
+    ));
+    let mut config = fixture_config(&fixture, "chained-shrink");
+    config.server = "endpoint.example".into();
+    let adapter = super::adapter::MasqueAdapter::new(config)
+        .with_resolver(Arc::new(LoopbackResolver))
+        .with_dialer(dialer);
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    let meta = Metadata {
+        network: Network::Udp,
+        dst_ip: Some(target.ip()),
+        dst_port: target.port(),
+        ..Default::default()
+    };
+
+    let conn = adapter
+        .dial_udp(&meta)
+        .await
+        .expect("first chained session");
+    conn.write_packet(b"pre", &target).await.expect("pre write");
+    let mut buf = [0u8; 64];
+    tokio::time::timeout(Duration::from_secs(4), conn.read_packet(&mut buf))
+        .await
+        .expect("pre echo timeout")
+        .expect("pre echo");
+
+    reject.store(true, Ordering::Relaxed);
+    conn.write_packet(&vec![7u8; 900], &target)
+        .await
+        .expect("the application write is admitted before asynchronous EMSGSIZE feedback");
+    let close_read = tokio::time::timeout(Duration::from_secs(4), conn.read_packet(&mut buf))
+        .await
+        .expect("asynchronous EMSGSIZE feedback must close the live UDP association")
+        .expect_err("the rejected path cannot echo the admitted datagram");
+    assert!(
+        close_read.is_errno_backed() || close_read.to_string().contains("closed"),
+        "the close must surface as transport failure, got {close_read:?}"
+    );
+    drop(conn);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !adapter.live_session_task_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the driver task must exit after its UDP associations observe the close");
+    let conn = adapter
+        .dial_udp(&meta)
+        .await
+        .expect("the same front instance and endpoint must establish with inherited shrink memory");
+    conn.write_packet(&vec![3u8; 500], &target)
+        .await
+        .expect("traffic below the inherited clamp is admitted");
+    tokio::time::timeout(Duration::from_secs(4), conn.read_packet(&mut buf))
+        .await
+        .expect("clamped echo timeout")
+        .expect("traffic recovers through the clamped session");
+    let oversized = conn.write_packet(&vec![9u8; 1100], &target).await;
+    assert!(
+        oversized.is_err(),
+        "a payload between the inherited ceiling and the configured 1280 MTU must be rejected locally"
+    );
+    fixture.server.abort();
+}
+
 // ── adapter-level behavior (spec §4) ────────────────────────────────
 
 use super::adapter::MasqueAdapter;
@@ -1269,7 +1469,10 @@ async fn adapter_udp_close_races_session_reset() {
     for round in 0..6 {
         let fixture = start_fixture().await;
         let _port = fixture.endpoint.port();
-        let adapter = Arc::new(MasqueAdapter::new(fixture_config(&fixture, "close-reset-race")));
+        let adapter = Arc::new(MasqueAdapter::new(fixture_config(
+            &fixture,
+            "close-reset-race",
+        )));
         let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
         let meta = Metadata {
             network: Network::Udp,
@@ -2156,13 +2359,14 @@ async fn status_503_backoff_and_501_terminal_are_cached() {
                 after_window > attempts,
                 "503's backoff expiry must permit a fresh connection attempt"
             );
-            // The loopback mock terminates exactly one QUIC association,
-            // so this fresh attempt cannot complete a handshake. What
-            // matters here is that backoff expiry redialed and returned
-            // network-class rather than replaying a terminal cache.
+            // The fixture accepts the replacement Initial on a fresh
+            // source port, so the post-backoff attempt reaches HTTP again.
+            // A fresh typed 503 (with an increased wire-attempt count) is
+            // distinct from replaying the expired cache entry inside the
+            // backoff window.
             assert!(
-                matches!(third, meow_common::MeowError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
-                "503's fresh post-backoff attempt must be network-class, got {third:?}"
+                matches!(third, meow_common::MeowError::HttpConnectFailed(503)),
+                "503's fresh post-backoff attempt must reach HTTP again, got {third:?}"
             );
         } else {
             assert!(
@@ -2263,12 +2467,12 @@ async fn concurrent_same_generation_dials_share_typed_round_result() {
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let mut config = fixture_config(&fixture, "shared-round");
     config.server = "endpoint.example".into();
-    let adapter = std::sync::Arc::new(
-        MasqueAdapter::new(config).with_resolver(std::sync::Arc::new(GatedEndpointResolver {
+    let adapter = std::sync::Arc::new(MasqueAdapter::new(config).with_resolver(
+        std::sync::Arc::new(GatedEndpointResolver {
             release: std::sync::Arc::clone(&release),
             ip: fixture.endpoint.ip(),
-        })),
-    );
+        }),
+    ));
     let meta = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
     let a = {
         let adapter = std::sync::Arc::clone(&adapter);
