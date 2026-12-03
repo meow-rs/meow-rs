@@ -8337,7 +8337,7 @@ pub fn listener_proxy_target_shape_err(raw: &raw::RawConfig) -> Option<String> {
 /// the strictest kernel enforces — Linux rejects (`EINVAL`)
 /// `TCP_KEEPIDLE`/`TCP_KEEPINTVL` above 32767 s and `TCP_KEEPCNT` above
 /// 127 — because a `setsockopt` that EINVALs is only logged at debug by
-/// `keepalive::apply`, silently running with OS-default timing instead
+/// `tcp_posture::apply`, silently running with OS-default timing instead
 /// of the configured posture. `tcp-keepalive: false` turns the whole
 /// feature off — a parameter key still set then is dead config (loud,
 /// never fatal), though an *invalid* value still errors even when
