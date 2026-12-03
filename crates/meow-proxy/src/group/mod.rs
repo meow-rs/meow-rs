@@ -345,6 +345,7 @@ struct UdpFrontLeaseState {
 /// committed inside it; the last selection is the terminal carrier when
 /// the chain is group-nested. A fresh call is a fresh lease, so provider
 /// replacement and round-robin movement remain available to later rounds.
+#[cfg(feature = "masque")]
 pub(crate) async fn with_udp_front_lease<T>(
     f: impl Future<Output = T>,
 ) -> (T, Vec<Arc<dyn Proxy>>) {
