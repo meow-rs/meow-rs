@@ -1236,7 +1236,19 @@ impl ProxyAdapter for MasqueAdapter {
                 mpsc::error::TrySendError::Closed(_) => Self::dead_session(),
             })?;
         match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
-            Ok(Ok(conn)) => conn,
+            Ok(Ok(conn)) => {
+                // A reply admitted just before reset may win the race
+                // against the actor's own cancellation edge. The conn
+                // belongs to the retired generation either way — never
+                // hand it to the caller as a success.
+                if *self.session_gen.borrow() != handle.gen {
+                    return Err(MeowError::Proxy(format!(
+                        "masque {}: sessions reset during dial",
+                        self.config.name
+                    )));
+                }
+                conn
+            }
             Ok(Err(_)) => Err(Self::dead_session()),
             Err(_) => Err(MeowError::Proxy(format!(
                 "masque {}: dial timed out after {DIAL_TIMEOUT:?}",
@@ -1284,7 +1296,15 @@ impl ProxyAdapter for MasqueAdapter {
                 mpsc::error::TrySendError::Closed(_) => Self::dead_session(),
             })?;
         match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
-            Ok(Ok(conn)) => conn,
+            Ok(Ok(conn)) => {
+                if *self.session_gen.borrow() != handle.gen {
+                    return Err(MeowError::Proxy(format!(
+                        "masque {}: sessions reset during dial",
+                        self.config.name
+                    )));
+                }
+                conn
+            }
             Ok(Err(_)) => Err(Self::dead_session()),
             Err(_) => Err(MeowError::Proxy(format!(
                 "masque {}: udp bind timed out after {DIAL_TIMEOUT:?}",
