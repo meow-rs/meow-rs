@@ -1974,7 +1974,10 @@ mod tests {
         let resolver = Arc::new(CountingPendingResolver {
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
-        let adapter = Arc::new(MasqueAdapter::new(config).with_resolver(resolver.clone()));
+        let adapter = Arc::new(
+            MasqueAdapter::new(config)
+                .with_resolver(Arc::clone(&resolver) as Arc<dyn HostResolver>),
+        );
         let meta = Metadata {
             network: Network::Tcp,
             host: "203.0.113.10".into(),
@@ -2030,7 +2033,10 @@ mod tests {
         let resolver = Arc::new(CountingPendingResolver {
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
-        let adapter = Arc::new(MasqueAdapter::new(config).with_resolver(resolver.clone()));
+        let adapter = Arc::new(
+            MasqueAdapter::new(config)
+                .with_resolver(Arc::clone(&resolver) as Arc<dyn HostResolver>),
+        );
         let meta = Metadata {
             network: Network::Tcp,
             host: "203.0.113.10".into(),
@@ -2061,9 +2067,8 @@ mod tests {
             .await
             .expect("owner cancellation must release the joined waiter")
             .expect("joiner task joins");
-        let err = match err {
-            Ok(_) => panic!("a cancelled round cannot establish"),
-            Err(err) => err,
+        let Err(err) = err else {
+            panic!("a cancelled round cannot establish")
         };
         assert!(
             err.to_string().contains("cancelled"),
@@ -2190,7 +2195,10 @@ mod tests {
         let b = leaf("B");
         let group: Arc<dyn meow_common::Proxy> = Arc::new(crate::LoadBalanceGroup::new(
             "front",
-            vec![a.clone(), b.clone()],
+            vec![
+                Arc::clone(&a) as Arc<dyn meow_common::Proxy>,
+                Arc::clone(&b) as Arc<dyn meow_common::Proxy>,
+            ],
             crate::LbStrategy::RoundRobin,
         ));
         let registry = crate::dialer::ProxyRegistry::default();
@@ -2242,15 +2250,16 @@ mod tests {
         // while the next fresh lease sees the replacement.
         let old_a = leaf("A");
         let new_a = leaf("A");
-        let slot: meow_common::ProviderSlot = Arc::new(parking_lot::RwLock::new(vec![
-            old_a.clone() as Arc<dyn meow_common::Proxy>,
-        ]));
+        let slot: meow_common::ProviderSlot =
+            Arc::new(parking_lot::RwLock::new(vec![
+                Arc::clone(&old_a) as Arc<dyn meow_common::Proxy>
+            ]));
         let provider_group: Arc<dyn meow_common::Proxy> =
             Arc::new(crate::LoadBalanceGroup::new_with_providers(
                 "provider-front",
                 vec![],
                 crate::LbStrategy::RoundRobin,
-                vec![slot.clone()],
+                vec![Arc::clone(&slot)],
             ));
         registry.publish(Arc::new(std::collections::HashMap::from([(
             smol_str::SmolStr::from("provider-front"),
@@ -2266,7 +2275,8 @@ mod tests {
                 Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
             }
             async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
-                *self.slot.write() = vec![self.replacement.clone() as Arc<dyn meow_common::Proxy>];
+                *self.slot.write() =
+                    vec![Arc::clone(&self.replacement) as Arc<dyn meow_common::Proxy>];
                 Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
             }
         }
@@ -2277,8 +2287,8 @@ mod tests {
         provider_config.server = "endpoint.example".into();
         let provider_adapter =
             MasqueAdapter::new(provider_config).with_resolver(Arc::new(ReplacingResolver {
-                slot: slot.clone(),
-                replacement: new_a.clone(),
+                slot: Arc::clone(&slot),
+                replacement: Arc::clone(&new_a),
             }));
         let _ = provider_adapter
             .bind_via_dialer(&provider_dialer)
@@ -2306,7 +2316,10 @@ mod tests {
         let relay_b = leaf("RB");
         let relay_lb: Arc<dyn meow_common::Proxy> = Arc::new(crate::LoadBalanceGroup::new(
             "relay-lb",
-            vec![relay_a.clone(), relay_b.clone()],
+            vec![
+                Arc::clone(&relay_a) as Arc<dyn meow_common::Proxy>,
+                Arc::clone(&relay_b) as Arc<dyn meow_common::Proxy>,
+            ],
             crate::LbStrategy::RoundRobin,
         ));
         let direct: Arc<dyn meow_common::Proxy> = leaf("DIRECT");

@@ -2065,7 +2065,7 @@ async fn async_bridge_probe_rejection_uses_exact_rejected_length() {
         rejections: Arc::clone(&rejections),
     });
     assert!(
-        conn.clone().poll_packet_conn().is_none(),
+        Arc::clone(&conn).poll_packet_conn().is_none(),
         "this regression must exercise the async pump lane"
     );
     let bridge = crate::dialer::PacketConnSocket::new_source_filtered(
