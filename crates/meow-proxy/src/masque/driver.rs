@@ -1584,7 +1584,8 @@ impl MasqueDriver {
             sockets: self.stack.udp.len(),
             port_in_use: self.stack.used_ports.contains(&port),
             write_queue_len: state.map(|state| state.write_rx.len()),
-            close_bit: state.and_then(|state| state.closed.as_ref().map(|bit| bit.load(Ordering::Relaxed))),
+            close_bit: state
+                .and_then(|state| state.closed.as_ref().map(|bit| bit.load(Ordering::Relaxed))),
         });
     }
 
@@ -1835,12 +1836,13 @@ impl MasqueDriver {
                     if hint > 0 {
                         self.verdict.record_shrink_hint(hint);
                     }
-                    self.verdict.record_io_error(std::io::Error::from_raw_os_error(
-                        #[cfg(unix)]
-                        libc::EMSGSIZE,
-                        #[cfg(not(unix))]
-                        10040,
-                    ));
+                    self.verdict
+                        .record_io_error(std::io::Error::from_raw_os_error(
+                            #[cfg(unix)]
+                            libc::EMSGSIZE,
+                            #[cfg(not(unix))]
+                            10040,
+                        ));
                     exit = ExitClass::Network;
                     break 'outer;
                 }

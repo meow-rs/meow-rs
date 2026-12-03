@@ -743,7 +743,11 @@ impl OutboundStack {
             // releases capacity: a writer parked on the full channel must
             // fail instead of slipping one last datagram into a socket
             // this same pass is about to reap.
-            if st.closed.as_ref().is_some_and(|bit| bit.load(Ordering::Relaxed)) {
+            if st
+                .closed
+                .as_ref()
+                .is_some_and(|bit| bit.load(Ordering::Relaxed))
+            {
                 st.write_rx.close();
                 conn_gone = true;
             }
@@ -900,7 +904,10 @@ impl OutboundStack {
             // queue free slots. Reaping is immediate (queued datagrams
             // drop), the same shape conn-drop always had.
             conn_gone |= st.write_rx.is_closed();
-            conn_gone |= st.closed.as_ref().is_some_and(|bit| bit.load(Ordering::Relaxed));
+            conn_gone |= st
+                .closed
+                .as_ref()
+                .is_some_and(|bit| bit.load(Ordering::Relaxed));
             if conn_gone {
                 dead_udp.push(handle);
             }

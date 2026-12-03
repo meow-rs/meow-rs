@@ -567,8 +567,7 @@ impl MasqueAdapter {
             match dialer.dial_udp_conn(target.clone(), false).await {
                 Ok(conn) => {
                     let peer = target.write_dst();
-                    let socket =
-                        PacketConnSocket::new_source_filtered(conn, peer, target.clone());
+                    let socket = PacketConnSocket::new_source_filtered(conn, peer, target.clone());
                     return Ok((
                         MasqueSocket::Io {
                             io: Box::new(socket),
@@ -585,22 +584,18 @@ impl MasqueAdapter {
         // refused `Name` or when the family constraint requires a
         // verifiable literal. Resolution stays in this dial's task
         // scope — never inside the session lock.
-        let literals: Vec<SocketAddr> = if let Some(ip) =
-            meow_common::metadata_ip_literal(&self.config.server)
-        {
-            vec![SocketAddr::new(ip, self.config.port)]
-        } else {
-            self.resolve_checked(&self.config.server, self.config.port)
-                .await?
-        };
+        let literals: Vec<SocketAddr> =
+            if let Some(ip) = meow_common::metadata_ip_literal(&self.config.server) {
+                vec![SocketAddr::new(ip, self.config.port)]
+            } else {
+                self.resolve_checked(&self.config.server, self.config.port)
+                    .await?
+            };
         for addr in literals {
             match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
                 Ok(conn) => {
-                    let socket = PacketConnSocket::new_source_filtered(
-                        conn,
-                        addr,
-                        UdpTarget::Addr(addr),
-                    );
+                    let socket =
+                        PacketConnSocket::new_source_filtered(conn, addr, UdpTarget::Addr(addr));
                     return Ok((
                         MasqueSocket::Io {
                             io: Box::new(socket),
