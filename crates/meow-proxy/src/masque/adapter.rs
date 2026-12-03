@@ -16,7 +16,7 @@ use meow_common::{
     AdapterType, HostResolver, MeowError, Metadata, Network, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
 
@@ -86,6 +86,109 @@ enum AttemptOutcome {
     Reset,
 }
 
+/// The outwardly visible error of one establishment round, separated
+/// from the cache policy that carries it. io payloads keep the
+/// classification facts dead-marking reads — raw errno where one was
+/// live, the explicit local-resource mark, and the io kind otherwise.
+#[derive(Clone)]
+enum FailureKind {
+    /// Pin mismatch or HTTP 401/403/407 — `ProxyAuthFailed`.
+    Auth,
+    /// Final non-2xx CONNECT status — `HttpConnectFailed`.
+    HttpStatus(u16),
+    Io {
+        errno: Option<i32>,
+        kind: std::io::ErrorKind,
+        local_limit: bool,
+        message: String,
+    },
+    Unsupported(String),
+    Dns(String),
+    Proxy(String),
+}
+
+impl FailureKind {
+    fn rebuild(&self) -> MeowError {
+        match self {
+            Self::Auth => MeowError::ProxyAuthFailed,
+            Self::HttpStatus(status) => MeowError::HttpConnectFailed(*status),
+            Self::Io {
+                errno,
+                kind,
+                local_limit,
+                message,
+            } => {
+                if let Some(errno) = errno {
+                    return MeowError::Io(std::io::Error::from_raw_os_error(*errno));
+                }
+                if *local_limit {
+                    return MeowError::Io(meow_common::local_resource_limit(
+                        "local resource exhausted",
+                    ));
+                }
+                MeowError::Io(std::io::Error::new(*kind, message.clone()))
+            }
+            Self::Unsupported(message) => MeowError::NotSupported(message.clone()),
+            Self::Dns(message) => MeowError::Dns(message.clone()),
+            Self::Proxy(message) => MeowError::Proxy(message.clone()),
+        }
+    }
+
+    fn capture(err: &MeowError) -> Self {
+        match err {
+            MeowError::ProxyAuthFailed => Self::Auth,
+            MeowError::HttpConnectFailed(status) => Self::HttpStatus(*status),
+            MeowError::NotSupported(message) => Self::Unsupported(message.clone()),
+            MeowError::Dns(message) => Self::Dns(message.clone()),
+            MeowError::Io(e) => Self::Io {
+                errno: e.raw_os_error(),
+                kind: e.kind(),
+                local_limit: err.is_local_resource_error(),
+                message: e.to_string(),
+            },
+            other => Self::Proxy(other.to_string()),
+        }
+    }
+
+    fn capture_io(e: &std::io::Error) -> Self {
+        Self::Io {
+            errno: e.raw_os_error(),
+            kind: e.kind(),
+            local_limit: false,
+            message: e.to_string(),
+        }
+    }
+
+    fn timed_out(message: String) -> Self {
+        Self::Io {
+            errno: None,
+            kind: std::io::ErrorKind::TimedOut,
+            local_limit: false,
+            message,
+        }
+    }
+
+    /// Classification precedence for the final whole-round result: a
+    /// concrete HTTP status is the server's own verdict, a live errno is
+    /// the local socket truth, and both outrank context-only failures.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::HttpStatus(_) => 4,
+            Self::Auth => 3,
+            Self::Io { errno: Some(_), .. } => 2,
+            Self::Io { kind, .. } if *kind == std::io::ErrorKind::OutOfMemory => 2,
+            _ => 1,
+        }
+    }
+
+    fn prefer(prev: Option<Self>, next: Self) -> Self {
+        match prev {
+            Some(prev) if prev.rank() > next.rank() => prev,
+            _ => next,
+        }
+    }
+}
+
 /// The typed failure cache (spec §4): one per generation. `until` is
 /// the backoff window for network-class establishment failures;
 /// `None` marks a deterministic rejection — pin mismatch, auth-class
@@ -94,7 +197,35 @@ enum AttemptOutcome {
 struct CachedFailure {
     gen: u64,
     until: Option<StdInstant>,
-    message: String,
+    kind: FailureKind,
+}
+
+/// One bounded preparation step's outcome: the future's value, reset
+/// advancing the generation, or the session's one absolute deadline
+/// expiring while the step was still parked.
+enum PrepStep<T> {
+    Done(T),
+    Reset,
+    TimedOut,
+}
+
+/// Race one preparation wait against generation cancellation and the
+/// session-wide deadline. This is the reset reach spec §4 requires:
+/// DNS, association and bind waits end on the same transition instead
+/// of depending on their own incidental timeouts.
+async fn bounded_preparation<T>(
+    gen_rx: &mut watch::Receiver<u64>,
+    deadline: tokio::time::Instant,
+    fut: impl std::future::Future<Output = T>,
+) -> PrepStep<T> {
+    tokio::select! {
+        biased;
+        _ = gen_rx.changed() => PrepStep::Reset,
+        out = tokio::time::timeout_at(deadline, fut) => match out {
+            Ok(v) => PrepStep::Done(v),
+            Err(_) => PrepStep::TimedOut,
+        },
+    }
 }
 
 /// The Cloudflare WARP MASQUE outbound. Constructed per proxy entry by
@@ -116,9 +247,9 @@ pub struct MasqueAdapter {
     /// must open exactly one QUIC connection — the WG adapter's
     /// spawn-lock discipline, same rate-limit reasoning.
     spawn_lock: tokio::sync::Mutex<()>,
-    /// Bumped by `reset_sessions`; a spawn that began before the bump
-    /// discards its handle rather than resurrecting a killed session.
-    session_gen: std::sync::atomic::AtomicU64,
+    /// Advanced by `reset_sessions`; every preparation wait and every
+    /// driver spawned for the generation observes the same watch edge.
+    session_gen: watch::Sender<u64>,
     /// The per-generation typed failure cache.
     failure: Mutex<Option<CachedFailure>>,
     /// §6 shrink memory: the inner-payload ceiling a collapsing path
@@ -153,7 +284,7 @@ impl MasqueAdapter {
             dialer: None,
             session: Mutex::new(None),
             spawn_lock: tokio::sync::Mutex::new(()),
-            session_gen: std::sync::atomic::AtomicU64::new(0),
+            session_gen: watch::channel(0).0,
             failure: Mutex::new(None),
             mtu_hint: Mutex::new(None),
             health: ProxyHealth::new(),
@@ -353,17 +484,74 @@ impl MasqueAdapter {
         ))
     }
 
-    /// Record a dead session's verdict into the per-generation failure
-    /// cache — nothing at all for a proven-then-lost session (the path
-    /// demonstrably worked; the next dial redials immediately), the
-    /// backoff window for establishment-time network failure, terminal
-    /// for deterministic rejections. A stale generation records
+    /// The typed establishment failure a terminal driver verdict
+    /// carries, plus whether it is network-class. `false` in the second
+    /// position means deterministic-terminal cache treatment; HTTP
+    /// detail survives either way so the outward error keeps its status.
+    fn typed_verdict_failure(
+        &self,
+        class: ExitClass,
+        verdict: &ExitVerdict,
+    ) -> Option<(FailureKind, bool)> {
+        let status = verdict.http_status();
+        match class {
+            ExitClass::Network => Some((
+                status.map_or_else(
+                    || {
+                        FailureKind::timed_out(format!(
+                            "masque {}: session establishment timed out or the path failed",
+                            self.config.name
+                        ))
+                    },
+                    FailureKind::HttpStatus,
+                ),
+                true,
+            )),
+            ExitClass::PinMismatch | ExitClass::Auth => Some((FailureKind::Auth, false)),
+            ExitClass::Incompatible => Some((
+                status.map_or_else(
+                    || {
+                        FailureKind::Proxy(format!(
+                            "masque {}: server rejected the session deterministically",
+                            self.config.name
+                        ))
+                    },
+                    FailureKind::HttpStatus,
+                ),
+                false,
+            )),
+            ExitClass::Running | ExitClass::Shutdown => None,
+        }
+    }
+
+    /// Write this generation's single whole-round failure record. The
+    /// cache gate itself is the single-flight sharing mechanism: every
+    /// waiter that queued behind the round re-reads this same typed
+    /// result instead of observing a per-candidate partial failure.
+    fn cache_round_failure(&self, gen: u64, kind: FailureKind, network_class: bool) {
+        if *self.session_gen.borrow() != gen {
+            return;
+        }
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedFailure {
+            gen,
+            until: network_class.then(|| StdInstant::now() + RETRY_BACKOFF),
+            kind,
+        });
+    }
+
+    /// Record a dead published session's verdict into the per-generation
+    /// failure cache — nothing at all for a proven-then-lost session,
+    /// the backoff window for establishment-time network failure,
+    /// terminal for deterministic rejections. A stale generation records
     /// nothing: its verdict must never overwrite the successor's state.
     fn note_dead_session(&self, handle: &SessionHandle) {
         // §6 shrink memory is harvested before the generation check —
         // it is path truth about this endpoint/transport, not failure
-        // policy, so reset and turnover must not erase it. The clamp
-        // only ever tightens: a smaller later observation wins.
+        // policy. Keying/reset semantics for it are P1-6 and remain
+        // deliberately unchanged here.
         if let Some(hint) = handle.verdict.shrink_hint() {
             let mut guard = self
                 .mtu_hint
@@ -373,72 +561,20 @@ impl MasqueAdapter {
                 *guard = Some(hint);
             }
         }
-        let gen = self.session_gen.load(std::sync::atomic::Ordering::Relaxed);
-        if handle.gen != gen {
+        let gen = *self.session_gen.borrow();
+        if handle.gen != gen || handle.verdict.was_ready() {
             return;
         }
-        let class = handle.verdict.class();
-        let was_ready = handle.verdict.was_ready();
-        // Ready-then-lost sessions record nothing (the path provably
-        // worked — redial immediately); clean exits record nothing.
-        let record = match (class, was_ready) {
-            (ExitClass::Network, false) => Some(CachedFailure {
-                gen,
-                until: Some(StdInstant::now() + RETRY_BACKOFF),
-                message: format!(
-                    "masque {}: session establishment failed (network)",
-                    self.config.name
-                ),
-            }),
-            (ExitClass::PinMismatch, false) => Some(CachedFailure {
-                gen,
-                until: None,
-                message: format!(
-                    "masque {}: server leaf pin mismatch — refusing redial until reset",
-                    self.config.name
-                ),
-            }),
-            (ExitClass::Incompatible, false) => Some(CachedFailure {
-                gen,
-                until: None,
-                message: format!(
-                    "masque {}: server rejected the session deterministically",
-                    self.config.name
-                ),
-            }),
-            _ => None,
-        };
-        if let Some(record) = record {
-            *self
-                .failure
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record);
+        if let Some((kind, network_class)) =
+            self.typed_verdict_failure(handle.verdict.class(), &handle.verdict)
+        {
+            self.cache_round_failure(gen, kind, network_class);
         }
-    }
-
-    /// Backoff-cache a pre-spawn network failure for this generation —
-    /// endpoint resolution, front association and socket bind errors
-    /// share the driver's network-class window.
-    fn cache_network_failure(&self, gen: u64) {
-        if self.session_gen.load(std::sync::atomic::Ordering::Relaxed) != gen {
-            return;
-        }
-        *self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedFailure {
-            gen,
-            until: Some(StdInstant::now() + RETRY_BACKOFF),
-            message: format!(
-                "masque {}: endpoint setup failed (network)",
-                self.config.name
-            ),
-        });
     }
 
     /// The cached failure for this generation, if it still applies.
     fn cached_failure(&self) -> Option<MeowError> {
-        let gen = self.session_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let gen = *self.session_gen.borrow();
         let guard = self
             .failure
             .lock()
@@ -448,11 +584,9 @@ impl MasqueAdapter {
             return None;
         }
         match cached.until {
-            Some(until) if StdInstant::now() < until => {
-                Some(MeowError::Proxy(cached.message.clone()))
-            }
+            Some(until) if StdInstant::now() < until => Some(cached.kind.rebuild()),
             Some(_) => None,
-            None => Some(MeowError::Proxy(cached.message.clone())),
+            None => Some(cached.kind.rebuild()),
         }
     }
 
@@ -473,7 +607,7 @@ impl MasqueAdapter {
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.session_gen.load(std::sync::atomic::Ordering::Relaxed) != gen {
+        if *self.session_gen.borrow() != gen {
             return Err(MeowError::Proxy(format!(
                 "masque {}: sessions reset during startup",
                 self.config.name
@@ -490,13 +624,15 @@ impl MasqueAdapter {
     /// terminal verdict, the attempt budget expiring, or reset moving
     /// the generation underneath it — the reset arm is what releases
     /// old waiters without depending on command-queue slots (spec §4).
-    /// Returns `(verdict-class, timed-out)`; the caller classifies.
     async fn await_attempt(
         &self,
         verdict: &ExitVerdict,
+        gen_rx: &mut watch::Receiver<u64>,
         gen: u64,
         attempt_deadline: StdInstant,
     ) -> AttemptOutcome {
+        let deadline = tokio::time::Instant::now()
+            + attempt_deadline.saturating_duration_since(StdInstant::now());
         loop {
             if verdict.is_ready() {
                 return AttemptOutcome::Ready;
@@ -505,13 +641,18 @@ impl MasqueAdapter {
             if class != ExitClass::Running {
                 return AttemptOutcome::Terminal(class);
             }
-            if self.session_gen.load(std::sync::atomic::Ordering::Relaxed) != gen {
+            if *gen_rx.borrow() != gen {
                 return AttemptOutcome::Reset;
             }
             if StdInstant::now() >= attempt_deadline {
                 return AttemptOutcome::TimedOut;
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            tokio::select! {
+                biased;
+                _ = gen_rx.changed() => return AttemptOutcome::Reset,
+                _ = tokio::time::sleep_until(deadline) => return AttemptOutcome::TimedOut,
+                _ = verdict.state_changed() => {}
+            }
         }
     }
 
@@ -541,75 +682,137 @@ impl MasqueAdapter {
         if let Some(err) = self.cached_failure() {
             return Err(err);
         }
-        let entry_gen = self.session_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let mut gen_rx = self.session_gen.subscribe();
+        let entry_gen = *gen_rx.borrow();
+        let reset_error = || {
+            MeowError::Proxy(format!(
+                "masque {}: sessions reset during startup",
+                self.config.name
+            ))
+        };
+        let timeout_kind = |stage: &str| {
+            FailureKind::timed_out(format!(
+                "masque {}: session establishment deadline expired while {stage}",
+                self.config.name
+            ))
+        };
 
         // ── Preparation, entirely outside the spawn lock ──
         // One absolute deadline begins at Preparing and covers
-        // resolution, association and establishment alike.
+        // resolution, association, binding and establishment alike;
+        // every wait also observes the generation watch, so reset
+        // terminates this dial even while it is parked. Lock admission
+        // is the deliberate exception documented below: it shares the
+        // in-flight round's outcome rather than inventing a second clock.
         let preparing = StdInstant::now();
         let deadline = preparing + self.config.handshake_timeout;
+        let tokio_deadline = tokio::time::Instant::now() + self.config.handshake_timeout;
 
         enum Prepared {
             Direct(Vec<(MasqueSocket, SocketAddr)>),
             Chained(MasqueSocket, SocketAddr),
         }
         let prepared: Prepared = if let Some(dialer) = &self.dialer {
-            match self.bind_via_dialer(dialer).await {
-                Ok((socket, peer)) => Prepared::Chained(socket, peer),
-                Err(e) => {
-                    self.cache_network_failure(entry_gen);
-                    return Err(e);
+            match bounded_preparation(&mut gen_rx, tokio_deadline, self.bind_via_dialer(dialer))
+                .await
+            {
+                PrepStep::Done(Ok((socket, peer))) => Prepared::Chained(socket, peer),
+                PrepStep::Done(Err(e)) => {
+                    let kind = FailureKind::capture(&e);
+                    self.cache_round_failure(entry_gen, kind.clone(), true);
+                    return Err(kind.rebuild());
+                }
+                PrepStep::Reset => return Err(reset_error()),
+                PrepStep::TimedOut => {
+                    let kind = timeout_kind("waiting for the front association");
+                    self.cache_round_failure(entry_gen, kind.clone(), true);
+                    return Err(kind.rebuild());
                 }
             }
         } else {
-            let endpoints = match self
-                .resolve_checked(&self.config.server, self.config.port)
-                .await
+            let endpoints = match bounded_preparation(
+                &mut gen_rx,
+                tokio_deadline,
+                self.resolve_checked(&self.config.server, self.config.port),
+            )
+            .await
             {
-                Ok(v) => v,
-                Err(e) => {
-                    self.cache_network_failure(entry_gen);
-                    return Err(e);
+                PrepStep::Done(Ok(v)) => v,
+                PrepStep::Done(Err(e)) => {
+                    let kind = FailureKind::capture(&e);
+                    self.cache_round_failure(entry_gen, kind.clone(), true);
+                    return Err(kind.rebuild());
+                }
+                PrepStep::Reset => return Err(reset_error()),
+                PrepStep::TimedOut => {
+                    let kind = timeout_kind("resolving the endpoint");
+                    self.cache_round_failure(entry_gen, kind.clone(), true);
+                    return Err(kind.rebuild());
                 }
             };
             // At most the first two candidates enter the fallback
             // contract; each is bound up front so the critical section
             // never performs reentrant I/O. A bind failure is local to
-            // its candidate — the next still gets its chance.
+            // its candidate, but its errno/kind is preserved for the
+            // final whole-round result instead of being dropped.
             let mut candidates = Vec::new();
+            let mut bind_failure: Option<FailureKind> = None;
             for addr in endpoints.into_iter().take(2) {
                 if StdInstant::now() >= deadline {
                     break;
                 }
-                match self.bind_endpoint(addr).await {
-                    Ok(socket) => {
-                        candidates.push((socket, meow_common::canonical_socket_addr(addr)))
+                match bounded_preparation(&mut gen_rx, tokio_deadline, self.bind_endpoint(addr))
+                    .await
+                {
+                    PrepStep::Done(Ok(socket)) => {
+                        candidates.push((socket, meow_common::canonical_socket_addr(addr)));
                     }
-                    Err(_) => continue,
+                    PrepStep::Done(Err(e)) => {
+                        bind_failure = Some(FailureKind::prefer(
+                            bind_failure,
+                            FailureKind::capture_io(&e),
+                        ));
+                    }
+                    PrepStep::Reset => return Err(reset_error()),
+                    PrepStep::TimedOut => {
+                        bind_failure = Some(FailureKind::prefer(
+                            bind_failure,
+                            timeout_kind("binding the endpoint socket"),
+                        ));
+                        break;
+                    }
                 }
             }
             if candidates.is_empty() {
-                self.cache_network_failure(entry_gen);
-                return Err(MeowError::Io(std::io::Error::other(format!(
-                    "masque {}: no bindable endpoint address",
-                    self.config.name
-                ))));
+                let kind = bind_failure.unwrap_or_else(|| FailureKind::Io {
+                    errno: None,
+                    kind: std::io::ErrorKind::Other,
+                    local_limit: false,
+                    message: format!("masque {}: no bindable endpoint address", self.config.name),
+                });
+                self.cache_round_failure(entry_gen, kind.clone(), true);
+                return Err(kind.rebuild());
             }
             Prepared::Direct(candidates)
         };
 
-        let _spawn_guard = self.spawn_lock.lock().await;
-        // A reset that landed while this dial queued on the lock
-        // terminates it — waiting dials of the old generation never
-        // establish into the new one.
-        if self.session_gen.load(std::sync::atomic::Ordering::Relaxed) != entry_gen {
-            return Err(MeowError::Proxy(format!(
-                "masque {}: sessions reset during startup",
-                self.config.name
-            )));
+        // Lock admission deliberately has no per-dial deadline: the
+        // in-flight round itself is bounded by the deadline of the dial
+        // that owns it, and a queued waiter must observe that round's
+        // final session/cache result rather than substitute its own
+        // timeout. Reset remains an independent cancellation edge.
+        let _spawn_guard = tokio::select! {
+            biased;
+            _ = gen_rx.changed() => return Err(reset_error()),
+            guard = self.spawn_lock.lock() => guard,
+        };
+        if *gen_rx.borrow() != entry_gen {
+            return Err(reset_error());
         }
         // Re-check inside the critical section: the winner's session or
-        // a fresh failure record may have landed while we prepared.
+        // the round's final failure record may have landed while this
+        // dial prepared or queued. This is what makes same-generation
+        // waiters share the whole round's typed result.
         let stale = {
             let mut guard = self
                 .session
@@ -637,9 +840,17 @@ impl MasqueAdapter {
             Prepared::Direct(v) => v,
         };
         let two = candidates.len() > 1;
+        let mut round_failure: Option<FailureKind> = None;
         for (idx, (socket, peer)) in candidates.into_iter().enumerate() {
+            if *gen_rx.borrow() != gen {
+                return Err(reset_error());
+            }
             let remaining = deadline.saturating_duration_since(StdInstant::now());
             if remaining.is_zero() {
+                round_failure = Some(FailureKind::prefer(
+                    round_failure,
+                    timeout_kind("before the next endpoint candidate"),
+                ));
                 break;
             }
             // The first of two candidates gets half the remaining
@@ -650,85 +861,100 @@ impl MasqueAdapter {
                 remaining
             };
             let attempt_deadline = StdInstant::now() + budget.min(remaining);
-            let (tx, task, verdict) = match driver::spawn_driver(driver::DriverInput {
-                name: self.config.name.clone(),
-                sni: self.config.sni.clone(),
-                identity: self.config.identity.clone(),
-                pin: self.config.pin.clone(),
-                socket,
-                peer,
-                src_v4: self.config.src_v4,
-                src_v6: self.config.src_v6,
-                inner_mtu: self
-                    .mtu_hint
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .map_or(self.config.mtu, |hint| self.config.mtu.min(hint)),
-                handshake_timeout: budget.min(remaining),
-                tcp_socket_buf: TCP_SOCKET_BUF,
-                congestion_control: self.config.congestion_control,
-            }) {
+            let (tx, task, verdict) = match driver::spawn_driver_with_cancel(
+                driver::DriverInput {
+                    name: self.config.name.clone(),
+                    sni: self.config.sni.clone(),
+                    identity: self.config.identity.clone(),
+                    pin: self.config.pin.clone(),
+                    socket,
+                    peer,
+                    src_v4: self.config.src_v4,
+                    src_v6: self.config.src_v6,
+                    inner_mtu: self
+                        .mtu_hint
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .map_or(self.config.mtu, |hint| self.config.mtu.min(hint)),
+                    handshake_timeout: budget.min(remaining),
+                    tcp_socket_buf: TCP_SOCKET_BUF,
+                    congestion_control: self.config.congestion_control,
+                },
+                Some(self.session_gen.subscribe()),
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     // Driver construction failing is endpoint-local
-                    // resource exhaustion — network-class for fallback,
-                    // logged so the final error path stays honest.
+                    // resource pressure. Preserve the io classification
+                    // in the whole-round result rather than dropping it.
                     tracing::debug!(
                         "masque {}: driver spawn failed for a candidate: {e}",
                         self.config.name
                     );
+                    round_failure = Some(FailureKind::prefer(
+                        round_failure,
+                        FailureKind::capture_io(&e),
+                    ));
                     continue;
                 }
             };
-            let outcome = self.await_attempt(&verdict, gen, attempt_deadline).await;
+            let outcome = self
+                .await_attempt(&verdict, &mut gen_rx, gen, attempt_deadline)
+                .await;
             match outcome {
                 AttemptOutcome::Ready => {
                     return self.install_session(gen, tx, task, verdict);
                 }
                 AttemptOutcome::Terminal(class) => {
-                    // Typed, generation-scoped caching: network-class
-                    // backoff or terminal deterministic — and only the
-                    // network class may move to the second address.
-                    let probe = SessionHandle {
-                        tx,
-                        task: Some(task),
-                        verdict: verdict.clone(),
-                        gen,
-                    };
-                    self.note_dead_session(&probe);
-                    drop(probe);
-                    let typed = self.cached_failure().unwrap_or_else(|| {
-                        MeowError::Proxy(format!(
-                            "masque {}: session establishment failed",
-                            self.config.name
-                        ))
-                    });
-                    if class != ExitClass::Network {
-                        return Err(typed);
+                    let typed = self.typed_verdict_failure(class, &verdict);
+                    drop((tx, task));
+                    match typed {
+                        Some((kind, true)) => {
+                            // Network-class failure is the only class
+                            // eligible to fall through to the next
+                            // endpoint candidate; the cache is written
+                            // once, when the whole round concludes.
+                            round_failure = Some(FailureKind::prefer(round_failure, kind));
+                        }
+                        Some((kind, false)) => {
+                            self.cache_round_failure(gen, kind.clone(), false);
+                            return Err(kind.rebuild());
+                        }
+                        None if *gen_rx.borrow() != gen => {
+                            return Err(reset_error());
+                        }
+                        None => {
+                            round_failure = Some(FailureKind::prefer(
+                                round_failure,
+                                FailureKind::timed_out(format!(
+                                    "masque {}: session actor stopped during establishment",
+                                    self.config.name
+                                )),
+                            ));
+                        }
                     }
-                    // network-class: the fallback loop continues
                 }
                 AttemptOutcome::TimedOut => {
-                    // Drop the driver (sender close terminates it) and
-                    // treat as network-class — the path blackholed.
                     drop((tx, task));
-                    self.cache_network_failure(gen);
+                    round_failure = Some(FailureKind::prefer(
+                        round_failure,
+                        timeout_kind("waiting for the session to establish"),
+                    ));
                 }
                 AttemptOutcome::Reset => {
                     drop((tx, task));
-                    return Err(MeowError::Proxy(format!(
-                        "masque {}: sessions reset during startup",
-                        self.config.name
-                    )));
+                    return Err(reset_error());
                 }
             }
         }
-        Err(self.cached_failure().unwrap_or_else(|| {
-            MeowError::Proxy(format!(
+        let kind = round_failure.unwrap_or_else(|| {
+            FailureKind::timed_out(format!(
                 "masque {}: session establishment failed (network)",
                 self.config.name
             ))
-        }))
+        });
+        self.cache_round_failure(gen, kind.clone(), true);
+        Err(kind.rebuild())
     }
 
     fn dead_session() -> MeowError {
@@ -829,13 +1055,15 @@ impl ProxyAdapter for MasqueAdapter {
     /// slot. Waiting dials terminate with their replies; old streams
     /// end (read EOF, write broken pipe) as their channels close.
     fn reset_sessions(&self) {
-        self.session_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.session_gen.send_modify(|gen| *gen += 1);
         let handle = self
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        if let Some(handle) = handle.as_deref() {
+            handle.verdict.revoke_ready();
+        }
         drop(handle);
         *self
             .failure
@@ -897,6 +1125,75 @@ mod tests {
             handshake_timeout: Duration::from_secs(4),
             congestion_control: None,
         }
+    }
+
+    /// The typed cache is classification-preserving, not a string bag:
+    /// an EMFILE rebuild is still errno-backed Io (what group health's
+    /// local-resource exemption reads), and a synthesized local-resource
+    /// marker survives even without an errno.
+    #[cfg(unix)]
+    #[test]
+    fn failure_kind_preserves_errno_and_local_resource_marks() {
+        let emfile = MeowError::Io(std::io::Error::from_raw_os_error(libc::EMFILE));
+        let kind = super::FailureKind::capture(&emfile);
+        let rebuilt = kind.rebuild();
+        assert!(
+            matches!(rebuilt, MeowError::Io(ref e) if e.raw_os_error() == Some(libc::EMFILE)),
+            "EMFILE must survive the typed round trip, got {rebuilt:?}"
+        );
+        assert!(rebuilt.is_errno_backed());
+        assert!(rebuilt.is_local_resource_error());
+
+        let local = MeowError::Io(meow_common::local_resource_limit("pool full"));
+        let rebuilt = super::FailureKind::capture(&local).rebuild();
+        assert!(rebuilt.is_local_resource_error());
+        assert!(!rebuilt.is_errno_backed());
+    }
+
+    /// A resolver that never answers: preparation waits are exactly the
+    /// shape reset must cancel without depending on a command-queue slot.
+    struct PendingResolver;
+
+    #[async_trait::async_trait]
+    impl HostResolver for PendingResolver {
+        async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+            std::future::pending().await
+        }
+        async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+            std::future::pending().await
+        }
+    }
+
+    /// Spec §4: reset terminates even a dial still inside endpoint
+    /// preparation. The waiter must wake with a terminal reset error;
+    /// the old generation cannot keep preparation alive behind it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reset_releases_preparation_waiters() {
+        let mut config = v4_only_config();
+        config.server = "endpoint.example".into();
+        let adapter = Arc::new(MasqueAdapter::new(config).with_resolver(Arc::new(PendingResolver)));
+        let meta = Metadata {
+            network: Network::Tcp,
+            host: "203.0.113.10".into(),
+            dst_ip: Some(IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10))),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let dialing = {
+            let adapter = Arc::clone(&adapter);
+            tokio::spawn(async move { adapter.dial_tcp(&meta).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        adapter.reset_sessions();
+        let result = tokio::time::timeout(Duration::from_secs(1), dialing)
+            .await
+            .expect("reset must release the preparing waiter")
+            .expect("dial task joins");
+        let err = result.err().expect("the reset dial cannot succeed");
+        assert!(
+            err.to_string().contains("reset"),
+            "the waiter must receive the reset outcome, got {err:?}"
+        );
     }
 
     /// Spec §7: a v4-only node resolving a dual answer in `AAAA, A`

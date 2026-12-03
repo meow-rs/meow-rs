@@ -8,7 +8,7 @@
 #![cfg(test)]
 
 use super::driver::{
-    DriverInput, ExitClass, MasqueMsg, TestUdpSnapshot, raw_socket_for, spawn_driver,
+    raw_socket_for, spawn_driver, DriverInput, ExitClass, MasqueMsg, TestUdpSnapshot,
 };
 use super::wire::{decode_ip_datagram, encode_ip_datagram_into};
 use super::{ClientIdentity, ServerPin};
@@ -16,7 +16,7 @@ use base64::Engine as _;
 use boring::ec::{EcGroup, EcKey};
 use boring::nid::Nid;
 use bytes::Bytes;
-use meow_wgstack::{ChannelDevice, outbound::UDP_WRITE_QUEUE};
+use meow_wgstack::{outbound::UDP_WRITE_QUEUE, ChannelDevice};
 use quiche::h3::{self, NameValue as _};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
 use smoltcp::socket::{tcp, udp};
@@ -86,6 +86,9 @@ struct Capture {
     /// Distinct client source ports seen — every driver spawn binds a
     /// fresh socket, so this counts connection attempts.
     source_ports: std::collections::HashSet<SocketAddr>,
+    /// Datagram count per client source port — reset acceptance uses
+    /// this to prove the old generation stopped emitting on the wire.
+    packets_by_port: std::collections::HashMap<SocketAddr, usize>,
 }
 
 /// Negative-path knobs: which protocol contract the mock upholds and
@@ -194,7 +197,11 @@ async fn serve_echo(
         tokio::select! {
             result = socket.recv_from(&mut incoming) => {
                 let Ok((n, from)) = result else { continue };
-                capture.lock().unwrap().source_ports.insert(from);
+                {
+                    let mut captured = capture.lock().unwrap();
+                    captured.source_ports.insert(from);
+                    *captured.packets_by_port.entry(from).or_insert(0) += 1;
+                }
                 if conn.is_none() {
                     let Ok(header) =
                         quiche::Header::from_slice(&mut incoming[..n], quiche::MAX_CONN_ID_LEN)
@@ -756,7 +763,11 @@ async fn adapter_pin_failure_caches_terminal_until_reset() {
     // The first dial drives a real connection attempt that the pin
     // check rejects deterministically.
     let first = adapter.dial_tcp(&target).await;
-    assert!(first.is_err(), "wrong pin must fail the dial");
+    let first = first.err().expect("wrong pin must fail the dial");
+    assert!(
+        matches!(first, meow_common::MeowError::ProxyAuthFailed),
+        "pin mismatch is authentication-class, got {first:?}"
+    );
 
     // The second dial must hit the terminal cache: fast, same failure,
     // and no new connection attempt at the server.
@@ -764,7 +775,11 @@ async fn adapter_pin_failure_caches_terminal_until_reset() {
     let start = std::time::Instant::now();
     let second = adapter.dial_tcp(&target).await;
     let elapsed = start.elapsed();
-    assert!(second.is_err());
+    let second = second.err().expect("cached pin failure must fail");
+    assert!(
+        matches!(second, meow_common::MeowError::ProxyAuthFailed),
+        "the cached pin failure must remain authentication-class, got {second:?}"
+    );
     assert!(
         elapsed < Duration::from_millis(500),
         "cached terminal failure must answer immediately, took {elapsed:?}"
@@ -846,6 +861,61 @@ async fn adapter_reset_sessions_respawns_cleanly() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    fixture.server.abort();
+}
+
+/// Reset must revoke the live session itself, not merely the adapter's
+/// handle: writes through a connection acquired before reset cannot
+/// keep the old generation emitting QUIC datagrams.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reset_stops_old_generation_wire_packets() {
+    let fixture = start_fixture().await;
+    let port = fixture.endpoint.port();
+    let adapter = MasqueAdapter::new(test_config("reset-wire-stop", fixture.pin(), port));
+    let target = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
+    let mut conn = adapter.dial_tcp(&target).await.expect("dial");
+    conn.write_all(b"ping").await.expect("write");
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(8), conn.read_exact(&mut buf))
+        .await
+        .expect("echo read")
+        .expect("echo");
+    assert_eq!(&buf, b"ping");
+
+    // Let handshake/echo ACK traffic settle, then snapshot the sole
+    // generation's wire count immediately before revocation.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (source, before) = {
+        let captured = fixture.capture.lock().unwrap();
+        let (source, count) = captured
+            .packets_by_port
+            .iter()
+            .next()
+            .expect("the established session emitted wire packets");
+        (*source, *count)
+    };
+    adapter.reset_sessions();
+
+    // The pre-reset connection may accept bytes into its channel for a
+    // short teardown window; the invariant is on the wire. If the old
+    // actor stayed alive, these writes would produce new UDP datagrams.
+    let end = tokio::time::Instant::now() + Duration::from_millis(300);
+    while tokio::time::Instant::now() < end {
+        let _ = conn.write_all(b"x").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after = fixture
+        .capture
+        .lock()
+        .unwrap()
+        .packets_by_port
+        .get(&source)
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(
+        before, after,
+        "reset must stop the old generation from emitting packets"
+    );
     fixture.server.abort();
 }
 
@@ -1310,28 +1380,40 @@ async fn adapter_dial_error(adapter: &MasqueAdapter) -> meow_common::MeowError {
     }
 }
 
-/// 407 is proxy authentication — deterministic terminal, cached until
-/// reset: the second dial inside the window fails fast with the same
-/// typed result and never spawns another connection attempt.
+/// 401/403/407 are proxy authentication — deterministic terminal,
+/// cached until reset: the second dial inside the window fails fast
+/// with the same typed result and never spawns another attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn status_407_is_terminal_and_cached() {
-    let fixture = start_fixture_with(Behavior {
-        connect_status: 407,
-        ..Behavior::default()
-    })
-    .await;
-    let adapter = MasqueAdapter::new(test_config("t407", fixture.pin(), fixture.endpoint.port()));
-    let first = adapter_dial_error(&adapter).await;
-    let attempts = fixture.capture.lock().unwrap().source_ports.len();
-    let second = adapter_dial_error(&adapter).await;
-    assert_eq!(
-        fixture.capture.lock().unwrap().source_ports.len(),
-        attempts,
-        "a cached terminal failure must not spawn a second attempt"
-    );
-    drop(second);
-    drop(first);
-    fixture.server.abort();
+async fn auth_statuses_are_typed_terminal_and_cached() {
+    for status in [401u16, 403, 407] {
+        let fixture = start_fixture_with(Behavior {
+            connect_status: status,
+            ..Behavior::default()
+        })
+        .await;
+        let adapter = MasqueAdapter::new(test_config(
+            &format!("t{status}"),
+            fixture.pin(),
+            fixture.endpoint.port(),
+        ));
+        let first = adapter_dial_error(&adapter).await;
+        assert!(
+            matches!(first, meow_common::MeowError::ProxyAuthFailed),
+            "status {status} must surface ProxyAuthFailed, got {first:?}"
+        );
+        let attempts = fixture.capture.lock().unwrap().source_ports.len();
+        let second = adapter_dial_error(&adapter).await;
+        assert!(
+            matches!(second, meow_common::MeowError::ProxyAuthFailed),
+            "status {status}: the cached result must keep the typed auth failure, got {second:?}"
+        );
+        assert_eq!(
+            fixture.capture.lock().unwrap().source_ports.len(),
+            attempts,
+            "status {status}: a cached terminal failure must not spawn a second attempt"
+        );
+        fixture.server.abort();
+    }
 }
 
 /// 503 is the network backoff class — also cached inside its window —
@@ -1347,14 +1429,102 @@ async fn status_503_backoff_and_501_terminal_are_cached() {
         .await;
         let adapter =
             MasqueAdapter::new(test_config("t5xx", fixture.pin(), fixture.endpoint.port()));
-        let _first = adapter_dial_error(&adapter).await;
+        let first = adapter_dial_error(&adapter).await;
+        assert!(
+            matches!(first, meow_common::MeowError::HttpConnectFailed(s) if s == status),
+            "status {status} must survive as HttpConnectFailed, got {first:?}"
+        );
         let attempts = fixture.capture.lock().unwrap().source_ports.len();
-        let _second = adapter_dial_error(&adapter).await;
+        let second = adapter_dial_error(&adapter).await;
+        assert!(
+            matches!(second, meow_common::MeowError::HttpConnectFailed(s) if s == status),
+            "status {status}: the cached result must preserve the typed status, got {second:?}"
+        );
         assert_eq!(
             fixture.capture.lock().unwrap().source_ports.len(),
             attempts,
-            "status {status}: the cached typed result must suppress respawn"
+            "status {status}: the cached typed result must suppress respawn inside its cache window"
         );
+
+        // Past the one-second network backoff the two classes part:
+        // 503 must redial (and fail again), while deterministic 501 is
+        // still the same terminal record and must not touch the wire.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let third = adapter_dial_error(&adapter).await;
+        let after_window = fixture.capture.lock().unwrap().source_ports.len();
+        if status == 503 {
+            assert!(
+                after_window > attempts,
+                "503's backoff expiry must permit a fresh connection attempt"
+            );
+            // The loopback mock terminates exactly one QUIC association,
+            // so this fresh attempt cannot complete a handshake. What
+            // matters here is that backoff expiry redialed and returned
+            // network-class rather than replaying a terminal cache.
+            assert!(
+                matches!(third, meow_common::MeowError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+                "503's fresh post-backoff attempt must be network-class, got {third:?}"
+            );
+        } else {
+            assert!(
+                matches!(third, meow_common::MeowError::HttpConnectFailed(501)),
+                "501 must remain the typed terminal cache entry, got {third:?}"
+            );
+            assert_eq!(
+                after_window, attempts,
+                "501 is deterministic terminal: backoff expiry must not uncache it"
+            );
+        }
         fixture.server.abort();
     }
+}
+
+/// Concurrent same-generation dials share the whole establishment
+/// round's final typed result: one connection attempt, and both waiters
+/// observe the same `HttpConnectFailed` instead of whichever partial
+/// candidate error happened to land first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_same_generation_dials_share_typed_round_result() {
+    let fixture = start_fixture_with(Behavior {
+        connect_status: 501,
+        ..Behavior::default()
+    })
+    .await;
+    let adapter = std::sync::Arc::new(MasqueAdapter::new(test_config(
+        "shared-round",
+        fixture.pin(),
+        fixture.endpoint.port(),
+    )));
+    let meta = tcp_metadata(SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT));
+    let a = {
+        let adapter = std::sync::Arc::clone(&adapter);
+        let meta = meta.clone();
+        tokio::spawn(async move { adapter.dial_tcp(&meta).await })
+    };
+    let b = {
+        let adapter = std::sync::Arc::clone(&adapter);
+        tokio::spawn(async move { adapter.dial_tcp(&meta).await })
+    };
+    let ra = match a.await.expect("first waiter joins") {
+        Err(e) => e,
+        Ok(_) => panic!("first waiter must fail"),
+    };
+    let rb = match b.await.expect("second waiter joins") {
+        Err(e) => e,
+        Ok(_) => panic!("second waiter must fail"),
+    };
+    assert!(
+        matches!(ra, meow_common::MeowError::HttpConnectFailed(501)),
+        "first waiter must see the typed final status, got {ra:?}"
+    );
+    assert!(
+        matches!(rb, meow_common::MeowError::HttpConnectFailed(501)),
+        "second waiter must share the same typed final status, got {rb:?}"
+    );
+    assert_eq!(
+        fixture.capture.lock().unwrap().source_ports.len(),
+        1,
+        "same-generation waiters must share exactly one establishment round"
+    );
+    fixture.server.abort();
 }

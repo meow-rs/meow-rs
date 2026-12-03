@@ -113,6 +113,9 @@ pub(crate) enum ExitClass {
     /// missing DATAGRAM settings, capsule/protocol violation) —
     /// deterministic for this server generation.
     Incompatible = 4,
+    /// Authentication-class refusal: HTTP 401/403/407. Deterministic,
+    /// and the adapter maps it to `ProxyAuthFailed` (spec §8).
+    Auth = 5,
 }
 
 impl ExitClass {
@@ -122,6 +125,7 @@ impl ExitClass {
             2 => Self::Network,
             3 => Self::PinMismatch,
             4 => Self::Incompatible,
+            5 => Self::Auth,
             _ => Self::Running,
         }
     }
@@ -142,6 +146,14 @@ pub(crate) struct ExitVerdict {
     /// only meaningful on the way out. The adapter publishes nothing
     /// before this flips (spec §4 session boundary).
     ready: Arc<AtomicBool>,
+    /// Final non-2xx CONNECT status that ended establishment, if one
+    /// did — the typed detail the adapter rebuilds HTTP/auth errors
+    /// from. Zero means none recorded.
+    http_status: Arc<std::sync::atomic::AtomicUsize>,
+    /// State-transition edge for establishment waiters. `notify_one`
+    /// keeps a permit when the transition lands before the waiter
+    /// registers; `notify_waiters` covers the already-registered case.
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl ExitVerdict {
@@ -151,6 +163,15 @@ impl ExitVerdict {
 
     pub(crate) fn mark_ready(&self) {
         self.ready.store(true, Ordering::Release);
+        self.notify_state();
+    }
+
+    /// Generation reset revokes readiness independently of the actor's
+    /// teardown schedule; publishability is generation state, not a
+    /// post-mortem observation.
+    pub(crate) fn revoke_ready(&self) {
+        self.ready.store(false, Ordering::Release);
+        self.notify_state();
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -168,6 +189,18 @@ impl ExitVerdict {
         }
     }
 
+    pub(crate) fn record_http_status(&self, status: u16) {
+        self.http_status
+            .store(usize::from(status), Ordering::Release);
+    }
+
+    pub(crate) fn http_status(&self) -> Option<u16> {
+        match self.http_status.load(Ordering::Acquire) {
+            0 => None,
+            v => u16::try_from(v).ok(),
+        }
+    }
+
     /// Whether the session reached Ready before exiting — the adapter's
     /// backoff policy keys on it: a proven-then-lost session redials
     /// immediately, an establishment failure caches.
@@ -178,6 +211,16 @@ impl ExitVerdict {
     fn mark(&self, class: ExitClass, was_ready: bool) {
         let ready_bit = if was_ready { 0x80 } else { 0 };
         self.class.store(class as u8 | ready_bit, Ordering::Release);
+        self.notify_state();
+    }
+
+    fn notify_state(&self) {
+        self.notify.notify_waiters();
+        self.notify.notify_one();
+    }
+
+    pub(crate) async fn state_changed(&self) {
+        self.notify.notified().await;
     }
 }
 
@@ -416,6 +459,9 @@ struct MasqueWire {
     /// The outcome the driver applies to the netstack once — set at the
     /// Ready transition, consumed by the same pass.
     pending_freeze: Option<FreezeOutcome>,
+    /// Final non-2xx CONNECT status that is ending establishment —
+    /// copied into the verdict on exit.
+    exit_http_status: Option<u16>,
     dg_tx_queue_full: u64,
     /// The session's inner addresses, for the inbound destination
     /// check before packets enter the shared Device.
@@ -789,15 +835,17 @@ impl MasqueWire {
                     }
                     if !(200..300).contains(&status) {
                         warn!("masque {}: CONNECT returned status {status}", self.name);
-                        // Spec §4 typed classification: authentication
-                        // refusals and deterministic rejections are
-                        // terminal until regeneration; 429 and 5xx are
-                        // the network-class backoff. A 407 is proxy
-                        // authentication — deterministic, never a path
-                        // error — and 404/405/501 can never become
-                        // capable by retrying.
+                        // Spec §4/§8 typed classification: explicit
+                        // authentication refusals are their own class;
+                        // 429 and non-deterministic 5xx back off as
+                        // network-class; every other final non-2xx —
+                        // including the 501 mihomo uses for an
+                        // unimplemented cf-connect-ip — is deterministic.
+                        self.exit_http_status = Some(status);
                         return Some(match status {
-                            429 | 500..=599 => ExitClass::Network,
+                            401 | 403 | 407 => ExitClass::Auth,
+                            429 => ExitClass::Network,
+                            500..=599 if status != 501 => ExitClass::Network,
                             _ => ExitClass::Incompatible,
                         });
                     }
@@ -1048,6 +1096,10 @@ pub(crate) struct MasqueDriver {
     /// Bounded like the mailbox; overflow is a local resource error,
     /// never an unbounded wait. Replayed in order at the freeze.
     pending_admissions: VecDeque<MasqueMsg>,
+    /// Generation cancellation shared with the adapter: any advance
+    /// past the value current at spawn ends this actor as Shutdown,
+    /// even if a dialer still holds the mailbox sender.
+    cancel: Option<tokio::sync::watch::Receiver<u64>>,
     /// Configured inner addresses and TCP buffer sizing, retained for
     /// the freeze-time netstack construction.
     input_src_v4: Option<Ipv4Addr>,
@@ -1060,6 +1112,7 @@ impl MasqueDriver {
         input: DriverInput,
         rx: mpsc::Receiver<MasqueMsg>,
         verdict: ExitVerdict,
+        cancel: Option<tokio::sync::watch::Receiver<u64>>,
     ) -> std::io::Result<Self> {
         let local = match &input.socket {
             MasqueSocket::Raw(socket) => socket.local_addr()?,
@@ -1169,6 +1222,7 @@ impl MasqueDriver {
                 configured_mtu: inner_mtu,
                 advertising_since: None,
                 pending_freeze: None,
+                exit_http_status: None,
                 dg_tx_queue_full: 0,
                 inner_addrs: [input.src_v4.map(IpAddr::V4), input.src_v6.map(IpAddr::V6)],
                 tx_front_processed: false,
@@ -1180,6 +1234,7 @@ impl MasqueDriver {
             rx,
             wake,
             verdict,
+            cancel,
             handshake_deadline: StdInstant::now() + input.handshake_timeout,
             handshake_timeout: input.handshake_timeout,
             last_service_bytes: 0,
@@ -1414,7 +1469,17 @@ impl MasqueDriver {
         }
     }
 
+    fn cancelled(&mut self) -> bool {
+        self.cancel
+            .as_mut()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(true))
+    }
+
     async fn run(mut self) {
+        if self.cancelled() {
+            self.verdict.mark(ExitClass::Shutdown, false);
+            return;
+        }
         // The first flight leaves immediately — handshake overlap is
         // the whole point of actor-first construction.
         self.wire.flush_quic();
@@ -1431,6 +1496,11 @@ impl MasqueDriver {
         'outer: loop {
             let pass_bytes = self.last_service_bytes + self.wire.service_bytes;
 
+            if self.cancelled() {
+                debug!("masque {}: generation cancelled", self.wire.name);
+                exit = ExitClass::Shutdown;
+                break 'outer;
+            }
             if self.wire.stage != Stage::Ready && StdInstant::now() >= self.handshake_deadline {
                 warn!(
                     "masque {}: session did not establish within {:?}",
@@ -1584,6 +1654,9 @@ impl MasqueDriver {
                 },
             }
         }
+        if let Some(status) = self.wire.exit_http_status {
+            self.verdict.record_http_status(status);
+        }
         self.verdict.mark(exit, self.wire.ready_since.is_some());
         debug!("masque {}: driver stopped ({exit:?})", self.wire.name);
     }
@@ -1610,6 +1683,7 @@ fn connect_headers() -> Vec<h3::Header> {
 /// Spawn the driver actor as a tokio task — the WG pump's shape: built
 /// synchronously so setup failures reach the caller, then the task
 /// owns everything.
+#[cfg(test)]
 pub(crate) fn spawn_driver(
     input: DriverInput,
 ) -> std::io::Result<(
@@ -1617,9 +1691,21 @@ pub(crate) fn spawn_driver(
     tokio::task::JoinHandle<()>,
     ExitVerdict,
 )> {
+    spawn_driver_with_cancel(input, None)
+}
+
+/// [`spawn_driver`] with the adapter's generation cancellation wired in.
+pub(crate) fn spawn_driver_with_cancel(
+    input: DriverInput,
+    cancel: Option<tokio::sync::watch::Receiver<u64>>,
+) -> std::io::Result<(
+    mpsc::Sender<MasqueMsg>,
+    tokio::task::JoinHandle<()>,
+    ExitVerdict,
+)> {
     let (tx, rx) = mpsc::channel::<MasqueMsg>(ACTOR_MAILBOX);
     let verdict = ExitVerdict::default();
-    let driver = MasqueDriver::new(input, rx, verdict.clone())?;
+    let driver = MasqueDriver::new(input, rx, verdict.clone(), cancel)?;
     let handle = tokio::spawn(driver.run());
     Ok((tx, handle, verdict))
 }
