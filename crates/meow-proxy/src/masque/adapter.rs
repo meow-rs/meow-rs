@@ -395,7 +395,11 @@ impl MasqueAdapter {
                 Err(e) => Err(MeowError::Io(e)),
             };
         }
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        // No destination-resolver slot: fall back to the platform
+        // system path (OpenHarmony's protected bootstrap included),
+        // never the endpoint hook — its proxy-server policy belongs to
+        // a different DNS namespace.
+        meow_common::resolve_host_all_system(host, port)
             .await
             .map_err(|e| {
                 if meow_common::MeowError::io_errno_backed(&e) {
@@ -403,15 +407,7 @@ impl MasqueAdapter {
                 } else {
                     MeowError::Dns(format!("{host}:{port}: {e}"))
                 }
-            })?
-            .collect();
-        if addrs.is_empty() {
-            return Err(MeowError::Dns(format!(
-                "masque {}: {host} resolved to no addresses",
-                self.config.name
-            )));
-        }
-        Ok(addrs)
+            })
     }
 
     /// Resolve the dial destination to a literal `SocketAddr` — the WG
@@ -454,7 +450,11 @@ impl MasqueAdapter {
             .into_iter()
             .find(|addr| if addr.ip().is_ipv4() { has_v4 } else { has_v6 })
             .ok_or_else(|| {
-                MeowError::Dns(format!(
+                // Resolution succeeded — this is not a DNS failure but a
+                // capability mismatch, the same class the literal path
+                // returns. Group health must not dead-mark a member that
+                // can still carry the family's reachable traffic.
+                MeowError::NotSupported(format!(
                     "masque {}: {host} resolved to no address in the effective tunnel families",
                     self.config.name
                 ))
