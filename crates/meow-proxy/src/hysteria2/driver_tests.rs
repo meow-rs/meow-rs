@@ -848,6 +848,7 @@ struct BridgedConn {
     socket: UdpSocket,
     remote: SocketAddr,
     closed: AtomicBool,
+    write_gate: Option<Arc<tokio::sync::Mutex<()>>>,
     /// Association-death button: `notify_waiters` ends a parked
     /// `read_packet`, the way a dead front conn ends the pump, and
     /// `killed` fails every subsequent call so the error is permanent.
@@ -879,6 +880,10 @@ impl meow_common::ProxyPacketConn for BridgedConn {
                 "front association died".into(),
             ));
         }
+        let _gate = match &self.write_gate {
+            Some(gate) => Some(gate.lock().await),
+            None => None,
+        };
         self.socket
             .send(buf)
             .await
@@ -898,6 +903,7 @@ impl meow_common::ProxyPacketConn for BridgedConn {
 /// socket so the association actually reaches the peer.
 struct BridgingDialer {
     dials: std::sync::Mutex<Vec<(crate::dialer::UdpTarget, bool)>>,
+    write_gate: Option<Arc<tokio::sync::Mutex<()>>>,
     /// One death switch per produced conn — the test kills a single
     /// association without poisoning the one its redial creates.
     conns: std::sync::Mutex<Vec<(Arc<tokio::sync::Notify>, Arc<AtomicBool>)>>,
@@ -946,6 +952,7 @@ impl crate::dialer::TcpDialer for BridgingDialer {
             socket,
             remote,
             closed: AtomicBool::new(false),
+            write_gate: self.write_gate.clone(),
             kill,
             killed,
         }))
@@ -961,6 +968,7 @@ async fn quic_transport_rides_injected_socket_io() {
     let peer = peer(true, Some(0), 16).await;
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: None,
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(
@@ -1015,6 +1023,7 @@ async fn injected_socket_mtu_hint_caps_client_datagrams() {
     let peer = peer(true, Some(0), 16).await;
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: None,
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(
@@ -1061,6 +1070,57 @@ async fn injected_socket_mtu_hint_caps_client_datagrams() {
     );
 }
 
+/// A close racing the front write path must prevent accepted-but-unsettled
+/// fragments from completing on the peer. The injected gate also exercises
+/// the documented nested-front boundary: Hysteria2 can only prove its own
+/// driver queue; the lower association owes the outer barrier its own proof.
+#[tokio::test]
+async fn udp_close_revokes_unsettled_fragments_before_they_complete() {
+    let peer = peer(true, Some(0), 16).await;
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let dialer = Arc::new(BridgingDialer {
+        dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: Some(Arc::clone(&gate)),
+        conns: std::sync::Mutex::new(Vec::new()),
+    });
+    #[allow(
+        clippy::clone_on_ref_ptr,
+        reason = "the Arc<BridgingDialer> → Arc<dyn TcpDialer> unsize cannot ride Arc::clone(&_)"
+    )]
+    let dialer_dyn: Arc<dyn crate::dialer::TcpDialer> = dialer.clone();
+    let client = ReconnectableClient::with_dialer(
+        Config {
+            server_addr: peer.addr.to_string(),
+            server_name: "localhost".into(),
+            insecure: true,
+            fast_open: true,
+            ..Config::default()
+        },
+        dialer_dyn,
+        1,
+    );
+    let udp = timeout(TEST_TIMEOUT, client.udp()).await.unwrap().unwrap();
+    let close_state = udp.close_state();
+    let closer = udp.closer();
+    let big_echoes = peer.big_tx.load(Ordering::Relaxed);
+
+    let _block = gate.lock().await;
+    udp.send(&vec![0x43; 4096], TARGET).unwrap();
+    closer.close();
+    close_state.mark_session_done();
+    timeout(TEST_TIMEOUT, close_state.quiesced())
+        .await
+        .expect("driver settles closed UDP commands");
+    drop(_block);
+
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        peer.big_tx.load(Ordering::Relaxed),
+        big_echoes,
+        "unsettled fragments completed on the peer despite session close"
+    );
+}
+
 /// `DriverSocket::Io` semantics at the seam: `send_to` ignores `dest` on a
 /// bound endpoint and `recv_from`/`try_recv_from` report the association
 /// peer — never a per-packet source.
@@ -1075,6 +1135,7 @@ async fn io_socket_reports_the_bound_peer() {
         socket: raw,
         remote: peer_addr,
         closed: AtomicBool::new(false),
+        write_gate: None,
         kill: Arc::new(tokio::sync::Notify::new()),
         killed: Arc::new(AtomicBool::new(false)),
     });
@@ -1134,6 +1195,7 @@ async fn dead_front_association_redials_a_fresh_association() {
     let server = first.addr;
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: None,
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(
@@ -1728,6 +1790,7 @@ async fn pool_slots_bind_their_own_front_associations() {
     let peer = peer_multi().await;
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: None,
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(

@@ -15,6 +15,7 @@ use super::obfs::{HopState, Obfs};
 use super::proto::{self, UdpMessage};
 use super::tcp::{DuplexStream, WRITE_BUFFER_BYTES};
 use super::udp::note_drop;
+use super::udp::UdpCloseState;
 use super::{Config, Error, Result};
 use meow_transport::datagram::{try_poll_recv_once, SocketIo};
 use std::collections::{HashMap, VecDeque};
@@ -41,6 +42,7 @@ pub(crate) enum Cmd {
     },
     RegisterUdp {
         reply: oneshot::Sender<(u32, mpsc::Receiver<UdpMessage>)>,
+        close: UdpCloseState,
     },
     UnregisterUdp {
         session_id: u32,
@@ -49,6 +51,7 @@ pub(crate) enum Cmd {
         session_id: u32,
         addr: String,
         data: Vec<u8>,
+        close: UdpCloseState,
     },
 }
 
@@ -300,6 +303,11 @@ impl DriverSocket {
     }
 }
 
+struct UdpSessionEntry {
+    tx: mpsc::Sender<UdpMessage>,
+    close: UdpCloseState,
+}
+
 /// Driver state that is NOT the `quiche::Connection`, so helpers can borrow it
 /// alongside `&mut conn`.
 struct State {
@@ -312,7 +320,7 @@ struct State {
     read_notify: Arc<Notify>,
     streams: HashMap<u64, StreamState>,
     next_stream_id: u64,
-    udp_sessions: HashMap<u32, mpsc::Sender<UdpMessage>>,
+    udp_sessions: HashMap<u32, UdpSessionEntry>,
     next_udp_session_id: u32,
     next_packet_id: u16,
     /// Datagrams dropped on this connection's UDP path — send-side
@@ -486,6 +494,7 @@ async fn run(
                             let Ok(cmd) = st.cmd_rx.try_recv() else { break };
                             handle_cmd(&mut st, &mut conn, cmd);
                         }
+                        purge_closed_udp_sessions(&mut st, &mut conn);
                     }
                     None => { let _ = conn.close(true, 0x0, b"done"); }
                 }
@@ -608,7 +617,9 @@ async fn run(
     // Only a received QUIC FIN is a clean EOF. Closing channels here makes
     // the stream report connection failure after any already queued data.
     st.streams.clear();
-    st.udp_sessions.clear();
+    for (_, entry) in st.udp_sessions.drain() {
+        entry.close.mark_driver_done();
+    }
     st.closed.store(true, Ordering::Relaxed);
 }
 
@@ -662,21 +673,34 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
                 }
             }
         }
-        Cmd::RegisterUdp { reply } => {
+        Cmd::RegisterUdp { reply, close } => {
             let session_id = st.next_udp_session_id;
             st.next_udp_session_id = st.next_udp_session_id.wrapping_add(1);
             let (tx, rx) = mpsc::channel(UDP_SESSION_QUEUE);
-            st.udp_sessions.insert(session_id, tx);
+            st.udp_sessions
+                .insert(session_id, UdpSessionEntry { tx, close });
             let _ = reply.send((session_id, rx));
         }
         Cmd::UnregisterUdp { session_id } => {
-            st.udp_sessions.remove(&session_id);
+            if let Some(entry) = st.udp_sessions.remove(&session_id) {
+                purge_udp_session(conn, session_id);
+                entry.close.mark_driver_done();
+            }
         }
         Cmd::SendUdp {
             session_id,
             addr,
             data,
-        } => send_udp(st, conn, session_id, &addr, &data),
+            close,
+        } => {
+            let current = st
+                .udp_sessions
+                .get(&session_id)
+                .is_some_and(|entry| UdpCloseState::same(&entry.close, &close));
+            if current && !close.is_closed() {
+                send_udp(st, conn, session_id, &addr, &data);
+            }
+        }
     }
 }
 
@@ -874,7 +898,7 @@ fn pump_datagrams(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8])
                     "hysteria2 decoded UDP fragment"
                 );
                 match st.udp_sessions.get(&msg.session_id) {
-                    Some(tx) => match tx.try_send(msg) {
+                    Some(entry) => match entry.tx.try_send(msg) {
                         Ok(()) => {}
                         Err(TrySendError::Full(_)) => {
                             note_drop(&st.dropped_udp, "session queue full");
@@ -890,6 +914,31 @@ fn pump_datagrams(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8])
         }
     }
     delivered
+}
+
+fn purge_udp_session(conn: &mut quiche::Connection, session_id: u32) {
+    conn.dgram_purge_outgoing(|frame| {
+        frame.len() >= 4
+            && u32::from_be_bytes(frame[..4].try_into().expect("fixed slice")) == session_id
+    });
+}
+
+/// Drop every QUIC DATAGRAM fragment whose association closed after the
+/// command entered the driver. Commands still waiting in the mailbox carry
+/// the same close state and are rejected when consumed; this purge covers
+/// the ones already copied into quiche.
+fn purge_closed_udp_sessions(st: &mut State, conn: &mut quiche::Connection) {
+    let closed = st
+        .udp_sessions
+        .iter()
+        .filter_map(|(&id, entry)| entry.close.is_closed().then_some(id))
+        .collect::<Vec<_>>();
+    for session_id in closed {
+        purge_udp_session(conn, session_id);
+        if let Some(entry) = st.udp_sessions.remove(&session_id) {
+            entry.close.mark_driver_done();
+        }
+    }
 }
 
 fn send_udp(
@@ -1020,6 +1069,7 @@ async fn flush_send(
     out: &mut [u8],
 ) -> std::io::Result<()> {
     loop {
+        purge_closed_udp_sessions(st, conn);
         let (write, info) = match conn.send(out) {
             Ok(v) => v,
             Err(quiche::Error::Done) => return Ok(()),

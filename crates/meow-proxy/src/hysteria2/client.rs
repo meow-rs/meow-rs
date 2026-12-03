@@ -9,7 +9,7 @@ use super::config::Config;
 use super::driver::{self, Cmd, ConnHandle, DriverSocket};
 use super::proto;
 use super::tcp::DuplexStream;
-use super::udp::UdpSession;
+use super::udp::{UdpCloseState, UdpSession};
 use super::{Error, Result};
 use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
 use meow_common::atomic::{AtomicU, Uint};
@@ -175,13 +175,22 @@ impl ReconnectableClient {
             return Err(Error::protocol("UDP disabled by hysteria2 server"));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
+        let close = UdpCloseState::new();
         handle
             .cmd_tx
-            .send(Cmd::RegisterUdp { reply: reply_tx })
+            .send(Cmd::RegisterUdp {
+                reply: reply_tx,
+                close: close.clone(),
+            })
             .await
             .map_err(|_| Error::Closed)?;
         let (session_id, rx) = reply_rx.await.map_err(|_| Error::Closed)?;
-        Ok(UdpSession::new(session_id, handle.cmd_tx.clone(), rx))
+        Ok(UdpSession::new(
+            session_id,
+            handle.cmd_tx.clone(),
+            rx,
+            close,
+        ))
     }
 
     /// Round-robin over the pool and hand out the claimed slot's live

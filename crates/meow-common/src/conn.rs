@@ -106,6 +106,11 @@ pub trait ProxyPacketConn: Send + Sync {
     fn local_addr(&self) -> Result<SocketAddr>;
     fn close(&self) -> Result<()>;
 
+    /// Wait until datagrams accepted before `close` can no longer be
+    /// emitted by this conn's internal queues. The default conn hands
+    /// writes synchronously to its transport and has no such queue.
+    async fn writes_quiesced(&self) {}
+
     /// This conn's synchronous-poll view, if it has one — a capability
     /// interface in the spirit of [`ProxyConn::tcp_stream`]: `Some` only
     /// where every hop between buffer and wire completes inside one

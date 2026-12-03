@@ -9,14 +9,125 @@ use super::{Error, Result};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const FRAGMENT_TTL: Duration = Duration::from_secs(10);
+
+const CLOSE_BIT: u8 = 1;
+const SESSION_DONE_BIT: u8 = 2;
+const DRIVER_DONE_BIT: u8 = 4;
+
+/// Shared close/settlement state for one UDP association. `close` is
+/// synchronous admission control; the two done bits are independent
+/// barriers for the adapter command task and the driver's QUIC queue.
+#[derive(Clone)]
+pub(crate) struct UdpCloseState {
+    inner: std::sync::Arc<UdpCloseInner>,
+}
+
+struct UdpCloseInner {
+    bits: AtomicU64,
+    changed: watch::Sender<u8>,
+}
+
+impl UdpCloseState {
+    pub(crate) fn new() -> Self {
+        let (changed, _) = watch::channel(0u8);
+        Self {
+            inner: std::sync::Arc::new(UdpCloseInner {
+                bits: AtomicU64::new(0),
+                changed,
+            }),
+        }
+    }
+
+    fn bits(&self) -> u8 {
+        self.inner.bits.load(Ordering::Acquire) as u8
+    }
+
+    fn set(&self, bit: u8) {
+        self.inner.bits.fetch_or(u64::from(bit), Ordering::AcqRel);
+        self.inner.changed.send_modify(|bits| *bits |= bit);
+    }
+
+    pub(crate) fn close(&self) {
+        self.set(CLOSE_BIT);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.bits() & CLOSE_BIT != 0
+    }
+
+    pub(crate) fn mark_session_done(&self) {
+        self.set(SESSION_DONE_BIT);
+    }
+
+    pub(crate) fn mark_driver_done(&self) {
+        self.set(DRIVER_DONE_BIT);
+    }
+
+    pub(crate) fn same(a: &Self, b: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&a.inner, &b.inner)
+    }
+
+    pub(crate) async fn wait_closed(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let mut rx = self.inner.changed.subscribe();
+        while !self.is_closed() {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(crate) async fn quiesced(&self) {
+        const DONE: u8 = SESSION_DONE_BIT | DRIVER_DONE_BIT;
+        if self.bits() & DONE == DONE {
+            return;
+        }
+        let mut rx = self.inner.changed.subscribe();
+        while self.bits() & DONE != DONE {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// A lightweight close handle that survives moving the session into its
+/// adapter task.
+#[derive(Clone)]
+pub(crate) struct UdpSessionCloser {
+    session_id: u32,
+    cmd_tx: mpsc::Sender<Cmd>,
+    close: UdpCloseState,
+}
+
+impl UdpSessionCloser {
+    pub(crate) fn close(&self) {
+        self.close.close();
+        if matches!(
+            self.cmd_tx.try_send(Cmd::UnregisterUdp {
+                session_id: self.session_id,
+            }),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ) {
+            self.close.mark_driver_done();
+        }
+    }
+
+    pub(crate) fn state(&self) -> &UdpCloseState {
+        &self.close
+    }
+}
 
 pub struct UdpSession {
     session_id: u32,
     cmd_tx: mpsc::Sender<Cmd>,
     packets: mpsc::Receiver<UdpMessage>,
+    close: UdpCloseState,
     defragger: UdpDefragger,
     /// This session's dropped-datagram count — see [`note_drop`].
     dropped: AtomicU64,
@@ -27,17 +138,34 @@ impl UdpSession {
         session_id: u32,
         cmd_tx: mpsc::Sender<Cmd>,
         packets: mpsc::Receiver<UdpMessage>,
+        close: UdpCloseState,
     ) -> Self {
         Self {
             session_id,
             cmd_tx,
             packets,
+            close,
             defragger: UdpDefragger::new(),
             dropped: AtomicU64::new(0),
         }
     }
 
+    pub(crate) fn closer(&self) -> UdpSessionCloser {
+        UdpSessionCloser {
+            session_id: self.session_id,
+            cmd_tx: self.cmd_tx.clone(),
+            close: self.close.clone(),
+        }
+    }
+
+    pub(crate) fn close_state(&self) -> UdpCloseState {
+        self.close.clone()
+    }
+
     pub fn send(&self, data: &[u8], addr: &str) -> Result<()> {
+        if self.close.is_closed() {
+            return Err(Error::Closed);
+        }
         if data.len() > MAX_UDP_SIZE {
             // Too big for the protocol: drop it as a link would, rather
             // than fail the whole association (same teardown as `Full`).
@@ -60,6 +188,7 @@ impl UdpSession {
             session_id: self.session_id,
             addr: addr.to_string(),
             data: data.to_vec(),
+            close: self.close.clone(),
         }) {
             // A full driver queue is congestion, not a dead session: drop
             // the datagram as UDP would (reported on OpenWrt). Reporting
@@ -104,9 +233,15 @@ pub(super) fn note_drop(dropped: &AtomicU64, reason: impl std::fmt::Display) {
 
 impl Drop for UdpSession {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.try_send(Cmd::UnregisterUdp {
-            session_id: self.session_id,
-        });
+        self.close.close();
+        if matches!(
+            self.cmd_tx.try_send(Cmd::UnregisterUdp {
+                session_id: self.session_id,
+            }),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ) {
+            self.close.mark_driver_done();
+        }
     }
 }
 
@@ -222,7 +357,7 @@ mod tests {
     fn send_drops_on_full_queue_and_fails_only_when_closed() {
         let (tx, rx) = mpsc::channel(1);
         let (_ptx, prx) = mpsc::channel(1);
-        let session = UdpSession::new(7, tx, prx);
+        let session = UdpSession::new(7, tx, prx, UdpCloseState::new());
         session.send(b"a", "1.2.3.4:5").expect("queued");
         session
             .send(b"b", "1.2.3.4:5")

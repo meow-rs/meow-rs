@@ -301,6 +301,8 @@ enum UdpCommand {
 
 pub struct Hy2PacketConn {
     commands: mpsc::Sender<UdpCommand>,
+    closer: crate::hysteria2::UdpSessionCloser,
+    close_state: crate::hysteria2::UdpCloseState,
     packets: Mutex<mpsc::Receiver<Result<(Bytes, SocketAddr)>>>,
     /// A chained `UdpTarget::Name` binds the session to the domain: every
     /// datagram's address field carries `host:port` verbatim and the
@@ -312,9 +314,26 @@ impl Hy2PacketConn {
     fn new(session: crate::hysteria2::UdpSession, write_target: Option<String>) -> Self {
         let (command_tx, command_rx) = mpsc::channel(UDP_COMMAND_QUEUE);
         let (packet_tx, packet_rx) = mpsc::channel(UDP_PACKET_QUEUE);
-        tokio::spawn(run_udp_session(session, command_rx, packet_tx));
+        let closer = session.closer();
+        let close_state = closer.state().clone();
+        let session_done = close_state.clone();
+        tokio::spawn(async move {
+            // Own the completion marker before the first poll: cancellation
+            // or an immediate command-channel close still publishes the
+            // adapter half of the close barrier.
+            struct SessionDone(crate::hysteria2::UdpCloseState);
+            impl Drop for SessionDone {
+                fn drop(&mut self) {
+                    self.0.mark_session_done();
+                }
+            }
+            let _done = SessionDone(session_done);
+            run_udp_session(session, command_rx, packet_tx).await;
+        });
         Self {
             commands: command_tx,
+            closer,
+            close_state,
             packets: Mutex::new(packet_rx),
             write_target,
         }
@@ -326,11 +345,15 @@ async fn run_udp_session(
     mut commands: mpsc::Receiver<UdpCommand>,
     packets: mpsc::Sender<Result<(Bytes, SocketAddr)>>,
 ) {
+    let close = session.close_state();
     loop {
+        if close.is_closed() {
+            return;
+        }
         tokio::select! {
             command = commands.recv() => {
                 match command {
-                    Some(UdpCommand::Send { data, addr, done }) => {
+                    Some(UdpCommand::Send { data, addr, done }) if !close.is_closed() => {
                         let len = data.len();
                         let result = session
                             .send(&data, &addr)
@@ -338,7 +361,7 @@ async fn run_udp_session(
                             .map_err(|e| hy2_error("udp send", e));
                         let _ = done.send(result);
                     }
-                    Some(UdpCommand::Close) | None => return,
+                    Some(UdpCommand::Send { .. }) | Some(UdpCommand::Close) | None => return,
                 }
             }
             received = session.recv() => {
@@ -350,8 +373,14 @@ async fn run_udp_session(
                         // with a fatal read error.
                         match addr.parse::<SocketAddr>() {
                             Ok(src) => {
-                                if packets.send(Ok((Bytes::from(data), src))).await.is_err() {
-                                    return;
+                                let item = Ok((Bytes::from(data), src));
+                                tokio::select! {
+                                    sent = packets.send(item) => {
+                                        if sent.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    _ = close.wait_closed() => return,
                                 }
                             }
                             Err(e) => debug!(
@@ -385,6 +414,9 @@ impl ProxyPacketConn for Hy2PacketConn {
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
+        if self.close_state.is_closed() {
+            return Err(MeowError::Proxy("hysteria2 udp: session closed".into()));
+        }
         let (done_tx, done_rx) = oneshot::channel();
         let addr = match &self.write_target {
             Some(t) => t.clone(),
@@ -408,8 +440,14 @@ impl ProxyPacketConn for Hy2PacketConn {
     }
 
     fn close(&self) -> Result<()> {
+        self.closer.close();
         let _ = self.commands.try_send(UdpCommand::Close);
         Ok(())
+    }
+
+    async fn writes_quiesced(&self) {
+        let _ = self.close();
+        self.close_state.quiesced().await;
     }
 }
 
@@ -503,6 +541,7 @@ impl ProxyAdapter for Hy2Adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn base_options() -> Hy2Options {
         Hy2Options {
@@ -684,5 +723,45 @@ mod tests {
             Err(other) => panic!("expected NotSupported, got {other:?}"),
             Ok(_) => panic!("oversized domain target must not associate"),
         }
+    }
+    /// Closing the adapter conn must not publish its write barrier when
+    /// the driver side is still holding the association. This controlled
+    /// mailbox stands in for the driver: the barrier completes only after
+    /// the unregister command is consumed and the driver half is settled.
+    #[tokio::test]
+    async fn packet_conn_write_barrier_waits_for_session_and_driver() {
+        use crate::hysteria2::Cmd;
+        use crate::hysteria2::{UdpCloseState, UdpSession};
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (_packet_tx, packet_rx) = mpsc::channel(1);
+        let close = UdpCloseState::new();
+        let driver_close = close.clone();
+        let session = UdpSession::new(3, cmd_tx, packet_rx, close);
+        let conn = Hy2PacketConn::new(session, None);
+
+        conn.close().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), conn.writes_quiesced())
+                .await
+                .is_err(),
+            "barrier must wait while the driver mailbox still owns the close"
+        );
+        let consumer = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if matches!(cmd, Cmd::UnregisterUdp { session_id: 3 }) {
+                    driver_close.mark_driver_done();
+                    return;
+                }
+            }
+            driver_close.mark_driver_done();
+        });
+        tokio::time::timeout(Duration::from_secs(1), consumer)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), conn.writes_quiesced())
+            .await
+            .unwrap();
     }
 }

@@ -123,6 +123,10 @@ impl ProxyPacketConn for ArcPacketConn {
         self.0.close()
     }
 
+    async fn writes_quiesced(&self) {
+        self.0.writes_quiesced().await;
+    }
+
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
         self.0.local_udp_destination(requested)
     }

@@ -813,8 +813,14 @@ mod packet_conn_socket {
             let writer_conn = Arc::clone(&conn);
             // The completion owner must already be a captured field of the
             // spawned future. Constructing it in the future body instead
-            // leaves an abort-before-first-poll with nothing to drop.
-            let write_done = WriteStopMark(pump_write_stop);
+            // leaves an abort-before-first-poll with nothing to drop. Its
+            // drop starts the front's queue-drain barrier; only that
+            // barrier may publish wire quiescence.
+            let write_done = WriteStopMark {
+                stop: pump_write_stop,
+                conn: Arc::clone(&conn),
+                runtime: tokio::runtime::Handle::current(),
+            };
             let write_task = tokio::spawn(async move {
                 let _write_done = write_done;
                 while let Some(pkt) = out_rx.recv().await {
@@ -962,11 +968,21 @@ mod packet_conn_socket {
         }
     }
 
-    struct WriteStopMark(SocketIoStop);
+    struct WriteStopMark {
+        stop: SocketIoStop,
+        conn: Arc<dyn meow_common::ProxyPacketConn>,
+        runtime: tokio::runtime::Handle,
+    }
 
     impl Drop for WriteStopMark {
         fn drop(&mut self) {
-            self.0.mark();
+            let _ = self.conn.close();
+            let conn = Arc::clone(&self.conn);
+            let stop = self.stop.clone();
+            self.runtime.spawn(async move {
+                conn.writes_quiesced().await;
+                stop.mark();
+            });
         }
     }
 
@@ -2214,6 +2230,10 @@ impl ProxyPacketConn for CountedHopPacketConn {
 
     fn close(&self) -> meow_common::Result<()> {
         self.conn.close()
+    }
+
+    async fn writes_quiesced(&self) {
+        self.conn.writes_quiesced().await;
     }
 
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
