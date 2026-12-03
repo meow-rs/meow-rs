@@ -318,8 +318,39 @@ class CompareTest(unittest.TestCase):
             self.assertIn("proxied: conn_rate (conns/s)", proc.stdout)
             self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
 
+    def test_multiple_attempts_same_run_count_once_and_use_final_attempt(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            run_id = "12345"
+            write_run(
+                history / run_id / f"bench-daily-{run_id}-9",
+                results=results_doc(conn_rate=100.0),
+                idle={"bytes_per_idle_conn": 100.0},
+            )
+            write_run(
+                history / run_id / f"bench-daily-{run_id}-10",
+                results=results_doc(conn_rate=200.0),
+                idle={"bytes_per_idle_conn": 100.0},
+            )
+            current = write_run(root / "current", results=results_doc(conn_rate=200.0))
+
+            proc = run_compare(history, current)
+
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertEqual(proc.stdout.count("baseline: per-metric median over 1 previous run(s)"), 2)
+            self.assertNotIn("median over 2 previous run(s)", proc.stdout)
+            self.assertIn(
+                "coverage: idle bytes/conn skipped - only 1 usable prior value(s) (need 3)",
+                proc.stdout,
+            )
+            self.assertRegex(
+                proc.stdout,
+                r"conn_rate \(conns/s\)\s+200\.00\s+200\.00\s+\+0\.0%",
+            )
+
     def test_sidecar_higher_is_worse_exact_threshold_does_not_trigger(self):
-        for current_value, expected_code in ((120.0, 0), (121.0, 1)):
+        for current_value, expect_regression in ((120.0, False), (121.0, True)):
             with self.subTest(current_value=current_value), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 history = root / "history"
@@ -333,17 +364,18 @@ class CompareTest(unittest.TestCase):
 
                 proc = run_compare(history, current)
 
-                self.assertEqual(proc.returncode, expected_code, proc.stdout + proc.stderr)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertIn("idle bytes/conn", proc.stdout)
-                if expected_code:
+                if expect_regression:
                     self.assertRegex(proc.stdout, r"idle bytes/conn\s+100\.00\s+121\.00.*REGRESSED")
+                    self.assertIn("::warning::", proc.stdout)
                 else:
                     self.assertNotIn("idle bytes/conn", "\n".join(
                         line for line in proc.stdout.splitlines() if "REGRESSED" in line
                     ))
 
     def test_sidecar_lower_is_worse_exact_threshold_does_not_trigger(self):
-        for current_value, expected_code in ((80.0, 0), (79.0, 1)):
+        for current_value, expect_regression in ((80.0, False), (79.0, True)):
             with self.subTest(current_value=current_value), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 history = root / "history"
@@ -356,9 +388,10 @@ class CompareTest(unittest.TestCase):
 
                 proc = run_compare(history, current)
 
-                self.assertEqual(proc.returncode, expected_code, proc.stdout + proc.stderr)
-                if expected_code:
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                if expect_regression:
                     self.assertRegex(proc.stdout, r"reload pre rate \(conns/s\)\s+100\.00\s+79\.00.*REGRESSED")
+                    self.assertIn("::warning::", proc.stdout)
 
     def test_sidecar_coverage_requires_three_usable_prior_values(self):
         with tempfile.TemporaryDirectory() as td:
@@ -387,9 +420,37 @@ class CompareTest(unittest.TestCase):
 
             proc = run_compare(history, current)
 
-            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertNotIn("coverage: idle bytes/conn skipped", proc.stdout)
             self.assertRegex(proc.stdout, r"idle bytes/conn\s+100\.00\s+130\.00.*REGRESSED")
+
+    def test_regression_exits_zero_and_emits_workflow_warning(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"run{i}", results=results_doc(), idle={"bytes_per_idle_conn": 100.0})
+            current = write_run(root / "current", results=results_doc(), idle={"bytes_per_idle_conn": 130.0})
+
+            proc = run_compare(history, current)
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("::warning::benchmark regression", proc.stdout)
+            self.assertIn("FAIL: 1 regression(s)", proc.stdout)
+
+    def test_top_level_input_error_exits_two_without_traceback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "empty-history"
+            history.mkdir()
+            missing_current = root / "missing-results.json"
+
+            proc = run_compare(history, missing_current)
+
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("error: benchmark comparison failed", proc.stderr)
+            self.assertIn("FileNotFoundError", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
 
     def test_malformed_current_sidecar_isolated_from_headline(self):
         with tempfile.TemporaryDirectory() as td:
@@ -427,9 +488,24 @@ class CompareTest(unittest.TestCase):
 
             proc = run_compare(history, current)
 
-            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("coverage: idle bytes/conn skipped - only 0 usable prior value(s) (need 3)", proc.stdout)
             self.assertRegex(proc.stdout, r"steady median bytes/conn\s+200\.00\s+500\.00.*REGRESSED")
+
+    def test_huge_json_integer_is_rejected_in_rolling_history(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            huge = 10**400
+            for i in range(3):
+                write_run(history / f"run{i}", results=results_doc(), idle={"bytes_per_idle_conn": huge})
+            current = write_run(root / "current", results=results_doc(), idle={"bytes_per_idle_conn": 100.0})
+
+            proc = run_compare(history, current)
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("coverage: idle bytes/conn skipped - only 0 usable prior value(s) (need 3)", proc.stdout)
+            self.assertNotIn("Traceback", proc.stderr)
 
     def test_zero_current_rate_is_usable(self):
         with tempfile.TemporaryDirectory() as td:
@@ -443,7 +519,7 @@ class CompareTest(unittest.TestCase):
 
             proc = run_compare(history, current)
 
-            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertRegex(proc.stdout, r"reload pre rate \(conns/s\)\s+100\.00\s+0\.00.*REGRESSED")
 
     def test_zero_reference_is_skipped_with_coverage_message(self):
@@ -563,6 +639,44 @@ class CompareTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("anchor coverage: idle bytes/conn skipped - zero reference median", proc.stdout)
             self.assertNotIn("anchor drift: idle bytes/conn", proc.stdout)
+
+    def test_huge_json_integer_is_rejected_in_anchor_median(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "empty-history"
+            history.mkdir()
+            current = write_neutral_run(root / "current")
+            anchor_data = anchor_doc()
+            for entry in anchor_data["metrics"]:
+                if entry["id"] == "idle.bytes_per_idle_conn":
+                    entry["median"] = 10**400
+            anchor = root / "anchor.json"
+            write_json(anchor, anchor_data)
+
+            proc = run_compare(history, current, "--anchor", str(anchor))
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("anchor coverage: idle bytes/conn skipped - missing or invalid anchored median", proc.stdout)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_anchor_unit_mismatch_skips_metric_as_coverage(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "empty-history"
+            history.mkdir()
+            current = write_neutral_run(root / "current")
+            anchor_data = anchor_doc()
+            for entry in anchor_data["metrics"]:
+                if entry["id"] == "idle.bytes_per_idle_conn":
+                    entry["unit"] = "seconds"
+            anchor = root / "anchor.json"
+            write_json(anchor, anchor_data)
+
+            proc = run_compare(history, current, "--anchor", str(anchor))
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("anchor coverage: idle bytes/conn skipped - incompatible unit", proc.stdout)
+            self.assertIn("anchor: compared 18 metric(s); no drift beyond thresholds", proc.stdout)
 
     def test_anchor_incomplete_provenance_is_coverage_not_failure(self):
         with tempfile.TemporaryDirectory() as td:

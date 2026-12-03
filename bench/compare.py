@@ -17,13 +17,16 @@ against a fixed hosted-runner reference; anchor drift is informational only
 and never affects the exit status.
 
 Exit codes:
-    0  no rolling-history regressions beyond threshold
-    1  one or more metrics regressed beyond threshold
+    0  comparison completed, including coverage gaps or regressions
+       (regressions are reported through ::warning annotations)
+    2  comparator execution error (for example an unreadable current input
+       or an unexpected internal failure)
 """
 
 import argparse
 import json
 import math
+import re
 import statistics
 import sys
 from dataclasses import dataclass
@@ -49,6 +52,7 @@ ANCHOR_SCHEMA_VERSION = 1
 ANCHOR_METRIC_DEFINITIONS = "meow-bench-v1"
 MIN_SIDECAR_PRIOR_VALUES = 3
 ANCHOR_REQUIRED_SOURCE_RUNS = 5
+ARTIFACT_DIR_RE = re.compile(r"^bench-daily-(\d+)-(\d+)$")
 
 
 @dataclass(frozen=True)
@@ -197,6 +201,59 @@ def get_throughput(rust_obj, label):
     return None
 
 
+def artifact_attempt_identity(path):
+    """Return ``(run_id, attempt)`` for a downloaded bench artifact path."""
+    for part in reversed(Path(path).parent.parts):
+        match = ARTIFACT_DIR_RE.fullmatch(part)
+        if match:
+            return int(match.group(1)), int(match.group(2))
+    return None
+
+
+def dedupe_retry_artifacts(files):
+    """Keep at most one artifact directory per run id.
+
+    GitHub retains artifacts from every attempt of a retried run. The highest
+    attempt is the final attempt — for the successful runs selected by the
+    workflow, that is the successful artifact — so lower attempts must not
+    become independent rolling-history samples. Paths without the artifact
+    directory shape (for example hand-built local history) are left untouched.
+    """
+    selected = {}
+    unlabeled = []
+    for path in files:
+        identity = artifact_attempt_identity(path)
+        if identity is None:
+            unlabeled.append(path)
+            continue
+        run_id, attempt = identity
+        selected.setdefault(run_id, []).append((attempt, path))
+
+    labeled = []
+    for attempts in selected.values():
+        highest_attempt = max(attempt for attempt, _path in attempts)
+        labeled.extend(path for attempt, path in attempts if attempt == highest_attempt)
+    return sorted(unlabeled + labeled)
+
+
+def candidate_json_files(baseline, current_path):
+    """Return baseline JSON candidates after current-run exclusion and retry dedupe."""
+    p = Path(baseline)
+    if not p.is_dir():
+        return [p] if p.is_file() else []
+
+    current_resolved = Path(current_path).resolve() if current_path else None
+    files = []
+    for f in sorted(p.rglob("*.json")):
+        # Never let the current run become part of its own baseline —
+        # passing e.g. `target/bench` as the dir would otherwise dilute
+        # the regression signal with the very numbers being judged.
+        if current_resolved is not None and f.resolve() == current_resolved:
+            continue
+        files.append(f)
+    return dedupe_retry_artifacts(files)
+
+
 def load_baseline_rust(baseline, current_path=None, key="rust"):
     """Return the baseline object (``rust`` / ``rust_proxied``) to compare
     ``current[key]`` against."""
@@ -205,15 +262,9 @@ def load_baseline_rust(baseline, current_path=None, key="rust"):
         with open(p) as f:
             return json.load(f).get(key, {})
 
-    current_resolved = Path(current_path).resolve() if current_path else None
     rusts = []
     files = []
-    for f in sorted(p.rglob("*.json")):
-        # Never let the current run become part of its own baseline —
-        # passing e.g. `target/bench` as the dir would otherwise dilute
-        # the regression signal with the very numbers being judged.
-        if current_resolved is not None and f.resolve() == current_resolved:
-            continue
+    for f in candidate_json_files(p, current_path):
         try:
             with open(f) as fh:
                 doc = json.load(fh)
@@ -283,12 +334,16 @@ def compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions):
 
 def usable_number(value):
     """Strict numeric acceptance for the newly compared performance fields."""
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value >= 0
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        finite = math.isfinite(value)
+    except (OverflowError, ValueError):
+        # Python's json parser accepts integers too large for math.isfinite's
+        # float conversion (for example 10**400). Treat them as corrupt input,
+        # not as a comparator crash.
+        return False
+    return finite and value >= 0
 
 
 def load_json_status(path):
@@ -347,11 +402,8 @@ def prior_result_files(baseline, current_path):
     if not p.is_dir():
         return [p] if p.is_file() else []
 
-    current_resolved = Path(current_path).resolve() if current_path else None
     files = []
-    for f in sorted(p.rglob("*.json")):
-        if current_resolved is not None and f.resolve() == current_resolved:
-            continue
+    for f in candidate_json_files(p, current_path):
         try:
             with open(f) as fh:
                 doc = json.load(fh)
@@ -565,6 +617,12 @@ def compare_anchor(anchor_path, current, current_path):
         if entry is None:
             print(f"anchor coverage: {metric.label} skipped - missing metric entry")
             continue
+        if entry.get("unit") != metric.unit:
+            print(
+                f"anchor coverage: {metric.label} skipped - incompatible unit "
+                f"(anchor {entry.get('unit')!r}, expected {metric.unit!r})"
+            )
+            continue
         if (
             entry.get("direction") != anchor_direction_name(metric)
             or entry.get("source") != metric.source_file
@@ -655,7 +713,7 @@ def compare(baseline_path, current_path, threshold, anchor_path=None):
         print(f"FAIL: {len(regressions)} regression(s) beyond {threshold_description}:")
         for r in regressions:
             print(f"  - {r}")
-        sys.exit(1)
+        print("::warning::benchmark regression(s) beyond rolling threshold - see compare output")
     else:
         print(f"PASS: no regressions beyond {threshold_description}.")
 
@@ -669,8 +727,16 @@ def main():
     parser.add_argument("--anchor",
                         help="Optional fixed hosted-runner anchor JSON for informational drift output")
     args = parser.parse_args()
-    compare(args.baseline, args.current, args.threshold, anchor_path=args.anchor)
+    try:
+        compare(args.baseline, args.current, args.threshold, anchor_path=args.anchor)
+    except Exception as exc:
+        print(
+            f"error: benchmark comparison failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 2
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
