@@ -46,7 +46,7 @@ impl ClientIdentity {
         // spec's zero-credential clause extends to temporaries, so the
         // buffer scrubs itself on every exit path. boring's BigNum copy
         // inside the parsed key is OpenSSL-managed and out of reach.
-        let der = zeroize::Zeroizing::new(decode_key_base64(private_key)?);
+        let der = decode_key_base64(private_key)?;
         let key = parse_p256_private_key(&der)?;
         let certificate = self_signed_client_certificate(&key)?;
         Ok(Self { key, certificate })
@@ -112,7 +112,7 @@ impl KeyParseError {
     }
 }
 
-fn decode_key_base64(input: &str) -> Result<Vec<u8>, KeyParseError> {
+fn decode_key_base64(input: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, KeyParseError> {
     let input = input.trim();
     if input.is_empty() || input.len() > MAX_KEY_B64 {
         return Err(KeyParseError::InvalidBase64);
@@ -132,9 +132,14 @@ fn decode_key_base64(input: &str) -> Result<Vec<u8>, KeyParseError> {
         (false, true) => &STANDARD,
         (false, false) => &STANDARD_NO_PAD,
     };
+    // `decode` allocates its own Vec and drops the partially filled
+    // buffer unscrubbed when the input turns out to be malformed —
+    // decode into a zeroizing sink so even the failure path scrubs.
+    let mut out = zeroize::Zeroizing::new(Vec::new());
     engine
-        .decode(input)
-        .map_err(|_| KeyParseError::InvalidBase64)
+        .decode_vec(input, &mut *out)
+        .map_err(|_| KeyParseError::InvalidBase64)?;
+    Ok(out)
 }
 
 struct DerReader<'a> {
