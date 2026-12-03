@@ -1392,7 +1392,7 @@ mod tests {
         ))));
         let adapter = MasqueAdapter::new(v4_only_config())
             .with_resolver(Arc::new(V6FirstResolver))
-            .with_destination_dns_cell(cell.clone());
+            .with_destination_dns_cell(std::sync::Arc::clone(&cell));
         let meta = Metadata {
             network: Network::Tcp,
             host: "inner.example".into(),
@@ -1464,7 +1464,7 @@ mod tests {
         let dialer = Arc::new(TargetCapturingDialer {
             targets: Mutex::new(Vec::new()),
         });
-        let dialer_dyn: Arc<dyn TcpDialer> = dialer.clone();
+        let dialer_dyn: Arc<dyn TcpDialer> = Arc::<TargetCapturingDialer>::clone(&dialer);
         let _ = adapter.bind_via_dialer(&dialer_dyn).await;
         let targets = dialer.targets.lock().unwrap();
         assert!(!targets.is_empty(), "the front must be dialed");

@@ -9798,10 +9798,10 @@ tls: true
     #[cfg(feature = "masque")]
     #[test]
     fn masque_provider_failure_classifies_for_placeholder() {
-        let cfg = proxy_config(&format!(
+        let cfg = proxy_config(
             "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: bad\npublic-key: bad\n\
-             ip: 172.16.0.2\n"
-        ));
+             ip: 172.16.0.2\n",
+        );
         assert!(
             parse_masque("m", &cfg).is_err(),
             "the node must actually fail parsing for the classification to matter"

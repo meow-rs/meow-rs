@@ -2348,6 +2348,12 @@ mod tests {
     /// MASQUE-contract source check: datagrams from a foreign source
     /// never surface through a filtered socket — neither the async
     /// pump path — while the matching peer's datagrams pass.
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
     #[tokio::test]
     async fn source_filtered_socket_drops_foreign_datagrams() {
         use super::packet_conn_socket::PacketConnSocket;

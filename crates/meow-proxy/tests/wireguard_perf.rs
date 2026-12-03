@@ -120,6 +120,7 @@ const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
 const TCP_ACK: u8 = 0x10;
 
+#[derive(Clone, Copy)]
 struct TcpSeg<'a> {
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,

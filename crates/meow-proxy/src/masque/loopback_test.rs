@@ -282,9 +282,8 @@ async fn serve_echo(
             if let Some(capsule) = &behavior.post_capsule {
                 while capsule_offset < capsule.len() {
                     match h3c.send_body(peer, stream, &capsule[capsule_offset..], false) {
-                        Ok(0) => break,
+                        Ok(0) | Err(_) => break,
                         Ok(w) => capsule_offset += w,
-                        Err(_) => break,
                     }
                 }
                 if capsule_offset == capsule.len() {
@@ -1741,13 +1740,11 @@ async fn concurrent_same_generation_dials_share_typed_round_result() {
         let adapter = std::sync::Arc::clone(&adapter);
         tokio::spawn(async move { adapter.dial_tcp(&meta).await })
     };
-    let ra = match a.await.expect("first waiter joins") {
-        Err(e) => e,
-        Ok(_) => panic!("first waiter must fail"),
+    let Err(ra) = a.await.expect("first waiter joins") else {
+        panic!("first waiter must fail")
     };
-    let rb = match b.await.expect("second waiter joins") {
-        Err(e) => e,
-        Ok(_) => panic!("second waiter must fail"),
+    let Err(rb) = b.await.expect("second waiter joins") else {
+        panic!("second waiter must fail")
     };
     assert!(
         matches!(ra, meow_common::MeowError::HttpConnectFailed(501)),
