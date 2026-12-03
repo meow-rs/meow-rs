@@ -1126,8 +1126,9 @@ fn parse_masque_with_destination(
         None | Some("") => meow_proxy::masque::DEFAULT_SNI.to_string(),
         Some(s) => {
             // `is_valid_host` also accepts IP literals, which an SNI
-            // ClientHello must never carry — reject them first.
-            if s.parse::<IpAddr>().is_ok() || !meow_common::is_valid_host(s) {
+            // ClientHello must never carry — reject every repository
+            // literal spelling first, bracketed IPv6 included.
+            if meow_common::metadata_ip_literal(s).is_some() || !meow_common::is_valid_host(s) {
                 return Err(format!("{tag}: 'sni' must be a valid DNS hostname"));
             }
             s.to_string()
@@ -6422,6 +6423,8 @@ mod tests {
             "sni: 'host.example:443'\n",
             "sni: https://host.example\n",
             "sni: 192.0.2.1\n",
+            "sni: '[::1]'\n",
+            "sni: 2001:db8::1\n",
             "sni: 'bad host.example'\n",
             "sni: 'ho..st.example'\n",
         ] {
