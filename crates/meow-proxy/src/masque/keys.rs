@@ -137,7 +137,7 @@ fn decode_key_base64(input: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, KeyPars
     // decode into a zeroizing sink so even the failure path scrubs.
     let mut out = zeroize::Zeroizing::new(Vec::new());
     engine
-        .decode_vec(input, &mut *out)
+        .decode_vec(input, &mut out)
         .map_err(|_| KeyParseError::InvalidBase64)?;
     Ok(out)
 }

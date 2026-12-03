@@ -308,8 +308,7 @@ enum Stage {
 fn keepalive_interval(conn: &quiche::Connection) -> Duration {
     let peer_idle_ms = conn
         .peer_transport_params()
-        .map(|p| p.max_idle_timeout)
-        .unwrap_or(0);
+        .map_or(0, |p| p.max_idle_timeout);
     keepalive_interval_from(peer_idle_ms)
 }
 
@@ -809,7 +808,7 @@ impl MasqueWire {
                     if let Some(value) = list
                         .iter()
                         .find(|h| h.name() == b"capsule-protocol")
-                        .map(|h| h.value())
+                        .map(quiche::h3::NameValue::value)
                     {
                         if value != b"?1" {
                             warn!(
@@ -1543,7 +1542,7 @@ impl MasqueDriver {
                 .front()
                 .and_then(|(_, at)| *at)
                 .filter(|at| *at > StdInstant::now())
-                .map(|at| tokio::time::Instant::from_std(at));
+                .map(tokio::time::Instant::from_std);
 
             let delay = self.pass_delay(pass_bytes);
             tokio::select! {
