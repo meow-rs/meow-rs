@@ -1347,9 +1347,8 @@ mod tests {
                 assert_eq!(stack.tcp.len(), 1);
                 drop(rx);
             } else {
-                let err = match rx.blocking_recv().expect("reply") {
-                    Err(e) => e,
-                    Ok(_) => panic!("second dial must fail at capacity"),
+                let Err(err) = rx.blocking_recv().expect("reply") else {
+                    panic!("second dial must fail at capacity")
                 };
                 assert!(
                     err.is_local_resource_error(),
@@ -1366,9 +1365,8 @@ mod tests {
         let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec!["0.0.0.0/0".parse().unwrap()]);
         let (reply, rx) = oneshot::channel();
         stack.udp_bind(allowed, true, false, reply);
-        let err = match rx.blocking_recv().expect("reply") {
-            Err(e) => e,
-            Ok(_) => panic!("bind must fail at capacity"),
+        let Err(err) = rx.blocking_recv().expect("reply") else {
+            panic!("bind must fail at capacity")
         };
         assert!(
             err.is_local_resource_error(),
