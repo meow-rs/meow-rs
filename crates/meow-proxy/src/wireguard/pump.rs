@@ -3246,6 +3246,83 @@ mod tests {
         );
     }
 
+    /// WG's construction of the shared UDP conn stays best-effort and
+    /// uncapped: oversize writes still enqueue, while `close()` is
+    /// actor-visible even when the write queue is full. This is the WG
+    /// pump construction-path regression for the MASQUE P1-7 primitive.
+    #[tokio::test(flavor = "current_thread")]
+    async fn wg_udp_bind_close_reaps_full_queue_and_stays_uncapped() {
+        use futures::FutureExt as _;
+
+        let client_secret = x25519::StaticSecret::from([0xdd; 32]);
+        let server_public = x25519::PublicKey::from(&x25519::StaticSecret::from([0xee; 32]));
+        let mut pump = pump_for_test(&test_config(&client_secret, &server_public));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        pump.udp_bind(
+            Arc::new(vec!["0.0.0.0/0".parse().unwrap()]),
+            true,
+            false,
+            reply_tx,
+        );
+        let conn = reply_rx
+            .await
+            .expect("bind reply")
+            .expect("udp_bind succeeds");
+        let conn = Arc::new(conn);
+        let handle = *pump.stack.udp.keys().next().expect("one udp flow");
+        let local = pump.stack.udp[&handle].local;
+        let dst: SocketAddr = "10.9.9.9:53".parse().unwrap();
+
+        // No MASQUE payload ceiling is installed on the WG construction
+        // path: a datagram larger than the inner MTU is still accepted
+        // into the conn queue exactly as before the shared primitive.
+        let oversize = vec![0u8; 2048];
+        assert_eq!(
+            conn.write_packet(&oversize, &dst)
+                .await
+                .expect("uncapped oversize write"),
+            2048
+        );
+        for _ in 1..UDP_WRITE_QUEUE {
+            conn.write_packet(b"x", &dst)
+                .await
+                .expect("fill write queue");
+        }
+        assert_eq!(
+            pump.stack.udp[&handle].write_rx.len(),
+            UDP_WRITE_QUEUE,
+            "the pump has not serviced the queue yet"
+        );
+        assert!(
+            conn.write_packet(b"x", &dst).now_or_never().is_none(),
+            "the write queue must be full before close"
+        );
+
+        let reader_conn = Arc::clone(&conn);
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            reader_conn.read_packet(&mut buf).await
+        });
+        tokio::task::yield_now().await;
+        assert!(!reader.is_finished(), "reader must be parked");
+
+        conn.close().expect("close");
+        pump.service_sockets();
+        assert!(pump.stack.udp.is_empty(), "WG pump reaped the socket");
+        assert!(
+            !pump.stack.used_ports.contains(&local.port()),
+            "WG pump returned the ephemeral port"
+        );
+        let read_result = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("parked read must unblock")
+            .expect("reader task joins");
+        assert!(
+            read_result.is_err(),
+            "closed WG UDP conn must not produce a packet"
+        );
+    }
+
     /// ITEM C1 gate: overflow the inner UDP socket in both directions
     /// and the counters must tally the loss exactly.
     /// * inner→outer: a burst larger than the 256-slot/256 KiB rx
@@ -3589,8 +3666,8 @@ mod tests {
             .out
             .push_back(TcpIo::Data(Bytes::from(vec![0xAB; 32 * 1024])));
         pump.service_sockets(); // the conn→socket drain fills the tx buffer
-                                // The same poll step `run()` executes — the pin is on the
-                                // service-pass poll loop, not on `poll_burst` the helper.
+        // The same poll step `run()` executes — the pin is on the
+        // service-pass poll loop, not on `poll_burst` the helper.
         pump.poll_stack(SmolInstant::now());
         assert!(
             pump.device.tx_queue.len() >= 10,
