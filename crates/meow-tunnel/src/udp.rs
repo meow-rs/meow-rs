@@ -664,9 +664,18 @@ mod tests {
         assert_eq!(stats.proxy_traffic(), by_proxy);
     }
 
+    /// Conn behavior handed out by the UDP stub.
+    #[derive(Clone, Copy)]
+    enum StubConnKind {
+        Noop,
+        PayloadBudget,
+        GenericInvalidInput,
+    }
+
     /// An instant-dial UDP leaf for traffic-attribution tests.
     struct UdpStubProxy {
         name: &'static str,
+        conn: StubConnKind,
         health: ProxyHealth,
     }
 
@@ -688,7 +697,13 @@ mod tests {
             Err(MeowError::NotSupported("stub".into()))
         }
         async fn dial_udp(&self, _metadata: &Metadata) -> MeowResult<Box<dyn ProxyPacketConn>> {
-            Ok(Box::new(NoopPacketConn))
+            match self.conn {
+                StubConnKind::Noop => Ok(Box::new(NoopPacketConn)),
+                StubConnKind::PayloadBudget => Ok(Box::new(OversizeOncePacketConn {
+                    writes: AtomicUsize::new(0),
+                })),
+                StubConnKind::GenericInvalidInput => Ok(Box::new(GenericInvalidInputPacketConn)),
+            }
         }
         fn health(&self) -> &ProxyHealth {
             &self.health
@@ -812,6 +827,7 @@ mod tests {
         let rematch = rematch_member("inspect");
         let transport: Arc<dyn Proxy> = Arc::new(UdpStubProxy {
             name: "transport",
+            conn: StubConnKind::Noop,
             health: ProxyHealth::default(),
         });
         let front = RacedDial {
@@ -852,6 +868,7 @@ mod tests {
                 rematch_member("inspect"),
                 Arc::new(UdpStubProxy {
                     name: "transport",
+                    conn: StubConnKind::Noop,
                     health: ProxyHealth::default(),
                 }),
             ],
@@ -938,6 +955,7 @@ mod tests {
             sel: std::sync::OnceLock::new(),
             inner: UdpStubProxy {
                 name: "flip",
+                conn: StubConnKind::Noop,
                 health: ProxyHealth::default(),
             },
             health: ProxyHealth::default(),
@@ -948,6 +966,7 @@ mod tests {
                 Arc::clone(&flip) as Arc<dyn Proxy>,
                 Arc::new(UdpStubProxy {
                     name: "other",
+                    conn: StubConnKind::Noop,
                     health: ProxyHealth::default(),
                 }),
             ],
@@ -1556,6 +1575,50 @@ mod tests {
         assert!(
             !inner.nat_table.contains_key(&key),
             "generic InvalidInput must keep the upstream-death eviction semantics"
+        );
+    }
+
+    fn install_udp_stub(tunnel: &Tunnel, conn: StubConnKind) {
+        tunnel.set_mode(TunnelMode::Global);
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(
+            SmolStr::new_static("GLOBAL"),
+            Arc::new(UdpStubProxy {
+                name: "stub",
+                conn,
+                health: ProxyHealth::new(),
+            }) as Arc<dyn Proxy>,
+        );
+        tunnel.update_proxies(proxies, Default::default());
+    }
+
+    /// Slow-path positive: the first datagram's typed budget refusal is
+    /// still per-packet even though the association has just been inserted.
+    #[tokio::test]
+    async fn initial_payload_budget_write_does_not_evict_new_session() {
+        let tunnel = mk_tunnel();
+        install_udp_stub(&tunnel, StubConnKind::PayloadBudget);
+        let src = SocketAddr::from(([127, 0, 0, 1], 41010));
+        let dst = SocketAddr::from(([198, 51, 100, 10], 443));
+        handle_udp(tunnel.inner(), &[0u8; 101], src, mk_metadata(src, dst)).await;
+        assert!(
+            tunnel.inner().nat_table.contains_key(&(src, dst)),
+            "typed first-write budget refusal must keep the fresh association"
+        );
+    }
+
+    /// Slow-path narrowing negative: generic `InvalidInput` on the first
+    /// datagram is upstream failure, not a size refusal.
+    #[tokio::test]
+    async fn initial_generic_invalid_input_write_evicts_new_session() {
+        let tunnel = mk_tunnel();
+        install_udp_stub(&tunnel, StubConnKind::GenericInvalidInput);
+        let src = SocketAddr::from(([127, 0, 0, 1], 41011));
+        let dst = SocketAddr::from(([198, 51, 100, 11], 443));
+        handle_udp(tunnel.inner(), &[0u8; 101], src, mk_metadata(src, dst)).await;
+        assert!(
+            !tunnel.inner().nat_table.contains_key(&(src, dst)),
+            "generic first-write InvalidInput must evict the fresh association"
         );
     }
 

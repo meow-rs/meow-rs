@@ -213,9 +213,9 @@ impl MeowError {
 
     /// Wrap a transport-layer `io::Error` at an adapter boundary (e.g.
     /// `ss tcp connect: {e}`). An error carrying a preservable io
-    /// payload (raw errno, explicit admission limit, or errno-less
-    /// `OutOfMemory`), or one carrying the `Unsupported` capability
-    /// class, passes through as
+    /// payload (raw errno, explicit admission limit, typed per-packet
+    /// budget refusal, or errno-less `OutOfMemory`), or one carrying the
+    /// `Unsupported` capability class, passes through as
     /// `Io` verbatim — `Proxy`/`Other` stringification would erase the
     /// classification dead-marking reads to tell local resource
     /// exhaustion and capability refusals from member health (issues
@@ -223,7 +223,10 @@ impl MeowError {
     /// synthesized io errors keep the historical `{context}: {e}`
     /// `Proxy` shape.
     pub fn io_with(context: &str, e: io::Error) -> Self {
-        if Self::io_errno_backed(&e) || is_local_limit(&e) || e.kind() == io::ErrorKind::Unsupported
+        if Self::io_errno_backed(&e)
+            || is_local_limit(&e)
+            || is_payload_budget(&e)
+            || e.kind() == io::ErrorKind::Unsupported
         {
             Self::Io(e)
         } else {
@@ -298,6 +301,8 @@ mod tests {
         };
         assert!(nested.is_per_packet_payload_budget());
         assert!(nested.is_io_kind(io::ErrorKind::InvalidInput));
+        let boundary = MeowError::io_with("adapter", per_packet_payload_budget_error("masque"));
+        assert!(boundary.is_per_packet_payload_budget());
 
         let generic = MeowError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
