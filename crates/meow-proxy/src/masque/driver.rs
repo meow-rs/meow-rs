@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
 use super::ipproc::{process_outbound, validate_inbound, IP_REJECTION_KINDS};
-use super::tls::build_quiche_config;
+use super::tls::{build_quiche_config, LOCAL_IDLE_TIMEOUT_MS};
 use super::wire::{
     decode_ip_datagram, encode_ip_datagram_into, route_advertisement_capsule, CapsuleParser,
 };
@@ -343,25 +343,37 @@ enum Stage {
     Ready,
 }
 
-/// Spec §4 keepalive cadence: 30 seconds at most, halved to the
-/// negotiated idle timeout when the peer's transport parameter is
-/// shorter — a fixed 15 s ping still arrives too late for a peer
-/// enforcing 10 s. Zero peer timeout means the peer never times out,
-/// so the cap governs.
+/// Spec §4 keepalive cadence. quiche 0.30 exposes the peer's transport
+/// parameter but not the negotiated idle timeout, so derive the
+/// effective timeout conservatively as `min(local configured, peer
+/// advertised)`; a zero peer value means the peer imposes no constraint,
+/// not that the local 30 s timeout disappeared. The ping point itself is
+/// not a tick phase: every pass compares it against the absolute
+/// elapsed time since the last wire activity.
 fn keepalive_interval(conn: &quiche::Connection) -> Duration {
     let peer_idle_ms = conn
         .peer_transport_params()
         .map_or(0, |p| p.max_idle_timeout);
-    keepalive_interval_from(peer_idle_ms)
+    keepalive_interval_from(LOCAL_IDLE_TIMEOUT_MS, peer_idle_ms)
 }
 
-fn keepalive_interval_from(peer_idle_ms: u64) -> Duration {
+fn keepalive_interval_from(local_idle_ms: u64, peer_idle_ms: u64) -> Duration {
     const CAP: Duration = Duration::from_secs(30);
-    if peer_idle_ms == 0 {
-        return CAP;
-    }
-    let half = Duration::from_millis(peer_idle_ms) / 2;
+    let effective_ms = if peer_idle_ms == 0 {
+        local_idle_ms
+    } else {
+        local_idle_ms.min(peer_idle_ms)
+    };
+    let half = Duration::from_millis(effective_ms) / 2;
     half.min(CAP).max(Duration::from_millis(250))
+}
+
+/// Whether quiche's deadline has already passed. Checking this before
+/// event selection is the starvation guard: a continuously ready
+/// mailbox or socket may win every biased `select!`, but it cannot push
+/// this service past the next bounded pass.
+fn timer_deadline_expired(deadline: Option<StdInstant>, now: StdInstant) -> bool {
+    deadline.is_some_and(|deadline| deadline <= now)
 }
 
 /// RFC 9000 varint length for a value — the freeze subtracts the exact
@@ -440,8 +452,8 @@ struct MasqueWire {
     /// Wire-side payload bytes for the service-yield budget.
     service_bytes: usize,
     ready_since: Option<StdInstant>,
-    /// Last moment wire bytes moved in either direction — the
-    /// keepalive tick pings only when this goes quiet.
+    /// Last moment wire bytes moved in either direction — the absolute
+    /// keepalive point measures quiet time from here.
     last_wire_activity: StdInstant,
     /// The spec's per-reason DATAGRAM drop counters.
     dg_unknown_stream: u64,
@@ -1491,8 +1503,6 @@ impl MasqueDriver {
         tokio::pin!(timer);
         let mut armed = None;
         let mut keepalive_period = keepalive_interval(&self.wire.conn);
-        let mut keepalive = tokio::time::interval(keepalive_period);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         'outer: loop {
             let pass_bytes = self.last_service_bytes + self.wire.service_bytes;
 
@@ -1500,6 +1510,13 @@ impl MasqueDriver {
                 debug!("masque {}: generation cancelled", self.wire.name);
                 exit = ExitClass::Shutdown;
                 break 'outer;
+            }
+            if timer_deadline_expired(self.wire.conn.timeout_instant(), StdInstant::now()) {
+                self.wire.conn.on_timeout();
+                if let Some(after) = self.wire.conn.timeout() {
+                    timer.as_mut().reset(tokio::time::Instant::now() + after);
+                }
+                armed = self.wire.conn.timeout_instant();
             }
             if self.wire.stage != Stage::Ready && StdInstant::now() >= self.handshake_deadline {
                 warn!(
@@ -1581,6 +1598,14 @@ impl MasqueDriver {
             }
 
             self.service_pass().await;
+            // Absolute keepalive point: quiet for one effective idle
+            // half-interval since the last successful wire activity.
+            // Unlike a timer tick phase, continuous event readiness or a
+            // missed tick cannot push this check another period out; the
+            // pass delay itself is capped at IDLE_SLEEP.
+            if self.wire.last_wire_activity.elapsed() >= keepalive_period {
+                let _ = self.wire.conn.send_ack_eliciting();
+            }
             self.wire.flush_quic();
 
             // Re-arm quiche's timer when its deadline moved.
@@ -1599,8 +1624,6 @@ impl MasqueDriver {
             let want_keepalive = keepalive_interval(&self.wire.conn);
             if want_keepalive != keepalive_period {
                 keepalive_period = want_keepalive;
-                keepalive = tokio::time::interval(keepalive_period);
-                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             }
 
             // Pacing wake: the outbox head held for a future
@@ -1645,13 +1668,6 @@ impl MasqueDriver {
                         None => std::future::pending().await,
                     }
                 } => {},
-                _ = keepalive.tick() => {
-                    // Ping only a quiet wire — active sessions need no
-                    // keepalive traffic of their own.
-                    if self.wire.last_wire_activity.elapsed() >= keepalive_period {
-                        let _ = self.wire.conn.send_ack_eliciting();
-                    }
-                },
             }
         }
         if let Some(status) = self.wire.exit_http_status {
@@ -1788,20 +1804,110 @@ mod settings_gate_tests {
         assert_eq!(err, SettingsRejection::NoTransportDatagram);
     }
 
-    /// §4 keepalive: 30 s ceiling, half the peer idle timeout when
-    /// shorter — the fixed 15 s cadence the review indicted loses to
-    /// any peer enforcing less than 30 s.
+    /// §4 keepalive: half the effective idle timeout. quiche 0.30 does
+    /// not expose the negotiated value, so the driver conservatively
+    /// derives it as `min(local configured, peer advertised)` with a
+    /// zero peer value meaning "no peer constraint" — never "no local
+    /// timeout either". Local MASQUE idle timeout is 30 s, so peer=0
+    /// must still produce a 15 s ping cadence.
     #[test]
-    fn keepalive_adapts_to_peer_idle_timeout() {
-        // No peer timeout (0 or not yet arrived): the 30 s cap.
-        assert_eq!(keepalive_interval_from(0), Duration::from_secs(30));
-        // Long peer timeout: still the cap.
-        assert_eq!(keepalive_interval_from(120_000), Duration::from_secs(30));
-        // Shorter peer timeout: exactly half.
-        assert_eq!(keepalive_interval_from(10_000), Duration::from_secs(5));
-        assert_eq!(keepalive_interval_from(20_000), Duration::from_secs(10));
-        // Floor keeps degenerate values sane.
-        assert_eq!(keepalive_interval_from(100), Duration::from_millis(250));
+    fn keepalive_uses_both_sides_effective_idle_timeout() {
+        assert_eq!(keepalive_interval_from(30_000, 0), Duration::from_secs(15));
+        assert_eq!(
+            keepalive_interval_from(30_000, 120_000),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            keepalive_interval_from(30_000, 10_000),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            keepalive_interval_from(30_000, 20_000),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            keepalive_interval_from(30_000, 100),
+            Duration::from_millis(250)
+        );
+    }
+
+    /// A MASQUE chained-transport bridge must report a full write queue
+    /// as retryable congestion. `MasqueSocket::try_send` turns that into
+    /// `WouldBlock`, which is the exact signal `flush_outbox` uses to
+    /// retain the QUIC outbox head instead of dropping ciphertext.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn masque_source_filtered_bridge_full_queue_is_retryable_congestion() {
+        struct StalledConn;
+        #[async_trait::async_trait]
+        impl meow_common::ProxyPacketConn for StalledConn {
+            async fn read_packet(
+                &self,
+                _buf: &mut [u8],
+            ) -> meow_common::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn write_packet(
+                &self,
+                _buf: &[u8],
+                _addr: &SocketAddr,
+            ) -> meow_common::Result<usize> {
+                std::future::pending().await
+            }
+            fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+                Ok("10.0.0.2:7777".parse().unwrap())
+            }
+            fn close(&self) -> meow_common::Result<()> {
+                Ok(())
+            }
+        }
+
+        let remote: SocketAddr = "10.0.0.1:7777".parse().unwrap();
+        let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::new(StalledConn);
+        let socket = crate::dialer::PacketConnSocket::new_source_filtered(
+            conn,
+            remote,
+            crate::dialer::UdpTarget::Addr(remote),
+        );
+        let mut socket = MasqueSocket::Io {
+            io: Box::new(socket),
+        };
+        let mut saw_congestion = false;
+        // 512 queue slots plus the write pump's in-flight headroom is
+        // far below this probe count even if the pump task is never
+        // scheduled once.
+        for _ in 0..600 {
+            match socket.try_send(b"ping") {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    saw_congestion = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected bridge send error: {e:?}"),
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            saw_congestion,
+            "a full MASQUE bridge queue must surface retryable WouldBlock, not false success"
+        );
+    }
+
+    /// The pass loop's timer starvation guard is a pure deadline check:
+    /// an already-expired quiche deadline is serviced before event
+    /// selection, while a future/none deadline is not.
+    #[test]
+    fn expired_timer_detection_is_absolute() {
+        let now = StdInstant::now();
+        assert!(timer_deadline_expired(Some(now), now));
+        assert!(timer_deadline_expired(
+            Some(now.checked_sub(Duration::from_millis(1)).unwrap()),
+            now
+        ));
+        assert!(!timer_deadline_expired(
+            Some(now + Duration::from_millis(1)),
+            now
+        ));
+        assert!(!timer_deadline_expired(None, now));
     }
 
     /// §6 freeze arithmetic: `min(configured, budget - varint(qsid) -

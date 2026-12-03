@@ -994,13 +994,17 @@ impl ProxyAdapter for MasqueAdapter {
         let (reply_tx, reply_rx) = oneshot::channel();
         handle
             .tx
-            .send(MasqueMsg::DialTcp {
+            .try_send(MasqueMsg::DialTcp {
                 remote,
                 display: metadata.host.to_string(),
                 reply: reply_tx,
             })
-            .await
-            .map_err(|_| Self::dead_session())?;
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => MeowError::Io(
+                    meow_common::local_resource_limit("masque actor mailbox capacity exhausted"),
+                ),
+                mpsc::error::TrySendError::Closed(_) => Self::dead_session(),
+            })?;
         match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(_)) => Err(Self::dead_session()),
@@ -1032,13 +1036,17 @@ impl ProxyAdapter for MasqueAdapter {
         let (reply_tx, reply_rx) = oneshot::channel();
         handle
             .tx
-            .send(MasqueMsg::UdpBind {
+            .try_send(MasqueMsg::UdpBind {
                 has_v4: self.config.src_v4.is_some(),
                 has_v6: self.config.src_v6.is_some(),
                 reply: reply_tx,
             })
-            .await
-            .map_err(|_| Self::dead_session())?;
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => MeowError::Io(
+                    meow_common::local_resource_limit("masque actor mailbox capacity exhausted"),
+                ),
+                mpsc::error::TrySendError::Closed(_) => Self::dead_session(),
+            })?;
         match tokio::time::timeout(DIAL_TIMEOUT, reply_rx).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(_)) => Err(Self::dead_session()),
@@ -1148,6 +1156,43 @@ mod tests {
         let rebuilt = super::FailureKind::capture(&local).rebuild();
         assert!(rebuilt.is_local_resource_error());
         assert!(!rebuilt.is_errno_backed());
+    }
+
+    /// A live session whose actor mailbox is already full must fail
+    /// admission immediately as typed local-resource pressure. Waiting
+    /// `.send().await` here is what let commands accumulate outside the
+    /// mailbox's 64-slot bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_actor_mailbox_admission_is_typed_local_resource() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let (tx, rx) = mpsc::channel(64);
+        for _ in 0..64 {
+            tx.try_send(MasqueMsg::Shutdown).expect("fill test mailbox");
+        }
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        let handle = Arc::new(SessionHandle {
+            tx,
+            task: Some(task),
+            verdict: ExitVerdict::default(),
+            gen: 0,
+        });
+        *adapter.session.lock().unwrap() = Some(handle);
+        let meta = Metadata {
+            network: Network::Tcp,
+            host: "203.0.113.10".into(),
+            dst_ip: Some(IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 10))),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let result = tokio::time::timeout(Duration::from_millis(300), adapter.dial_tcp(&meta))
+            .await
+            .expect("a full mailbox must fail fast rather than park admission");
+        let err = result.err().expect("the full mailbox cannot admit");
+        assert!(
+            err.is_local_resource_error(),
+            "mailbox overflow must be typed local-resource, got {err:?}"
+        );
+        drop(rx);
     }
 
     /// A resolver that never answers: preparation waits are exactly the

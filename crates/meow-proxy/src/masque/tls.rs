@@ -11,6 +11,10 @@ const ALPN_H3: &[u8] = b"h3";
 const MAX_SEND_UDP_PAYLOAD: usize = 1452;
 const DGRAM_QUEUE_LEN: usize = 256;
 
+/// Local QUIC idle-timeout advertisement. The keepalive derivation
+/// shares this constant rather than pinning a second copy downstream.
+pub(crate) const LOCAL_IDLE_TIMEOUT_MS: u64 = 30_000;
+
 #[derive(Clone, Default)]
 pub(crate) struct PinFailure {
     mismatched: Arc<AtomicBool>,
@@ -53,7 +57,7 @@ pub(crate) fn build_quiche_config(
     config
         .set_application_protos(&[ALPN_H3])
         .map_err(|e| io::Error::other(format!("MASQUE ALPN setup failed: {e}")))?;
-    config.set_max_idle_timeout(30_000);
+    config.set_max_idle_timeout(LOCAL_IDLE_TIMEOUT_MS);
     config.set_initial_max_data(4 * 1024 * 1024);
     config.set_initial_max_stream_data_bidi_local(1024 * 1024);
     config.set_initial_max_stream_data_bidi_remote(1024 * 1024);

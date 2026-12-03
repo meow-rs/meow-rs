@@ -527,6 +527,17 @@ mod packet_conn_socket {
     /// overhead under any standards-compliant path MTU.
     const FRONT_PATH_MTU: usize = 1280;
 
+    /// What a full outbound queue means to this socket's consumer.
+    /// QUIC drivers that poll synchronously and retain their own
+    /// ciphertext outbox need retryable congestion; drivers that await
+    /// `poll_send` inside their single task must instead get the UDP-like
+    /// drop-or-park deadlock documented on `outbound`.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FullQueuePolicy {
+        DropAsUdp,
+        RetryableCongestion,
+    }
+
     pub struct PacketConnSocket {
         /// `Mutex` only because `Receiver` is `!Sync`; the `&mut` poll
         /// method goes through `get_mut`, never the lock. `None` on a
@@ -536,14 +547,12 @@ mod packet_conn_socket {
         inbound: Option<Mutex<mpsc::Receiver<Vec<u8>>>>,
         /// Raw `try_send` side of the write pump's queue — deliberately not
         /// a `PollSender`: `poll_reserve` on a full queue parked the
-        /// caller, which for the QUIC drivers is the single driver task —
-        /// freezing the inbound drain along with the send it was waiting
-        /// on, so the queue stayed full. A bounded queue that drops (like
-        /// a kernel socket buffer, like quic-go's `sendQueue.Add`) breaks
-        /// the deadlock: the transport's loss recovery resends what the
-        /// drop lost. The fast path still uses it: a conn that answers
-        /// `Pending`, and every send behind an already-queued datagram,
-        /// enqueue here.
+        /// caller, which for the awaiting QUIC drivers is their single
+        /// driver task. The default full-queue policy therefore keeps the
+        /// UDP-like drop contract their loss recovery depends on; MASQUE's
+        /// source-filtered construction opts into retryable congestion
+        /// because its driver polls once non-blockingly and retains the
+        /// ciphertext outbox head itself.
         outbound: mpsc::Sender<Vec<u8>>,
         /// The conn's synchronous-poll view, detected once at
         /// construction (`ProxyPacketConn::poll_packet_conn`). `Some`
@@ -560,6 +569,7 @@ mod packet_conn_socket {
         /// semantics): `None` keeps the WG injection's unfiltered
         /// behavior.
         src_filter: Option<UdpTarget>,
+        full_policy: FullQueuePolicy,
         /// Datagrams the queue+write pump still own — incremented before
         /// each enqueue becomes dequeueable, decremented by the pump only
         /// after its `write_packet` resolves — so "queued" and "in-flight
@@ -577,9 +587,9 @@ mod packet_conn_socket {
         /// pump's exit closing the inbound channel: every later recv
         /// reports BrokenPipe.
         recv_dead: AtomicBool,
-        /// Datagrams dropped by [`SocketIo::poll_send`] on a full outbound
-        /// queue, or reported as sent-then-lost — same scoping rule as the
-        /// hysteria2 driver's `dropped_udp`: per socket, never global.
+        /// Datagrams dropped by [`SocketIo::poll_send`] under the default
+        /// UDP-like full-queue policy — retryable MASQUE congestion is not
+        /// a drop and does not increment this. Per socket, never global.
         dropped_tx: AtomicU64,
         /// Datagrams the read pump dropped on a full inbound queue.
         /// `Arc` — the pump task owns an increment side too. Stays 0 on
@@ -642,7 +652,14 @@ mod packet_conn_socket {
             remote: SocketAddr,
             target: UdpTarget,
         ) -> Self {
-            Self::with_queue_filtered(conn, remote, INBOUND_QUEUE, OUTBOUND_QUEUE, Some(target))
+            Self::with_queue_filtered(
+                conn,
+                remote,
+                INBOUND_QUEUE,
+                OUTBOUND_QUEUE,
+                Some(target),
+                FullQueuePolicy::RetryableCongestion,
+            )
         }
 
         /// `new` with explicit queue depths — tests shrink the channels
@@ -653,7 +670,14 @@ mod packet_conn_socket {
             inbound_queue: usize,
             outbound_queue: usize,
         ) -> Self {
-            Self::with_queue_filtered(conn, remote, inbound_queue, outbound_queue, None)
+            Self::with_queue_filtered(
+                conn,
+                remote,
+                inbound_queue,
+                outbound_queue,
+                None,
+                FullQueuePolicy::DropAsUdp,
+            )
         }
 
         fn with_queue_filtered(
@@ -662,6 +686,7 @@ mod packet_conn_socket {
             inbound_queue: usize,
             outbound_queue: usize,
             src_filter: Option<UdpTarget>,
+            full_policy: FullQueuePolicy,
         ) -> Self {
             let local_addr = conn
                 .local_addr()
@@ -732,6 +757,7 @@ mod packet_conn_socket {
                 fast,
                 remote,
                 src_filter,
+                full_policy,
                 pending_outbound,
                 send_dead: AtomicBool::new(false),
                 recv_dead: AtomicBool::new(false),
@@ -851,6 +877,12 @@ mod packet_conn_socket {
             // receiver drains its queue and returns the permits, so
             // `capacity() == 0` on a live channel really is full.
             if self.outbound.capacity() == 0 && !self.outbound.is_closed() {
+                if self.full_policy == FullQueuePolicy::RetryableCongestion {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "packet conn write queue full",
+                    )));
+                }
                 note_drop(&self.dropped_tx, "write queue full");
                 return Poll::Ready(Ok(buf.len()));
             }
@@ -865,6 +897,12 @@ mod packet_conn_socket {
                 Ok(()) => Poll::Ready(Ok(buf.len())),
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     self.pending_outbound.fetch_sub(1, Ordering::AcqRel);
+                    if self.full_policy == FullQueuePolicy::RetryableCongestion {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "packet conn write queue full",
+                        )));
+                    }
                     note_drop(&self.dropped_tx, "write queue full");
                     Poll::Ready(Ok(buf.len()))
                 }
