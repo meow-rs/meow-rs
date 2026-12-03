@@ -1105,6 +1105,7 @@ impl WgPump {
                 max_udp: None,
                 udp_max_payload_v4: None,
                 udp_max_payload_v6: None,
+                udp_close_reaps: false,
             },
         );
         let wake = stack.wake();
@@ -3247,11 +3248,12 @@ mod tests {
     }
 
     /// WG's construction of the shared UDP conn stays best-effort and
-    /// uncapped: oversize writes still enqueue, while `close()` is
-    /// actor-visible even when the write queue is full. This is the WG
-    /// pump construction-path regression for the MASQUE P1-7 primitive.
+    /// uncapped: oversize writes still enqueue, and `close()` with a full
+    /// write queue does not reap the socket by itself. The actor-visible
+    /// close bit is MASQUE-only construction; WG retires the flow through
+    /// the queued marker or the conn drop, as before the primitive.
     #[tokio::test(flavor = "current_thread")]
-    async fn wg_udp_bind_close_reaps_full_queue_and_stays_uncapped() {
+    async fn wg_udp_bind_close_with_full_queue_stays_best_effort_and_uncapped() {
         use futures::FutureExt as _;
 
         let client_secret = x25519::StaticSecret::from([0xdd; 32]);
@@ -3308,18 +3310,26 @@ mod tests {
 
         conn.close().expect("close");
         pump.service_sockets();
-        assert!(pump.stack.udp.is_empty(), "WG pump reaped the socket");
-        assert!(
-            !pump.stack.used_ports.contains(&local.port()),
-            "WG pump returned the ephemeral port"
+        assert_eq!(
+            pump.stack.udp.len(),
+            1,
+            "best-effort WG close must not reap through the actor close bit"
         );
-        let read_result = tokio::time::timeout(Duration::from_secs(2), reader)
-            .await
-            .expect("parked read must unblock")
-            .expect("reader task joins");
         assert!(
-            read_result.is_err(),
-            "closed WG UDP conn must not produce a packet"
+            pump.stack.used_ports.contains(&local.port()),
+            "the live socket keeps its ephemeral port"
+        );
+        assert!(
+            !reader.is_finished(),
+            "the parked reader stays parked while the socket lives"
+        );
+        reader.abort();
+        let _ = reader.await;
+        drop(conn);
+        pump.service_sockets();
+        assert!(
+            pump.stack.udp.is_empty(),
+            "dropping the conn still reaps the WG socket"
         );
     }
 

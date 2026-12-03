@@ -164,6 +164,11 @@ pub struct OutboundConfig {
     /// wire drain would later drop.
     pub udp_max_payload_v4: Option<usize>,
     pub udp_max_payload_v6: Option<usize>,
+    /// Whether `close()`'s shared bit is actor-visible and reaps the UDP
+    /// socket even when the write queue is full. MASQUE requires that
+    /// reclamation; WireGuard keeps its original best-effort close, where
+    /// only the queued marker or the conn drop retires the socket.
+    pub udp_close_reaps: bool,
 }
 
 /// The shared outbound socket table. See the module docs for the
@@ -195,6 +200,7 @@ pub struct OutboundStack {
     max_udp: Option<usize>,
     udp_max_payload_v4: Option<usize>,
     udp_max_payload_v6: Option<usize>,
+    udp_close_reaps: bool,
 }
 
 impl OutboundStack {
@@ -223,6 +229,7 @@ impl OutboundStack {
             max_udp: config.max_udp,
             udp_max_payload_v4: config.udp_max_payload_v4,
             udp_max_payload_v6: config.udp_max_payload_v6,
+            udp_close_reaps: config.udp_close_reaps,
         }
     }
 
@@ -396,13 +403,16 @@ impl OutboundStack {
                 .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), IpAddr::from),
             port,
         );
-        // The close bit is shared with the socket state: the actor reads
-        // it directly, so `close()` reaches the service loop even when
-        // the write queue is too full for the `UdpIo::Close` marker to
-        // enqueue — the spec §3 reclamation guarantee MASQUE needs,
-        // harmless to WG's best-effort contract (conn-drop already
-        // reaped immediately, dropping queued datagrams the same way).
+        // MASQUE opts into actor-visible close; transports keeping the
+        // WG best-effort contract get an unshared state bit, so `close()`
+        // still fails subsequent writes locally without letting the actor
+        // reap ahead of the queued close marker or the conn drop.
         let closed = Arc::new(AtomicBool::new(false));
+        let state_closed = if self.udp_close_reaps {
+            Arc::clone(&closed)
+        } else {
+            Arc::new(AtomicBool::new(false))
+        };
         self.udp.insert(
             handle,
             UdpState {
@@ -413,7 +423,7 @@ impl OutboundStack {
                 rx_offered: 0,
                 rx_dequeued: 0,
                 rx_sockbuf_dropped: 0,
-                closed: Arc::clone(&closed),
+                closed: state_closed,
             },
         );
         let conn = UdpPacketConn {
@@ -732,11 +742,19 @@ impl OutboundStack {
             };
             let socket = self.sockets.get_mut::<udp::Socket>(handle);
             let mut conn_gone = false;
+            // An actor-visible close closes admission before any drain
+            // releases capacity: a writer parked on the full channel must
+            // fail instead of slipping one last datagram into a socket
+            // this same pass is about to reap.
+            if st.closed.load(Ordering::Relaxed) {
+                st.write_rx.close();
+                conn_gone = true;
+            }
             // Same gate as the TCP drain above: once the backlog reaches
             // UDP_WRITE_QUEUE the channel itself must be the stall point,
             // or a socket wedged on `BufferFull` grows `out` without
             // bound while the conn never sees backpressure.
-            while st.out.len() < UDP_WRITE_QUEUE {
+            while !conn_gone && st.out.len() < UDP_WRITE_QUEUE {
                 match st.write_rx.try_recv() {
                     Ok(UdpIo::SendTo { data, addr }) => st.out.push_back((data, addr)),
                     Ok(UdpIo::Close) | Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -1236,6 +1254,16 @@ impl ProxyPacketConn for UdpPacketConn {
             })
             .await
             .map_err(|_| MeowError::Proxy(format!("{} udp: session closed", self.label)))?;
+        // A writer that passed the first check and then parked on a full
+        // channel can be released by the drain that precedes the close
+        // reap. Re-check after the wait: that admitted writer reports the
+        // close instead of success for a datagram the reap may drop.
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(MeowError::Proxy(format!(
+                "{} udp: session closed",
+                self.label
+            )));
+        }
         self.wake.notify_one();
         Ok(len)
     }
@@ -1296,6 +1324,7 @@ mod tests {
                 max_udp,
                 udp_max_payload_v4: None,
                 udp_max_payload_v6: None,
+                udp_close_reaps: true,
             },
         )
     }
@@ -1359,7 +1388,7 @@ mod tests {
         let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec!["0.0.0.0/0".parse().unwrap()]);
         let (reply, rx) = oneshot::channel();
         stack.udp_bind(allowed, true, false, reply);
-        let conn = rx.await.expect("reply").expect("bind succeeds");
+        let conn = Arc::new(rx.await.expect("reply").expect("bind succeeds"));
         let local = conn.local_addr().unwrap();
         let target: SocketAddr = "203.0.113.7:53".parse().unwrap();
 
@@ -1369,6 +1398,10 @@ mod tests {
         for _ in 0..UDP_WRITE_QUEUE {
             conn.write_packet(b"ab", &target).await.expect("write");
         }
+        let writer_conn = Arc::clone(&conn);
+        let writer = tokio::spawn(async move { writer_conn.write_packet(b"ab", &target).await });
+        tokio::task::yield_now().await;
+        assert!(!writer.is_finished(), "the extra writer must be parked");
 
         // Close with the conn still held — reads and writes must
         // unblock, and the service pass must reap the socket.
@@ -1399,6 +1432,14 @@ mod tests {
         assert!(
             matches!(err, MeowError::Proxy(_)),
             "read after reap errors, got {err:?}"
+        );
+        let parked_write = tokio::time::timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("parked writer must unblock")
+            .expect("writer task joins");
+        assert!(
+            parked_write.is_err(),
+            "a writer suspended across close must report closure, not success"
         );
     }
 
@@ -1451,6 +1492,7 @@ mod tests {
                 max_udp: None,
                 udp_max_payload_v4: Some(1200),
                 udp_max_payload_v6: None,
+                udp_close_reaps: true,
             },
         );
         let _ = &mut stack;
@@ -1499,6 +1541,7 @@ mod tests {
                 max_udp: None,
                 udp_max_payload_v4: Some(100),
                 udp_max_payload_v6: Some(40),
+                udp_close_reaps: true,
             },
         );
         let _ = &mut stack;

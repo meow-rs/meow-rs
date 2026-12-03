@@ -1136,6 +1136,7 @@ impl MasqueDriver {
                 max_udp: Some(256),
                 udp_max_payload_v4: None,
                 udp_max_payload_v6: None,
+                udp_close_reaps: true,
             },
         );
         let wake = stack.wake();
@@ -1253,6 +1254,7 @@ impl MasqueDriver {
                 max_udp: Some(256),
                 udp_max_payload_v4: Some(freeze.effective_mtu - 28),
                 udp_max_payload_v6: freeze.v6.then_some(freeze.effective_mtu - 48),
+                udp_close_reaps: true,
             },
         );
         self.device = device;
