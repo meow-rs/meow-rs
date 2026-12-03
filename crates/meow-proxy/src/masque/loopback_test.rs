@@ -131,6 +131,11 @@ struct Behavior {
     /// CONNECT response status — the typed-failure classification
     /// negative paths.
     connect_status: u16,
+    /// After the established client sends its first inner datagram,
+    /// close the QUIC transport with a certificate-alert-shaped code.
+    /// This is post-authentication evidence and must not reclassify as
+    /// client-certificate refusal.
+    cert_alert_after_connect: bool,
 }
 
 impl Default for Behavior {
@@ -144,6 +149,7 @@ impl Default for Behavior {
             max_recv_udp_payload: None,
             flood_datagrams: 0,
             connect_status: 200,
+            cert_alert_after_connect: false,
         }
     }
 }
@@ -316,6 +322,9 @@ async fn serve_echo(
                     continue;
                 }
                 capture.lock().unwrap().rx_datagrams += 1;
+                if behavior.cert_alert_after_connect {
+                    let _ = peer.close(false, 0x100 + 42, b"");
+                }
                 device.push_rx(Bytes::copy_from_slice(packet));
             }
         }
@@ -801,6 +810,62 @@ async fn wrong_pin_classifies_pin_mismatch() {
         ExitClass::PinMismatch,
         "wrong pin must classify PinMismatch, got {:?}",
         verdict.class()
+    );
+    fixture.server.abort();
+}
+
+/// A certificate-alert-shaped transport close after the session is
+/// already carrying inner datagrams is not evidence about the client
+/// certificate handshake. It must remain network-class transport failure;
+/// only the pre-Ready authentication window may use that alert family as
+/// Auth evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_ready_certificate_shaped_close_is_not_auth() {
+    let fixture = start_fixture_with(Behavior {
+        cert_alert_after_connect: true,
+        ..Behavior::default()
+    })
+    .await;
+    let socket = raw_socket_for(fixture.endpoint).await.unwrap();
+    let (tx, handle, verdict) = spawn_driver(DriverInput {
+        name: "post-ready-cert-close".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: fixture.client_identity.clone(),
+        pin: fixture.pin(),
+        socket,
+        peer: fixture.endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_timeout: Duration::from_secs(8),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(8), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+    conn.write_packet(b"x", &SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT))
+        .await
+        .expect("inner datagram triggers the post-Ready close");
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("driver exits after the transport close")
+        .expect("driver task joins");
+    assert_eq!(
+        verdict.class(),
+        ExitClass::Network,
+        "post-Ready certificate-shaped close must not rewrite transport failure as auth"
     );
     fixture.server.abort();
 }

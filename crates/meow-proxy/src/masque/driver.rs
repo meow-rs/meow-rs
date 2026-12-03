@@ -1783,7 +1783,7 @@ impl MasqueDriver {
             // frame is processed; it must outrank the candidate deadline,
             // which otherwise rewrites an explicit certificate refusal
             // into a network timeout before `is_closed` becomes true.
-            if peer_refused_client_certificate(&self.wire.conn) {
+            if peer_refused_client_certificate(&self.wire.conn, self.wire.ready_since.is_none()) {
                 debug!(
                     "masque {}: peer refused the client certificate",
                     self.wire.name
@@ -1815,7 +1815,7 @@ impl MasqueDriver {
                 debug!("masque {}: QUIC connection closed", self.wire.name);
                 exit = if self.wire.pin_failure.mismatched() {
                     ExitClass::PinMismatch
-                } else if peer_refused_client_certificate(&self.wire.conn) {
+                } else if peer_refused_client_certificate(&self.wire.conn, self.wire.ready_since.is_none()) {
                     // A CRYPTO_ERROR certificate alert is the peer's
                     // explicit refusal of the presented client
                     // certificate — deterministic auth class, never the
@@ -2028,8 +2028,14 @@ impl MasqueDriver {
 /// QUIC CRYPTO_ERROR codes are `0x0100 + TLS alert`; the certificate
 /// alert family (plus `access_denied`, the handshake-failure shape a
 /// refused client certificate produces on cf-connect-ip) is the
-/// explicit-auth-refusal set.
-fn peer_refused_client_certificate(conn: &quiche::Connection) -> bool {
+/// explicit-auth-refusal set. quiche 0.30 does not expose the close
+/// frame's packet-number space, so the driver only trusts that family in
+/// the pre-Ready authentication window; after MASQUE is carrying traffic
+/// the same code is ordinary transport failure, not certificate proof.
+fn peer_refused_client_certificate(conn: &quiche::Connection, authentication_window: bool) -> bool {
+    if !authentication_window {
+        return false;
+    }
     let Some(err) = conn.peer_error() else {
         return false;
     };
