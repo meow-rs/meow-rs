@@ -148,6 +148,15 @@ struct Behavior {
     /// Capsule bytes injected down the CONNECT body right after the
     /// final response — the malformed-capsule negative path.
     post_capsule: Option<Vec<u8>>,
+    /// Finish the CONNECT stream after `post_capsule`; combined with an
+    /// incomplete TLV this exercises the FIN protocol-error arm.
+    fin_after_post_capsule: bool,
+    /// Append a duplicate SETTINGS frame to the server control stream,
+    /// driving the client's malformed-H3 poll error arm.
+    malformed_h3_control: bool,
+    /// After the first established inner datagram, send a trailing HEADERS
+    /// frame carrying a rejecting capsule-protocol value.
+    post_ready_rejecting_headers: bool,
     /// After the CONNECT stream is known, inject one DATAGRAM frame
     /// larger than the client's receive scratch ahead of legal echo
     /// traffic — the BufferTooShort drain regression.
@@ -177,6 +186,9 @@ impl Default for Behavior {
             transport_dgram: true,
             capsule_header: Some("?1"),
             post_capsule: None,
+            fin_after_post_capsule: false,
+            malformed_h3_control: false,
+            post_ready_rejecting_headers: false,
             inject_oversize_dgram: false,
             max_recv_udp_payload: None,
             flood_datagrams: 0,
@@ -238,6 +250,7 @@ async fn serve_echo(
     let udp_handle = sockets.add(udp_echo);
 
     let mut flood_left = behavior.flood_datagrams;
+    let mut post_ready_headers_sent = false;
     let mut capsule_stream = None;
     let mut capsule_offset = 0usize;
     let mut peer_addr = None;
@@ -277,6 +290,14 @@ async fn serve_echo(
                 let _ = peer.recv(&mut incoming[..n], info);
                 if peer.is_established() && h3conn.is_none() {
                     h3conn = Some(h3::Connection::with_transport(peer, &h3_config).unwrap());
+                    if behavior.malformed_h3_control {
+                        // The server's first unidirectional stream (3) is
+                        // its H3 control stream. A second SETTINGS frame is
+                        // a connection-level H3 protocol error regardless
+                        // of the payload that follows it.
+                        peer.stream_send(3, &[0x04, 0x00], false)
+                            .expect("server control stream accepts poison");
+                    }
                 }
             }
             () = tokio::time::sleep(timeout) => {
@@ -336,7 +357,12 @@ async fn serve_echo(
         if let (Some(h3c), Some(stream)) = (h3conn.as_mut(), capsule_stream) {
             if let Some(capsule) = &behavior.post_capsule {
                 while capsule_offset < capsule.len() {
-                    match h3c.send_body(peer, stream, &capsule[capsule_offset..], false) {
+                    match h3c.send_body(
+                        peer,
+                        stream,
+                        &capsule[capsule_offset..],
+                        behavior.fin_after_post_capsule,
+                    ) {
                         Ok(0) | Err(_) => break,
                         Ok(w) => capsule_offset += w,
                     }
@@ -1932,7 +1958,7 @@ async fn adapter_udp_close_races_session_reset() {
 
 use super::driver::{
     set_capsule_refusal_test_hook, set_cert_refusal_ingress_test_hook,
-    set_settings_refusal_test_hook, ExitVerdict,
+    set_protocol_recognition_test_hook, set_settings_refusal_test_hook, ExitVerdict,
 };
 
 async fn await_terminal(verdict: &ExitVerdict) -> ExitClass {
@@ -1998,6 +2024,64 @@ async fn capsule_refusal_evidence_is_published_before_log() {
     assert!(evidence.at <= std::time::Instant::now());
     assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
     fixture.server.abort();
+}
+
+async fn assert_protocol_recognition_before_log(behavior: Behavior) {
+    let fixture = start_fixture_with(behavior).await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    set_protocol_recognition_test_hook(
+        fixture.endpoint,
+        Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_millis(100));
+        }),
+    );
+    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("protocol-recognition hook did not fire")
+        .expect("protocol-recognition hook channel closed");
+    let evidence = verdict
+        .terminal_evidence()
+        .expect("recognition must publish terminal evidence before logging");
+    assert_eq!(evidence.class, ExitClass::Incompatible);
+    assert!(evidence.at <= std::time::Instant::now());
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    fixture.server.abort();
+}
+
+/// A malformed known control capsule is deterministic refusal evidence at
+/// the parser error edge, before the warning or asynchronous teardown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_capsule_protocol_recognition_is_published_before_log() {
+    assert_protocol_recognition_before_log(Behavior {
+        post_capsule: Some(vec![0x03, 0x01, 0x04]),
+        ..Behavior::default()
+    })
+    .await;
+}
+
+/// FIN inside a partially consumed TLV is the same recognition-boundary
+/// failure even though the parser only learns it at stream finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fin_inside_capsule_protocol_recognition_is_published_before_log() {
+    assert_protocol_recognition_before_log(Behavior {
+        post_capsule: Some(vec![0x03, 0x02, 0x04]),
+        fin_after_post_capsule: true,
+        ..Behavior::default()
+    })
+    .await;
+}
+
+/// A malformed H3 control stream produces a non-Done poll error; that
+/// recognition point owns the terminal evidence, not driver teardown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_h3_protocol_recognition_is_published_before_log() {
+    assert_protocol_recognition_before_log(Behavior {
+        malformed_h3_control: true,
+        ..Behavior::default()
+    })
+    .await;
 }
 
 /// A capsule larger than one 256 KiB drain round must not strand the

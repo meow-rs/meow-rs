@@ -1582,6 +1582,8 @@ impl MasqueWire {
             if let Some(stream_id) = self.connect_stream {
                 let (class, pending) = Self::drain_capsules(
                     &self.name,
+                    &self.verdict,
+                    self.peer,
                     h3,
                     &mut self.conn,
                     &mut self.capsule_parser,
@@ -1668,6 +1670,8 @@ impl MasqueWire {
                     }
                     let (class, pending) = Self::drain_capsules(
                         &self.name,
+                        &self.verdict,
+                        self.peer,
                         h3,
                         &mut self.conn,
                         &mut self.capsule_parser,
@@ -1690,6 +1694,13 @@ impl MasqueWire {
                         let parser =
                             std::mem::replace(&mut self.capsule_parser, CapsuleParser::new());
                         if parser.finish().is_err() {
+                            self.verdict.publish_terminal_evidence(
+                                ExitClass::Incompatible,
+                                None,
+                                StdInstant::now(),
+                            );
+                            #[cfg(test)]
+                            run_protocol_recognition_test_hook(self.peer);
                             warn!(
                                 "masque {}: CONNECT FIN inside an incomplete capsule TLV",
                                 self.name
@@ -1714,6 +1725,13 @@ impl MasqueWire {
                 Ok((_, h3::Event::PriorityUpdate)) => {}
                 Err(h3::Error::Done) => break,
                 Err(e) => {
+                    self.verdict.publish_terminal_evidence(
+                        ExitClass::Incompatible,
+                        None,
+                        StdInstant::now(),
+                    );
+                    #[cfg(test)]
+                    run_protocol_recognition_test_hook(self.peer);
                     warn!("masque {}: malformed H3 wire input: {e}", self.name);
                     return Some(ExitClass::Incompatible);
                 }
@@ -1827,6 +1845,8 @@ impl MasqueWire {
     /// `pump_h3` already holds `h3` when it calls in.
     fn drain_capsules(
         name: &str,
+        verdict: &ExitVerdict,
+        peer: SocketAddr,
         h3: &mut h3::Connection,
         conn: &mut quiche::Connection,
         parser: &mut CapsuleParser,
@@ -1858,6 +1878,13 @@ impl MasqueWire {
                             // is the only send-side contract.
                         }
                         Err(e) => {
+                            verdict.publish_terminal_evidence(
+                                ExitClass::Incompatible,
+                                None,
+                                StdInstant::now(),
+                            );
+                            #[cfg(test)]
+                            run_protocol_recognition_test_hook(peer);
                             warn!("masque {name}: capsule protocol error: {e}");
                             return (Some(ExitClass::Incompatible), false);
                         }
@@ -1866,6 +1893,13 @@ impl MasqueWire {
                 Ok(_) => {}
                 Err(h3::Error::Done) => return (None, false),
                 Err(e) => {
+                    verdict.publish_terminal_evidence(
+                        ExitClass::Incompatible,
+                        None,
+                        StdInstant::now(),
+                    );
+                    #[cfg(test)]
+                    run_protocol_recognition_test_hook(peer);
                     warn!("masque {name}: CONNECT body read error: {e}");
                     return (Some(ExitClass::Incompatible), false);
                 }
@@ -1981,6 +2015,10 @@ static SETTINGS_REFUSAL_TEST_HOOK: std::sync::Mutex<PeerTestHook> = std::sync::M
 static CERT_REFUSAL_INGRESS_TEST_HOOK: std::sync::Mutex<PeerTestHook> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
+static PROTOCOL_RECOGNITION_TEST_HOOK: std::sync::Mutex<Vec<(SocketAddr, TestHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 pub(crate) fn set_capsule_refusal_test_hook(peer: SocketAddr, hook: TestHook) {
     *CAPSULE_REFUSAL_TEST_HOOK
         .lock()
@@ -1999,6 +2037,14 @@ pub(crate) fn set_cert_refusal_ingress_test_hook(peer: SocketAddr, hook: TestHoo
     *CERT_REFUSAL_INGRESS_TEST_HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((peer, hook));
+}
+
+#[cfg(test)]
+pub(crate) fn set_protocol_recognition_test_hook(peer: SocketAddr, hook: TestHook) {
+    PROTOCOL_RECOGNITION_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((peer, hook));
 }
 
 #[cfg(test)]
@@ -2027,6 +2073,22 @@ fn run_settings_refusal_test_hook(peer: SocketAddr) {
             Some((expected, _)) if *expected == peer => guard.take().map(|(_, hook)| hook),
             _ => None,
         }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_protocol_recognition_test_hook(peer: SocketAddr) {
+    let hook = {
+        let mut guard = PROTOCOL_RECOGNITION_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .position(|(expected, _)| *expected == peer)
+            .map(|index| guard.remove(index).1)
     };
     if let Some(hook) = hook {
         hook();
