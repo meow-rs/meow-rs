@@ -1,10 +1,10 @@
 //! AnyTLS server inbound listener (`listeners: - type: anytls`),
 //! mihomo/Clash Meta compatible.
 //!
-//! Pipeline per accepted connection: TCP keepalive → BoringSSL TLS
-//! accept (or the explicitly opted-in plaintext mode) → AnyTLS auth
-//! preface (`SHA256(password)` + padding) against the multi-user table →
-//! v1/v2 session. Every SYN'd logical stream carries a SOCKS-serialized
+//! Pipeline per accepted connection: accepted-socket TCP posture →
+//! BoringSSL TLS accept (or the explicitly opted-in plaintext mode) →
+//! AnyTLS auth preface (`SHA256(password)` + padding) against the multi-user
+//! table → v1/v2 session. Every SYN'd logical stream carries a SOCKS-serialized
 //! destination: ordinary destinations route through
 //! [`route_inbound_tcp`] like every other inbound; exactly
 //! `sp.v2.udp-over-tcp.arpa:0` opens a UoT v2 association whose packets
@@ -95,8 +95,9 @@ pub struct AnytlsListener {
     /// knows REMAINING permits, so saturation diagnostics must read
     /// this, not the semaphore (N07).
     conn_max: usize,
-    /// Keepalive posture applied to every accepted socket (see
-    /// [`crate::keepalive`]); `enabled: false` writes no sockopts.
+    /// Keepalive knobs applied to every accepted socket (see
+    /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
+    /// sockopts. `TCP_NODELAY` is unconditional.
     tcp_keepalive: TcpKeepaliveConfig,
     /// `listeners[].proxy`/`rule` — the named-listener route override
     /// stamped onto every flow's `Metadata` (TCP and UoT).
@@ -272,7 +273,7 @@ impl AnytlsListener {
                 None
             };
 
-            crate::keepalive::apply(&stream, self.tcp_keepalive, &self.name);
+            crate::tcp_posture::apply(&stream, self.tcp_keepalive, &self.name);
 
             let listener = Arc::clone(self);
             tokio::spawn(async move {

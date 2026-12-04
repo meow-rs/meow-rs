@@ -44,8 +44,9 @@ pub struct TProxyListener {
     udp: bool,
     /// Per-flow UDP idle timeout (both directions refresh it).
     udp_timeout: std::time::Duration,
-    /// Keepalive posture applied to every accepted socket (see
-    /// [`crate::keepalive`]); `enabled: false` writes no sockopts.
+    /// Keepalive knobs applied to every accepted socket (see
+    /// [`crate::tcp_posture`]); `enabled: false` writes no keepalive
+    /// sockopts. `TCP_NODELAY` is unconditional.
     tcp_keepalive: TcpKeepaliveConfig,
     /// TCP arrives by real TPROXY (mihomo `tproxy-port`), not REDIRECT: the
     /// accepted socket's local address is the original destination. The
@@ -465,9 +466,9 @@ impl TProxyListener {
                 // First thing on the accepted socket — before orig-dest
                 // recovery, sniffer peek, or relay, and in the accept loop
                 // itself rather than the spawned task (matching mixed and
-                // shadowsocks) — so a dead peer is reaped even if the conn
-                // stalls before its task is ever polled.
-                crate::keepalive::apply(&stream, tcp_keepalive, &name);
+                // shadowsocks) — so nodelay covers the first bytes and a dead
+                // peer is reaped even before its task is ever polled.
+                crate::tcp_posture::apply(&stream, tcp_keepalive, &name);
                 async move {
                     if let Err(e) = handle_tproxy_conn(
                         tunnel,

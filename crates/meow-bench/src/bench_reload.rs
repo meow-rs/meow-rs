@@ -51,6 +51,9 @@ pub struct ReloadResult {
     /// Conns/sec over a short probe BEFORE the first reload — the
     /// baseline the post-reload probe is compared against.
     pub pre_reload_conns_per_sec: f64,
+    /// Echo failures in the pre-reload probe. Any failure means the
+    /// baseline was not clean even when its successful rate was nonzero.
+    pub pre_reload_errors: u64,
     /// Conns/sec over a short probe AFTER the last reload — parity means
     /// this stays within a factor of the pre-reload rate.
     pub post_reload_conns_per_sec: f64,
@@ -399,6 +402,7 @@ pub async fn bench_reload(
         load_conns_ok: ok.load(Ordering::Relaxed),
         load_conns_failed: failed.load(Ordering::Relaxed),
         pre_reload_conns_per_sec: pre_rate,
+        pre_reload_errors: pre_err,
         post_reload_conns_per_sec: post_rate,
         post_reload_errors: post_err,
         datapath_verify_failures,

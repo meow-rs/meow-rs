@@ -1,10 +1,10 @@
 //! VLESS server inbound listener (`listeners: - type: vless`) with the
 //! XTLS `xtls-rprx-vision` flow.
 //!
-//! Pipeline per accepted connection: TCP keepalive → standard TLS 1.3
-//! accept or REALITY classification/handshake → bounded VLESS request
-//! decode → UUID authentication → command dispatch. TCP commands are
-//! wrapped in the server Vision codec and routed through
+//! Pipeline per accepted connection: accepted-socket TCP posture →
+//! standard TLS 1.3 accept or REALITY classification/handshake →
+//! bounded VLESS request decode → UUID authentication → command dispatch.
+//! TCP commands are wrapped in the server Vision codec and routed through
 //! [`route_inbound_tcp`] with the authenticated username in
 //! `Metadata.in_user`; Mux commands run the XUDP association in
 //! `vless_xudp` over the same codec in XUDP mode. REALITY
@@ -529,7 +529,7 @@ impl VlessListener {
                         SecurityRuntime::StandardTls(_) => None,
                     };
 
-                    crate::keepalive::apply(&stream, self.tcp_keepalive, &self.name);
+                    crate::tcp_posture::apply(&stream, self.tcp_keepalive, &self.name);
                     // d_hs starts at admission, not at the first poll of the
                     // spawned task: executor queueing time is part of the
                     // handshake budget.

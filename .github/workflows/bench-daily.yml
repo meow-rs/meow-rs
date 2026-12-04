@@ -80,6 +80,9 @@ jobs:
           command -v sing-box
 
       - name: Run benchmark harness
+        # Explicit bash enables pipefail (`--noprofile --norc -eo pipefail`),
+        # so a bench.sh failure is not masked by `tee` in the pipeline below.
+        shell: bash
         env:
           DURATION: ${{ github.event.inputs.duration || '30' }}
           # bench.sh uses `gh release download` to fetch the Go mihomo binary
@@ -140,38 +143,26 @@ jobs:
           rm -rf "$PREV" && mkdir -p "$PREV"
           gh run list --workflow "Daily Benchmark" --repo "$GITHUB_REPOSITORY" \
             --branch "$GITHUB_REF_NAME" --status success --limit 5 \
-            --json databaseId --jq '.[].databaseId' | while read -r id; do
-            # -p glob, not -n: artifact names carry a run-attempt suffix.
+            --json databaseId,attempt --jq '.[] | "\(.databaseId) \(.attempt)"' | while read -r id attempt; do
+            # Artifact names carry the run's final attempt number. Download
+            # exactly that artifact rather than globbing every retried attempt.
             gh run download "$id" --repo "$GITHUB_REPOSITORY" \
-              -p "bench-daily-$id-*" -D "$PREV/$id" </dev/null 2>/dev/null || true
+              -n "bench-daily-$id-$attempt" -D "$PREV/$id" </dev/null 2>/dev/null || true
           done
-
-      - name: Check regression vs baseline
-        # Non-blocking: the checked-in baseline was measured on the dedicated
-        # bench box (docs/benchmarks/hardware.md); GitHub-hosted runners are
-        # slower and noisier, so absolute deltas are informational only —
-        # same wide 20% threshold as the day-over-day check below, or this
-        # step would flag nearly every run and train people to ignore it.
-        if: hashFiles('docs/benchmarks/baseline-*.json') != ''
-        continue-on-error: true
-        run: |
-          BASELINE=$(ls docs/benchmarks/baseline-*.json | sort | tail -1)
-          python3 bench/compare.py "$BASELINE" target/bench/results.json --threshold 0.20
 
       - name: Check regression vs recent daily runs
         # Day-over-day signal: per-metric median of up to 5 previous
         # successful runs, 20% threshold — wide enough to ride over
         # hosted-runner noise while still catching a real regression.
-        # Emits a workflow annotation rather than failing the job.
-        continue-on-error: true
+        # compare.py emits regression workflow annotations itself and exits
+        # nonzero only for execution errors, which must fail loudly here. The
+        # fixed hosted anchor is informational and still compared with empty history.
         run: |
           if [ ! -f target/bench/results.json ]; then
             echo "no results.json (bench run failed upstream); skipping compare"
-          elif find "$RUNNER_TEMP/bench-prev" -name '*.json' -print -quit 2>/dev/null | grep -q .; then
-            python3 bench/compare.py "$RUNNER_TEMP/bench-prev" target/bench/results.json --threshold 0.20 \
-              || echo "::warning::benchmark regressed >20% vs recent-run median — see compare output"
           else
-            echo "no previous artifacts found; skipping day-over-day compare"
+            python3 bench/compare.py "$RUNNER_TEMP/bench-prev" target/bench/results.json --threshold 0.20 \
+              --anchor bench/hosted-anchor.json
           fi
 
       - name: Upload results

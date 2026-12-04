@@ -1,0 +1,274 @@
+{
+  "schema_version": 1,
+  "kind": "meow-bench-hosted-anchor",
+  "compatibility": {
+    "metric_definitions": "meow-bench-v1",
+    "platform": "linux-x86_64",
+    "duration_secs": 30
+  },
+  "provenance": {
+    "runner_label": "ubuntu-latest",
+    "os_arch": "linux-x86_64",
+    "selection": "Five qualifying upstream workflow_dispatch runs on non-default branch bench-rehearsal-1055 before cutover, all at the reviewed SHA; one successful attempt per run ID. Rehearsal fallback because pre-cutover scheduled artifacts lack pre_reload_errors.",
+    "benchmark_settings": {
+      "duration_secs": 30,
+      "idle_requested_connections": 10000,
+      "reloads_attempted": 10
+    },
+    "source_runs": [
+      {
+        "run_id": 47243541179,
+        "attempt": 2,
+        "artifact": "bench-daily-47243541179-2",
+        "git_sha": "96140d4e672690451add07008fcf6c7259df1c74",
+        "reload_correctness": {
+          "passed": true,
+          "reloads_attempted": 10,
+          "reloads_ok": 10,
+          "datapath_verify_failures": 0,
+          "pre_reload_errors": 0,
+          "post_reload_errors": 0,
+          "pre_reload_conns_per_sec": 319.93485369199675,
+          "post_reload_conns_per_sec": 319.88674228620204
+        }
+      },
+      {
+        "run_id": 47249595544,
+        "attempt": 1,
+        "artifact": "bench-daily-47249595544-1",
+        "git_sha": "96140d4e672690451add07008fcf6c7259df1c74",
+        "reload_correctness": {
+          "passed": true,
+          "reloads_attempted": 10,
+          "reloads_ok": 10,
+          "datapath_verify_failures": 0,
+          "pre_reload_errors": 0,
+          "post_reload_errors": 0,
+          "pre_reload_conns_per_sec": 319.75461945235327,
+          "post_reload_conns_per_sec": 319.71534879265545
+        }
+      },
+      {
+        "run_id": 47252545568,
+        "attempt": 1,
+        "artifact": "bench-daily-47252545568-1",
+        "git_sha": "96140d4e672690451add07008fcf6c7259df1c74",
+        "reload_correctness": {
+          "passed": true,
+          "reloads_attempted": 10,
+          "reloads_ok": 10,
+          "datapath_verify_failures": 0,
+          "pre_reload_errors": 0,
+          "post_reload_errors": 0,
+          "pre_reload_conns_per_sec": 319.86871884067597,
+          "post_reload_conns_per_sec": 319.85016629621526
+        }
+      },
+      {
+        "run_id": 47255102095,
+        "attempt": 1,
+        "artifact": "bench-daily-47255102095-1",
+        "git_sha": "96140d4e672690451add07008fcf6c7259df1c74",
+        "reload_correctness": {
+          "passed": true,
+          "reloads_attempted": 10,
+          "reloads_ok": 10,
+          "datapath_verify_failures": 0,
+          "pre_reload_errors": 0,
+          "post_reload_errors": 0,
+          "pre_reload_conns_per_sec": 319.77013355926107,
+          "post_reload_conns_per_sec": 319.72908800176526
+        }
+      },
+      {
+        "run_id": 47257827922,
+        "attempt": 1,
+        "artifact": "bench-daily-47257827922-1",
+        "git_sha": "96140d4e672690451add07008fcf6c7259df1c74",
+        "reload_correctness": {
+          "passed": true,
+          "reloads_attempted": 10,
+          "reloads_ok": 10,
+          "datapath_verify_failures": 0,
+          "pre_reload_errors": 0,
+          "post_reload_errors": 0,
+          "pre_reload_conns_per_sec": 319.80617986566153,
+          "post_reload_conns_per_sec": 319.85513483735434
+        }
+      }
+    ]
+  },
+  "metrics": [
+    {
+      "id": "results.rust.conn_rate.connections_per_sec",
+      "label": "conn_rate (conns/s)",
+      "source": "results.json",
+      "path": "rust.conn_rate.connections_per_sec",
+      "direction": "higher_is_better",
+      "unit": "connections/s",
+      "median": 10392.368617060278
+    },
+    {
+      "id": "results.rust.latency.p50_us",
+      "label": "latency p50 (µs)",
+      "source": "results.json",
+      "path": "rust.latency.p50_us",
+      "direction": "lower_is_better",
+      "unit": "µs",
+      "median": 271.29900000000004
+    },
+    {
+      "id": "results.rust.latency.p99_us",
+      "label": "latency p99 (µs)",
+      "source": "results.json",
+      "path": "rust.latency.p99_us",
+      "direction": "lower_is_better",
+      "unit": "µs",
+      "median": 338.463
+    },
+    {
+      "id": "results.rust.rss_idle_bytes",
+      "label": "RSS idle (bytes)",
+      "source": "results.json",
+      "path": "rust.rss_idle_bytes",
+      "direction": "lower_is_better",
+      "unit": "bytes",
+      "median": 17895424
+    },
+    {
+      "id": "results.rust.rss_load_bytes",
+      "label": "RSS load (bytes)",
+      "source": "results.json",
+      "path": "rust.rss_load_bytes",
+      "direction": "lower_is_better",
+      "unit": "bytes",
+      "median": 47570944
+    },
+    {
+      "id": "results.rust.throughput.64mb_x1.gbps",
+      "label": "throughput 64 MB x 1 (Gbps)",
+      "source": "results.json",
+      "path": "rust.throughput[label=64 MB x 1].gbps",
+      "direction": "higher_is_better",
+      "unit": "Gbps",
+      "median": 8.349989559225756
+    },
+    {
+      "id": "results.rust_proxied.conn_rate.connections_per_sec",
+      "label": "proxied: conn_rate (conns/s)",
+      "source": "results.json",
+      "path": "rust_proxied.conn_rate.connections_per_sec",
+      "direction": "higher_is_better",
+      "unit": "connections/s",
+      "median": 5554.698250956044
+    },
+    {
+      "id": "results.rust_proxied.latency.p50_us",
+      "label": "proxied: latency p50 (µs)",
+      "source": "results.json",
+      "path": "rust_proxied.latency.p50_us",
+      "direction": "lower_is_better",
+      "unit": "µs",
+      "median": 529.7
+    },
+    {
+      "id": "results.rust_proxied.latency.p99_us",
+      "label": "proxied: latency p99 (µs)",
+      "source": "results.json",
+      "path": "rust_proxied.latency.p99_us",
+      "direction": "lower_is_better",
+      "unit": "µs",
+      "median": 718.694
+    },
+    {
+      "id": "results.rust_proxied.rss_idle_bytes",
+      "label": "proxied: RSS idle (bytes)",
+      "source": "results.json",
+      "path": "rust_proxied.rss_idle_bytes",
+      "direction": "lower_is_better",
+      "unit": "bytes",
+      "median": 19120128
+    },
+    {
+      "id": "results.rust_proxied.rss_load_bytes",
+      "label": "proxied: RSS load (bytes)",
+      "source": "results.json",
+      "path": "rust_proxied.rss_load_bytes",
+      "direction": "lower_is_better",
+      "unit": "bytes",
+      "median": 55689216
+    },
+    {
+      "id": "results.rust_proxied.throughput.64mb_x1.gbps",
+      "label": "proxied: throughput 64 MB x 1 (Gbps)",
+      "source": "results.json",
+      "path": "rust_proxied.throughput[label=64 MB x 1].gbps",
+      "direction": "higher_is_better",
+      "unit": "Gbps",
+      "median": 9.677597708046207
+    },
+    {
+      "id": "idle.bytes_per_idle_conn",
+      "label": "idle bytes/conn",
+      "source": "idle.json",
+      "path": "bytes_per_idle_conn",
+      "direction": "lower_is_better",
+      "unit": "bytes/conn",
+      "median": 23612.2112
+    },
+    {
+      "id": "steady.median_bytes_per_conn",
+      "label": "steady median bytes/conn",
+      "source": "steady.json",
+      "path": "median_bytes_per_conn",
+      "direction": "lower_is_better",
+      "unit": "bytes/conn",
+      "median": 529408.0
+    },
+    {
+      "id": "steady.p95_bytes_per_conn",
+      "label": "steady p95 bytes/conn",
+      "source": "steady.json",
+      "path": "p95_bytes_per_conn",
+      "direction": "lower_is_better",
+      "unit": "bytes/conn",
+      "median": 529856.0
+    },
+    {
+      "id": "reload.mean_reload_ms",
+      "label": "reload mean (ms)",
+      "source": "reload.json",
+      "path": "mean_reload_ms",
+      "direction": "lower_is_better",
+      "unit": "ms",
+      "median": 5.046352799999999
+    },
+    {
+      "id": "reload.p95_reload_ms",
+      "label": "reload p95 (ms)",
+      "source": "reload.json",
+      "path": "p95_reload_ms",
+      "direction": "lower_is_better",
+      "unit": "ms",
+      "median": 8.562736
+    },
+    {
+      "id": "reload.pre_reload_conns_per_sec",
+      "label": "reload pre rate (conns/s)",
+      "source": "reload.json",
+      "path": "pre_reload_conns_per_sec",
+      "direction": "higher_is_better",
+      "unit": "connections/s",
+      "median": 319.80617986566153
+    },
+    {
+      "id": "reload.post_reload_conns_per_sec",
+      "label": "reload post rate (conns/s)",
+      "source": "reload.json",
+      "path": "post_reload_conns_per_sec",
+      "direction": "higher_is_better",
+      "unit": "connections/s",
+      "median": 319.85016629621526
+    }
+  ]
+}
