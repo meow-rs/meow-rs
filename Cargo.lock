@@ -2885,6 +2885,7 @@ dependencies = [
  "hmac",
  "http",
  "httparse",
+ "libc",
  "md5",
  "pbkdf2",
  "rand 0.9.5",

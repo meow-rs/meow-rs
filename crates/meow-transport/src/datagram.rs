@@ -37,47 +37,89 @@ pub struct SocketSendError {
 }
 
 struct TimedSocketSendError {
-    error: io::Error,
+    error: Arc<io::Error>,
     at: Instant,
 }
 
-fn rebuild_send_error(error: &io::Error) -> io::Error {
-    error.raw_os_error().map_or_else(
-        || io::Error::new(error.kind(), error.to_string()),
-        io::Error::from_raw_os_error,
-    )
+#[derive(Default)]
+struct SocketSendErrorEvidenceInner {
+    recoverable: Option<TimedSocketSendError>,
+    terminal: Option<TimedSocketSendError>,
 }
 
-/// First asynchronous send error evidence, timestamped where the write
-/// pump observed it. Consumers may drain bounded feedback late (or never);
-/// deadline adjudication therefore reads this cell directly instead of
-/// treating consumption time as evidence time.
+/// First asynchronous send-error evidence of each severity, timestamped
+/// before the record becomes visible. The original error object is retained
+/// behind an `Arc` because proxy-layer errors can carry classification data
+/// that `io::ErrorKind` cannot represent.
 #[derive(Clone, Default)]
 pub struct SocketSendErrorEvidence {
-    inner: Arc<Mutex<Option<TimedSocketSendError>>>,
+    inner: Arc<Mutex<SocketSendErrorEvidenceInner>>,
 }
 
 impl SocketSendErrorEvidence {
-    pub fn record(&self, error: &io::Error, at: Instant) {
+    pub fn record(&self, error: io::Error, terminal: bool) {
+        let evidence = TimedSocketSendError {
+            error: Arc::new(error),
+            at: Instant::now(),
+        };
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(TimedSocketSendError {
-                error: rebuild_send_error(error),
-                at,
-            });
+        let slot = if terminal {
+            &mut guard.terminal
+        } else {
+            &mut guard.recoverable
+        };
+        if slot.is_none() {
+            *slot = Some(evidence);
         }
     }
 
-    pub fn first_before(&self, deadline: Instant) -> Option<(io::Error, Instant)> {
+    fn before(
+        evidence: &Option<TimedSocketSendError>,
+        deadline: Instant,
+    ) -> Option<(Arc<io::Error>, Instant)> {
+        let evidence = evidence.as_ref()?;
+        (evidence.at <= deadline).then(|| (Arc::clone(&evidence.error), evidence.at))
+    }
+
+    pub fn terminal_before(&self, deadline: Instant) -> Option<(Arc<io::Error>, Instant)> {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let evidence = guard.as_ref()?;
-        (evidence.at <= deadline).then(|| (rebuild_send_error(&evidence.error), evidence.at))
+        Self::before(&guard.terminal, deadline)
+    }
+
+    pub fn recoverable_before(&self, deadline: Instant) -> Option<(Arc<io::Error>, Instant)> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::before(&guard.recoverable, deadline)
+    }
+
+    /// Causal evidence for deadline adjudication: terminal refusal outranks
+    /// recoverable pressure, while each severity preserves its first error.
+    pub fn adjudication_before(&self, deadline: Instant) -> Option<(Arc<io::Error>, Instant)> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::before(&guard.terminal, deadline)
+            .or_else(|| Self::before(&guard.recoverable, deadline))
+    }
+
+    pub fn terminal(&self) -> Option<Arc<io::Error>> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .terminal
+            .as_ref()
+            .map(|entry| Arc::clone(&entry.error))
     }
 }
 
@@ -261,27 +303,30 @@ mod tests {
 
     /// Asynchronous pump feedback is evidence at the instant the pump saw
     /// it, not at the later instant a consumer happened to drain a queue.
-    /// The first local-resource errno is the stable evidence record.
+    /// Terminal causality outranks pressure, while each severity keeps its
+    /// first original errno.
+    #[cfg(unix)]
     #[test]
     fn send_error_evidence_preserves_first_errno_and_observation_time() {
         let evidence = SocketSendErrorEvidence::default();
-        let first_at = Instant::now();
-        evidence.record(
-            &io::Error::new(io::ErrorKind::Unsupported, "first pressure"),
-            first_at,
-        );
-        evidence.record(
-            &io::Error::new(io::ErrorKind::OutOfMemory, "later pressure"),
-            first_at + Duration::from_millis(5),
-        );
+        let before_record = Instant::now();
+        evidence.record(io::Error::from_raw_os_error(libc::ENOBUFS), false);
+        evidence.record(io::Error::from_raw_os_error(libc::EPERM), false);
+        evidence.record(io::Error::from_raw_os_error(libc::ECONNREFUSED), true);
+        evidence.record(io::Error::from_raw_os_error(libc::EPIPE), true);
+        let after_record = Instant::now();
 
         let (error, at) = evidence
-            .first_before(first_at + Duration::from_millis(1))
+            .adjudication_before(after_record)
             .expect("timely pump evidence is directly readable");
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(at, first_at);
+        assert_eq!(error.raw_os_error(), Some(libc::ECONNREFUSED));
+        assert!(before_record <= at && at <= after_record);
+        let (pressure, _) = evidence
+            .recoverable_before(after_record)
+            .expect("pressure evidence remains available beside terminal evidence");
+        assert_eq!(pressure.raw_os_error(), Some(libc::ENOBUFS));
         assert!(evidence
-            .first_before(first_at - Duration::from_millis(1))
+            .adjudication_before(before_record - Duration::from_nanos(1))
             .is_none());
     }
 }

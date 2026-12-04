@@ -1184,17 +1184,21 @@ impl MasqueAdapter {
         }
     }
 
-    /// Timeout adjudication must not erase local pressure that was already
-    /// observed inside the candidate budget merely because the peer never
-    /// answered and the driver's terminal mark landed later.
+    /// Timeout adjudication must not erase causal errno evidence already
+    /// observed inside the candidate budget merely because the driver's
+    /// terminal mark landed later. Terminal errors keep their errno; among
+    /// recoverable noise, only local pressure replaces timeout because it
+    /// also exempts the endpoint from group-health blame.
     fn timeout_attempt_failure(
         &self,
         verdict: &ExitVerdict,
         attempt_deadline: StdInstant,
     ) -> FailureKind {
-        if let Some(error) = verdict.io_error_detail_before(attempt_deadline) {
+        if let Some((error, terminal)) =
+            verdict.io_error_detail_before_with_terminal(attempt_deadline)
+        {
             let typed = MeowError::Io(meow_common::rebuild_io_error_preserving_type(&error));
-            if typed.is_local_resource_error() {
+            if terminal || typed.is_local_resource_error() {
                 return FailureKind::capture_io(&error);
             }
         }
@@ -3378,6 +3382,65 @@ mod tests {
         ));
     }
 
+    /// A terminal write error is owner-visible evidence before any driver
+    /// pass consumes feedback. In particular ECONNREFUSED must keep its
+    /// errno instead of being replaced by the candidate's ordinary timeout.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timeout_adjudication_reads_terminal_pump_evidence_directly() {
+        use meow_transport::datagram::SocketIo;
+
+        struct RefusingConn;
+
+        #[async_trait::async_trait]
+        impl meow_common::ProxyPacketConn for RefusingConn {
+            async fn read_packet(
+                &self,
+                _buf: &mut [u8],
+            ) -> meow_common::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn write_packet(
+                &self,
+                _buf: &[u8],
+                _addr: &SocketAddr,
+            ) -> meow_common::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(libc::ECONNREFUSED).into())
+            }
+            fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+                Ok("10.0.0.2:7777".parse().unwrap())
+            }
+            fn close(&self) -> meow_common::Result<()> {
+                Ok(())
+            }
+        }
+
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let remote: SocketAddr = "10.0.0.1:7777".parse().unwrap();
+        let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::new(RefusingConn);
+        let mut socket =
+            PacketConnSocket::new_source_filtered(conn, remote, UdpTarget::Addr(remote));
+        futures::future::poll_fn(|cx| socket.poll_send(cx, b"x"))
+            .await
+            .expect("the first terminal write is accepted into the async pump");
+        let evidence = socket
+            .send_error_evidence()
+            .expect("the async write pump owns direct evidence");
+        let stop = socket
+            .write_stop()
+            .expect("the async bridge has a write pump");
+        tokio::time::timeout(Duration::from_secs(2), stop.wait())
+            .await
+            .expect("terminal write stops the pump");
+
+        let verdict = ExitVerdict::default();
+        verdict.attach_send_error_evidence(evidence);
+        match adapter.timeout_attempt_failure(&verdict, StdInstant::now()) {
+            FailureKind::Io { errno, .. } => assert_eq!(errno, Some(libc::ECONNREFUSED)),
+            _ => panic!("timely terminal ECONNREFUSED must stay typed I/O evidence"),
+        }
+    }
+
     /// Timeout adjudication reads pump-owned local-resource evidence
     /// directly. No driver flush or feedback-queue consumption needs to run
     /// before the owner can preserve ENOBUFS for group-health exemption.
@@ -3387,14 +3450,10 @@ mod tests {
         let adapter = MasqueAdapter::new(v4_only_config());
         let verdict = ExitVerdict::default();
         let evidence = meow_transport::datagram::SocketSendErrorEvidence::default();
-        let observed_at = StdInstant::now();
-        evidence.record(
-            &std::io::Error::from_raw_os_error(libc::ENOBUFS),
-            observed_at,
-        );
+        evidence.record(std::io::Error::from_raw_os_error(libc::ENOBUFS), false);
         verdict.attach_send_error_evidence(evidence);
 
-        match adapter.timeout_attempt_failure(&verdict, observed_at) {
+        match adapter.timeout_attempt_failure(&verdict, StdInstant::now()) {
             FailureKind::Io { errno, .. } => assert_eq!(errno, Some(libc::ENOBUFS)),
             _ => panic!("timely ENOBUFS must stay typed I/O evidence"),
         }

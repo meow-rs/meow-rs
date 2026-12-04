@@ -311,14 +311,24 @@ impl ExitVerdict {
 
     pub(crate) fn record_terminal_io_error(&self, error: &std::io::Error) {
         let at = StdInstant::now();
-        *self
-            .terminal_io_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TimedIoError {
-            error: meow_common::rebuild_io_error_preserving_type(error),
-            at,
-        });
-        self.stamp_terminal_evidence_at(at);
+        let inserted = {
+            let mut guard = self
+                .terminal_io_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(TimedIoError {
+                    error: meow_common::rebuild_io_error_preserving_type(error),
+                    at,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if inserted {
+            self.stamp_terminal_evidence_at(at);
+        }
     }
 
     /// The eligibility clock starts when outcome evidence is first
@@ -407,72 +417,112 @@ impl ExitVerdict {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(evidence);
     }
 
-    fn external_send_error_before(&self, deadline: StdInstant) -> Option<std::io::Error> {
+    fn external_terminal_send_error_before(
+        &self,
+        deadline: StdInstant,
+    ) -> Option<(std::io::Error, StdInstant)> {
         let guard = self
             .external_send_evidence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .as_ref()?
-            .first_before(deadline)
-            .map(|(error, _)| error)
+            .terminal_before(deadline)
+            .map(|(error, at)| (meow_common::rebuild_io_error_preserving_type(&error), at))
     }
 
-    /// errno/kind/message of the recorded runtime I/O error, rebuilt
-    /// as a fresh `io::Error` carrying the same classification. Fatal
-    /// write evidence outranks fatal read/endpoint evidence, which in
-    /// turn outranks recoverable pressure observed along the way.
-    pub(crate) fn io_error_detail(&self) -> Option<std::io::Error> {
-        for slot in [&self.terminal_io_error, &self.io_error] {
-            let guard = slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(evidence) = guard.as_ref() {
-                return Some(meow_common::rebuild_io_error_preserving_type(
-                    &evidence.error,
-                ));
-            }
-        }
-        if let Some(error) = self.external_send_error_before(StdInstant::now()) {
-            return Some(error);
-        }
+    fn external_recoverable_send_error_before(
+        &self,
+        deadline: StdInstant,
+    ) -> Option<(std::io::Error, StdInstant)> {
         let guard = self
-            .recoverable_io_error
+            .external_send_evidence
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
+            .as_ref()?
+            .recoverable_before(deadline)
+            .map(|(error, at)| (meow_common::rebuild_io_error_preserving_type(&error), at))
+    }
+
+    fn slot_error_before(
+        slot: &std::sync::Mutex<Option<TimedIoError>>,
+        deadline: StdInstant,
+    ) -> Option<(std::io::Error, StdInstant)> {
+        let guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let evidence = guard.as_ref()?;
+        (evidence.at <= deadline).then(|| {
+            (
+                meow_common::rebuild_io_error_preserving_type(&evidence.error),
+                evidence.at,
+            )
+        })
+    }
+
+    fn prefer_earlier(
+        best: &mut Option<(std::io::Error, StdInstant)>,
+        candidate: Option<(std::io::Error, StdInstant)>,
+    ) {
+        let Some((candidate_error, candidate_at)) = candidate else {
+            return;
+        };
+        let replace = best
             .as_ref()
-            .map(|evidence| meow_common::rebuild_io_error_preserving_type(&evidence.error))
+            .is_none_or(|(_, best_at)| candidate_at < *best_at);
+        if replace {
+            *best = Some((candidate_error, candidate_at));
+        }
+    }
+
+    /// errno/kind/message of the first causal runtime I/O error. Terminal
+    /// evidence outranks recoverable pressure; within terminal evidence the
+    /// earliest observation wins so bridge teardown cannot replace the errno
+    /// that caused it.
+    pub(crate) fn io_error_detail_before_with_terminal(
+        &self,
+        deadline: StdInstant,
+    ) -> Option<(std::io::Error, bool)> {
+        let mut terminal = None;
+        Self::prefer_earlier(
+            &mut terminal,
+            Self::slot_error_before(&self.terminal_io_error, deadline),
+        );
+        Self::prefer_earlier(
+            &mut terminal,
+            Self::slot_error_before(&self.io_error, deadline),
+        );
+        Self::prefer_earlier(
+            &mut terminal,
+            self.external_terminal_send_error_before(deadline),
+        );
+        if let Some((error, _)) = terminal {
+            return Some((error, true));
+        }
+
+        let mut recoverable = None;
+        Self::prefer_earlier(
+            &mut recoverable,
+            self.external_recoverable_send_error_before(deadline),
+        );
+        Self::prefer_earlier(
+            &mut recoverable,
+            Self::slot_error_before(&self.recoverable_io_error, deadline),
+        );
+        recoverable.map(|(error, _)| (error, false))
+    }
+
+    pub(crate) fn io_error_detail(&self) -> Option<std::io::Error> {
+        self.io_error_detail_before_with_terminal(StdInstant::now())
+            .map(|(error, _)| error)
     }
 
     /// Same causal ordering as [`io_error_detail`](Self::io_error_detail),
-    /// restricted to evidence observed no later than `deadline`. This is
-    /// what keeps pre-deadline local pressure visible when the driver only
-    /// times out afterward.
+    /// restricted to evidence observed no later than `deadline`.
     pub(crate) fn io_error_detail_before(&self, deadline: StdInstant) -> Option<std::io::Error> {
-        for slot in [&self.terminal_io_error, &self.io_error] {
-            let guard = slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(evidence) = guard.as_ref() {
-                if evidence.at <= deadline {
-                    return Some(meow_common::rebuild_io_error_preserving_type(
-                        &evidence.error,
-                    ));
-                }
-            }
-        }
-        if let Some(error) = self.external_send_error_before(deadline) {
-            return Some(error);
-        }
-        let guard = self
-            .recoverable_io_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().and_then(|evidence| {
-            (evidence.at <= deadline)
-                .then(|| meow_common::rebuild_io_error_preserving_type(&evidence.error))
-        })
+        self.io_error_detail_before_with_terminal(deadline)
+            .map(|(error, _)| error)
     }
 
     pub(crate) fn record_shrink_hint(&self, inner: usize) {

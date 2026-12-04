@@ -702,13 +702,11 @@ mod packet_conn_socket {
         /// information is intentionally retained and later duplicates drop,
         /// because the first causal error outranks repeated consequences.
         send_errors: Arc<Mutex<VecDeque<SocketSendError>>>,
-        /// First local-resource write error with the pump-side observation
-        /// time. Deadline adjudication reads this directly; the bounded
-        /// queue above is control feedback, not evidence custody.
+        /// First recoverable-pressure and first terminal write error, both
+        /// timestamped inside the pump before publication. Deadline
+        /// adjudication reads this directly; the bounded queue above is
+        /// control feedback, not evidence custody.
         send_evidence: SocketSendErrorEvidence,
-        /// Original terminal write error, used after `send_dead` so callers
-        /// do not receive a synthetic BrokenPipe in place of the real errno.
-        send_error: Arc<Mutex<Option<io::Error>>>,
         /// Smallest unconsumed size refusal and its errno. PMTU evidence is
         /// cumulative, so unlike ordinary feedback it must survive a full
         /// queue; a smaller refusal replaces a larger one before consumption.
@@ -857,7 +855,6 @@ mod packet_conn_socket {
             let recv_error = Arc::new(Mutex::new(None));
             let send_errors = Arc::new(Mutex::new(VecDeque::new()));
             let send_evidence = SocketSendErrorEvidence::default();
-            let send_error = Arc::new(Mutex::new(None));
             let size_rejection = Arc::new(Mutex::new(None));
             let write_stop = SocketIoStop::new();
             let (inbound, read_task) = if fast.is_none() {
@@ -911,7 +908,6 @@ mod packet_conn_socket {
             let pending = Arc::clone(&pending_outbound);
             let pump_send_errors = Arc::clone(&send_errors);
             let pump_send_evidence = send_evidence.clone();
-            let pump_terminal_error = Arc::clone(&send_error);
             let pump_size_rejection = Arc::clone(&size_rejection);
             let pump_write_stop = write_stop.clone();
             let writer_conn = Arc::clone(&conn);
@@ -949,16 +945,16 @@ mod packet_conn_socket {
                     match result {
                         Ok(_) => {}
                         Err(e) => {
-                            let observed_at = std::time::Instant::now();
                             let local_resource = e.is_local_resource_error();
                             let recoverable = e.is_per_packet_payload_budget()
                                 || local_resource
                                 || e.is_io_kind(io::ErrorKind::WouldBlock)
                                 || matches!(&e, meow_common::MeowError::Io(ioe) if is_message_too_large(ioe));
                             let io = e.into_io_error("udp endpoint send");
-                            if local_resource {
-                                pump_send_evidence.record(&io, observed_at);
-                            }
+                            pump_send_evidence.record(
+                                meow_common::rebuild_io_error_preserving_type(&io),
+                                !recoverable,
+                            );
                             if is_message_too_large(&io) {
                                 let mut retained = pump_size_rejection
                                     .lock()
@@ -984,10 +980,6 @@ mod packet_conn_socket {
                                 }
                             }
                             if !recoverable {
-                                *pump_terminal_error
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(meow_common::rebuild_io_error_preserving_type(&io));
                                 // A dead writer kills the association,
                                 // not merely this direction: close it so
                                 // close-aware fronts unblock their read,
@@ -1033,7 +1025,6 @@ mod packet_conn_socket {
                 recv_error,
                 send_errors,
                 send_evidence,
-                send_error,
                 size_rejection,
                 dropped_tx: AtomicU64::new(0),
                 dropped_rx,
@@ -1106,7 +1097,7 @@ mod packet_conn_socket {
             writes: &mut Option<WritePermitBatch>,
         ) -> Poll<io::Result<usize>> {
             if self.send_dead.load(Ordering::Relaxed) {
-                return Poll::Ready(Err(stored_or_closed(&self.send_error)));
+                return Poll::Ready(Err(terminal_send_error_or_closed(&self.send_evidence)));
             }
             // Inline send: only while nothing sits between this datagram
             // and the wire — a queued or in-flight write must land first
@@ -1126,11 +1117,10 @@ mod packet_conn_socket {
                                 || matches!(&e, meow_common::MeowError::Io(ioe) if is_message_too_large(ioe));
                             let io = e.into_io_error("udp endpoint send");
                             if !recoverable {
-                                *self
-                                    .send_error
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(meow_common::rebuild_io_error_preserving_type(&io));
+                                self.send_evidence.record(
+                                    meow_common::rebuild_io_error_preserving_type(&io),
+                                    true,
+                                );
                                 self.send_dead.store(true, Ordering::Relaxed);
                                 let _ = fast.close();
                                 self.write_task.abort();
@@ -1244,6 +1234,13 @@ mod packet_conn_socket {
             .map_or_else(closed, meow_common::rebuild_io_error_preserving_type)
     }
 
+    fn terminal_send_error_or_closed(evidence: &SocketSendErrorEvidence) -> io::Error {
+        evidence
+            .terminal()
+            .map(|error| meow_common::rebuild_io_error_preserving_type(&error))
+            .unwrap_or_else(closed)
+    }
+
     impl SocketIo for PacketConnSocket {
         fn poll_send(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
             let mut writes = None;
@@ -1349,11 +1346,9 @@ mod packet_conn_socket {
         }
 
         fn terminal_send_error(&self) -> Option<io::Error> {
-            self.send_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .map(meow_common::rebuild_io_error_preserving_type)
+            self.send_evidence
+                .terminal()
+                .map(|error| meow_common::rebuild_io_error_preserving_type(&error))
         }
 
         fn send_error_evidence(&self) -> Option<SocketSendErrorEvidence> {
@@ -3913,7 +3908,7 @@ mod tests {
             .send_error_evidence()
             .expect("the async write pump owns direct error evidence");
         let (error, observed_at) = pump_evidence
-            .first_before(std::time::Instant::now())
+            .adjudication_before(std::time::Instant::now())
             .expect("the first ENOBUFS is readable before feedback consumption");
         assert_eq!(error.raw_os_error(), Some(libc::ENOBUFS));
         assert!(observed_at <= std::time::Instant::now());
