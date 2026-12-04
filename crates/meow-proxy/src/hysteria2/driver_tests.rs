@@ -101,6 +101,50 @@ async fn udp_session_ids_do_not_wrap_for_the_life_of_a_connection() {
     );
 }
 
+/// Close scanning and the explicit unregister command are two orderings of
+/// the same teardown. Whichever one runs first must release both the routing
+/// table and the abort lifecycle table; the later one is only a duplicate.
+#[tokio::test]
+async fn closed_udp_scan_and_unregister_share_lifecycle_cleanup() {
+    let (mut st, mut conn) = registration_test_state(41).await;
+    let close = UdpCloseState::new();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    handle_cmd(
+        &mut st,
+        &mut conn,
+        Cmd::RegisterUdp {
+            reply: reply_tx,
+            close: close.clone(),
+        },
+    );
+    let (session_id, _packets) = reply_rx.await.unwrap().unwrap();
+    close.close();
+
+    purge_closed_udp_sessions(&mut st, &mut conn);
+    assert!(!st.udp_sessions.contains_key(&session_id));
+    assert!(
+        !st.udp_lifecycle
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(&session_id),
+        "scan-first teardown must release the lifecycle entry even when \
+         a full mailbox prevented the explicit unregister command"
+    );
+
+    handle_cmd(&mut st, &mut conn, Cmd::UnregisterUdp { session_id });
+    assert!(
+        !st.udp_lifecycle
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(&session_id),
+        "explicit unregister after scan-first teardown must remain a no-op duplicate"
+    );
+}
+
 struct Peer {
     addr: SocketAddr,
     read_payload: Arc<AtomicBool>,

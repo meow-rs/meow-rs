@@ -825,11 +825,7 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
             let _ = reply.send(Ok((session_id, rx)));
         }
         Cmd::UnregisterUdp { session_id } => {
-            if let Some(entry) = st.udp_sessions.remove(&session_id) {
-                st.udp_lifecycle.unregister(session_id);
-                purge_udp_session(st, conn, session_id);
-                finish_driver_close(&entry.close);
-            }
+            cleanup_udp_session(st, conn, session_id);
         }
         Cmd::SendUdp {
             session_id,
@@ -1083,6 +1079,19 @@ fn finish_driver_close(close: &UdpCloseState) {
     close.finish_driver_writes();
 }
 
+/// Release one UDP association through the single teardown path shared by
+/// explicit unregister commands and close scanning. Either event may arrive
+/// first (or, for a full mailbox, never arrive as a command), so each removes
+/// both lookup tables before finishing the close barrier.
+fn cleanup_udp_session(st: &mut State, conn: &mut quiche::Connection, session_id: u32) {
+    let entry = st.udp_sessions.remove(&session_id);
+    st.udp_lifecycle.unregister(session_id);
+    purge_udp_session(st, conn, session_id);
+    if let Some(entry) = entry {
+        finish_driver_close(&entry.close);
+    }
+}
+
 fn purge_closed_udp_sessions(st: &mut State, conn: &mut quiche::Connection) {
     let closed = st
         .udp_sessions
@@ -1090,10 +1099,7 @@ fn purge_closed_udp_sessions(st: &mut State, conn: &mut quiche::Connection) {
         .filter_map(|(&id, entry)| entry.close.is_closed().then_some(id))
         .collect::<Vec<_>>();
     for session_id in closed {
-        purge_udp_session(st, conn, session_id);
-        if let Some(entry) = st.udp_sessions.remove(&session_id) {
-            finish_driver_close(&entry.close);
-        }
+        cleanup_udp_session(st, conn, session_id);
     }
 }
 
