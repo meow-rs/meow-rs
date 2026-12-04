@@ -35,6 +35,31 @@ const SERVER_INNER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const CLIENT_INNER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const ECHO_PORT: u16 = 7;
 
+
+static CLIENT_CERT_REJECT_TEST_HOOK: Mutex<Option<(Vec<u8>, Box<dyn FnOnce() + Send>)>> =
+    Mutex::new(None);
+
+fn set_client_cert_reject_test_hook(cert_der: Vec<u8>, hook: Box<dyn FnOnce() + Send>) {
+    *CLIENT_CERT_REJECT_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((cert_der, hook));
+}
+
+fn run_client_cert_reject_test_hook(cert_der: &[u8]) {
+    let hook = {
+        let mut guard = CLIENT_CERT_REJECT_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some((expected, _)) if expected == cert_der => guard.take().map(|(_, hook)| hook),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 fn p256_sec1() -> Vec<u8> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     EcKey::generate(&group)
@@ -58,11 +83,7 @@ fn pin_of(identity: &ClientIdentity) -> ServerPin {
     ServerPin::parse_base64(&base64::engine::general_purpose::STANDARD.encode(spki)).unwrap()
 }
 
-fn server_config(
-    server: &ClientIdentity,
-    client: &ClientIdentity,
-    reject_signal: Option<tokio::sync::watch::Sender<u64>>,
-) -> quiche::Config {
+fn server_config(server: &ClientIdentity, client: &ClientIdentity) -> quiche::Config {
     let mut ssl = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls()).unwrap();
     ssl.set_certificate(server.certificate()).unwrap();
     ssl.set_private_key(server.key()).unwrap();
@@ -71,14 +92,16 @@ fn server_config(
     ssl.set_verify_callback(
         SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
         move |_preverify_ok, ctx| {
+            let presented = ctx
+                .current_cert()
+                .and_then(|cert| cert.to_der().ok());
             let accepted = ctx.error_depth() == 0
-                && ctx
-                    .current_cert()
-                    .and_then(|cert| cert.to_der().ok())
-                    .is_some_and(|der| der == expected_client);
+                && presented
+                    .as_ref()
+                    .is_some_and(|der| *der == expected_client);
             if !accepted {
-                if let Some(signal) = &reject_signal {
-                    signal.send_modify(|generation| *generation += 1);
+                if let Some(der) = presented {
+                    run_client_cert_reject_test_hook(&der);
                 }
             }
             accepted
@@ -147,9 +170,6 @@ struct Behavior {
     /// This is post-authentication evidence and must not reclassify as
     /// client-certificate refusal.
     cert_alert_after_connect: bool,
-    /// Signalled inside the TLS verify callback when the fixture rejects
-    /// the client certificate, before quiche flushes the refusal close.
-    cancel_on_client_cert_reject: Option<tokio::sync::watch::Sender<u64>>,
 }
 
 impl Default for Behavior {
@@ -164,7 +184,6 @@ impl Default for Behavior {
             flood_datagrams: 0,
             connect_status: 200,
             cert_alert_after_connect: false,
-            cancel_on_client_cert_reject: None,
         }
     }
 }
@@ -183,7 +202,6 @@ async fn serve_echo(
     let mut config = server_config(
         &server_identity,
         &client_identity,
-        behavior.cancel_on_client_cert_reject.clone(),
     );
     if !behavior.transport_dgram {
         config.enable_dgram(false, 0, 0);
@@ -836,18 +854,23 @@ async fn untrusted_client_certificate_classifies_auth_before_deadline() {
     fixture.server.abort();
 }
 
-/// Cancellation can be signalled after the peer's certificate refusal is
-/// already inside the client socket but before the driver's next loop pass.
-/// The ingress pass that parses the refusal must publish Auth before that
-/// cancellation is allowed to name the outcome.
+/// Cancellation is released only while the client is paused at the exact
+/// ingress boundary that has already parsed and published the certificate
+/// refusal. That ordering — not worker scheduling — is what the Auth
+/// assertion covers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn certificate_refusal_already_received_outranks_cancellation() {
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
-    let fixture = start_fixture_with(Behavior {
-        cancel_on_client_cert_reject: Some(cancel_tx),
-        ..Behavior::default()
-    })
-    .await;
+    let fixture = start_fixture().await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    set_cert_refusal_ingress_test_hook(
+        fixture.endpoint,
+        Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        }),
+    );
     let socket = raw_socket_for(fixture.endpoint).await.unwrap();
     let (_tx, handle, verdict) = spawn_driver_with_cancel(
         DriverInput {
@@ -869,6 +892,19 @@ async fn certificate_refusal_already_received_outranks_cancellation() {
     )
     .expect("driver construction");
 
+    tokio::time::timeout(Duration::from_secs(4), entered_rx)
+        .await
+        .expect("certificate refusal ingress hook did not fire")
+        .expect("certificate refusal hook channel closed");
+    let evidence = verdict
+        .terminal_evidence()
+        .expect("ingress publishes certificate refusal before the controlled pause");
+    assert_eq!(evidence.class, ExitClass::Auth);
+    cancel_tx.send_modify(|generation| *generation += 1);
+    release_tx
+        .send(())
+        .expect("certificate refusal hook is still paused");
+
     tokio::time::timeout(Duration::from_secs(4), handle)
         .await
         .expect("certificate refusal exits promptly")
@@ -879,6 +915,70 @@ async fn certificate_refusal_already_received_outranks_cancellation() {
         "certificate evidence received before cancellation must remain Auth, got {:?}",
         verdict.class()
     );
+    fixture.server.abort();
+}
+
+/// The opposite ordering remains cancellation-shaped. The server callback
+/// is held before it can emit the refusal while the client is woken through
+/// its mailbox; once the client exits Shutdown, releasing the server proves
+/// the certificate bytes were not yet input evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_before_certificate_evidence_classifies_shutdown() {
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
+    let fixture = start_fixture().await;
+    let client_identity = identity();
+    let client_cert = client_identity.certificate().to_der().unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let cancel_in_callback = cancel_tx.clone();
+    set_client_cert_reject_test_hook(
+        client_cert,
+        Box::new(move || {
+            cancel_in_callback.send_modify(|generation| *generation += 1);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        }),
+    );
+    let socket = raw_socket_for(fixture.endpoint).await.unwrap();
+    let (tx, handle, verdict) = spawn_driver_with_cancel(
+        DriverInput {
+            name: "mtls-cancel-first-test".into(),
+            sni: "consumer-masque.cloudflareclient.com".into(),
+            identity: client_identity,
+            pin: fixture.pin(),
+            socket,
+            peer: fixture.endpoint,
+            src_v4: Some(CLIENT_INNER),
+            src_v6: None,
+            inner_mtu: 1280,
+            handshake_deadline: StdInstant::now() + Duration::from_secs(2),
+            tcp_socket_buf: 64 * 1024,
+            congestion_control: None,
+        },
+        None,
+        Some(cancel_rx),
+    )
+    .expect("driver construction");
+
+    tokio::time::timeout(Duration::from_secs(4), entered_rx)
+        .await
+        .expect("server certificate-rejection hook did not fire")
+        .expect("server certificate-rejection hook channel closed");
+    let (snapshot_tx, _snapshot_rx) = oneshot::channel();
+    tx.send(MasqueMsg::TestUdpSnapshot {
+        port: 0,
+        reply: snapshot_tx,
+    })
+    .await
+    .expect("mailbox wake reaches the client driver");
+    tokio::time::timeout(Duration::from_secs(4), handle)
+        .await
+        .expect("cancellation observed before refusal input exits promptly")
+        .expect("driver task joins");
+    assert_eq!(verdict.class(), ExitClass::Shutdown);
+    release_tx
+        .send(())
+        .expect("server certificate-rejection hook is still paused");
     fixture.server.abort();
 }
 
@@ -1836,7 +1936,8 @@ async fn adapter_udp_close_races_session_reset() {
 // driver against a mock peer violating exactly one contract arm.
 
 use super::driver::{
-    set_capsule_refusal_test_hook, set_settings_refusal_test_hook, ExitVerdict,
+    set_capsule_refusal_test_hook, set_cert_refusal_ingress_test_hook,
+    set_settings_refusal_test_hook, ExitVerdict,
 };
 
 async fn await_terminal(verdict: &ExitVerdict) -> ExitClass {

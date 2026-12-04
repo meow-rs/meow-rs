@@ -1143,6 +1143,8 @@ impl MasqueWire {
             ) {
                 self.verdict
                     .publish_terminal_evidence(ExitClass::Auth, None, StdInstant::now());
+                #[cfg(test)]
+                run_cert_refusal_ingress_test_hook(self.peer);
             }
         }
         self.service_bytes += n;
@@ -1877,6 +1879,12 @@ static SETTINGS_REFUSAL_TEST_HOOK: std::sync::Mutex<
     Option<(SocketAddr, Box<dyn FnOnce() + Send>)>,
 > = std::sync::Mutex::new(None);
 
+
+#[cfg(test)]
+static CERT_REFUSAL_INGRESS_TEST_HOOK: std::sync::Mutex<
+    Option<(SocketAddr, Box<dyn FnOnce() + Send>)>,
+> = std::sync::Mutex::new(None);
+
 #[cfg(test)]
 pub(crate) fn set_capsule_refusal_test_hook(peer: SocketAddr, hook: Box<dyn FnOnce() + Send>) {
     *CAPSULE_REFUSAL_TEST_HOOK
@@ -1887,6 +1895,17 @@ pub(crate) fn set_capsule_refusal_test_hook(peer: SocketAddr, hook: Box<dyn FnOn
 #[cfg(test)]
 pub(crate) fn set_settings_refusal_test_hook(peer: SocketAddr, hook: Box<dyn FnOnce() + Send>) {
     *SETTINGS_REFUSAL_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((peer, hook));
+}
+
+
+#[cfg(test)]
+pub(crate) fn set_cert_refusal_ingress_test_hook(
+    peer: SocketAddr,
+    hook: Box<dyn FnOnce() + Send>,
+) {
+    *CERT_REFUSAL_INGRESS_TEST_HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((peer, hook));
 }
@@ -1911,6 +1930,23 @@ fn run_capsule_refusal_test_hook(peer: SocketAddr) {
 fn run_settings_refusal_test_hook(peer: SocketAddr) {
     let hook = {
         let mut guard = SETTINGS_REFUSAL_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some((expected, _)) if *expected == peer => guard.take().map(|(_, hook)| hook),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+
+#[cfg(test)]
+fn run_cert_refusal_ingress_test_hook(peer: SocketAddr) {
+    let hook = {
+        let mut guard = CERT_REFUSAL_INGRESS_TEST_HOOK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_ref() {
