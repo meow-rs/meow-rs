@@ -314,10 +314,6 @@ impl ExitVerdict {
         self.ready.load(Ordering::Acquire)
     }
 
-    pub(crate) fn ready_at(&self) -> Option<StdInstant> {
-        self.establishment_snapshot().ready_at
-    }
-
     pub(crate) fn establishment_snapshot(&self) -> EstablishmentSnapshot {
         let state = self
             .establishment
@@ -417,7 +413,6 @@ impl ExitVerdict {
         }
         self.stamp_terminal_evidence_at(evidence.at);
         let ready_bit = self.class.load(Ordering::Acquire) & 0x80;
-        self.ready.store(false, Ordering::Release);
         self.class
             .store(evidence.class as u8 | ready_bit, Ordering::Release);
         self.notify_state();
@@ -1865,35 +1860,36 @@ fn pause_after_ready_installation_for_test() {
 }
 
 #[cfg(test)]
-static CAPSULE_REFUSAL_TEST_HOOK: std::sync::Mutex<Option<(SocketAddr, Box<dyn FnOnce() + Send>)>> =
-    std::sync::Mutex::new(None);
+type TestHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
-static SETTINGS_REFUSAL_TEST_HOOK: std::sync::Mutex<
-    Option<(SocketAddr, Box<dyn FnOnce() + Send>)>,
-> = std::sync::Mutex::new(None);
+type PeerTestHook = Option<(SocketAddr, TestHook)>;
 
 #[cfg(test)]
-static CERT_REFUSAL_INGRESS_TEST_HOOK: std::sync::Mutex<
-    Option<(SocketAddr, Box<dyn FnOnce() + Send>)>,
-> = std::sync::Mutex::new(None);
+static CAPSULE_REFUSAL_TEST_HOOK: std::sync::Mutex<PeerTestHook> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) fn set_capsule_refusal_test_hook(peer: SocketAddr, hook: Box<dyn FnOnce() + Send>) {
+static SETTINGS_REFUSAL_TEST_HOOK: std::sync::Mutex<PeerTestHook> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static CERT_REFUSAL_INGRESS_TEST_HOOK: std::sync::Mutex<PeerTestHook> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_capsule_refusal_test_hook(peer: SocketAddr, hook: TestHook) {
     *CAPSULE_REFUSAL_TEST_HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((peer, hook));
 }
 
 #[cfg(test)]
-pub(crate) fn set_settings_refusal_test_hook(peer: SocketAddr, hook: Box<dyn FnOnce() + Send>) {
+pub(crate) fn set_settings_refusal_test_hook(peer: SocketAddr, hook: TestHook) {
     *SETTINGS_REFUSAL_TEST_HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((peer, hook));
 }
 
 #[cfg(test)]
-pub(crate) fn set_cert_refusal_ingress_test_hook(peer: SocketAddr, hook: Box<dyn FnOnce() + Send>) {
+pub(crate) fn set_cert_refusal_ingress_test_hook(peer: SocketAddr, hook: TestHook) {
     *CERT_REFUSAL_INGRESS_TEST_HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((peer, hook));
@@ -3104,7 +3100,7 @@ mod verdict_tests {
         let verdict = ExitVerdict::default();
         let completed = StdInstant::now();
         verdict.mark_ready_at(true, false, completed);
-        assert_eq!(verdict.ready_at(), Some(completed));
+        assert_eq!(verdict.establishment_snapshot().ready_at, Some(completed));
         assert!(verdict.is_ready());
     }
 

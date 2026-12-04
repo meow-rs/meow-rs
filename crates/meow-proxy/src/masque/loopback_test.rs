@@ -35,8 +35,9 @@ const SERVER_INNER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const CLIENT_INNER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const ECHO_PORT: u16 = 7;
 
-static CLIENT_CERT_REJECT_TEST_HOOK: Mutex<Option<(Vec<u8>, Box<dyn FnOnce() + Send>)>> =
-    Mutex::new(None);
+type ClientCertRejectTestHook = Mutex<Option<(Vec<u8>, Box<dyn FnOnce() + Send>)>>;
+
+static CLIENT_CERT_REJECT_TEST_HOOK: ClientCertRejectTestHook = Mutex::new(None);
 
 fn set_client_cert_reject_test_hook(cert_der: Vec<u8>, hook: Box<dyn FnOnce() + Send>) {
     *CLIENT_CERT_REJECT_TEST_HOOK
