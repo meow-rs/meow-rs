@@ -27,10 +27,14 @@ pub struct ThroughputResult {
     pub gbps: f64,
 }
 
-/// Which full-duplex worker a joined `JoinSet` result belongs to — the
-/// read side carries the echoed byte count the transfer validates.
+type TransferWriteHalf = tokio::io::WriteHalf<tokio::net::TcpStream>;
+
+/// Which full-duplex worker a joined `JoinSet` result belongs to. The
+/// write side returns its half on success so socket teardown stays outside
+/// the measured interval; the read side carries the echoed byte count the
+/// transfer validates.
 enum BulkWorker {
-    Write(std::io::Result<()>),
+    Write(std::io::Result<TransferWriteHalf>),
     Read(std::io::Result<usize>),
 }
 
@@ -67,7 +71,7 @@ async fn run_large_transfer(
             }
             remaining -= n;
         }
-        BulkWorker::Write(result)
+        BulkWorker::Write(result.map(|()| wr))
     });
     workers.spawn(async move {
         let mut rd = rd;
@@ -78,7 +82,14 @@ async fn run_large_transfer(
                 break Ok(received);
             }
             match rd.read(&mut buf).await {
-                Ok(0) => break Ok(received),
+                Ok(0) => {
+                    break Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "large transfer ended early: received {received} of {size} echo bytes"
+                        ),
+                    ));
+                }
                 Ok(n) => received += n,
                 Err(e) => break Err(e),
             }
@@ -88,7 +99,7 @@ async fn run_large_transfer(
 
     let join = async {
         let mut received = None;
-        let mut write_done = false;
+        let mut write_half = None;
         while let Some(joined) = workers.join_next().await {
             let out = match joined {
                 Ok(out) => out,
@@ -98,7 +109,7 @@ async fn run_large_transfer(
                 }
             };
             match out {
-                BulkWorker::Write(Ok(())) => write_done = true,
+                BulkWorker::Write(Ok(wr)) => write_half = Some(wr),
                 BulkWorker::Write(Err(e)) => {
                     workers.shutdown().await;
                     return Err(e).context("large transfer write failed");
@@ -110,16 +121,21 @@ async fn run_large_transfer(
                 }
             }
         }
-        debug_assert!(write_done, "the write worker cannot vanish silently");
         let received =
             received.ok_or_else(|| anyhow::anyhow!("large transfer read worker never reported"))?;
-        Ok::<_, anyhow::Error>(received)
+        let write_half = write_half
+            .ok_or_else(|| anyhow::anyhow!("large transfer write worker never reported"))?;
+        Ok::<_, anyhow::Error>((received, write_half))
     };
 
-    let received = tokio::time::timeout(TRANSFER_TIMEOUT, join)
+    let (received, write_half) = tokio::time::timeout(TRANSFER_TIMEOUT, join)
         .await
         .map_err(|_| anyhow::anyhow!("large transfer read stalled after {TRANSFER_TIMEOUT:?}"))??;
+    // The base measurement boundary includes full read and write
+    // completion but excludes socket teardown: the joined write half must
+    // stay alive until after this elapsed read.
     let elapsed = start.elapsed().as_secs_f64();
+    drop(write_half);
     anyhow::ensure!(
         received == size,
         "large transfer ended early: received {received} of {size} echo bytes"
@@ -229,7 +245,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn truncated_echo_is_not_a_throughput_result() {
+    async fn half_closed_truncated_echo_fails_fast_without_write_close() {
+        // The peer echoes a prefix, half-closes only its sending side,
+        // then keeps the connection open without reading further. A full
+        // close could make this pass on a write error alone; here the
+        // writer remains viable and eventually blocks on the unread
+        // upload, so only prompt handling of the reader's short EOF can
+        // finish within the test bound.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -245,17 +267,28 @@ mod tests {
                 .unwrap();
             let mut payload = [0; 4096];
             stream.read_exact(&mut payload).await.unwrap();
-            // Accept the entire upload but return only half of its echo.
             stream.write_all(&payload[..2048]).await.unwrap();
+            stream.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(stream);
         });
+        let started = Instant::now();
         let error = tokio::time::timeout(
-            Duration::from_secs(5),
-            run_large_transfer(proxy, "127.0.0.1:9".parse().unwrap(), 4096),
+            Duration::from_secs(2),
+            run_large_transfer(proxy, "127.0.0.1:9".parse().unwrap(), BULK_SIZE),
         )
         .await
-        .expect("truncated echo should finish promptly")
+        .expect("half-closed truncated echo should fail fast")
         .expect_err("an incomplete transfer must not produce a throughput score");
-        assert!(error.to_string().contains("received 2048 of 4096"));
-        server.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the sample must not burn the transfer or pair deadline"
+        );
+        assert!(
+            format!("{error:#}").contains("received 2048 of"),
+            "the short read is reported, got: {error:#}"
+        );
+        server.abort();
+        let _ = server.await;
     }
 }

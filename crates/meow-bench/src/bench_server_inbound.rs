@@ -429,7 +429,7 @@ impl PairContext<'_> {
 /// probes, W1 bulk sample, W2 latency series, validation and the
 /// graceful client → outer → SS shutdown. Everything time-sensitive
 /// lives inside the pair deadline; the echo/cover teardown stays outside
-/// in `run_pair` so it happens even on failure.
+/// in `measure_pair` so it happens even on failure.
 #[allow(clippy::too_many_lines)]
 async fn run_pair_inner(
     ctx: &PairContext<'_>,
@@ -602,37 +602,52 @@ async fn run_pair_inner(
     })
 }
 
-/// Run one pair under its wall deadline. Owns the echo (always) and the
-/// REALITY cover (row 2) for the pair's lifetime: both are bound fresh
-/// per pair, stay bound throughout, and are stopped and awaited after
-/// child teardown even on failure.
+/// Run one pair under its wall deadline. The single absolute deadline
+/// starts before endpoint setup and covers child startup, measurement,
+/// and the success-path graceful child shutdown. The echo (always) and
+/// REALITY cover (row 2) are owned here: their task handles move out of
+/// the timed future as soon as they exist, so they can still be stopped
+/// and awaited after child teardown even when the deadline fires.
 async fn measure_pair(ctx: &PairContext<'_>) -> anyhow::Result<ServerInboundResult> {
-    let (echo_addr, echo_task) = start_echo_server().await.context("echo server bind")?;
+    let deadline = tokio::time::Instant::now() + PAIR_DEADLINE;
+    let mut echo_task = None;
+    let mut cover = None;
 
-    let cover = if ctx.leg.outer == Outer::VlessReality {
-        match start_cover(ctx.identity).await {
-            Ok(cover) => Some(cover),
-            Err(e) => {
-                echo_task.abort();
-                let _ = echo_task.await;
-                return Err(e).context(format!("{}: cover startup", ctx.label()));
+    let pair = async {
+        let (echo_addr, task) = start_echo_server().await.context("echo server bind")?;
+        echo_task = Some(task);
+
+        if ctx.leg.outer == Outer::VlessReality {
+            match start_cover(ctx.identity).await {
+                Ok(started) => cover = Some(started),
+                Err(e) => return Err(e).context(format!("{}: cover startup", ctx.label())),
             }
         }
-    } else {
-        None
-    };
 
-    let inner = run_pair_inner(ctx, echo_addr, cover.as_ref().map(|c| c.addr));
-    let timed = tokio::time::timeout(PAIR_DEADLINE, inner).await;
+        let result = run_pair_inner(ctx, echo_addr, cover.as_ref().map(|c| c.addr)).await?;
+        // `timeout_at` wins the race once the deadline arrives, but make
+        // the boundary explicit inside the pair as well: a shutdown that
+        // completes after the absolute deadline can never become a
+        // successful measurement.
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{}: pair deadline of {PAIR_DEADLINE:?} exceeded",
+            ctx.label()
+        );
+        Ok(result)
+    };
+    let timed = tokio::time::timeout_at(deadline, pair).await;
 
     // Child teardown is inside the timed region on the success path and
     // falls back to ChildGuard's drop (kill/reap) on timeout. Either way
     // the echo/cover listeners are stopped and awaited here, after the
     // children, even on failure; cover connection tasks are scoped to
     // their listener and echo streams close with the clients.
-    echo_task.abort();
-    let _ = echo_task.await;
-    if let Some(cover) = cover {
+    if let Some(task) = echo_task.take() {
+        task.abort();
+        let _ = task.await;
+    }
+    if let Some(cover) = cover.take() {
         cover.task.abort();
         let _ = cover.task.await;
     }
@@ -1023,13 +1038,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn short_bulk_echo_fails_instead_of_scoring() {
-        // A mock SOCKS5 peer that accepts the upload but echoes back
-        // only a fraction before closing: the shared W1 sample must
-        // surface an error, never a partial or zero score.
+    async fn short_bulk_echo_fails_fast_instead_of_scoring() {
+        // A mock SOCKS5 peer echoes a prefix, half-closes only its
+        // sending side, then keeps the connection open without reading.
+        // The writer therefore remains viable (unlike a full close, which
+        // could pass this test on a write error alone); only prompt short
+        // EOF handling fails the shared W1 sample within the test bound.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut greeting = [0; 3];
             stream.read_exact(&mut greeting).await.unwrap();
@@ -1043,17 +1060,28 @@ mod tests {
             let mut payload = [0; 4096];
             stream.read_exact(&mut payload).await.unwrap();
             stream.write_all(&payload[..2048]).await.unwrap();
+            stream.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(stream);
         });
+        let started = std::time::Instant::now();
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(2),
             bench_bulk_sample(proxy, "127.0.0.1:9".parse().unwrap()),
         )
         .await
         .expect("truncated bulk echo should finish promptly");
         assert!(
-            result.is_err(),
-            "a short bulk echo must fail the pair, not score"
+            started.elapsed() < Duration::from_secs(2),
+            "a short bulk echo must fail fast, not burn the pair budget"
         );
+        let error = result.expect_err("a short bulk echo must fail the pair, not score");
+        assert!(
+            format!("{error:#}").contains("received 2048 of"),
+            "the short read is reported, got: {error:#}"
+        );
+        server.abort();
+        let _ = server.await;
     }
 
     #[test]

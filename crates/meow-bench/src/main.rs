@@ -384,24 +384,29 @@ async fn wait_for_udp_port_guarded(
 #[cfg_attr(not(unix), allow(dead_code))]
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Stops a benchmark child process.  On Unix the child is asked to
-/// exit gracefully with SIGTERM and given a bounded grace period to
-/// finish before being killed; on Windows it is terminated directly
-/// (a no-op once the process already exited).
+/// Stops a benchmark child process. On Unix the child is asked to exit
+/// gracefully with SIGTERM and given a bounded grace period to finish
+/// before being killed; on Windows it is terminated directly (a no-op
+/// once the process already exited). Every wait is a cancellable poll:
+/// only the short-lived PATH `kill` helper needs a blocking-thread wait,
+/// while child reaping uses `try_wait` rather than `Child::wait`, so a
+/// wedged child can never occupy an async worker inside this future.
 async fn shutdown_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         // An already-exited child reports pid 0 and must not be
-        // signalled; `try_wait` also reaps it so the later `wait` is a
-        // no-op.
+        // signalled; `try_wait` also reaps it so the later polling loop
+        // is a no-op.
         if let Ok(Some(_)) = child.try_wait() {
             return;
         }
         let pid = child.id();
         if pid != 0 {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
+            let pid = pid.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                Command::new("kill").args(["-TERM", pid.as_str()]).status()
+            })
+            .await;
         }
         let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
         loop {
@@ -417,7 +422,17 @@ async fn shutdown_child(child: &mut std::process::Child) {
         }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    // `kill` is non-blocking but `Child::wait` is not. Poll the reap as
+    // well: if the OS cannot make the child exit, this future stays
+    // cancellable instead of pinning an async worker inside `wait`.
+    loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            // Some reaps the child; Err means it is not waitable at all.
+            Ok(Some(_)) | Err(_) => return,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Reaps a spawned proxy on drop — benchmark error paths must not leak
@@ -459,7 +474,9 @@ impl ChildGuard {
     }
 
     /// Success-path shutdown: gracefully stop the child, then disarm
-    /// the guard so `Drop` is a no-op.
+    /// the guard so `Drop` is a no-op. The guard retains ownership while
+    /// the cancellable wait is in flight; if the caller drops this future,
+    /// `Drop` still applies the kill/reap fallback.
     async fn shutdown(mut self) {
         if let Some(child) = self.0.as_mut() {
             shutdown_child(child).await;
