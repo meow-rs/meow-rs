@@ -539,6 +539,46 @@ async fn spawn_test_driver(fixture: &Fixture) -> mpsc::Sender<MasqueMsg> {
     tx
 }
 
+/// The establishment deadline is a wire-emission ceiling, not merely an
+/// adapter adjudication rule: a driver constructed at/past it must not put
+/// even the first Initial on the wire.
+#[tokio::test]
+async fn expired_establishment_deadline_suppresses_the_first_flight() {
+    let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = sink.local_addr().unwrap();
+    let server_identity = identity();
+    let client_identity = identity();
+    let socket = raw_socket_for(endpoint).await.unwrap();
+    let (_tx, task, verdict) = spawn_driver(DriverInput {
+        name: "deadline-test".into(),
+        sni: "consumer-masque.cloudflareclient.com".into(),
+        identity: client_identity,
+        pin: pin_of(&server_identity),
+        socket,
+        peer: endpoint,
+        src_v4: Some(CLIENT_INNER),
+        src_v6: None,
+        inner_mtu: 1280,
+        handshake_deadline: StdInstant::now() - Duration::from_millis(1),
+        tcp_socket_buf: 64 * 1024,
+        congestion_control: None,
+    })
+    .expect("driver construction");
+
+    let mut packet = [0u8; 2048];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), sink.recv(&mut packet))
+            .await
+            .is_err(),
+        "an expired establishment deadline still emitted a first flight"
+    );
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("the expired candidate exits")
+        .expect("driver task joins");
+    assert_eq!(verdict.class(), ExitClass::Network);
+}
+
 async fn test_udp_snapshot(tx: &mpsc::Sender<MasqueMsg>, port: u16) -> TestUdpSnapshot {
     let (reply, answer) = oneshot::channel();
     tx.send(MasqueMsg::TestUdpSnapshot { port, reply })

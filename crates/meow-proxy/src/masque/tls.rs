@@ -4,8 +4,9 @@ use boring::x509::X509StoreContextRef;
 use std::io;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
+use std::time::Instant as StdInstant;
 
 const ALPN_H3: &[u8] = b"h3";
 const MAX_SEND_UDP_PAYLOAD: usize = 1452;
@@ -18,6 +19,7 @@ pub(crate) const LOCAL_IDLE_TIMEOUT_MS: u64 = 30_000;
 #[derive(Clone, Default)]
 pub(crate) struct PinFailure {
     mismatched: Arc<AtomicBool>,
+    mismatched_at: Arc<Mutex<Option<StdInstant>>>,
 }
 
 impl PinFailure {
@@ -25,7 +27,22 @@ impl PinFailure {
         self.mismatched.load(Ordering::Acquire)
     }
 
+    pub(crate) fn marked_at(&self) -> Option<StdInstant> {
+        *self
+            .mismatched_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn mark(&self) {
+        let mut at = self
+            .mismatched_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if at.is_none() {
+            *at = Some(StdInstant::now());
+        }
+        drop(at);
         self.mismatched.store(true, Ordering::Release);
     }
 }

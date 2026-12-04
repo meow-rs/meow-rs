@@ -1108,6 +1108,26 @@ impl MasqueAdapter {
         }
     }
 
+    /// Timeout adjudication must not erase local pressure that was already
+    /// observed inside the candidate budget merely because the peer never
+    /// answered and the driver's terminal mark landed later.
+    fn timeout_attempt_failure(
+        &self,
+        verdict: &ExitVerdict,
+        attempt_deadline: StdInstant,
+    ) -> FailureKind {
+        if let Some(error) = verdict.io_error_detail_before(attempt_deadline) {
+            let typed = MeowError::Io(meow_common::rebuild_io_error_preserving_type(&error));
+            if typed.is_local_resource_error() {
+                return FailureKind::capture_io(&error);
+            }
+        }
+        FailureKind::timed_out(format!(
+            "masque {}: session establishment deadline expired while waiting for the session to establish",
+            self.config.name
+        ))
+    }
+
     /// Wait one establishment attempt to its outcome: Ready, a typed
     /// terminal verdict, the attempt budget expiring, or reset moving
     /// the generation underneath it — the reset arm is what releases
@@ -1618,11 +1638,6 @@ impl MasqueAdapter {
                             .terminal_at()
                             .is_some_and(|at| at <= attempt_deadline)
                     {
-                        // The deadline fired while asynchronous teardown
-                        // was still in flight, not before the driver knew
-                        // the answer. Reaping exposed that answer; use it
-                        // rather than synthesizing a timeout over an HTTP
-                        // refusal or a local-resource errno.
                         outcome = AttemptOutcome::Terminal(class);
                     }
                 }
@@ -1675,7 +1690,7 @@ impl MasqueAdapter {
                 AttemptOutcome::TimedOut => {
                     round_failure = Some(FailureKind::prefer(
                         round_failure,
-                        timeout_kind("waiting for the session to establish"),
+                        self.timeout_attempt_failure(&verdict, attempt_deadline),
                     ));
                 }
                 AttemptOutcome::Reset => {
@@ -2182,6 +2197,28 @@ mod tests {
             .expect("reset must release the generation-watched step")
             .expect("waiter task joins");
         assert!(matches!(result, GenerationStep::Reset));
+    }
+
+    /// Local pressure observed inside the candidate budget survives a
+    /// no-response timeout: group health must see local exhaustion rather
+    /// than dead-marking the remote member for this process's ENOBUFS.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_adjudication_preserves_predeadline_local_pressure() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let verdict = ExitVerdict::default();
+        verdict.record_recoverable_io_error(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+        let deadline = StdInstant::now() + Duration::from_millis(50);
+        let kind = adapter.timeout_attempt_failure(&verdict, deadline);
+        match kind {
+            FailureKind::Io {
+                errno, local_limit, ..
+            } => {
+                assert_eq!(errno, Some(libc::ENOBUFS));
+                assert!(local_limit);
+            }
+            _ => panic!("expected typed local pressure"),
+        }
     }
 
     /// A live session whose actor mailbox is already full must fail

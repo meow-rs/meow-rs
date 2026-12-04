@@ -133,6 +133,11 @@ impl ExitClass {
     }
 }
 
+struct TimedIoError {
+    error: std::io::Error,
+    at: StdInstant,
+}
+
 /// Shared cell the adapter reads the exit verdict from — separate from
 /// the `JoinHandle` so a still-shutting-down actor already reports its
 /// class.
@@ -164,15 +169,15 @@ pub(crate) struct ExitVerdict {
     /// errno/kind survive here so the adapter's typed failure rebuild
     /// can preserve local-resource and address-fallback classification
     /// instead of collapsing every network exit into a timeout.
-    io_error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
+    io_error: Arc<std::sync::Mutex<Option<TimedIoError>>>,
     /// The terminal write-side cause. A front write pump can die after
     /// transient congestion was observed; its fatal errno is the cause
     /// of session loss and must outrank that earlier recoverable noise.
-    terminal_io_error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
+    terminal_io_error: Arc<std::sync::Mutex<Option<TimedIoError>>>,
     /// Recoverable send pressure/budget evidence. It is fallback detail
     /// when the session never reaches a causal terminal error, but it may
     /// never mask a later fatal endpoint error.
-    recoverable_io_error: Arc<std::sync::Mutex<Option<std::io::Error>>>,
+    recoverable_io_error: Arc<std::sync::Mutex<Option<TimedIoError>>>,
     /// When the terminal class was determined. This is intentionally
     /// separate from the write-stop barrier: an owner whose deadline
     /// expired during asynchronous teardown can still adjudicate the
@@ -243,17 +248,23 @@ impl ExitVerdict {
         // replaces ENOBUFS/EMSGSIZE with a synthetic BrokenPipe before the
         // asynchronous receive side ever reports it.
         if guard.is_none() {
-            *guard = Some(error);
+            *guard = Some(TimedIoError {
+                error,
+                at: StdInstant::now(),
+            });
         }
     }
 
     pub(crate) fn record_terminal_io_error(&self, error: &std::io::Error) {
+        let at = StdInstant::now();
         *self
             .terminal_io_error
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(meow_common::rebuild_io_error_preserving_type(error));
-        self.stamp_terminal_evidence();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TimedIoError {
+            error: meow_common::rebuild_io_error_preserving_type(error),
+            at,
+        });
+        self.stamp_terminal_evidence_at(at);
     }
 
     /// The eligibility clock starts when outcome evidence is first
@@ -281,7 +292,10 @@ impl ExitVerdict {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_none() {
-            *guard = Some(error);
+            *guard = Some(TimedIoError {
+                error,
+                at: StdInstant::now(),
+            });
         }
     }
 
@@ -298,8 +312,34 @@ impl ExitVerdict {
             let guard = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(error) = guard.as_ref() {
-                return Some(meow_common::rebuild_io_error_preserving_type(error));
+            if let Some(evidence) = guard.as_ref() {
+                return Some(meow_common::rebuild_io_error_preserving_type(
+                    &evidence.error,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Same causal ordering as [`io_error_detail`](Self::io_error_detail),
+    /// restricted to evidence observed no later than `deadline`. This is
+    /// what keeps pre-deadline local pressure visible when the driver only
+    /// times out afterward.
+    pub(crate) fn io_error_detail_before(&self, deadline: StdInstant) -> Option<std::io::Error> {
+        for slot in [
+            &self.terminal_io_error,
+            &self.io_error,
+            &self.recoverable_io_error,
+        ] {
+            let guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(evidence) = guard.as_ref() {
+                if evidence.at <= deadline {
+                    return Some(meow_common::rebuild_io_error_preserving_type(
+                        &evidence.error,
+                    ));
+                }
             }
         }
         None
@@ -1965,6 +2005,22 @@ impl MasqueDriver {
         }
     }
 
+    /// Egress revocation is broader than cancellation during establishment:
+    /// the one absolute deadline closes every wire-send boundary until Ready
+    /// has actually been published. `verdict.is_ready` is shared state, so the
+    /// closure observes the freeze edge even while the wire object is mutably
+    /// borrowed by the flush.
+    fn egress_probe(&self) -> impl FnMut() -> bool {
+        let mut cancelled = self.cancellation_probe();
+        let verdict = self.verdict.clone();
+        let deadline = self.handshake_deadline;
+        move || cancelled() || (!verdict.is_ready() && StdInstant::now() >= deadline)
+    }
+
+    fn establishment_expired(&self) -> bool {
+        self.wire.stage != Stage::Ready && StdInstant::now() >= self.handshake_deadline
+    }
+
     fn cancelled(&mut self) -> bool {
         if self.cancel_observed {
             return true;
@@ -1992,11 +2048,17 @@ impl MasqueDriver {
         // close, write-pump settlement, then the stopped barrier. Skipping
         // that path here would strand every retired-candidate waiter.
         let initially_cancelled = self.cancelled();
-        let mut exit = ExitClass::Shutdown;
-        if !initially_cancelled {
+        let initially_expired = self.establishment_expired();
+        let mut exit = if initially_expired {
+            ExitClass::Network
+        } else {
+            ExitClass::Shutdown
+        };
+        if !initially_cancelled && !initially_expired {
             // The first flight leaves immediately — handshake overlap is
-            // the whole point of actor-first construction.
-            let mut probe = self.cancellation_probe();
+            // the whole point of actor-first construction — but only while
+            // the absolute establishment budget is still open.
+            let mut probe = self.egress_probe();
             self.wire.flush_quic(&mut probe);
             // quiche's timer, re-armed only when its deadline moves — the
             // hysteria2 driver's pattern: `on_timeout` must fire on the
@@ -2036,6 +2098,9 @@ impl MasqueDriver {
                     );
                     exit = ExitClass::Auth;
                     break 'outer;
+                }
+                if let Some(at) = self.wire.pin_failure.marked_at() {
+                    self.verdict.stamp_terminal_evidence_at(at);
                 }
                 if self.wire.stage != Stage::Ready && StdInstant::now() >= self.handshake_deadline {
                     warn!(
@@ -2100,6 +2165,16 @@ impl MasqueDriver {
                     exit = class;
                     break 'outer;
                 }
+                if self.wire.pending_freeze.is_some()
+                    && StdInstant::now() >= self.handshake_deadline
+                {
+                    exit = if self.wire.pin_failure.mismatched() {
+                        ExitClass::PinMismatch
+                    } else {
+                        ExitClass::Network
+                    };
+                    break 'outer;
+                }
                 self.apply_freeze();
 
                 // §6 runtime shrink: a path budget collapsing below the
@@ -2151,7 +2226,7 @@ impl MasqueDriver {
                     exit = ExitClass::Shutdown;
                     break 'outer;
                 }
-                let mut probe = self.cancellation_probe();
+                let mut probe = self.egress_probe();
                 self.wire.flush_quic(&mut probe);
 
                 if let Some(rejected) = self.wire.rejected_udp_len.take() {
@@ -2559,6 +2634,26 @@ mod verdict_tests {
         assert!(!verdict.is_stopped());
         verdict.mark_stopped();
         assert!(verdict.is_stopped());
+    }
+
+    /// Evidence carries its own observation time. A timeout adjudication at
+    /// a later deadline must still be able to see pressure that was already
+    /// local and timely when no peer response ever arrived.
+    #[cfg(unix)]
+    #[test]
+    fn io_evidence_keeps_observation_time_for_deadline_adjudication() {
+        let verdict = ExitVerdict::default();
+        verdict.record_recoverable_io_error(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+        let deadline = StdInstant::now() + Duration::from_millis(50);
+        assert_eq!(
+            verdict
+                .io_error_detail_before(deadline)
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::ENOBUFS)
+        );
+        assert!(verdict
+            .io_error_detail_before(StdInstant::now() - Duration::from_millis(1))
+            .is_none());
     }
 
     /// Several EMSGSIZE outcomes can arrive in one asynchronous batch;
