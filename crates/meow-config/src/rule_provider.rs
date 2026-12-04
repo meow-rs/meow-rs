@@ -145,6 +145,14 @@ pub struct RuleProvider {
     /// committed ([`Self::spawn_initial_fetch`]): a candidate that is built
     /// twice, or never committed, records nothing.
     load_note: parking_lot::Mutex<Option<LoadNote>>,
+    /// A downloaded payload the load parsed but must not persist yet:
+    /// the cache is shared with the committed config, and the candidate
+    /// this provider was built for can still lose admission and never
+    /// commit — persisting at load time poisoned the on-disk cache a
+    /// restart reads first with bytes the rejected candidate fetched
+    /// (issue #1062 review). [`Self::spawn_initial_fetch`] drains it at
+    /// the commit point; a provider that never commits drops it here.
+    pending_cache_write: parking_lot::Mutex<Option<Vec<u8>>>,
     /// Holds a payload: false only for the empty set a provider whose
     /// payload was unavailable is registered with, until one lands.
     filled: AtomicBool,
@@ -438,11 +446,37 @@ impl RuleProvider {
             Some(LoadNote::Fresh) => self.logbook_updated(None, self.rule_count()),
             None => {}
         }
+        // The commit point: the download this provider's load parsed may
+        // now persist — a candidate that never reaches here drops the
+        // bytes unwritten, so a rejected config can no longer poison the
+        // on-disk cache the committed config's next boot reads (issue
+        // #1062 review).
+        if let Some(bytes) = self.pending_cache_write.lock().take() {
+            self.persist_committed_cache(bytes);
+        }
         let owed = std::mem::replace(&mut *self.initial_fetch.lock(), InitialFetch::Settled);
         if matches!(owed, InitialFetch::Settled) {
             return None;
         }
         Some(tokio::spawn(initial_fetch_loop(Arc::downgrade(self), owed)))
+    }
+
+    /// Persist the load-time download now that the provider is committed.
+    /// The write counts as generation 0 — any refresh generation is newer
+    /// and must overwrite it — under the same lock protocol refresh-time
+    /// writes follow, and runs on a blocking thread for the same reason
+    /// (synchronous fs I/O stalls the async executor, issue #621).
+    fn persist_committed_cache(&self, bytes: Vec<u8>) {
+        let Some(path) = self.cache_path.clone() else {
+            return;
+        };
+        let cache_write_lock = Arc::clone(&self.cache_write_lock);
+        tokio::task::spawn_blocking(move || {
+            let written_gen = cache_write_lock.lock();
+            if *written_gen == 0 {
+                write_cache(&path, &bytes);
+            }
+        });
     }
 
     fn owe(&self, owed: InitialFetch) {
@@ -621,13 +655,11 @@ impl PrefetchedPayloads {
 enum Prefetched {
     /// Bytes parsed as-is: a `file` payload, or one a caller supplied.
     Fresh(Vec<u8>),
-    /// An http download that just completed. The first load pass that
-    /// parses it writes the provider's cache, so the cache only ever holds
-    /// a payload that parsed.
-    Downloaded {
-        bytes: Vec<u8>,
-        persisted: AtomicBool,
-    },
+    /// An http download that just completed. A load pass that parses it
+    /// stashes it on the provider for the commit point to persist, so the
+    /// cache only ever holds a payload that parsed *and* survived
+    /// admission (issue #1062 review).
+    Downloaded { bytes: Vec<u8> },
     /// An http provider's on-disk cache, read without a request.
     Cached {
         bytes: Vec<u8>,
@@ -806,10 +838,7 @@ fn download_all(downloads: Vec<Download>, deadline: Option<Duration>) -> Vec<(St
         .zip(states.iter_mut())
         .map(|(name, state)| {
             let entry = match std::mem::replace(state, DownloadState::Taken) {
-                DownloadState::Done(Ok(bytes)) => Prefetched::Downloaded {
-                    bytes,
-                    persisted: AtomicBool::new(false),
-                },
+                DownloadState::Done(Ok(bytes)) => Prefetched::Downloaded { bytes },
                 DownloadState::Done(Err(e)) => {
                     debug!("rule-provider '{name}': download failed: {e}");
                     Prefetched::Failed(e)
@@ -1640,10 +1669,7 @@ fn load_http(
                     download_proxy,
                     &with_user_agent(headers, fetch_user_agent),
                 )
-                .map(|bytes| Prefetched::Downloaded {
-                    bytes,
-                    persisted: AtomicBool::new(false),
-                }),
+                .map(|bytes| Prefetched::Downloaded { bytes }),
             };
             match fetched {
                 Ok(entry) => {
@@ -1682,7 +1708,7 @@ fn load_http(
                 ));
             }
         },
-        Prefetched::Downloaded { bytes, persisted } => {
+        Prefetched::Downloaded { bytes } => {
             match parse(bytes) {
                 // Remote bytes are third-party content: a strict parse
                 // defect degrades to the acquisition shape rather than
@@ -1698,11 +1724,13 @@ fn load_http(
                 Ok(parsed) => provider.fill_fresh(parsed),
             }
             // Rejected bytes never reach the cache — only a payload that
-            // parsed is persisted.
-            if let Some(path) = &cache_path {
-                if !persisted.swap(true, Ordering::Relaxed) {
-                    write_cache(path, bytes);
-                }
+            // parsed is persisted, and only once the provider commits:
+            // this load happens before admission, so writing here would
+            // persist a rejected candidate's download into the shared
+            // cache the unchanged config's next boot reads first (issue
+            // #1062 review). The stash is taken at the commit point.
+            if cache_path.is_some() {
+                *provider.pending_cache_write.lock() = Some(bytes.clone());
             }
         }
         Prefetched::Cached { bytes, modified } => match parse(bytes) {
@@ -1787,6 +1815,7 @@ fn make_provider(
         refresh_gen: meow_common::atomic::AtomicU::new(1),
         initial_fetch: parking_lot::Mutex::new(InitialFetch::Settled),
         load_note: parking_lot::Mutex::new(None),
+        pending_cache_write: parking_lot::Mutex::new(None),
         filled: AtomicBool::new(false),
     }
 }
@@ -2015,7 +2044,11 @@ pub(crate) fn payload_entries_for_scan(cfg: &RawRuleProvider, text: &str) -> Opt
 /// [`validate_paths`] exactly once before any fetch/load pass, so only that
 /// call passes `true` — otherwise the same warn would fire up to three times
 /// per provider per rebuild (validate, prefetch, and load all resolve).
-fn resolve_path(
+///
+/// `pub(crate)` so the forced-admission stand-in mirror in `lib.rs` can
+/// replicate the boot's path gate verdict exactly — a definition whose path
+/// fails containment can never register, in any mode (issue #1062 review).
+pub(crate) fn resolve_path(
     cfg: &RawRuleProvider,
     cache_dir: Option<&Path>,
     name: &str,
@@ -3155,12 +3188,20 @@ header:
         let out =
             load_providers(&providers, Some(dir.path()), &ctx(), None, false).expect("load failed");
         let provider = out.get("live").unwrap();
-        // The load wrote the implicit `<cache_dir>/rule-providers/live.yaml`.
+        // The load itself must not persist — the write lands at the
+        // commit point, here driven by hand (issue #1062 review).
         let cache = dir.path().join("rule-providers").join("live.yaml");
-        assert_eq!(
-            std::fs::read_to_string(&cache).unwrap(),
-            "payload:\n  - 'old.example'\n"
+        assert!(
+            !cache.exists(),
+            "a load ahead of admission never touches the shared cache"
         );
+        let provider = Arc::clone(provider);
+        provider.spawn_initial_fetch();
+        eventually("the committed cache write lands", || {
+            std::fs::read_to_string(&cache)
+                .is_ok_and(|body| body == "payload:\n  - 'old.example'\n")
+        })
+        .await;
 
         provider.refresh().await.expect("refresh");
         server.join().unwrap();
@@ -3587,11 +3628,18 @@ header:
         let providers = load_pass(&raw, dir.path(), &prefetched, false).await;
         for name in ["a", "b"] {
             assert_eq!(providers[name].rule_count(), 2);
-            assert!(providers[name].spawn_initial_fetch().is_none());
-            assert_eq!(
-                std::fs::read_to_string(cache_file(dir.path(), name)).unwrap(),
-                NEW_RULES
+            assert!(
+                !cache_file(dir.path(), name).exists(),
+                "the load itself must not persist — the write waits for the commit"
             );
+            assert!(providers[name].spawn_initial_fetch().is_none());
+            // The commit point spawns the deferred write on a blocking
+            // thread — poll for it instead of racing it.
+            eventually("the committed cache write lands", || {
+                std::fs::read_to_string(cache_file(dir.path(), name))
+                    .is_ok_and(|body| body == NEW_RULES)
+            })
+            .await;
         }
         assert_eq!(origin.hits(), 2);
     }
@@ -3803,7 +3851,6 @@ header:
             "p".to_string(),
             Prefetched::Downloaded {
                 bytes: MIXED_BAD.as_bytes().to_vec(),
-                persisted: AtomicBool::new(false),
             },
         );
         let mut dropped = DroppedProviders::default();

@@ -379,11 +379,28 @@ pub fn validate_rule_admission_candidate(
             let Ok(behavior) = cfg.behavior.parse::<meow_rules::RuleSetBehavior>() else {
                 continue;
             };
-            let format_ok = cfg
-                .format
-                .as_deref()
-                .is_none_or(|format| format.parse::<meow_rules::RuleSetFormat>().is_ok());
+            // Mirror the real loader's format handling per type (issue
+            // #1062 review): an inline payload is config-authored text the
+            // loader parses regardless of `format:` — the key only reports,
+            // and an unparseable or absent one defaults to yaml — while
+            // file/http treat an unparseable `format:` as a definition
+            // defect that drops the provider leniently at boot.
+            let format_ok = match cfg.provider_type.as_str() {
+                "inline" => true,
+                _ => cfg
+                    .format
+                    .as_deref()
+                    .is_none_or(|format| format.parse::<meow_rules::RuleSetFormat>().is_ok()),
+            };
+            // The boot validates every provider path before any load pass
+            // and fails the whole build on a containment escape (issue
+            // #429) — in every mode, strict or lenient — so a definition
+            // whose path does not resolve can never register. The stand-in
+            // must replicate that gate or a referencing `RULE-SET` waves
+            // through a document the next boot rejects (issue #1062 review).
+            let path_ok = rule_provider::resolve_path(cfg, cache_dir, name, false).is_ok();
             let resolves = format_ok
+                && path_ok
                 && match cfg.provider_type.as_str() {
                     "inline" => cfg.payload.is_some() && !cfg.interval.is_some_and(|i| i > 0),
                     "file" => cfg.path.is_some(),
@@ -450,9 +467,17 @@ pub fn validate_rule_admission_candidate(
 /// concern. Acquisition failures (a missing or unreadable file) are not
 /// shape and never fire here — the lenient load below warn-drops them the
 /// same way the main boot does.
+///
+/// `prefetched` must be the same snapshot the lane's matcher load consumes:
+/// the loader prefers prefetched bytes over the on-disk file, so validating
+/// a fresh disk read would judge bytes the lane never installs — a
+/// prefetched-malformed payload behind an on-disk-valid file would slip
+/// past strict admission and lenient-load into the matchers (issue #1062
+/// review).
 fn validate_dns_lane_local_payload_shapes(
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
+    prefetched: &rule_provider::PrefetchedPayloads,
 ) -> Result<(), anyhow::Error> {
     if !effective_rule_strict(raw.strict) {
         return Ok(());
@@ -474,7 +499,6 @@ fn validate_dns_lane_local_payload_shapes(
         geosite: Some(Arc::new(meow_rules::geosite::GeositeDB::empty())),
     };
     let lookup: for<'a> fn(&'a str) -> Option<Arc<dyn Proxy>> = |_| None;
-    let prefetched = rule_provider::PrefetchedPayloads::default();
     let mut dropped = DroppedProviders::default();
     rule_provider::load_providers_prefetched_split(
         &local,
@@ -482,7 +506,7 @@ fn validate_dns_lane_local_payload_shapes(
         &ctx,
         None,
         &lookup,
-        &prefetched,
+        prefetched,
         None,
         false,
         true,
@@ -2877,8 +2901,11 @@ pub async fn parse_dns_from_raw(
                 // DNS lane cannot admit what the main build would reject,
                 // while GEOIP/GEOSITE entries (which parse fine against
                 // the stand-ins and were strict-checked by the admission
-                // authority) never mis-fire.
-                validate_dns_lane_local_payload_shapes(raw, cache_dir)?;
+                // authority) never mis-fire. The snapshot handed in is the
+                // one the matcher load below consumes, so the shape
+                // verdict judges the bytes the lane actually installs
+                // (issue #1062 review).
+                validate_dns_lane_local_payload_shapes(raw, cache_dir, payloads)?;
                 load_rule_providers_async(
                     raw.rule_providers.clone().unwrap_or_default(),
                     cache_dir.map(Path::to_path_buf),
@@ -14851,6 +14878,102 @@ proxy-groups:
         }
     }
 
+    /// Issue #1062 review (final): the stand-in registration must replicate
+    /// the real loader's path gate — the build's `validate_paths` fails the
+    /// whole boot on a rule-provider path escaping the cache directory, so
+    /// a `RULE-SET` reference to such a provider can never resolve. Registering
+    /// the stand-in on `path:` presence alone would wave through a document
+    /// the next boot rejects.
+    #[test]
+    fn force_admission_rejects_provider_with_escaping_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"
+rule-providers:
+  p:
+    type: file
+    behavior: classical
+    path: ../outside.yaml
+rules:
+  - RULE-SET,p,DIRECT
+"#;
+        let raw = raw_config(body);
+        let Err(err) = validate_rule_admission_candidate(&raw, Some(dir.path())) else {
+            panic!("an escaping provider path must not register the stand-in");
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unknown rule-provider 'p'"),
+            "the reference must fail as unknown-provider: {msg}"
+        );
+
+        // A contained path still registers — the gate is containment, not
+        // `path:` itself. The file need not exist: acquisition failure
+        // registers the provider empty at boot, and the reference resolves.
+        let contained = raw_config(&body.replace("../outside.yaml", "sub/inside.yaml"));
+        validate_rule_admission_candidate(&contained, Some(dir.path()))
+            .expect("a contained path must register the stand-in");
+
+        // The same containment verdict for an http provider's cache path.
+        let http = raw_config(
+            r#"
+rule-providers:
+  p:
+    type: http
+    behavior: classical
+    url: http://127.0.0.1/feed.txt
+    path: ../outside.yaml
+rules:
+  - RULE-SET,p,DIRECT
+"#,
+        );
+        assert!(
+            validate_rule_admission_candidate(&http, Some(dir.path())).is_err(),
+            "an escaping http cache path must not register the stand-in either"
+        );
+    }
+
+    /// Issue #1062 review (final): the real inline loader defaults an
+    /// unparseable or absent `format:` to yaml and accepts the provider —
+    /// the key only reports for a config-authored payload. The stand-in
+    /// mirror treated it as a definition defect instead, dropping the
+    /// provider and false-rejecting every `RULE-SET` reference to it.
+    #[test]
+    fn force_admission_registers_inline_provider_with_unknown_format() {
+        let body = r#"
+rule-providers:
+  p:
+    type: inline
+    behavior: classical
+    format: bogus-format
+    payload:
+      - DOMAIN,example.com,DIRECT
+rules:
+  - RULE-SET,p,DIRECT
+"#;
+        let raw = raw_config(body);
+        validate_rule_admission_candidate(&raw, None)
+            .expect("an inline provider's unrecognized format must default to yaml");
+
+        // File/http providers are the opposite verdict: an unparseable
+        // `format:` is a definition defect there, dropped leniently at
+        // boot, so the reference must stay unknown.
+        for ty in ["file", "http"] {
+            let vehicle = if ty == "file" {
+                "path: sub/inside.yaml"
+            } else {
+                "url: http://127.0.0.1/feed.txt"
+            };
+            let raw = raw_config(&format!(
+                "rule-providers:\n  p:\n    type: {ty}\n    behavior: classical\n    format: bogus-format\n    {vehicle}\nrules:\n  - RULE-SET,p,DIRECT\n"
+            ));
+            let dir = tempfile::tempdir().unwrap();
+            assert!(
+                validate_rule_admission_candidate(&raw, Some(dir.path())).is_err(),
+                "a {ty} provider's unrecognized format must keep the stand-in out"
+            );
+        }
+    }
+
     /// Issue #1062 review (F2): the forced retry clones the candidate with
     /// `strict = Some(false)` for broad leniency — provenance for
     /// subscription-contributed rules must thread as structured data, not
@@ -16967,6 +17090,68 @@ mod dns_provider_sharing_tests {
         )
         .await
         .expect("explicit strict false keeps the lenient skip in the DNS lane");
+    }
+
+    /// Issue #1062 review (final): the DNS lane's shape validation must
+    /// judge the exact bytes the matcher build consumes — the prefetched
+    /// snapshot when one is shared, the on-disk file only otherwise.
+    /// Rereading the file while the build parses the prefetch validates a
+    /// document the lane never installs: prefetched-malformed bytes with
+    /// an on-disk-valid file must reject under omitted strict.
+    #[tokio::test]
+    async fn dns_lane_validates_the_prefetched_bytes_it_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.yaml");
+        // The file on disk is VALID — only the prefetched snapshot is
+        // malformed. Omitted strict: the lane load is lenient, so the
+        // shape validation is the only strictness enforcement.
+        std::fs::write(&file, b"payload:\n  - DOMAIN-SUFFIX,example.com\n").unwrap();
+        let raw = dns_raw_with_file_provider(&file, "classical");
+        assert!(raw.strict.is_none(), "the probe is the omitted-key lane");
+        let proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+
+        let mut payloads = rule_provider::PrefetchedPayloads::new();
+        payloads.insert("p".to_string(), b"payload:\n  - MATCH\n".to_vec());
+        let payloads = Arc::new(payloads);
+
+        let err = parse_dns_from_raw(
+            &raw,
+            Some(dir.path()),
+            &proxies,
+            None,
+            Some(&payloads),
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("the malformed prefetched bytes the build installs must strict-reject");
+        assert!(
+            format!("{err:#}").contains("MATCH"),
+            "error must name the malformed entry: {err:#}"
+        );
+
+        // The inverse precedence arm: valid prefetched bytes with an
+        // on-disk-malformed file must PASS — the file is never the bytes
+        // this lane installs when a snapshot is shared.
+        std::fs::write(&file, b"payload:\n  - MATCH\n").unwrap();
+        let mut payloads = rule_provider::PrefetchedPayloads::new();
+        payloads.insert(
+            "p".to_string(),
+            b"payload:\n  - DOMAIN-SUFFIX,example.com\n".to_vec(),
+        );
+        let payloads = Arc::new(payloads);
+        parse_dns_from_raw(
+            &raw,
+            Some(dir.path()),
+            &proxies,
+            None,
+            Some(&payloads),
+            None,
+            None,
+        )
+        .await
+        .expect("the valid prefetched snapshot must admit even over a malformed file");
     }
 
     /// `shared_providers` rebuilds bind live provider objects — nothing

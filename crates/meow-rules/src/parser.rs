@@ -228,9 +228,12 @@ fn parse_rule_depth(
 
     match rule_type {
         "RULE-SET" => {
-            let set = rule_sets
-                .get(payload)
-                .ok_or_else(|| format!("unknown rule-provider '{payload}'"))?;
+            let set = rule_sets.get(payload).ok_or_else(|| {
+                // The name is operator input of arbitrary length echoed
+                // into an operator/API diagnostic — excerpt it like every
+                // other input echo here (issue #1062 review).
+                format!("unknown rule-provider '{}'", input_excerpt(payload))
+            })?;
             Ok(Box::new(RuleSetRule::new(
                 payload,
                 Arc::clone(set),
@@ -537,8 +540,16 @@ fn scan_rule_type_positions(text: &str, depth: usize) -> bool {
         return true;
     }
     match canonical_type_token(head).as_str() {
-        "AND" | "OR" | "NOT" => scan_logic_payload_positions(rest, depth + 1),
-        "SUB-RULE" => scan_sub_rule_head_positions(rest, depth + 1),
+        // The depth budget spends exactly what the parser's does: one
+        // level per nested rule — the increment lands where a leg or
+        // condition atom is scanned, not here. Entering the payload
+        // region is the same node the parser already charged for, so
+        // spending again here double-counted every logic wrapper and let
+        // a 33-deep wrapped rematch leg escape the fatal gate while the
+        // parser's own 64-cap still accepted the line (issue #1062
+        // review).
+        "AND" | "OR" | "NOT" => scan_logic_payload_positions(rest, depth),
+        "SUB-RULE" => scan_sub_rule_head_positions(rest, depth),
         // Everything else — including the comma-protected expression
         // payloads (DOMAIN-REGEX/PROCESS-*-REGEX), inside which no
         // structure exists — opens no type position at this level.
@@ -583,7 +594,12 @@ fn scan_sub_rule_head_positions(rest: &str, depth: usize) -> bool {
             if close == rest.len() - 1 && !rest[1..close].contains(',') {
                 return false;
             }
-            scan_cond_expr_positions(&rest[1..close], depth + 1)
+            // Entering the condition region costs no level — the parser
+            // charges one depth unit per nested atom, and the group
+            // walker inside spends it there. Charging here as well
+            // double-counted the wrapper exactly like the logic payload
+            // did (issue #1062 review).
+            scan_cond_expr_positions(&rest[1..close], depth)
         }
         None => scan_fragile_group_positions(&rest[1..], depth + 1),
     }

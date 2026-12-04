@@ -107,6 +107,59 @@ fn scanner_rescan_keeps_non_rematch_heads_opaque() {
     }
 }
 
+/// Issue #1062 final-review: the scanner's depth budget must count one
+/// level per nested rule exactly like the parser's 64-cap — spending two
+/// per logic wrapper let a 33-deep wrapped `REMATCH-NAME` escape the
+/// always-fatal gate while the parser still accepts the line. The probe
+/// must be detected at every depth the parser accepts, and deeply nested
+/// legitimate logic carrying `REMATCH-NAME` as payload *data* near the
+/// parser limit must not false-positive.
+#[test]
+fn scanner_depth_budget_matches_parser_nesting() {
+    // Wrap `inner` in `depth` nested `AND,((…)),DIRECT` logic layers.
+    let wrap = |inner: &str, depth: usize| {
+        let mut line = inner.to_string();
+        for _ in 0..depth {
+            line = format!("AND,(({line}),(DOMAIN,x)),DIRECT");
+        }
+        line
+    };
+
+    // The parser accepts a leaf inside 64 nested logic wrappers (the
+    // innermost AND node sits at depth 63 — the deepest a logic node may
+    // occupy — and its leaf legs at 64); the scanner must detect the
+    // rematch leg at every depth up to there — 33 was the escaping probe,
+    // so sweep a band around and above it.
+    for depth in [1, 32, 33, 40, 62, 64] {
+        let line = wrap("REMATCH-NAME,stage1", depth);
+        assert!(
+            line_mentions_rematch_name(&line),
+            "rematch leg inside {depth} wrappers must be detected"
+        );
+    }
+
+    // Past the parser's own limit the line can never build, so detection
+    // is moot — but the scan must terminate rather than overflow.
+    let deep = wrap("REMATCH-NAME,stage1", 300);
+    let _ = line_mentions_rematch_name(&deep);
+
+    // Deeply nested legitimate logic with REMATCH-NAME as payload *data*
+    // (after a comma — a DOMAIN-KEYWORD needle, not a type position) near
+    // the parser limit must not report.
+    for depth in [33, 62] {
+        let line = wrap("DOMAIN-KEYWORD,REMATCH-NAME", depth);
+        assert!(
+            !line_mentions_rematch_name(&line),
+            "payload data inside {depth} wrappers is never a type position"
+        );
+    }
+
+    // And legitimate deep logic without any rematch token still scans
+    // clean — the fix must not turn depth alone into a positive.
+    let legit = wrap("DOMAIN,x", 62);
+    assert!(!line_mentions_rematch_name(&legit));
+}
+
 /// Parser reason strings are operator/API diagnostics: a pathological
 /// scalar must not echo whole kilobytes into them, and a bare `MATCH`
 /// reports the grammar's arity instead of the unspecific "invalid rule".

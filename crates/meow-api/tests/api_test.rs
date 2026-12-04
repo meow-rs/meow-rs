@@ -12155,6 +12155,180 @@ async fn put_configs_force_rejects_ruleset_via_unresolvable_download_proxy() {
     );
 }
 
+/// Issue #1062 review (final): a file rule-provider whose `path:` escapes
+/// the provider cache directory fails the whole boot at `validate_paths` —
+/// in every mode, strict or lenient. The forced-admission stand-in mirror
+/// registered it anyway on `path:` presence alone, so a `RULE-SET`
+/// reference resolved, the verbatim fallback committed with 204, and the
+/// next boot rejected the saved document. The exact probe sequence must
+/// 400.
+#[tokio::test]
+async fn put_configs_force_rejects_ruleset_via_escaping_provider_path() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+
+    // Control: the same unbuildable-in-both-modes document with valid
+    // rules commits verbatim — the defect arm's rejection is attributable
+    // to the escaping-path admission alone.
+    let control = format!("mode: rule\n{UNBUILDABLE}rules: ['MATCH,DIRECT']\n");
+    assert_eq!(
+        put_config_yaml(&state, &control, true).await,
+        StatusCode::NO_CONTENT,
+        "control: the rule-valid unbuildable document must commit verbatim"
+    );
+
+    let state = test_state(test_raw_config());
+    let yaml = format!(
+        "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+         \x20 p:\n\
+         \x20   type: file\n\
+         \x20   behavior: classical\n\
+         \x20   path: ../outside.yaml\n\
+         rules: ['RULE-SET,p,DIRECT']\n"
+    );
+    let resp = put_config_yaml_response(&state, &yaml, true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not commit a RULE-SET whose provider path the boot rejects"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected candidate must leave the committed document alone"
+    );
+}
+
+/// Issue #1062 review (final): an inline rule-provider's `format:` is
+/// report-only — the real loader defaults an unrecognized one to yaml and
+/// accepts the provider. The stand-in mirror treated it as a defect and
+/// false-rejected the candidate's `RULE-SET` reference with 400. The force
+/// trigger must instead degrade the unrelated defect and commit with 204,
+/// the valid inline provider intact.
+#[tokio::test]
+async fn put_configs_force_commits_inline_provider_with_unknown_format() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+    let yaml = format!(
+        "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+         \x20 local:\n\
+         \x20   type: inline\n\
+         \x20   behavior: classical\n\
+         \x20   format: bogus-format\n\
+         \x20   payload:\n\
+         \x20     - DOMAIN,example.com,DIRECT\n\
+         rules: ['RULE-SET,local,DIRECT']\n"
+    );
+    let resp = put_config_yaml_response(&state, &yaml, true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "an inline provider's unrecognized format must degrade, not reject: {}",
+        body_string(resp).await
+    );
+    let committed = state.raw_config.read().clone();
+    let provider = committed
+        .rule_providers
+        .as_ref()
+        .and_then(|providers| providers.get("local"))
+        .expect("the committed document keeps the inline provider");
+    assert_eq!(provider.format.as_deref(), Some("bogus-format"));
+    assert!(
+        state.rule_providers.read().get("local").is_none(),
+        "the verbatim fallback keeps the previous provider registry — \
+         the committed document is what the next boot loads"
+    );
+}
+
+/// Issue #1062 review (final): a REJECTED candidate must not write the
+/// shared provider cache — downloads validate in memory and the cache
+/// write defers to the commit. Before the fix the load pass persisted the
+/// payload as soon as it parsed, so a config admission 400s still poisoned
+/// the on-disk cache the unchanged config's next boot reads first.
+#[tokio::test]
+async fn put_configs_rejected_candidate_does_not_write_provider_cache() {
+    let _globals_lane = process_globals_lane().await;
+    let origin = UserinfoOrigin::spawn(OriginReply {
+        status: 200,
+        userinfo: None,
+        body: "payload:\n  - 'feed-b.example'\n",
+    })
+    .await;
+    let state = test_state(test_raw_config());
+    let dir = backing_dir(&state);
+    let cache = dir.join("rule-providers").join("a.yaml");
+    assert!(!cache.exists(), "precondition: no cache yet");
+
+    // Rejected arm: a bare `MATCH` is invalid under omitted strict, so
+    // admission 400s the candidate — after its download already parsed.
+    let yaml = format!(
+        "mode: rule\nrule-providers:\n  a:\n    type: http\n    behavior: domain\n    url: {}\n    interval: 3600\nrules:\n  - MATCH\n",
+        origin.url
+    );
+    let resp = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        origin.hits() >= 1,
+        "the candidate really downloaded the payload before admission"
+    );
+    // The write is deferred past the commit — give any (buggy) in-flight
+    // writer a beat, then assert the cache never appeared.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !cache.exists(),
+        "the rejected candidate must not persist the downloaded payload"
+    );
+
+    // Control arm: the same document with valid rules commits — and the
+    // deferred cache write lands for the committed config.
+    let yaml = format!(
+        "mode: rule\nrule-providers:\n  a:\n    type: http\n    behavior: domain\n    url: {}\n    interval: 3600\nrules:\n  - MATCH,DIRECT\n",
+        origin.url
+    );
+    let resp = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    for _ in 0..40 {
+        if cache.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&cache).expect("a committed config keeps the cache write"),
+        "payload:\n  - 'feed-b.example'\n",
+        "the committed payload persists verbatim"
+    );
+}
+
+/// Issue #1062 review (final): the 400 diagnostic quotes the offending
+/// item bounded — but the *reason* echoed the whole input too, so a
+/// `RULE-SET` naming a 16 KiB nonexistent provider produced an unbounded
+/// API response. Echoed input inside the reason is excerpted now.
+#[tokio::test]
+async fn put_configs_bounds_diagnostic_reason_echo() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let huge = "x".repeat(16 * 1024);
+    let yaml = format!("mode: rule\nrules:\n  - RULE-SET,{huge},DIRECT\n");
+    let resp = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(resp).await;
+    assert!(
+        body.len() < 4096,
+        "the rejection body stays bounded, got {} bytes",
+        body.len()
+    );
+    assert!(
+        body.contains("unknown rule-provider"),
+        "the reason kind survives: {body}"
+    );
+}
+
 /// The strict PUT response is an operator/API diagnostic surface too: a
 /// SIP003 string-form private key must not be echoed through the plugin
 /// loader's path-oriented error (codex r2).

@@ -23,11 +23,47 @@ pub(crate) fn quote_config_item(item: &str) -> String {
     format!("{:?}", format!("{}…", &item[..end]))
 }
 
+/// Bounded excerpt of operator input echoed inside a diagnostic *reason* —
+/// the reason is operator/API-visible exactly like the item preview, so
+/// the same excerpt discipline as meow-rules' `input_excerpt` applies: a
+/// `RULE-SET` naming a 16 KiB nonexistent provider must not echo whole
+/// kilobytes into the 400 response (issue #1062 review). An ellipsis marks
+/// truncation.
+pub(crate) fn input_excerpt(text: &str) -> String {
+    const MAX_ECHO_BYTES: usize = 120;
+    if text.len() <= MAX_ECHO_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_ECHO_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 /// One admission diagnostic in the contract shape: source, one-based
 /// original item number, quoted item, then the underlying reason.
+///
+/// The reason is bounded too: every input echo inside one is already
+/// excerpted at its site, so anything past this budget is nested wrapper
+/// repetition or a missed echo site — either way an operator/API
+/// diagnostic has no business carrying it (issue #1062 review). The
+/// budget sits comfortably above the deepest structural chain the parser
+/// can produce (~1.1 KiB at the 64-level logic cap), so no legitimate
+/// diagnostic ever truncates.
 pub(crate) fn rule_item_error(source: &str, index: usize, item: &str, reason: &str) -> String {
+    const MAX_REASON_BYTES: usize = 2048;
+    let bounded = if reason.len() <= MAX_REASON_BYTES {
+        reason
+    } else {
+        let mut end = MAX_REASON_BYTES;
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        &reason[..end]
+    };
     format!(
-        "{source} item {}: {}: {reason}",
+        "{source} item {}: {}: {bounded}",
         index + 1,
         quote_config_item(item)
     )
@@ -283,7 +319,12 @@ fn try_parse_rule_set(
     let flags = parse_rule_flags(parts.get(3).copied());
 
     let Some(set) = providers.get(name) else {
-        return Some(Err(format!("unknown rule-provider '{name}'")));
+        // The name is operator input of arbitrary length echoed into an
+        // operator/API diagnostic — excerpt it (issue #1062 review).
+        return Some(Err(format!(
+            "unknown rule-provider '{}'",
+            input_excerpt(name)
+        )));
     };
 
     // `,src` on a domain-behavior set is a no-op upstream — the warn lives
@@ -318,6 +359,48 @@ mod tests {
         ));
         map.insert("doms".to_string(), doms);
         map
+    }
+
+    /// Issue #1062 review (final): the reason string echoes operator input
+    /// excerpted, exactly like the item preview — a `RULE-SET` naming a
+    /// 16 KiB nonexistent provider must produce a bounded diagnostic whose
+    /// echo is truncation-marked, not the whole input repeated.
+    #[test]
+    fn rule_set_unknown_provider_echoes_bounded() {
+        let huge = "x".repeat(16 * 1024);
+        let raw = vec![format!("RULE-SET,{huge},DIRECT")];
+        let err = parse_rules(&raw, &ParserContext::default(), true)
+            .err()
+            .expect("an unknown provider must reject under strict");
+        let msg = err.to_string();
+        assert!(
+            msg.len() < 1024,
+            "the diagnostic stays bounded, got {} bytes",
+            msg.len()
+        );
+        assert!(
+            msg.contains("unknown rule-provider '"),
+            "the reason kind survives: {msg}"
+        );
+        assert!(
+            msg.contains('…'),
+            "the echoed name is truncation-marked: {msg}"
+        );
+        assert!(!msg.contains(&huge), "the full input is never echoed");
+
+        // A short name echoes verbatim — the excerpt only fires on
+        // pathological length.
+        let err = parse_rules(
+            &["RULE-SET,nope,DIRECT".to_string()],
+            &ParserContext::default(),
+            true,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("unknown rule-provider 'nope'"),
+            "{err}"
+        );
     }
 
     #[test]
