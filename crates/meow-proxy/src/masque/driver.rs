@@ -245,6 +245,7 @@ impl ExitVerdict {
         ExitClass::from_u8(self.class.load(Ordering::Acquire) & 0x7f)
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_ready(&self, has_v4: bool, has_v6: bool) {
         self.mark_ready_at(has_v4, has_v6, StdInstant::now());
     }
