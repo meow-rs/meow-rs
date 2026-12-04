@@ -883,9 +883,51 @@ impl MasqueAdapter {
     /// successor must not emit while the old socket or an injected write
     /// pump can still carry bytes.
     fn retire_unstopped_locked(guard: &mut SessionState, verdict: &ExitVerdict) {
-        if !verdict.is_stopped() {
+        if !verdict.is_stopped()
+            && !guard
+                .retired_candidates
+                .iter()
+                .any(|retired| retired.id() == verdict.id())
+        {
             guard.retired_candidates.push(verdict.clone());
         }
+    }
+
+    /// Candidate registration is the first point at which wire-send rights
+    /// may exist. It therefore happens inside the adapter state lock, after
+    /// driver construction but before the task is spawned: reset cannot
+    /// remove an empty slot and miss a writer that is already able to emit.
+    fn register_candidate(&self, gen: u64, round: &Arc<DialRound>, verdict: &ExitVerdict) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *self.session_gen.borrow() != gen {
+            return false;
+        }
+        if !guard
+            .round
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, round))
+        {
+            return false;
+        }
+        if guard
+            .retired_candidates
+            .iter()
+            .any(|retired| retired.id() == verdict.id())
+        {
+            return false;
+        }
+        let mut slot = round
+            .candidate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(verdict.clone());
+        true
     }
 
     /// Cancel a round and retire its live candidate in the same state-lock
@@ -1524,7 +1566,30 @@ impl MasqueAdapter {
             .retain(|candidate| !candidate.is_stopped());
         let two = candidates.len() > 1;
         let mut round_failure: Option<FailureKind> = None;
+        let mut fallback_barriers: Vec<ExitVerdict> = Vec::new();
         for (idx, (socket, peer, front, endpoint)) in candidates.into_iter().enumerate() {
+            if idx > 0 && !fallback_barriers.is_empty() {
+                let mut barrier_timed_out = false;
+                for retired in &fallback_barriers {
+                    match bounded_preparation(&mut gen_rx, tokio_deadline, retired.quiesced()).await
+                    {
+                        PrepStep::Done(_) => {}
+                        PrepStep::Reset => return Err(reset_error()),
+                        PrepStep::TimedOut => {
+                            round_failure = Some(FailureKind::prefer(
+                                round_failure,
+                                timeout_kind("waiting for the previous candidate to stop"),
+                            ));
+                            barrier_timed_out = true;
+                            break;
+                        }
+                    }
+                }
+                fallback_barriers.retain(|candidate| !candidate.is_stopped());
+                if barrier_timed_out {
+                    break;
+                }
+            }
             if *gen_rx.borrow() != gen {
                 return Err(reset_error());
             }
@@ -1569,7 +1634,7 @@ impl MasqueAdapter {
                         .copied()
                 })
                 .map_or(self.config.mtu, |hint| self.config.mtu.min(hint));
-            let (tx, task, verdict) = match driver::spawn_driver_with_cancel(
+            let (tx, driver, verdict) = match driver::build_driver_with_cancel(
                 driver::DriverInput {
                     name: self.config.name.clone(),
                     sni: self.config.sni.clone(),
@@ -1609,27 +1674,39 @@ impl MasqueAdapter {
                     continue;
                 }
             };
-            round
-                .candidate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .replace(verdict.clone());
+            if !self.register_candidate(gen, &round, &verdict) {
+                drop(tx);
+                return Err(reset_error());
+            }
+            let task = tokio::spawn(driver.run());
             let mut outcome = self
                 .await_attempt(&verdict, &mut gen_rx, gen, attempt_deadline)
                 .await;
             let mut tx = Some(tx);
             let mut task = Some(task);
             if !matches!(outcome, AttemptOutcome::Ready) {
-                // Terminal publication precedes teardown, but endpoint
-                // replacement may not. Reap every non-Ready candidate
-                // before adjudicating or starting the next one; when the
-                // owner itself is cancelled here, RoundOwner preserves
-                // the still-running verdict in retired_candidates.
+                // The outcome is already determined here; endpoint teardown
+                // may legally outlive the round budget. Revoke admission,
+                // detach the driver task (dropping a tokio JoinHandle does
+                // not cancel it), and publish the unstopped verdict into
+                // the shared retired barrier instead of joining it without
+                // a deadline while holding `spawn_lock`.
                 drop(tx.take());
-                if let Some(mut driver_task) = task.take() {
-                    let _ = (&mut driver_task).await;
-                }
+                drop(task.take());
                 round.clear_candidate();
+                if !verdict.is_stopped() {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Self::retire_unstopped_locked(&mut guard, &verdict);
+                    if !fallback_barriers
+                        .iter()
+                        .any(|retired| retired.id() == verdict.id())
+                    {
+                        fallback_barriers.push(verdict.clone());
+                    }
+                }
                 self.harvest_candidate_hint(gen, mtu_key.clone(), &verdict);
                 if matches!(outcome, AttemptOutcome::TimedOut) {
                     let class = verdict.class();
@@ -2219,6 +2296,133 @@ mod tests {
             }
             _ => panic!("expected typed local pressure"),
         }
+    }
+
+    /// A round removed by reset is closed to late registration even if the
+    /// old owner resumes afterwards. Registration is the send-rights edge,
+    /// so the state-lock validation must reject the stale generation before
+    /// a driver task can exist.
+    #[test]
+    fn candidate_registration_rejects_a_reset_removed_round() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let round = DialRound::new();
+        adapter.state.lock().unwrap().round = Some(Arc::clone(&round));
+        adapter.reset_sessions();
+
+        let verdict = ExitVerdict::default();
+        assert!(!adapter.register_candidate(0, &round, &verdict));
+        assert!(round.candidate.lock().unwrap().is_none());
+    }
+
+    /// Positive registration is unique per round and cannot duplicate an
+    /// already retired barrier identity.
+    #[test]
+    fn candidate_registration_is_unique_against_round_and_retirement_table() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let round = DialRound::new();
+        adapter.state.lock().unwrap().round = Some(Arc::clone(&round));
+        let verdict = ExitVerdict::default();
+        assert!(adapter.register_candidate(0, &round, &verdict));
+        assert!(!adapter.register_candidate(0, &round, &ExitVerdict::default()));
+
+        let other = DialRound::new();
+        let retired = ExitVerdict::default();
+        {
+            let mut guard = adapter.state.lock().unwrap();
+            guard.round = Some(Arc::clone(&other));
+            guard.retired_candidates.push(retired.clone());
+        }
+        assert!(!adapter.register_candidate(0, &other, &retired));
+    }
+
+    struct NeverQuiescentConn;
+
+    #[async_trait::async_trait]
+    impl ProxyPacketConn for NeverQuiescentConn {
+        async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+        async fn write_packet(&self, _buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
+            std::future::pending().await
+        }
+        fn local_addr(&self) -> Result<SocketAddr> {
+            Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345))
+        }
+        fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        fn tracked_write_capability(&self) -> bool {
+            true
+        }
+        async fn write_packet_tracked(
+            &self,
+            _buf: &[u8],
+            _addr: &SocketAddr,
+            _writes: &mut Option<meow_common::WritePermitBatch>,
+        ) -> Result<usize> {
+            std::future::pending().await
+        }
+        async fn writes_quiesced(&self) {
+            std::future::pending().await
+        }
+    }
+
+    struct NeverQuiescentDialer;
+
+    #[async_trait::async_trait]
+    impl TcpDialer for NeverQuiescentDialer {
+        async fn dial(
+            &self,
+            _host: &str,
+            _port: u16,
+            _internal: bool,
+        ) -> std::io::Result<Box<dyn meow_transport::Stream>> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "udp-only fixture",
+            ))
+        }
+        async fn dial_udp_conn(
+            &self,
+            _remote: UdpTarget,
+            _internal: bool,
+        ) -> std::io::Result<Arc<dyn ProxyPacketConn>> {
+            Ok(Arc::new(NeverQuiescentConn))
+        }
+    }
+
+    /// A candidate whose lower write pump may settle only after the round
+    /// deadline still has a determined timeout outcome. The owner must
+    /// publish that outcome and detach the writer rather than join its
+    /// unbounded teardown while holding the establishment lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timeout_returns_before_unbounded_lower_write_teardown() {
+        let mut config = v4_only_config();
+        config.handshake_timeout = Duration::from_millis(120);
+        let adapter = MasqueAdapter::new(config)
+            .with_dialer(Arc::new(NeverQuiescentDialer) as Arc<dyn TcpDialer>);
+        let meta = Metadata {
+            network: Network::Tcp,
+            host: "192.0.2.1".into(),
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let started = StdInstant::now();
+        let result = tokio::time::timeout(Duration::from_secs(1), adapter.dial_tcp(&meta)).await;
+        let Err(err) = result.expect("owner must not join the unbounded lower write barrier")
+        else {
+            panic!("the blackholed fixture cannot establish")
+        };
+        assert!(
+            matches!(err, MeowError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "expected typed timeout, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "the determined outcome arrived only after lower teardown: {:?}",
+            started.elapsed()
+        );
     }
 
     /// A live session whose actor mailbox is already full must fail

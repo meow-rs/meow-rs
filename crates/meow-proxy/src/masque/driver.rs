@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 
@@ -141,8 +141,11 @@ struct TimedIoError {
 /// Shared cell the adapter reads the exit verdict from — separate from
 /// the `JoinHandle` so a still-shutting-down actor already reports its
 /// class.
-#[derive(Clone, Default)]
+static NEXT_EXIT_VERDICT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
 pub(crate) struct ExitVerdict {
+    id: u64,
     class: Arc<AtomicU8>,
     /// §6 shrink memory: the inner-payload ceiling observed when the
     /// path budget collapsed under the freeze — the next session for
@@ -191,7 +194,31 @@ pub(crate) struct ExitVerdict {
     notify: Arc<tokio::sync::Notify>,
 }
 
+impl Default for ExitVerdict {
+    fn default() -> Self {
+        Self {
+            id: NEXT_EXIT_VERDICT_ID.fetch_add(1, Ordering::Relaxed),
+            class: Arc::new(AtomicU8::new(ExitClass::Running as u8)),
+            shrink_hint: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            ready: Arc::new(AtomicBool::new(false)),
+            ready_at: Arc::new(std::sync::Mutex::new(None)),
+            ready_families: Arc::new(AtomicU8::new(0)),
+            http_status: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            io_error: Arc::new(std::sync::Mutex::new(None)),
+            terminal_io_error: Arc::new(std::sync::Mutex::new(None)),
+            recoverable_io_error: Arc::new(std::sync::Mutex::new(None)),
+            terminal_at: Arc::new(std::sync::Mutex::new(None)),
+            stop: meow_transport::datagram::SocketIoStop::default(),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
 impl ExitVerdict {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn class(&self) -> ExitClass {
         ExitClass::from_u8(self.class.load(Ordering::Acquire) & 0x7f)
     }
@@ -2042,7 +2069,7 @@ impl MasqueDriver {
         changed
     }
 
-    async fn run(mut self) {
+    pub(crate) async fn run(mut self) {
         // Cancellation observed before the first poll still uses the same
         // teardown path as every later exit: terminal publication, socket
         // close, write-pump settlement, then the stopped barrier. Skipping
@@ -2539,6 +2566,17 @@ pub(crate) fn spawn_driver(
 }
 
 /// [`spawn_driver`] with the adapter's generation cancellation wired in.
+pub(crate) fn build_driver_with_cancel(
+    input: DriverInput,
+    cancel: Option<tokio::sync::watch::Receiver<u64>>,
+    round_cancel: Option<tokio::sync::watch::Receiver<u64>>,
+) -> std::io::Result<(mpsc::Sender<MasqueMsg>, MasqueDriver, ExitVerdict)> {
+    let (tx, rx) = mpsc::channel::<MasqueMsg>(ACTOR_MAILBOX);
+    let verdict = ExitVerdict::default();
+    let driver = MasqueDriver::new(input, rx, verdict.clone(), cancel, round_cancel)?;
+    Ok((tx, driver, verdict))
+}
+
 pub(crate) fn spawn_driver_with_cancel(
     input: DriverInput,
     cancel: Option<tokio::sync::watch::Receiver<u64>>,
@@ -2548,9 +2586,7 @@ pub(crate) fn spawn_driver_with_cancel(
     tokio::task::JoinHandle<()>,
     ExitVerdict,
 )> {
-    let (tx, rx) = mpsc::channel::<MasqueMsg>(ACTOR_MAILBOX);
-    let verdict = ExitVerdict::default();
-    let driver = MasqueDriver::new(input, rx, verdict.clone(), cancel, round_cancel)?;
+    let (tx, driver, verdict) = build_driver_with_cancel(input, cancel, round_cancel)?;
     let handle = tokio::spawn(driver.run());
     Ok((tx, handle, verdict))
 }
