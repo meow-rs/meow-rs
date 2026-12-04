@@ -606,6 +606,13 @@ async fn run_session(
             self.0.abort();
         }
     }
+    // mihomo `handleUDPToLocal`: a reply from the address a fake IP was
+    // resolved to carries that fake IP again, so a client whose socket is
+    // connected to it accepts the reply. Other sources pass through.
+    let fake_ip = claimed
+        .map(|addr| addr.ip())
+        .filter(|ip| inner.resolver().in_fake_ip_range(*ip));
+    let resolved_ip = dst_addr.ip().to_canonical();
     let mut reply_task = tokio::spawn({
         let conn = Arc::clone(&conn);
         let last_activity_ms = Arc::clone(&last_activity_ms);
@@ -613,7 +620,13 @@ async fn run_session(
             let mut rbuf = vec![0u8; 65535];
             while let Ok((m, src)) = conn.read_packet(&mut rbuf).await {
                 let mut out: SmallVec<[u8; 1500]> = SmallVec::new();
-                encode_udp_header(&mut out, &src);
+                let from = match fake_ip {
+                    Some(fake) if src.ip().to_canonical() == resolved_ip => {
+                        SocketAddr::new(fake, src.port())
+                    }
+                    _ => src,
+                };
+                encode_udp_header(&mut out, &from);
                 out.extend_from_slice(&rbuf[..m]);
                 if relay.send_to(&out, client).await.is_err() {
                     break;
@@ -1429,6 +1442,76 @@ mod tests {
         stale_pkt.extend_from_slice(b"stale");
         handle_client_datagram(&inner, &relay, &mut nat, &stale_pkt, client, &inbound).unwrap();
         assert_eq!(nat.len(), 1, "unmapped fake-ip datagram must not spawn");
+    }
+
+    /// A reply from the address a fake IP resolved to carries the fake IP
+    /// the client sent to, not the real address: a connected client socket
+    /// drops datagrams from any other source (mihomo `handleUDPToLocal`).
+    #[tokio::test]
+    async fn fake_ip_replies_keep_the_claimed_source() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+                let _ = echo.send_to(&buf[..n], from).await;
+            }
+        });
+        let mut hosts: meow_trie::DomainTrie<meow_dns::HostEntry> = meow_trie::DomainTrie::new();
+        hosts.insert(
+            "echo.test",
+            meow_dns::HostEntry::Addresses(vec![echo_addr.ip()]),
+        );
+        let mut resolver = meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            hosts,
+            true,
+            true,
+        );
+        let pool = std::sync::Arc::new(
+            meow_dns::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                std::sync::Arc::new(meow_dns::fakeip::MemoryStore::new(1024)),
+            )
+            .unwrap(),
+        );
+        let fake_ip = pool.lookup("echo.test");
+        resolver.set_fakeip_v4(pool);
+        let tunnel = meow_tunnel::Tunnel::new(std::sync::Arc::new(resolver));
+        let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+        tunnel.update_proxies(res.proxies, res.dialer_registry);
+        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(
+            "DIRECT",
+        ))]);
+
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut nat: HashMap<SessionKey, Session> = HashMap::new();
+        let dst = SocketAddr::new(fake_ip, echo_addr.port());
+        let mut packet: SmallVec<[u8; 1500]> = SmallVec::new();
+        encode_udp_header(&mut packet, &dst);
+        packet.extend_from_slice(b"ping");
+        handle_client_datagram(
+            tunnel.inner(),
+            &relay,
+            &mut nat,
+            &packet,
+            app.local_addr().unwrap(),
+            &Metadata::default(),
+        )
+        .unwrap();
+
+        let mut buf = [0u8; 128];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), app.recv_from(&mut buf))
+            .await
+            .expect("reply within 2s")
+            .unwrap();
+        assert_eq!(from, relay.local_addr().unwrap());
+        let (ip, _host, port, off) = parse_udp_request(&buf[..n]).unwrap();
+        assert_eq!(SocketAddr::new(ip.unwrap(), port), dst);
+        assert_eq!(&buf[off..n], b"ping");
     }
 
     #[test]
