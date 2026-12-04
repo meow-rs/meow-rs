@@ -79,24 +79,12 @@ impl UdpCloseState {
         (*open).then(|| self.inner.write_tracker.permit())
     }
 
-    async fn wait_session_done(&self) {
-        if self.bits() & SESSION_DONE_BIT != 0 {
-            return;
-        }
-        let mut rx = self.inner.changed.subscribe();
-        while self.bits() & SESSION_DONE_BIT == 0 {
-            if rx.changed().await.is_err() {
-                return;
-            }
-        }
-    }
-
     /// The driver-local half of the barrier: no new datagrams may be admitted
-    /// (session completion implies close/admission closure), and every permit
-    /// already admitted must have reached final socket acceptance or discard.
-    pub(crate) async fn finish_driver_writes(&self) {
-        self.wait_session_done().await;
-        self.inner.write_tracker.quiesced().await;
+    /// and the driver-side queues can no longer emit this association. Permits
+    /// already transferred into lower asynchronous fronts settle independently
+    /// in [`quiesced`](Self::quiesced); coupling the two is what made an
+    /// aborted driver indistinguishable from a permanently unsettled write.
+    pub(crate) fn finish_driver_writes(&self) {
         self.mark_driver_done();
     }
 

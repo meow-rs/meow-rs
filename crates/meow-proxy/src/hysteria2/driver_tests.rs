@@ -54,6 +54,7 @@ async fn registration_test_state(next_udp_session_id: u32) -> (State, quiche::Co
             streams: HashMap::new(),
             next_stream_id: FIRST_PROXY_STREAM_ID,
             udp_sessions: HashMap::new(),
+            udp_lifecycle: DriverUdpLifecycle::default(),
             queued_udp_writes: VecDeque::new(),
             next_udp_session_id: Some(next_udp_session_id),
             next_packet_id: 0,
@@ -223,7 +224,7 @@ fn peer_on(
     let ping_task = Arc::clone(&ping);
     let ack_lag_us = Arc::new(AtomicU64::new(u64::MAX));
     let ack_lag_task = Arc::clone(&ack_lag_us);
-    let task = DriverTask(tokio::spawn(async move {
+    let task = DriverTask::detached(tokio::spawn(async move {
         let mut incoming = vec![0; 65535];
         let (n, remote) = socket.recv_from(&mut incoming).await.unwrap();
         let header =
@@ -539,7 +540,7 @@ async fn stream_limit_retries_the_intact_tcp_request() {
     drop(first);
     let mut second = timeout(TEST_TIMEOUT, second).await.unwrap().unwrap();
     round_trip(&mut second).await;
-    assert!(!peer.task.0.is_finished());
+    assert!(!peer.task.join.is_finished());
 }
 
 #[tokio::test]
@@ -1276,6 +1277,27 @@ async fn udp_close_waits_for_front_write_already_in_flight() {
         .expect("the barrier completes after final front write acceptance");
 }
 
+/// Reset drops the cached `ConnHandle`, which aborts the driver without
+/// running its graceful unregister path. The UDP close barrier must still
+/// observe the driver half: local send authority ended with the driver,
+/// while settlement of already transferred permits remains independent.
+#[tokio::test]
+async fn reset_aborted_driver_releases_udp_close_barrier() {
+    let peer = peer(true, Some(0), 16).await;
+    let client = Arc::new(peer.client(false));
+    let udp = timeout(TEST_TIMEOUT, client.udp()).await.unwrap().unwrap();
+    let close_state = udp.close_state();
+    let closer = udp.closer();
+
+    assert!(client.reset(), "the authenticated connection is cached");
+    closer.close();
+    close_state.mark_session_done();
+
+    timeout(Duration::from_millis(200), close_state.quiesced())
+        .await
+        .expect("an aborted driver must publish driver-side close completion");
+}
+
 /// `DriverSocket::Io` semantics at the seam: `send_to` ignores `dest` on a
 /// bound endpoint and `recv_from`/`try_recv_from` report the association
 /// peer — never a per-packet source.
@@ -1555,7 +1577,7 @@ fn peer_multi_on(
                     ordinal,
                     Arc::clone(&params),
                 ));
-                conns.lock().unwrap().push(DriverTask(task));
+                conns.lock().unwrap().push(DriverTask::detached(task));
                 peers.insert(from, tx);
             }
         })
@@ -1566,7 +1588,7 @@ fn peer_multi_on(
         stream_seen,
         auth_seen,
         _tasks: PeerMultiTasks {
-            _demux: DriverTask(demux),
+            _demux: DriverTask::detached(demux),
             _conns: conns,
         },
     }

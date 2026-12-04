@@ -74,12 +74,87 @@ pub(crate) struct ConnHandle {
     _task: DriverTask,
 }
 
+/// Connection-local registry of UDP close states. The driver task owns one
+/// copy while it runs; the task owner keeps another outside the future so an
+/// abort — which drops the future without executing its graceful tail — still
+/// closes admission and publishes driver-side termination for every registered
+/// association.
+#[derive(Clone, Default)]
+struct DriverUdpLifecycle {
+    inner: Arc<std::sync::Mutex<DriverUdpLifecycleInner>>,
+}
+
+#[derive(Default)]
+struct DriverUdpLifecycleInner {
+    terminated: bool,
+    sessions: HashMap<u32, UdpCloseState>,
+}
+
+impl DriverUdpLifecycle {
+    fn terminate_close(close: &UdpCloseState) {
+        close.close();
+        close.finish_driver_writes();
+    }
+
+    fn register(&self, session_id: u32, close: &UdpCloseState) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.terminated {
+            drop(inner);
+            Self::terminate_close(close);
+            return false;
+        }
+        inner.sessions.insert(session_id, close.clone());
+        true
+    }
+
+    fn unregister(&self, session_id: u32) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sessions
+            .remove(&session_id);
+    }
+
+    fn terminate(&self) {
+        let sessions: Vec<UdpCloseState> = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.terminated {
+                return;
+            }
+            inner.terminated = true;
+            inner.sessions.drain().map(|(_, close)| close).collect()
+        };
+        for close in sessions {
+            Self::terminate_close(&close);
+        }
+    }
+}
+
 /// Own the task before the first await, including during authentication.
-struct DriverTask(tokio::task::JoinHandle<()>);
+struct DriverTask {
+    join: tokio::task::JoinHandle<()>,
+    lifecycle: DriverUdpLifecycle,
+}
+
+impl DriverTask {
+    fn detached(join: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            join,
+            lifecycle: DriverUdpLifecycle::default(),
+        }
+    }
+}
 
 impl Drop for DriverTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.join.abort();
+        self.lifecycle.terminate();
     }
 }
 
@@ -353,6 +428,7 @@ struct State {
     streams: HashMap<u64, StreamState>,
     next_stream_id: u64,
     udp_sessions: HashMap<u32, UdpSessionEntry>,
+    udp_lifecycle: DriverUdpLifecycle,
     queued_udp_writes: VecDeque<QueuedUdpWrite>,
     /// Monotonic for the connection lifetime: an id may still name queued
     /// or in-flight datagrams after its association unregisters.
@@ -404,6 +480,7 @@ pub(crate) async fn spawn(
         DriverSocket::Raw(_) => true,
         DriverSocket::Io { io, .. } => io.tracked_write_capability(),
     };
+    let udp_lifecycle = DriverUdpLifecycle::default();
     let state = State {
         socket,
         local,
@@ -415,6 +492,7 @@ pub(crate) async fn spawn(
         streams: HashMap::new(),
         next_stream_id: FIRST_PROXY_STREAM_ID,
         udp_sessions: HashMap::new(),
+        udp_lifecycle: udp_lifecycle.clone(),
         queued_udp_writes: VecDeque::new(),
         next_udp_session_id: Some(0),
         next_packet_id: 0,
@@ -429,10 +507,13 @@ pub(crate) async fn spawn(
         rx_bps: cfg.rx_bps,
     };
     let closed_task = Arc::clone(&closed);
-    let task = DriverTask(tokio::spawn(async move {
-        run(state, conn, auth, ready_tx).await;
-        closed_task.store(true, Ordering::Relaxed);
-    }));
+    let task = DriverTask {
+        join: tokio::spawn(async move {
+            run(state, conn, auth, ready_tx).await;
+            closed_task.store(true, Ordering::Relaxed);
+        }),
+        lifecycle: udp_lifecycle,
+    };
 
     let udp_enabled = ready_rx
         .await
@@ -663,6 +744,7 @@ async fn run(
         finish_driver_close(entry.close);
     }
     st.queued_udp_writes.clear();
+    st.udp_lifecycle.terminate();
     st.closed.store(true, Ordering::Relaxed);
 }
 
@@ -722,6 +804,10 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
                 return;
             };
             st.next_udp_session_id = session_id.checked_add(1);
+            if !st.udp_lifecycle.register(session_id, &close) {
+                let _ = reply.send(Err(Error::Closed));
+                return;
+            }
             let (tx, rx) = mpsc::channel(UDP_SESSION_QUEUE);
             st.udp_sessions
                 .insert(session_id, UdpSessionEntry { tx, close });
@@ -729,6 +815,7 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
         }
         Cmd::UnregisterUdp { session_id } => {
             if let Some(entry) = st.udp_sessions.remove(&session_id) {
+                st.udp_lifecycle.unregister(session_id);
                 purge_udp_session(st, conn, session_id);
                 finish_driver_close(entry.close);
             }
@@ -982,9 +1069,7 @@ fn purge_udp_session(st: &mut State, conn: &mut quiche::Connection, session_id: 
 /// the same close state and are rejected when consumed; this purge covers
 /// the ones already copied into quiche.
 fn finish_driver_close(close: UdpCloseState) {
-    tokio::spawn(async move {
-        close.finish_driver_writes().await;
-    });
+    close.finish_driver_writes();
 }
 
 fn purge_closed_udp_sessions(st: &mut State, conn: &mut quiche::Connection) {
