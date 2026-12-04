@@ -12099,6 +12099,12 @@ async fn put_configs_rule_admission_strict_default_and_force_gate() {
 /// lenient boot, so a `RULE-SET` reference to it is an unknown-provider
 /// admission failure at the next boot. Force must reject that document
 /// rather than commit it verbatim.
+///
+/// The control arm pins non-vacuity (cycle-2 review): the same
+/// unbuildable-in-both-modes document with VALID rules must sail through
+/// the verbatim fallback, so the defect arm's rejection is attributable
+/// to rule admission alone — never to the unrelated failure that routes
+/// the PUT into the fallback.
 #[tokio::test]
 async fn put_configs_force_rejects_ruleset_via_unresolvable_download_proxy() {
     let _globals_lane = process_globals_lane().await;
@@ -12106,6 +12112,19 @@ async fn put_configs_force_rejects_ruleset_via_unresolvable_download_proxy() {
     const UNBUILDABLE: &str = "proxy-groups:\n\
          \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
          \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+
+    // Control: duplicate group names fail the strict AND lenient builds
+    // but no verbatim-fallback gate — the document commits as written.
+    // Without this arm the defect arm below could pass for reasons that
+    // have nothing to do with rule admission.
+    let control = format!("mode: rule\n{UNBUILDABLE}rules: ['MATCH,DIRECT']\n");
+    assert_eq!(
+        put_config_yaml(&state, &control, true).await,
+        StatusCode::NO_CONTENT,
+        "control: the rule-valid unbuildable document must commit verbatim"
+    );
+
+    let state = test_state(test_raw_config());
     let yaml = format!(
         "mode: rule\n{UNBUILDABLE}rule-providers:\n\
          \x20 remote:\n\
@@ -12119,8 +12138,16 @@ async fn put_configs_force_rejects_ruleset_via_unresolvable_download_proxy() {
     assert_eq!(
         resp.status(),
         StatusCode::BAD_REQUEST,
-        "force must not commit a RULE-SET whose provider can never build: {}",
-        body_string(resp).await
+        "force must not commit a RULE-SET whose provider can never build"
+    );
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("RULE-SET,remote") || body.contains("remote"),
+        "the diagnostic must name the unresolved provider/rule admission: {body}"
+    );
+    assert!(
+        body.contains("rule") || body.contains("RULE-SET"),
+        "the diagnostic must identify this as a rule-admission rejection: {body}"
     );
     assert!(
         state.raw_config.read().rule_providers.is_none(),

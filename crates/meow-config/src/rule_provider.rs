@@ -1196,9 +1196,22 @@ pub fn load_providers_prefetched_split(
                         && local_payload_strict
                         && matches!(e, LoadError::Payload(_))) =>
             {
-                return Err(anyhow::anyhow!(
-                    "rule-provider '{name}' failed to load: {e:#}"
-                ));
+                // A local payload parse failure is operator-authored rule
+                // content the document will persist: it is an authoritative
+                // rule-admission verdict, not an environment defect force
+                // may degrade. Tag it so the forced API fallback can never
+                // launder it into a verbatim commit (issue #1062 review) —
+                // an externally mutable `file:` payload can validate clean
+                // and still be replaced before the lenient retry rereads
+                // it, so the retry's own verdict must carry the type.
+                // Remote/http acquisition failures deliberately stay
+                // untyped: feed outages are the degradation force exists
+                // for.
+                let err = anyhow::anyhow!("rule-provider '{name}' failed to load: {e:#}");
+                if local_payload && matches!(e, LoadError::Payload(_)) {
+                    return Err(crate::rule_admission_err(&err));
+                }
+                return Err(err);
             }
             Err(e) => {
                 warn!("Failed to load rule-provider '{}': {:#}", name, e);
@@ -2419,6 +2432,95 @@ mod tests {
         let p = out.get("mrs-test").expect("provider should load");
         assert_eq!(p.rule_count(), 2);
         assert_eq!(p.format(), RuleSetFormat::Mrs, "reports what it parsed as");
+    }
+
+    /// Issue #1062 review (cycle-2): a local payload parse failure is an
+    /// authoritative rule-admission verdict — the document persists the
+    /// payload — so the hard-error path tags it
+    /// [`crate::RuleAdmissionRejection`]. An externally mutable `file:`
+    /// payload can validate clean and still be replaced before the forced
+    /// lenient retry rereads it; only the type lets the force handler
+    /// reject instead of committing verbatim. Environmental and remote
+    /// failures deliberately stay untyped: they are the degradation force
+    /// exists for.
+    #[test]
+    fn local_payload_failure_is_typed_rule_admission_rejection() {
+        let mut providers = HashMap::new();
+        providers.insert(
+            "bad-inline".to_string(),
+            RawRuleProvider {
+                provider_type: "inline".to_string(),
+                behavior: "classical".to_string(),
+                format: None,
+                url: None,
+                path: None,
+                interval: None,
+                proxy: None,
+                header: None,
+                payload: Some(vec!["MATCH".to_string()]),
+                extra: Default::default(),
+            },
+        );
+        let lookup: for<'a> fn(&'a str) -> Option<Arc<dyn Proxy>> = |_| None;
+        let prefetched = PrefetchedPayloads::default();
+        let mut dropped = DroppedProviders::default();
+        let err = load_providers_prefetched_split(
+            &providers,
+            None,
+            &ctx(),
+            None,
+            &lookup,
+            &prefetched,
+            None,
+            false,
+            true,
+            &mut dropped,
+        )
+        .expect_err("a bare-MATCH inline payload must hard-error under payload strictness");
+        assert!(
+            err.downcast_ref::<crate::RuleAdmissionRejection>()
+                .is_some(),
+            "the local payload verdict must be typed for the force handler: {err:#}"
+        );
+
+        // The negative control: a missing file is acquisition —
+        // environmental, not payload shape — and must never be typed even
+        // when broad strictness makes it fatal.
+        let mut providers = HashMap::new();
+        providers.insert(
+            "missing-file".to_string(),
+            RawRuleProvider {
+                provider_type: "file".to_string(),
+                behavior: "domain".to_string(),
+                format: None,
+                url: None,
+                path: Some("/nonexistent-987/feed.yaml".to_string()),
+                interval: None,
+                proxy: None,
+                header: None,
+                payload: None,
+                extra: Default::default(),
+            },
+        );
+        let mut dropped = DroppedProviders::default();
+        let err = load_providers_prefetched_split(
+            &providers,
+            None,
+            &ctx(),
+            None,
+            &lookup,
+            &prefetched,
+            None,
+            true,
+            true,
+            &mut dropped,
+        )
+        .expect_err("broad strictness makes the acquisition failure fatal");
+        assert!(
+            err.downcast_ref::<crate::RuleAdmissionRejection>()
+                .is_none(),
+            "an acquisition failure is environmental — never a rule verdict: {err:#}"
+        );
     }
 
     fn file_cfg(path: &Path, format: Option<&str>) -> RawRuleProvider {

@@ -3778,6 +3778,7 @@ async fn delete_proxy_group(
         } else {
             return Err((StatusCode::NOT_FOUND, "no groups".into()));
         }
+        let prior_rules = raw.rules.clone().unwrap_or_default();
         if let Some(ref mut rules) = raw.rules {
             rules.retain(|r| {
                 let parts: Vec<&str> = r.split(',').collect();
@@ -3788,7 +3789,7 @@ async fn delete_proxy_group(
         // this group or the pruned rules — release stale claims so a
         // later refresh/`DELETE` cannot eat a user re-created entry
         // (issue #640 review).
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
+        meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let change = config_change(format!("Deleted proxy group '{name}'")).subject(name.as_str());
@@ -3850,8 +3851,9 @@ async fn replace_rules(
                 }
             }
         }
+        let prior_rules = raw.rules.clone().unwrap_or_default();
         raw.rules = Some(body.rules);
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
+        meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let change = config_change(format!("Replaced the rules ({count})")).field("rules", count);
@@ -3883,12 +3885,13 @@ async fn update_rule_at_index(
                 ));
             }
         }
+        let prior_rules = raw.rules.clone().unwrap_or_default();
         let rules = raw.rules.get_or_insert_with(Vec::new);
         if body.index >= rules.len() {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
         }
         rules[body.index] = body.rule;
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
+        meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let change = config_change(format!("Changed rule {}", body.index)).field("index", body.index);
@@ -3923,8 +3926,9 @@ async fn append_rule(
                 ));
             }
         }
+        let prior_rules = raw.rules.clone().unwrap_or_default();
         raw.rules.get_or_insert_with(Vec::new).push(body.rule);
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
+        meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let _mutation = commit_raw_candidate(
@@ -3972,12 +3976,13 @@ async fn delete_rule(
     let mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
+        let prior_rules = raw.rules.clone().unwrap_or_default();
         let rules = raw.rules.get_or_insert_with(Vec::new);
         if index >= rules.len() {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
         }
         rules.remove(index);
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
+        meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let change = config_change(format!("Deleted rule {index}")).field("index", index);
@@ -5544,7 +5549,7 @@ async fn put_configs(
     // URL changed are a different feed: their claims start empty —
     // trusting document-supplied sets there would let a stale or crafted
     // `applied-*` mark user content for removal.
-    {
+    let prior_rules = {
         let live = state.raw_config.read();
         let live_subs = live.subscriptions.as_deref().unwrap_or(&[]);
         if let Some(new_subs) = raw_config.subscriptions.as_mut() {
@@ -5566,11 +5571,15 @@ async fn put_configs(
                 }
             }
         }
-    }
+        live.rules.clone().unwrap_or_default()
+    };
     // The document may rewrite the sections independently of the
     // subscriptions it keeps — clamp claims to entries that actually
-    // made it into the PUT.
-    meow_config::subscription::reconcile_contribution_claims(&mut raw_config);
+    // made it into the PUT, and invalidate claims whose surviving copies
+    // can no longer be proven feed-owned (issue #1062 review: deleting
+    // one occurrence of a feed/operator duplicate must not transfer the
+    // feed's leniency to whichever copy survives).
+    meow_config::subscription::reconcile_contribution_claims(&mut raw_config, &prior_rules);
 
     // Semantic rebuild (proxy/rule parsing). Share the tunnel's resolver
     // slot so the rebuilt map's DIRECT adapter tracks later

@@ -45,6 +45,68 @@ fn scanner_still_detects_real_rematch_positions() {
     }
 }
 
+/// Issue #1062 cycle-2 probes: a bare `REMATCH-NAME` head — no trailing
+/// comma, no payload — is still a type-position reference. A conditional
+/// predicate abbreviated to just the type token is malformed rematch
+/// grammar, never data, so the always-fatal gate must see it.
+#[test]
+fn scanner_detects_bare_rematch_heads() {
+    for line in [
+        // The cond atom is the bare type token — malformed (a real leaf
+        // needs `,payload`), but still a rematch predicate position.
+        "SUB-RULE,(REMATCH-NAME),blk",
+        "SUB-RULE,((DOMAIN,x)&(REMATCH-NAME)),blk",
+        // A logic leg abbreviated to the bare token, well-formed or
+        // unbalanced, is the same malformed predicate.
+        "AND,((REMATCH-NAME),(DOMAIN,x)),REJECT",
+        "AND,((REMATCH-NAME",
+    ] {
+        assert!(line_mentions_rematch_name(line), "'{line}'");
+    }
+    // The parenthesised *plain block name* form is not a condition — a
+    // block literally named `REMATCH-NAME` is a legal reference, not a
+    // malformed predicate.
+    assert!(!line_mentions_rematch_name("SUB-RULE,(REMATCH-NAME)"));
+}
+
+/// Issue #1062 cycle-2 probes: malformed logic payload text must itself
+/// be rescanned as a type position, not just mined for nested balanced
+/// groups — a single-parenthesised `AND` payload is malformed grammar,
+/// and the rematch leg inside it must still reach the fatal gate.
+#[test]
+fn scanner_rescans_malformed_payload_text() {
+    for line in [
+        // Single-parenthesised payload: the legs are not `((r),(r))`
+        // groups, so the structure extraction fails — the bare text
+        // still opens with the rematch type token.
+        "AND,(REMATCH-NAME,a),DIRECT",
+        "AND,(REMATCH-NAME,a",
+        "OR,(REMATCH-NAME,x,y),REJECT",
+        // The same shape under a SUB-RULE condition head.
+        "SUB-RULE,(AND,(REMATCH-NAME,a)),blk",
+    ] {
+        assert!(line_mentions_rematch_name(line), "'{line}'");
+    }
+}
+
+/// The rescan must not turn payload text into structure: a malformed
+/// fragment whose head is a non-rematch token — regex types included —
+/// keeps the whole region opaque, and a `REMATCH-NAME` after a comma is
+/// data as everywhere else.
+#[test]
+fn scanner_rescan_keeps_non_rematch_heads_opaque() {
+    for line in [
+        // Malformed regex-legged fragments: the regex head makes the
+        // rest expression text even when the structure is broken.
+        "AND,(DOMAIN-REGEX,x,(REMATCH-NAME),y",
+        "AND,(DOMAIN-REGEX,REMATCH-NAME",
+        // A garbage head is not a type — text after its comma is data.
+        "AND,(x,REMATCH-NAME),DIRECT",
+    ] {
+        assert!(!line_mentions_rematch_name(line), "'{line}'");
+    }
+}
+
 /// Parser reason strings are operator/API diagnostics: a pathological
 /// scalar must not echo whole kilobytes into them, and a bare `MATCH`
 /// reports the grammar's arity instead of the unspecific "invalid rule".

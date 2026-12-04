@@ -436,6 +436,61 @@ pub fn validate_rule_admission_candidate(
     Ok(())
 }
 
+/// Shape-validate the local (`inline`/`file`) rule-provider payloads the
+/// standalone DNS lane is about to load matchers from (issue #1062
+/// review). The lane's real parser context can lack the geo databases the
+/// main admission build resolved against — its scan is payload-aware only
+/// when payloads are prefetched, and the databases may be absent in a
+/// rebuild environment — so matcher construction there must stay lenient.
+/// Shape defects are different in kind: a bare `MATCH`, a bad arity, an
+/// unknown rule type fail to parse even against EMPTY geo stand-ins, so
+/// validating against the stand-ins strict-rejects exactly the non-geo
+/// malformed entries the main build's admission rejects, while
+/// GEOIP/GEOSITE entries parse clean and stay the admission authority's
+/// concern. Acquisition failures (a missing or unreadable file) are not
+/// shape and never fire here — the lenient load below warn-drops them the
+/// same way the main boot does.
+fn validate_dns_lane_local_payload_shapes(
+    raw: &raw::RawConfig,
+    cache_dir: Option<&Path>,
+) -> Result<(), anyhow::Error> {
+    if !effective_rule_strict(raw.strict) {
+        return Ok(());
+    }
+    let Some(providers) = raw.rule_providers.as_ref() else {
+        return Ok(());
+    };
+    let local: HashMap<_, _> = providers
+        .iter()
+        .filter(|(_, cfg)| matches!(cfg.provider_type.as_str(), "inline" | "file"))
+        .map(|(name, cfg)| (name.clone(), cfg.clone()))
+        .collect();
+    if local.is_empty() {
+        return Ok(());
+    }
+    let ctx = meow_rules::ParserContext {
+        geoip: Some(Arc::new(meow_rules::country_index::CountryIndex::default())),
+        asn: Some(Arc::new(meow_rules::asn_index::AsnIndex::default())),
+        geosite: Some(Arc::new(meow_rules::geosite::GeositeDB::empty())),
+    };
+    let lookup: for<'a> fn(&'a str) -> Option<Arc<dyn Proxy>> = |_| None;
+    let prefetched = rule_provider::PrefetchedPayloads::default();
+    let mut dropped = DroppedProviders::default();
+    rule_provider::load_providers_prefetched_split(
+        &local,
+        cache_dir,
+        &ctx,
+        None,
+        &lookup,
+        &prefetched,
+        None,
+        false,
+        true,
+        &mut dropped,
+    )?;
+    Ok(())
+}
+
 pub struct DnsConfig {
     pub resolver: Arc<Resolver>,
     /// Shared slot wrapping `resolver` — the tunnel shares it and every
@@ -2810,6 +2865,20 @@ pub async fn parse_dns_from_raw(
         match rule_providers {
             Some(shared) => shared.clone(),
             None => {
+                // Payload-aware split admission (issue #1062 review): this
+                // auxiliary DNS-only load is not the rule-admission
+                // authority — its payload scan can lack the geo databases
+                // the main build admitted against — so the matcher
+                // construction below stays lenient. But the shape of
+                // operator-authored local payload entries is not a
+                // geo concern: a bare `MATCH` or bad arity fails to parse
+                // even against empty geo stand-ins. Validate that shape
+                // here under the document's persisted strictness so the
+                // DNS lane cannot admit what the main build would reject,
+                // while GEOIP/GEOSITE entries (which parse fine against
+                // the stand-ins and were strict-checked by the admission
+                // authority) never mis-fire.
+                validate_dns_lane_local_payload_shapes(raw, cache_dir)?;
                 load_rule_providers_async(
                     raw.rule_providers.clone().unwrap_or_default(),
                     cache_dir.map(Path::to_path_buf),
@@ -14897,6 +14966,84 @@ rules:
         rebuild_from_raw(&raw).expect("fully-claimed duplicates stay lenient");
     }
 
+    /// Issue #1062 review (cycle-2): the leniency transfer IS reachable
+    /// through deletion — count-based reconciliation cannot tell which
+    /// occurrence of a duplicated string went away. Reproduce the exact
+    /// sequence: feed and operator copies of one malformed string
+    /// coexist (mixed provenance, strict pre-delete), one occurrence is
+    /// deleted, and the survivor must strict-check because its
+    /// provenance is indistinguishable. Before the fix the survivor
+    /// inherited the feed claim — and feed leniency — regardless of
+    /// which copy was actually deleted.
+    #[test]
+    fn deletion_of_mixed_duplicate_does_not_transfer_leniency() {
+        let mut raw = raw_config(
+            r#"
+subscriptions:
+  - name: feed
+    url: https://example.com/feed.yaml
+    applied-rules:
+      - NOSUCHRULE,remote,DIRECT
+rules:
+  - NOSUCHRULE,remote,DIRECT
+  - NOSUCHRULE,remote,DIRECT
+  - MATCH,DIRECT
+"#,
+        );
+        // Pre-delete the mixed duplicates strict-check: one claim can
+        // never cover two physical copies.
+        let Err(err) = rebuild_from_raw(&raw) else {
+            panic!("mixed duplicates must strict-check pre-delete");
+        };
+        assert!(
+            format!("{err:#}").contains("NOSUCHRULE,remote"),
+            "unexpected: {err:#}"
+        );
+
+        // The operator deletes one occurrence through the rule-CRUD
+        // path's reconciliation. Provenance of the survivor is
+        // indistinguishable, so the claim must be invalidated — the
+        // survivor strict-checks as operator-authored content.
+        let prior = raw.rules.clone().unwrap();
+        raw.rules.as_mut().unwrap().remove(0);
+        crate::subscription::reconcile_contribution_claims(&mut raw, &prior);
+        let Err(err) = rebuild_from_raw(&raw) else {
+            panic!("the ambiguous survivor must never inherit feed leniency");
+        };
+        assert!(
+            format!("{err:#}").contains("NOSUCHRULE,remote"),
+            "unexpected: {err:#}"
+        );
+    }
+
+    /// The invalidation cost is fail-closed but bounded: a deletion that
+    /// only ever touches pure feed-owned duplicates keeps the survivor's
+    /// claim — provenance there is certain — so an unedited (or
+    /// feed-only-edited) malformed feed duplicate stays lenient.
+    #[test]
+    fn deletion_of_pure_feed_duplicate_keeps_leniency() {
+        let mut raw = raw_config(
+            r#"
+subscriptions:
+  - name: feed
+    url: https://example.com/feed.yaml
+    applied-rules:
+      - NOSUCHRULE,remote,DIRECT
+      - NOSUCHRULE,remote,DIRECT
+rules:
+  - NOSUCHRULE,remote,DIRECT
+  - NOSUCHRULE,remote,DIRECT
+  - MATCH,DIRECT
+"#,
+        );
+        rebuild_from_raw(&raw).expect("pure feed duplicates stay lenient pre-delete");
+
+        let prior = raw.rules.clone().unwrap();
+        raw.rules.as_mut().unwrap().remove(0);
+        crate::subscription::reconcile_contribution_claims(&mut raw, &prior);
+        rebuild_from_raw(&raw).expect("the certainly-feed-owned survivor keeps feed leniency");
+    }
+
     #[test]
     fn omitted_strict_rejects_malformed_file_provider_entry_with_path_and_item() {
         let dir = tempfile::tempdir().unwrap();
@@ -16780,6 +16927,46 @@ mod dns_provider_sharing_tests {
         parse_dns_from_raw(&raw, Some(dir.path()), &proxies, None, None, None, None)
             .await
             .expect("the payload-blind call must not attempt the mmdb load");
+    }
+
+    /// Issue #1062 review (cycle-2): the standalone DNS lane's provider
+    /// load is lenient about matcher *construction* (its scan can lack
+    /// the geo databases the admission authority resolved against), but
+    /// the shape of operator-authored local payload entries is strict
+    /// under an omitted `strict` exactly as in the main build — a bare
+    /// `MATCH` or a bad arity must reject here too, or an externally
+    /// mutated file payload the commit admitted as valid could launder
+    /// garbage into the DNS matchers after commit.
+    #[tokio::test]
+    async fn dns_lane_strict_rejects_malformed_local_payload_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.yaml");
+        std::fs::write(&file, b"payload:\n  - MATCH\n").unwrap();
+        let raw = dns_raw_with_file_provider(&file, "classical");
+        let proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+
+        let err = parse_dns_from_raw(&raw, Some(dir.path()), &proxies, None, None, None, None)
+            .await
+            .err()
+            .expect("a bare-MATCH payload entry must strict-reject in the DNS lane");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("MATCH"), "error must name the entry: {msg}");
+
+        // Explicit `strict: false` is the operator's opt-out here exactly
+        // as in the main build: the malformed entry is warn-skipped.
+        let mut lenient_raw = dns_raw_with_file_provider(&file, "classical");
+        lenient_raw.strict = Some(false);
+        parse_dns_from_raw(
+            &lenient_raw,
+            Some(dir.path()),
+            &proxies,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("explicit strict false keeps the lenient skip in the DNS lane");
     }
 
     /// `shared_providers` rebuilds bind live provider objects — nothing

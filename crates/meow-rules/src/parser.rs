@@ -607,14 +607,22 @@ fn scan_cond_expr_positions(text: &str, depth: usize) -> bool {
         .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
         .count();
     let head = &text[..head_len];
-    if !head.is_empty() && text[head_len..].trim_start().starts_with(',') {
+    if !head.is_empty() {
+        // Head position in a condition expression is always a type
+        // position — leaf payloads only exist behind a typed head, so a
+        // bare `REMATCH-NAME` token can never be data. The missing comma
+        // makes the predicate malformed, but malformed rematch grammar is
+        // exactly what the fatal gate exists for (issue #1062 review).
         if rematch_type_token(head) {
             return true;
         }
-        // Any other typed head makes the region one atom — leaf payloads
-        // are opaque; combinator items are still found by the group scan
-        // below (a leaf carries no balanced groups but its own).
-        if !matches!(canonical_type_token(head).as_str(), "AND" | "OR" | "NOT") {
+        // Any other comma-followed typed head makes the region one atom —
+        // leaf payloads are opaque; combinator items are still found by
+        // the group scan below (a leaf carries no balanced groups but its
+        // own).
+        if text[head_len..].trim_start().starts_with(',')
+            && !matches!(canonical_type_token(head).as_str(), "AND" | "OR" | "NOT")
+        {
             return false;
         }
     }
@@ -672,8 +680,21 @@ fn scan_group_regions_positions(text: &str, depth: usize) -> bool {
 /// Best-effort scan of malformed text: the structure extraction already
 /// failed, so every remaining parenthesised opening is inspected —
 /// regex-classified groups stay opaque, anything else may still hide a
-/// malformed rematch predicate the fatal gate exists for.
+/// malformed rematch predicate the fatal gate exists for. The fragment
+/// itself is rescanned as a type position first: a payload whose legs
+/// never formed `((r),(r))` groups is malformed grammar, but the type
+/// token opening it is still a type position (issue #1062 review).
 fn scan_fragile_group_positions(text: &str, depth: usize) -> bool {
+    if scan_rule_type_positions(text, depth) {
+        return true;
+    }
+    // A fragment opening with a comma-protected regex head is expression
+    // text all the way down — the broken parens inside it are regex
+    // syntax noise, never nested predicates, so the group scan below
+    // must not mine them (issue #1062 review).
+    if group_is_regex_payload(text) {
+        return false;
+    }
     scan_group_regions_positions(text, depth)
 }
 
