@@ -2577,6 +2577,7 @@ pub(crate) fn build_driver_with_cancel(
     Ok((tx, driver, verdict))
 }
 
+#[cfg(test)]
 pub(crate) fn spawn_driver_with_cancel(
     input: DriverInput,
     cancel: Option<tokio::sync::watch::Receiver<u64>>,

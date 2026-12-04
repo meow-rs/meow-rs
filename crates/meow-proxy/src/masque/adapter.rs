@@ -2360,7 +2360,7 @@ mod tests {
             _addr: &SocketAddr,
             _writes: &mut Option<meow_common::WritePermitBatch>,
         ) -> Result<usize> {
-            std::future::pending().await
+            std::future::pending::<Result<usize>>().await
         }
         async fn writes_quiesced(&self) {
             std::future::pending().await

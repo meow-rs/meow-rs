@@ -143,6 +143,7 @@ struct DriverTask {
 }
 
 impl DriverTask {
+    #[cfg(test)]
     fn detached(join: tokio::task::JoinHandle<()>) -> Self {
         Self {
             join,
@@ -751,7 +752,7 @@ async fn run(
     st.streams.clear();
     for (_, entry) in st.udp_sessions.drain() {
         entry.close.close();
-        finish_driver_close(entry.close);
+        finish_driver_close(&entry.close);
     }
     st.queued_udp_writes.clear();
     st.udp_lifecycle.terminate();
@@ -827,7 +828,7 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
             if let Some(entry) = st.udp_sessions.remove(&session_id) {
                 st.udp_lifecycle.unregister(session_id);
                 purge_udp_session(st, conn, session_id);
-                finish_driver_close(entry.close);
+                finish_driver_close(&entry.close);
             }
         }
         Cmd::SendUdp {
@@ -1078,7 +1079,7 @@ fn purge_udp_session(st: &mut State, conn: &mut quiche::Connection, session_id: 
 /// command entered the driver. Commands still waiting in the mailbox carry
 /// the same close state and are rejected when consumed; this purge covers
 /// the ones already copied into quiche.
-fn finish_driver_close(close: UdpCloseState) {
+fn finish_driver_close(close: &UdpCloseState) {
     close.finish_driver_writes();
 }
 
@@ -1091,7 +1092,7 @@ fn purge_closed_udp_sessions(st: &mut State, conn: &mut quiche::Connection) {
     for session_id in closed {
         purge_udp_session(st, conn, session_id);
         if let Some(entry) = st.udp_sessions.remove(&session_id) {
-            finish_driver_close(entry.close);
+            finish_driver_close(&entry.close);
         }
     }
 }

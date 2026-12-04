@@ -4347,11 +4347,7 @@ mod tests {
         let mut fixture = PollableConn::new(remote);
         fixture.record_fast_writes = false;
         let conn = Arc::new(fixture);
-        #[allow(
-            clippy::clone_on_ref_ptr,
-            reason = "the Arc<PollableConn> → Arc<dyn ProxyPacketConn> unsize cannot ride Arc::clone(&conn)"
-        )]
-        let conn_dyn: Arc<dyn ProxyPacketConn> = conn.clone();
+        let conn_dyn: Arc<dyn ProxyPacketConn> = conn;
         let mut sock = super::packet_conn_socket::PacketConnSocket::new(conn_dyn, remote);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(matches!(

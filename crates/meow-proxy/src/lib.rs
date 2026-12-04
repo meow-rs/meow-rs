@@ -38,7 +38,15 @@ pub mod unavailable;
 /// Thread-local allocation counter for regression tests that must prove a
 /// hot path is allocation-free. Counting is opt-in per thread, so parallel
 /// unit tests do not contaminate one another.
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    )
+))]
 mod test_alloc {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
