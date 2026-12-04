@@ -403,6 +403,10 @@ impl ExitVerdict {
     }
 
     pub(crate) fn record_io_error(&self, error: std::io::Error) {
+        self.record_io_error_at(error, StdInstant::now());
+    }
+
+    pub(crate) fn record_io_error_at(&self, error: std::io::Error, at: StdInstant) {
         let mut guard = self
             .io_error
             .lock()
@@ -411,10 +415,7 @@ impl ExitVerdict {
         // replaces ENOBUFS/EMSGSIZE with a synthetic BrokenPipe before the
         // asynchronous receive side ever reports it.
         if guard.is_none() {
-            *guard = Some(TimedIoError {
-                error,
-                at: StdInstant::now(),
-            });
+            *guard = Some(TimedIoError { error, at });
         }
     }
 
@@ -511,7 +512,10 @@ impl ExitVerdict {
     /// first-error slot: earlier EMSGSIZE/budget/WouldBlock feedback is
     /// useful path detail but must not erase the health classification.
     pub(crate) fn record_recoverable_io_error(&self, error: std::io::Error) {
-        let at = StdInstant::now();
+        self.record_recoverable_io_error_at(error, StdInstant::now());
+    }
+
+    pub(crate) fn record_recoverable_io_error_at(&self, error: std::io::Error, at: StdInstant) {
         let local_resource =
             meow_common::MeowError::Io(meow_common::rebuild_io_error_preserving_type(&error))
                 .is_local_resource_error();
@@ -1492,6 +1496,12 @@ impl MasqueWire {
                     return;
                 }
                 Err(e) => {
+                    // The synchronous error instant belongs to the kernel
+                    // return edge. Capture it before classification, log
+                    // rendering, or any test hook can block; deadline
+                    // adjudication must never lose the errno merely because
+                    // a synchronous log sink crossed the candidate budget.
+                    let observed_at = StdInstant::now();
                     let typed = meow_common::MeowError::Io(
                         meow_common::rebuild_io_error_preserving_type(&e),
                     );
@@ -1499,8 +1509,12 @@ impl MasqueWire {
                         // The front refused this datagram's shape, not the
                         // association: UDP loss semantics, then the next
                         // packet gets its chance.
-                        debug!("masque {}: endpoint payload-budget refusal: {e}", self.name);
-                        self.verdict.record_recoverable_io_error(e);
+                        let detail = e.to_string();
+                        self.verdict.record_recoverable_io_error_at(e, observed_at);
+                        debug!(
+                            "masque {}: endpoint payload-budget refusal: {detail}",
+                            self.name
+                        );
                         self.outbox.pop_front();
                         continue;
                     }
@@ -1509,12 +1523,19 @@ impl MasqueWire {
                         // leave the datagram at the head so the association
                         // can recover rather than converting it to loss or
                         // a terminal remote failure.
-                        debug!("masque {}: endpoint local send pressure: {e}", self.name);
-                        self.verdict.record_recoverable_io_error(e);
+                        let detail = e.to_string();
+                        self.verdict.record_recoverable_io_error_at(e, observed_at);
+                        #[cfg(test)]
+                        run_sync_send_test_hook();
+                        debug!(
+                            "masque {}: endpoint local send pressure: {detail}",
+                            self.name
+                        );
                         return;
                     }
-                    debug!("masque {}: endpoint send error: {e}", self.name);
-                    self.verdict.record_io_error(e);
+                    let detail = e.to_string();
+                    self.verdict.record_io_error_at(e, observed_at);
+                    debug!("masque {}: endpoint send error: {detail}", self.name);
                     self.outbox.pop_front();
                 }
             }
@@ -3706,5 +3727,82 @@ mod settings_gate_tests {
             SettingsRejection::BudgetTooSmall
         );
         assert!(evaluate_peer_settings(&[(FINAL, 1)], true, Some(3)).is_ok());
+    }
+    /// The synchronous local-pressure branch must make its errno visible
+    /// before the potentially blocking debug-log call. The hook runs at
+    /// the log boundary; on the old ordering the verdict is still empty.
+    #[cfg(unix)]
+    #[test]
+    fn synchronous_enobufs_is_recorded_before_log() {
+        struct EnobufsSocket;
+
+        impl meow_transport::datagram::SocketIo for EnobufsSocket {
+            fn poll_send(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(libc::ENOBUFS)))
+            }
+
+            fn poll_recv(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        impl TrackedSocketIo for EnobufsSocket {
+            fn tracked_write_capability(&self) -> bool {
+                true
+            }
+        }
+
+        let (identity, pin) = test_identity();
+        let input = DriverInput {
+            name: "sync-enobufs-test".into(),
+            sni: "consumer-masque.cloudflareclient.com".into(),
+            identity,
+            pin,
+            socket: MasqueSocket::Io {
+                io: Box::new(EnobufsSocket),
+            },
+            peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+            src_v4: Some(Ipv4Addr::new(192, 0, 2, 2)),
+            src_v6: None,
+            inner_mtu: 1280,
+            handshake_deadline: StdInstant::now() + Duration::from_secs(1),
+            tcp_socket_buf: 64 * 1024,
+            congestion_control: None,
+        };
+        let (_tx, mut driver, verdict) =
+            build_driver_with_cancel(input, None, None).expect("driver construction");
+        driver
+            .wire
+            .outbox
+            .push_back((Bytes::from_static(b"x"), None));
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let hooked_verdict = verdict.clone();
+        install_sync_send_test_hook(Box::new(move || {
+            let errno = hooked_verdict
+                .io_error_detail()
+                .and_then(|error| error.raw_os_error());
+            let _ = seen_tx.send(errno);
+        }));
+        driver.wire.flush_outbox(&mut || false);
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("sync-send hook fired"),
+            Some(libc::ENOBUFS),
+            "ENOBUFS must already be timestamped verdict evidence at the log boundary"
+        );
+        assert_eq!(
+            driver.wire.outbox.len(),
+            1,
+            "local pressure keeps the datagram queued"
+        );
     }
 }
