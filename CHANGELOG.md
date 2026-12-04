@@ -62,6 +62,8 @@ the canonical, in-repo source a release is cut from.
 
 - Accept quoted decimal outbound proxy ports in static nodes and providers, with separate diagnostics for missing, invalid, and out-of-range values.
 
+- Use the requested destination port when the AnyTLS server reuses a cached DNS address.
+
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to
