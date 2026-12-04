@@ -490,13 +490,6 @@ impl ExitVerdict {
             .map(|(error, _)| error)
     }
 
-    /// Same causal ordering as [`io_error_detail`](Self::io_error_detail),
-    /// restricted to evidence observed no later than `deadline`.
-    pub(crate) fn io_error_detail_before(&self, deadline: StdInstant) -> Option<std::io::Error> {
-        self.io_error_detail_before_with_terminal(deadline)
-            .map(|(error, _)| error)
-    }
-
     pub(crate) fn record_shrink_hint(&self, inner: usize) {
         self.shrink_hint.store(inner, Ordering::Release);
     }
@@ -2991,12 +2984,12 @@ mod verdict_tests {
         let deadline = StdInstant::now() + Duration::from_millis(50);
         assert_eq!(
             verdict
-                .io_error_detail_before(deadline)
-                .and_then(|e| e.raw_os_error()),
+                .io_error_detail_before_with_terminal(deadline)
+                .and_then(|(e, _)| e.raw_os_error()),
             Some(libc::ENOBUFS)
         );
         assert!(verdict
-            .io_error_detail_before(StdInstant::now() - Duration::from_millis(1))
+            .io_error_detail_before_with_terminal(StdInstant::now() - Duration::from_millis(1))
             .is_none());
     }
 

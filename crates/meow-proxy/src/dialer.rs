@@ -1235,10 +1235,9 @@ mod packet_conn_socket {
     }
 
     fn terminal_send_error_or_closed(evidence: &SocketSendErrorEvidence) -> io::Error {
-        evidence
-            .terminal()
-            .map(|error| meow_common::rebuild_io_error_preserving_type(&error))
-            .unwrap_or_else(closed)
+        evidence.terminal().map_or_else(closed, |error| {
+            meow_common::rebuild_io_error_preserving_type(&error)
+        })
     }
 
     impl SocketIo for PacketConnSocket {
