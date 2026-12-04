@@ -190,6 +190,10 @@ struct Behavior {
     /// CONNECT response status — the typed-failure classification
     /// negative paths.
     connect_status: u16,
+    /// Omit `:status` from the final CONNECT response entirely.
+    omit_connect_status: bool,
+    /// Send a non-numeric `:status` in the final CONNECT response.
+    invalid_connect_status: bool,
     /// After the established client sends its first inner datagram,
     /// close the QUIC transport with a certificate-alert-shaped code.
     /// This is post-authentication evidence and must not reclassify as
@@ -211,6 +215,8 @@ impl Default for Behavior {
             max_recv_udp_payload: None,
             flood_datagrams: 0,
             connect_status: 200,
+            omit_connect_status: false,
+            invalid_connect_status: false,
             cert_alert_after_connect: false,
         }
     }
@@ -340,8 +346,15 @@ async fn serve_echo(
                                 .collect();
                         }
                         let status_text = behavior.connect_status.to_string();
-                        let mut response =
-                            vec![h3::Header::new(b":status", status_text.as_bytes())];
+                        let mut response = Vec::new();
+                        if !behavior.omit_connect_status {
+                            let value = if behavior.invalid_connect_status {
+                                b"not-a-status".as_slice()
+                            } else {
+                                status_text.as_bytes()
+                            };
+                            response.push(h3::Header::new(b":status", value));
+                        }
                         if let Some(value) = behavior.capsule_header {
                             response.push(h3::Header::new(b"capsule-protocol", value.as_bytes()));
                         }
@@ -2177,6 +2190,28 @@ async fn assert_protocol_recognition_before_log(behavior: Behavior) {
     assert!(evidence.at <= std::time::Instant::now());
     assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
     fixture.server.abort();
+}
+
+/// A CONNECT response without a parseable `:status` is recognized as a
+/// deterministic protocol refusal at header validation, before the warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_status_protocol_recognition_is_published_before_log() {
+    assert_protocol_recognition_before_log(Behavior {
+        omit_connect_status: true,
+        ..Behavior::default()
+    })
+    .await;
+}
+
+/// A non-numeric `:status` takes the same validation failure branch as a
+/// missing one; neither may wait for teardown to become terminal evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unparseable_status_protocol_recognition_is_published_before_log() {
+    assert_protocol_recognition_before_log(Behavior {
+        invalid_connect_status: true,
+        ..Behavior::default()
+    })
+    .await;
 }
 
 /// A malformed known control capsule is deterministic refusal evidence at

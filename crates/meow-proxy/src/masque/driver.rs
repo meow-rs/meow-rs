@@ -1753,6 +1753,13 @@ impl MasqueWire {
                         continue;
                     }
                     let Some(status) = header_u16(&list, b":status") else {
+                        self.verdict.publish_terminal_evidence(
+                            ExitClass::Incompatible,
+                            None,
+                            Some(self.establishment_deadline),
+                        );
+                        #[cfg(test)]
+                        run_protocol_recognition_test_hook(self.peer);
                         warn!("masque {}: CONNECT response has no status", self.name);
                         return Some(ExitClass::Incompatible);
                     };
