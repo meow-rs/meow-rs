@@ -1568,6 +1568,14 @@ impl MasqueWire {
                         .map(quiche::h3::NameValue::value)
                     {
                         if value != b"?1" {
+                            let observed_at = StdInstant::now();
+                            self.verdict.publish_terminal_evidence(
+                                ExitClass::Incompatible,
+                                None,
+                                observed_at,
+                            );
+                            #[cfg(test)]
+                            run_capsule_refusal_test_hook(self.peer);
                             warn!(
                                 "masque {}: CONNECT response refuses the capsule contract",
                                 self.name
@@ -1649,6 +1657,14 @@ impl MasqueWire {
             let extended = h3.extended_connect_enabled_by_peer();
             let budget = confirmed_dgram_budget(&self.conn);
             if let Err(reason) = evaluate_peer_settings(&settings, extended, budget) {
+                let observed_at = StdInstant::now();
+                self.verdict.publish_terminal_evidence(
+                    ExitClass::Incompatible,
+                    None,
+                    observed_at,
+                );
+                #[cfg(test)]
+                run_settings_refusal_test_hook(self.peer);
                 warn!(
                     "masque {}: peer settings fail the CONNECT gate: {reason:?}",
                     self.name
@@ -1848,6 +1864,63 @@ fn pause_after_ready_installation_for_test() {
             std::thread::sleep(delay);
         }
     });
+}
+
+
+#[cfg(test)]
+static CAPSULE_REFUSAL_TEST_HOOK: std::sync::Mutex<
+    Option<(SocketAddr, Box<dyn FnOnce() + Send>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static SETTINGS_REFUSAL_TEST_HOOK: std::sync::Mutex<
+    Option<(SocketAddr, Box<dyn FnOnce() + Send>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_capsule_refusal_test_hook(peer: SocketAddr, hook: Box<dyn FnOnce() + Send>) {
+    *CAPSULE_REFUSAL_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((peer, hook));
+}
+
+#[cfg(test)]
+pub(crate) fn set_settings_refusal_test_hook(peer: SocketAddr, hook: Box<dyn FnOnce() + Send>) {
+    *SETTINGS_REFUSAL_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((peer, hook));
+}
+
+#[cfg(test)]
+fn run_capsule_refusal_test_hook(peer: SocketAddr) {
+    let hook = {
+        let mut guard = CAPSULE_REFUSAL_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some((expected, _)) if *expected == peer => guard.take().map(|(_, hook)| hook),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_settings_refusal_test_hook(peer: SocketAddr) {
+    let hook = {
+        let mut guard = SETTINGS_REFUSAL_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some((expected, _)) if *expected == peer => guard.take().map(|(_, hook)| hook),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 impl MasqueDriver {

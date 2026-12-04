@@ -1835,7 +1835,9 @@ async fn adapter_udp_close_races_session_reset() {
 // ── Wire-deviation negative paths (P1-5): each drives the production
 // driver against a mock peer violating exactly one contract arm.
 
-use super::driver::ExitVerdict;
+use super::driver::{
+    set_capsule_refusal_test_hook, set_settings_refusal_test_hook, ExitVerdict,
+};
 
 async fn await_terminal(verdict: &ExitVerdict) -> ExitClass {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1866,6 +1868,40 @@ async fn capsule_protocol_zero_response_is_incompatible() {
     assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
     // The CONNECT did reach the peer — the refusal is response-driven.
     assert!(fixture.capture.lock().unwrap().connect_stream.is_some());
+    fixture.server.abort();
+}
+
+
+/// Recognition of the capsule refusal is itself terminal evidence. The
+/// log call is intentionally blocked by the test hook; if publication still
+/// waited for driver teardown this assertion would run before any verdict
+/// existed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capsule_refusal_evidence_is_published_before_log() {
+    let fixture = start_fixture_with(Behavior {
+        capsule_header: Some("?0"),
+        ..Behavior::default()
+    })
+    .await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    set_capsule_refusal_test_hook(
+        fixture.endpoint,
+        Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_millis(100));
+        }),
+    );
+    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("capsule refusal hook did not fire")
+        .expect("capsule refusal hook channel closed");
+    let evidence = verdict
+        .terminal_evidence()
+        .expect("recognition must publish terminal evidence before logging");
+    assert_eq!(evidence.class, ExitClass::Incompatible);
+    assert!(evidence.at <= std::time::Instant::now());
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
     fixture.server.abort();
 }
 
@@ -1908,6 +1944,38 @@ async fn missing_extended_connect_blocks_connect() {
         fixture.capture.lock().unwrap().connect_stream.is_none(),
         "CONNECT must never be sent past the failed gate"
     );
+    fixture.server.abort();
+}
+
+
+/// The SETTINGS gate is deterministic rejection evidence at the instant it
+/// evaluates the peer capabilities, not only after asynchronous teardown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_refusal_evidence_is_published_before_log() {
+    let fixture = start_fixture_with(Behavior {
+        extended_connect: false,
+        ..Behavior::default()
+    })
+    .await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    set_settings_refusal_test_hook(
+        fixture.endpoint,
+        Box::new(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(Duration::from_millis(100));
+        }),
+    );
+    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("settings refusal hook did not fire")
+        .expect("settings refusal hook channel closed");
+    let evidence = verdict
+        .terminal_evidence()
+        .expect("recognition must publish terminal evidence before logging");
+    assert_eq!(evidence.class, ExitClass::Incompatible);
+    assert!(evidence.at <= std::time::Instant::now());
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
     fixture.server.abort();
 }
 
