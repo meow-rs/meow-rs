@@ -461,56 +461,28 @@ impl ExitVerdict {
         })
     }
 
-    fn prefer_earlier(
-        best: &mut Option<(std::io::Error, StdInstant)>,
-        candidate: Option<(std::io::Error, StdInstant)>,
-    ) {
-        let Some((candidate_error, candidate_at)) = candidate else {
-            return;
-        };
-        let replace = best
-            .as_ref()
-            .is_none_or(|(_, best_at)| candidate_at < *best_at);
-        if replace {
-            *best = Some((candidate_error, candidate_at));
-        }
-    }
-
-    /// errno/kind/message of the first causal runtime I/O error. Terminal
-    /// evidence outranks recoverable pressure; within terminal evidence the
-    /// earliest observation wins so bridge teardown cannot replace the errno
-    /// that caused it.
+    /// errno/kind/message of the recorded runtime I/O error. Pump-terminal
+    /// evidence carries the write error's original observation time and
+    /// therefore outranks both driver-consumption copies and recoverable
+    /// pressure; among driver-local slots, fatal write evidence keeps its
+    /// precedence over close-induced read errors.
     pub(crate) fn io_error_detail_before_with_terminal(
         &self,
         deadline: StdInstant,
     ) -> Option<(std::io::Error, bool)> {
-        let mut terminal = None;
-        Self::prefer_earlier(
-            &mut terminal,
-            Self::slot_error_before(&self.terminal_io_error, deadline),
-        );
-        Self::prefer_earlier(
-            &mut terminal,
-            Self::slot_error_before(&self.io_error, deadline),
-        );
-        Self::prefer_earlier(
-            &mut terminal,
-            self.external_terminal_send_error_before(deadline),
-        );
-        if let Some((error, _)) = terminal {
+        if let Some((error, _)) = self.external_terminal_send_error_before(deadline) {
             return Some((error, true));
         }
-
-        let mut recoverable = None;
-        Self::prefer_earlier(
-            &mut recoverable,
-            self.external_recoverable_send_error_before(deadline),
-        );
-        Self::prefer_earlier(
-            &mut recoverable,
-            Self::slot_error_before(&self.recoverable_io_error, deadline),
-        );
-        recoverable.map(|(error, _)| (error, false))
+        for slot in [&self.terminal_io_error, &self.io_error] {
+            if let Some((error, _)) = Self::slot_error_before(slot, deadline) {
+                return Some((error, true));
+            }
+        }
+        if let Some((error, _)) = self.external_recoverable_send_error_before(deadline) {
+            return Some((error, false));
+        }
+        Self::slot_error_before(&self.recoverable_io_error, deadline)
+            .map(|(error, _)| (error, false))
     }
 
     pub(crate) fn io_error_detail(&self) -> Option<std::io::Error> {
