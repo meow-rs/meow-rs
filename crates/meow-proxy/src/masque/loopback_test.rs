@@ -1624,6 +1624,89 @@ async fn adapter_pin_failure_caches_terminal_until_reset() {
     fixture.server.abort();
 }
 
+/// Protocol loss after a timely Ready commit but before adapter
+/// installation is session loss, not a never-Ready deterministic refusal.
+/// Joined dials must receive the same round error, while the next dial
+/// waits only for the old wire to stop instead of hitting a reset-cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn pre_install_ready_loss_does_not_cache_and_shares_round_error() {
+    let fixture = start_fixture().await;
+    let adapter = Arc::new(MasqueAdapter::new(fixture_config(
+        &fixture,
+        "pre-install-ready-loss",
+    )));
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    super::adapter::set_session_install_test_hook(Box::new(move |verdict| {
+        assert!(
+            verdict.is_ready(),
+            "installation starts after a Ready commit"
+        );
+        assert_eq!(verdict.class(), ExitClass::Running);
+        let _ = entered_tx.send(());
+        release_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("test releases the installation window");
+        verdict.publish_terminal_evidence(ExitClass::Incompatible, None, None);
+    }));
+
+    let first_adapter = Arc::clone(&adapter);
+    let mut first = tokio::spawn(async move {
+        first_adapter
+            .dial_tcp(&tcp_metadata(target))
+            .await
+            .map(|_| ())
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("first dial reaches the pre-installation window");
+    let second_adapter = Arc::clone(&adapter);
+    let mut second = tokio::spawn(async move {
+        second_adapter
+            .dial_tcp(&tcp_metadata(target))
+            .await
+            .map(|_| ())
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = release_tx.send(());
+
+    let first_error = (&mut first)
+        .await
+        .expect("first dial task")
+        .expect_err("pre-installation loss must fail the owner");
+    let second_error = (&mut second)
+        .await
+        .expect("second dial task")
+        .expect_err("joined dial must receive the same round failure");
+    assert_eq!(
+        first_error.to_string(),
+        second_error.to_string(),
+        "owner and joined dial must observe one shared session-loss result"
+    );
+
+    let attempts_before_retry = fixture.capture.lock().unwrap().source_ports.len();
+    let mut conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.dial_tcp(&tcp_metadata(target)),
+    )
+    .await
+    .expect("retry must not wait for a permanent cache")
+    .expect("proven-then-lost establishment must allow a fresh round");
+    conn.write_all(b"ok").await.expect("write after retry");
+    let mut buf = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut buf))
+        .await
+        .expect("echo read")
+        .expect("echo");
+    assert_eq!(&buf, b"ok");
+    assert!(
+        fixture.capture.lock().unwrap().source_ports.len() > attempts_before_retry,
+        "the retry must build a fresh session rather than consume a failure-cache entry"
+    );
+    fixture.server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adapter_family_precheck_never_spawns() {
     let fixture = start_fixture().await;

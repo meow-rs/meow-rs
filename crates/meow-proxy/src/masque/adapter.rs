@@ -492,6 +492,30 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+type SessionInstallTestHook = Box<dyn FnOnce(&ExitVerdict) + Send>;
+
+#[cfg(test)]
+static SESSION_INSTALL_TEST_HOOK: Mutex<Option<SessionInstallTestHook>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_session_install_test_hook(hook: SessionInstallTestHook) {
+    *SESSION_INSTALL_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+}
+
+#[cfg(test)]
+fn run_session_install_test_hook(verdict: &ExitVerdict) {
+    let hook = SESSION_INSTALL_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook(verdict);
+    }
+}
+
 /// Deterministic scheduling edge for the owner-adjudication regression:
 /// tests can interpose exactly after the owner has consumed its pre-sleep
 /// establishment view but before it decides whether the deadline expired.
@@ -929,6 +953,23 @@ impl MasqueAdapter {
         }
     }
 
+    /// Resolve the round without creating a failure-cache entry. This is
+    /// the proven-then-lost session case: current waiters still share one
+    /// typed error, while the next dial may start a fresh round as soon as
+    /// the retired writer has gone quiet.
+    fn publish_uncached_round_failure(&self, gen: u64, kind: FailureKind) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *self.session_gen.borrow() != gen {
+            return;
+        }
+        if let Some(round) = guard.round.take() {
+            round.publish(RoundOutcome::Failed(kind));
+        }
+    }
+
     /// Move one still-unstopped verdict into the shared write-silence
     /// barrier set. Terminal publication is only the outcome edge; the
     /// successor must not emit while the old socket or an injected write
@@ -1090,6 +1131,8 @@ impl MasqueAdapter {
         verdict: ExitVerdict,
         mtu_key: Option<MtuHintKey>,
     ) -> Result<Arc<SessionHandle>> {
+        #[cfg(test)]
+        run_session_install_test_hook(&verdict);
         if !verdict.is_ready() || verdict.class() != ExitClass::Running || task.is_finished() {
             return Err(MeowError::Proxy(format!(
                 "masque {}: session candidate exited before publication",
@@ -1757,6 +1800,26 @@ impl MasqueAdapter {
                     unreachable!("ready candidates either install or become terminal feedback")
                 }
                 AttemptOutcome::Terminal(class) => {
+                    if verdict.ready_committed_before(attempt_deadline) {
+                        // Ready history changes the meaning of every later
+                        // terminal class: even a capsule/H3 incompatibility
+                        // is runtime loss of a proven session, not proof
+                        // that a never-Ready server deterministically
+                        // refuses this configuration. Resolve the round but
+                        // leave no cache entry; successor rounds still wait
+                        // on the retired writer barrier collected above.
+                        let kind = verdict.io_error_detail().map_or_else(
+                            || {
+                                FailureKind::Proxy(format!(
+                                    "masque {}: session lost after Ready before publication",
+                                    self.config.name
+                                ))
+                            },
+                            |error| FailureKind::capture_io(&error),
+                        );
+                        self.publish_uncached_round_failure(gen, kind.clone());
+                        return Err(kind.rebuild());
+                    }
                     let typed = self.typed_verdict_failure(class, &verdict);
                     match typed {
                         Some((kind, true, true)) => {

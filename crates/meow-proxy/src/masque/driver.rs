@@ -588,6 +588,16 @@ impl ExitVerdict {
         self.establishment_snapshot().terminal
     }
 
+    /// Whether the first Ready commit landed inside this candidate budget.
+    /// The historical bit survives live-Ready revocation, which is what
+    /// separates proven-then-lost session teardown from a never-Ready
+    /// deterministic establishment refusal.
+    pub(crate) fn ready_committed_before(&self, deadline: StdInstant) -> bool {
+        self.establishment_snapshot()
+            .ready_at
+            .is_some_and(|at| at <= deadline)
+    }
+
     /// Keep transient send pressure as fallback evidence without giving
     /// it first-error precedence over the endpoint error that later ends
     /// the session. Local exhaustion is additionally preserved in its own
