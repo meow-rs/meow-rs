@@ -9,8 +9,9 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
@@ -33,6 +34,51 @@ pub struct SocketSendError {
     /// (`EMSGSIZE`, explicit payload-budget refusal, transient local
     /// pressure); `true` when the write side itself is terminal.
     pub terminal: bool,
+}
+
+struct TimedSocketSendError {
+    error: io::Error,
+    at: Instant,
+}
+
+fn rebuild_send_error(error: &io::Error) -> io::Error {
+    error.raw_os_error().map_or_else(
+        || io::Error::new(error.kind(), error.to_string()),
+        io::Error::from_raw_os_error,
+    )
+}
+
+/// First asynchronous send error evidence, timestamped where the write
+/// pump observed it. Consumers may drain bounded feedback late (or never);
+/// deadline adjudication therefore reads this cell directly instead of
+/// treating consumption time as evidence time.
+#[derive(Clone, Default)]
+pub struct SocketSendErrorEvidence {
+    inner: Arc<Mutex<Option<TimedSocketSendError>>>,
+}
+
+impl SocketSendErrorEvidence {
+    pub fn record(&self, error: &io::Error, at: Instant) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(TimedSocketSendError {
+                error: rebuild_send_error(error),
+                at,
+            });
+        }
+    }
+
+    pub fn first_before(&self, deadline: Instant) -> Option<(io::Error, Instant)> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let evidence = guard.as_ref()?;
+        (evidence.at <= deadline).then(|| (rebuild_send_error(&evidence.error), evidence.at))
+    }
 }
 
 /// Completion signal for an endpoint's asynchronous write pump. QUIC
@@ -107,6 +153,12 @@ pub trait SocketIo: Send + Sync {
     fn terminal_send_error(&self) -> Option<io::Error> {
         None
     }
+    /// Direct, timestamped first asynchronous send-error evidence. Unlike
+    /// the bounded feedback queue, this cell is readable even when the
+    /// consumer never gets another chance to drain feedback.
+    fn send_error_evidence(&self) -> Option<SocketSendErrorEvidence> {
+        None
+    }
     /// Stop asynchronous pump work and close the underlying association.
     /// The default raw-socket endpoint needs no separate close phase.
     fn close(&mut self) {}
@@ -157,6 +209,38 @@ pub fn try_poll_recv_once<I: SocketIo + ?Sized>(
         Poll::Ready(Ok(())) => Ok(Some(rb.filled().len())),
         Poll::Ready(Err(e)) => Err(e),
         Poll::Pending => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Asynchronous pump feedback is evidence at the instant the pump saw
+    /// it, not at the later instant a consumer happened to drain a queue.
+    /// The first local-resource errno is the stable evidence record.
+    #[test]
+    fn send_error_evidence_preserves_first_errno_and_observation_time() {
+        let evidence = SocketSendErrorEvidence::default();
+        let first_at = Instant::now();
+        evidence.record(
+            &io::Error::new(io::ErrorKind::Unsupported, "first pressure"),
+            first_at,
+        );
+        evidence.record(
+            &io::Error::new(io::ErrorKind::OutOfMemory, "later pressure"),
+            first_at + Duration::from_millis(5),
+        );
+
+        let (error, at) = evidence
+            .first_before(first_at + Duration::from_millis(1))
+            .expect("timely pump evidence is directly readable");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(at, first_at);
+        assert!(evidence
+            .first_before(first_at - Duration::from_millis(1))
+            .is_none());
     }
 }
 

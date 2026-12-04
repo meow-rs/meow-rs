@@ -556,7 +556,9 @@ mod packet_conn_socket {
 
     use super::UdpTarget;
     use meow_common::{PollPacketConn, WritePermitBatch, WriteTracker};
-    use meow_transport::datagram::{SocketIo, SocketIoStop, SocketSendError};
+    use meow_transport::datagram::{
+        SocketIo, SocketIoStop, SocketSendError, SocketSendErrorEvidence,
+    };
     use tokio::io::ReadBuf;
     use tokio::sync::mpsc;
 
@@ -700,6 +702,10 @@ mod packet_conn_socket {
         /// information is intentionally retained and later duplicates drop,
         /// because the first causal error outranks repeated consequences.
         send_errors: Arc<Mutex<VecDeque<SocketSendError>>>,
+        /// First local-resource write error with the pump-side observation
+        /// time. Deadline adjudication reads this directly; the bounded
+        /// queue above is control feedback, not evidence custody.
+        send_evidence: SocketSendErrorEvidence,
         /// Original terminal write error, used after `send_dead` so callers
         /// do not receive a synthetic BrokenPipe in place of the real errno.
         send_error: Arc<Mutex<Option<io::Error>>>,
@@ -850,6 +856,7 @@ mod packet_conn_socket {
             // waker, and `SO_RCVBUF` does the absorbing.
             let recv_error = Arc::new(Mutex::new(None));
             let send_errors = Arc::new(Mutex::new(VecDeque::new()));
+            let send_evidence = SocketSendErrorEvidence::default();
             let send_error = Arc::new(Mutex::new(None));
             let size_rejection = Arc::new(Mutex::new(None));
             let write_stop = SocketIoStop::new();
@@ -903,6 +910,7 @@ mod packet_conn_socket {
             let write_tracker = WriteTracker::new();
             let pending = Arc::clone(&pending_outbound);
             let pump_send_errors = Arc::clone(&send_errors);
+            let pump_send_evidence = send_evidence.clone();
             let pump_terminal_error = Arc::clone(&send_error);
             let pump_size_rejection = Arc::clone(&size_rejection);
             let pump_write_stop = write_stop.clone();
@@ -941,11 +949,16 @@ mod packet_conn_socket {
                     match result {
                         Ok(_) => {}
                         Err(e) => {
+                            let observed_at = std::time::Instant::now();
+                            let local_resource = e.is_local_resource_error();
                             let recoverable = e.is_per_packet_payload_budget()
-                                || e.is_local_resource_error()
+                                || local_resource
                                 || e.is_io_kind(io::ErrorKind::WouldBlock)
                                 || matches!(&e, meow_common::MeowError::Io(ioe) if is_message_too_large(ioe));
                             let io = e.into_io_error("udp endpoint send");
+                            if local_resource {
+                                pump_send_evidence.record(&io, observed_at);
+                            }
                             if is_message_too_large(&io) {
                                 let mut retained = pump_size_rejection
                                     .lock()
@@ -1019,6 +1032,7 @@ mod packet_conn_socket {
                 recv_dead: AtomicBool::new(false),
                 recv_error,
                 send_errors,
+                send_evidence,
                 send_error,
                 size_rejection,
                 dropped_tx: AtomicU64::new(0),
@@ -1340,6 +1354,10 @@ mod packet_conn_socket {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
                 .map(meow_common::rebuild_io_error_preserving_type)
+        }
+
+        fn send_error_evidence(&self) -> Option<SocketSendErrorEvidence> {
+            Some(self.send_evidence.clone())
         }
 
         fn close(&mut self) {
@@ -3890,6 +3908,15 @@ mod tests {
         })
         .await
         .expect("write pump must consume every feedback probe");
+
+        let pump_evidence = sock
+            .send_error_evidence()
+            .expect("the async write pump owns direct error evidence");
+        let (error, observed_at) = pump_evidence
+            .first_before(std::time::Instant::now())
+            .expect("the first ENOBUFS is readable before feedback consumption");
+        assert_eq!(error.raw_os_error(), Some(libc::ENOBUFS));
+        assert!(observed_at <= std::time::Instant::now());
 
         let mut drained = 0;
         while sock.take_send_error().is_some() {
