@@ -1199,6 +1199,13 @@ pub(crate) fn evaluate_peer_settings(
     Ok(budget)
 }
 
+#[derive(Clone, Copy)]
+struct CapsuleDrainContext<'a> {
+    name: &'a str,
+    verdict: &'a ExitVerdict,
+    peer: SocketAddr,
+}
+
 impl MasqueWire {
     /// Feed one wire datagram into quiche. The pin callback fires
     /// inside the TLS handshake *within* `recv` — the run loop checks
@@ -1612,9 +1619,11 @@ impl MasqueWire {
         if self.capsule_read_pending {
             if let Some(stream_id) = self.connect_stream {
                 let (class, pending) = Self::drain_capsules(
-                    &self.name,
-                    &self.verdict,
-                    self.peer,
+                    CapsuleDrainContext {
+                        name: &self.name,
+                        verdict: &self.verdict,
+                        peer: self.peer,
+                    },
                     h3,
                     &mut self.conn,
                     &mut self.capsule_parser,
@@ -1707,9 +1716,11 @@ impl MasqueWire {
                         continue;
                     }
                     let (class, pending) = Self::drain_capsules(
-                        &self.name,
-                        &self.verdict,
-                        self.peer,
+                        CapsuleDrainContext {
+                            name: &self.name,
+                            verdict: &self.verdict,
+                            peer: self.peer,
+                        },
                         h3,
                         &mut self.conn,
                         &mut self.capsule_parser,
@@ -1882,15 +1893,20 @@ impl MasqueWire {
     /// protocol error. An associated function over split borrows —
     /// `pump_h3` already holds `h3` when it calls in.
     fn drain_capsules(
-        name: &str,
-        verdict: &ExitVerdict,
-        peer: SocketAddr,
+        cx: CapsuleDrainContext<'_>,
         h3: &mut h3::Connection,
         conn: &mut quiche::Connection,
         parser: &mut CapsuleParser,
         stream_id: u64,
         round_remaining: &mut usize,
     ) -> (Option<ExitClass>, bool) {
+        let CapsuleDrainContext {
+            name,
+            verdict,
+            peer,
+        } = cx;
+        #[cfg(not(test))]
+        let _ = peer;
         let mut buf = [0u8; 8192];
         let mut events = Vec::new();
         // The byte quota bounds one pass, but it is not a completion
@@ -3418,6 +3434,82 @@ mod verdict_tests {
         assert!(record_rejected_datagram(Some(1400), 1200));
         assert!(!record_rejected_datagram(Some(1200), 1400));
     }
+    /// The synchronous local-pressure branch must make its errno visible
+    /// before the potentially blocking debug-log call. The hook runs at
+    /// the log boundary; on the old ordering the verdict is still empty.
+    #[cfg(unix)]
+    #[test]
+    fn synchronous_enobufs_is_recorded_before_log() {
+        struct EnobufsSocket;
+
+        impl meow_transport::datagram::SocketIo for EnobufsSocket {
+            fn poll_send(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(libc::ENOBUFS)))
+            }
+
+            fn poll_recv(
+                &mut self,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        impl TrackedSocketIo for EnobufsSocket {
+            fn tracked_write_capability(&self) -> bool {
+                true
+            }
+        }
+
+        let (identity, pin) = test_identity();
+        let input = DriverInput {
+            name: "sync-enobufs-test".into(),
+            sni: "consumer-masque.cloudflareclient.com".into(),
+            identity,
+            pin,
+            socket: MasqueSocket::Io {
+                io: Box::new(EnobufsSocket),
+            },
+            peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+            src_v4: Some(Ipv4Addr::new(192, 0, 2, 2)),
+            src_v6: None,
+            inner_mtu: 1280,
+            handshake_deadline: StdInstant::now() + Duration::from_secs(1),
+            tcp_socket_buf: 64 * 1024,
+            congestion_control: None,
+        };
+        let (_tx, mut driver, verdict) =
+            build_driver_with_cancel(input, None, None).expect("driver construction");
+        driver
+            .wire
+            .outbox
+            .push_back((Bytes::from_static(b"x"), None));
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        install_sync_send_test_hook(Box::new(move || {
+            let errno = verdict
+                .io_error_detail()
+                .and_then(|error| error.raw_os_error());
+            let _ = seen_tx.send(errno);
+        }));
+        driver.wire.flush_outbox(&mut || false);
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("sync-send hook fired"),
+            Some(libc::ENOBUFS),
+            "ENOBUFS must already be timestamped verdict evidence at the log boundary"
+        );
+        assert_eq!(
+            driver.wire.outbox.len(),
+            1,
+            "local pressure keeps the datagram queued"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3727,82 +3819,5 @@ mod settings_gate_tests {
             SettingsRejection::BudgetTooSmall
         );
         assert!(evaluate_peer_settings(&[(FINAL, 1)], true, Some(3)).is_ok());
-    }
-    /// The synchronous local-pressure branch must make its errno visible
-    /// before the potentially blocking debug-log call. The hook runs at
-    /// the log boundary; on the old ordering the verdict is still empty.
-    #[cfg(unix)]
-    #[test]
-    fn synchronous_enobufs_is_recorded_before_log() {
-        struct EnobufsSocket;
-
-        impl meow_transport::datagram::SocketIo for EnobufsSocket {
-            fn poll_send(
-                &mut self,
-                _cx: &mut std::task::Context<'_>,
-                _buf: &[u8],
-            ) -> std::task::Poll<std::io::Result<usize>> {
-                std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(libc::ENOBUFS)))
-            }
-
-            fn poll_recv(
-                &mut self,
-                _cx: &mut std::task::Context<'_>,
-                _buf: &mut tokio::io::ReadBuf<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                std::task::Poll::Pending
-            }
-        }
-
-        impl TrackedSocketIo for EnobufsSocket {
-            fn tracked_write_capability(&self) -> bool {
-                true
-            }
-        }
-
-        let (identity, pin) = test_identity();
-        let input = DriverInput {
-            name: "sync-enobufs-test".into(),
-            sni: "consumer-masque.cloudflareclient.com".into(),
-            identity,
-            pin,
-            socket: MasqueSocket::Io {
-                io: Box::new(EnobufsSocket),
-            },
-            peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
-            src_v4: Some(Ipv4Addr::new(192, 0, 2, 2)),
-            src_v6: None,
-            inner_mtu: 1280,
-            handshake_deadline: StdInstant::now() + Duration::from_secs(1),
-            tcp_socket_buf: 64 * 1024,
-            congestion_control: None,
-        };
-        let (_tx, mut driver, verdict) =
-            build_driver_with_cancel(input, None, None).expect("driver construction");
-        driver
-            .wire
-            .outbox
-            .push_back((Bytes::from_static(b"x"), None));
-        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
-        let hooked_verdict = verdict.clone();
-        install_sync_send_test_hook(Box::new(move || {
-            let errno = hooked_verdict
-                .io_error_detail()
-                .and_then(|error| error.raw_os_error());
-            let _ = seen_tx.send(errno);
-        }));
-        driver.wire.flush_outbox(&mut || false);
-        assert_eq!(
-            seen_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("sync-send hook fired"),
-            Some(libc::ENOBUFS),
-            "ENOBUFS must already be timestamped verdict evidence at the log boundary"
-        );
-        assert_eq!(
-            driver.wire.outbox.len(),
-            1,
-            "local pressure keeps the datagram queued"
-        );
     }
 }
