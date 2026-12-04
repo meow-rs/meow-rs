@@ -1745,12 +1745,27 @@ impl MasqueWire {
                     if Some(stream_id) != self.connect_stream {
                         continue;
                     }
-                    // Exactly one HEADERS block is the final CONNECT
-                    // response. Later HEADERS on the same stream are
-                    // trailers/additional sections and must never re-enter
-                    // status or capsule-contract validation.
+                    // Exactly one HEADERS block may be the final CONNECT
+                    // response. RFC 9114 §4.4 permits only DATA once that
+                    // response has succeeded, so a later HEADERS frame is a
+                    // connection error rather than a second response gate.
                     if self.stage != Stage::AwaitResponse {
-                        continue;
+                        self.verdict.publish_terminal_evidence(
+                            ExitClass::Incompatible,
+                            None,
+                            Some(self.establishment_deadline),
+                        );
+                        let _ =
+                            self.conn
+                                .close(true, h3::WireErrorCode::FrameUnexpected as u64, b"");
+                        self.flush_quic(&mut || false);
+                        #[cfg(test)]
+                        run_protocol_recognition_test_hook(self.peer);
+                        warn!(
+                            "masque {}: HEADERS on completed CONNECT stream (H3_FRAME_UNEXPECTED)",
+                            self.name
+                        );
+                        return Some(ExitClass::Incompatible);
                     }
                     let Some(status) = header_u16(&list, b":status") else {
                         self.verdict.publish_terminal_evidence(

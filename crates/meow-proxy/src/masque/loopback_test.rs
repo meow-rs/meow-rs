@@ -2351,12 +2351,12 @@ async fn malformed_route_advertisement_capsule_ends_session() {
     fixture.server.abort();
 }
 
-/// Additional CONNECT-stream HEADERS after the final response are
-/// trailers/late metadata, not a second final response. Even when their
-/// contents resemble the establishment refusal header, they must not
-/// re-enter response validation and kill a working Ready session.
+/// RFC 9114 §4.4 permits only DATA on a completed CONNECT stream.
+/// Additional CONNECT-stream HEADERS are therefore H3_FRAME_UNEXPECTED
+/// even when their contents resemble an establishment response; after
+/// Ready this is runtime session loss with the proven-session bit kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn post_ready_headers_do_not_reenter_connect_response_validation() {
+async fn post_ready_headers_are_h3_frame_unexpected() {
     let fixture = start_fixture_with(Behavior {
         post_ready_rejecting_headers: true,
         ..Behavior::default()
@@ -2380,15 +2380,13 @@ async fn post_ready_headers_do_not_reenter_connect_response_validation() {
     conn.write_packet(b"late-headers", &target)
         .await
         .expect("udp write");
-    let mut buf = [0u8; 64];
-    let (n, from) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
-        .await
-        .expect("post-ready headers must not kill the session")
-        .expect("udp echo read");
-    assert_eq!(&buf[..n], b"late-headers");
-    assert_eq!(from, target);
-    assert!(verdict.is_ready());
-    assert_eq!(verdict.class(), ExitClass::Running);
+
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    assert!(!verdict.is_ready());
+    assert!(
+        verdict.was_ready(),
+        "post-Ready frame loss must preserve timely Ready history"
+    );
     fixture.server.abort();
 }
 
