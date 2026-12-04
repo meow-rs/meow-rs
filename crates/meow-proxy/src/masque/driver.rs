@@ -1758,6 +1758,21 @@ pub(crate) struct MasqueDriver {
     tcp_socket_buf: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    static READY_INSTALL_TEST_PAUSE: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn pause_after_ready_installation_for_test() {
+    READY_INSTALL_TEST_PAUSE.with(|pause| {
+        if let Some(delay) = pause.get() {
+            std::thread::sleep(delay);
+        }
+    });
+}
+
 impl MasqueDriver {
     fn new(
         input: DriverInput,
@@ -1997,16 +2012,19 @@ impl MasqueDriver {
                 udp_close_reaps: true,
             },
         );
-        let completed_at = StdInstant::now();
         self.device = device;
         self.wake = self.stack.wake();
+        #[cfg(test)]
+        pause_after_ready_installation_for_test();
+        let completed_at = StdInstant::now();
 
-        // Ready is committed at stack-construction completion, not at the
-        // earlier freeze decision or a later waiter resume. If construction
-        // crossed the absolute deadline — or the owner/generation cancelled
-        // meanwhile — the new stack remains internal but unpublished, so the
-        // egress probe never releases pending wire traffic for it.
-        if completed_at <= self.handshake_deadline && !self.cancelled() {
+        // Ready is committed after the device and wake edge are installed.
+        // A completion that crossed the absolute deadline seals timeout in
+        // the same synchronous adjudication instead of borrowing an earlier
+        // pre-installation timestamp.
+        if self.cancelled() {
+            self.wire.stage = Stage::Advertising;
+        } else if completed_at <= self.handshake_deadline {
             if self.wire.ready_since.is_none() {
                 self.wire.ready_since = Some(completed_at);
             }
@@ -2020,9 +2038,8 @@ impl MasqueDriver {
                 self.handle_msg(msg);
             }
         } else {
-            // `Stage::Ready` must mean publishable Ready. Keep the driver
-            // in its pre-Ready state so the ordinary cancellation/deadline
-            // adjudication on the next pass owns the terminal outcome.
+            self.verdict
+                .publish_terminal_evidence(ExitClass::Network, None, completed_at);
             self.wire.stage = Stage::Advertising;
         }
     }
@@ -2783,6 +2800,30 @@ pub(crate) async fn raw_socket_for(peer: SocketAddr) -> std::io::Result<MasqueSo
 #[cfg(test)]
 mod verdict_tests {
     use super::*;
+    use base64::Engine as _;
+
+    fn test_identity() -> (super::ClientIdentity, super::ServerPin) {
+        let group =
+            boring::ec::EcGroup::from_curve_name(boring::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let sec1 = boring::ec::EcKey::generate(&group)
+            .unwrap()
+            .private_key_to_der()
+            .unwrap();
+        let identity = super::ClientIdentity::parse_base64(
+            &base64::engine::general_purpose::STANDARD.encode(sec1),
+        )
+        .expect("identity");
+        let spki = identity
+            .certificate()
+            .public_key()
+            .unwrap()
+            .public_key_to_der()
+            .unwrap();
+        let pin =
+            super::ServerPin::parse_base64(&base64::engine::general_purpose::STANDARD.encode(spki))
+                .expect("pin");
+        (identity, pin)
+    }
 
     /// Current readiness and historical readiness are different facts:
     /// a candidate that exited after Ready is terminal evidence, never
@@ -2874,6 +2915,56 @@ mod verdict_tests {
         verdict.mark_ready_at(true, false, completed);
         assert_eq!(verdict.ready_at(), Some(completed));
         assert!(verdict.is_ready());
+    }
+
+    /// A scheduling pause inside device/wake installation is part of the
+    /// Ready completion cost. If completion crosses the absolute candidate
+    /// deadline, the driver seals timeout instead of publishing a Ready edge
+    /// timestamped before the pause.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ready_installation_crossing_deadline_seals_timeout() {
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let socket = raw_socket_for(peer).await.unwrap();
+        let deadline = StdInstant::now() + Duration::from_millis(30);
+        let (identity, pin) = test_identity();
+        let (_tx, mut driver, verdict) = build_driver_with_cancel(
+            DriverInput {
+                name: "ready-deadline-test".into(),
+                sni: "consumer-masque.cloudflareclient.com".into(),
+                identity,
+                pin,
+                socket,
+                peer,
+                src_v4: Some(Ipv4Addr::new(192, 0, 2, 2)),
+                src_v6: None,
+                inner_mtu: 1280,
+                handshake_deadline: deadline,
+                tcp_socket_buf: 64 * 1024,
+                congestion_control: None,
+            },
+            None,
+            None,
+        )
+        .expect("driver construction");
+        driver.wire.pending_freeze = Some(FreezeOutcome {
+            effective_mtu: 1280,
+            v4: true,
+            v6: false,
+        });
+
+        READY_INSTALL_TEST_PAUSE.with(|pause| pause.set(Some(Duration::from_millis(80))));
+        driver.apply_freeze();
+        READY_INSTALL_TEST_PAUSE.with(|pause| pause.set(None));
+
+        assert!(
+            !verdict.is_ready(),
+            "a completion after the candidate deadline must not publish Ready"
+        );
+        let evidence = verdict
+            .terminal_evidence()
+            .expect("late installation seals the timeout outcome");
+        assert_eq!(evidence.class, ExitClass::Network);
+        assert!(evidence.at >= deadline);
     }
 
     /// The terminal class becomes visible before endpoint teardown while

@@ -1223,8 +1223,7 @@ impl MasqueAdapter {
         gen: u64,
         attempt_deadline: StdInstant,
     ) -> AttemptOutcome {
-        let deadline = tokio::time::Instant::now()
-            + attempt_deadline.saturating_duration_since(StdInstant::now());
+        let deadline = tokio::time::Instant::from_std(attempt_deadline);
         loop {
             // Eligibility belongs to the moment the driver established the
             // result, not to the later instant at which this waiter happened
@@ -1277,7 +1276,9 @@ impl MasqueAdapter {
                     if timely_ready_then_lost(verdict, attempt_deadline) {
                         return install_liveness_outcome(verdict);
                     }
-                    return AttemptOutcome::TimedOut;
+                    if StdInstant::now() >= attempt_deadline {
+                        return AttemptOutcome::TimedOut;
+                    }
                 }
             }
         }
@@ -1413,7 +1414,7 @@ impl MasqueAdapter {
         // terminates this dial even while it is parked.
         let preparing = StdInstant::now();
         let deadline = preparing + self.config.handshake_timeout;
-        let tokio_deadline = tokio::time::Instant::now() + self.config.handshake_timeout;
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
 
         enum Prepared {
             Direct(Vec<(MasqueSocket, SocketAddr)>),
