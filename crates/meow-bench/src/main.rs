@@ -12,11 +12,13 @@ mod echo_server;
 mod results;
 mod socks5_client;
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use clap::Parser;
 
 use results::{BenchmarkResults, ComparisonReport};
@@ -201,20 +203,64 @@ fn collect_meta(args: &Args) -> results::BenchMeta {
     }
 }
 
+/// Upper bound of one connect attempt inside `wait_for_port*`. The
+/// attempt is additionally capped at the caller's absolute deadline.
+const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Interval between readiness attempts, likewise capped at the deadline.
+const PORT_PROBE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Returns the earlier of `now + cap` and `deadline`, or `None` when the
+/// deadline has already been reached. Centralizing the zero-remaining
+/// case keeps a probe or sleep from being scheduled exactly at expiry.
+fn capped_instant(
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    cap: Duration,
+) -> Option<tokio::time::Instant> {
+    let remaining = deadline.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(now + remaining.min(cap))
+}
+
+/// Run `future` with both its own cap and an absolute deadline. `None`
+/// means either bound expired; an output produced after the absolute
+/// deadline is rejected even if the inner future technically completed.
+async fn timeout_before_deadline<T>(
+    future: impl std::future::Future<Output = T>,
+    deadline: tokio::time::Instant,
+    cap: Duration,
+) -> Option<T> {
+    let now = tokio::time::Instant::now();
+    let attempt_deadline = capped_instant(now, deadline, cap)?;
+    let output = tokio::time::timeout_at(attempt_deadline, future)
+        .await
+        .ok()?;
+    (tokio::time::Instant::now() < deadline).then_some(output)
+}
+
 /// One connect attempt inside `wait_for_port*` — bounded so a filtered
-/// or black-holed address cannot overshoot the outer deadline.
-async fn probe_tcp(addr: SocketAddr) -> bool {
-    tokio::time::timeout(
-        Duration::from_millis(500),
-        tokio::net::TcpStream::connect(addr),
+/// or black-holed address cannot overshoot the outer deadline. A connect
+/// that completes after `deadline` is treated as a failed probe even if
+/// the TCP handshake itself succeeded.
+async fn probe_tcp_before(addr: SocketAddr, deadline: tokio::time::Instant) -> bool {
+    matches!(
+        timeout_before_deadline(
+            tokio::net::TcpStream::connect(addr),
+            deadline,
+            PORT_PROBE_TIMEOUT,
+        )
+        .await,
+        Some(Ok(_))
     )
-    .await
-    .is_ok_and(|r| r.is_ok())
 }
 
 /// Port-readiness wait that also fails fast when the child already
 /// exited — otherwise a config-rejected spawn reports "timeout waiting"
 /// after the full deadline instead of "exited early" on the first poll.
+/// Both probe attempts and inter-probe sleeps are capped at the absolute
+/// deadline, so readiness is never accepted after it.
 async fn wait_for_port_guarded(
     addr: SocketAddr,
     timeout: Duration,
@@ -223,14 +269,18 @@ async fn wait_for_port_guarded(
 ) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        child.ensure_alive(what)?;
-        if probe_tcp(addr).await {
-            return Ok(());
-        }
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!("timeout waiting for {addr} to become reachable");
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        child.ensure_alive(what)?;
+        if probe_tcp_before(addr, deadline).await {
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        let Some(sleep_until) = capped_instant(now, deadline, PORT_PROBE_INTERVAL) else {
+            anyhow::bail!("timeout waiting for {addr} to become reachable");
+        };
+        tokio::time::sleep_until(sleep_until).await;
     }
 }
 
@@ -388,9 +438,10 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// gracefully with SIGTERM and given a bounded grace period to finish
 /// before being killed; on Windows it is terminated directly (a no-op
 /// once the process already exited). Every wait is a cancellable poll:
-/// only the short-lived PATH `kill` helper needs a blocking-thread wait,
-/// while child reaping uses `try_wait` rather than `Child::wait`, so a
-/// wedged child can never occupy an async worker inside this future.
+/// SIGTERM is a direct non-blocking syscall rather than a PATH `kill`
+/// helper that could wedge a blocking thread, while child reaping uses
+/// `try_wait` rather than `Child::wait`, so a wedged child can never
+/// occupy an async worker inside this future.
 async fn shutdown_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -402,11 +453,20 @@ async fn shutdown_child(child: &mut std::process::Child) {
         }
         let pid = child.id();
         if pid != 0 {
-            let pid = pid.to_string();
-            let _ = tokio::task::spawn_blocking(move || {
-                Command::new("kill").args(["-TERM", pid.as_str()]).status()
-            })
-            .await;
+            // Re-check immediately before signaling: the spawn/wait window
+            // the PATH helper used to add is gone, so an already-reaped
+            // child is never signaled. There is no helper process to spawn
+            // or wait on.
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            // SAFETY: the libc wrapper has no memory-safety preconditions.
+            // An error (for example ESRCH after a concurrent reap) is
+            // intentionally ignored because the polling loop below is
+            // authoritative.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
         }
         let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
         loop {
@@ -905,6 +965,51 @@ async fn main() -> anyhow::Result<()> {
     write_report(&args, &report)
 }
 
+/// Write an output artifact without exposing a truncated destination:
+/// stage in a uniquely named file in the destination directory (therefore
+/// the same filesystem), flush it to storage, then publish the complete
+/// file over the destination. `tempfile`'s persist operation uses rename
+/// on Unix and `MoveFileExW` with replace-existing semantics on Windows;
+/// unlike `std::fs::rename` on Windows, an existing report is replaced.
+/// The temporary file deletes itself if any step before publish fails.
+fn write_output_atomic(output_path: &Path, contents: &str) -> anyhow::Result<()> {
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".meow-bench-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Match `std::fs::write` for a new file (0666 subject to umask),
+        // and preserve the mode when replacing an existing artifact.
+        let permissions = std::fs::metadata(output_path).map_or_else(
+            |_| std::fs::Permissions::from_mode(0o666),
+            |m| m.permissions(),
+        );
+        builder.permissions(permissions);
+    }
+    let mut staged = builder
+        .tempfile_in(parent)
+        .with_context(|| format!("create temporary output in {}", parent.display()))?;
+    staged
+        .write_all(contents.as_bytes())
+        .with_context(|| format!("write temporary output in {}", parent.display()))?;
+    staged
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("sync temporary output in {}", parent.display()))?;
+    staged.persist(output_path).map_err(|err| {
+        anyhow::anyhow!(
+            "publish output atomically at {}: {}",
+            output_path.display(),
+            err.error
+        )
+    })?;
+    Ok(())
+}
+
 /// Serialize the report to `--output` (or stdout) and print the markdown
 /// comparison when requested. Runs only after every benchmark completed —
 /// a failure anywhere upstream exits before this point, so a partial
@@ -912,7 +1017,7 @@ async fn main() -> anyhow::Result<()> {
 fn write_report(args: &Args, report: &ComparisonReport) -> anyhow::Result<()> {
     let json = serde_json::to_string_pretty(report)?;
     if let Some(output_path) = &args.output {
-        std::fs::write(output_path, &json)?;
+        write_output_atomic(output_path, &json)?;
         eprintln!("results written to {}", output_path.display());
     } else {
         println!("{json}");
@@ -993,7 +1098,7 @@ async fn run_memleak_test(args: &Args) -> anyhow::Result<()> {
 
     let json = serde_json::to_string_pretty(&result)?;
     if let Some(output_path) = &args.output {
-        std::fs::write(output_path, &json)?;
+        write_output_atomic(output_path, &json)?;
         eprintln!("[memleak] results written to {}", output_path.display());
     } else {
         println!("{json}");
@@ -1051,7 +1156,7 @@ async fn run_footprint_test(args: &Args) -> anyhow::Result<()> {
     echo_handle.abort();
 
     if let Some(output_path) = &args.output {
-        std::fs::write(output_path, &result)?;
+        write_output_atomic(output_path, &result)?;
         eprintln!("results written to {}", output_path.display());
     } else {
         println!("{result}");
@@ -1198,7 +1303,7 @@ async fn run_reload_test(args: &Args) -> anyhow::Result<()> {
 
     let json = serde_json::to_string_pretty(&result)?;
     if let Some(output_path) = &args.output {
-        std::fs::write(output_path, &json)?;
+        write_output_atomic(output_path, &json)?;
         eprintln!("results written to {}", output_path.display());
     } else {
         println!("{json}");
@@ -1220,6 +1325,125 @@ async fn run_reload_test(args: &Args) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::bench_reload::ReloadResult;
+
+    #[test]
+    fn atomic_output_write_replaces_existing_report_without_staging_leftovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("report.json");
+        std::fs::write(&output, "old report").expect("seed output");
+
+        super::write_output_atomic(&output, "new report").expect("atomic output write");
+
+        assert_eq!(
+            std::fs::read_to_string(&output).expect("read output"),
+            "new report"
+        );
+        let entries = std::fs::read_dir(dir.path())
+            .expect("read tempdir")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![std::ffi::OsString::from("report.json")]);
+    }
+
+    #[test]
+    fn atomic_output_publish_failure_preserves_destination_and_removes_staging_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let occupied = dir.path().join("occupied");
+        std::fs::create_dir(&occupied).expect("occupied destination");
+
+        let result = super::write_output_atomic(&occupied, "new report");
+
+        assert!(result.is_err(), "publishing over a directory must fail");
+        assert!(
+            occupied.is_dir(),
+            "failed publish must not remove destination"
+        );
+        let entries = std::fs::read_dir(dir.path())
+            .expect("read tempdir")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![std::ffi::OsString::from("occupied")]);
+    }
+
+    #[test]
+    fn readiness_caps_never_cross_their_deadline() {
+        let now = tokio::time::Instant::now();
+        let deadline = now + std::time::Duration::from_millis(100);
+        assert_eq!(
+            super::capped_instant(now, deadline, std::time::Duration::from_millis(500)),
+            Some(deadline)
+        );
+        assert_eq!(
+            super::capped_instant(now, deadline, std::time::Duration::from_millis(40)),
+            Some(now + std::time::Duration::from_millis(40))
+        );
+        assert_eq!(
+            super::capped_instant(deadline, deadline, std::time::Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(
+            super::capped_instant(
+                deadline + std::time::Duration::from_millis(1),
+                deadline,
+                std::time::Duration::from_millis(1),
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_probe_wait_stops_at_the_absolute_deadline() {
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(75);
+        let probe = tokio::spawn(super::timeout_before_deadline(
+            rx,
+            deadline,
+            std::time::Duration::from_secs(5),
+        ));
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), probe)
+            .await
+            .expect("deadline-capped probe must not wait for its 5s cap")
+            .expect("probe task joins");
+        assert!(outcome.is_none());
+    }
+
+    #[tokio::test]
+    async fn readiness_probe_accepts_completion_before_the_deadline() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let outcome = super::timeout_before_deadline(
+            async { 7 },
+            deadline,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(outcome, Some(7));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_child_terms_and_reaps_a_live_child_promptly() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+        let started = std::time::Instant::now();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::shutdown_child(&mut child),
+        )
+        .await
+        .expect("SIGTERM shutdown must not consume the 5s grace budget");
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "child did not terminate promptly"
+        );
+    }
 
     fn clean_reload_result() -> ReloadResult {
         ReloadResult {

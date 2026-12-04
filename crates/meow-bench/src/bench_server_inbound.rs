@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -425,6 +425,23 @@ impl PairContext<'_> {
     }
 }
 
+/// Last pair phase reached by the timed future. The cell is shared with
+/// the deadline wrapper: cancellation drops the future mid-await, while
+/// this value remains available for the failure report.
+type PairPhase = Arc<Mutex<&'static str>>;
+
+fn set_pair_phase(cell: &PairPhase, next: &'static str) {
+    *cell.lock().expect("pair phase mutex poisoned") = next;
+}
+
+fn pair_phase(cell: &PairPhase) -> &'static str {
+    *cell.lock().expect("pair phase mutex poisoned")
+}
+
+fn pair_deadline_error(label: &str, phase: &str) -> anyhow::Error {
+    anyhow::anyhow!("{label}: pair deadline of {PAIR_DEADLINE:?} exceeded during phase {phase}")
+}
+
 /// One measurement pair of the matrix: children lifecycle, readiness
 /// probes, W1 bulk sample, W2 latency series, validation and the
 /// graceful client → outer → SS shutdown. Everything time-sensitive
@@ -435,7 +452,9 @@ async fn run_pair_inner(
     ctx: &PairContext<'_>,
     echo_addr: SocketAddr,
     cover_addr: Option<SocketAddr>,
+    phase: &PairPhase,
 ) -> anyhow::Result<ServerInboundResult> {
+    set_pair_phase(phase, "setup");
     let leg = ctx.leg;
     let (m, o, s) = ports(ctx.leg_index, ctx.impl_index);
     let mixed_addr = loopback(m);
@@ -464,6 +483,7 @@ async fn run_pair_inner(
     let mut ss_guard = if leg.chained {
         let ss_home = ctx.pair_dir.join("ss-home");
         write_config(&ss_home, &render_ss_server(s))?;
+        set_pair_phase(phase, "spawn:ss");
         let mut guard = ChildGuard::new(
             spawn_child(
                 ctx.binary,
@@ -473,6 +493,7 @@ async fn run_pair_inner(
             )
             .with_context(|| format!("{name}: spawn ss child"))?,
         );
+        set_pair_phase(phase, "readiness:ss");
         wait_for_port_guarded(ss_addr, ROLE_READY_TIMEOUT, &mut guard, "ss-in")
             .await
             .with_context(|| format!("{name}: ss child readiness"))?;
@@ -481,6 +502,7 @@ async fn run_pair_inner(
         None
     };
 
+    set_pair_phase(phase, "spawn:outer");
     let mut server_guard = ChildGuard::new(
         spawn_child(
             ctx.binary,
@@ -490,6 +512,7 @@ async fn run_pair_inner(
         )
         .with_context(|| format!("{name}: spawn outer server"))?,
     );
+    set_pair_phase(phase, "readiness:outer");
     wait_for_port_guarded(
         outer_addr,
         ROLE_READY_TIMEOUT,
@@ -499,6 +522,7 @@ async fn run_pair_inner(
     .await
     .with_context(|| format!("{name}: outer server readiness"))?;
 
+    set_pair_phase(phase, "spawn:client");
     let mut client_guard = ChildGuard::new(
         spawn_child(
             ctx.binary,
@@ -508,12 +532,14 @@ async fn run_pair_inner(
         )
         .with_context(|| format!("{name}: spawn client"))?,
     );
+    set_pair_phase(phase, "readiness:client");
     wait_for_port_guarded(mixed_addr, ROLE_READY_TIMEOUT, &mut client_guard, "mixed")
         .await
         .with_context(|| format!("{name}: client readiness"))?;
 
     // TCP readiness proves neither auth nor routing: require consecutive
     // exact echo round-trips through the whole chain before timing.
+    set_pair_phase(phase, "probe");
     for round in 1..=PROBE_ROUNDS {
         tokio::time::timeout(PROBE_TIMEOUT, async {
             let mut stream = socks5_connect(mixed_addr, echo_addr).await?;
@@ -537,9 +563,11 @@ async fn run_pair_inner(
     // TLS/session reuse within the pair follows the implementations'
     // defaults; this measures observed setup plus first echo, not a
     // cold-handshake microbenchmark.
+    set_pair_phase(phase, "w1");
     let throughput = bench_bulk_sample(mixed_addr, echo_addr)
         .await
         .with_context(|| format!("{name}: W1 bulk sample"))?;
+    set_pair_phase(phase, "w2");
     let latency = bench_latency(mixed_addr, echo_addr, LATENCY_ITERATIONS)
         .await
         .with_context(|| format!("{name}: W2 latency"))?;
@@ -547,6 +575,7 @@ async fn run_pair_inner(
     // Never serialize a zero/null score: a short transfer, timeout or
     // missing sample must already have failed above; what remains is
     // validated before it can reach the report.
+    set_pair_phase(phase, "validate");
     anyhow::ensure!(
         throughput.gbps.is_finite() && throughput.gbps > 0.0,
         "{name}: non-positive or non-finite bulk gbps {}",
@@ -590,9 +619,12 @@ async fn run_pair_inner(
     }
 
     // Success-path shutdown: client, outer server, then the SS child.
+    set_pair_phase(phase, "shutdown:client");
     client_guard.shutdown().await;
+    set_pair_phase(phase, "shutdown:outer");
     server_guard.shutdown().await;
     if let Some(guard) = ss_guard {
+        set_pair_phase(phase, "shutdown:ss");
         guard.shutdown().await;
     }
 
@@ -610,6 +642,7 @@ async fn run_pair_inner(
 /// and awaited after child teardown even when the deadline fires.
 async fn measure_pair(ctx: &PairContext<'_>) -> anyhow::Result<ServerInboundResult> {
     let deadline = tokio::time::Instant::now() + PAIR_DEADLINE;
+    let phase: PairPhase = Arc::new(Mutex::new("setup"));
     let mut echo_task = None;
     let mut cover = None;
 
@@ -624,16 +657,14 @@ async fn measure_pair(ctx: &PairContext<'_>) -> anyhow::Result<ServerInboundResu
             }
         }
 
-        let result = run_pair_inner(ctx, echo_addr, cover.as_ref().map(|c| c.addr)).await?;
+        let result = run_pair_inner(ctx, echo_addr, cover.as_ref().map(|c| c.addr), &phase).await?;
         // `timeout_at` wins the race once the deadline arrives, but make
         // the boundary explicit inside the pair as well: a shutdown that
         // completes after the absolute deadline can never become a
         // successful measurement.
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            "{}: pair deadline of {PAIR_DEADLINE:?} exceeded",
-            ctx.label()
-        );
+        if tokio::time::Instant::now() >= deadline {
+            return Err(pair_deadline_error(&ctx.label(), pair_phase(&phase)));
+        }
         Ok(result)
     };
     let timed = tokio::time::timeout_at(deadline, pair).await;
@@ -654,16 +685,14 @@ async fn measure_pair(ctx: &PairContext<'_>) -> anyhow::Result<ServerInboundResu
 
     let result = match timed {
         Ok(result) => result,
-        Err(_) => Err(anyhow::anyhow!(
-            "{}: pair deadline of {PAIR_DEADLINE:?} exceeded",
-            ctx.label()
-        )),
+        Err(_) => Err(pair_deadline_error(&ctx.label(), pair_phase(&phase))),
     };
     match result {
         Ok(res) => Ok(res),
         Err(e) => {
-            // Slug, implementation and phase come from the error chain;
-            // attach the per-role log tails of every started child.
+            // Slug and implementation come from the error chain, as does
+            // the phase for a deadline failure; attach the per-role log
+            // tails of every started child.
             let mut tails = String::new();
             for role in ["ss", "server", "client"] {
                 if let Some(tail) = log_tail(&ctx.pair_dir.join(format!("{role}.log"))) {
@@ -798,6 +827,27 @@ pub(crate) fn render_server_inbound_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pair_phase_survives_deadline_cancellation_and_is_reported() {
+        let phase: PairPhase = Arc::new(Mutex::new("setup"));
+        let timed = tokio::time::timeout(Duration::from_millis(20), async {
+            set_pair_phase(&phase, "w2");
+            std::future::pending::<()>().await;
+        });
+        assert!(timed.await.is_err(), "pending pair work must time out");
+
+        let error = pair_deadline_error("rust_server_anytls", pair_phase(&phase));
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("rust_server_anytls"),
+            "deadline error names slug and implementation: {rendered}"
+        );
+        assert!(
+            rendered.contains("phase w2"),
+            "deadline error names the cancelled phase: {rendered}"
+        );
+    }
 
     fn identity() -> RunIdentity {
         generate_identity().expect("identity generation")
