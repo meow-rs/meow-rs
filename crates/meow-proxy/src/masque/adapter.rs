@@ -22,7 +22,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
 
 use super::config::{MasqueConfig, TCP_SOCKET_BUF};
-use super::driver::{self, ExitClass, ExitVerdict, MasqueMsg, MasqueSocket};
+use super::driver::{
+    self, EstablishmentSnapshot, ExitClass, ExitVerdict, MasqueMsg, MasqueSocket,
+};
 
 tokio::task_local! {
     /// Establishment rounds owned by the current preparation chain. A
@@ -486,8 +488,45 @@ fn install_liveness_outcome(verdict: &ExitVerdict) -> AttemptOutcome {
     AttemptOutcome::Terminal(class)
 }
 
-fn timely_ready_then_lost(verdict: &ExitVerdict, attempt_deadline: StdInstant) -> bool {
-    !verdict.is_ready() && verdict.ready_at().is_some_and(|at| at <= attempt_deadline)
+fn establishment_outcome(
+    snapshot: EstablishmentSnapshot,
+    attempt_deadline: StdInstant,
+) -> Option<AttemptOutcome> {
+    let timely_ready = snapshot
+        .ready_at
+        .is_some_and(|at| at <= attempt_deadline);
+    if timely_ready {
+        // A timely Ready followed by protocol/session death is still a
+        // terminal establishment attempt for the owner; only a snapshot
+        // that remains publishable can install success.
+        if let Some(terminal) = snapshot.terminal {
+            return Some(AttemptOutcome::Terminal(terminal.class));
+        }
+        if snapshot.ready {
+            return Some(AttemptOutcome::Ready);
+        }
+    }
+    snapshot
+        .terminal
+        .filter(|terminal| terminal.at <= attempt_deadline)
+        .map(|terminal| AttemptOutcome::Terminal(terminal.class))
+}
+
+#[cfg(test)]
+thread_local! {
+    static ATTEMPT_SNAPSHOT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Deterministic scheduling edge for the owner-adjudication regression:
+/// tests can interpose exactly after the owner has consumed its pre-sleep
+/// establishment view but before it decides whether the deadline expired.
+#[cfg(test)]
+fn run_attempt_snapshot_test_hook() {
+    let hook = ATTEMPT_SNAPSHOT_TEST_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 impl MasqueAdapter {
@@ -1227,27 +1266,27 @@ impl MasqueAdapter {
         loop {
             // Eligibility belongs to the moment the driver established the
             // result, not to the later instant at which this waiter happened
-            // to resume. A late Ready/terminal can otherwise consume the
-            // first candidate's half-budget after that budget is gone.
-            let ready_eligible =
-                verdict.is_ready() && verdict.ready_at().is_some_and(|at| at <= attempt_deadline);
-            if ready_eligible {
-                return AttemptOutcome::Ready;
-            }
-            if timely_ready_then_lost(verdict, attempt_deadline)
-                && verdict.terminal_evidence().is_some()
-            {
-                return install_liveness_outcome(verdict);
-            }
-            if let Some(evidence) = verdict.terminal_evidence() {
-                if evidence.at <= attempt_deadline {
-                    return AttemptOutcome::Terminal(evidence.class);
-                }
+            // to resume. Ready state, Ready time, and terminal evidence are
+            // one commit-boundary snapshot so a concurrent publication cannot
+            // be split into a stale timeout.
+            let snapshot = verdict.establishment_snapshot();
+            #[cfg(test)]
+            run_attempt_snapshot_test_hook();
+            if let Some(outcome) = establishment_outcome(snapshot, attempt_deadline) {
+                return outcome;
             }
             if *gen_rx.borrow() != gen {
                 return AttemptOutcome::Reset;
             }
             if StdInstant::now() >= attempt_deadline {
+                // The pre-sleep snapshot may predate expiry. Seal the
+                // timeout only after re-reading the same commit boundary:
+                // Ready can have been published in time while this owner
+                // was preempted between its first read and deadline check.
+                let final_snapshot = verdict.establishment_snapshot();
+                if let Some(outcome) = establishment_outcome(final_snapshot, attempt_deadline) {
+                    return outcome;
+                }
                 return AttemptOutcome::TimedOut;
             }
             tokio::select! {
@@ -1260,21 +1299,9 @@ impl MasqueAdapter {
                     // published. Re-adjudicate before synthesizing the
                     // timeout instead of letting select! ordering be
                     // the state machine.
-                    if verdict.is_ready()
-                        && verdict.class() == ExitClass::Running
-                        && verdict
-                            .ready_at()
-                            .is_some_and(|at| at <= attempt_deadline)
-                    {
-                        return AttemptOutcome::Ready;
-                    }
-                    if let Some(evidence) = verdict.terminal_evidence() {
-                        if evidence.at <= attempt_deadline {
-                            return AttemptOutcome::Terminal(evidence.class);
-                        }
-                    }
-                    if timely_ready_then_lost(verdict, attempt_deadline) {
-                        return install_liveness_outcome(verdict);
+                    let final_snapshot = verdict.establishment_snapshot();
+                    if let Some(outcome) = establishment_outcome(final_snapshot, attempt_deadline) {
+                        return outcome;
                     }
                     if StdInstant::now() >= attempt_deadline {
                         return AttemptOutcome::TimedOut;
@@ -3551,6 +3578,34 @@ mod tests {
             candidate_attempt_deadline(round_deadline, captured, false),
             round_deadline
         );
+    }
+
+    /// The owner can be preempted after consuming a pre-Ready view while
+    /// another worker commits Ready inside the budget. Timeout adjudication
+    /// must re-read the committed establishment state at the expiry boundary
+    /// instead of sealing the stale pre-Ready view.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ready_committed_during_owner_preemption_survives_expiry() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let verdict = ExitVerdict::default();
+        let mut gen_rx = adapter.session_gen.subscribe();
+        let ready_at = StdInstant::now();
+        let deadline = ready_at + Duration::from_millis(20);
+        let publisher = verdict.clone();
+        ATTEMPT_SNAPSHOT_TEST_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                publisher.mark_ready_at(true, false, ready_at);
+                std::thread::sleep(Duration::from_millis(40));
+            }));
+        });
+        let mut future = Box::pin(adapter.await_attempt(&verdict, &mut gen_rx, 0, deadline));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        assert!(matches!(
+            future.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(AttemptOutcome::Ready)
+        ));
     }
 
     /// Readiness visible only after the first candidate's half-budget is

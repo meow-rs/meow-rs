@@ -153,6 +153,25 @@ pub(crate) struct TerminalEvidence {
 /// class.
 static NEXT_EXIT_VERDICT_ID: AtomicU64 = AtomicU64::new(1);
 
+
+#[derive(Default)]
+struct EstablishmentState {
+    ready: bool,
+    ready_at: Option<StdInstant>,
+    terminal: Option<TerminalEvidence>,
+}
+
+/// One commit-boundary read of the facts owner adjudication combines.
+/// Keeping these fields in one mutex makes Ready publication, Ready loss,
+/// and terminal evidence mutually ordered; independent atomics would let a
+/// waiter split a commit and seal a timeout from a stale pre-Ready view.
+#[derive(Clone, Copy)]
+pub(crate) struct EstablishmentSnapshot {
+    pub(crate) ready: bool,
+    pub(crate) ready_at: Option<StdInstant>,
+    pub(crate) terminal: Option<TerminalEvidence>,
+}
+
 #[derive(Clone)]
 pub(crate) struct ExitVerdict {
     id: u64,
@@ -166,10 +185,9 @@ pub(crate) struct ExitVerdict {
     /// only meaningful on the way out. The adapter publishes nothing
     /// before this flips (spec §4 session boundary).
     ready: Arc<AtomicBool>,
-    /// When current readiness was first published. Eligibility for an
-    /// establishment budget uses this edge time, never the waiter's
-    /// later resume time.
-    ready_at: Arc<std::sync::Mutex<Option<StdInstant>>>,
+    /// Ready state, its first publication time, and first terminal evidence
+    /// commit through one establishment boundary.
+    establishment: Arc<std::sync::Mutex<EstablishmentState>>,
     /// Effective inner families frozen before Ready publication. Bit 0
     /// is IPv4, bit 1 IPv6; the mask is capability state and therefore
     /// is not cleared when reset revokes publishability.
@@ -206,11 +224,6 @@ pub(crate) struct ExitVerdict {
     /// expired during asynchronous teardown can still adjudicate the
     /// outcome that was known before that deadline.
     terminal_at: Arc<std::sync::Mutex<Option<StdInstant>>>,
-    /// First typed terminal outcome. The legacy atomic class mirrors this
-    /// snapshot for simple liveness checks, but deadline and HTTP typing
-    /// read the snapshot itself so type/status/time cannot be split by a
-    /// scheduling gap.
-    terminal_evidence: Arc<std::sync::Mutex<Option<TerminalEvidence>>>,
     /// Completion of wire teardown, independently of the terminal class.
     stop: meow_transport::datagram::SocketIoStop,
     /// State-transition edge for establishment waiters. `notify_one`
@@ -226,7 +239,7 @@ impl Default for ExitVerdict {
             class: Arc::new(AtomicU8::new(ExitClass::Running as u8)),
             shrink_hint: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             ready: Arc::new(AtomicBool::new(false)),
-            ready_at: Arc::new(std::sync::Mutex::new(None)),
+            establishment: Arc::new(std::sync::Mutex::new(EstablishmentState::default())),
             ready_families: Arc::new(AtomicU8::new(0)),
             http_status: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             io_error: Arc::new(std::sync::Mutex::new(None)),
@@ -235,7 +248,6 @@ impl Default for ExitVerdict {
             local_resource_io_error: Arc::new(std::sync::Mutex::new(None)),
             external_send_evidence: Arc::new(std::sync::Mutex::new(None)),
             terminal_at: Arc::new(std::sync::Mutex::new(None)),
-            terminal_evidence: Arc::new(std::sync::Mutex::new(None)),
             stop: meow_transport::datagram::SocketIoStop::default(),
             notify: Arc::new(tokio::sync::Notify::new()),
         }
@@ -260,15 +272,19 @@ impl ExitVerdict {
         let mask = u8::from(has_v4) | (u8::from(has_v6) << 1);
         self.ready_families.store(mask, Ordering::Relaxed);
         {
-            let mut at = self
-                .ready_at
+            let mut state = self
+                .establishment
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if at.is_none() {
-                *at = Some(completed_at);
+            if state.terminal.is_some() {
+                return;
             }
+            if state.ready_at.is_none() {
+                state.ready_at = Some(completed_at);
+            }
+            state.ready = true;
+            self.ready.store(true, Ordering::Release);
         }
-        self.ready.store(true, Ordering::Release);
         self.notify_state();
     }
 
@@ -284,7 +300,14 @@ impl ExitVerdict {
     /// teardown schedule; publishability is generation state, not a
     /// post-mortem observation.
     pub(crate) fn revoke_ready(&self) {
-        self.ready.store(false, Ordering::Release);
+        {
+            let mut state = self
+                .establishment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.ready = false;
+            self.ready.store(false, Ordering::Release);
+        }
         self.notify_state();
     }
 
@@ -293,10 +316,19 @@ impl ExitVerdict {
     }
 
     pub(crate) fn ready_at(&self) -> Option<StdInstant> {
-        *self
-            .ready_at
+        self.establishment_snapshot().ready_at
+    }
+
+    pub(crate) fn establishment_snapshot(&self) -> EstablishmentSnapshot {
+        let state = self
+            .establishment
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        EstablishmentSnapshot {
+            ready: state.ready,
+            ready_at: state.ready_at,
+            terminal: state.terminal,
+        }
     }
 
     pub(crate) fn record_io_error(&self, error: std::io::Error) {
@@ -365,18 +397,20 @@ impl ExitVerdict {
     ) {
         debug_assert!(class != ExitClass::Running);
         let evidence = {
-            let mut guard = self
-                .terminal_evidence
+            let mut state = self
+                .establishment
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_none() {
-                *guard = Some(TerminalEvidence {
+            if state.terminal.is_none() {
+                state.terminal = Some(TerminalEvidence {
                     class,
                     http_status,
                     at,
                 });
             }
-            guard.expect("terminal evidence installed")
+            state.ready = false;
+            self.ready.store(false, Ordering::Release);
+            state.terminal.expect("terminal evidence installed")
         };
         if let Some(status) = evidence.http_status {
             self.http_status
@@ -391,10 +425,7 @@ impl ExitVerdict {
     }
 
     pub(crate) fn terminal_evidence(&self) -> Option<TerminalEvidence> {
-        *self
-            .terminal_evidence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.establishment_snapshot().terminal
     }
 
     /// Keep transient send pressure as fallback evidence without giving
@@ -579,22 +610,23 @@ impl ExitVerdict {
         // the post-mortem record. Publication and dial eligibility end
         // before asynchronous wire teardown, while the stop barrier is
         // tracked independently below.
-        self.ready.store(false, Ordering::Release);
         let now = StdInstant::now();
         let fallback_at = self.terminal_at().unwrap_or(now);
         let evidence = {
-            let mut guard = self
-                .terminal_evidence
+            let mut state = self
+                .establishment
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_none() {
-                *guard = Some(TerminalEvidence {
+            if state.terminal.is_none() {
+                state.terminal = Some(TerminalEvidence {
                     class,
                     http_status: None,
                     at: fallback_at,
                 });
             }
-            guard.expect("terminal evidence installed")
+            state.ready = false;
+            self.ready.store(false, Ordering::Release);
+            state.terminal.expect("terminal evidence installed")
         };
         self.stamp_terminal_evidence_at(evidence.at);
         self.class
