@@ -968,11 +968,34 @@ async fn main() -> anyhow::Result<()> {
 /// Write an output artifact without exposing a truncated destination:
 /// stage in a uniquely named file in the destination directory (therefore
 /// the same filesystem), flush it to storage, then publish the complete
-/// file over the destination. `tempfile`'s persist operation uses rename
+/// file over a regular-file destination. Non-regular destinations use a
+/// direct write-through instead. `tempfile`'s persist operation uses rename
 /// on Unix and `MoveFileExW` with replace-existing semantics on Windows;
 /// unlike `std::fs::rename` on Windows, an existing report is replaced.
 /// The temporary file deletes itself if any step before publish fails.
 fn write_output_atomic(output_path: &Path, contents: &str) -> anyhow::Result<()> {
+    let existing_permissions = match std::fs::symlink_metadata(output_path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                // Rename publishes a new directory entry: for a symlink or
+                // special file it would replace the node itself instead of
+                // writing through it as the legacy direct write did.
+                return std::fs::write(output_path, contents).with_context(|| {
+                    format!(
+                        "write output through non-regular destination {}",
+                        output_path.display()
+                    )
+                });
+            }
+            Some(metadata.permissions())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspect output destination {}", output_path.display()));
+        }
+    };
+
     let parent = output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -984,15 +1007,26 @@ fn write_output_atomic(output_path: &Path, contents: &str) -> anyhow::Result<()>
         use std::os::unix::fs::PermissionsExt;
         // Match `std::fs::write` for a new file (0666 subject to umask),
         // and preserve the mode when replacing an existing artifact.
-        let permissions = std::fs::metadata(output_path).map_or_else(
-            |_| std::fs::Permissions::from_mode(0o666),
-            |m| m.permissions(),
-        );
+        let permissions = existing_permissions
+            .clone()
+            .unwrap_or_else(|| std::fs::Permissions::from_mode(0o666));
         builder.permissions(permissions);
     }
     let mut staged = builder
         .tempfile_in(parent)
         .with_context(|| format!("create temporary output in {}", parent.display()))?;
+    if let Some(permissions) = &existing_permissions {
+        // On Unix, `tempfile` passes the requested mode to open(2), where
+        // umask can still strip bits; chmod-after-create is not umask-mediated.
+        // Rust std exposes no POSIX ACL API, so artifact permission
+        // preservation covers mode bits only.
+        std::fs::set_permissions(staged.path(), permissions.clone()).with_context(|| {
+            format!(
+                "preserve output permissions in temporary output in {}",
+                parent.display()
+            )
+        })?;
+    }
     staged
         .write_all(contents.as_bytes())
         .with_context(|| format!("write temporary output in {}", parent.display()))?;
@@ -1363,6 +1397,74 @@ mod tests {
             .map(|entry| entry.expect("dir entry").file_name())
             .collect::<Vec<_>>();
         assert_eq!(entries, vec![std::ffi::OsString::from("occupied")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_output_write_preserves_existing_file_mode_under_restrictive_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const CHILD_ENV: &str = "MEOW_BENCH_ATOMIC_OUTPUT_UMASK_077";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current test executable");
+            let child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(concat!(
+                    "umask 077; exec \"$1\" --exact ",
+                    "tests::atomic_output_write_preserves_existing_file_mode_under_restrictive_umask"
+                ))
+                .arg("meow-bench-test")
+                .arg(exe)
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn umask-scoped test child");
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "umask-scoped permission test failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("report.json");
+        std::fs::write(&output, "old report").expect("seed output");
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644))
+            .expect("seed output mode");
+
+        super::write_output_atomic(&output, "new report").expect("atomic output write");
+
+        let mode = std::fs::metadata(&output)
+            .expect("read output metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_output_write_through_symlink_preserves_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, "old report").expect("seed target");
+        let output = dir.path().join("report.json");
+        std::os::unix::fs::symlink(&target, &output).expect("create output symlink");
+
+        super::write_output_atomic(&output, "new report").expect("atomic output write");
+
+        assert!(
+            std::fs::symlink_metadata(&output)
+                .expect("read output symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "writer must not replace the symlink itself"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read symlink target"),
+            "new report"
+        );
     }
 
     #[test]
