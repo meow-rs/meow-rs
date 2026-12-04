@@ -486,6 +486,10 @@ fn install_liveness_outcome(verdict: &ExitVerdict) -> AttemptOutcome {
     AttemptOutcome::Terminal(class)
 }
 
+fn timely_ready_then_lost(verdict: &ExitVerdict, attempt_deadline: StdInstant) -> bool {
+    !verdict.is_ready() && verdict.ready_at().is_some_and(|at| at <= attempt_deadline)
+}
+
 impl MasqueAdapter {
     pub fn new(config: MasqueConfig) -> Self {
         let addr = match config.server.parse::<IpAddr>() {
@@ -1231,6 +1235,11 @@ impl MasqueAdapter {
             if ready_eligible {
                 return AttemptOutcome::Ready;
             }
+            if timely_ready_then_lost(verdict, attempt_deadline)
+                && verdict.terminal_evidence().is_some()
+            {
+                return install_liveness_outcome(verdict);
+            }
             if let Some(evidence) = verdict.terminal_evidence() {
                 if evidence.at <= attempt_deadline {
                     return AttemptOutcome::Terminal(evidence.class);
@@ -1264,6 +1273,9 @@ impl MasqueAdapter {
                         if evidence.at <= attempt_deadline {
                             return AttemptOutcome::Terminal(evidence.class);
                         }
+                    }
+                    if timely_ready_then_lost(verdict, attempt_deadline) {
+                        return install_liveness_outcome(verdict);
                     }
                     return AttemptOutcome::TimedOut;
                 }
@@ -3380,6 +3392,32 @@ mod tests {
             install_liveness_outcome(&unspecified),
             AttemptOutcome::Terminal(ExitClass::Network)
         ));
+    }
+
+    /// A candidate that reached Ready inside its budget but then lost its
+    /// endpoint after that budget remains a post-Ready liveness failure, not
+    /// an establishment timeout. The persistent Ready edge is what lets the
+    /// owner recover that causality after missing the brief publication.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn timely_ready_then_postdeadline_death_uses_liveness_outcome() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let verdict = ExitVerdict::default();
+        let mut gen_rx = adapter.session_gen.subscribe();
+        let ready_at = StdInstant::now();
+        let deadline = ready_at + Duration::from_millis(10);
+        verdict.mark_ready_at(true, false, ready_at);
+        std::thread::sleep(Duration::from_millis(20));
+        verdict.record_io_error(std::io::Error::from_raw_os_error(libc::ECONNREFUSED));
+        verdict.mark(ExitClass::Network, true);
+
+        let outcome = adapter
+            .await_attempt(&verdict, &mut gen_rx, 0, deadline)
+            .await;
+        assert!(
+            matches!(outcome, AttemptOutcome::Terminal(ExitClass::Network)),
+            "timely Ready plus later death must re-enter terminal liveness adjudication"
+        );
     }
 
     /// A terminal write error is owner-visible evidence before any driver
