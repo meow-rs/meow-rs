@@ -84,7 +84,8 @@ async fn udp_session_ids_do_not_wrap_for_the_life_of_a_connection() {
             close: UdpCloseState::new(),
         },
     );
-    assert_eq!(first_rx.await.unwrap().unwrap().0, u32::MAX);
+    let (first_id, _packets, _close) = first_rx.await.unwrap().unwrap().into_parts();
+    assert_eq!(first_id, u32::MAX);
 
     let (second_tx, second_rx) = oneshot::channel();
     handle_cmd(
@@ -117,7 +118,7 @@ async fn closed_udp_scan_and_unregister_share_lifecycle_cleanup() {
             close: close.clone(),
         },
     );
-    let (session_id, _packets) = reply_rx.await.unwrap().unwrap();
+    let (session_id, _packets, _close) = reply_rx.await.unwrap().unwrap().into_parts();
     close.close();
 
     purge_closed_udp_sessions(&mut st, &mut conn);
@@ -142,6 +143,78 @@ async fn closed_udp_scan_and_unregister_share_lifecycle_cleanup() {
             .sessions
             .contains_key(&session_id),
         "explicit unregister after scan-first teardown must remain a no-op duplicate"
+    );
+}
+
+/// If the registering future is gone before the driver can publish its
+/// reply, the driver still owns the insertion it just made. Dropping that
+/// undelivered registration must close admission and reuse the same
+/// two-table cleanup entry as an explicit unregister.
+#[tokio::test]
+async fn udp_registration_send_failure_reclaims_both_tables() {
+    let (mut st, mut conn) = registration_test_state(72).await;
+    let close = UdpCloseState::new();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    drop(reply_rx);
+
+    handle_cmd(
+        &mut st,
+        &mut conn,
+        Cmd::RegisterUdp {
+            reply: reply_tx,
+            close: close.clone(),
+        },
+    );
+
+    assert!(
+        close.is_closed(),
+        "undelivered registration must close admission"
+    );
+    assert!(!st.udp_sessions.contains_key(&72));
+    assert!(
+        !st.udp_lifecycle
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(&72),
+        "send-failure cleanup must release the lifecycle entry"
+    );
+}
+
+/// A reply can be published successfully and still never be consumed when
+/// the awaiting preparation future is cancelled. The registration object
+/// inside that reply carries the close obligation; once it drops, the
+/// ordinary closed-session scan can reclaim both tables.
+#[tokio::test]
+async fn udp_registration_dropped_before_consume_is_scanned_closed() {
+    let (mut st, mut conn) = registration_test_state(73).await;
+    let close = UdpCloseState::new();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    handle_cmd(
+        &mut st,
+        &mut conn,
+        Cmd::RegisterUdp {
+            reply: reply_tx,
+            close: close.clone(),
+        },
+    );
+    drop(reply_rx);
+
+    assert!(
+        close.is_closed(),
+        "dropping an unconsumed registration must set the scan-visible close bit"
+    );
+    purge_closed_udp_sessions(&mut st, &mut conn);
+    assert!(!st.udp_sessions.contains_key(&73));
+    assert!(
+        !st.udp_lifecycle
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(&73),
+        "close scanning must release the lifecycle entry"
     );
 }
 

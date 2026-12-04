@@ -183,7 +183,9 @@ impl ReconnectableClient {
             })
             .await
             .map_err(|_| Error::Closed)?;
-        let (session_id, rx) = reply_rx.await.map_err(|_| Error::Closed)??;
+        let registration = reply_rx.await.map_err(|_| Error::Closed)??;
+        let (session_id, rx, registration_close) = registration.into_parts();
+        debug_assert!(UdpCloseState::same(&registration_close, &close));
         Ok(UdpSession::new(
             session_id,
             handle.cmd_tx.clone(),

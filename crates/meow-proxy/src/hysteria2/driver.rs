@@ -43,7 +43,7 @@ pub(crate) enum Cmd {
         permit: OwnedSemaphorePermit,
     },
     RegisterUdp {
-        reply: oneshot::Sender<Result<(u32, mpsc::Receiver<UdpMessage>)>>,
+        reply: oneshot::Sender<Result<UdpRegistration>>,
         close: UdpCloseState,
     },
     UnregisterUdp {
@@ -56,6 +56,39 @@ pub(crate) enum Cmd {
         close: UdpCloseState,
         writes: WritePermitBatch,
     },
+}
+
+/// The reply object owns admission until the receiver explicitly unpacks it;
+/// cancellation before that point therefore closes the inserted session and
+/// lets the driver's ordinary close scan reclaim both registries.
+pub(crate) struct UdpRegistration {
+    session_id: u32,
+    packets: Option<mpsc::Receiver<UdpMessage>>,
+    close: Option<UdpCloseState>,
+}
+
+impl UdpRegistration {
+    fn new(session_id: u32, packets: mpsc::Receiver<UdpMessage>, close: UdpCloseState) -> Self {
+        Self {
+            session_id,
+            packets: Some(packets),
+            close: Some(close),
+        }
+    }
+
+    pub(crate) fn into_parts(mut self) -> (u32, mpsc::Receiver<UdpMessage>, UdpCloseState) {
+        let packets = self.packets.take().expect("registration packets once");
+        let close = self.close.take().expect("registration close state once");
+        (self.session_id, packets, close)
+    }
+}
+
+impl Drop for UdpRegistration {
+    fn drop(&mut self) {
+        if let Some(close) = self.close.take() {
+            close.close();
+        }
+    }
 }
 
 /// Driver → `DuplexStream` read items.
@@ -820,9 +853,18 @@ fn handle_cmd(st: &mut State, conn: &mut quiche::Connection, cmd: Cmd) {
                 return;
             }
             let (tx, rx) = mpsc::channel(UDP_SESSION_QUEUE);
-            st.udp_sessions
-                .insert(session_id, UdpSessionEntry { tx, close });
-            let _ = reply.send(Ok((session_id, rx)));
+            st.udp_sessions.insert(
+                session_id,
+                UdpSessionEntry {
+                    tx,
+                    close: close.clone(),
+                },
+            );
+            if let Err(response) = reply.send(Ok(UdpRegistration::new(session_id, rx, close))) {
+                debug_assert!(response.is_ok());
+                drop(response);
+                cleanup_udp_session(st, conn, session_id);
+            }
         }
         Cmd::UnregisterUdp { session_id } => {
             cleanup_udp_session(st, conn, session_id);
