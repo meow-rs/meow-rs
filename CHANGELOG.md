@@ -75,6 +75,7 @@ the canonical, in-repo source a release is cut from.
 - SOCKS5 UDP replies from the address a fake-IP destination resolved to
   carry that fake IP as their source again, as in mihomo, so clients with a
   connected UDP socket accept them.
+- SOCKS5 UDP outbound resets cancel pending DNS, route selection and dials for already admitted destinations.
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to

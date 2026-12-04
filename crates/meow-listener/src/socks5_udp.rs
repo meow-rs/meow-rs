@@ -467,6 +467,7 @@ fn start_session(
         metadata,
         claimed,
         fake_ip,
+        inner.udp_flush_watch(),
         client,
         rx,
         Arc::clone(&last_activity_ms),
@@ -524,6 +525,7 @@ async fn run_session(
     mut metadata: Metadata,
     claimed: Option<SocketAddr>,
     fake_ip: Option<IpAddr>,
+    mut flush: meow_tunnel::udp::UdpFlushWatch,
     client: SocketAddr,
     mut rx: mpsc::Receiver<SmallVec<[u8; 1500]>>,
     last_activity_ms: Arc<AtomicU>,
@@ -538,11 +540,9 @@ async fn run_session(
         }
     }
     let _dead_guard = DeadOnExit(Arc::clone(&dead));
-    // Taken before the dial so a flush landing mid-dial still ends the
-    // session (issue #695): its socket may predate the new outbound binding.
-    let mut flush = inner.udp_flush_watch();
-
-    let outcome = async {
+    // This watch was taken at admission, so queued work is covered even
+    // when an outbound-interface change precedes the task's first poll.
+    let establish = async {
         if matches!(
             inner.pre_handle_metadata(&mut metadata),
             meow_tunnel::PreHandleVerdict::Drop
@@ -607,8 +607,12 @@ async fn run_session(
                 .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
         );
         Ok((conn, dst_addr))
-    }
-    .await;
+    };
+    let outcome = tokio::select! {
+        biased;
+        () = flush.flushed() => return,
+        outcome = establish => outcome,
+    };
 
     let (conn, dst_addr) = match outcome {
         Ok(v) => v,
@@ -619,6 +623,13 @@ async fn run_session(
             return;
         }
     };
+
+    // The dial may return concurrently with a flush. Do not publish a
+    // reader or start writing queued payload to that connection.
+    if flush.is_flushed() {
+        let _ = conn.close();
+        return;
+    }
 
     // Reply reader: server→client. Wraps each datagram in the SOCKS5 UDP
     // header and sends it back to the client's UDP source address. The
@@ -2536,6 +2547,61 @@ mod tests {
     #[tokio::test]
     async fn outbound_flush_ends_the_session_and_the_next_datagram_redials() {
         pending_write_ends_and_redials(Stop::Flush).await;
+    }
+
+    #[tokio::test]
+    async fn flush_cancels_socks_udp_during_dns_resolution() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let resolver = Arc::new(meow_dns::Resolver::new(
+                vec![dns.local_addr().unwrap()],
+                vec![],
+                meow_common::DnsMode::Normal,
+                meow_trie::DomainTrie::new(),
+                false,
+                true,
+            ));
+            let tunnel = Tunnel::new(resolver);
+            tunnel.set_mode(meow_common::TunnelMode::Direct);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut control = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (accepted, peer) = listener.accept().await.unwrap();
+            let worker = tunnel.clone();
+            let association = tokio::spawn(async move {
+                handle_udp_associate(&worker, accepted, peer, None, 0, &Metadata::default(), None)
+                    .await
+                    .unwrap();
+            });
+            let mut reply = [0; 10];
+            control.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+            let relay = SocketAddr::from((
+                [reply[4], reply[5], reply[6], reply[7]],
+                u16::from_be_bytes([reply[8], reply[9]]),
+            ));
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let name = b"pending.fixture.test";
+            let mut packet = vec![0, 0, 0, ATYP_DOMAIN, name.len() as u8];
+            packet.extend_from_slice(name);
+            packet.extend_from_slice(&[0x1f, 0x90, 7]);
+            client.send_to(&packet, relay).await.unwrap();
+            dns.recv_from(&mut [0; 512]).await.unwrap();
+
+            assert_eq!(tunnel.close_all_udp_sessions(), 1);
+            assert!(
+                eventually(Duration::from_millis(200), || tunnel
+                    .close_all_udp_sessions()
+                    == 0)
+                .await,
+                "the session retained its flush watch while DNS stayed blocked"
+            );
+            drop(control);
+            association.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
