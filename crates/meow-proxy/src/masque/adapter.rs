@@ -2363,7 +2363,7 @@ mod tests {
             std::future::pending::<Result<usize>>().await
         }
         async fn writes_quiesced(&self) {
-            std::future::pending().await
+            std::future::pending::<()>().await;
         }
     }
 
