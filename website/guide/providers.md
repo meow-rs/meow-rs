@@ -162,6 +162,15 @@ rule-providers:
 provider fails to load with a warning, and `RULE-SET` entries referencing it
 warn-and-skip; under `strict: true` it is a hard config error.
 
+::: warning Local payloads are strict-checked by default
+Entries inside a `type: inline` or `type: file` rule-provider payload are
+operator-authored configuration, so a malformed entry is a hard load-time error when
+`strict` is omitted — the same strict-by-default admission as `rules:` (spell
+`strict: false` for the lenient behavior). `type: http` provider payloads are acquired
+data and keep the broad warn-and-skip default instead. A `RULE-SET` entry referencing
+a provider the document does not define is always an admission error under omission.
+
+
 **Proxy providers** with a non-zero `interval` refresh on a background
 timer — `http` refetches the URL (updating the `path:` cache), `file`
 re-reads its file — and HTTP **rule providers** do the same; `inline`

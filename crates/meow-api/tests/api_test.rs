@@ -12093,6 +12093,41 @@ async fn put_configs_rule_admission_strict_default_and_force_gate() {
     );
 }
 
+/// Issue #1062 review (F1): the forced-admission fallback must replicate
+/// the real loader's download-proxy resolution — an http rule-provider
+/// whose `proxy:` names nothing the candidate builds registers empty in a
+/// lenient boot, so a `RULE-SET` reference to it is an unknown-provider
+/// admission failure at the next boot. Force must reject that document
+/// rather than commit it verbatim.
+#[tokio::test]
+async fn put_configs_force_rejects_ruleset_via_unresolvable_download_proxy() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+    let yaml = format!(
+        "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+         \x20 remote:\n\
+         \x20   type: http\n\
+         \x20   behavior: classical\n\
+         \x20   url: http://127.0.0.1/feed.txt\n\
+         \x20   proxy: no-such-proxy\n\
+         rules: ['RULE-SET,remote,DIRECT']\n"
+    );
+    let resp = put_config_yaml_response(&state, &yaml, true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not commit a RULE-SET whose provider can never build: {}",
+        body_string(resp).await
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected candidate must leave the committed document alone"
+    );
+}
+
 /// The strict PUT response is an operator/API diagnostic surface too: a
 /// SIP003 string-form private key must not be echoed through the plugin
 /// loader's path-oriented error (codex r2).

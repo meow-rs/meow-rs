@@ -3323,7 +3323,7 @@ async fn rebuild_from_raw_runtime_async(
     // The tunnel's dns-outbound indirection — `type: dns` leaves the
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meow_dns::DnsOutboundCell,
-    rule_strict_override: Option<bool>,
+    rule_admission_override: Option<meow_config::RuleAdmissionOverride>,
 ) -> Result<meow_config::RebuildResult, anyhow::Error> {
     // The error stays typed across the boundary: the PUT handler downcasts
     // the built-map `ntp.dialer-proxy` rejection — a verdict the forced
@@ -3343,7 +3343,7 @@ async fn rebuild_from_raw_runtime_async(
                 &provider_dialer_registry,
                 &selection,
                 &provider_dns_cell,
-                rule_strict_override,
+                rule_admission_override,
             )
         })
     })
@@ -5657,7 +5657,10 @@ async fn put_configs(
                     state.provider_dialer_registry.clone(),
                     state.tunnel.selection_backing(),
                     state.tunnel.dns_outbound_cell(),
-                    Some(meow_config::effective_rule_strict(raw_config.strict)),
+                    Some(meow_config::RuleAdmissionOverride {
+                        strict: meow_config::effective_rule_strict(raw_config.strict),
+                        strict_key_present: raw_config.strict.is_some(),
+                    }),
                 )
                 .await
                 {
@@ -5690,6 +5693,27 @@ async fn put_configs(
                                      is the candidate's ntp.dialer-proxy gate — a document \
                                      the build itself rejected there cannot be committed \
                                      verbatim: {e2}"
+                                ),
+                            );
+                        }
+                        // Same authoritative-verdict treatment for rule
+                        // admission (issue #1062 review): the retry parsed
+                        // the candidate's rules under the policy the document
+                        // will persist, so this failure re-occurs verbatim at
+                        // the next boot — it is not an unrelated defect force
+                        // may degrade, and the fallback must not launder it
+                        // into a commit. The pre-retry admission validation
+                        // already judges the same policy; this is the
+                        // defense-in-depth backstop for any divergence.
+                        if e2.chain().any(
+                            <dyn std::error::Error + 'static>::is::<
+                                meow_config::RuleAdmissionRejection,
+                            >,
+                        ) {
+                            return reload_rejected(
+                                StatusCode::BAD_REQUEST,
+                                &format!(
+                                    "config validation failed under force, and the failure                                      is the candidate's rule admission — a document the                                      build itself rejected there cannot be committed                                      verbatim: {e2}"
                                 ),
                             );
                         }

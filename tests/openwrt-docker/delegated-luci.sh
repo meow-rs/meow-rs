@@ -28,7 +28,7 @@ result=$(rpc write '{"path":"/etc/meow/config.yaml","data":"bad","mode":493}')
 curl --noproxy '*' -fsS --data-urlencode "sessionid=$sid" --data-urlencode 'path=/etc/meow/config.yaml' \
     http://127.0.0.1/cgi-bin/cgi-download > /tmp/meow-delegated-download
 cmp /tmp/meow-delegated-download /etc/meow/config.yaml
-printf 'rules: [MATCH,DIRECT]\n' > /tmp/meow-upload-source
+printf "rules: ['MATCH,DIRECT']\n" > /tmp/meow-upload-source
 curl --noproxy '*' -fsS -F "sessionid=$sid" -F filename=/tmp/meow-luci-check.yaml \
     -F filedata=@/tmp/meow-upload-source http://127.0.0.1/cgi-bin/cgi-upload > /tmp/meow-upload-result
 cmp /tmp/meow-upload-source /tmp/meow-luci-check.yaml

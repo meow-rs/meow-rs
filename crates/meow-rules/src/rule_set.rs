@@ -710,8 +710,13 @@ impl<'a> ClassicalRuleSetBuilder<'a> {
             const PH: &str = crate::parser::LOGIC_INNER_PLACEHOLDER;
             let rule: Box<dyn Rule> = match first_field {
                 "DOMAIN-REGEX" => Box::new(
-                    crate::domain_regex::DomainRegexRule::new(pattern, PH)
-                        .map_err(|error| format!("'{entry}': invalid regex: {error}"))?,
+                    crate::domain_regex::DomainRegexRule::new(pattern, PH).map_err(|error| {
+                        format!(
+                            "'{}': invalid regex: {}",
+                            crate::parser::input_excerpt(entry),
+                            crate::parser::bounded_reason(&error.to_string())
+                        )
+                    })?,
                 ),
                 "PROCESS-NAME-REGEX" => Box::new(
                     crate::process_pattern::ProcessPatternRule::new_regex(

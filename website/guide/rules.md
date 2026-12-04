@@ -23,6 +23,15 @@ rules:
   - MATCH,Proxy
 ```
 
+::: warning Rules are strict-checked by default
+A `rules:` line that fails to parse is a **hard load-time error** when the `strict`
+key is omitted — silently skipping a rule would silently misroute traffic, so the
+daemon refuses to start instead. Spell `strict: false` explicitly for the historical
+warn-and-skip behavior, and validate hand-edited configs with `meow -f config.yaml -t`
+before restarting. Rules contributed by `subscriptions:` keep their feed leniency under
+an omitted `strict` key — only lines you authored yourself (in the file or through the
+API) are strict-checked.
+
 ::: tip `no-resolve`
 For IP-based rules, `no-resolve` skips DNS resolution of a hostname destination during
 matching. Put `no-resolve` IP rules **before** any rule that would force a DNS lookup, so

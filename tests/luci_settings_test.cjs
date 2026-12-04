@@ -54,7 +54,7 @@ test('port and mode changes update one listener and retain custom listeners', ()
 
 test('DNS hijack off preserves existing DNS and missing DNS is provisioned only when needed', () => {
   assert.deepEqual(parse(transform(input, { ...defaults, dns_hijack: '0' })).dns, parse(input).dns);
-  assert.equal(parse(transform('rules: [MATCH,DIRECT]\n', defaults)).dns.enable, true);
+  assert.equal(parse(transform("rules: ['MATCH,DIRECT']\n", defaults)).dns.enable, true);
   assert.equal(parse(transform('rules: []\n', { ...defaults, enabled: '0' })).dns, undefined);
 });
 
