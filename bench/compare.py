@@ -55,6 +55,21 @@ MIN_SIDECAR_PRIOR_VALUES = 3
 ANCHOR_REQUIRED_SOURCE_RUNS = 5
 ARTIFACT_DIR_RE = re.compile(r"^bench-daily-(\d+)-(\d+)$")
 
+# Server-inbound protocol-matrix legs, in matrix order: (results.json
+# rust key, row-label prefix). One shared table drives both the rolling
+# result-leg iteration in compare() and the anchor metric IDs in
+# result_anchor_metrics(). The flattened keys carry only latency and the
+# labeled throughput sample, so unmeasured METRICS paths yield no rows.
+# Only the Rust keys roll — the go_server_* measurements exist for the
+# same-day Markdown comparison, like the direct/proxied Go legs.
+SERVER_INBOUND_LEGS = [
+    ("rust_server_anytls", "server-inbound anytls: "),
+    ("rust_server_vless_vision_tls", "server-inbound vless_vision_tls: "),
+    ("rust_server_vless_vision_reality", "server-inbound vless_vision_reality: "),
+    ("rust_server_ss_over_anytls", "server-inbound ss_over_anytls: "),
+    ("rust_server_ss_over_vless_vision_reality", "server-inbound ss_over_vless_vision_reality: "),
+]
+
 
 @dataclass(frozen=True)
 class PerfMetric:
@@ -156,6 +171,36 @@ def result_anchor_metrics():
                     f"{leg}.{path}",
                     f"{prefix}{label}",
                     units[path],
+                    higher_is_better,
+                    ANCHOR_DEFAULT_THRESHOLD,
+                    leg=leg,
+                )
+            )
+        metrics.append(
+            PerfMetric(
+                f"results.{leg}.throughput.64mb_x1.gbps",
+                "results.json",
+                f"{leg}.throughput[label={THROUGHPUT_LABEL}].gbps",
+                f"{prefix}throughput {THROUGHPUT_LABEL} (Gbps)",
+                "Gbps",
+                True,
+                ANCHOR_DEFAULT_THRESHOLD,
+                leg=leg,
+                throughput_label=THROUGHPUT_LABEL,
+            )
+        )
+    for leg, prefix in SERVER_INBOUND_LEGS:
+        for path, label, higher_is_better, unit in (
+            ("latency.p50_us", "latency p50 (µs)", False, "µs"),
+            ("latency.p99_us", "latency p99 (µs)", False, "µs"),
+        ):
+            metrics.append(
+                PerfMetric(
+                    f"results.{leg}.{path}",
+                    "results.json",
+                    f"{leg}.{path}",
+                    f"{prefix}{label}",
+                    unit,
                     higher_is_better,
                     ANCHOR_DEFAULT_THRESHOLD,
                     leg=leg,
@@ -773,8 +818,10 @@ def compare(baseline_path, current_path, threshold, anchor_path=None):
     regressions = []
     rows = []
 
-    # Direct leg + (when measured) the proxied-outbound leg (#558).
-    for key, prefix in (("rust", ""), ("rust_proxied", "proxied: ")):
+    # Direct leg + (when measured) the proxied-outbound leg (#558), then
+    # the five server-inbound matrix legs in matrix order. Prior runs
+    # without a key are ignored for that key inside load_baseline_rust.
+    for key, prefix in (("rust", ""), ("rust_proxied", "proxied: "), *SERVER_INBOUND_LEGS):
         base_obj = load_baseline_rust(baseline_path, current_path, key=key)
         curr_obj = current.get(key) or {}
         before = len(rows)

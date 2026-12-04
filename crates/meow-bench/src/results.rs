@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::bench_connrate::ConnRateResult;
 use crate::bench_dns::DnsResult;
 use crate::bench_latency::LatencyResult;
@@ -43,6 +45,16 @@ pub struct BenchMeta {
     pub duration_secs: u64,
 }
 
+/// One server-inbound pair measurement: exactly one `64 MB x 1` bulk
+/// sample and the 200-iteration latency series. Serialized under the
+/// flattened `rust_server_*`/`go_server_*` keys with the existing field
+/// names — no synthetic RSS, conn-rate, binary-size or DNS fields.
+#[derive(Debug, serde::Serialize)]
+pub struct ServerInboundResult {
+    pub throughput: [ThroughputResult; 1],
+    pub latency: LatencyResult,
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct ComparisonReport {
     pub meta: BenchMeta,
@@ -55,6 +67,13 @@ pub struct ComparisonReport {
     /// mihomo through the same proxied chain — the YAML shape is shared,
     /// so `config-bench-vless.yaml` runs on both binaries.
     pub go_proxied: Option<BenchmarkResults>,
+    /// Server-inbound matrix legs, flattened to top-level
+    /// `rust_server_<slug>`/`go_server_<slug>` keys. Empty unless the
+    /// matrix was requested (`--server-inbound`/`--only server-inbound`),
+    /// in which case exactly the ten table keys are present — a partial
+    /// matrix fails the run before any report is written.
+    #[serde(flatten)]
+    pub server_inbound: BTreeMap<String, ServerInboundResult>,
 }
 
 fn fmt_dns_rows(rust: Option<&DnsResult>, go: Option<&DnsResult>) -> String {
@@ -253,5 +272,157 @@ pub fn render_markdown(report: &ComparisonReport) -> String {
             "### Proxied (SOCKS5 → VLESS adapter → sing-box → echo)",
         ));
     }
+    out.push_str(&crate::bench_server_inbound::render_server_inbound_table(
+        &report.server_inbound,
+    ));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench_latency::LatencyResult;
+    use crate::bench_throughput::ThroughputResult;
+
+    fn meta() -> BenchMeta {
+        BenchMeta {
+            meow_version: "0.30.0".to_string(),
+            tested_version: None,
+            git_sha: None,
+            rustc: None,
+            mihomo_version: None,
+            platform: "linux-x86_64".to_string(),
+            duration_secs: 30,
+        }
+    }
+
+    fn sample_result() -> ServerInboundResult {
+        ServerInboundResult {
+            throughput: [ThroughputResult {
+                label: "64 MB x 1".to_string(),
+                total_bytes: 134217728,
+                elapsed_secs: 0.5,
+                gbps: 2.5,
+            }],
+            latency: LatencyResult {
+                iterations: 200,
+                p50_us: 100.0,
+                p95_us: 150.0,
+                p99_us: 200.0,
+                min_us: 90.0,
+                max_us: 300.0,
+            },
+        }
+    }
+
+    fn empty_report() -> ComparisonReport {
+        ComparisonReport {
+            meta: meta(),
+            rust: None,
+            rust_proxied: None,
+            go: None,
+            go_proxied: None,
+            server_inbound: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn server_inbound_keys_are_absent_when_not_requested() {
+        let json = serde_json::to_value(empty_report()).expect("report serializes");
+        let obj = json.as_object().expect("report is an object");
+        for key in obj.keys() {
+            assert!(
+                !key.contains("server_"),
+                "unexpected server-inbound key {key} in an unrequested report"
+            );
+        }
+        // The direct/proxied legs stay present-but-null.
+        for key in ["rust", "rust_proxied", "go", "go_proxied"] {
+            assert_eq!(json.get(key), Some(&serde_json::Value::Null));
+        }
+    }
+
+    #[test]
+    fn server_inbound_keys_serialize_in_the_documented_shape() {
+        let mut report = empty_report();
+        report
+            .server_inbound
+            .insert("rust_server_anytls".to_string(), sample_result());
+        let json = serde_json::to_value(report).expect("report serializes");
+
+        // Flattened: the key sits at the top level of the report object.
+        let leg = json
+            .get("rust_server_anytls")
+            .expect("flattened rust_server_anytls key");
+        let tp = leg
+            .get("throughput")
+            .and_then(serde_json::Value::as_array)
+            .expect("throughput array");
+        assert_eq!(tp.len(), 1, "exactly one bulk sample");
+        assert_eq!(tp[0].get("label"), Some(&serde_json::json!("64 MB x 1")));
+        assert_eq!(
+            tp[0].get("total_bytes"),
+            Some(&serde_json::json!(134217728))
+        );
+        assert!(tp[0].get("elapsed_secs").is_some());
+        assert!(tp[0].get("gbps").is_some());
+
+        let latency = leg.get("latency").expect("latency object");
+        for field in [
+            "iterations",
+            "p50_us",
+            "p95_us",
+            "p99_us",
+            "min_us",
+            "max_us",
+        ] {
+            assert!(latency.get(field).is_some(), "latency missing {field}");
+        }
+        assert_eq!(latency.get("iterations"), Some(&serde_json::json!(200)));
+
+        // No synthetic fields on the leg.
+        for absent in ["rss_idle_bytes", "conn_rate", "binary_size_bytes", "dns"] {
+            assert!(leg.get(absent).is_none(), "leg must not carry {absent}");
+        }
+    }
+
+    #[test]
+    fn markdown_has_three_rows_per_slug_in_matrix_order() {
+        let mut report = empty_report();
+        for slug in [
+            "anytls",
+            "vless_vision_tls",
+            "vless_vision_reality",
+            "ss_over_anytls",
+            "ss_over_vless_vision_reality",
+        ] {
+            report
+                .server_inbound
+                .insert(format!("rust_server_{slug}"), sample_result());
+            report
+                .server_inbound
+                .insert(format!("go_server_{slug}"), sample_result());
+        }
+        let md = render_markdown(&report);
+        let mut last_pos = 0;
+        for slug in [
+            "anytls",
+            "vless_vision_tls",
+            "vless_vision_reality",
+            "ss_over_anytls",
+            "ss_over_vless_vision_reality",
+        ] {
+            for row in ["throughput (64 MB x 1)", "latency p50", "latency p99"] {
+                let needle = format!("| {slug} {row} |");
+                let pos = md
+                    .find(&needle)
+                    .unwrap_or_else(|| panic!("missing row {needle}"));
+                assert!(
+                    pos > last_pos || last_pos == 0,
+                    "matrix order broken at {needle}"
+                );
+                last_pos = pos;
+            }
+        }
+    }
 }

@@ -6,16 +6,19 @@ mod bench_latency;
 mod bench_memleak;
 mod bench_memory;
 mod bench_reload;
+mod bench_server_inbound;
 mod bench_throughput;
 mod echo_server;
 mod results;
 mod socks5_client;
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use clap::Parser;
 
 use results::{BenchmarkResults, ComparisonReport};
@@ -68,9 +71,17 @@ struct Args {
     concurrency: usize,
 
     /// Run only a specific benchmark (throughput, latency, connrate, dns,
-    /// memleak, reload, idle, steady, proxied)
+    /// memleak, reload, idle, steady, proxied, server-inbound)
     #[arg(long)]
     only: Option<String>,
+
+    /// Include the server-inbound protocol matrix (AnyTLS / VLESS Vision
+    /// TLS / VLESS Vision REALITY / SS-over-AnyTLS / SS-over-VLESS-REALITY)
+    /// after the direct and proxied legs. Requires --go-binary and the
+    /// standard --binary-arg=-f; every pair is a same-implementation
+    /// loopback measurement with no external network use.
+    #[arg(long)]
+    server_inbound: bool,
 
     /// Config that routes through a real outbound adapter (e.g. VLESS →
     /// sing-box); requires --singbox-binary. Adds the `proxied` workload:
@@ -192,20 +203,64 @@ fn collect_meta(args: &Args) -> results::BenchMeta {
     }
 }
 
+/// Upper bound of one connect attempt inside `wait_for_port*`. The
+/// attempt is additionally capped at the caller's absolute deadline.
+const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Interval between readiness attempts, likewise capped at the deadline.
+const PORT_PROBE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Returns the earlier of `now + cap` and `deadline`, or `None` when the
+/// deadline has already been reached. Centralizing the zero-remaining
+/// case keeps a probe or sleep from being scheduled exactly at expiry.
+fn capped_instant(
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    cap: Duration,
+) -> Option<tokio::time::Instant> {
+    let remaining = deadline.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(now + remaining.min(cap))
+}
+
+/// Run `future` with both its own cap and an absolute deadline. `None`
+/// means either bound expired; an output produced after the absolute
+/// deadline is rejected even if the inner future technically completed.
+async fn timeout_before_deadline<T>(
+    future: impl std::future::Future<Output = T>,
+    deadline: tokio::time::Instant,
+    cap: Duration,
+) -> Option<T> {
+    let now = tokio::time::Instant::now();
+    let attempt_deadline = capped_instant(now, deadline, cap)?;
+    let output = tokio::time::timeout_at(attempt_deadline, future)
+        .await
+        .ok()?;
+    (tokio::time::Instant::now() < deadline).then_some(output)
+}
+
 /// One connect attempt inside `wait_for_port*` — bounded so a filtered
-/// or black-holed address cannot overshoot the outer deadline.
-async fn probe_tcp(addr: SocketAddr) -> bool {
-    tokio::time::timeout(
-        Duration::from_millis(500),
-        tokio::net::TcpStream::connect(addr),
+/// or black-holed address cannot overshoot the outer deadline. A connect
+/// that completes after `deadline` is treated as a failed probe even if
+/// the TCP handshake itself succeeded.
+async fn probe_tcp_before(addr: SocketAddr, deadline: tokio::time::Instant) -> bool {
+    matches!(
+        timeout_before_deadline(
+            tokio::net::TcpStream::connect(addr),
+            deadline,
+            PORT_PROBE_TIMEOUT,
+        )
+        .await,
+        Some(Ok(_))
     )
-    .await
-    .is_ok_and(|r| r.is_ok())
 }
 
 /// Port-readiness wait that also fails fast when the child already
 /// exited — otherwise a config-rejected spawn reports "timeout waiting"
 /// after the full deadline instead of "exited early" on the first poll.
+/// Both probe attempts and inter-probe sleeps are capped at the absolute
+/// deadline, so readiness is never accepted after it.
 async fn wait_for_port_guarded(
     addr: SocketAddr,
     timeout: Duration,
@@ -214,14 +269,18 @@ async fn wait_for_port_guarded(
 ) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        child.ensure_alive(what)?;
-        if probe_tcp(addr).await {
-            return Ok(());
-        }
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!("timeout waiting for {addr} to become reachable");
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        child.ensure_alive(what)?;
+        if probe_tcp_before(addr, deadline).await {
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        let Some(sleep_until) = capped_instant(now, deadline, PORT_PROBE_INTERVAL) else {
+            anyhow::bail!("timeout waiting for {addr} to become reachable");
+        };
+        tokio::time::sleep_until(sleep_until).await;
     }
 }
 
@@ -375,24 +434,39 @@ async fn wait_for_udp_port_guarded(
 #[cfg_attr(not(unix), allow(dead_code))]
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Stops a benchmark child process.  On Unix the child is asked to
-/// exit gracefully with SIGTERM and given a bounded grace period to
-/// finish before being killed; on Windows it is terminated directly
-/// (a no-op once the process already exited).
+/// Stops a benchmark child process. On Unix the child is asked to exit
+/// gracefully with SIGTERM and given a bounded grace period to finish
+/// before being killed; on Windows it is terminated directly (a no-op
+/// once the process already exited). Every wait is a cancellable poll:
+/// SIGTERM is a direct non-blocking syscall rather than a PATH `kill`
+/// helper that could wedge a blocking thread, while child reaping uses
+/// `try_wait` rather than `Child::wait`, so a wedged child can never
+/// occupy an async worker inside this future.
 async fn shutdown_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         // An already-exited child reports pid 0 and must not be
-        // signalled; `try_wait` also reaps it so the later `wait` is a
-        // no-op.
+        // signalled; `try_wait` also reaps it so the later polling loop
+        // is a no-op.
         if let Ok(Some(_)) = child.try_wait() {
             return;
         }
         let pid = child.id();
         if pid != 0 {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
+            // Re-check immediately before signaling: the spawn/wait window
+            // the PATH helper used to add is gone, so an already-reaped
+            // child is never signaled. There is no helper process to spawn
+            // or wait on.
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            // SAFETY: the libc wrapper has no memory-safety preconditions.
+            // An error (for example ESRCH after a concurrent reap) is
+            // intentionally ignored because the polling loop below is
+            // authoritative.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
         }
         let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
         loop {
@@ -408,7 +482,17 @@ async fn shutdown_child(child: &mut std::process::Child) {
         }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    // `kill` is non-blocking but `Child::wait` is not. Poll the reap as
+    // well: if the OS cannot make the child exit, this future stays
+    // cancellable instead of pinning an async worker inside `wait`.
+    loop {
+        match child.try_wait() {
+            Ok(None) => {}
+            // Some reaps the child; Err means it is not waitable at all.
+            Ok(Some(_)) | Err(_) => return,
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Reaps a spawned proxy on drop — benchmark error paths must not leak
@@ -450,7 +534,9 @@ impl ChildGuard {
     }
 
     /// Success-path shutdown: gracefully stop the child, then disarm
-    /// the guard so `Drop` is a no-op.
+    /// the guard so `Drop` is a no-op. The guard retains ownership while
+    /// the cancellable wait is in flight; if the caller drops this future,
+    /// `Drop` still applies the kill/reap fallback.
     async fn shutdown(mut self) {
         if let Some(child) = self.0.as_mut() {
             shutdown_child(child).await;
@@ -688,6 +774,7 @@ async fn main() -> anyhow::Result<()> {
         "idle",
         "steady",
         "proxied",
+        "server-inbound",
     ];
     if let Some(o) = only {
         anyhow::ensure!(
@@ -698,6 +785,24 @@ async fn main() -> anyhow::Result<()> {
         anyhow::ensure!(
             o != "proxied" || args.proxy_config.is_some(),
             "--only proxied requires --proxy-config (and --singbox-binary)"
+        );
+        anyhow::ensure!(
+            !args.server_inbound || o == "server-inbound",
+            "--server-inbound cannot be combined with --only {o}"
+        );
+    }
+    let matrix_only = only == Some("server-inbound");
+    if args.server_inbound || matrix_only {
+        anyhow::ensure!(
+            args.go_binary.is_some(),
+            "the server-inbound matrix requires --go-binary: every row is a \
+             meow→meow vs mihomo→mihomo same-implementation pair"
+        );
+        anyhow::ensure!(
+            args.binary_arg == "-f",
+            "the server-inbound matrix requires the standard --binary-arg=-f \
+             (got {:?}) — both binaries take `-d <home> -f <config>`",
+            args.binary_arg
         );
     }
 
@@ -730,6 +835,25 @@ async fn main() -> anyhow::Result<()> {
         Some("reload") => return run_reload_test(&args).await,
         Some("idle") | Some("steady") => return run_footprint_test(&args).await,
         _ => {}
+    }
+
+    // `--only server-inbound` runs the matrix alone: no sing-box, no DNS,
+    // no direct/proxied legs and no 60 s ephemeral-port cooldown — the
+    // direct/proxied report fields stay null. Any pair failure propagates
+    // here and exits nonzero before a report is written.
+    if matrix_only {
+        let go_binary = args.go_binary.as_deref().expect("validated above");
+        let server_inbound =
+            bench_server_inbound::run_suite(&args.rust_binary, go_binary, &args.binary_arg).await?;
+        let report = ComparisonReport {
+            meta: collect_meta(&args),
+            rust: None,
+            rust_proxied: None,
+            go: None,
+            go_proxied: None,
+            server_inbound,
+        };
+        return write_report(&args, &report);
     }
 
     let mut singbox = if want_proxied {
@@ -818,27 +942,124 @@ async fn main() -> anyhow::Result<()> {
         guard.shutdown().await;
     }
 
+    // The server-inbound matrix runs after the direct/proxied children
+    // and sing-box are down, so its port space and TIME_WAIT pressure
+    // never overlap the W1–W3 legs. A pair failure propagates: nonzero
+    // exit, no partial results.json, pre-existing output untouched.
+    let server_inbound = if args.server_inbound {
+        let go_binary = args.go_binary.as_deref().expect("validated above");
+        bench_server_inbound::run_suite(&args.rust_binary, go_binary, &args.binary_arg).await?
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
     let report = ComparisonReport {
         meta: collect_meta(&args),
         rust: rust_results,
         rust_proxied,
         go: go_results,
         go_proxied,
+        server_inbound,
     };
 
-    // Output JSON
-    let json = serde_json::to_string_pretty(&report)?;
+    write_report(&args, &report)
+}
+
+/// Write an output artifact without exposing a truncated destination:
+/// stage in a uniquely named file in the destination directory (therefore
+/// the same filesystem), flush it to storage, then publish the complete
+/// file over a regular-file destination. Non-regular destinations use a
+/// direct write-through instead. `tempfile`'s persist operation uses rename
+/// on Unix and `MoveFileExW` with replace-existing semantics on Windows;
+/// unlike `std::fs::rename` on Windows, an existing report is replaced.
+/// The temporary file deletes itself if any step before publish fails.
+fn write_output_atomic(output_path: &Path, contents: &str) -> anyhow::Result<()> {
+    let existing_permissions = match std::fs::symlink_metadata(output_path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                // Rename publishes a new directory entry: for a symlink or
+                // special file it would replace the node itself instead of
+                // writing through it as the legacy direct write did.
+                return std::fs::write(output_path, contents).with_context(|| {
+                    format!(
+                        "write output through non-regular destination {}",
+                        output_path.display()
+                    )
+                });
+            }
+            Some(metadata.permissions())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspect output destination {}", output_path.display()));
+        }
+    };
+
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".meow-bench-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Match `std::fs::write` for a new file (0666 subject to umask),
+        // and preserve the mode when replacing an existing artifact.
+        let permissions = existing_permissions
+            .clone()
+            .unwrap_or_else(|| std::fs::Permissions::from_mode(0o666));
+        builder.permissions(permissions);
+    }
+    let mut staged = builder
+        .tempfile_in(parent)
+        .with_context(|| format!("create temporary output in {}", parent.display()))?;
+    if let Some(permissions) = &existing_permissions {
+        // On Unix, `tempfile` passes the requested mode to open(2), where
+        // umask can still strip bits; chmod-after-create is not umask-mediated.
+        // Rust std exposes no POSIX ACL API, so artifact permission
+        // preservation covers mode bits only.
+        std::fs::set_permissions(staged.path(), permissions.clone()).with_context(|| {
+            format!(
+                "preserve output permissions in temporary output in {}",
+                parent.display()
+            )
+        })?;
+    }
+    staged
+        .write_all(contents.as_bytes())
+        .with_context(|| format!("write temporary output in {}", parent.display()))?;
+    staged
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("sync temporary output in {}", parent.display()))?;
+    staged.persist(output_path).map_err(|err| {
+        anyhow::anyhow!(
+            "publish output atomically at {}: {}",
+            output_path.display(),
+            err.error
+        )
+    })?;
+    Ok(())
+}
+
+/// Serialize the report to `--output` (or stdout) and print the markdown
+/// comparison when requested. Runs only after every benchmark completed —
+/// a failure anywhere upstream exits before this point, so a partial
+/// report is never written over a pre-existing output file.
+fn write_report(args: &Args, report: &ComparisonReport) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(report)?;
     if let Some(output_path) = &args.output {
-        std::fs::write(output_path, &json)?;
+        write_output_atomic(output_path, &json)?;
         eprintln!("results written to {}", output_path.display());
     } else {
         println!("{json}");
     }
 
-    // Output markdown
     if args.markdown {
         eprintln!("\n--- Markdown ---\n");
-        let md = results::render_markdown(&report);
+        let md = results::render_markdown(report);
         println!("{md}");
     }
 
@@ -911,7 +1132,7 @@ async fn run_memleak_test(args: &Args) -> anyhow::Result<()> {
 
     let json = serde_json::to_string_pretty(&result)?;
     if let Some(output_path) = &args.output {
-        std::fs::write(output_path, &json)?;
+        write_output_atomic(output_path, &json)?;
         eprintln!("[memleak] results written to {}", output_path.display());
     } else {
         println!("{json}");
@@ -969,7 +1190,7 @@ async fn run_footprint_test(args: &Args) -> anyhow::Result<()> {
     echo_handle.abort();
 
     if let Some(output_path) = &args.output {
-        std::fs::write(output_path, &result)?;
+        write_output_atomic(output_path, &result)?;
         eprintln!("results written to {}", output_path.display());
     } else {
         println!("{result}");
@@ -1116,7 +1337,7 @@ async fn run_reload_test(args: &Args) -> anyhow::Result<()> {
 
     let json = serde_json::to_string_pretty(&result)?;
     if let Some(output_path) = &args.output {
-        std::fs::write(output_path, &json)?;
+        write_output_atomic(output_path, &json)?;
         eprintln!("results written to {}", output_path.display());
     } else {
         println!("{json}");
@@ -1138,6 +1359,193 @@ async fn run_reload_test(args: &Args) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::bench_reload::ReloadResult;
+
+    #[test]
+    fn atomic_output_write_replaces_existing_report_without_staging_leftovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("report.json");
+        std::fs::write(&output, "old report").expect("seed output");
+
+        super::write_output_atomic(&output, "new report").expect("atomic output write");
+
+        assert_eq!(
+            std::fs::read_to_string(&output).expect("read output"),
+            "new report"
+        );
+        let entries = std::fs::read_dir(dir.path())
+            .expect("read tempdir")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![std::ffi::OsString::from("report.json")]);
+    }
+
+    #[test]
+    fn atomic_output_publish_failure_preserves_destination_and_removes_staging_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let occupied = dir.path().join("occupied");
+        std::fs::create_dir(&occupied).expect("occupied destination");
+
+        let result = super::write_output_atomic(&occupied, "new report");
+
+        assert!(result.is_err(), "publishing over a directory must fail");
+        assert!(
+            occupied.is_dir(),
+            "failed publish must not remove destination"
+        );
+        let entries = std::fs::read_dir(dir.path())
+            .expect("read tempdir")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![std::ffi::OsString::from("occupied")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_output_write_preserves_existing_file_mode_under_restrictive_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const CHILD_ENV: &str = "MEOW_BENCH_ATOMIC_OUTPUT_UMASK_077";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current test executable");
+            let child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(concat!(
+                    "umask 077; exec \"$1\" --exact ",
+                    "tests::atomic_output_write_preserves_existing_file_mode_under_restrictive_umask"
+                ))
+                .arg("meow-bench-test")
+                .arg(exe)
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn umask-scoped test child");
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "umask-scoped permission test failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("report.json");
+        std::fs::write(&output, "old report").expect("seed output");
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644))
+            .expect("seed output mode");
+
+        super::write_output_atomic(&output, "new report").expect("atomic output write");
+
+        let mode = std::fs::metadata(&output)
+            .expect("read output metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_output_write_through_symlink_preserves_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, "old report").expect("seed target");
+        let output = dir.path().join("report.json");
+        std::os::unix::fs::symlink(&target, &output).expect("create output symlink");
+
+        super::write_output_atomic(&output, "new report").expect("atomic output write");
+
+        assert!(
+            std::fs::symlink_metadata(&output)
+                .expect("read output symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "writer must not replace the symlink itself"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read symlink target"),
+            "new report"
+        );
+    }
+
+    #[test]
+    fn readiness_caps_never_cross_their_deadline() {
+        let now = tokio::time::Instant::now();
+        let deadline = now + std::time::Duration::from_millis(100);
+        assert_eq!(
+            super::capped_instant(now, deadline, std::time::Duration::from_millis(500)),
+            Some(deadline)
+        );
+        assert_eq!(
+            super::capped_instant(now, deadline, std::time::Duration::from_millis(40)),
+            Some(now + std::time::Duration::from_millis(40))
+        );
+        assert_eq!(
+            super::capped_instant(deadline, deadline, std::time::Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(
+            super::capped_instant(
+                deadline + std::time::Duration::from_millis(1),
+                deadline,
+                std::time::Duration::from_millis(1),
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_probe_wait_stops_at_the_absolute_deadline() {
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(75);
+        let probe = tokio::spawn(super::timeout_before_deadline(
+            rx,
+            deadline,
+            std::time::Duration::from_secs(5),
+        ));
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), probe)
+            .await
+            .expect("deadline-capped probe must not wait for its 5s cap")
+            .expect("probe task joins");
+        assert!(outcome.is_none());
+    }
+
+    #[tokio::test]
+    async fn readiness_probe_accepts_completion_before_the_deadline() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let outcome = super::timeout_before_deadline(
+            async { 7 },
+            deadline,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(outcome, Some(7));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_child_terms_and_reaps_a_live_child_promptly() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep child");
+        let started = std::time::Instant::now();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::shutdown_child(&mut child),
+        )
+        .await
+        .expect("SIGTERM shutdown must not consume the 5s grace budget");
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "child did not terminate promptly"
+        );
+    }
 
     fn clean_reload_result() -> ReloadResult {
         ReloadResult {

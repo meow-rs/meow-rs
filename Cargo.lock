@@ -2582,13 +2582,18 @@ name = "meow-bench"
 version = "0.30.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "hickory-proto",
  "libc",
+ "rcgen 0.13.2",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "x25519-dalek",
 ]
 
 [[package]]

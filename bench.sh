@@ -120,6 +120,7 @@ mkdir -p target/bench
     --dns-config config-bench-dns.yaml \
     --dns-port 15353 \
     --duration "$DURATION" \
+    --server-inbound \
     --output target/bench/results.json \
     ${PROXIED_ARGS[@]+"${PROXIED_ARGS[@]}"} \
     --markdown

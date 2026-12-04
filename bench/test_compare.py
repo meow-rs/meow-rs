@@ -3,6 +3,7 @@
 
 import json
 import math
+import re
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,43 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj), encoding="utf-8")
 
 
+SERVER_INBOUND_SLUGS = [
+    "anytls",
+    "vless_vision_tls",
+    "vless_vision_reality",
+    "ss_over_anytls",
+    "ss_over_vless_vision_reality",
+]
+
+INBOUND_NEUTRAL = {"p50": 100.0, "p99": 200.0, "gbps": 10.0}
+
+
+def server_inbound_doc(p50=INBOUND_NEUTRAL["p50"], p99=INBOUND_NEUTRAL["p99"], gbps=INBOUND_NEUTRAL["gbps"]):
+    """The ten flattened server-inbound matrix keys in measured shape."""
+    doc = {}
+    for slug in SERVER_INBOUND_SLUGS:
+        for side in ("rust", "go"):
+            doc[f"{side}_server_{slug}"] = {
+                "throughput": [
+                    {
+                        "label": "64 MB x 1",
+                        "total_bytes": 134217728,
+                        "elapsed_secs": 1.0,
+                        "gbps": gbps,
+                    }
+                ],
+                "latency": {
+                    "iterations": 200,
+                    "p50_us": p50,
+                    "p95_us": 150.0,
+                    "p99_us": p99,
+                    "min_us": 90.0,
+                    "max_us": 300.0,
+                },
+            }
+    return doc
+
+
 def results_doc(
     conn_rate=NEUTRAL["conn_rate"],
     p50=NEUTRAL["p50"],
@@ -51,6 +89,7 @@ def results_doc(
     rss_load=NEUTRAL["rss_load"],
     gbps=NEUTRAL["gbps"],
     duration=30,
+    inbound=None,
 ):
     def leg(target):
         return {
@@ -62,11 +101,14 @@ def results_doc(
             "conn_rate": {"connections_per_sec": conn_rate},
         }
 
-    return {
+    doc = {
         "meta": {"platform": "linux-x86_64", "duration_secs": duration},
         "rust": leg("rust"),
         "rust_proxied": leg("rust-proxied"),
     }
+    if inbound is not None:
+        doc.update(inbound)
+    return doc
 
 
 def write_run(
@@ -130,7 +172,7 @@ def metric_entry(metric_id, label, source, path, direction, unit, median):
     }
 
 
-def anchor_doc(overrides=None, duration=30, metric_definitions="meow-bench-v1"):
+def anchor_doc(overrides=None, duration=30, metric_definitions="meow-bench-v1", include_inbound=False):
     overrides = overrides or {}
     specs = []
     for leg, prefix in (("rust", ""), ("rust_proxied", "proxied: ")):
@@ -192,6 +234,41 @@ def anchor_doc(overrides=None, duration=30, metric_definitions="meow-bench-v1"):
                 ),
             ]
         )
+    if include_inbound:
+        for slug in SERVER_INBOUND_SLUGS:
+            key = f"rust_server_{slug}"
+            prefix = f"server-inbound {slug}: "
+            specs.extend(
+                [
+                    (
+                        f"results.{key}.latency.p50_us",
+                        f"{prefix}latency p50 (µs)",
+                        "results.json",
+                        f"{key}.latency.p50_us",
+                        "lower_is_better",
+                        "µs",
+                        INBOUND_NEUTRAL["p50"],
+                    ),
+                    (
+                        f"results.{key}.latency.p99_us",
+                        f"{prefix}latency p99 (µs)",
+                        "results.json",
+                        f"{key}.latency.p99_us",
+                        "lower_is_better",
+                        "µs",
+                        INBOUND_NEUTRAL["p99"],
+                    ),
+                    (
+                        f"results.{key}.throughput.64mb_x1.gbps",
+                        f"{prefix}throughput 64 MB x 1 (Gbps)",
+                        "results.json",
+                        f"{key}.throughput[label=64 MB x 1].gbps",
+                        "higher_is_better",
+                        "Gbps",
+                        INBOUND_NEUTRAL["gbps"],
+                    ),
+                ]
+            )
     specs.extend(
         [
             (
@@ -963,6 +1040,170 @@ class CompareTest(unittest.TestCase):
 
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("PASS: no regressions", proc.stdout)
+
+    def test_inbound_rolling_median_ignores_runs_without_the_key(self):
+        # Mixed old/new history: the three old runs predate the matrix and
+        # carry no rust_server_* keys. The usable priors are exactly the two
+        # new runs (p50 100/300 -> median 200); diluting the missing keys
+        # into the sample would produce a different (here zero) baseline.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"old{i}", results=results_doc())
+            write_run(history / "new0", results=results_doc(inbound=server_inbound_doc(p50=100.0)))
+            write_run(history / "new1", results=results_doc(inbound=server_inbound_doc(p50=300.0)))
+            current = write_run(root / "current", results=results_doc(inbound=server_inbound_doc(p50=200.0)))
+
+            proc = run_compare(history, current)
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertRegex(
+                proc.stdout,
+                r"server-inbound anytls: latency p50 \(µs\)\s+200\.00\s+200\.00\s+\+0\.0%",
+            )
+
+    def test_inbound_rolling_three_rows_per_leg_no_go_or_sidecar_duplication(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"run{i}", results=results_doc(inbound=server_inbound_doc()))
+            current = write_run(root / "current", results=results_doc(inbound=server_inbound_doc()))
+
+            proc = run_compare(history, current)
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            rows = [
+                line for line in proc.stdout.splitlines()
+                if re.search(r"\s(ok|REGRESSED)( <-- REGRESSION)?$", line)
+            ]
+            # rust + rust_proxied: 6 rows each; 5 server-inbound legs x
+            # (latency p50, latency p99, throughput) = 15; no sidecars in
+            # the fixture. Nothing else may appear.
+            self.assertEqual(len(rows), 27, proc.stdout)
+            for slug in SERVER_INBOUND_SLUGS:
+                leg_rows = [line for line in rows if line.startswith(f"server-inbound {slug}: ")]
+                self.assertEqual(len(leg_rows), 3, proc.stdout)
+                self.assertTrue(any("latency p50" in line for line in leg_rows), proc.stdout)
+                self.assertTrue(any("latency p99" in line for line in leg_rows), proc.stdout)
+                self.assertTrue(any("throughput 64 MB x 1" in line for line in leg_rows), proc.stdout)
+            self.assertNotIn("go_server", proc.stdout)
+            self.assertNotIn("server-inbound anytls: conn_rate", proc.stdout)
+            self.assertNotIn("server-inbound anytls: RSS", proc.stdout)
+
+    def test_inbound_rolling_threshold_boundary_both_directions(self):
+        # Exact 20% is not a regression in either direction; a hair past it
+        # is, for latency deterioration (rise) and throughput deterioration
+        # (drop) alike.
+        cases = [
+            ("latency exact boundary", {"p50": 100.0}, {"p50": 120.0}, "latency p50", False),
+            ("latency past boundary", {"p50": 100.0}, {"p50": 120.0000001}, "latency p50", True),
+            ("throughput exact boundary", {"gbps": 10.0}, {"gbps": 8.0}, "throughput 64 MB x 1", False),
+            ("throughput past boundary", {"gbps": 10.0}, {"gbps": 7.99}, "throughput 64 MB x 1", True),
+        ]
+        for case_name, base_kwargs, curr_kwargs, label, expect_regression in cases:
+            with self.subTest(case_name=case_name), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                baseline = root / "baseline.json"
+                write_json(baseline, results_doc(inbound=server_inbound_doc(**base_kwargs)))
+                current = write_run(root / "current", results=results_doc(inbound=server_inbound_doc(**curr_kwargs)))
+
+                proc = run_compare(baseline, current)
+
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                regression_lines = [
+                    line for line in proc.stdout.splitlines()
+                    if line.startswith(f"server-inbound anytls: {label}") and "REGRESSED" in line
+                ]
+                self.assertEqual(bool(regression_lines), expect_regression, proc.stdout)
+                if expect_regression:
+                    self.assertIn("::warning::benchmark regression", proc.stdout)
+                else:
+                    self.assertNotIn("::warning", proc.stdout)
+
+    def test_inbound_old_anchor_reports_new_ids_missing_and_compares_original_rows(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "empty-history"
+            history.mkdir()
+            current = write_neutral_run(root / "current")
+            # A current run that does carry the matrix keys still cannot
+            # anchor-compare them: the committed v1 anchor has no entries.
+            current_doc = json.loads(current.read_text(encoding="utf-8"))
+            current_doc.update(server_inbound_doc())
+            write_json(current, current_doc)
+            anchor = write_anchor(root / "anchor.json")
+
+            proc = run_compare(history, current, "--anchor", str(anchor))
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("anchor: compared 19 metric(s); no drift beyond thresholds", proc.stdout)
+            missing_lines = [
+                line for line in proc.stdout.splitlines()
+                if "missing metric entry" in line
+            ]
+            self.assertEqual(len(missing_lines), 15, proc.stdout)
+            self.assertIn(
+                "anchor coverage: server-inbound anytls: latency p50 (µs) skipped - missing metric entry",
+                proc.stdout,
+            )
+            self.assertIn(
+                "anchor coverage: server-inbound ss_over_vless_vision_reality: throughput 64 MB x 1 (Gbps) skipped - missing metric entry",
+                proc.stdout,
+            )
+            self.assertNotIn("anchor drift:", proc.stdout)
+
+    def test_inbound_synthetic_anchor_with_new_ids_extracts_and_compares(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "empty-history"
+            history.mkdir()
+            current = write_neutral_run(root / "current")
+            current_doc = json.loads(current.read_text(encoding="utf-8"))
+            current_doc.update(server_inbound_doc())
+            write_json(current, current_doc)
+            anchor = write_anchor(root / "anchor.json", include_inbound=True)
+
+            proc = run_compare(history, current, "--anchor", str(anchor))
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            # 19 legacy rows plus the 15 new server-inbound rows.
+            self.assertIn("anchor: compared 34 metric(s); no drift beyond thresholds", proc.stdout)
+
+    def test_inbound_synthetic_anchor_drift_uses_metric_direction(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "empty-history"
+            history.mkdir()
+            current = write_neutral_run(root / "current")
+            current_doc = json.loads(current.read_text(encoding="utf-8"))
+            current_doc.update(server_inbound_doc())
+            write_json(current, current_doc)
+            anchor = write_anchor(
+                root / "anchor.json",
+                include_inbound=True,
+                overrides={
+                    # Latency: current 100 vs anchor 50 is +100% (worse —
+                    # lower is better). Throughput: current 10 vs anchor 20
+                    # is -50% (worse — higher is better).
+                    "results.rust_server_anytls.latency.p50_us": 50.0,
+                    "results.rust_server_ss_over_anytls.throughput.64mb_x1.gbps": 20.0,
+                },
+            )
+
+            proc = run_compare(history, current, "--anchor", str(anchor))
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn(
+                "anchor drift: server-inbound anytls: latency p50 (µs) current=100.00 anchor=50.00 change=+100.0%",
+                proc.stdout,
+            )
+            self.assertIn(
+                "anchor drift: server-inbound ss_over_anytls: throughput 64 MB x 1 (Gbps) current=10.00 anchor=20.00 change=-50.0%",
+                proc.stdout,
+            )
+            self.assertIn("anchor: compared 34 metric(s); 2 drift(s) beyond thresholds", proc.stdout)
 
 
 if __name__ == "__main__":
