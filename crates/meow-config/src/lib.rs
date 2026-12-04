@@ -452,7 +452,7 @@ pub fn validate_rule_admission_candidate(
                         line.trim(),
                         &format!(
                             "SUB-RULE,{} references undefined sub-rule block",
-                            reference.name
+                            rule_parser::input_excerpt(&reference.name)
                         ),
                     ));
                 }
@@ -460,6 +460,37 @@ pub fn validate_rule_admission_candidate(
         }
     }
     Ok(())
+}
+
+/// Acquire the file-provider payload snapshot one standalone DNS provider
+/// load validates and installs. A caller-shared rebuild snapshot always wins;
+/// otherwise local files are read here exactly once, with read failures
+/// recorded in the same snapshot, so a mutable file cannot validate as one
+/// document at shape-check time and install different bytes moments later
+/// (issue #1062 review).
+fn dns_lane_payload_snapshot(
+    raw: &raw::RawConfig,
+    cache_dir: Option<&Path>,
+    shared: Option<&Arc<rule_provider::PrefetchedPayloads>>,
+) -> Arc<rule_provider::PrefetchedPayloads> {
+    if let Some(shared) = shared {
+        return Arc::clone(shared);
+    }
+    let files: HashMap<String, raw::RawRuleProvider> = raw
+        .rule_providers
+        .as_ref()
+        .map(|providers| {
+            providers
+                .iter()
+                .filter(|(_, cfg)| cfg.provider_type == "file")
+                .map(|(name, cfg)| (name.clone(), cfg.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let lookup: for<'a> fn(&'a str) -> Option<Arc<dyn Proxy>> = |_| None;
+    Arc::new(rule_provider::prefetch_payloads(
+        &files, cache_dir, None, &lookup, None,
+    ))
 }
 
 /// Shape-validate the local (`inline`/`file`) rule-provider payloads the
@@ -2891,9 +2922,9 @@ pub async fn parse_dns_from_raw(
     dns_parser::validate_node_policy_sources(raw)?;
     let geo = geodata::parse_geodata(raw)?;
     let empty = rule_provider::PrefetchedPayloads::default();
-    let payloads: &rule_provider::PrefetchedPayloads =
+    let scan_payloads: &rule_provider::PrefetchedPayloads =
         prefetched_payloads.map_or(&empty, Arc::as_ref);
-    let ctx = build_parser_context_from_raw(raw, payloads)?;
+    let ctx = build_parser_context_from_raw(raw, scan_payloads)?;
     let rule_providers = if dns_parser::dns_needs_rule_providers(raw) {
         match rule_providers {
             Some(shared) => shared.clone(),
@@ -2914,17 +2945,15 @@ pub async fn parse_dns_from_raw(
                 // one the matcher load below consumes, so the shape
                 // verdict judges the bytes the lane actually installs
                 // (issue #1062 review).
-                validate_dns_lane_local_payload_shapes(raw, cache_dir, payloads)?;
+                let lane_payloads = dns_lane_payload_snapshot(raw, cache_dir, prefetched_payloads);
+                validate_dns_lane_local_payload_shapes(raw, cache_dir, &lane_payloads)?;
                 load_rule_providers_async(
                     raw.rule_providers.clone().unwrap_or_default(),
                     cache_dir.map(Path::to_path_buf),
                     ctx.clone(),
                     internal_http::first_named_proxy(raw.proxies.as_deref(), proxy_registry),
                     proxy_registry.clone(),
-                    prefetched_payloads.map_or_else(
-                        || Arc::new(rule_provider::PrefetchedPayloads::default()),
-                        Arc::clone,
-                    ),
+                    lane_payloads,
                     dialer_registry.cloned(),
                     raw.strict.unwrap_or(false),
                     // This auxiliary DNS-only load is not the rule-admission
@@ -5204,7 +5233,7 @@ fn rebuild_from_raw_impl(
                             line.trim(),
                             &format!(
                                 "SUB-RULE,{} references undefined sub-rule block",
-                                reference.name
+                                rule_parser::input_excerpt(&reference.name)
                             ),
                         )
                     )));
@@ -17192,6 +17221,81 @@ mod dns_provider_sharing_tests {
         )
         .await
         .expect("the valid prefetched snapshot must admit even over a malformed file");
+    }
+
+    /// Issue #1062 review: in the no-shared-prefetch lane the
+    /// file bytes are acquired once into a snapshot, then both the strict
+    /// shape check and the lenient matcher construction consume that same
+    /// snapshot. Mutating the file between those phases must neither
+    /// invalidate the validated document nor install replacement bytes.
+    #[test]
+    fn dns_lane_file_snapshot_freezes_validation_and_install_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.yaml");
+        std::fs::write(&file, b"payload:\n  - DOMAIN-SUFFIX,example.com\n").unwrap();
+        let raw = dns_raw_with_file_provider(&file, "classical");
+
+        let snapshot = dns_lane_payload_snapshot(&raw, Some(dir.path()), None);
+        // The first read validated clean. Make the on-disk file malformed
+        // immediately afterwards: neither consumer may observe these bytes.
+        std::fs::write(&file, b"payload:\n  - MATCH\n").unwrap();
+        validate_dns_lane_local_payload_shapes(&raw, Some(dir.path()), &snapshot)
+            .expect("validation consumes the frozen valid snapshot");
+
+        let lookup: for<'a> fn(&'a str) -> Option<Arc<dyn Proxy>> = |_| None;
+        let mut dropped = DroppedProviders::default();
+        let providers = rule_provider::load_providers_prefetched_split(
+            raw.rule_providers.as_ref().unwrap(),
+            Some(dir.path()),
+            &meow_rules::ParserContext::empty(),
+            None,
+            &lookup,
+            &snapshot,
+            None,
+            false,
+            false,
+            &mut dropped,
+        )
+        .expect("the frozen valid payload loads");
+        assert_eq!(
+            providers["p"].rule_count(),
+            1,
+            "the matcher install consumes the validated bytes, not the mutated file"
+        );
+    }
+
+    /// The same single-acquisition rule applies to a read failure: the
+    /// failure verdict is part of the snapshot, so a file appearing before
+    /// the matcher load is not an unvalidated second acquisition.
+    #[test]
+    fn dns_lane_file_snapshot_freezes_read_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("missing.yaml");
+        let raw = dns_raw_with_file_provider(&file, "classical");
+
+        let snapshot = dns_lane_payload_snapshot(&raw, Some(dir.path()), None);
+        std::fs::write(&file, b"payload:\n  - DOMAIN-SUFFIX,example.com\n").unwrap();
+
+        let lookup: for<'a> fn(&'a str) -> Option<Arc<dyn Proxy>> = |_| None;
+        let mut dropped = DroppedProviders::default();
+        let providers = rule_provider::load_providers_prefetched_split(
+            raw.rule_providers.as_ref().unwrap(),
+            Some(dir.path()),
+            &meow_rules::ParserContext::empty(),
+            None,
+            &lookup,
+            &snapshot,
+            None,
+            false,
+            false,
+            &mut dropped,
+        )
+        .expect("an acquisition failure still registers the provider empty");
+        assert_eq!(
+            providers["p"].rule_count(),
+            0,
+            "the matcher load must not re-read bytes the shape check never validated"
+        );
     }
 
     /// `shared_providers` rebuilds bind live provider objects — nothing

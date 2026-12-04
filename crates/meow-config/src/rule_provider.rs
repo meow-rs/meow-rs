@@ -38,7 +38,7 @@ use crate::proxy_provider::{
     BACKGROUND_RETRY_MAX, BACKGROUND_RETRY_MIN, MAX_REVALIDATION_ATTEMPTS,
 };
 use crate::raw::RawRuleProvider;
-use crate::rule_parser::rule_item_error;
+use crate::rule_parser::{diagnostic_source_component, rule_item_error};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -540,9 +540,9 @@ impl RuleProvider {
         let vehicle = self.vehicle.clone();
         let (boxed, parsed_as) = crate::spawn_blocking_with_current_dispatcher(move || {
             let source = if local {
-                format!("rule-provider '{provider_name}' file '{vehicle}' payload")
+                provider_payload_source(&provider_name, "file", Some(&vehicle))
             } else {
-                format!("rule-provider '{provider_name}' http payload")
+                provider_payload_source(&provider_name, "http", None)
             };
             let parsed = parse_bytes_to_ruleset_with_format(
                 &bytes, behavior, format, &ctx_clone, strict, local, &source,
@@ -1193,7 +1193,15 @@ pub fn prefetch_payloads_within(
             Ok(entry) => {
                 out.entries.insert(name.clone(), entry);
             }
-            Err(e) => warn!("rule-provider '{}': payload prefetch failed: {:#}", name, e),
+            Err(e) => {
+                warn!("rule-provider '{}': payload prefetch failed: {:#}", name, e);
+                // The load passes consume this same verdict instead of
+                // re-acquiring the payload: one (re)load must never judge
+                // one set of bytes and install another read afterward
+                // (issue #1062 review).
+                out.entries
+                    .insert(name.clone(), Prefetched::Failed(format!("{e:#}")));
+            }
         }
     }
     out.entries.extend(download_all(downloads, deadline));
@@ -1550,7 +1558,7 @@ fn load_one(
             cache_dir,
             behavior,
             ctx,
-            prefetched.and_then(Prefetched::bytes),
+            prefetched,
             local_payload_strict,
         ),
         "http" => load_http(
@@ -1629,6 +1637,21 @@ fn indexed_entries(entries: &[String]) -> Vec<PayloadEntry> {
         .collect()
 }
 
+/// Diagnostic source for one payload parse. Provider names and payload
+/// paths are operator input of arbitrary length, so each component is
+/// excerpted before joining — the structural `"payload"` suffix must
+/// survive even for a near-PATH_MAX file name (issue #1062 review).
+fn provider_payload_source(provider_name: &str, kind: &str, vehicle: Option<&str>) -> String {
+    let name = diagnostic_source_component(provider_name);
+    match vehicle {
+        Some(vehicle) => format!(
+            "rule-provider '{name}' {kind} '{}' payload",
+            diagnostic_source_component(vehicle)
+        ),
+        None => format!("rule-provider '{name}' {kind} payload"),
+    }
+}
+
 /// Checked payload construction with the source/item/quoted-entry contract
 /// of issue #1062. This reuses the same behavior-specific builders as
 /// [`build_rule_set_checked`]; only the diagnostic framing differs.
@@ -1701,7 +1724,7 @@ fn load_inline(
             "rule-provider '{name}': inline type requires `payload:`"
         ))
     })?;
-    let source = format!("rule-provider '{name}' inline payload");
+    let source = provider_payload_source(name, "inline", None);
     let rules = entries_to_rule_set(behavior, payload, ctx, strict, &source)?;
     // `format:` does not apply to a payload written in the config itself,
     // but a declared one is still what the provider reports.
@@ -1731,7 +1754,7 @@ fn load_file(
     cache_dir: Option<&Path>,
     behavior: RuleSetBehavior,
     ctx: &ParserContext,
-    prefetched: Option<&[u8]>,
+    prefetched: Option<&Prefetched>,
     strict: bool,
 ) -> Result<RuleProvider, LoadError> {
     if cfg.interval.is_some_and(|i| i > 0) {
@@ -1771,7 +1794,27 @@ fn load_file(
     );
     let bytes_owned;
     let bytes: &[u8] = match prefetched {
-        Some(b) => b,
+        Some(Prefetched::Failed(e)) => {
+            return Err(LoadError::Acquisition(
+                Box::new(provider),
+                anyhow!(e.clone()),
+            ));
+        }
+        Some(Prefetched::Pending(_)) => {
+            return Err(LoadError::Acquisition(
+                Box::new(provider),
+                anyhow!("file payload prefetch finished without bytes"),
+            ));
+        }
+        Some(entry) => match entry.bytes() {
+            Some(bytes) => bytes,
+            None => {
+                return Err(LoadError::Acquisition(
+                    Box::new(provider),
+                    anyhow!("file payload prefetch carried neither bytes nor an error"),
+                ));
+            }
+        },
         None => match std::fs::read(&path) {
             Ok(b) => {
                 bytes_owned = b;
@@ -1797,7 +1840,7 @@ fn load_file(
         ctx,
         strict,
         true,
-        &format!("rule-provider '{name}' file '{}' payload", path.display()),
+        &provider_payload_source(name, "file", Some(&path.display().to_string())),
     )
     .map_err(LoadError::Payload)?;
     provider.fill_fresh(parsed);
@@ -1895,7 +1938,7 @@ fn load_http(
             ctx,
             strict,
             false,
-            &format!("rule-provider '{name}' http payload"),
+            &provider_payload_source(name, "http", None),
         )
     };
     match entry {
@@ -2647,6 +2690,41 @@ mod tests {
         assert!(
             err.to_string().contains("inline providers cannot refresh"),
             "unexpected: {err}"
+        );
+    }
+
+    /// Issue #1062 review: the diagnostic source is assembled from bounded
+    /// input components. A huge provider name or near-PATH_MAX payload path
+    /// is excerpted before joining, so the structural payload suffix is
+    /// never pushed out of the diagnostic frame.
+    #[test]
+    fn payload_source_bounds_input_components() {
+        let name = "n".repeat(600);
+        let path = format!("/{}/payload.yaml", "p".repeat(600));
+        let source = provider_payload_source(&name, "file", Some(&path));
+        assert!(
+            source.len() < 640,
+            "bounded source, got {} bytes",
+            source.len()
+        );
+        assert!(
+            source.ends_with("' payload"),
+            "source shape survives: {source}"
+        );
+        assert!(
+            source.contains('…'),
+            "component truncation is marked: {source}"
+        );
+        assert!(
+            !source.contains(&name),
+            "the full provider name is never echoed"
+        );
+        assert!(!source.contains(&path), "the full path is never echoed");
+
+        assert_eq!(
+            provider_payload_source("p", "file", Some("/tmp/p.yaml")),
+            "rule-provider 'p' file '/tmp/p.yaml' payload",
+            "ordinary-length components stay verbatim"
         );
     }
 

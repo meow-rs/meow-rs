@@ -30,11 +30,22 @@ pub(crate) fn quote_config_item(item: &str) -> String {
 /// kilobytes into the 400 response (issue #1062 review). An ellipsis marks
 /// truncation.
 pub(crate) fn input_excerpt(text: &str) -> String {
-    const MAX_ECHO_BYTES: usize = 120;
-    if text.len() <= MAX_ECHO_BYTES {
+    truncate_excerpt(text, 120)
+}
+
+/// One operator-authored component of a diagnostic source (a provider or
+/// sub-rule block name, or a payload path). Sources need a larger budget
+/// than reason echoes so an ordinary absolute path survives, but a near-
+/// PATH_MAX component must not defeat the diagnostic's bounded shape.
+pub(crate) fn diagnostic_source_component(text: &str) -> String {
+    truncate_excerpt(text, 240)
+}
+
+fn truncate_excerpt(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
         return text.to_string();
     }
-    let mut end = MAX_ECHO_BYTES;
+    let mut end = max_bytes;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -44,26 +55,22 @@ pub(crate) fn input_excerpt(text: &str) -> String {
 /// One admission diagnostic in the contract shape: source, one-based
 /// original item number, quoted item, then the underlying reason.
 ///
-/// The reason is bounded too: every input echo inside one is already
-/// excerpted at its site, so anything past this budget is nested wrapper
-/// repetition or a missed echo site — either way an operator/API
-/// diagnostic has no business carrying it (issue #1062 review). The
-/// budget sits comfortably above the deepest structural chain the parser
-/// can produce (~1.1 KiB at the 64-level logic cap), so no legitimate
-/// diagnostic ever truncates.
+/// Source and reason are bounded too: input-derived source components are
+/// already excerpted at construction, and every input echo inside a reason
+/// is already excerpted at its site, so anything past these budgets is
+/// nested wrapper repetition or a missed echo site — either way an
+/// operator/API diagnostic has no business carrying it (issue #1062
+/// review). Backstop truncation is ellipsis-marked. The reason budget sits
+/// comfortably above the deepest structural chain the parser can produce
+/// (~1.1 KiB at the 64-level logic cap), so no legitimate diagnostic ever
+/// truncates.
 pub(crate) fn rule_item_error(source: &str, index: usize, item: &str, reason: &str) -> String {
     const MAX_REASON_BYTES: usize = 2048;
-    let bounded = if reason.len() <= MAX_REASON_BYTES {
-        reason
-    } else {
-        let mut end = MAX_REASON_BYTES;
-        while !reason.is_char_boundary(end) {
-            end -= 1;
-        }
-        &reason[..end]
-    };
+    const MAX_SOURCE_BYTES: usize = 640;
+    let bounded_source = truncate_excerpt(source, MAX_SOURCE_BYTES);
+    let bounded_reason = truncate_excerpt(reason, MAX_REASON_BYTES);
     format!(
-        "{source} item {}: {}: {bounded}",
+        "{bounded_source} item {}: {}: {bounded_reason}",
         index + 1,
         quote_config_item(item)
     )
@@ -412,6 +419,25 @@ mod tests {
         assert!(quoted.starts_with("\"xxx"), "{quoted}");
         assert!(quoted.ends_with("…\""), "{quoted}");
         assert!(quoted.len() < 180, "{quoted}");
+    }
+
+    /// Issue #1062 review: the central reason/source backstops truncate
+    /// with an explicit marker. Input echo sites are supposed to keep the
+    /// backstop from firing, but when one is missed the diagnostic must
+    /// still admit that material was elided instead of ending silently
+    /// mid-reason.
+    #[test]
+    fn rule_item_error_marks_backstop_truncation() {
+        let reason = "r".repeat(2100);
+        let msg = rule_item_error("rules", 0, "MATCH", &reason);
+        assert!(msg.len() < 2400, "bounded output, got {} bytes", msg.len());
+        assert!(msg.ends_with('…'), "reason truncation is marked: {msg}");
+        assert!(!msg.contains(&reason), "the full input is never echoed");
+
+        let source = format!("rules '{}'", "s".repeat(1024));
+        let msg = rule_item_error(&source, 0, "MATCH", "bad");
+        assert!(msg.contains('…'), "source truncation is marked: {msg}");
+        assert!(msg.ends_with("bad"), "the reason survives: {msg}");
     }
 
     /// Issue #625 — `SUB-RULE,<name>` takes exactly one field: a third

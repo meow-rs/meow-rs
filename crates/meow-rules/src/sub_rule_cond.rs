@@ -392,7 +392,8 @@ impl CondParser<'_> {
     fn parse_predicate(&mut self, inner: &str, depth: usize) -> Result<CondExpr, String> {
         let Some((ty, tail)) = inner.split_once(',') else {
             return Err(format!(
-                "SUB-RULE condition: expected '(TYPE,payload)', got '({inner})'"
+                "SUB-RULE condition: expected '(TYPE,payload)', got '({})'",
+                input_excerpt(inner)
             ));
         };
         let ty = meow_common::RuleType::from_mihomo_name(ty.trim()).map_or_else(
@@ -505,7 +506,8 @@ fn split_group_items(inner: &str) -> Result<Vec<&str>, String> {
                 let item = inner[start..i].trim();
                 if item.is_empty() {
                     return Err(format!(
-                        "SUB-RULE condition: empty item in group '({inner})'"
+                        "SUB-RULE condition: empty item in group '({})'",
+                        input_excerpt(inner)
                     ));
                 }
                 items.push(item);
@@ -517,7 +519,8 @@ fn split_group_items(inner: &str) -> Result<Vec<&str>, String> {
     let last = inner[start..].trim();
     if last.is_empty() {
         return Err(format!(
-            "SUB-RULE condition: empty item in group '({inner})'"
+            "SUB-RULE condition: empty item in group '({})'",
+            input_excerpt(inner)
         ));
     }
     items.push(last);
@@ -539,13 +542,15 @@ fn parse_cond_leaf(ty: &str, tail: &str, inner: &str) -> Result<CondExpr, String
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
     {
         return Err(format!(
-            "SUB-RULE condition: expected '(TYPE,payload)', got '({inner})'"
+            "SUB-RULE condition: expected '(TYPE,payload)', got '({})'",
+            input_excerpt(inner)
         ));
     }
     let payload = tail.split(',').next().map_or("", str::trim);
     if payload.is_empty() {
         return Err(format!(
-            "SUB-RULE condition: '({ty},)' has an empty payload"
+            "SUB-RULE condition: '({},)' has an empty payload",
+            input_excerpt(ty)
         ));
     }
     Ok(CondExpr::Leaf(CondLeaf {

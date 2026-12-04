@@ -21,7 +21,10 @@ use meow_rules::sub_rule_cond::{parse_cond, SubRuleRef};
 use meow_rules::{ParserContext, RuleSet};
 use tracing::warn;
 
-use crate::rule_parser::{domain_payload_defect, parse_one_rule_or_subrule, rule_item_error};
+use crate::rule_parser::{
+    diagnostic_source_component, domain_payload_defect, input_excerpt, parse_one_rule_or_subrule,
+    rule_item_error,
+};
 
 /// Resolved sub-rule blocks keyed by name.
 pub type SubRuleBlocks = HashMap<String, SubRuleBlock>;
@@ -61,7 +64,7 @@ pub fn parse_sub_rules(
             );
         }
         let mut rules: Vec<Box<dyn Rule>> = Vec::with_capacity(raw_rules.len());
-        let source = format!("sub-rules '{block_name}'");
+        let source = format!("sub-rules '{}'", diagnostic_source_component(&block_name));
         for (index, raw_line) in raw_rules.iter().enumerate() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -93,7 +96,7 @@ fn build_reference_graph(
     let mut graph = HashMap::new();
     for (name, lines) in raw {
         let mut refs = Vec::new();
-        let source = format!("sub-rules '{name}'");
+        let source = format!("sub-rules '{}'", diagnostic_source_component(name));
         for (index, line) in lines.iter().enumerate() {
             // A malformed reference head is a hard error here the same
             // way the body parse below treats it — block bodies have no
@@ -106,7 +109,10 @@ fn build_reference_graph(
                         &source,
                         index,
                         line,
-                        &format!("references undefined sub-rule block '{}'", reference.name),
+                        &format!(
+                            "references undefined sub-rule block '{}'",
+                            input_excerpt(&reference.name)
+                        ),
                     )));
                 }
                 refs.push(reference.name);
@@ -157,7 +163,7 @@ pub fn check_sub_rules_shape(
             if !sub_rules_map.contains_key(&reference.name) {
                 return Err(anyhow!(
                     "rules: SUB-RULE,{} references undefined sub-rule block",
-                    reference.name
+                    input_excerpt(&reference.name)
                 ));
             }
         }
@@ -244,15 +250,20 @@ pub fn build_sub_rule_rule(
 ) -> Result<Box<dyn Rule>, String> {
     let block = resolved
         .get(&reference.name)
-        .ok_or_else(|| format!("sub-rule '{}' not defined", reference.name))?;
+        .ok_or_else(|| format!("sub-rule '{}' not defined", input_excerpt(&reference.name)))?;
     match &reference.cond {
         None => Ok(Box::new(SubRuleRule::new(
             &reference.name,
             Arc::clone(block),
         ))),
         Some(cond_text) => {
-            let expr = parse_cond(cond_text)
-                .map_err(|e| format!("SUB-RULE,{cond_text},{}: {e}", reference.name))?;
+            let expr = parse_cond(cond_text).map_err(|e| {
+                format!(
+                    "SUB-RULE,{},{}: {e}",
+                    input_excerpt(cond_text),
+                    input_excerpt(&reference.name)
+                )
+            })?;
             let cond = expr.build(ctx, providers)?;
             Ok(Box::new(SubRuleRule::new_conditional(
                 &reference.name,
@@ -497,5 +508,75 @@ mod tests {
         let err = build_reference_graph(&raw_map).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("MISSING"), "unexpected: {msg}");
+    }
+
+    /// Issue #1062 review: a pathological undefined block name must not
+    /// push the explanatory suffix out of the admission diagnostic. The
+    /// input echo is excerpted and marked at its site; the item preview
+    /// is separately bounded by `rule_item_error`.
+    #[test]
+    fn undefined_block_echo_stays_bounded_and_keeps_suffix() {
+        let huge = "x".repeat(2100);
+        let line = format!("SUB-RULE,{huge}");
+        let err = crate::rule_parser::parse_rules(
+            std::slice::from_ref(&line),
+            &ParserContext::default(),
+            true,
+        )
+        .err()
+        .expect("an undefined sub-rule block must reject");
+        let msg = err.to_string();
+        assert!(msg.len() < 1024, "bounded output, got {} bytes", msg.len());
+        assert!(
+            msg.contains("not defined"),
+            "the explanatory suffix survives: {msg}"
+        );
+        assert!(msg.contains('…'), "the input echo is marked: {msg}");
+        assert!(!msg.contains(&huge), "the full input is never echoed");
+
+        // The graph-validation wording gets the same discipline.
+        let raw_map = HashMap::from([("A".to_string(), vec![line])]);
+        let err = parse_sub_rules(&raw_map, &HashMap::new(), &ParserContext::default(), false)
+            .err()
+            .expect("the graph rejects an undefined reference");
+        let msg = err.to_string();
+        assert!(msg.len() < 1024, "bounded output, got {} bytes", msg.len());
+        assert!(
+            msg.contains("references undefined sub-rule block"),
+            "the explanatory suffix survives: {msg}"
+        );
+        assert!(msg.contains('…'), "the input echo is marked: {msg}");
+    }
+
+    /// The conditional-reference wrapper echoes the operator's condition
+    /// and block name through the same excerpt discipline; nested grammar
+    /// errors stay bounded as well.
+    #[test]
+    fn conditional_error_echo_stays_bounded() {
+        let huge_cond = format!("(({}))", "x".repeat(2100));
+        let reference = SubRuleRef {
+            name: "blk".to_string(),
+            cond: Some(huge_cond.clone()),
+            fallback: None,
+        };
+        let resolved = HashMap::from([("blk".to_string(), Arc::new(Vec::new()))]);
+        let err = build_sub_rule_rule(
+            &reference,
+            &HashMap::new(),
+            &ParserContext::default(),
+            &resolved,
+        )
+        .err()
+        .expect("a malformed condition must reject");
+        assert!(err.len() < 1024, "bounded output, got {} bytes", err.len());
+        assert!(
+            err.contains("SUB-RULE condition"),
+            "the underlying grammar error survives: {err}"
+        );
+        assert!(err.contains('…'), "the condition echo is marked: {err}");
+        assert!(
+            !err.contains(&huge_cond),
+            "the full condition is never echoed"
+        );
     }
 }
