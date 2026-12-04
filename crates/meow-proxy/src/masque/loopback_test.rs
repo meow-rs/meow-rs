@@ -8,7 +8,8 @@
 #![cfg(test)]
 
 use super::driver::{
-    raw_socket_for, spawn_driver, DriverInput, ExitClass, MasqueMsg, TestUdpSnapshot,
+    raw_socket_for, spawn_driver, spawn_driver_with_cancel, DriverInput, ExitClass, MasqueMsg,
+    TestUdpSnapshot,
 };
 use super::wire::{decode_ip_datagram, encode_ip_datagram_into, encode_varint};
 use super::{ClientIdentity, ServerPin};
@@ -57,7 +58,11 @@ fn pin_of(identity: &ClientIdentity) -> ServerPin {
     ServerPin::parse_base64(&base64::engine::general_purpose::STANDARD.encode(spki)).unwrap()
 }
 
-fn server_config(server: &ClientIdentity, client: &ClientIdentity) -> quiche::Config {
+fn server_config(
+    server: &ClientIdentity,
+    client: &ClientIdentity,
+    reject_signal: Option<tokio::sync::watch::Sender<u64>>,
+) -> quiche::Config {
     let mut ssl = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls()).unwrap();
     ssl.set_certificate(server.certificate()).unwrap();
     ssl.set_private_key(server.key()).unwrap();
@@ -66,11 +71,17 @@ fn server_config(server: &ClientIdentity, client: &ClientIdentity) -> quiche::Co
     ssl.set_verify_callback(
         SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
         move |_preverify_ok, ctx| {
-            ctx.error_depth() == 0
+            let accepted = ctx.error_depth() == 0
                 && ctx
                     .current_cert()
                     .and_then(|cert| cert.to_der().ok())
-                    .is_some_and(|der| der == expected_client)
+                    .is_some_and(|der| der == expected_client);
+            if !accepted {
+                if let Some(signal) = &reject_signal {
+                    signal.send_modify(|generation| *generation += 1);
+                }
+            }
+            accepted
         },
     );
     let mut config =
@@ -136,6 +147,9 @@ struct Behavior {
     /// This is post-authentication evidence and must not reclassify as
     /// client-certificate refusal.
     cert_alert_after_connect: bool,
+    /// Signalled inside the TLS verify callback when the fixture rejects
+    /// the client certificate, before quiche flushes the refusal close.
+    cancel_on_client_cert_reject: Option<tokio::sync::watch::Sender<u64>>,
 }
 
 impl Default for Behavior {
@@ -150,6 +164,7 @@ impl Default for Behavior {
             flood_datagrams: 0,
             connect_status: 200,
             cert_alert_after_connect: false,
+            cancel_on_client_cert_reject: None,
         }
     }
 }
@@ -165,7 +180,11 @@ async fn serve_echo(
     behavior: Behavior,
 ) {
     let local = socket.local_addr().unwrap();
-    let mut config = server_config(&server_identity, &client_identity);
+    let mut config = server_config(
+        &server_identity,
+        &client_identity,
+        behavior.cancel_on_client_cert_reject.clone(),
+    );
     if !behavior.transport_dgram {
         config.enable_dgram(false, 0, 0);
     }
@@ -813,6 +832,52 @@ async fn untrusted_client_certificate_classifies_auth_before_deadline() {
         fixture.capture.lock().unwrap().source_ports.len(),
         1,
         "certificate refusal must not produce repeated connection attempts"
+    );
+    fixture.server.abort();
+}
+
+/// Cancellation can be signalled after the peer's certificate refusal is
+/// already inside the client socket but before the driver's next loop pass.
+/// The ingress pass that parses the refusal must publish Auth before that
+/// cancellation is allowed to name the outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn certificate_refusal_already_received_outranks_cancellation() {
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
+    let fixture = start_fixture_with(Behavior {
+        cancel_on_client_cert_reject: Some(cancel_tx),
+        ..Behavior::default()
+    })
+    .await;
+    let socket = raw_socket_for(fixture.endpoint).await.unwrap();
+    let (_tx, handle, verdict) = spawn_driver_with_cancel(
+        DriverInput {
+            name: "mtls-reject-cancel-test".into(),
+            sni: "consumer-masque.cloudflareclient.com".into(),
+            identity: identity(),
+            pin: fixture.pin(),
+            socket,
+            peer: fixture.endpoint,
+            src_v4: Some(CLIENT_INNER),
+            src_v6: None,
+            inner_mtu: 1280,
+            handshake_deadline: StdInstant::now() + Duration::from_secs(2),
+            tcp_socket_buf: 64 * 1024,
+            congestion_control: None,
+        },
+        None,
+        Some(cancel_rx),
+    )
+    .expect("driver construction");
+
+    tokio::time::timeout(Duration::from_secs(4), handle)
+        .await
+        .expect("certificate refusal exits promptly")
+        .expect("driver task joins");
+    assert_eq!(
+        verdict.class(),
+        ExitClass::Auth,
+        "certificate evidence received before cancellation must remain Auth, got {:?}",
+        verdict.class()
     );
     fixture.server.abort();
 }

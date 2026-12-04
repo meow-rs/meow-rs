@@ -1086,6 +1086,15 @@ impl MasqueWire {
         }
         if !had_peer_error && self.conn.peer_error().is_some() {
             self.authenticated_close_evidence = provenance_safe;
+            if peer_refused_client_certificate(
+                &self.conn,
+                self.conn.is_established()
+                    && self.ready_since.is_none()
+                    && self.authenticated_close_evidence,
+            ) {
+                self.verdict
+                    .publish_terminal_evidence(ExitClass::Auth, None, StdInstant::now());
+            }
         }
         self.service_bytes += n;
         self.last_wire_activity = StdInstant::now();
@@ -1480,7 +1489,6 @@ impl MasqueWire {
                         continue;
                     }
                     if !(200..300).contains(&status) {
-                        warn!("masque {}: CONNECT returned status {status}", self.name);
                         // Spec §4/§8 typed classification: explicit
                         // authentication refusals are their own class;
                         // 429 and non-deterministic 5xx back off as
@@ -1498,6 +1506,7 @@ impl MasqueWire {
                         self.exit_http_status_at = Some(observed_at);
                         self.verdict
                             .publish_terminal_evidence(class, Some(status), observed_at);
+                        warn!("masque {}: CONNECT returned status {status}", self.name);
                         return Some(class);
                     }
                     // Spec §5: a final response carrying
@@ -2316,9 +2325,6 @@ impl MasqueDriver {
                     );
                     exit = ExitClass::Auth;
                     break 'outer;
-                }
-                if let Some(at) = self.wire.pin_failure.marked_at() {
-                    self.verdict.stamp_terminal_evidence_at(at);
                 }
                 if self.wire.stage != Stage::Ready && StdInstant::now() >= self.handshake_deadline {
                     warn!(

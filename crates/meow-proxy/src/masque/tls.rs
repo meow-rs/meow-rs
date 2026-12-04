@@ -21,7 +21,6 @@ type PinEvidenceHook = Arc<dyn Fn(StdInstant) + Send + Sync>;
 #[derive(Clone, Default)]
 pub(crate) struct PinFailure {
     mismatched: Arc<AtomicBool>,
-    mismatched_at: Arc<Mutex<Option<StdInstant>>>,
     evidence_hook: Arc<Mutex<Option<PinEvidenceHook>>>,
 }
 
@@ -44,34 +43,17 @@ impl PinFailure {
         self.mismatched.load(Ordering::Acquire)
     }
 
-    pub(crate) fn marked_at(&self) -> Option<StdInstant> {
-        *self
-            .mismatched_at
+    fn mark(&self) {
+        if self.mismatched.load(Ordering::Acquire) {
+            return;
+        }
+        let hook = self
+            .evidence_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn mark(&self) {
-        let (observed_at, first) = {
-            let mut at = self
-                .mismatched_at
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let first = at.is_none();
-            if first {
-                *at = Some(StdInstant::now());
-            }
-            (at.expect("pin mismatch time installed"), first)
-        };
-        if first {
-            let hook = self
-                .evidence_hook
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(hook) = hook {
-                hook(observed_at);
-            }
+            .clone();
+        if let Some(hook) = hook {
+            hook(StdInstant::now());
         }
         self.mismatched.store(true, Ordering::Release);
     }
