@@ -782,6 +782,7 @@ mod packet_conn_socket {
         /// endpoint — a shared front association cannot inject foreign
         /// packets into the tunnel path. Opt-in because the WG injection
         /// keeps its historical unfiltered behavior.
+        #[cfg(any(test, feature = "masque"))]
         pub fn new_source_filtered(
             conn: Arc<dyn meow_common::ProxyPacketConn>,
             remote: SocketAddr,
