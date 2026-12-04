@@ -401,6 +401,25 @@ is not a per-second scan-rate governor. Point `dest` only at infrastructure
 you control or are authorized to probe, and rate-limit hostile ingress at the
 deployment edge when needed.
 
+The mirror commits only after a quiet window measured from the last observed
+target byte: `clamp(floor(connect_elapsed_ms / 2), quiescence-min-ms,
+quiescence-max-ms)` per connection. This is a bounded idle-gap budget, not a
+correctness proof or a target-RTT calibration, and its effect on proxy
+success is not monotone — see
+[specs/listener-vless.md](specs/listener-vless.md#reality-v2-mirror-mode) for
+the full semantics. The wait is the designed cost: in a controlled loopback
+measurement the per-connection setup median was about 19 ms at the defaults,
+9 ms with `quiescence-min-ms: 5`/`quiescence-max-ms: 10`, and 1.3 ms with
+`mode: off` — which skips target interaction entirely rather than running a
+zero window. The validated 5 ms floor is a target-specific canary setting,
+not a general recommendation — and because the formula halves the observed
+connect time, a low floor is not necessarily the actual window either. When
+reading metrics, keep the three outcomes separate: pre-commit
+`late_dest_bytes` cover is wire-correct TLS with the target but not an
+authenticated REALITY success, post-commit `dest_tail`/`dest_eof`/`dest_io`
+closes are user-visible failures with no cover or retry, and only a verified
+client Finished is a mirror hit.
+
 To restore the v1 behavior deliberately, set:
 
 ```yaml
@@ -411,11 +430,14 @@ reality-config:
 ```
 
 and restart meow. `off` is chosen before the handshake and preserves the v1
-local REALITY handshake plus ordinary unauthenticated cover dialing. Editing
-the committed config through `PUT /configs` does not hot-swap an active
-listener: absent, `{}` and explicit default-valued mimic blocks compare as the
-same startup snapshot, while a real mode change only produces the restart
-notice and leaves running sockets, quotas and handshakes untouched.
+local REALITY handshake plus ordinary unauthenticated cover dialing. It is
+not shape-equivalent to mihomo's REALITY server, which still mirrors target
+record lengths into its locally generated flight; `off` skips target
+interaction entirely for authenticated connections. Editing the committed
+config through `PUT /configs` does not hot-swap an active listener: absent,
+`{}` and explicit default-valued mimic blocks compare as the same startup
+snapshot, while a real mode change only produces the restart notice and
+leaves running sockets, quotas and handshakes untouched.
 
 ### HTTP CONNECT outbound
 

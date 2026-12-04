@@ -158,9 +158,55 @@ fallback decision and the same socket becomes the ordinary cover relay when
 admission permits; there is no second target dial and no silent v2→v1 local
 handshake downgrade.
 
+Before committing, the scanner waits out a quiet window of
+`clamp(floor(connect_elapsed_ms / 2), quiescence-min-ms, quiescence-max-ms)`
+measured from the last observed target byte, where `connect_elapsed` is the
+application-observed target connect time including scheduling overhead — not
+a kernel RTT sample. Treat the window as a bounded idle-gap budget, not a
+correctness proof or a target-RTT calibration: halving the connect time has
+no principled relationship to encrypted record boundaries or inter-burst
+gaps, and the effect on proxy success is not monotone — a longer window can
+capture more target records, turn a post-commit abort into a pre-commit
+cover, or merely shift the failure interval later. With the defaults the
+actual window is a flat 15 ms for connect times up to roughly 30 ms and
+saturates at 40 ms for 80 ms and beyond, so the configured
+`quiescence-min-ms` is not necessarily the actual window. The validated 5 ms
+floor exists for target-specific canary experiments against infrastructure
+you control; it is not a general recommendation. Some target behavior is
+uncapturable at any window: a server that gates tickets behind the client
+Finished never sends them on this path — the probe uploads only the
+ClientHello — and a separate late burst arriving after the window closes is
+unprotected no matter how the bounds are tuned.
+
+The wait is the designed cost of mirroring, not an implementation accident:
+in a controlled loopback measurement the per-connection handshake setup
+median was about 19 ms with the defaults and 9 ms with
+`quiescence-min-ms: 5`/`quiescence-max-ms: 10` — the roughly 10 ms
+difference is almost exactly the window reduction itself. `mode: off`
+measured 1.3 ms on the same path, but it skips the target dial and probe
+entirely rather than running a zero window, so it is a rollback baseline,
+not a like-for-like control. Operators keeping the defaults trade that
+per-connection setup latency for target-record shape capture; the wait also
+holds handshake/probe admission slots and the target socket longer.
+
+Late target bytes resolve into one of three outcomes that must not be
+conflated when reading the metrics. A pre-commit handoff to cover
+(`late_dest_bytes`) is wire-correct ordinary TLS with the real target, but
+it is not an authenticated REALITY success — a client can complete TLS with
+the target certificate and still fail REALITY authentication — so cover must
+never be counted as a slower successful proxy request. A post-commit target
+payload, EOF or read error (`dest_tail`/`dest_eof`/`dest_io`) closes both
+sockets: depending on phase and TCP state the client sees EOF, truncation, a
+reset or a handshake/first-request failure, with no cover, no retry and no
+guaranteed alert. Only a verified client Finished
+(`reality_v2_mimic_hit_total`) is an authenticated mirror hit.
+
 `mode: off` is an explicit pre-handshake rollback to the v1 local REALITY
 server handshake, for staged rollout and baseline comparison. It is not an
-automatic error fallback. All mimic fields remain validated in that mode.
+automatic error fallback, and it is not shape-equivalent to mihomo's REALITY
+server either: mihomo still mirrors the target's record lengths into its
+locally generated flight, while `off` skips target interaction entirely for
+authenticated connections. All mimic fields remain validated in that mode.
 
 ## Wire contract
 
