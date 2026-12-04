@@ -160,6 +160,17 @@ struct EstablishmentState {
     terminal: Option<TerminalEvidence>,
 }
 
+/// The synchronous result of attempting the Ready/deadline transition.
+/// Sampling the effective completion time and publishing either outcome
+/// are one critical section in `ExitVerdict`, so deadline adjudication
+/// cannot observe the interval between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadyCommitOutcome {
+    Ready(StdInstant),
+    Expired(StdInstant),
+    TerminalAlreadyPublished,
+}
+
 /// One commit-boundary read of the facts owner adjudication combines.
 /// Keeping these fields in one mutex makes Ready publication, Ready loss,
 /// and terminal evidence mutually ordered; independent atomics would let a
@@ -264,9 +275,14 @@ impl ExitVerdict {
 
     #[cfg(test)]
     pub(crate) fn mark_ready(&self, has_v4: bool, has_v6: bool) {
-        self.mark_ready_at(has_v4, has_v6, StdInstant::now());
+        let _ = self.commit_ready(has_v4, has_v6, None);
     }
 
+    /// Test-only fixture for owner-adjudication cases that need an exact
+    /// historical timestamp. Production readiness goes through
+    /// [`Self::commit_ready`], whose clock sample is inside the state
+    /// critical section.
+    #[cfg(test)]
     pub(crate) fn mark_ready_at(&self, has_v4: bool, has_v6: bool, completed_at: StdInstant) {
         let mask = u8::from(has_v4) | (u8::from(has_v6) << 1);
         self.ready_families.store(mask, Ordering::Relaxed);
@@ -283,8 +299,68 @@ impl ExitVerdict {
             }
             state.ready = true;
             self.ready.store(true, Ordering::Release);
+            self.class.fetch_or(0x80, Ordering::AcqRel);
         }
         self.notify_state();
+    }
+
+    /// Commit first readiness or the deadline-expiry terminal outcome in
+    /// the same establishment critical section that owner adjudication
+    /// uses. There is intentionally no caller-supplied timestamp: any
+    /// sample taken before this mutex is acquired can otherwise be made
+    /// visible after the owner has already sealed expiry. The inclusive
+    /// boundary is preserved (`completed_at <= deadline` is eligible).
+    pub(crate) fn commit_ready(
+        &self,
+        has_v4: bool,
+        has_v6: bool,
+        deadline: Option<StdInstant>,
+    ) -> ReadyCommitOutcome {
+        let mask = u8::from(has_v4) | (u8::from(has_v6) << 1);
+        let mut expiry_evidence = None;
+        let outcome = {
+            let mut state = self
+                .establishment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.terminal.is_some() {
+                return ReadyCommitOutcome::TerminalAlreadyPublished;
+            }
+            if let Some(ready_at) = state.ready_at {
+                return ReadyCommitOutcome::Ready(ready_at);
+            }
+
+            let completed_at = StdInstant::now();
+            #[cfg(test)]
+            run_ready_commit_test_hook();
+
+            if deadline.is_none_or(|deadline| completed_at <= deadline) {
+                self.ready_families.store(mask, Ordering::Relaxed);
+                state.ready_at = Some(completed_at);
+                state.ready = true;
+                self.ready.store(true, Ordering::Release);
+                self.class.fetch_or(0x80, Ordering::AcqRel);
+                ReadyCommitOutcome::Ready(completed_at)
+            } else {
+                let evidence = TerminalEvidence {
+                    class: ExitClass::Network,
+                    http_status: None,
+                    at: completed_at,
+                };
+                state.terminal = Some(evidence);
+                state.ready = false;
+                self.ready.store(false, Ordering::Release);
+                self.class
+                    .store(ExitClass::Network as u8, Ordering::Release);
+                expiry_evidence = Some(evidence);
+                ReadyCommitOutcome::Expired(completed_at)
+            }
+        };
+        if let Some(evidence) = expiry_evidence {
+            self.stamp_terminal_evidence_at(evidence.at);
+        }
+        self.notify_state();
+        outcome
     }
 
     pub(crate) fn ready_v4(&self) -> bool {
@@ -1845,9 +1921,42 @@ pub(crate) struct MasqueDriver {
 }
 
 #[cfg(test)]
+type TestHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
 thread_local! {
     static READY_INSTALL_TEST_PAUSE: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
+    static READY_COMMIT_TEST_HOOK: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
+    static SYNC_SEND_TEST_HOOK: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn install_ready_commit_test_hook(hook: TestHook) {
+    READY_COMMIT_TEST_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
+fn run_ready_commit_test_hook() {
+    let hook = READY_COMMIT_TEST_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn install_sync_send_test_hook(hook: TestHook) {
+    SYNC_SEND_TEST_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
+fn run_sync_send_test_hook() {
+    let hook = SYNC_SEND_TEST_HOOK.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]
@@ -1858,9 +1967,6 @@ fn pause_after_ready_installation_for_test() {
         }
     });
 }
-
-#[cfg(test)]
-type TestHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
 type PeerTestHook = Option<(SocketAddr, TestHook)>;
@@ -2186,31 +2292,34 @@ impl MasqueDriver {
         self.wake = self.stack.wake();
         #[cfg(test)]
         pause_after_ready_installation_for_test();
-        let completed_at = StdInstant::now();
 
-        // Ready is committed after the device and wake edge are installed.
-        // A completion that crossed the absolute deadline seals timeout in
-        // the same synchronous adjudication instead of borrowing an earlier
-        // pre-installation timestamp.
+        // Ready is committed only after the device and wake edge are
+        // installed. The verdict itself samples the completion clock while
+        // holding the establishment mutex and publishes either Ready or the
+        // deadline-expiry terminal outcome in that same critical section.
         if self.cancelled() {
             self.wire.stage = Stage::Advertising;
-        } else if completed_at <= self.handshake_deadline {
-            if self.wire.ready_since.is_none() {
-                self.wire.ready_since = Some(completed_at);
-            }
-            self.verdict
-                .mark_ready_at(freeze.v4, freeze.v6, completed_at);
-            debug!(
-                "masque {}: session Ready (inner mtu {}, v4 {}, v6 {})",
-                self.wire.name, freeze.effective_mtu, freeze.v4, freeze.v6
-            );
-            while let Some(msg) = self.pending_admissions.pop_front() {
-                self.handle_msg(msg);
-            }
         } else {
-            self.verdict
-                .publish_terminal_evidence(ExitClass::Network, None, completed_at);
-            self.wire.stage = Stage::Advertising;
+            match self
+                .verdict
+                .commit_ready(freeze.v4, freeze.v6, Some(self.handshake_deadline))
+            {
+                ReadyCommitOutcome::Ready(completed_at) => {
+                    if self.wire.ready_since.is_none() {
+                        self.wire.ready_since = Some(completed_at);
+                    }
+                    debug!(
+                        "masque {}: session Ready (inner mtu {}, v4 {}, v6 {})",
+                        self.wire.name, freeze.effective_mtu, freeze.v4, freeze.v6
+                    );
+                    while let Some(msg) = self.pending_admissions.pop_front() {
+                        self.handle_msg(msg);
+                    }
+                }
+                ReadyCommitOutcome::Expired(_) | ReadyCommitOutcome::TerminalAlreadyPublished => {
+                    self.wire.stage = Stage::Advertising;
+                }
+            }
         }
     }
 

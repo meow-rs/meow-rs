@@ -3625,6 +3625,56 @@ mod tests {
         ));
     }
 
+    /// A producer paused after choosing its Ready time but before committing
+    /// the result must not expose an empty snapshot to deadline adjudication.
+    /// The effective timestamp and the commit have to be one critical section:
+    /// either the owner seals first (making the sample late), or it blocks on
+    /// the same mutex and observes Ready after the producer is released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ready_commit_in_progress_cannot_be_split_by_expiry() {
+        let adapter = Arc::new(MasqueAdapter::new(v4_only_config()));
+        let verdict = ExitVerdict::default();
+        let deadline = StdInstant::now() + Duration::from_millis(80);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let publisher = verdict.clone();
+        let producer = std::thread::spawn(move || {
+            super::super::driver::install_ready_commit_test_hook(Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }));
+            publisher.mark_ready(true, false);
+        });
+        entered_rx
+            .await
+            .expect("producer enters the Ready commit pause");
+
+        let mut gen_rx = adapter.session_gen.subscribe();
+        let owner_adapter = Arc::clone(&adapter);
+        let owner_verdict = verdict.clone();
+        let owner = tokio::spawn(async move {
+            owner_adapter
+                .await_attempt(&owner_verdict, &mut gen_rx, 0, deadline)
+                .await
+        });
+
+        while StdInstant::now() < deadline + Duration::from_millis(30) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = release_tx.send(());
+        let outcome = tokio::time::timeout(Duration::from_secs(2), owner)
+            .await
+            .expect("owner adjudication joins")
+            .expect("owner task does not panic");
+        producer
+            .join()
+            .expect("producer finishes Ready publication");
+        assert!(
+            matches!(outcome, AttemptOutcome::Ready),
+            "a pre-deadline Ready commit in progress must not become a timeout"
+        );
+    }
+
     /// A late terminal refusal is likewise ineligible: it must not install
     /// a permanent HTTP/auth result after the first candidate's budget.
     #[tokio::test(flavor = "current_thread")]
