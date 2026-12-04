@@ -229,7 +229,7 @@ fn normalize_absolute(path: &Path) -> Result<PathBuf, String> {
 
 /// Canonicalize the deepest existing ancestor of `path` (resolving symlinks)
 /// and re-append the — already lexically normalized — non-existing remainder.
-fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let mut existing = path;
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     loop {

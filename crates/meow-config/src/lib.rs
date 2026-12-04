@@ -340,6 +340,15 @@ pub fn validate_rule_admission_candidate(
     };
 
     if let Some(providers) = raw.rule_providers.as_ref() {
+        // The real build rejects escaping payload/cache paths up front for
+        // every provider definition, referenced or not, in every strictness
+        // mode (issue #429). Force admission must propagate that same
+        // document verdict: merely leaving the provider out of the stand-in
+        // registry below is indistinguishable from an unused declaration and
+        // would let the verbatim fallback persist a config the next boot
+        // rejects (issue #1062 BREAKER review).
+        rule_provider::validate_paths(providers, cache_dir)?;
+
         // Parse local user-authored payloads with the same checked builders
         // as the real load. Broad provider-definition strictness stays
         // lenient here: force is allowed to bypass unrelated provider
@@ -14878,12 +14887,12 @@ proxy-groups:
         }
     }
 
-    /// Issue #1062 review (final): the stand-in registration must replicate
-    /// the real loader's path gate — the build's `validate_paths` fails the
-    /// whole boot on a rule-provider path escaping the cache directory, so
-    /// a `RULE-SET` reference to such a provider can never resolve. Registering
-    /// the stand-in on `path:` presence alone would wave through a document
-    /// the next boot rejects.
+    /// Issue #1062 review (final): forced admission applies the real
+    /// loader's unconditional path gate — the build's `validate_paths`
+    /// fails the whole boot on a rule-provider path escaping the cache
+    /// directory, referenced or not. Treating the provider as merely missing
+    /// would either wave a reference through as an environment failure or,
+    /// worse, commit an unreferenced escaping path verbatim.
     #[test]
     fn force_admission_rejects_provider_with_escaping_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -14902,8 +14911,8 @@ rules:
         };
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("unknown rule-provider 'p'"),
-            "the reference must fail as unknown-provider: {msg}"
+            msg.contains("escapes the provider directory"),
+            "the unconditional boot-path verdict must propagate: {msg}"
         );
 
         // A contained path still registers — the gate is containment, not
@@ -14930,6 +14939,37 @@ rules:
             validate_rule_admission_candidate(&http, Some(dir.path())).is_err(),
             "an escaping http cache path must not register the stand-in either"
         );
+    }
+
+    /// Issue #1062 BREAKER probe: the boot's path gate is unconditional —
+    /// it rejects an escaping provider path whether or not any rule references
+    /// the provider. Force admission must propagate that verdict instead of
+    /// merely withholding the stand-in, which is invisible without a reference.
+    #[test]
+    fn force_admission_rejects_unreferenced_provider_with_escaping_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"
+rule-providers:
+  p:
+    type: http
+    behavior: classical
+    url: http://127.0.0.1/feed.txt
+    path: ../outside.yaml
+rules:
+  - MATCH,DIRECT
+"#;
+        let raw = raw_config(body);
+        let Err(err) = validate_rule_admission_candidate(&raw, Some(dir.path())) else {
+            panic!("an unreferenced escaping provider path must reject force admission");
+        };
+        assert!(
+            format!("{err:#}").contains("escapes the provider directory"),
+            "the propagated boot-gate error must name the containment escape: {err:#}"
+        );
+
+        let valid = raw_config(&body.replace("../outside.yaml", "sub/inside.yaml"));
+        validate_rule_admission_candidate(&valid, Some(dir.path()))
+            .expect("a valid unreferenced provider must still pass admission");
     }
 
     /// Issue #1062 review (final): the real inline loader defaults an

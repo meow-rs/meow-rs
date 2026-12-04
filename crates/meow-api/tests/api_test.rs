@@ -12201,6 +12201,57 @@ async fn put_configs_force_rejects_ruleset_via_escaping_provider_path() {
     );
 }
 
+/// Issue #1062 BREAKER probe: the path gate is unconditional even when no
+/// rule references the provider. With no `RULE-SET` reference the stand-in
+/// mirror's "leave the provider out" verdict is invisible, so force used to
+/// commit a file-backed document the next boot's `validate_paths` rejects.
+#[tokio::test]
+async fn put_configs_force_rejects_unreferenced_escaping_provider_path() {
+    let _globals_lane = process_globals_lane().await;
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+    let document = |path: &str| {
+        format!(
+            "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+             \x20 p:\n\
+             \x20   type: http\n\
+             \x20   behavior: classical\n\
+             \x20   url: http://127.0.0.1:1/feed.txt\n\
+             \x20   path: {path}\n\
+             rules: ['MATCH,DIRECT']\n"
+        )
+    };
+
+    // Positive control: a valid but unreferenced provider does not block
+    // the verbatim fallback the unrelated duplicate-group defect drives.
+    let state = test_state(test_raw_config());
+    let resp = put_config_yaml_response(&state, &document("sub/inside.yaml"), true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "a valid unreferenced provider must still commit: {}",
+        body_string(resp).await
+    );
+
+    let state = test_state(test_raw_config());
+    let resp = put_config_yaml_response(&state, &document("../outside.yaml"), true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "an unreferenced escaping provider path must reject under force"
+    );
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("escapes the provider directory") || body.contains("rule admission"),
+        "the diagnostic must identify the unconditional path/admission gate: {body}"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected candidate must leave the committed document alone"
+    );
+}
+
 /// Issue #1062 review (final): an inline rule-provider's `format:` is
 /// report-only — the real loader defaults an unrecognized one to yaml and
 /// accepts the provider. The stand-in mirror treated it as a defect and
