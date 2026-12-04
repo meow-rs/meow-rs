@@ -309,15 +309,20 @@ def load_baseline_rust(baseline, current_path=None, key="rust"):
             if isinstance(v := get_nested(o, path), (int, float))
         ]
         if vals:
-            set_nested(base, path, statistics.median(vals))
+            median = exact_median(vals)
+            if median is not None:
+                set_nested(base, path, median)
 
     tps = [
         t
         for o in rusts
         if isinstance(t := get_throughput(o, THROUGHPUT_LABEL), (int, float))
     ]
+    throughput_median = exact_median(tps)
     base["throughput"] = (
-        [{"label": THROUGHPUT_LABEL, "gbps": statistics.median(tps)}] if tps else []
+        [{"label": THROUGHPUT_LABEL, "gbps": throughput_median}]
+        if throughput_median is not None
+        else []
     )
     return base
 
@@ -330,7 +335,9 @@ def compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions):
         if base_val is None or curr_val is None or base_val == 0:
             continue
 
-        delta = (curr_val - base_val) / abs(base_val)
+        delta = exact_relative_change(curr_val, base_val)
+        if delta is None:
+            continue
         regressed = exceeds_threshold_exactly(curr_val, base_val, higher_is_better, threshold)
         flag = "REGRESSED" if regressed else "ok"
         rows.append((f"{prefix}{label}", base_val, curr_val, delta * 100, flag))
@@ -341,12 +348,13 @@ def compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions):
     base_tp = get_throughput(base_obj, THROUGHPUT_LABEL)
     curr_tp = get_throughput(curr_obj, THROUGHPUT_LABEL)
     if base_tp and curr_tp and base_tp != 0:
-        delta = (curr_tp - base_tp) / abs(base_tp)
-        regressed = exceeds_threshold_exactly(curr_tp, base_tp, True, threshold)
-        flag = "REGRESSED" if regressed else "ok"
-        rows.append((f"{prefix}throughput {THROUGHPUT_LABEL} (Gbps)", base_tp, curr_tp, delta * 100, flag))
-        if regressed:
-            regressions.append(f"{prefix}throughput {THROUGHPUT_LABEL}")
+        delta = exact_relative_change(curr_tp, base_tp)
+        if delta is not None:
+            regressed = exceeds_threshold_exactly(curr_tp, base_tp, True, threshold)
+            flag = "REGRESSED" if regressed else "ok"
+            rows.append((f"{prefix}throughput {THROUGHPUT_LABEL} (Gbps)", base_tp, curr_tp, delta * 100, flag))
+            if regressed:
+                regressions.append(f"{prefix}throughput {THROUGHPUT_LABEL}")
 
 
 def usable_number(value):
@@ -435,7 +443,9 @@ def prior_result_files(baseline, current_path):
 
 
 def exact_decimal(value):
-    """Convert a finite JSON number to the decimal value it denotes."""
+    """Convert a finite JSON number or Decimal to the decimal value it denotes."""
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
     try:
@@ -447,6 +457,30 @@ def exact_decimal(value):
         return Decimal(str(value))
     except ValueError:
         return None
+
+
+def exact_median(values):
+    """Median of finite JSON numbers, ignoring values outside that domain."""
+    decimals = []
+    for value in values:
+        decimal = exact_decimal(value)
+        if decimal is not None:
+            decimals.append(decimal)
+    if not decimals:
+        return None
+    with localcontext() as context:
+        context.prec = 1000
+        return statistics.median(decimals)
+
+
+def exact_relative_change(current, reference):
+    current_decimal = exact_decimal(current)
+    reference_decimal = exact_decimal(reference)
+    if current_decimal is None or reference_decimal is None or reference_decimal == 0:
+        return None
+    with localcontext() as context:
+        context.prec = 1000
+        return (current_decimal - reference_decimal) / abs(reference_decimal)
 
 
 def exceeds_threshold_exactly(current, reference, higher_is_better, threshold):
@@ -510,7 +544,7 @@ def compare_sidecar_metrics(baseline_path, current_path, rows, regressions):
             print(f"coverage: {metric.label} skipped - {'; '.join(coverage_problems)}")
             continue
 
-        reference = statistics.median(prior_values)
+        reference = exact_median(prior_values)
         if reference == 0:
             print(
                 f"coverage: {metric.label} skipped - zero reference median; "
@@ -518,7 +552,9 @@ def compare_sidecar_metrics(baseline_path, current_path, rows, regressions):
             )
             continue
 
-        delta = (current_value - reference) / reference
+        delta = exact_relative_change(current_value, reference)
+        if delta is None:
+            continue
         regressed = exceeds_threshold_exactly(
             current_value,
             reference,

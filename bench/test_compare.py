@@ -318,6 +318,66 @@ class CompareTest(unittest.TestCase):
             self.assertIn("proxied: conn_rate (conns/s)", proc.stdout)
             self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
 
+    def test_headline_even_sample_exact_boundary_uses_decimal_median(self):
+        # The binary-float median of these samples is 4.199999999999999.
+        samples = [3.8, 4.1, 4.3, 5.4]
+        for current_value, expect_regression in ((5.04, False), (5.05, True)):
+            with self.subTest(current_value=current_value), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                history = root / "history"
+                for i, sample in enumerate(samples):
+                    write_run(history / f"run{i}", results=results_doc(p50=sample))
+                current = write_run(root / "current", results=results_doc(p50=current_value))
+
+                proc = run_compare(history, current)
+
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                regression_lines = [
+                    line for line in proc.stdout.splitlines()
+                    if line.startswith("latency p50 (µs) ") and "REGRESSED" in line
+                ]
+                self.assertEqual(bool(regression_lines), expect_regression, proc.stdout)
+
+    def test_headline_higher_is_better_exact_boundary_uses_decimal_median(self):
+        # The binary-float median of these samples is 1000.1500000000001.
+        samples = [900.0, 1000.1, 1000.2, 1100.0]
+        for current_value, expect_regression in ((800.12, False), (800.11, True)):
+            with self.subTest(current_value=current_value), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                history = root / "history"
+                for i, sample in enumerate(samples):
+                    write_run(history / f"run{i}", results=results_doc(conn_rate=sample))
+                current = write_run(root / "current", results=results_doc(conn_rate=current_value))
+
+                proc = run_compare(history, current)
+
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                regression_lines = [
+                    line for line in proc.stdout.splitlines()
+                    if line.startswith("conn_rate (conns/s) ") and "REGRESSED" in line
+                ]
+                self.assertEqual(bool(regression_lines), expect_regression, proc.stdout)
+
+    def test_headline_throughput_exact_boundary_uses_decimal_median(self):
+        # The binary-float median of these samples is 9.350000000000001.
+        samples = [8.0, 9.3, 9.4, 10.0]
+        for current_value, expect_regression in ((7.48, False), (7.47, True)):
+            with self.subTest(current_value=current_value), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                history = root / "history"
+                for i, sample in enumerate(samples):
+                    write_run(history / f"run{i}", results=results_doc(gbps=sample))
+                current = write_run(root / "current", results=results_doc(gbps=current_value))
+
+                proc = run_compare(history, current)
+
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                regression_lines = [
+                    line for line in proc.stdout.splitlines()
+                    if line.startswith("throughput 64 MB x 1 (Gbps) ") and "REGRESSED" in line
+                ]
+                self.assertEqual(bool(regression_lines), expect_regression, proc.stdout)
+
     def test_multiple_attempts_same_run_count_once_and_use_final_attempt(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -456,6 +516,54 @@ class CompareTest(unittest.TestCase):
                 regression_lines = [
                     line for line in proc.stdout.splitlines()
                     if line.startswith("idle bytes/conn ") and "REGRESSED" in line
+                ]
+                self.assertEqual(bool(regression_lines), expect_regression, proc.stdout)
+
+    def test_sidecar_even_sample_exact_boundary_uses_decimal_median(self):
+        # The binary-float median of these samples is 4.199999999999999.
+        samples = [3.8, 4.1, 4.3, 5.4]
+        for current_value, expect_regression in ((5.04, False), (5.05, True)):
+            with self.subTest(current_value=current_value), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                history = root / "history"
+                for i, sample in enumerate(samples):
+                    history_reload = dict(SIDECAR_NEUTRAL["reload"])
+                    history_reload["mean_reload_ms"] = sample
+                    write_run(history / f"run{i}", results=results_doc(), reload=history_reload)
+                current_reload = dict(SIDECAR_NEUTRAL["reload"])
+                current_reload["mean_reload_ms"] = current_value
+                current = write_run(root / "current", results=results_doc(), reload=current_reload)
+
+                proc = run_compare(history, current)
+
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                regression_lines = [
+                    line for line in proc.stdout.splitlines()
+                    if line.startswith("reload mean (ms) ") and "REGRESSED" in line
+                ]
+                self.assertEqual(bool(regression_lines), expect_regression, proc.stdout)
+
+    def test_sidecar_higher_is_better_even_sample_exact_boundary_uses_decimal_median(self):
+        # The binary-float median of these samples is 0.6000000000000001.
+        samples = [0.1, 0.1, 1.1, 2.0]
+        for current_value, expect_regression in ((0.48, False), (0.47, True)):
+            with self.subTest(current_value=current_value), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                history = root / "history"
+                for i, sample in enumerate(samples):
+                    history_reload = dict(SIDECAR_NEUTRAL["reload"])
+                    history_reload["pre_reload_conns_per_sec"] = sample
+                    write_run(history / f"run{i}", results=results_doc(), reload=history_reload)
+                current_reload = dict(SIDECAR_NEUTRAL["reload"])
+                current_reload["pre_reload_conns_per_sec"] = current_value
+                current = write_run(root / "current", results=results_doc(), reload=current_reload)
+
+                proc = run_compare(history, current)
+
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                regression_lines = [
+                    line for line in proc.stdout.splitlines()
+                    if line.startswith("reload pre rate (conns/s) ") and "REGRESSED" in line
                 ]
                 self.assertEqual(bool(regression_lines), expect_regression, proc.stdout)
 
