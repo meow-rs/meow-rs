@@ -59,7 +59,7 @@ use meow_dns::Resolver;
 use proxy_provider::ProxyProvider;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -203,6 +203,161 @@ pub fn effective_ipv6(raw_ipv6: Option<bool>) -> bool {
 /// sequential dialing.
 pub fn effective_tcp_concurrent(raw_tcp_concurrent: Option<bool>) -> bool {
     raw_tcp_concurrent.unwrap_or(true)
+}
+
+/// Effective strictness for operator-authored `rules:`, `sub-rules:`, and
+/// local rule-provider payloads. Issue #1062 deliberately splits this from
+/// the broad `strict` knob: omission is strict for local routing policy,
+/// while only an explicit `strict: false` selects the historical lenient
+/// rule admission. The broad proxy/DNS/provider-feed policy still defaults
+/// to lenient and must keep using `raw.strict.unwrap_or(false)`.
+pub fn effective_rule_strict(raw_strict: Option<bool>) -> bool {
+    raw_strict.unwrap_or(true)
+}
+
+/// Indexes of `rules:` items tracked as subscription contributions. Only an
+/// omitted `strict` key needs this split: explicit `true` historically
+/// strict-checked the merged table and explicit `false` is lenient already.
+/// The count multiset mirrors subscription removal, so a user-authored
+/// duplicate beyond the contributed count remains operator-authored.
+fn subscription_lenient_rule_indices(raw: &raw::RawConfig) -> HashSet<usize> {
+    let mut indexes = HashSet::new();
+    if raw.strict.is_some() {
+        return indexes;
+    }
+    let mut contributed: HashMap<&str, usize> = HashMap::new();
+    for subscription in raw.subscriptions.as_deref().unwrap_or(&[]) {
+        for rule in &subscription.applied_rules {
+            *contributed.entry(rule.as_str()).or_insert(0) += 1;
+        }
+    }
+    if contributed.is_empty() {
+        return indexes;
+    }
+    for (index, rule) in raw.rules.as_deref().unwrap_or(&[]).iter().enumerate() {
+        if let Some(count) = contributed.get_mut(rule.as_str()) {
+            *count -= 1;
+            indexes.insert(index);
+            if *count == 0 {
+                contributed.remove(rule.as_str());
+            }
+        }
+    }
+    indexes
+}
+
+/// Validate only the operator-authored rule admission policy for a forced
+/// API candidate. The normal rebuild can stop before rule parsing when an
+/// unrelated section is defective; the force fallback uses this independent
+/// check so it cannot persist malformed `rules:`/`sub-rules:` or a malformed
+/// local rule-provider payload under an omitted/`true` `strict` key. Geo
+/// databases are deliberately empty stand-ins here: this is shape admission,
+/// not route semantics, and GEOSITE/GEOIP data availability remains the
+/// loader's existing runtime concern.
+pub fn validate_rule_admission_candidate(
+    raw: &raw::RawConfig,
+    cache_dir: Option<&Path>,
+) -> Result<(), anyhow::Error> {
+    let rule_strict = effective_rule_strict(raw.strict);
+    let ctx = meow_rules::ParserContext {
+        geoip: Some(Arc::new(meow_rules::country_index::CountryIndex::default())),
+        asn: Some(Arc::new(meow_rules::asn_index::AsnIndex::default())),
+        geosite: Some(Arc::new(meow_rules::geosite::GeositeDB::empty())),
+    };
+
+    if let Some(providers) = raw.rule_providers.as_ref() {
+        // Parse local user-authored payloads with the same checked builders
+        // as the real load. Broad provider-definition strictness stays
+        // lenient here: force is allowed to bypass unrelated provider
+        // defects, but never the payload policy the document will persist.
+        let local: HashMap<_, _> = providers
+            .iter()
+            .filter(|(_, cfg)| matches!(cfg.provider_type.as_str(), "inline" | "file"))
+            .map(|(name, cfg)| (name.clone(), cfg.clone()))
+            .collect();
+        if !local.is_empty() {
+            let lookup: for<'a> fn(&'a str) -> Option<Arc<dyn Proxy>> = |_| None;
+            let prefetched = rule_provider::PrefetchedPayloads::default();
+            let mut dropped = DroppedProviders::default();
+            rule_provider::load_providers_prefetched_split(
+                &local,
+                cache_dir,
+                &ctx,
+                None,
+                &lookup,
+                &prefetched,
+                None,
+                false,
+                rule_strict,
+                &mut dropped,
+            )?;
+        }
+    }
+
+    // Rule-provider availability is part of rule shape only insofar as a
+    // minimally well-formed declaration registers a name. File/HTTP
+    // acquisition failures and remote payload defects still register empty
+    // sets; those operational concerns must not make this dry-run reject a
+    // syntactically valid rule.
+    let mut rulesets: HashMap<String, Arc<dyn meow_rules::RuleSet>> = HashMap::new();
+    if let Some(providers) = raw.rule_providers.as_ref() {
+        for (name, cfg) in providers {
+            let Ok(behavior) = cfg.behavior.parse::<meow_rules::RuleSetBehavior>() else {
+                continue;
+            };
+            let format_ok = cfg
+                .format
+                .as_deref()
+                .is_none_or(|format| format.parse::<meow_rules::RuleSetFormat>().is_ok());
+            let resolves = format_ok
+                && match cfg.provider_type.as_str() {
+                    "inline" => cfg.payload.is_some() && !cfg.interval.is_some_and(|i| i > 0),
+                    "file" => cfg.path.is_some(),
+                    "http" => cfg.url.is_some(),
+                    _ => false,
+                };
+            if resolves {
+                rulesets.insert(
+                    name.clone(),
+                    Arc::from(meow_rules::build_rule_set(behavior, &[], &ctx)),
+                );
+            }
+        }
+    }
+
+    let sub_rules = match raw.sub_rules.as_ref() {
+        Some(map) if !map.is_empty() => {
+            sub_rules_parser::parse_sub_rules(map, &rulesets, &ctx, rule_strict)?
+        }
+        _ => HashMap::new(),
+    };
+    if let Some(raw_rules) = raw.rules.as_deref() {
+        let lenient_items = subscription_lenient_rule_indices(raw);
+        rule_parser::parse_rules_full_with_lenient_items(
+            raw_rules,
+            &rulesets,
+            &ctx,
+            &sub_rules,
+            rule_strict,
+            Some(&lenient_items),
+        )?;
+        for (index, line) in raw_rules.iter().enumerate() {
+            if let Ok(Some(reference)) = sub_rules_parser::parse_sub_rule_reference(line) {
+                if !sub_rules.contains_key(&reference.name) {
+                    anyhow::bail!(rule_parser::rule_item_error(
+                        "rules",
+                        index,
+                        line.trim(),
+                        &format!(
+                            "SUB-RULE,{} references undefined sub-rule block",
+                            reference.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct DnsConfig {
@@ -2323,6 +2478,7 @@ pub fn rebuild_from_raw(raw: &raw::RawConfig) -> Result<RebuildResult, anyhow::E
         &meow_dns::new_dns_outbound_cell(),
         None,
         false,
+        None,
     )
 }
 
@@ -2404,6 +2560,7 @@ pub fn rebuild_from_raw_with_resolver(
         &dns_cell,
         shared_rule_providers,
         false,
+        None,
     )
 }
 
@@ -2438,6 +2595,37 @@ pub fn rebuild_from_raw_runtime(
     // resolve the same slot the running generation's leaves do.
     provider_dns_cell: &meow_dns::DnsOutboundCell,
 ) -> Result<RebuildResult, anyhow::Error> {
+    rebuild_from_raw_runtime_with_rule_strict(
+        raw,
+        resolver,
+        providers,
+        cache_dir,
+        provider_dialer_registry,
+        selection,
+        provider_dns_cell,
+        None,
+    )
+}
+
+/// [`rebuild_from_raw_runtime`] with an explicit effective rule-admission
+/// policy. API force retry uses this to keep the candidate's persisted
+/// `strict` semantics for `rules:`/`sub-rules:`/local rule-provider payloads
+/// while degrading unrelated sections leniently; ordinary callers pass
+/// `None` and derive the policy from the candidate itself.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the runtime rebuild wires several independent live-owner slots"
+)]
+pub fn rebuild_from_raw_runtime_with_rule_strict(
+    raw: &raw::RawConfig,
+    resolver: Option<&meow_dns::ResolverSlot>,
+    providers: &HashMap<String, Arc<ProxyProvider>>,
+    cache_dir: Option<&Path>,
+    provider_dialer_registry: &meow_proxy::dialer::ProxyRegistry,
+    selection: &meow_proxy::SelectionBacking,
+    provider_dns_cell: &meow_dns::DnsOutboundCell,
+    rule_strict_override: Option<bool>,
+) -> Result<RebuildResult, anyhow::Error> {
     // This lane always runs on a blocking thread (spawn_blocking in the
     // API/subscription callers), so the lazy store open is safe inline.
     let store_selected = resolve_profile(raw).store_selected;
@@ -2456,6 +2644,7 @@ pub fn rebuild_from_raw_runtime(
         provider_dns_cell,
         None,
         true,
+        rule_strict_override,
     )
 }
 
@@ -2486,6 +2675,7 @@ pub fn rebuild_from_raw_with_cache_dir(
         &dns_cell,
         None,
         false,
+        None,
     )
 }
 
@@ -2555,6 +2745,13 @@ pub async fn parse_dns_from_raw(
                         Arc::clone,
                     ),
                     dialer_registry.cloned(),
+                    raw.strict.unwrap_or(false),
+                    // This auxiliary DNS-only load is not the rule-admission
+                    // authority: startup/PUT parse the same local payloads in
+                    // the main rebuild before these matchers are committed.
+                    // Keeping the broad strict value here preserves explicit
+                    // strictness without letting a payload-blind geo context
+                    // manufacture an admission failure (issue #1062).
                     raw.strict.unwrap_or(false),
                 )
                 .await?
@@ -4556,6 +4753,11 @@ fn rebuild_from_raw_impl(
     // (`rebuild_from_raw_runtime`); startup ensures it in `build_config`,
     // and validation/test rebuilds must not reach the network.
     fetch_geodata: bool,
+    // Normally derived from `raw.strict`. The forced API retry supplies the
+    // candidate's original effective rule policy while leniently degrading
+    // unrelated sections, so force cannot launder invalid routing policy
+    // into a persisted document (issue #1062).
+    rule_strict_override: Option<bool>,
 ) -> Result<RebuildResult, anyhow::Error> {
     // `global-ua` gate first: an invalid UA is a Class A rejection for
     // every candidate — validate only; the live process-global is
@@ -4590,6 +4792,10 @@ fn rebuild_from_raw_impl(
     // build, so a remote feed cannot veto the daemon (Option C origin
     // split).
     let strict = raw.strict.unwrap_or(false);
+    // Issue #1062: omission is strict only for operator-authored routing
+    // policy. Keep the broad lenient default above for proxies, DNS,
+    // provider definitions, and third-party feeds.
+    let rule_strict = rule_strict_override.unwrap_or_else(|| effective_rule_strict(raw.strict));
 
     // Subscription names key the `applied-*` contribution tracking (issue
     // #640): two entries sharing a name would split ownership bookkeeping —
@@ -4755,7 +4961,7 @@ fn rebuild_from_raw_impl(
     let rule_providers = match shared_providers {
         Some(shared) => shared,
         None => match raw.rule_providers.as_ref() {
-            Some(map) if !map.is_empty() => rule_provider::load_providers_prefetched(
+            Some(map) if !map.is_empty() => rule_provider::load_providers_prefetched_split(
                 map,
                 cache_dir,
                 ctx,
@@ -4764,6 +4970,7 @@ fn rebuild_from_raw_impl(
                 &payloads,
                 Some(registry),
                 strict,
+                rule_strict,
                 &mut dropped,
             )?,
             _ => HashMap::new(),
@@ -4775,17 +4982,19 @@ fn rebuild_from_raw_impl(
     // `rules:` can resolve against already-built blocks.
     let sub_rules = match raw.sub_rules.as_ref() {
         Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules(map, &ruleset_map, ctx, strict)?
+            sub_rules_parser::parse_sub_rules(map, &ruleset_map, ctx, rule_strict)?
         }
         _ => HashMap::new(),
     };
 
-    let rules = rule_parser::parse_rules_full(
+    let subscription_lenient_items = subscription_lenient_rule_indices(raw);
+    let rules = rule_parser::parse_rules_full_with_lenient_items(
         raw.rules.as_deref().unwrap_or(&[]),
         &ruleset_map,
         ctx,
         &sub_rules,
-        strict,
+        rule_strict,
+        Some(&subscription_lenient_items),
     )?;
 
     // Validate: any `SUB-RULE` reference in top-level rules must point at a
@@ -4795,13 +5004,18 @@ fn rebuild_from_raw_impl(
     // well-formed reference head counts: a malformed one fails at the
     // parse stage, so skipping it here leaves exactly one error channel.
     if let Some(raw_rules) = raw.rules.as_deref() {
-        for line in raw_rules {
+        for (index, line) in raw_rules.iter().enumerate() {
             if let Ok(Some(reference)) = sub_rules_parser::parse_sub_rule_reference(line) {
                 if !sub_rules.contains_key(&reference.name) {
-                    return Err(anyhow::anyhow!(
-                        "rules: SUB-RULE,{} references undefined sub-rule block",
-                        reference.name
-                    ));
+                    return Err(anyhow::anyhow!(rule_parser::rule_item_error(
+                        "rules",
+                        index,
+                        line.trim(),
+                        &format!(
+                            "SUB-RULE,{} references undefined sub-rule block",
+                            reference.name
+                        ),
+                    )));
                 }
             }
         }
@@ -4952,6 +5166,7 @@ async fn rebuild_from_raw_impl_async(
             &provider_dns_cell,
             shared_providers,
             false,
+            None,
         )
     })
     .await
@@ -4974,6 +5189,7 @@ async fn load_rule_providers_async(
     // outlive this route generation (issue #533).
     dialer_registry: Option<meow_proxy::dialer::ProxyRegistry>,
     strict: bool,
+    local_payload_strict: bool,
 ) -> Result<
     (
         HashMap<String, Arc<rule_provider::RuleProvider>>,
@@ -4984,7 +5200,7 @@ async fn load_rule_providers_async(
     spawn_blocking_with_current_dispatcher(move || {
         let lookup = |name: &str| proxies.get(name).cloned();
         let mut dropped = DroppedProviders::default();
-        rule_provider::load_providers_prefetched(
+        rule_provider::load_providers_prefetched_split(
             &raw_providers,
             cache_dir.as_deref(),
             &ctx,
@@ -4993,6 +5209,7 @@ async fn load_rule_providers_async(
             &provider_payloads,
             dialer_registry.as_ref(),
             strict,
+            local_payload_strict,
             &mut dropped,
         )
         .map(|providers| (providers, dropped))
@@ -10124,6 +10341,7 @@ async fn build_config_inner(
                 Arc::clone(&provider_payloads),
                 Some(dialer_registry.clone()),
                 raw.strict.unwrap_or(false),
+                effective_rule_strict(raw.strict),
             )
             .await?;
             dropped_providers.take_rule(&mut dropped);
@@ -14209,6 +14427,234 @@ rule-providers:
             panic!("`..` traversal in rule-provider path must fail the rebuild");
         };
         assert!(err.to_string().contains("escapes"), "unexpected: {err}");
+    }
+}
+
+#[cfg(test)]
+mod rule_admission_default_tests {
+    //! Issue #1062: omitted `strict` is strict for operator-authored rules,
+    //! sub-rules, and local rule-provider payloads; only `strict: false`
+    //! keeps the historical lenient drops.
+    use super::*;
+
+    fn raw_config(yaml: &str) -> raw::RawConfig {
+        serde_saphyr::from_str(yaml).unwrap()
+    }
+
+    fn with_strict(strict: Option<bool>, body: &str) -> String {
+        match strict {
+            Some(value) => format!("strict: {value}\n{body}"),
+            None => body.to_string(),
+        }
+    }
+
+    #[test]
+    fn omitted_strict_rejects_bad_rule_with_original_item_position() {
+        let body = r#"
+rules:
+  - ""
+  - '# a comment still occupies an item position'
+  - NOSUCHRULE,x,DIRECT
+  - MATCH,DIRECT
+"#;
+        for strict in [None, Some(true)] {
+            let Err(err) = rebuild_from_raw(&raw_config(&with_strict(strict, body))) else {
+                panic!("strict rule admission must reject the unknown rule type");
+            };
+            let msg = format!("{err:#}");
+            assert!(msg.contains("rules item 3"), "unexpected: {msg}");
+            assert!(msg.contains("\"NOSUCHRULE,x,DIRECT\""), "unexpected: {msg}");
+            assert!(msg.contains("unknown rule type"), "unexpected: {msg}");
+        }
+
+        let raw = raw_config(&with_strict(Some(false), body));
+        let result = rebuild_from_raw(&raw).expect("explicit strict false stays lenient");
+        assert_eq!(result.rules.len(), 1);
+    }
+
+    #[test]
+    fn valid_rules_are_accepted_for_every_strict_spelling() {
+        let body = r#"
+rules:
+  - DOMAIN,example.com,DIRECT
+  - IP-CIDR,1.1.1.1/32,DIRECT,no-resolve
+  - MATCH,DIRECT
+"#;
+        for strict in [None, Some(false), Some(true)] {
+            let result = rebuild_from_raw(&raw_config(&with_strict(strict, body)))
+                .expect("valid rules must admit under every strict spelling");
+            assert_eq!(result.rules.len(), 3);
+        }
+    }
+
+    #[test]
+    fn omitted_strict_does_not_broaden_non_rule_strictness() {
+        let body = r#"
+proxies:
+  - { name: broken, type: nosuchtype }
+rules:
+  - MATCH,DIRECT
+"#;
+        let result = rebuild_from_raw(&raw_config(body))
+            .expect("omitted strict must keep broad proxy leniency");
+        assert!(result.proxies.contains_key("broken"));
+
+        let strict = raw_config(&with_strict(Some(true), body));
+        assert!(
+            rebuild_from_raw(&strict).is_err(),
+            "explicit strict true keeps its broader proxy admission"
+        );
+    }
+
+    #[test]
+    fn omitted_strict_rejects_missing_rule_provider_reference() {
+        let body = r#"
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+"#;
+        for strict in [None, Some(true)] {
+            let Err(err) = rebuild_from_raw(&raw_config(&with_strict(strict, body))) else {
+                panic!("a missing provider reference must reject");
+            };
+            let msg = format!("{err:#}");
+            assert!(msg.contains("rules item 1"), "unexpected: {msg}");
+            assert!(msg.contains("\"RULE-SET,ads,REJECT\""), "unexpected: {msg}");
+            assert!(
+                msg.contains("unknown rule-provider 'ads'"),
+                "unexpected: {msg}"
+            );
+        }
+        let result = rebuild_from_raw(&raw_config(&with_strict(Some(false), body)))
+            .expect("explicit strict false keeps warn-and-skip");
+        assert_eq!(result.rules.len(), 1);
+    }
+
+    #[test]
+    fn omitted_strict_rejects_dead_domain_inside_sub_rule() {
+        let body = r#"
+sub-rules:
+  blk:
+    - DOMAIN,x.com.,DIRECT
+rules:
+  - SUB-RULE,blk
+  - MATCH,DIRECT
+"#;
+        for strict in [None, Some(true)] {
+            let Err(err) = rebuild_from_raw(&raw_config(&with_strict(strict, body))) else {
+                panic!("a dead nested domain payload must reject");
+            };
+            let msg = format!("{err:#}");
+            assert!(msg.contains("sub-rules 'blk' item 1"), "unexpected: {msg}");
+            assert!(msg.contains("dead domain payload"), "unexpected: {msg}");
+        }
+        rebuild_from_raw(&raw_config(&with_strict(Some(false), body)))
+            .expect("explicit strict false keeps the parsed defective domain rule");
+    }
+
+    #[test]
+    fn omitted_strict_rejects_malformed_inline_provider_entry() {
+        let body = r#"
+rule-providers:
+  local:
+    type: inline
+    behavior: classical
+    payload:
+      - DOMAIN,example.com,DIRECT
+      - MATCH
+rules:
+  - RULE-SET,local,DIRECT
+"#;
+        for strict in [None, Some(true)] {
+            let Err(err) = rebuild_from_raw(&raw_config(&with_strict(strict, body))) else {
+                panic!("a malformed inline provider entry must reject");
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("rule-provider 'local' inline payload item 2"),
+                "unexpected: {msg}"
+            );
+            assert!(msg.contains("\"MATCH\""), "unexpected: {msg}");
+        }
+        rebuild_from_raw(&raw_config(&with_strict(Some(false), body)))
+            .expect("explicit strict false keeps lenient provider-entry drops");
+    }
+
+    #[test]
+    fn omitted_strict_keeps_subscription_rules_remote_but_checks_local_rules() {
+        let mut raw = raw_config(
+            r#"
+subscriptions:
+  - name: feed
+    url: https://example.com/feed.yaml
+    applied-rules:
+      - NOSUCHRULE,remote,DIRECT
+rules:
+  - NOSUCHRULE,remote,DIRECT
+  - MATCH,DIRECT
+"#,
+        );
+        let result = rebuild_from_raw(&raw)
+            .expect("a tracked malformed subscription rule remains remote lenient content");
+        assert_eq!(result.rules.len(), 1);
+
+        raw.rules
+            .as_mut()
+            .unwrap()
+            .push("NOSUCHRULE,local,DIRECT".into());
+        let Err(err) = rebuild_from_raw(&raw) else {
+            panic!("the operator-authored invalid rule must still reject");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("rules item 3"), "unexpected: {msg}");
+        assert!(msg.contains("NOSUCHRULE,local"), "unexpected: {msg}");
+
+        raw.strict = Some(true);
+        let Err(err) = rebuild_from_raw(&raw) else {
+            panic!("explicit strict true keeps strict-checking the merged feed");
+        };
+        assert!(
+            format!("{err:#}").contains("NOSUCHRULE,remote"),
+            "unexpected: {err:#}"
+        );
+    }
+
+    #[test]
+    fn omitted_strict_rejects_malformed_file_provider_entry_with_path_and_item() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("local.txt"),
+            "# comment occupies item one\nDOMAIN,example.com,DIRECT\nMATCH\n",
+        )
+        .unwrap();
+        let body = r#"
+rule-providers:
+  local:
+    type: file
+    behavior: classical
+    format: text
+    path: local.txt
+rules:
+  - RULE-SET,local,DIRECT
+"#;
+        for strict in [None, Some(true)] {
+            let raw = raw_config(&with_strict(strict, body));
+            let Err(err) = rebuild_from_raw_with_resolver(
+                &raw,
+                None,
+                Some(dir.path()),
+                &HashMap::new(),
+                None,
+                &meow_proxy::SelectionBacking::unpersisted(),
+            ) else {
+                panic!("a malformed file provider entry must reject");
+            };
+            let msg = format!("{err:#}");
+            assert!(msg.contains("rule-provider 'local'"), "unexpected: {msg}");
+            assert!(msg.contains("local.txt"), "unexpected: {msg}");
+            assert!(msg.contains("item 3"), "unexpected: {msg}");
+            assert!(msg.contains("\"MATCH\""), "unexpected: {msg}");
+        }
     }
 }
 

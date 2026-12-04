@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use meow_common::{Rule, RuleType};
@@ -7,10 +7,37 @@ use tracing::warn;
 
 use crate::sub_rules_parser::{build_sub_rule_rule, parse_sub_rule_reference, SubRuleBlocks};
 
+/// Quote one operator-authored item for an admission error, bounded so a
+/// pathological scalar cannot echo a whole document into a log or API
+/// response. Rust's string debug form supplies the escaping; an ellipsis
+/// inside the quoted text marks truncation.
+pub(crate) fn quote_config_item(item: &str) -> String {
+    const MAX_ITEM_BYTES: usize = 160;
+    if item.len() <= MAX_ITEM_BYTES {
+        return format!("{item:?}");
+    }
+    let mut end = MAX_ITEM_BYTES;
+    while !item.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{:?}", format!("{}…", &item[..end]))
+}
+
+/// One admission diagnostic in the contract shape: source, one-based
+/// original item number, quoted item, then the underlying reason.
+pub(crate) fn rule_item_error(source: &str, index: usize, item: &str, reason: &str) -> String {
+    format!(
+        "{source} item {}: {}: {reason}",
+        index + 1,
+        quote_config_item(item)
+    )
+}
+
 /// Parse rules with no rule-providers or sub-rule blocks available.
 ///
-/// `strict` (top-level `strict: true`, issue #533) promotes an unparseable
-/// rule from warn-and-skip to a hard error.
+/// `strict` promotes an unparseable rule from warn-and-skip to a hard error.
+/// It is the effective routing-admission policy, not always the raw
+/// `strict: true` spelling (issue #1062).
 pub fn parse_rules(
     raw_rules: &[String],
     ctx: &ParserContext,
@@ -34,8 +61,8 @@ pub fn parse_rules_with_providers(
 /// Parse the `rules:` block with full resolver context — providers, ctx,
 /// and pre-resolved sub-rule blocks for `SUB-RULE,<name>` entries.
 ///
-/// `strict` (top-level `strict: true`, issue #533) promotes an unparseable
-/// rule from warn-and-skip to a hard config error.
+/// `strict` promotes an unparseable rule from warn-and-skip to a hard config
+/// error. Callers pass the effective routing-admission policy.
 pub fn parse_rules_full(
     raw_rules: &[String],
     providers: &HashMap<String, Arc<dyn RuleSet>>,
@@ -43,12 +70,32 @@ pub fn parse_rules_full(
     sub_rules: &SubRuleBlocks,
     strict: bool,
 ) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
+    parse_rules_full_with_lenient_items(raw_rules, providers, ctx, sub_rules, strict, None)
+}
+
+/// [`parse_rules_full`] with per-item leniency for third-party subscription
+/// rule contributions. `strict` remains the operator-authored policy;
+/// indexes in `lenient_items` keep the historical warn-and-skip behavior
+/// even when omitted `strict` is strict for the local document (issue #1062).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parser needs every routing namespace"
+)]
+pub(crate) fn parse_rules_full_with_lenient_items(
+    raw_rules: &[String],
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
+    sub_rules: &SubRuleBlocks,
+    strict: bool,
+    lenient_items: Option<&HashSet<usize>>,
+) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
     let mut rules: Vec<Box<dyn Rule>> = Vec::new();
-    for line in raw_rules {
-        let line = line.trim();
+    for (index, raw_line) in raw_rules.iter().enumerate() {
+        let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let item_strict = strict && !lenient_items.is_some_and(|items| items.contains(&index));
         match parse_one_rule_or_subrule(line, providers, ctx, sub_rules) {
             Ok(rule) => {
                 // A domain rule payload that can never equal/match the
@@ -59,9 +106,9 @@ pub fn parse_rules_full(
                 // silent match-all (issue #869). Lenient warns and keeps
                 // the rule; strict fails the load.
                 if let Some(reason) = domain_payload_defect(rule.as_ref()) {
-                    let message = format!("rules: '{line}' has {reason}");
-                    if strict {
-                        return Err(anyhow::anyhow!("{message} (strict mode)"));
+                    let message = rule_item_error("rules", index, line, reason);
+                    if item_strict {
+                        return Err(anyhow::anyhow!("{message}"));
                     }
                     warn!("{message}");
                 }
@@ -74,12 +121,19 @@ pub fn parse_rules_full(
                 // route by a different rule than written.
                 if meow_rules::line_mentions_rematch_name(line) {
                     return Err(anyhow::anyhow!(
-                        "rules: malformed REMATCH-NAME predicate in '{line}': {e}"
+                        "{}",
+                        rule_item_error(
+                            "rules",
+                            index,
+                            line,
+                            &format!("malformed REMATCH-NAME predicate: {e}"),
+                        )
                     ));
                 }
-                if strict {
+                if item_strict {
                     return Err(anyhow::anyhow!(
-                        "rules: failed to parse '{line}' (strict mode): {e}"
+                        "{}",
+                        rule_item_error("rules", index, line, e.as_str())
                     ));
                 }
                 warn!("Failed to parse rule '{}': {}", line, e);
@@ -264,6 +318,17 @@ mod tests {
         ));
         map.insert("doms".to_string(), doms);
         map
+    }
+
+    #[test]
+    fn quote_config_item_escapes_and_bounds_the_echo() {
+        assert_eq!(quote_config_item("a\nb\"c"), "\"a\\nb\\\"c\"");
+
+        let long = format!("{}é", "x".repeat(200));
+        let quoted = quote_config_item(&long);
+        assert!(quoted.starts_with("\"xxx"), "{quoted}");
+        assert!(quoted.ends_with("…\""), "{quoted}");
+        assert!(quoted.len() < 180, "{quoted}");
     }
 
     /// Issue #625 — `SUB-RULE,<name>` takes exactly one field: a third

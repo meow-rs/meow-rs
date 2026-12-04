@@ -140,7 +140,7 @@ mod tests {
             proxy-groups:\n  - {name: selected, type: select, proxies: [upstream, tcp-only]}\n\
             dns:\n  enable: true\n  use-system-hosts: false\n\
               \x20 nameserver: ['udp://192.0.2.53:53#selected']\n\
-            rules: [MATCH,selected]\n",
+            rules: ['MATCH,selected']\n",
         )
         .await
         .unwrap();
@@ -189,7 +189,7 @@ mod tests {
             proxy-groups:\n  - {name: sel, type: select, proxies: [dns-out]}\n\
             dns:\n  enable: true\n  use-system-hosts: false\n\
               \x20 nameserver: ['udp://192.0.2.53:53#dns-out', 'udp://192.0.2.54:53#sel']\n\
-            rules: [MATCH,dns-out]\n",
+            rules: ['MATCH,dns-out']\n",
         )
         .await
         .unwrap();
@@ -218,7 +218,7 @@ mod tests {
             proxies:\n  - {name: upstream, type: direct}\n\
             dns:\n  enable: true\n  use-system-hosts: false\n\
               \x20 nameserver: ['udp://192.0.2.53:53#upstream']\n\
-            rules: [MATCH,upstream]\n",
+            rules: ['MATCH,upstream']\n",
         )
         .await
         .unwrap();

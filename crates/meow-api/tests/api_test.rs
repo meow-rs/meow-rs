@@ -11995,6 +11995,104 @@ async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> Stat
     put_config_yaml_response(state, yaml, force).await.status()
 }
 
+/// Issue #1062: rule admission is strict when `strict` is omitted, including
+/// on the forced fallback lane. Explicit `strict: false` is the only spelling
+/// that may persist ordinary malformed rule entries leniently.
+#[tokio::test]
+async fn put_configs_rule_admission_strict_default_and_force_gate() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let live_rules_before = body_json(api_call(&state, "GET", "/rules").await).await;
+    const BAD_RULES: &str = "mode: rule\nrules:\n  - MATCH\n";
+
+    let resp = put_config_yaml_response(&state, BAD_RULES, false).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(resp).await;
+    assert!(body.contains("rules item 1"), "unexpected: {body}");
+    assert!(body.contains("MATCH"), "unexpected: {body}");
+    assert_ne!(
+        state.raw_config.read().rules.as_deref(),
+        Some(&["MATCH".to_string()][..]),
+        "a rejected candidate must not replace the committed document"
+    );
+    assert_eq!(
+        body_json(api_call(&state, "GET", "/rules").await).await,
+        live_rules_before,
+        "a rejected candidate must not replace live routing"
+    );
+
+    assert_eq!(
+        put_config_yaml(&state, &format!("strict: false\n{BAD_RULES}"), false).await,
+        StatusCode::NO_CONTENT,
+        "explicit strict false keeps the historical lenient commit"
+    );
+    assert_eq!(state.raw_config.read().strict, Some(false));
+
+    // Force a fresh lane with duplicate groups: both full builds fail before
+    // or outside rule parsing, so this exercises the independent fallback
+    // admission gate rather than the ordinary rebuild error.
+    let state = test_state(test_raw_config());
+    let force_live_rules_before = body_json(api_call(&state, "GET", "/rules").await).await;
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+    let resp = put_config_yaml_response(
+        &state,
+        &format!("mode: rule\n{UNBUILDABLE}rules:\n  - MATCH\n"),
+        true,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not launder a malformed omitted-strict rules section"
+    );
+    assert!(
+        state.raw_config.read().proxy_groups.is_none(),
+        "the rejected forced candidate must leave the committed document alone"
+    );
+    assert_eq!(
+        body_json(api_call(&state, "GET", "/rules").await).await,
+        force_live_rules_before,
+        "the rejected forced candidate must leave live routing alone"
+    );
+
+    let resp = put_config_yaml_response(
+        &state,
+        &format!(
+            "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+             \x20 local:\n\
+             \x20   type: inline\n\
+             \x20   behavior: classical\n\
+             \x20   payload:\n\
+             \x20     - MATCH\n\
+             rules:\n  - RULE-SET,local,DIRECT\n"
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not launder a malformed omitted-strict local provider payload"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected forced provider candidate must leave the committed document alone"
+    );
+
+    assert_eq!(
+        put_config_yaml(
+            &state,
+            &format!("strict: false\nmode: rule\n{UNBUILDABLE}rules:\n  - MATCH\n"),
+            true,
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+        "explicit strict false preserves the forced verbatim fallback"
+    );
+}
+
 /// The strict PUT response is an operator/API diagnostic surface too: a
 /// SIP003 string-form private key must not be echoed through the plugin
 /// loader's path-oriented error (codex r2).

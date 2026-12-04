@@ -38,6 +38,7 @@ use crate::proxy_provider::{
     BACKGROUND_RETRY_MAX, BACKGROUND_RETRY_MIN, MAX_REVALIDATION_ATTEMPTS,
 };
 use crate::raw::RawRuleProvider;
+use crate::rule_parser::rule_item_error;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -323,9 +324,16 @@ impl RuleProvider {
         // REMATCH-NAME gate that armed at load applies again; http bytes
         // stay third-party content (issue #974).
         let local = self.provider_type == ProviderType::File;
+        let provider_name = self.name.clone();
+        let vehicle = self.vehicle.clone();
         let (boxed, parsed_as) = crate::spawn_blocking_with_current_dispatcher(move || {
+            let source = if local {
+                format!("rule-provider '{provider_name}' file '{vehicle}' payload")
+            } else {
+                format!("rule-provider '{provider_name}' http payload")
+            };
             let parsed = parse_bytes_to_ruleset_with_format(
-                &bytes, behavior, format, &ctx_clone, strict, local,
+                &bytes, behavior, format, &ctx_clone, strict, local, &source,
             )?;
             // Persist the payload only *after* the parse succeeds so the
             // cache always holds the last usable payload — a cache-first
@@ -1075,6 +1083,41 @@ pub fn load_providers_prefetched(
     strict: bool,
     dropped: &mut DroppedProviders,
 ) -> Result<HashMap<String, Arc<RuleProvider>>, anyhow::Error> {
+    load_providers_prefetched_split(
+        raw_providers,
+        cache_dir,
+        ctx,
+        default_proxy,
+        lookup,
+        prefetched,
+        dialer_registry,
+        strict,
+        strict,
+        dropped,
+    )
+}
+
+/// [`load_providers_prefetched`] with issue #1062's split admission:
+/// `strict` remains the broad provider-definition/remote-feed policy, while
+/// `local_payload_strict` independently controls operator-authored
+/// `file:`/`inline:` payload entries. Omitted `strict` callers pass
+/// `(false, true)`; explicit values pass the same value for both.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct piece of one provider's load context"
+)]
+pub fn load_providers_prefetched_split(
+    raw_providers: &HashMap<String, RawRuleProvider>,
+    cache_dir: Option<&Path>,
+    ctx: &ParserContext,
+    default_proxy: Option<&Arc<dyn Proxy>>,
+    lookup: ProxyLookup<'_>,
+    prefetched: &PrefetchedPayloads,
+    dialer_registry: Option<&meow_proxy::dialer::ProxyRegistry>,
+    strict: bool,
+    local_payload_strict: bool,
+    dropped: &mut DroppedProviders,
+) -> Result<HashMap<String, Arc<RuleProvider>>, anyhow::Error> {
     let mut out = HashMap::new();
     if raw_providers.is_empty() {
         return Ok(out);
@@ -1099,6 +1142,7 @@ pub fn load_providers_prefetched(
             None
         };
         let payload = prefetched.entries.get(name);
+        let local_payload = matches!(cfg.provider_type.as_str(), "inline" | "file");
         match load_one(
             name,
             cfg,
@@ -1109,6 +1153,7 @@ pub fn load_providers_prefetched(
             prefetched.user_agent(),
             dialer_registry,
             strict,
+            local_payload_strict,
         ) {
             Ok(provider) => {
                 debug!(
@@ -1145,9 +1190,14 @@ pub fn load_providers_prefetched(
                 }
                 out.insert(name.clone(), Arc::new(*provider));
             }
-            Err(e) if strict => {
+            Err(e)
+                if strict
+                    || (local_payload
+                        && local_payload_strict
+                        && matches!(e, LoadError::Payload(_))) =>
+            {
                 return Err(anyhow::anyhow!(
-                    "rule-provider '{name}' failed to load (strict mode): {e:#}"
+                    "rule-provider '{name}' failed to load: {e:#}"
                 ));
             }
             Err(e) => {
@@ -1240,13 +1290,14 @@ fn load_one(
     fetch_user_agent: Option<&str>,
     dialer_registry: Option<&meow_proxy::dialer::ProxyRegistry>,
     strict: bool,
+    local_payload_strict: bool,
 ) -> Result<RuleProvider, LoadError> {
     let behavior: RuleSetBehavior = cfg
         .behavior
         .parse()
         .map_err(|e: String| LoadError::Defect(anyhow!("{e}")))?;
     match cfg.provider_type.as_str() {
-        "inline" => load_inline(name, cfg, behavior, ctx, strict),
+        "inline" => load_inline(name, cfg, behavior, ctx, local_payload_strict),
         "file" => load_file(
             name,
             cfg,
@@ -1254,7 +1305,7 @@ fn load_one(
             behavior,
             ctx,
             prefetched.and_then(Prefetched::bytes),
-            strict,
+            local_payload_strict,
         ),
         "http" => load_http(
             name,
@@ -1312,17 +1363,71 @@ fn filter_malformed_rematch_entries(
         .collect()
 }
 
+/// A payload entry with its one-based position in the original payload
+/// document. Blank and comment entries still occupy positions; they are
+/// filtered only after indexing so diagnostics do not renumber user input.
+#[derive(Clone)]
+struct PayloadEntry {
+    index: usize,
+    text: String,
+}
+
+fn indexed_entries(entries: &[String]) -> Vec<PayloadEntry> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, text)| PayloadEntry {
+            index,
+            text: text.clone(),
+        })
+        .collect()
+}
+
+/// Checked payload construction with the source/item/quoted-entry contract
+/// of issue #1062. This reuses the same behavior-specific builders as
+/// [`build_rule_set_checked`]; only the diagnostic framing differs.
+fn build_indexed_rule_set_checked(
+    behavior: RuleSetBehavior,
+    entries: &[PayloadEntry],
+    ctx: &ParserContext,
+    source: &str,
+) -> Result<Box<dyn RuleSet>, String> {
+    macro_rules! build {
+        ($builder:expr) => {{
+            let mut builder = $builder;
+            for entry in entries {
+                builder.push_checked(&entry.text).map_err(|reason| {
+                    rule_item_error(source, entry.index, entry.text.trim(), &reason)
+                })?;
+            }
+            builder.build()
+        }};
+    }
+    match behavior {
+        RuleSetBehavior::Domain => Ok(Box::new(build!(
+            meow_rules::rule_set::DomainRuleSetBuilder::new()
+        ))),
+        RuleSetBehavior::IpCidr => Ok(Box::new(build!(
+            meow_rules::rule_set::IpCidrRuleSetBuilder::new()
+        ))),
+        RuleSetBehavior::Classical => Ok(Box::new(build!(
+            meow_rules::rule_set::ClassicalRuleSetBuilder::new(ctx)
+        ))),
+    }
+}
+
 /// Parse payload bytes into a rule set, honoring `strict` per-entry: strict
-/// uses [`build_rule_set_checked`] so one malformed line fails the payload
-/// instead of installing a partial set (issue #533).
+/// uses the checked behavior-specific builders so one malformed line fails
+/// the payload instead of installing a partial set (issue #533).
 fn entries_to_rule_set(
     behavior: RuleSetBehavior,
     entries: &[String],
     ctx: &ParserContext,
     strict: bool,
+    source: &str,
 ) -> Result<Box<dyn RuleSet>, LoadError> {
     if strict {
-        build_rule_set_checked(behavior, entries, ctx)
+        build_indexed_rule_set_checked(behavior, &indexed_entries(entries), ctx, source)
             .map_err(|e| LoadError::Payload(anyhow!("{e}")))
     } else {
         // Inline `payload:` is authored in the config itself — local: a
@@ -1350,7 +1455,8 @@ fn load_inline(
             "rule-provider '{name}': inline type requires `payload:`"
         ))
     })?;
-    let rules = entries_to_rule_set(behavior, payload, ctx, strict)?;
+    let source = format!("rule-provider '{name}' inline payload");
+    let rules = entries_to_rule_set(behavior, payload, ctx, strict, &source)?;
     // `format:` does not apply to a payload written in the config itself,
     // but a declared one is still what the provider reports.
     let declared = parse_explicit_format(cfg)
@@ -1438,9 +1544,16 @@ fn load_file(
     };
     // A file provider's payload is user-authored bytes — local for the
     // REMATCH-NAME structural gate (issue #974).
-    let parsed =
-        parse_bytes_to_ruleset_with_format(bytes, behavior, explicit_format, ctx, strict, true)
-            .map_err(LoadError::Payload)?;
+    let parsed = parse_bytes_to_ruleset_with_format(
+        bytes,
+        behavior,
+        explicit_format,
+        ctx,
+        strict,
+        true,
+        &format!("rule-provider '{name}' file '{}' payload", path.display()),
+    )
+    .map_err(LoadError::Payload)?;
     provider.fill_fresh(parsed);
     Ok(provider)
 }
@@ -1532,7 +1645,15 @@ fn load_http(
         }
     };
     let parse = |bytes: &[u8]| {
-        parse_bytes_to_ruleset_with_format(bytes, behavior, explicit_format, ctx, strict, false)
+        parse_bytes_to_ruleset_with_format(
+            bytes,
+            behavior,
+            explicit_format,
+            ctx,
+            strict,
+            false,
+            &format!("rule-provider '{name}' http payload"),
+        )
     };
     match entry {
         // Caller-supplied bytes for an http provider are still remote
@@ -1748,35 +1869,37 @@ fn parse_bytes_to_ruleset_with_format(
     ctx: &ParserContext,
     strict: bool,
     local: bool,
+    source: &str,
 ) -> Result<(Box<dyn RuleSet>, RuleSetFormat)> {
     let use_mrs = explicit_format == Some(RuleSetFormat::Mrs) || is_mrs_bytes(bytes);
     if use_mrs {
         return build_rule_set_from_mrs_with_behavior(bytes, ctx, Some(behavior), strict)
             .map(|rules| (rules, RuleSetFormat::Mrs))
-            .map_err(|e| anyhow!("mrs parse error: {e}"));
+            .map_err(|e| anyhow!("{source}: mrs parse error: {e}"));
     }
-    let text = std::str::from_utf8(bytes).context("payload is not valid UTF-8")?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| anyhow!("{source}: payload is not valid UTF-8"))?;
     let format = explicit_format.unwrap_or(RuleSetFormat::Yaml);
     let entries = match format {
-        RuleSetFormat::Yaml => parse_yaml_payload(text, strict)?,
+        RuleSetFormat::Yaml => parse_yaml_payload(text, strict, source)?,
         RuleSetFormat::Text => parse_text_payload(text),
         RuleSetFormat::Mrs => unreachable!("handled above"),
     };
     if strict {
-        return build_rule_set_checked(behavior, &entries, ctx)
+        return build_indexed_rule_set_checked(behavior, &entries, ctx, source)
             .map(|rules| (rules, format))
-            .map_err(|e| anyhow!("rule-set entry error: {e}"));
+            .map_err(|e| anyhow!("{e}"));
     }
-    let mut entries = entries;
+    let mut entries: Vec<String> = entries.into_iter().map(|entry| entry.text).collect();
     if local {
         entries = filter_malformed_rematch_entries(&entries, behavior, ctx);
     }
     Ok((build_rule_set(behavior, &entries, ctx), format))
 }
 
-fn parse_yaml_payload(raw: &str, strict: bool) -> Result<Vec<String>> {
+fn parse_yaml_payload(raw: &str, strict: bool, source: &str) -> Result<Vec<PayloadEntry>> {
     if !crate::yaml_within_depth(raw) {
-        return Err(anyhow!("rule-set yaml exceeds the nesting-depth limit"));
+        return Err(anyhow!("{source}: yaml exceeds the nesting-depth limit"));
     }
     // The whole document is converted up front — intentionally
     // fail-closed: a `!tag` node or complex mapping key anywhere in the
@@ -1784,20 +1907,28 @@ fn parse_yaml_payload(raw: &str, strict: bool) -> Result<Vec<String>> {
     // slipping part of it through (`reject_unsupported_tags` in the
     // shared ingest options backs this at the parser level).
     let root: serde_json::Value =
-        crate::parse_yaml_value(raw).context("rule-set yaml parse error")?;
+        crate::parse_yaml_value(raw).map_err(|e| anyhow!("{source}: yaml parse error: {e}"))?;
     let payload = root
         .get("payload")
-        .ok_or_else(|| anyhow!("rule-set yaml missing 'payload' key"))?
+        .ok_or_else(|| anyhow!("{source}: yaml missing 'payload' key"))?
         .as_array()
-        .ok_or_else(|| anyhow!("rule-set 'payload' is not a sequence"))?;
+        .ok_or_else(|| anyhow!("{source}: 'payload' is not a sequence"))?;
     let mut entries = Vec::with_capacity(payload.len());
     for (i, v) in payload.iter().enumerate() {
         match v.as_str() {
-            Some(s) if !s.trim().is_empty() => entries.push(s.trim().to_string()),
+            Some(s) if !s.trim().is_empty() => entries.push(PayloadEntry {
+                index: i,
+                text: s.trim().to_string(),
+            }),
             // Non-string items are silently dropped leniently (mihomo
             // parity); strict treats them as a malformed payload.
             None if strict => {
-                return Err(anyhow!("rule-set 'payload' item {i} is not a string"));
+                return Err(anyhow!(rule_item_error(
+                    source,
+                    i,
+                    &v.to_string(),
+                    "payload item is not a string",
+                )));
             }
             _ => {}
         }
@@ -1805,11 +1936,17 @@ fn parse_yaml_payload(raw: &str, strict: bool) -> Result<Vec<String>> {
     Ok(entries)
 }
 
-fn parse_text_payload(raw: &str) -> Vec<String> {
+fn parse_text_payload(raw: &str) -> Vec<PayloadEntry> {
     raw.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(std::string::ToString::to_string)
+        .enumerate()
+        .filter(|(_, line)| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .map(|(index, line)| PayloadEntry {
+            index,
+            text: line.trim().to_string(),
+        })
         .collect()
 }
 
@@ -1825,8 +1962,15 @@ pub(crate) fn payload_entries_for_scan(cfg: &RawRuleProvider, text: &str) -> Opt
         .flatten()
         .unwrap_or(RuleSetFormat::Yaml);
     match format {
-        RuleSetFormat::Yaml => parse_yaml_payload(text, false).ok(),
-        RuleSetFormat::Text => Some(parse_text_payload(text)),
+        RuleSetFormat::Yaml => parse_yaml_payload(text, false, "rule-provider payload scan")
+            .ok()
+            .map(|entries| entries.into_iter().map(|entry| entry.text).collect()),
+        RuleSetFormat::Text => Some(
+            parse_text_payload(text)
+                .into_iter()
+                .map(|entry| entry.text)
+                .collect(),
+        ),
         // MRS bytes are skipped upstream of this call; a declared-mrs
         // provider whose bytes are not MRS decodes as nothing the geo
         // regexes could read anyway — let the caller scan raw text.
@@ -3727,6 +3871,7 @@ header:
             &ctx,
             false,
             true,
+            "test payload",
         )
         .expect("a malformed REMATCH-NAME line drops itself, not the payload");
         assert_eq!(set.len(), 1, "only the DOMAIN entry installs");
@@ -3738,6 +3883,7 @@ header:
             &ctx,
             false,
             false,
+            "test payload",
         )
         .expect("remote feeds keep the lenient skip");
         assert_eq!(set.len(), 1, "only the DOMAIN entry installs");
@@ -3750,6 +3896,7 @@ header:
             &ctx,
             false,
             true,
+            "test payload",
         )
         .expect("a well-formed REMATCH-NAME entry is not gated");
         assert_eq!(set.len(), 1);

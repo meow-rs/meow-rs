@@ -2297,6 +2297,7 @@ async fn apply_raw_to_tunnel(
         state.provider_dialer_registry.clone(),
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
+        None,
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -3304,6 +3305,10 @@ pub async fn publish_dns(
     install_dns_publish(tunnel, dns_server, dns, plan);
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the runtime rebuild wires independent live-owner slots plus the force rule-policy override"
+)]
 async fn rebuild_from_raw_runtime_async(
     raw: RawConfig,
     resolver_slot: meow_dns::ResolverSlot,
@@ -3318,6 +3323,7 @@ async fn rebuild_from_raw_runtime_async(
     // The tunnel's dns-outbound indirection — `type: dns` leaves the
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meow_dns::DnsOutboundCell,
+    rule_strict_override: Option<bool>,
 ) -> Result<meow_config::RebuildResult, anyhow::Error> {
     // The error stays typed across the boundary: the PUT handler downcasts
     // the built-map `ntp.dialer-proxy` rejection — a verdict the forced
@@ -3329,7 +3335,7 @@ async fn rebuild_from_raw_runtime_async(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            meow_config::rebuild_from_raw_runtime(
+            meow_config::rebuild_from_raw_runtime_with_rule_strict(
                 &raw,
                 Some(&resolver_slot),
                 &providers,
@@ -3337,6 +3343,7 @@ async fn rebuild_from_raw_runtime_async(
                 &provider_dialer_registry,
                 &selection,
                 &provider_dns_cell,
+                rule_strict_override,
             )
         })
     })
@@ -5593,6 +5600,7 @@ async fn put_configs(
         state.provider_dialer_registry.clone(),
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
+        None,
     )
     .await
     {
@@ -5608,6 +5616,36 @@ async fn put_configs(
                 tracing::error!(
                     "config reload: rebuild failed ({e}); retrying leniently under force"
                 );
+                // Force degrades unrelated sections, never the rule-admission
+                // policy the document will persist. Validate that policy
+                // independently before the retry: the rebuild may stop on a
+                // proxy/DNS defect before it ever reaches rule parsing, and
+                // the verbatim fallback below must not become a persistence
+                // bypass (issue #1062).
+                let admission_raw = raw_config.clone();
+                let admission_cache_dir = cache_dir.clone();
+                let admission = match tokio::task::spawn_blocking(move || {
+                    meow_config::validate_rule_admission_candidate(
+                        &admission_raw,
+                        admission_cache_dir.as_deref(),
+                    )
+                })
+                .await
+                {
+                    Ok(admission) => admission,
+                    Err(join) => {
+                        return reload_rejected(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("rule admission validation task failed: {join}"),
+                        );
+                    }
+                };
+                if let Err(rule_err) = admission {
+                    return reload_rejected(
+                        StatusCode::BAD_REQUEST,
+                        &format!("forced config violates rule admission policy: {rule_err}"),
+                    );
+                }
                 forced.push(e.to_string());
                 let mut lenient = raw_config.clone();
                 lenient.strict = Some(false);
@@ -5619,6 +5657,7 @@ async fn put_configs(
                     state.provider_dialer_registry.clone(),
                     state.tunnel.selection_backing(),
                     state.tunnel.dns_outbound_cell(),
+                    Some(meow_config::effective_rule_strict(raw_config.strict)),
                 )
                 .await
                 {

@@ -21,7 +21,7 @@ use meow_rules::sub_rule_cond::{parse_cond, SubRuleRef};
 use meow_rules::{ParserContext, RuleSet};
 use tracing::warn;
 
-use crate::rule_parser::{domain_payload_defect, parse_one_rule_or_subrule};
+use crate::rule_parser::{domain_payload_defect, parse_one_rule_or_subrule, rule_item_error};
 
 /// Resolved sub-rule blocks keyed by name.
 pub type SubRuleBlocks = HashMap<String, SubRuleBlock>;
@@ -61,17 +61,18 @@ pub fn parse_sub_rules(
             );
         }
         let mut rules: Vec<Box<dyn Rule>> = Vec::with_capacity(raw_rules.len());
-        for line in raw_rules {
-            let line = line.trim();
+        let source = format!("sub-rules '{block_name}'");
+        for (index, raw_line) in raw_rules.iter().enumerate() {
+            let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let rule = parse_one_rule_or_subrule(line, providers, ctx, &resolved)
-                .map_err(|e| anyhow!("sub-rule '{block_name}': {e}"))?;
+                .map_err(|e| anyhow!(rule_item_error(&source, index, line, e.as_str())))?;
             if let Some(reason) = domain_payload_defect(rule.as_ref()) {
-                let message = format!("sub-rules '{block_name}': '{line}' has {reason}");
+                let message = rule_item_error(&source, index, line, reason);
                 if strict {
-                    return Err(anyhow!("{message} (strict mode)"));
+                    return Err(anyhow!(message));
                 }
                 warn!("{message}");
             }
@@ -92,18 +93,21 @@ fn build_reference_graph(
     let mut graph = HashMap::new();
     for (name, lines) in raw {
         let mut refs = Vec::new();
-        for line in lines {
+        let source = format!("sub-rules '{name}'");
+        for (index, line) in lines.iter().enumerate() {
             // A malformed reference head is a hard error here the same
             // way the body parse below treats it — block bodies have no
             // lenient arm (issue #974).
-            if let Some(reference) =
-                parse_sub_rule_reference(line).map_err(|e| anyhow!("sub-rule '{name}': {e}"))?
+            if let Some(reference) = parse_sub_rule_reference(line)
+                .map_err(|e| anyhow!(rule_item_error(&source, index, line, e.as_str())))?
             {
                 if !raw.contains_key(&reference.name) {
-                    return Err(anyhow!(
-                        "sub-rule block '{name}' references undefined block '{}'",
-                        reference.name
-                    ));
+                    return Err(anyhow!(rule_item_error(
+                        &source,
+                        index,
+                        line,
+                        &format!("references undefined sub-rule block '{}'", reference.name),
+                    )));
                 }
                 refs.push(reference.name);
             }
