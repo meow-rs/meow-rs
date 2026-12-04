@@ -71,6 +71,7 @@ the canonical, in-repo source a release is cut from.
   inbound terminates in the listener and resolves through the tunnel,
   so its behavior is unchanged. (#1058)
 
+- TUN UDP flows admitted before an outbound reset are cancelled even if their tasks have not started.
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams
   each use their own TLS session; a healthy session still returns to

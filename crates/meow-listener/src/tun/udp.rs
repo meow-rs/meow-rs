@@ -27,7 +27,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use lwip::UdpSocket;
 use meow_common::{ConnType, Metadata, Network};
 use meow_dns::server::{hex_prefix, DnsServer, LocalAnswer, LocalResponse};
-use meow_tunnel::{MatchedRule, ResolvedTarget, Tunnel, UsingProxy};
+use meow_tunnel::{udp::UdpFlushWatch, MatchedRule, ResolvedTarget, Tunnel, UsingProxy};
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
@@ -465,6 +465,7 @@ pub(super) async fn run_udp(
         let task = tasks.spawn(flow_task(
             tunnel.clone(),
             FlowSpec {
+                flush: tunnel.inner().udp_flush_watch(),
                 rx,
                 reply_tx: reply_tx.clone(),
                 key,
@@ -496,6 +497,7 @@ pub(super) async fn run_udp(
 
 /// Per-flow state handed to the spawned flow task.
 struct FlowSpec {
+    flush: UdpFlushWatch,
     rx: mpsc::Receiver<Vec<u8>>,
     reply_tx: mpsc::Sender<ReplyMsg>,
     /// `(client source, packet destination)` — same layout as `FlowKey`.
@@ -584,6 +586,7 @@ fn reply_reader_exit(done: Option<Result<Result<(), String>, tokio::task::JoinEr
 /// not stamp).
 async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     let FlowSpec {
+        mut flush,
         mut rx,
         reply_tx,
         key: (src, dst),
@@ -593,9 +596,11 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         sniffer,
         route_override,
     } = spec;
-    // Capture the generation before any await, including sniffing and DNS.
-    // A refresh must cancel establishment, not just a connected relay.
-    let mut flush = tunnel.inner().udp_flush_watch();
+    // The watch belongs to the admission generation even if the flow was
+    // scheduled after a flush. Do not sniff, resolve or dial old traffic.
+    if flush.is_flushed() {
+        return Ok(());
+    }
     let mut metadata = Metadata {
         network: Network::Udp,
         conn_type: ConnType::Tun,
@@ -763,6 +768,11 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     // only — a long-lived flow must not keep its dial-time generation
     // alive across config reloads.
     drop(_route);
+    if flush.is_flushed() {
+        drop_held(&held);
+        let _ = conn.close();
+        return Ok(());
+    }
 
     // Upstream replies are pumped by a dedicated reader task holding one
     // persistent buffer: reads are never cancelled, so a stream-framed
@@ -1173,6 +1183,7 @@ mod tests {
             let result = super::relay_flow(
                 &tunnel,
                 super::FlowSpec {
+                    flush: tunnel.inner().udp_flush_watch(),
                     rx,
                     reply_tx,
                     key: (
@@ -1378,6 +1389,7 @@ mod cleanup_tests {
         let (tx, rx) = mpsc::channel(1);
         let (reply_tx, _reply_rx) = mpsc::channel(1);
         let spec = FlowSpec {
+            flush: tunnel.inner().udp_flush_watch(),
             rx,
             reply_tx,
             key: (([10, 0, 0, 2], 12345).into(), ([192, 0, 2, 1], 443).into()),
@@ -1702,6 +1714,59 @@ mod cleanup_tests {
             "UDP loop stopped but its blocked flow retained the connection"
         );
         assert!(probe.read_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn flush_before_first_flow_poll_cancels_admitted_datagram() {
+        let (tunnel, spec, _keepalive, probe) = fixture();
+        probe.stall_dial.store(true, Ordering::SeqCst);
+        let (tx, incoming) = mpsc::channel(1);
+        let (replies, _reply_rx) = mpsc::channel(1);
+        let gauge = Arc::new(AtomicUsize::new(0));
+        tx.try_send((vec![1], spec.key.0, spec.key.1)).unwrap();
+
+        let owner = run_udp(
+            tunnel.clone(),
+            UdpIo::Direct { incoming, replies },
+            false,
+            Duration::from_secs(60),
+            "tun".into(),
+            TunNets {
+                v4: "198.18.0.1/30".parse().unwrap(),
+                v6: None,
+                nat: None,
+            },
+            Arc::clone(&gauge),
+            None,
+            None,
+        );
+        tokio::pin!(owner);
+        // Drive admission without yielding to the freshly spawned flow.
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+            assert!(owner.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(gauge.load(Ordering::Relaxed), 1);
+        tunnel.close_all_udp_sessions();
+
+        // The owner must reap the queued flow without dialing the outbound.
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                () = &mut owner => panic!("owner exited with ingress open"),
+                () = probe.dialing.notified() => panic!("flushed datagram dialed an outbound"),
+                () = async {
+                    while gauge.load(Ordering::Relaxed) != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                } => {},
+            }
+        })
+        .await;
+        result.expect("flushed flow was not reaped");
+        drop(tx);
+        owner.await;
     }
 
     #[tokio::test]
