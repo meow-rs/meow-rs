@@ -212,38 +212,6 @@ pub fn try_poll_recv_once<I: SocketIo + ?Sized>(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    /// Asynchronous pump feedback is evidence at the instant the pump saw
-    /// it, not at the later instant a consumer happened to drain a queue.
-    /// The first local-resource errno is the stable evidence record.
-    #[test]
-    fn send_error_evidence_preserves_first_errno_and_observation_time() {
-        let evidence = SocketSendErrorEvidence::default();
-        let first_at = Instant::now();
-        evidence.record(
-            &io::Error::new(io::ErrorKind::Unsupported, "first pressure"),
-            first_at,
-        );
-        evidence.record(
-            &io::Error::new(io::ErrorKind::OutOfMemory, "later pressure"),
-            first_at + Duration::from_millis(5),
-        );
-
-        let (error, at) = evidence
-            .first_before(first_at + Duration::from_millis(1))
-            .expect("timely pump evidence is directly readable");
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(at, first_at);
-        assert!(evidence
-            .first_before(first_at - Duration::from_millis(1))
-            .is_none());
-    }
-}
-
 impl SocketIo for UdpSocket {
     fn poll_send(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         UdpSocket::poll_send(self, cx, buf)
@@ -283,5 +251,37 @@ impl SocketIo for UdpSocket {
     }
     fn local_addr_hint(&self) -> Option<SocketAddr> {
         self.local_addr().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Asynchronous pump feedback is evidence at the instant the pump saw
+    /// it, not at the later instant a consumer happened to drain a queue.
+    /// The first local-resource errno is the stable evidence record.
+    #[test]
+    fn send_error_evidence_preserves_first_errno_and_observation_time() {
+        let evidence = SocketSendErrorEvidence::default();
+        let first_at = Instant::now();
+        evidence.record(
+            &io::Error::new(io::ErrorKind::Unsupported, "first pressure"),
+            first_at,
+        );
+        evidence.record(
+            &io::Error::new(io::ErrorKind::OutOfMemory, "later pressure"),
+            first_at + Duration::from_millis(5),
+        );
+
+        let (error, at) = evidence
+            .first_before(first_at + Duration::from_millis(1))
+            .expect("timely pump evidence is directly readable");
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(at, first_at);
+        assert!(evidence
+            .first_before(first_at - Duration::from_millis(1))
+            .is_none());
     }
 }
