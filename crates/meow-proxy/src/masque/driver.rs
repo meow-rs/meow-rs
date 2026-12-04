@@ -467,7 +467,7 @@ impl ExitVerdict {
         at: StdInstant,
     ) {
         debug_assert!(class != ExitClass::Running);
-        let evidence = {
+        let (evidence, ready_bit) = {
             let mut state = self
                 .establishment
                 .lock()
@@ -481,14 +481,21 @@ impl ExitVerdict {
             }
             state.ready = false;
             self.ready.store(false, Ordering::Release);
-            state.terminal.expect("terminal evidence installed")
+            // Historical readiness is part of the same establishment
+            // state as the terminal result. Deriving it here prevents a
+            // first publication after Ready from exposing a terminal
+            // class without the proven-session bit.
+            let ready_bit = u8::from(state.ready_at.is_some()) << 7;
+            (
+                state.terminal.expect("terminal evidence installed"),
+                ready_bit,
+            )
         };
         if let Some(status) = evidence.http_status {
             self.http_status
                 .store(usize::from(status), Ordering::Release);
         }
         self.stamp_terminal_evidence_at(evidence.at);
-        let ready_bit = self.class.load(Ordering::Acquire) & 0x80;
         self.class
             .store(evidence.class as u8 | ready_bit, Ordering::Release);
         self.notify_state();
@@ -674,15 +681,14 @@ impl ExitVerdict {
         self.class.load(Ordering::Acquire) & 0x80 != 0
     }
 
-    pub(crate) fn mark(&self, class: ExitClass, was_ready: bool) {
-        let ready_bit = if was_ready { 0x80 } else { 0 };
-        // `ready` means publishable *now*; the historical bit above is
-        // the post-mortem record. Publication and dial eligibility end
-        // before asynchronous wire teardown, while the stop barrier is
-        // tracked independently below.
+    pub(crate) fn mark(&self, class: ExitClass) {
+        // `ready` means publishable *now*; the historical bit is the
+        // post-mortem record. Both facts come from the same establishment
+        // mutex as the terminal result, so cleanup can never erase or
+        // invent the proven-session history through a caller-side race.
         let now = StdInstant::now();
         let fallback_at = self.terminal_at().unwrap_or(now);
-        let evidence = {
+        let (evidence, ready_bit) = {
             let mut state = self
                 .establishment
                 .lock()
@@ -696,7 +702,11 @@ impl ExitVerdict {
             }
             state.ready = false;
             self.ready.store(false, Ordering::Release);
-            state.terminal.expect("terminal evidence installed")
+            let ready_bit = u8::from(state.ready_at.is_some()) << 7;
+            (
+                state.terminal.expect("terminal evidence installed"),
+                ready_bit,
+            )
         };
         self.stamp_terminal_evidence_at(evidence.at);
         self.class
@@ -1602,6 +1612,13 @@ impl MasqueWire {
             match h3.poll(&mut self.conn) {
                 Ok((stream_id, h3::Event::Headers { list, .. })) => {
                     if Some(stream_id) != self.connect_stream {
+                        continue;
+                    }
+                    // Exactly one HEADERS block is the final CONNECT
+                    // response. Later HEADERS on the same stream are
+                    // trailers/additional sections and must never re-enter
+                    // status or capsule-contract validation.
+                    if self.stage != Stage::AwaitResponse {
                         continue;
                     }
                     let Some(status) = header_u16(&list, b":status") else {
@@ -2943,7 +2960,7 @@ impl MasqueDriver {
         }
         // Publication and dial eligibility end as soon as the outcome is
         // known. The wire-silence barrier below is separate evidence.
-        self.verdict.mark(exit, self.wire.ready_since.is_some());
+        self.verdict.mark(exit);
         self.wire.socket.close();
         if let Some(stop) = self.write_stop.clone() {
             stop.wait().await;
@@ -3174,10 +3191,23 @@ mod verdict_tests {
         let verdict = ExitVerdict::default();
         verdict.mark_ready(true, false);
         assert!(verdict.is_ready());
-        verdict.mark(ExitClass::Network, true);
+        verdict.mark(ExitClass::Network);
         assert!(!verdict.is_ready());
         assert!(verdict.was_ready());
         assert_eq!(verdict.class(), ExitClass::Network);
+    }
+
+    /// Early terminal publication after Ready carries the proven-session
+    /// bit from the same establishment state. The adapter reads that bit
+    /// before driver cleanup gets its later chance to publish teardown.
+    #[test]
+    fn early_terminal_after_ready_keeps_history_from_first_publication() {
+        let verdict = ExitVerdict::default();
+        verdict.mark_ready(true, false);
+        verdict.publish_terminal_evidence(ExitClass::Incompatible, None, StdInstant::now());
+        assert!(!verdict.is_ready());
+        assert!(verdict.was_ready());
+        assert_eq!(verdict.class(), ExitClass::Incompatible);
     }
 
     /// A transient pressure error observed before the write pump's
@@ -3253,7 +3283,7 @@ mod verdict_tests {
         assert_eq!(verdict.http_status(), Some(403));
         assert_eq!(verdict.terminal_at(), Some(observed));
 
-        verdict.mark(ExitClass::Shutdown, false);
+        verdict.mark(ExitClass::Shutdown);
         let evidence = verdict
             .terminal_evidence()
             .expect("cleanup must not erase the typed snapshot");
@@ -3330,7 +3360,7 @@ mod verdict_tests {
     #[test]
     fn terminal_publication_and_wire_stop_are_separate() {
         let verdict = ExitVerdict::default();
-        verdict.mark(ExitClass::Auth, false);
+        verdict.mark(ExitClass::Auth);
         assert_eq!(verdict.class(), ExitClass::Auth);
         assert!(verdict.terminal_at().is_some());
         assert!(!verdict.is_stopped());

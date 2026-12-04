@@ -384,6 +384,17 @@ async fn serve_echo(
                     continue;
                 }
                 capture.lock().unwrap().rx_datagrams += 1;
+                if behavior.post_ready_rejecting_headers && !post_ready_headers_sent {
+                    post_ready_headers_sent = true;
+                    if let Some(h3c) = h3conn.as_mut() {
+                        let headers = vec![
+                            h3::Header::new(b":status", b"200"),
+                            h3::Header::new(b"capsule-protocol", b"?0"),
+                        ];
+                        let _ =
+                            h3c.send_additional_headers(peer, expect_stream, &headers, true, false);
+                    }
+                }
                 if behavior.cert_alert_after_connect {
                     let _ = peer.close(false, 0x100 + 42, b"");
                 }
@@ -2184,6 +2195,47 @@ async fn malformed_route_advertisement_capsule_ends_session() {
     .await;
     let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
     assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    fixture.server.abort();
+}
+
+/// Additional CONNECT-stream HEADERS after the final response are
+/// trailers/late metadata, not a second final response. Even when their
+/// contents resemble the establishment refusal header, they must not
+/// re-enter response validation and kill a working Ready session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_ready_headers_do_not_reenter_connect_response_validation() {
+    let fixture = start_fixture_with(Behavior {
+        post_ready_rejecting_headers: true,
+        ..Behavior::default()
+    })
+    .await;
+    let (tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    conn.write_packet(b"late-headers", &target)
+        .await
+        .expect("udp write");
+    let mut buf = [0u8; 64];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(8), conn.read_packet(&mut buf))
+        .await
+        .expect("post-ready headers must not kill the session")
+        .expect("udp echo read");
+    assert_eq!(&buf[..n], b"late-headers");
+    assert_eq!(from, target);
+    assert!(verdict.is_ready());
+    assert_eq!(verdict.class(), ExitClass::Running);
     fixture.server.abort();
 }
 

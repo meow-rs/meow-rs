@@ -2288,7 +2288,7 @@ mod tests {
         let adapter = MasqueAdapter::new(v4_only_config());
         let round = DialRound::new();
         let verdict = ExitVerdict::default();
-        verdict.mark(ExitClass::Auth, false);
+        verdict.mark(ExitClass::Auth);
         round
             .candidate
             .lock()
@@ -2319,9 +2319,9 @@ mod tests {
     fn reset_preserves_incomplete_retired_candidate_barriers() {
         let adapter = MasqueAdapter::new(v4_only_config());
         let incomplete = ExitVerdict::default();
-        incomplete.mark(ExitClass::Network, false);
+        incomplete.mark(ExitClass::Network);
         let complete = ExitVerdict::default();
-        complete.mark(ExitClass::Network, false);
+        complete.mark(ExitClass::Network);
         complete.mark_stopped();
         adapter.state.lock().unwrap().retired_candidates = vec![incomplete, complete];
 
@@ -3342,7 +3342,7 @@ mod tests {
         let adapter = MasqueAdapter::new(v4_only_config());
         let (tx, _rx) = mpsc::channel(1);
         let verdict = ExitVerdict::default();
-        verdict.mark(ExitClass::Network, false);
+        verdict.mark(ExitClass::Network);
         adapter.state.lock().unwrap().session = Some(Arc::new(SessionHandle {
             tx,
             task: None,
@@ -3362,6 +3362,30 @@ mod tests {
         );
     }
 
+    /// A published session that reached Ready and then dies from protocol
+    /// input is proven-then-lost state: harvest must not install even a
+    /// deterministic terminal refusal into the failure cache.
+    #[test]
+    fn post_ready_terminal_dead_session_does_not_cache_failure() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let (tx, _rx) = mpsc::channel(1);
+        let verdict = ExitVerdict::default();
+        verdict.mark_ready(true, false);
+        verdict.publish_terminal_evidence(ExitClass::Incompatible, None, StdInstant::now());
+        let handle = SessionHandle {
+            tx,
+            task: None,
+            verdict,
+            gen: 0,
+            mtu_key: None,
+        };
+        adapter.note_dead_session(&handle);
+        assert!(
+            adapter.state.lock().unwrap().failure.is_none(),
+            "proven-then-lost sessions redial without an establishment failure cache"
+        );
+    }
+
     /// Reset must move both the active round's candidate and the published
     /// session into the same retired barrier set. A later owner drop is only
     /// a duplicate, generation-stale notification.
@@ -3377,7 +3401,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         let session_verdict = ExitVerdict::default();
         session_verdict.mark_ready(true, false);
-        session_verdict.mark(ExitClass::Network, true);
+        session_verdict.mark(ExitClass::Network);
         {
             let mut guard = adapter.state.lock().unwrap();
             guard.round = Some(round);
@@ -3405,7 +3429,7 @@ mod tests {
     #[test]
     fn install_liveness_failure_reenters_terminal_candidate_state() {
         let verdict = ExitVerdict::default();
-        verdict.mark(ExitClass::Network, true);
+        verdict.mark(ExitClass::Network);
         assert!(matches!(
             install_liveness_outcome(&verdict),
             AttemptOutcome::Terminal(ExitClass::Network)
@@ -3433,7 +3457,7 @@ mod tests {
         verdict.mark_ready_at(true, false, ready_at);
         std::thread::sleep(Duration::from_millis(20));
         verdict.record_io_error(std::io::Error::from_raw_os_error(libc::ECONNREFUSED));
-        verdict.mark(ExitClass::Network, true);
+        verdict.mark(ExitClass::Network);
 
         let outcome = adapter
             .await_attempt(&verdict, &mut gen_rx, 0, deadline)
@@ -3688,7 +3712,7 @@ mod tests {
         let mut cx = std::task::Context::from_waker(waker);
         assert!(future.as_mut().poll(&mut cx).is_pending());
         std::thread::sleep(Duration::from_millis(20));
-        verdict.mark(ExitClass::Auth, false);
+        verdict.mark(ExitClass::Auth);
         assert!(matches!(
             future.as_mut().poll(&mut cx),
             std::task::Poll::Ready(AttemptOutcome::TimedOut)
