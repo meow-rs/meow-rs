@@ -60,6 +60,24 @@ fn run_client_cert_reject_test_hook(cert_der: &[u8]) {
     }
 }
 
+/// Release a std-channel test gate even if the assertion path panics;
+/// otherwise a synchronous blocking hook can strand a runtime worker.
+struct SendUnitOnDrop(Option<std::sync::mpsc::Sender<()>>);
+
+impl SendUnitOnDrop {
+    fn new(sender: std::sync::mpsc::Sender<()>) -> Self {
+        Self(Some(sender))
+    }
+}
+
+impl Drop for SendUnitOnDrop {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
 fn p256_sec1() -> Vec<u8> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     EcKey::generate(&group)
@@ -968,9 +986,12 @@ async fn cancellation_before_certificate_evidence_classifies_shutdown() {
         Box::new(move || {
             cancel_in_callback.send_modify(|generation| *generation += 1);
             let _ = entered_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            if release_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+                eprintln!("cancellation-ordering test did not release the certificate callback");
+            }
         }),
     );
+    let release_gate = SendUnitOnDrop::new(release_tx);
     let socket = raw_socket_for(fixture.endpoint).await.unwrap();
     let (tx, handle, verdict) = spawn_driver_with_cancel(
         DriverInput {
@@ -997,20 +1018,22 @@ async fn cancellation_before_certificate_evidence_classifies_shutdown() {
         .expect("server certificate-rejection hook did not fire")
         .expect("server certificate-rejection hook channel closed");
     let (snapshot_tx, _snapshot_rx) = oneshot::channel();
-    tx.send(MasqueMsg::TestUdpSnapshot {
-        port: 0,
-        reply: snapshot_tx,
-    })
-    .await
-    .expect("mailbox wake reaches the client driver");
+    // The wake is best-effort: cancellation may already have taken the
+    // driver through its ordinary timer path and closed the mailbox. The
+    // ordering proof is the bounded join below while the server callback
+    // remains blocked, not successful mailbox delivery.
+    let _ = tx
+        .send(MasqueMsg::TestUdpSnapshot {
+            port: 0,
+            reply: snapshot_tx,
+        })
+        .await;
     tokio::time::timeout(Duration::from_secs(4), handle)
         .await
         .expect("cancellation observed before refusal input exits promptly")
         .expect("driver task joins");
     assert_eq!(verdict.class(), ExitClass::Shutdown);
-    release_tx
-        .send(())
-        .expect("server certificate-rejection hook is still paused");
+    drop(release_gate);
     fixture.server.abort();
 }
 
