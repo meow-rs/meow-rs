@@ -2,6 +2,7 @@ use anyhow::Context;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 
 use crate::socks5_client::socks5_connect;
 
@@ -12,6 +13,12 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 /// Per-round-trip bound for the small-message loop.
 const MSG_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The single bulk sample shared by the throughput suite's last case and
+/// the server-inbound matrix's W1: 64 MiB uploaded and echoed
+/// concurrently, 134,217,728 total bytes on the wire.
+pub const BULK_LABEL: &str = "64 MB x 1";
+pub const BULK_SIZE: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ThroughputResult {
     pub label: String,
@@ -20,7 +27,20 @@ pub struct ThroughputResult {
     pub gbps: f64,
 }
 
+/// Which full-duplex worker a joined `JoinSet` result belongs to — the
+/// read side carries the echoed byte count the transfer validates.
+enum BulkWorker {
+    Write(std::io::Result<()>),
+    Read(std::io::Result<usize>),
+}
+
 /// Large transfer: write `size` bytes, read them back, using concurrent read+write.
+///
+/// The two workers are scoped to a `JoinSet` under the transfer deadline:
+/// both are joined on success, an ordinary error in either shuts the set
+/// down, and dropping the set aborts the survivor when the deadline or a
+/// caller-side cancellation hits — no spawned half of the measurement
+/// outlives the function.
 async fn run_large_transfer(
     proxy: SocketAddr,
     echo: SocketAddr,
@@ -33,38 +53,72 @@ async fn run_large_transfer(
 
     let start = Instant::now();
 
-    let write_task = tokio::spawn(async move {
+    let mut workers = JoinSet::new();
+    workers.spawn(async move {
         let mut wr = wr;
         let chunk = vec![0xABu8; 64 * 1024];
         let mut remaining = size;
+        let mut result: std::io::Result<()> = Ok(());
         while remaining > 0 {
             let n = remaining.min(chunk.len());
-            wr.write_all(&chunk[..n]).await?;
+            if let Err(e) = wr.write_all(&chunk[..n]).await {
+                result = Err(e);
+                break;
+            }
             remaining -= n;
         }
-        Ok::<_, std::io::Error>(wr)
+        BulkWorker::Write(result)
     });
-
-    let read_task = tokio::spawn(async move {
+    workers.spawn(async move {
         let mut rd = rd;
         let mut buf = vec![0u8; 64 * 1024];
         let mut received = 0usize;
-        while received < size {
-            let n = rd.read(&mut buf).await?;
-            if n == 0 {
-                break;
+        let result = loop {
+            if received >= size {
+                break Ok(received);
             }
-            received += n;
-        }
-        Ok::<_, std::io::Error>(received)
+            match rd.read(&mut buf).await {
+                Ok(0) => break Ok(received),
+                Ok(n) => received += n,
+                Err(e) => break Err(e),
+            }
+        };
+        BulkWorker::Read(result)
     });
 
-    let received = tokio::time::timeout(TRANSFER_TIMEOUT, read_task)
+    let join = async {
+        let mut received = None;
+        let mut write_done = false;
+        while let Some(joined) = workers.join_next().await {
+            let out = match joined {
+                Ok(out) => out,
+                Err(e) => {
+                    workers.shutdown().await;
+                    anyhow::bail!("large transfer worker failed to join: {e}");
+                }
+            };
+            match out {
+                BulkWorker::Write(Ok(())) => write_done = true,
+                BulkWorker::Write(Err(e)) => {
+                    workers.shutdown().await;
+                    return Err(e).context("large transfer write failed");
+                }
+                BulkWorker::Read(Ok(n)) => received = Some(n),
+                BulkWorker::Read(Err(e)) => {
+                    workers.shutdown().await;
+                    return Err(e).context("large transfer read failed");
+                }
+            }
+        }
+        debug_assert!(write_done, "the write worker cannot vanish silently");
+        let received =
+            received.ok_or_else(|| anyhow::anyhow!("large transfer read worker never reported"))?;
+        Ok::<_, anyhow::Error>(received)
+    };
+
+    let received = tokio::time::timeout(TRANSFER_TIMEOUT, join)
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("large transfer read stalled after {TRANSFER_TIMEOUT:?}")
-        })???;
-    let _wr = write_task.await??;
+        .map_err(|_| anyhow::anyhow!("large transfer read stalled after {TRANSFER_TIMEOUT:?}"))??;
     let elapsed = start.elapsed().as_secs_f64();
     anyhow::ensure!(
         received == size,
@@ -103,6 +157,25 @@ async fn run_small_messages(
     let elapsed = start.elapsed().as_secs_f64();
 
     Ok((total_bytes, elapsed))
+}
+
+/// The `64 MB x 1` bulk sample as a labeled result — the one large-transfer
+/// measurement the throughput suite's last case and the server-inbound
+/// matrix's W1 share. The timer starts after the SOCKS5 connect, covers
+/// full read and write completion, and the score is bidirectional Gbps.
+pub async fn bench_bulk_sample(
+    proxy: SocketAddr,
+    echo: SocketAddr,
+) -> anyhow::Result<ThroughputResult> {
+    let (total_bytes, elapsed) = run_large_transfer(proxy, echo, BULK_SIZE).await?;
+    let gbps = (total_bytes as f64 * 8.0) / elapsed / 1e9;
+    eprintln!("  throughput {BULK_LABEL}: {gbps:.2} Gbps");
+    Ok(ThroughputResult {
+        label: BULK_LABEL.to_string(),
+        total_bytes,
+        elapsed_secs: elapsed,
+        gbps,
+    })
 }
 
 pub async fn bench_throughput(
@@ -146,18 +219,7 @@ pub async fn bench_throughput(
     }
 
     // Large single transfer
-    {
-        let label = "64 MB x 1";
-        let (total_bytes, elapsed) = run_large_transfer(proxy, echo, 64 * 1024 * 1024).await?;
-        let gbps = (total_bytes as f64 * 8.0) / elapsed / 1e9;
-        eprintln!("  throughput {label}: {gbps:.2} Gbps");
-        results.push(ThroughputResult {
-            label: label.to_string(),
-            total_bytes,
-            elapsed_secs: elapsed,
-            gbps,
-        });
-    }
+    results.push(bench_bulk_sample(proxy, echo).await?);
 
     Ok(results)
 }

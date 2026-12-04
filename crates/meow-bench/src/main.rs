@@ -6,6 +6,7 @@ mod bench_latency;
 mod bench_memleak;
 mod bench_memory;
 mod bench_reload;
+mod bench_server_inbound;
 mod bench_throughput;
 mod echo_server;
 mod results;
@@ -68,9 +69,17 @@ struct Args {
     concurrency: usize,
 
     /// Run only a specific benchmark (throughput, latency, connrate, dns,
-    /// memleak, reload, idle, steady, proxied)
+    /// memleak, reload, idle, steady, proxied, server-inbound)
     #[arg(long)]
     only: Option<String>,
+
+    /// Include the server-inbound protocol matrix (AnyTLS / VLESS Vision
+    /// TLS / VLESS Vision REALITY / SS-over-AnyTLS / SS-over-VLESS) after
+    /// the direct and proxied legs. Requires --go-binary and the standard
+    /// --binary-arg=-f; every pair is a same-implementation loopback
+    /// measurement with no external network use.
+    #[arg(long)]
+    server_inbound: bool,
 
     /// Config that routes through a real outbound adapter (e.g. VLESS →
     /// sing-box); requires --singbox-binary. Adds the `proxied` workload:
@@ -688,6 +697,7 @@ async fn main() -> anyhow::Result<()> {
         "idle",
         "steady",
         "proxied",
+        "server-inbound",
     ];
     if let Some(o) = only {
         anyhow::ensure!(
@@ -698,6 +708,24 @@ async fn main() -> anyhow::Result<()> {
         anyhow::ensure!(
             o != "proxied" || args.proxy_config.is_some(),
             "--only proxied requires --proxy-config (and --singbox-binary)"
+        );
+        anyhow::ensure!(
+            !args.server_inbound || o == "server-inbound",
+            "--server-inbound cannot be combined with --only {o}"
+        );
+    }
+    let matrix_only = only == Some("server-inbound");
+    if args.server_inbound || matrix_only {
+        anyhow::ensure!(
+            args.go_binary.is_some(),
+            "the server-inbound matrix requires --go-binary: every row is a \
+             meow→meow vs mihomo→mihomo same-implementation pair"
+        );
+        anyhow::ensure!(
+            args.binary_arg == "-f",
+            "the server-inbound matrix requires the standard --binary-arg=-f \
+             (got {:?}) — both binaries take `-d <home> -f <config>`",
+            args.binary_arg
         );
     }
 
@@ -730,6 +758,25 @@ async fn main() -> anyhow::Result<()> {
         Some("reload") => return run_reload_test(&args).await,
         Some("idle") | Some("steady") => return run_footprint_test(&args).await,
         _ => {}
+    }
+
+    // `--only server-inbound` runs the matrix alone: no sing-box, no DNS,
+    // no direct/proxied legs and no 60 s ephemeral-port cooldown — the
+    // direct/proxied report fields stay null. Any pair failure propagates
+    // here and exits nonzero before a report is written.
+    if matrix_only {
+        let go_binary = args.go_binary.as_deref().expect("validated above");
+        let server_inbound =
+            bench_server_inbound::run_suite(&args.rust_binary, go_binary, &args.binary_arg).await?;
+        let report = ComparisonReport {
+            meta: collect_meta(&args),
+            rust: None,
+            rust_proxied: None,
+            go: None,
+            go_proxied: None,
+            server_inbound,
+        };
+        return write_report(&args, &report);
     }
 
     let mut singbox = if want_proxied {
@@ -818,16 +865,35 @@ async fn main() -> anyhow::Result<()> {
         guard.shutdown().await;
     }
 
+    // The server-inbound matrix runs after the direct/proxied children
+    // and sing-box are down, so its port space and TIME_WAIT pressure
+    // never overlap the W1–W3 legs. A pair failure propagates: nonzero
+    // exit, no partial results.json, pre-existing output untouched.
+    let server_inbound = if args.server_inbound {
+        let go_binary = args.go_binary.as_deref().expect("validated above");
+        bench_server_inbound::run_suite(&args.rust_binary, go_binary, &args.binary_arg).await?
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
     let report = ComparisonReport {
         meta: collect_meta(&args),
         rust: rust_results,
         rust_proxied,
         go: go_results,
         go_proxied,
+        server_inbound,
     };
 
-    // Output JSON
-    let json = serde_json::to_string_pretty(&report)?;
+    write_report(&args, &report)
+}
+
+/// Serialize the report to `--output` (or stdout) and print the markdown
+/// comparison when requested. Runs only after every benchmark completed —
+/// a failure anywhere upstream exits before this point, so a partial
+/// report is never written over a pre-existing output file.
+fn write_report(args: &Args, report: &ComparisonReport) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(report)?;
     if let Some(output_path) = &args.output {
         std::fs::write(output_path, &json)?;
         eprintln!("results written to {}", output_path.display());
@@ -835,10 +901,9 @@ async fn main() -> anyhow::Result<()> {
         println!("{json}");
     }
 
-    // Output markdown
     if args.markdown {
         eprintln!("\n--- Markdown ---\n");
-        let md = results::render_markdown(&report);
+        let md = results::render_markdown(report);
         println!("{md}");
     }
 
