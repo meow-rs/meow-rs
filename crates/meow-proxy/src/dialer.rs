@@ -615,6 +615,10 @@ mod packet_conn_socket {
     struct OutboundPacket {
         data: Vec<u8>,
         writes: WritePermitBatch,
+        /// The bridge's own obligation. It is minted only once the packet is
+        /// about to enter asynchronous pump ownership; a synchronous inline
+        /// completion never needs one.
+        bridge_permit: meow_common::WritePermit,
     }
 
     /// What a full outbound queue means to this socket's consumer.
@@ -918,6 +922,10 @@ mod packet_conn_socket {
                 while let Some(pkt) = out_rx.recv().await {
                     let packet_len = pkt.data.len();
                     let mut writes = Some(pkt.writes);
+                    writes
+                        .as_mut()
+                        .expect("batch just constructed")
+                        .push(pkt.bridge_permit);
                     let result = if writer_conn.tracked_write_capability() {
                         writer_conn
                             .write_packet_tracked(&pkt.data, &remote, &mut writes)
@@ -1085,11 +1093,6 @@ mod packet_conn_socket {
             if self.send_dead.load(Ordering::Relaxed) {
                 return Poll::Ready(Err(stored_or_closed(&self.send_error)));
             }
-            let permit = self.write_tracker.permit();
-            match writes {
-                Some(batch) => batch.push(permit),
-                None => *writes = Some(WritePermitBatch::single(permit)),
-            }
             // Inline send: only while nothing sits between this datagram
             // and the wire — a queued or in-flight write must land first
             // (wire order), so `pending_outbound == 0` is the gate.
@@ -1138,15 +1141,16 @@ mod packet_conn_socket {
                 return Poll::Ready(Ok(buf.len()));
             }
             self.pending_outbound.fetch_add(1, Ordering::AcqRel);
-            let batch = writes.take().unwrap_or_default();
             let packet = OutboundPacket {
                 data: buf.to_vec(),
-                writes: batch,
+                writes: writes.take().unwrap_or_default(),
+                bridge_permit: self.write_tracker.permit(),
             };
             match self.outbound.try_send(packet) {
                 Ok(()) => Poll::Ready(Ok(buf.len())),
                 Err(mpsc::error::TrySendError::Full(packet)) => {
                     self.pending_outbound.fetch_sub(1, Ordering::AcqRel);
+                    drop(packet.bridge_permit);
                     if self.full_policy == FullQueuePolicy::RetryableCongestion {
                         *writes = Some(packet.writes);
                         return Poll::Ready(Err(std::io::Error::new(
@@ -1154,13 +1158,14 @@ mod packet_conn_socket {
                             "packet conn write queue full",
                         )));
                     }
-                    drop(packet);
+                    drop(packet.writes);
                     note_drop(&self.dropped_tx, "write queue full");
                     Poll::Ready(Ok(buf.len()))
                 }
                 Err(mpsc::error::TrySendError::Closed(packet)) => {
                     self.pending_outbound.fetch_sub(1, Ordering::AcqRel);
-                    drop(packet);
+                    drop(packet.bridge_permit);
+                    drop(packet.writes);
                     Poll::Ready(Err(closed()))
                 }
             }
@@ -1226,7 +1231,7 @@ mod packet_conn_socket {
 
     impl SocketIo for PacketConnSocket {
         fn poll_send(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-            let mut writes = Some(WritePermitBatch::new());
+            let mut writes = None;
             self.poll_send_inner(cx, buf, &mut writes)
         }
 
@@ -4205,6 +4210,7 @@ mod tests {
         write_permits: tokio::sync::Semaphore,
         fail_write: std::sync::atomic::AtomicBool,
         fail_read: std::sync::atomic::AtomicBool,
+        record_fast_writes: bool,
     }
 
     impl PollableConn {
@@ -4222,6 +4228,7 @@ mod tests {
                 write_permits: tokio::sync::Semaphore::new(0),
                 fail_write: std::sync::atomic::AtomicBool::new(false),
                 fail_read: std::sync::atomic::AtomicBool::new(false),
+                record_fast_writes: true,
             }
         }
 
@@ -4315,9 +4322,50 @@ mod tests {
             if self.write_pend.load(std::sync::atomic::Ordering::Relaxed) {
                 return std::task::Poll::Pending;
             }
-            self.fast_written.lock().unwrap().push(buf.to_vec());
+            if self.record_fast_writes {
+                self.fast_written.lock().unwrap().push(buf.to_vec());
+            }
             std::task::Poll::Ready(Ok(buf.len()))
         }
+    }
+
+    /// A synchronous inline datagram must not allocate merely to build a
+    /// settlement batch: no asynchronous bridge obligation exists unless the
+    /// packet is actually queued. Warm the recording vec first so the count
+    /// measures the socket path, not test-fixture growth.
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
+    #[tokio::test]
+    async fn packet_conn_socket_inline_send_is_allocation_free() {
+        use meow_transport::datagram::SocketIo;
+
+        let remote: SocketAddr = "10.0.0.1:7777".parse().unwrap();
+        let mut fixture = PollableConn::new(remote);
+        fixture.record_fast_writes = false;
+        let conn = Arc::new(fixture);
+        #[allow(
+            clippy::clone_on_ref_ptr,
+            reason = "the Arc<PollableConn> → Arc<dyn ProxyPacketConn> unsize cannot ride Arc::clone(&conn)"
+        )]
+        let conn_dyn: Arc<dyn ProxyPacketConn> = conn.clone();
+        let mut sock = super::packet_conn_socket::PacketConnSocket::new(conn_dyn, remote);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            sock.poll_send(&mut cx, b"warm"),
+            std::task::Poll::Ready(Ok(4))
+        ));
+
+        let (allocations, poll) =
+            crate::test_alloc::allocation_count(|| sock.poll_send(&mut cx, b"sync"));
+        assert!(matches!(poll, std::task::Poll::Ready(Ok(4))));
+        assert_eq!(
+            allocations, 0,
+            "a synchronous inline send must not allocate a settlement batch"
+        );
     }
 
     /// A poll-capable conn skips the whole pump bridge: `poll_send`

@@ -35,6 +35,46 @@ pub mod transport_chain;
 pub mod trusttunnel;
 pub mod unavailable;
 
+/// Thread-local allocation counter for regression tests that must prove a
+/// hot path is allocation-free. Counting is opt-in per thread, so parallel
+/// unit tests do not contaminate one another.
+#[cfg(test)]
+mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct CountingAllocator;
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if COUNTING.with(Cell::get) {
+                ALLOCATIONS.with(|a| a.set(a.get() + 1));
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    pub(crate) fn allocation_count<T>(f: impl FnOnce() -> T) -> (usize, T) {
+        COUNTING.with(|c| c.set(true));
+        ALLOCATIONS.with(|a| a.set(0));
+        let out = f();
+        COUNTING.with(|c| c.set(false));
+        (ALLOCATIONS.with(Cell::get), out)
+    }
+}
+
 #[cfg(feature = "ech-tls-tunnel")]
 pub mod ech_tls_tunnel;
 #[cfg(feature = "gost-plugin")]
