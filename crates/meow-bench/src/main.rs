@@ -76,10 +76,10 @@ struct Args {
     only: Option<String>,
 
     /// Include the server-inbound protocol matrix (AnyTLS / VLESS Vision
-    /// TLS / VLESS Vision REALITY / SS-over-AnyTLS / SS-over-VLESS) after
-    /// the direct and proxied legs. Requires --go-binary and the standard
-    /// --binary-arg=-f; every pair is a same-implementation loopback
-    /// measurement with no external network use.
+    /// TLS / VLESS Vision REALITY / SS-over-AnyTLS / SS-over-VLESS-REALITY)
+    /// after the direct and proxied legs. Requires --go-binary and the
+    /// standard --binary-arg=-f; every pair is a same-implementation
+    /// loopback measurement with no external network use.
     #[arg(long)]
     server_inbound: bool,
 

@@ -1,6 +1,6 @@
 //! Server-inbound protocol matrix: five TCP loopback legs (AnyTLS, VLESS
 //! Vision over TLS 1.3, the same over REALITY, and Shadowsocks chained
-//! inside AnyTLS and VLESS Vision/TLS), each measured as a
+//! inside AnyTLS and VLESS Vision/REALITY), each measured as a
 //! same-implementation pair — the benchmark SOCKS5 client drives the
 //! measured binary's mixed listener into its `outer` outbound, tunnelled
 //! to a second process of the SAME binary terminating the server inbound
@@ -104,8 +104,8 @@ pub(crate) const LEGS: &[Leg] = &[
         chained: true,
     },
     Leg {
-        slug: "ss_over_vless_vision_tls",
-        outer: Outer::VlessTls,
+        slug: "ss_over_vless_vision_reality",
+        outer: Outer::VlessReality,
         chained: true,
     },
 ];
@@ -125,8 +125,9 @@ fn loopback(port: u16) -> SocketAddr {
 /// Per-run cryptographic identity: one fresh ECDSA self-signed
 /// `bench.test` certificate shared by every TLS-terminating config and
 /// the neutral cover peer, plus one fresh REALITY X25519 keypair shared
-/// by the two REALITY pairs. Generated once per opted-in run, never
-/// written to artifacts.
+/// by every REALITY pair of the run (both implementations of both
+/// VlessReality legs). Generated once per opted-in run, never written
+/// to artifacts.
 struct RunIdentity {
     cert_pem: String,
     key_pem: String,
@@ -163,7 +164,7 @@ fn render_header(out: &mut String) {
     out.push_str(CONFIG_HEADER);
 }
 
-/// The PEM identity fragment of rows 0/1/3/4: block scalars whose lines
+/// The PEM identity fragment of rows 0/1/3: block scalars whose lines
 /// are expanded with six-space indentation, delimiters included. PEM is
 /// normalized to LF so the YAML is stable on hosts where rcgen emits
 /// CRLF line endings.
@@ -637,9 +638,10 @@ async fn run_pair_inner(
 /// Run one pair under its wall deadline. The single absolute deadline
 /// starts before endpoint setup and covers child startup, measurement,
 /// and the success-path graceful child shutdown. The echo (always) and
-/// REALITY cover (row 2) are owned here: their task handles move out of
-/// the timed future as soon as they exist, so they can still be stopped
-/// and awaited after child teardown even when the deadline fires.
+/// REALITY cover (every VlessReality row, chained or not) are owned
+/// here: their task handles move out of the timed future as soon as
+/// they exist, so they can still be stopped and awaited after child
+/// teardown even when the deadline fires.
 async fn measure_pair(ctx: &PairContext<'_>) -> anyhow::Result<ServerInboundResult> {
     let deadline = tokio::time::Instant::now() + PAIR_DEADLINE;
     let phase: PairPhase = Arc::new(Mutex::new("setup"));
@@ -1000,43 +1002,64 @@ mod tests {
     }
 
     #[test]
-    fn reality_leg_renders_reality_keys_without_tls_identity() {
+    fn reality_legs_render_reality_keys_without_tls_identity() {
         let id = identity();
-        let leg = &LEGS[2];
-        assert_eq!(leg.slug, "vless_vision_reality");
-        let server = render_outer_server(leg, 17901, 44321, &id);
-        for needle in [
-            "    reality-config:\n",
-            "      dest: \"127.0.0.1:44321\"\n",
-            &format!("      private-key: \"{}\"\n", id.reality_private_b64),
-            "      short-id: [\"0123456789abcdef\"]\n",
-            "      server-names: [bench.test]\n",
-        ] {
-            assert!(server.contains(needle), "reality server missing {needle:?}");
-        }
-        assert!(
-            !server.contains("certificate"),
-            "reality server must not render the PEM identity"
+        let reality: Vec<&Leg> = LEGS
+            .iter()
+            .filter(|l| l.outer == Outer::VlessReality)
+            .collect();
+        let slugs: Vec<&str> = reality.iter().map(|l| l.slug).collect();
+        assert_eq!(
+            slugs,
+            ["vless_vision_reality", "ss_over_vless_vision_reality"],
+            "the plain and the chained VLESS/REALITY rows, in matrix order"
         );
-        assert!(
-            !server.contains("private-key: |"),
-            "reality server must not render PEM key"
-        );
+        for leg in reality {
+            let server = render_outer_server(leg, 17901, 44321, &id);
+            for needle in [
+                "    reality-config:\n",
+                "      dest: \"127.0.0.1:44321\"\n",
+                &format!("      private-key: \"{}\"\n", id.reality_private_b64),
+                "      short-id: [\"0123456789abcdef\"]\n",
+                "      server-names: [bench.test]\n",
+            ] {
+                assert!(
+                    server.contains(needle),
+                    "{}: reality server missing {needle:?}",
+                    leg.slug
+                );
+            }
+            assert!(
+                !server.contains("certificate"),
+                "{}: reality server must not render the PEM identity",
+                leg.slug
+            );
+            assert!(
+                !server.contains("private-key: |"),
+                "{}: reality server must not render PEM key",
+                leg.slug
+            );
 
-        let client = render_client(leg, 17900, 17901, 17902, &id);
-        for needle in [
-            "    client-fingerprint: chrome\n",
-            "    reality-opts:\n",
-            &format!("      public-key: \"{}\"\n", id.reality_public_b64),
-            "      short-id: \"0123456789abcdef\"\n",
-            "      support-x25519mlkem768: false\n",
-        ] {
-            assert!(client.contains(needle), "reality client missing {needle:?}");
+            let client = render_client(leg, 17900, 17901, 17902, &id);
+            for needle in [
+                "    client-fingerprint: chrome\n",
+                "    reality-opts:\n",
+                &format!("      public-key: \"{}\"\n", id.reality_public_b64),
+                "      short-id: \"0123456789abcdef\"\n",
+                "      support-x25519mlkem768: false\n",
+            ] {
+                assert!(
+                    client.contains(needle),
+                    "{}: reality client missing {needle:?}",
+                    leg.slug
+                );
+            }
+            assert!(
+                !client.contains("skip-cert-verify"),
+                "{}: reality client retains authentication — no skip-cert-verify",
+                leg.slug
+            );
         }
-        assert!(
-            !client.contains("skip-cert-verify"),
-            "reality client retains authentication — no skip-cert-verify"
-        );
     }
 
     #[test]

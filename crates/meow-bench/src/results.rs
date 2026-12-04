@@ -394,7 +394,7 @@ mod tests {
             "vless_vision_tls",
             "vless_vision_reality",
             "ss_over_anytls",
-            "ss_over_vless_vision_tls",
+            "ss_over_vless_vision_reality",
         ] {
             report
                 .server_inbound
@@ -410,7 +410,7 @@ mod tests {
             "vless_vision_tls",
             "vless_vision_reality",
             "ss_over_anytls",
-            "ss_over_vless_vision_tls",
+            "ss_over_vless_vision_reality",
         ] {
             for row in ["throughput (64 MB x 1)", "latency p50", "latency p99"] {
                 let needle = format!("| {slug} {row} |");

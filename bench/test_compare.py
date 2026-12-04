@@ -49,7 +49,7 @@ SERVER_INBOUND_SLUGS = [
     "vless_vision_tls",
     "vless_vision_reality",
     "ss_over_anytls",
-    "ss_over_vless_vision_tls",
+    "ss_over_vless_vision_reality",
 ]
 
 INBOUND_NEUTRAL = {"p50": 100.0, "p99": 200.0, "gbps": 10.0}
@@ -1149,7 +1149,7 @@ class CompareTest(unittest.TestCase):
                 proc.stdout,
             )
             self.assertIn(
-                "anchor coverage: server-inbound ss_over_vless_vision_tls: throughput 64 MB x 1 (Gbps) skipped - missing metric entry",
+                "anchor coverage: server-inbound ss_over_vless_vision_reality: throughput 64 MB x 1 (Gbps) skipped - missing metric entry",
                 proc.stdout,
             )
             self.assertNotIn("anchor drift:", proc.stdout)

@@ -67,7 +67,7 @@ SERVER_INBOUND_LEGS = [
     ("rust_server_vless_vision_tls", "server-inbound vless_vision_tls: "),
     ("rust_server_vless_vision_reality", "server-inbound vless_vision_reality: "),
     ("rust_server_ss_over_anytls", "server-inbound ss_over_anytls: "),
-    ("rust_server_ss_over_vless_vision_tls", "server-inbound ss_over_vless_vision_tls: "),
+    ("rust_server_ss_over_vless_vision_reality", "server-inbound ss_over_vless_vision_reality: "),
 ]
 
 
