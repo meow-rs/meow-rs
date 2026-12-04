@@ -153,7 +153,6 @@ pub(crate) struct TerminalEvidence {
 /// class.
 static NEXT_EXIT_VERDICT_ID: AtomicU64 = AtomicU64::new(1);
 
-
 #[derive(Default)]
 struct EstablishmentState {
     ready: bool,
@@ -1660,11 +1659,8 @@ impl MasqueWire {
             let budget = confirmed_dgram_budget(&self.conn);
             if let Err(reason) = evaluate_peer_settings(&settings, extended, budget) {
                 let observed_at = StdInstant::now();
-                self.verdict.publish_terminal_evidence(
-                    ExitClass::Incompatible,
-                    None,
-                    observed_at,
-                );
+                self.verdict
+                    .publish_terminal_evidence(ExitClass::Incompatible, None, observed_at);
                 #[cfg(test)]
                 run_settings_refusal_test_hook(self.peer);
                 warn!(
@@ -1868,17 +1864,14 @@ fn pause_after_ready_installation_for_test() {
     });
 }
 
-
 #[cfg(test)]
-static CAPSULE_REFUSAL_TEST_HOOK: std::sync::Mutex<
-    Option<(SocketAddr, Box<dyn FnOnce() + Send>)>,
-> = std::sync::Mutex::new(None);
+static CAPSULE_REFUSAL_TEST_HOOK: std::sync::Mutex<Option<(SocketAddr, Box<dyn FnOnce() + Send>)>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(test)]
 static SETTINGS_REFUSAL_TEST_HOOK: std::sync::Mutex<
     Option<(SocketAddr, Box<dyn FnOnce() + Send>)>,
 > = std::sync::Mutex::new(None);
-
 
 #[cfg(test)]
 static CERT_REFUSAL_INGRESS_TEST_HOOK: std::sync::Mutex<
@@ -1899,12 +1892,8 @@ pub(crate) fn set_settings_refusal_test_hook(peer: SocketAddr, hook: Box<dyn FnO
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((peer, hook));
 }
 
-
 #[cfg(test)]
-pub(crate) fn set_cert_refusal_ingress_test_hook(
-    peer: SocketAddr,
-    hook: Box<dyn FnOnce() + Send>,
-) {
+pub(crate) fn set_cert_refusal_ingress_test_hook(peer: SocketAddr, hook: Box<dyn FnOnce() + Send>) {
     *CERT_REFUSAL_INGRESS_TEST_HOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((peer, hook));
@@ -1941,7 +1930,6 @@ fn run_settings_refusal_test_hook(peer: SocketAddr) {
         hook();
     }
 }
-
 
 #[cfg(test)]
 fn run_cert_refusal_ingress_test_hook(peer: SocketAddr) {

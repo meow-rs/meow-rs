@@ -22,9 +22,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
 
 use super::config::{MasqueConfig, TCP_SOCKET_BUF};
-use super::driver::{
-    self, EstablishmentSnapshot, ExitClass, ExitVerdict, MasqueMsg, MasqueSocket,
-};
+use super::driver::{self, EstablishmentSnapshot, ExitClass, ExitVerdict, MasqueMsg, MasqueSocket};
 
 tokio::task_local! {
     /// Establishment rounds owned by the current preparation chain. A
@@ -492,9 +490,7 @@ fn establishment_outcome(
     snapshot: EstablishmentSnapshot,
     attempt_deadline: StdInstant,
 ) -> Option<AttemptOutcome> {
-    let timely_ready = snapshot
-        .ready_at
-        .is_some_and(|at| at <= attempt_deadline);
+    let timely_ready = snapshot.ready_at.is_some_and(|at| at <= attempt_deadline);
     if timely_ready {
         // A timely Ready followed by protocol/session death is still a
         // terminal establishment attempt for the owner; only a snapshot

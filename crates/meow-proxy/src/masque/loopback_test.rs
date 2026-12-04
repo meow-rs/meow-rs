@@ -35,7 +35,6 @@ const SERVER_INNER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const CLIENT_INNER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const ECHO_PORT: u16 = 7;
 
-
 static CLIENT_CERT_REJECT_TEST_HOOK: Mutex<Option<(Vec<u8>, Box<dyn FnOnce() + Send>)>> =
     Mutex::new(None);
 
@@ -92,9 +91,7 @@ fn server_config(server: &ClientIdentity, client: &ClientIdentity) -> quiche::Co
     ssl.set_verify_callback(
         SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
         move |_preverify_ok, ctx| {
-            let presented = ctx
-                .current_cert()
-                .and_then(|cert| cert.to_der().ok());
+            let presented = ctx.current_cert().and_then(|cert| cert.to_der().ok());
             let accepted = ctx.error_depth() == 0
                 && presented
                     .as_ref()
@@ -199,10 +196,7 @@ async fn serve_echo(
     behavior: Behavior,
 ) {
     let local = socket.local_addr().unwrap();
-    let mut config = server_config(
-        &server_identity,
-        &client_identity,
-    );
+    let mut config = server_config(&server_identity, &client_identity);
     if !behavior.transport_dgram {
         config.enable_dgram(false, 0, 0);
     }
@@ -1972,7 +1966,6 @@ async fn capsule_protocol_zero_response_is_incompatible() {
     fixture.server.abort();
 }
 
-
 /// Recognition of the capsule refusal is itself terminal evidence. The
 /// log call is intentionally blocked by the test hook; if publication still
 /// waited for driver teardown this assertion would run before any verdict
@@ -2047,7 +2040,6 @@ async fn missing_extended_connect_blocks_connect() {
     );
     fixture.server.abort();
 }
-
 
 /// The SETTINGS gate is deterministic rejection evidence at the instant it
 /// evaluates the peer capabilities, not only after asynchronous teardown.
