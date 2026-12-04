@@ -6,7 +6,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::time::Instant as StdInstant;
 
 const ALPN_H3: &[u8] = b"h3";
 const MAX_SEND_UDP_PAYLOAD: usize = 1452;
@@ -16,7 +15,7 @@ const DGRAM_QUEUE_LEN: usize = 256;
 /// shares this constant rather than pinning a second copy downstream.
 pub(crate) const LOCAL_IDLE_TIMEOUT_MS: u64 = 30_000;
 
-type PinEvidenceHook = Arc<dyn Fn(StdInstant) + Send + Sync>;
+type PinEvidenceHook = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(crate) struct PinFailure {
@@ -31,7 +30,7 @@ impl PinFailure {
     /// than imported by a later driver pass.
     pub(crate) fn set_evidence_hook<F>(&self, hook: F)
     where
-        F: Fn(StdInstant) + Send + Sync + 'static,
+        F: Fn() + Send + Sync + 'static,
     {
         *self
             .evidence_hook
@@ -53,7 +52,7 @@ impl PinFailure {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(hook) = hook {
-            hook(StdInstant::now());
+            hook();
         }
         self.mismatched.store(true, Ordering::Release);
     }

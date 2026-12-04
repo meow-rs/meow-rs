@@ -158,6 +158,10 @@ struct EstablishmentState {
     ready: bool,
     ready_at: Option<StdInstant>,
     terminal: Option<TerminalEvidence>,
+    /// Timeout is a terminal fact once owner adjudication or an expiry-side
+    /// publication seals it; later protocol detail may be logged but cannot
+    /// replace that already-committed establishment result.
+    expiry_sealed: bool,
 }
 
 /// The synchronous result of attempting the Ready/deadline transition.
@@ -171,13 +175,22 @@ pub(crate) enum ReadyCommitOutcome {
     TerminalAlreadyPublished,
 }
 
+/// Owner adjudication sampled and, when necessary, sealed inside the
+/// establishment mutex. `Pending` is the only non-terminal answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeadlineAdjudication {
+    Pending,
+    Ready,
+    Terminal(ExitClass),
+    Expired,
+}
+
 /// One commit-boundary read of the facts owner adjudication combines.
 /// Keeping these fields in one mutex makes Ready publication, Ready loss,
 /// and terminal evidence mutually ordered; independent atomics would let a
 /// waiter split a commit and seal a timeout from a stale pre-Ready view.
 #[derive(Clone, Copy)]
 pub(crate) struct EstablishmentSnapshot {
-    pub(crate) ready: bool,
     pub(crate) ready_at: Option<StdInstant>,
     pub(crate) terminal: Option<TerminalEvidence>,
 }
@@ -348,6 +361,7 @@ impl ExitVerdict {
                     at: completed_at,
                 };
                 state.terminal = Some(evidence);
+                state.expiry_sealed = true;
                 state.ready = false;
                 self.ready.store(false, Ordering::Release);
                 self.class
@@ -396,10 +410,60 @@ impl ExitVerdict {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         EstablishmentSnapshot {
-            ready: state.ready,
             ready_at: state.ready_at,
             terminal: state.terminal,
         }
+    }
+
+    /// Adjudicate Ready, typed terminal evidence and expiry under the same
+    /// mutex that publishes them. When the clock has crossed the deadline
+    /// this lock acquisition is the one and only expiry entrance: it seals
+    /// timeout before the waiter can return, and later protocol detail is
+    /// diagnostic-only.
+    pub(crate) fn adjudicate_deadline(&self, deadline: StdInstant) -> DeadlineAdjudication {
+        let (outcome, sealed_at) = {
+            let mut state = self
+                .establishment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = StdInstant::now();
+            let timely_ready = state.ready_at.is_some_and(|at| at <= deadline);
+            if timely_ready {
+                if let Some(terminal) = state.terminal {
+                    (DeadlineAdjudication::Terminal(terminal.class), None)
+                } else if state.ready {
+                    (DeadlineAdjudication::Ready, None)
+                } else {
+                    (DeadlineAdjudication::Pending, None)
+                }
+            } else if state.expiry_sealed {
+                (DeadlineAdjudication::Expired, None)
+            } else if let Some(terminal) = state.terminal.filter(|terminal| terminal.at <= deadline)
+            {
+                (DeadlineAdjudication::Terminal(terminal.class), None)
+            } else if now > deadline {
+                let evidence = TerminalEvidence {
+                    class: ExitClass::Network,
+                    http_status: None,
+                    at: now,
+                };
+                state.terminal = Some(evidence);
+                state.expiry_sealed = true;
+                state.ready = false;
+                self.ready.store(false, Ordering::Release);
+                self.http_status.store(0, Ordering::Release);
+                self.class
+                    .store(ExitClass::Network as u8, Ordering::Release);
+                (DeadlineAdjudication::Expired, Some(now))
+            } else {
+                (DeadlineAdjudication::Pending, None)
+            }
+        };
+        if let Some(at) = sealed_at {
+            self.stamp_terminal_evidence_at(at);
+            self.notify_state();
+        }
+        outcome
     }
 
     pub(crate) fn record_io_error(&self, error: std::io::Error) {
@@ -458,15 +522,16 @@ impl ExitVerdict {
     }
 
     /// Publish the first typed terminal outcome at the point the protocol
-    /// evidence is determined. The first outcome wins: cleanup/cancellation
-    /// classes describe teardown after that fact, not the establishment
-    /// result the dial owner must adjudicate.
+    /// evidence is determined. The observation time is sampled inside the
+    /// establishment mutex and compared with the same deadline the owner
+    /// adjudicates: once the budget has expired without a timely Ready,
+    /// timeout is sealed instead and the protocol detail is diagnostic-only.
     pub(crate) fn publish_terminal_evidence(
         &self,
         class: ExitClass,
         http_status: Option<u16>,
-        at: StdInstant,
-    ) {
+        establishment_deadline: Option<StdInstant>,
+    ) -> TerminalEvidence {
         debug_assert!(class != ExitClass::Running);
         let (evidence, ready_bit) = {
             let mut state = self
@@ -474,11 +539,27 @@ impl ExitVerdict {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.terminal.is_none() {
-                state.terminal = Some(TerminalEvidence {
-                    class,
-                    http_status,
-                    at,
+                let observed_at = StdInstant::now();
+                let timely_ready = establishment_deadline.is_some_and(|deadline| {
+                    state.ready_at.is_some_and(|ready_at| ready_at <= deadline)
                 });
+                let expired = establishment_deadline
+                    .is_some_and(|deadline| observed_at > deadline && !timely_ready);
+                let terminal = if expired {
+                    TerminalEvidence {
+                        class: ExitClass::Network,
+                        http_status: None,
+                        at: observed_at,
+                    }
+                } else {
+                    TerminalEvidence {
+                        class,
+                        http_status,
+                        at: observed_at,
+                    }
+                };
+                state.terminal = Some(terminal);
+                state.expiry_sealed = expired;
             }
             state.ready = false;
             self.ready.store(false, Ordering::Release);
@@ -500,6 +581,7 @@ impl ExitVerdict {
         self.class
             .store(evidence.class as u8 | ready_bit, Ordering::Release);
         self.notify_state();
+        evidence
     }
 
     pub(crate) fn terminal_evidence(&self) -> Option<TerminalEvidence> {
@@ -690,14 +772,13 @@ impl ExitVerdict {
         // post-mortem record. Both facts come from the same establishment
         // mutex as the terminal result, so cleanup can never erase or
         // invent the proven-session history through a caller-side race.
-        let now = StdInstant::now();
-        let fallback_at = self.terminal_at().unwrap_or(now);
         let (evidence, ready_bit) = {
             let mut state = self
                 .establishment
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.terminal.is_none() {
+                let fallback_at = self.terminal_at().unwrap_or_else(StdInstant::now);
                 state.terminal = Some(TerminalEvidence {
                     class,
                     http_status: None,
@@ -1136,6 +1217,11 @@ struct MasqueWire {
     /// Shared verdict cell used to preserve the first typed endpoint
     /// error before bridge teardown can replace it with BrokenPipe.
     verdict: ExitVerdict,
+    /// The candidate budget terminal publications are judged against.
+    /// Carrying it here keeps recognition-time evidence and owner
+    /// adjudication on one clock instead of inventing a second expiry
+    /// entrance at the driver boundary.
+    establishment_deadline: StdInstant,
 }
 
 /// Why the peer's H3 settings block the CONNECT — the spec §5 gate
@@ -1204,6 +1290,7 @@ struct CapsuleDrainContext<'a> {
     name: &'a str,
     verdict: &'a ExitVerdict,
     peer: SocketAddr,
+    establishment_deadline: StdInstant,
 }
 
 impl MasqueWire {
@@ -1232,8 +1319,11 @@ impl MasqueWire {
                     && self.ready_since.is_none()
                     && self.authenticated_close_evidence,
             ) {
-                self.verdict
-                    .publish_terminal_evidence(ExitClass::Auth, None, StdInstant::now());
+                self.verdict.publish_terminal_evidence(
+                    ExitClass::Auth,
+                    None,
+                    Some(self.establishment_deadline),
+                );
                 #[cfg(test)]
                 run_cert_refusal_ingress_test_hook(self.peer);
             }
@@ -1623,6 +1713,7 @@ impl MasqueWire {
                         name: &self.name,
                         verdict: &self.verdict,
                         peer: self.peer,
+                        establishment_deadline: self.establishment_deadline,
                     },
                     h3,
                     &mut self.conn,
@@ -1665,17 +1756,21 @@ impl MasqueWire {
                         // network-class; every other final non-2xx —
                         // including the 501 mihomo uses for an
                         // unimplemented cf-connect-ip — is deterministic.
-                        let observed_at = StdInstant::now();
                         let class = match status {
                             401 | 403 | 407 => ExitClass::Auth,
                             429 => ExitClass::Network,
                             500..=599 if status != 501 => ExitClass::Network,
                             _ => ExitClass::Incompatible,
                         };
-                        self.exit_http_status = Some(status);
-                        self.exit_http_status_at = Some(observed_at);
-                        self.verdict
-                            .publish_terminal_evidence(class, Some(status), observed_at);
+                        let evidence = self.verdict.publish_terminal_evidence(
+                            class,
+                            Some(status),
+                            Some(self.establishment_deadline),
+                        );
+                        if evidence.http_status == Some(status) {
+                            self.exit_http_status = Some(status);
+                            self.exit_http_status_at = Some(evidence.at);
+                        }
                         warn!("masque {}: CONNECT returned status {status}", self.name);
                         return Some(class);
                     }
@@ -1689,11 +1784,10 @@ impl MasqueWire {
                         .map(quiche::h3::NameValue::value)
                     {
                         if value != b"?1" {
-                            let observed_at = StdInstant::now();
                             self.verdict.publish_terminal_evidence(
                                 ExitClass::Incompatible,
                                 None,
-                                observed_at,
+                                Some(self.establishment_deadline),
                             );
                             #[cfg(test)]
                             run_capsule_refusal_test_hook(self.peer);
@@ -1720,6 +1814,7 @@ impl MasqueWire {
                             name: &self.name,
                             verdict: &self.verdict,
                             peer: self.peer,
+                            establishment_deadline: self.establishment_deadline,
                         },
                         h3,
                         &mut self.conn,
@@ -1746,7 +1841,7 @@ impl MasqueWire {
                             self.verdict.publish_terminal_evidence(
                                 ExitClass::Incompatible,
                                 None,
-                                StdInstant::now(),
+                                Some(self.establishment_deadline),
                             );
                             #[cfg(test)]
                             run_protocol_recognition_test_hook(self.peer);
@@ -1777,7 +1872,7 @@ impl MasqueWire {
                     self.verdict.publish_terminal_evidence(
                         ExitClass::Incompatible,
                         None,
-                        StdInstant::now(),
+                        Some(self.establishment_deadline),
                     );
                     #[cfg(test)]
                     run_protocol_recognition_test_hook(self.peer);
@@ -1796,9 +1891,11 @@ impl MasqueWire {
             let extended = h3.extended_connect_enabled_by_peer();
             let budget = confirmed_dgram_budget(&self.conn);
             if let Err(reason) = evaluate_peer_settings(&settings, extended, budget) {
-                let observed_at = StdInstant::now();
-                self.verdict
-                    .publish_terminal_evidence(ExitClass::Incompatible, None, observed_at);
+                self.verdict.publish_terminal_evidence(
+                    ExitClass::Incompatible,
+                    None,
+                    Some(self.establishment_deadline),
+                );
                 #[cfg(test)]
                 run_settings_refusal_test_hook(self.peer);
                 warn!(
@@ -1904,6 +2001,7 @@ impl MasqueWire {
             name,
             verdict,
             peer,
+            establishment_deadline,
         } = cx;
         #[cfg(not(test))]
         let _ = peer;
@@ -1935,7 +2033,7 @@ impl MasqueWire {
                             verdict.publish_terminal_evidence(
                                 ExitClass::Incompatible,
                                 None,
-                                StdInstant::now(),
+                                Some(establishment_deadline),
                             );
                             #[cfg(test)]
                             run_protocol_recognition_test_hook(peer);
@@ -1950,7 +2048,7 @@ impl MasqueWire {
                     verdict.publish_terminal_evidence(
                         ExitClass::Incompatible,
                         None,
-                        StdInstant::now(),
+                        Some(establishment_deadline),
                     );
                     #[cfg(test)]
                     run_protocol_recognition_test_hook(peer);
@@ -2192,7 +2290,14 @@ impl MasqueDriver {
         let (mut config, pin_failure) = build_quiche_config(&input.identity, &input.pin)?;
         pin_failure.set_evidence_hook({
             let verdict = verdict.clone();
-            move |at| verdict.publish_terminal_evidence(ExitClass::PinMismatch, None, at)
+            let establishment_deadline = input.handshake_deadline;
+            move || {
+                verdict.publish_terminal_evidence(
+                    ExitClass::PinMismatch,
+                    None,
+                    Some(establishment_deadline),
+                );
+            }
         });
         // §6: a chained transport's `mtu_hint` caps the outer QUIC
         // datagram — the front's per-packet encapsulation sits on top,
@@ -2314,6 +2419,7 @@ impl MasqueDriver {
                 rejected_udp_error: None,
                 authenticated_close_evidence: false,
                 verdict: verdict.clone(),
+                establishment_deadline: input.handshake_deadline,
                 last_wire_activity: StdInstant::now(),
             },
             device,
@@ -3241,7 +3347,7 @@ mod verdict_tests {
     fn early_terminal_after_ready_keeps_history_from_first_publication() {
         let verdict = ExitVerdict::default();
         verdict.mark_ready(true, false);
-        verdict.publish_terminal_evidence(ExitClass::Incompatible, None, StdInstant::now());
+        verdict.publish_terminal_evidence(ExitClass::Incompatible, None, None);
         assert!(!verdict.is_ready());
         assert!(verdict.was_ready());
         assert_eq!(verdict.class(), ExitClass::Incompatible);
@@ -3307,27 +3413,65 @@ mod verdict_tests {
     #[test]
     fn typed_terminal_publication_is_one_snapshot() {
         let verdict = ExitVerdict::default();
-        let observed = StdInstant::now();
-        verdict.publish_terminal_evidence(ExitClass::Auth, Some(403), observed);
+        let before = StdInstant::now();
+        let published = verdict.publish_terminal_evidence(ExitClass::Auth, Some(403), None);
 
         let evidence = verdict
             .terminal_evidence()
             .expect("typed terminal evidence is visible immediately");
+        assert_eq!(evidence, published);
         assert_eq!(evidence.class, ExitClass::Auth);
         assert_eq!(evidence.http_status, Some(403));
-        assert_eq!(evidence.at, observed);
+        assert!(evidence.at >= before);
         assert_eq!(verdict.class(), ExitClass::Auth);
         assert_eq!(verdict.http_status(), Some(403));
-        assert_eq!(verdict.terminal_at(), Some(observed));
+        assert_eq!(verdict.terminal_at(), Some(evidence.at));
 
         verdict.mark(ExitClass::Shutdown);
-        let evidence = verdict
+        let after_cleanup = verdict
             .terminal_evidence()
             .expect("cleanup must not erase the typed snapshot");
-        assert_eq!(evidence.class, ExitClass::Auth);
-        assert_eq!(evidence.http_status, Some(403));
-        assert_eq!(evidence.at, observed);
+        assert_eq!(after_cleanup, evidence);
         assert_eq!(verdict.class(), ExitClass::Auth);
+    }
+
+    /// The driver-side publication path is an expiry entrance too: once
+    /// recognition crosses a budget that has no timely Ready, it must seal
+    /// the same timeout outcome an owner would seal, rather than installing
+    /// a late deterministic refusal for fallback suppression.
+    #[test]
+    fn terminal_publication_after_deadline_seals_timeout() {
+        let verdict = ExitVerdict::default();
+        let deadline = StdInstant::now() - Duration::from_millis(1);
+        let evidence =
+            verdict.publish_terminal_evidence(ExitClass::Incompatible, Some(501), Some(deadline));
+
+        assert_eq!(evidence.class, ExitClass::Network);
+        assert_eq!(evidence.http_status, None);
+        assert_eq!(verdict.terminal_evidence(), Some(evidence));
+        assert_eq!(verdict.http_status(), None);
+        assert_eq!(
+            verdict.adjudicate_deadline(deadline),
+            DeadlineAdjudication::Expired
+        );
+    }
+
+    /// A terminal verdict recognized inside budget remains the truthful
+    /// outcome even when the owner is scheduled only after that budget.
+    #[test]
+    fn terminal_publication_before_deadline_survives_late_adjudication() {
+        let verdict = ExitVerdict::default();
+        let deadline = StdInstant::now() + Duration::from_secs(1);
+        let evidence =
+            verdict.publish_terminal_evidence(ExitClass::Incompatible, Some(501), Some(deadline));
+        let after_deadline = deadline + Duration::from_millis(1);
+
+        assert_eq!(evidence.class, ExitClass::Incompatible);
+        assert_eq!(
+            verdict.adjudicate_deadline(deadline),
+            DeadlineAdjudication::Terminal(ExitClass::Incompatible)
+        );
+        assert!(evidence.at < after_deadline);
     }
 
     /// Ready is committed when protocol-stack construction completes. The

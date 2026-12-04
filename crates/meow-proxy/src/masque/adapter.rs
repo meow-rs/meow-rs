@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
 
 use super::config::{MasqueConfig, TCP_SOCKET_BUF};
-use super::driver::{self, EstablishmentSnapshot, ExitClass, ExitVerdict, MasqueMsg, MasqueSocket};
+use super::driver::{self, DeadlineAdjudication, ExitClass, ExitVerdict, MasqueMsg, MasqueSocket};
 
 tokio::task_local! {
     /// Establishment rounds owned by the current preparation chain. A
@@ -484,28 +484,6 @@ fn install_liveness_outcome(verdict: &ExitVerdict) -> AttemptOutcome {
         .filter(|class| *class != ExitClass::Running)
         .unwrap_or(ExitClass::Network);
     AttemptOutcome::Terminal(class)
-}
-
-fn establishment_outcome(
-    snapshot: EstablishmentSnapshot,
-    attempt_deadline: StdInstant,
-) -> Option<AttemptOutcome> {
-    let timely_ready = snapshot.ready_at.is_some_and(|at| at <= attempt_deadline);
-    if timely_ready {
-        // A timely Ready followed by protocol/session death is still a
-        // terminal establishment attempt for the owner; only a snapshot
-        // that remains publishable can install success.
-        if let Some(terminal) = snapshot.terminal {
-            return Some(AttemptOutcome::Terminal(terminal.class));
-        }
-        if snapshot.ready {
-            return Some(AttemptOutcome::Ready);
-        }
-    }
-    snapshot
-        .terminal
-        .filter(|terminal| terminal.at <= attempt_deadline)
-        .map(|terminal| AttemptOutcome::Terminal(terminal.class))
 }
 
 #[cfg(test)]
@@ -1260,49 +1238,29 @@ impl MasqueAdapter {
     ) -> AttemptOutcome {
         let deadline = tokio::time::Instant::from_std(attempt_deadline);
         loop {
-            // Eligibility belongs to the moment the driver established the
-            // result, not to the later instant at which this waiter happened
-            // to resume. Ready state, Ready time, and terminal evidence are
-            // one commit-boundary snapshot so a concurrent publication cannot
-            // be split into a stale timeout.
-            let snapshot = verdict.establishment_snapshot();
+            // Ready, typed terminal evidence and expiry are adjudicated in
+            // the verdict's own commit critical section. If the deadline is
+            // already past, that same acquisition seals timeout before this
+            // waiter can return it; there is no second post-retirement or
+            // timer-side expiry entrance.
+            match verdict.adjudicate_deadline(attempt_deadline) {
+                DeadlineAdjudication::Ready => return AttemptOutcome::Ready,
+                DeadlineAdjudication::Terminal(class) => {
+                    return AttemptOutcome::Terminal(class);
+                }
+                DeadlineAdjudication::Expired => return AttemptOutcome::TimedOut,
+                DeadlineAdjudication::Pending => {}
+            }
             #[cfg(test)]
             run_attempt_snapshot_test_hook();
-            if let Some(outcome) = establishment_outcome(snapshot, attempt_deadline) {
-                return outcome;
-            }
             if *gen_rx.borrow() != gen {
                 return AttemptOutcome::Reset;
-            }
-            if StdInstant::now() >= attempt_deadline {
-                // The pre-sleep snapshot may predate expiry. Seal the
-                // timeout only after re-reading the same commit boundary:
-                // Ready can have been published in time while this owner
-                // was preempted between its first read and deadline check.
-                let final_snapshot = verdict.establishment_snapshot();
-                if let Some(outcome) = establishment_outcome(final_snapshot, attempt_deadline) {
-                    return outcome;
-                }
-                return AttemptOutcome::TimedOut;
             }
             tokio::select! {
                 biased;
                 _ = gen_rx.changed() => return AttemptOutcome::Reset,
                 _ = verdict.state_changed() => {}
-                _ = tokio::time::sleep_until(deadline) => {
-                    // A timer/armed-notification tie must not erase a
-                    // terminal verdict or Ready edge that was already
-                    // published. Re-adjudicate before synthesizing the
-                    // timeout instead of letting select! ordering be
-                    // the state machine.
-                    let final_snapshot = verdict.establishment_snapshot();
-                    if let Some(outcome) = establishment_outcome(final_snapshot, attempt_deadline) {
-                        return outcome;
-                    }
-                    if StdInstant::now() >= attempt_deadline {
-                        return AttemptOutcome::TimedOut;
-                    }
-                }
+                _ = tokio::time::sleep_until(deadline) => {}
             }
         }
     }
@@ -1793,13 +1751,6 @@ impl MasqueAdapter {
                     }
                 }
                 self.harvest_candidate_hint(gen, mtu_key.clone(), &verdict);
-                if matches!(outcome, AttemptOutcome::TimedOut) {
-                    if let Some(evidence) = verdict.terminal_evidence() {
-                        if evidence.at <= attempt_deadline {
-                            outcome = AttemptOutcome::Terminal(evidence.class);
-                        }
-                    }
-                }
             }
             match outcome {
                 AttemptOutcome::Ready => {
@@ -3371,7 +3322,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         let verdict = ExitVerdict::default();
         verdict.mark_ready(true, false);
-        verdict.publish_terminal_evidence(ExitClass::Incompatible, None, StdInstant::now());
+        verdict.publish_terminal_evidence(ExitClass::Incompatible, None, None);
         let handle = SessionHandle {
             tx,
             task: None,
@@ -3717,5 +3668,28 @@ mod tests {
             future.as_mut().poll(&mut cx),
             std::task::Poll::Ready(AttemptOutcome::TimedOut)
         ));
+    }
+
+    /// Once owner adjudication seals expiry, protocol truth that arrives
+    /// afterwards is diagnostic only. In particular a late 501 cannot
+    /// retroactively occupy the terminal snapshot and disable endpoint
+    /// fallback after the owner has already correctly settled timeout.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sealed_expiry_keeps_late_terminal_evidence_diagnostic() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let verdict = ExitVerdict::default();
+        let mut gen_rx = adapter.session_gen.subscribe();
+        let deadline = StdInstant::now() + Duration::from_millis(5);
+        let outcome = adapter
+            .await_attempt(&verdict, &mut gen_rx, 0, deadline)
+            .await;
+        assert!(matches!(outcome, AttemptOutcome::TimedOut));
+
+        verdict.publish_terminal_evidence(ExitClass::Incompatible, Some(501), Some(deadline));
+        let evidence = verdict
+            .terminal_evidence()
+            .expect("owner expiry must seal the establishment outcome");
+        assert_eq!(evidence.class, ExitClass::Network);
+        assert_eq!(evidence.http_status, None);
     }
 }
