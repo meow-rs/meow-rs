@@ -456,6 +456,36 @@ impl std::fmt::Debug for MasqueAdapter {
     }
 }
 
+/// Derive one candidate's absolute deadline from the single clock reading
+/// taken at candidate-loop entry. Only the first of two candidates receives
+/// half the remaining round; a sole or fallback candidate owns the round end
+/// directly, so scheduling delay can consume budget but never extend it.
+fn candidate_attempt_deadline(
+    round_deadline: StdInstant,
+    captured_at: StdInstant,
+    split_first_candidate: bool,
+) -> StdInstant {
+    if split_first_candidate {
+        let remaining = round_deadline.saturating_duration_since(captured_at);
+        captured_at + remaining / 2
+    } else {
+        round_deadline
+    }
+}
+
+/// Convert a Ready candidate's publication-liveness failure back into the
+/// candidate state machine. A missing typed snapshot means the write end
+/// died without a more specific protocol verdict, which is network-class
+/// endpoint failure rather than a generic owner error.
+fn install_liveness_outcome(verdict: &ExitVerdict) -> AttemptOutcome {
+    let class = verdict
+        .terminal_evidence()
+        .map(|evidence| evidence.class)
+        .filter(|class| *class != ExitClass::Running)
+        .unwrap_or(ExitClass::Network);
+    AttemptOutcome::Terminal(class)
+}
+
 impl MasqueAdapter {
     pub fn new(config: MasqueConfig) -> Self {
         let addr = match config.server.parse::<IpAddr>() {
@@ -812,7 +842,11 @@ impl MasqueAdapter {
         class: ExitClass,
         verdict: &ExitVerdict,
     ) -> Option<(FailureKind, bool, bool)> {
-        let status = verdict.http_status();
+        let evidence = verdict.terminal_evidence();
+        let class = evidence.map_or(class, |evidence| evidence.class);
+        let status = evidence
+            .and_then(|evidence| evidence.http_status)
+            .or_else(|| verdict.http_status());
         match class {
             ExitClass::Network => Some((
                 status.map_or_else(
@@ -1193,13 +1227,10 @@ impl MasqueAdapter {
             if ready_eligible {
                 return AttemptOutcome::Ready;
             }
-            let class = verdict.class();
-            let terminal_eligible = class != ExitClass::Running
-                && verdict
-                    .terminal_at()
-                    .is_some_and(|at| at <= attempt_deadline);
-            if terminal_eligible {
-                return AttemptOutcome::Terminal(class);
+            if let Some(evidence) = verdict.terminal_evidence() {
+                if evidence.at <= attempt_deadline {
+                    return AttemptOutcome::Terminal(evidence.class);
+                }
             }
             if *gen_rx.borrow() != gen {
                 return AttemptOutcome::Reset;
@@ -1225,13 +1256,10 @@ impl MasqueAdapter {
                     {
                         return AttemptOutcome::Ready;
                     }
-                    let class = verdict.class();
-                    if class != ExitClass::Running
-                        && verdict
-                            .terminal_at()
-                            .is_some_and(|at| at <= attempt_deadline)
-                    {
-                        return AttemptOutcome::Terminal(class);
+                    if let Some(evidence) = verdict.terminal_evidence() {
+                        if evidence.at <= attempt_deadline {
+                            return AttemptOutcome::Terminal(evidence.class);
+                        }
                     }
                     return AttemptOutcome::TimedOut;
                 }
@@ -1593,25 +1621,22 @@ impl MasqueAdapter {
             if *gen_rx.borrow() != gen {
                 return Err(reset_error());
             }
-            let remaining = deadline.saturating_duration_since(StdInstant::now());
-            if remaining.is_zero() {
+            let captured_at = StdInstant::now();
+            if deadline.saturating_duration_since(captured_at).is_zero() {
                 round_failure = Some(FailureKind::prefer(
                     round_failure,
                     timeout_kind("before the next endpoint candidate"),
                 ));
                 break;
             }
-            // The first of two candidates gets half the actual
-            // remaining budget — no floor: when DNS has consumed most
-            // of the round, a fixed minimum would hand the first
-            // candidate every millisecond that is left and the second
-            // address would never be tried.
-            let budget = if idx == 0 && two {
-                remaining / 2
-            } else {
-                remaining
-            };
-            let attempt_deadline = StdInstant::now() + budget.min(remaining);
+            // The first of two candidates gets half the remaining budget —
+            // no floor: when DNS has consumed most of the round, a fixed
+            // minimum would hand the first candidate every millisecond that
+            // is left and the second address would never be tried. A sole
+            // or fallback candidate uses the round end itself; in both cases
+            // this one clock reading is the only budget measurement.
+            let attempt_deadline =
+                candidate_attempt_deadline(deadline, captured_at, idx == 0 && two);
             let mtu_key = if chained_transport {
                 endpoint.clone().and_then(|endpoint| {
                     let front_path: Vec<u64> = front.iter().map(proxy_instance_id).collect();
@@ -1684,6 +1709,26 @@ impl MasqueAdapter {
                 .await;
             let mut tx = Some(tx);
             let mut task = Some(task);
+            if matches!(outcome, AttemptOutcome::Ready) {
+                // Installation is part of candidacy, not a side door out of
+                // the round. A candidate that reached Ready in budget but
+                // died before the publication recheck must re-enter the
+                // same teardown, typing and endpoint-fallback state machine
+                // as any other terminal candidate.
+                match self.install_session(
+                    gen,
+                    tx.take().expect("ready candidate retains its mailbox"),
+                    task.take().expect("ready candidate retains its task"),
+                    verdict.clone(),
+                    mtu_key.clone(),
+                ) {
+                    Ok(handle) => return Ok(handle),
+                    Err(_) if *gen_rx.borrow() != gen => return Err(reset_error()),
+                    Err(_) => {
+                        outcome = install_liveness_outcome(&verdict);
+                    }
+                }
+            }
             if !matches!(outcome, AttemptOutcome::Ready) {
                 // The outcome is already determined here; endpoint teardown
                 // may legally outlive the round budget. Revoke admission,
@@ -1709,25 +1754,16 @@ impl MasqueAdapter {
                 }
                 self.harvest_candidate_hint(gen, mtu_key.clone(), &verdict);
                 if matches!(outcome, AttemptOutcome::TimedOut) {
-                    let class = verdict.class();
-                    if class != ExitClass::Running
-                        && verdict
-                            .terminal_at()
-                            .is_some_and(|at| at <= attempt_deadline)
-                    {
-                        outcome = AttemptOutcome::Terminal(class);
+                    if let Some(evidence) = verdict.terminal_evidence() {
+                        if evidence.at <= attempt_deadline {
+                            outcome = AttemptOutcome::Terminal(evidence.class);
+                        }
                     }
                 }
             }
             match outcome {
                 AttemptOutcome::Ready => {
-                    return self.install_session(
-                        gen,
-                        tx.take().expect("ready candidate retains its mailbox"),
-                        task.take().expect("ready candidate retains its task"),
-                        verdict,
-                        mtu_key,
-                    );
+                    unreachable!("ready candidates either install or become terminal feedback")
                 }
                 AttemptOutcome::Terminal(class) => {
                     let typed = self.typed_verdict_failure(class, &verdict);
@@ -3320,6 +3356,65 @@ mod tests {
             adapter.state.lock().unwrap().retired_candidates.len(),
             2,
             "reset must preserve both unstopped write barriers"
+        );
+    }
+
+    /// A candidate that was timely Ready but lost its write end before
+    /// publication re-enters terminal adjudication as endpoint/network
+    /// evidence. It must not escape the round as a generic proxy error.
+    #[test]
+    fn install_liveness_failure_reenters_terminal_candidate_state() {
+        let verdict = ExitVerdict::default();
+        verdict.mark(ExitClass::Network, true);
+        assert!(matches!(
+            install_liveness_outcome(&verdict),
+            AttemptOutcome::Terminal(ExitClass::Network)
+        ));
+
+        let unspecified = ExitVerdict::default();
+        assert!(matches!(
+            install_liveness_outcome(&unspecified),
+            AttemptOutcome::Terminal(ExitClass::Network)
+        ));
+    }
+
+    /// Timeout adjudication reads pump-owned local-resource evidence
+    /// directly. No driver flush or feedback-queue consumption needs to run
+    /// before the owner can preserve ENOBUFS for group-health exemption.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_adjudication_reads_pump_evidence_directly() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let verdict = ExitVerdict::default();
+        let evidence = meow_transport::datagram::SocketSendErrorEvidence::default();
+        let observed_at = StdInstant::now();
+        evidence.record(
+            &std::io::Error::from_raw_os_error(libc::ENOBUFS),
+            observed_at,
+        );
+        verdict.attach_send_error_evidence(evidence);
+
+        match adapter.timeout_attempt_failure(&verdict, observed_at) {
+            FailureKind::Io { errno, .. } => assert_eq!(errno, Some(libc::ENOBUFS)),
+            _ => panic!("timely ENOBUFS must stay typed I/O evidence"),
+        }
+    }
+
+    /// Candidate deadlines derive from one clock reading. The first of two
+    /// candidates receives half the remaining round, while a sole or second
+    /// candidate uses the round end directly rather than re-adding a budget
+    /// to a later `now`.
+    #[test]
+    fn candidate_deadline_uses_one_capture_and_round_end() {
+        let captured = StdInstant::now();
+        let round_deadline = captured + Duration::from_millis(900);
+        assert_eq!(
+            candidate_attempt_deadline(round_deadline, captured, true),
+            captured + Duration::from_millis(450)
+        );
+        assert_eq!(
+            candidate_attempt_deadline(round_deadline, captured, false),
+            round_deadline
         );
     }
 

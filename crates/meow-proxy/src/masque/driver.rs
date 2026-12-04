@@ -138,6 +138,16 @@ struct TimedIoError {
     at: StdInstant,
 }
 
+/// The typed terminal outcome as one consistent snapshot. HTTP status,
+/// class and observation time are established at the same protocol point;
+/// readers must never reassemble them from separately published cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TerminalEvidence {
+    pub(crate) class: ExitClass,
+    pub(crate) http_status: Option<u16>,
+    pub(crate) at: StdInstant,
+}
+
 /// Shared cell the adapter reads the exit verdict from — separate from
 /// the `JoinHandle` so a still-shutting-down actor already reports its
 /// class.
@@ -181,11 +191,21 @@ pub(crate) struct ExitVerdict {
     /// when the session never reaches a causal terminal error, but it may
     /// never mask a later fatal endpoint error.
     recoverable_io_error: Arc<std::sync::Mutex<Option<TimedIoError>>>,
+    /// Pump-owned first send-error evidence. It is attached before the
+    /// driver starts so deadline adjudication can read errno+time even if
+    /// no later flush ever consumes bounded feedback.
+    external_send_evidence:
+        Arc<std::sync::Mutex<Option<meow_transport::datagram::SocketSendErrorEvidence>>>,
     /// When the terminal class was determined. This is intentionally
     /// separate from the write-stop barrier: an owner whose deadline
     /// expired during asynchronous teardown can still adjudicate the
     /// outcome that was known before that deadline.
     terminal_at: Arc<std::sync::Mutex<Option<StdInstant>>>,
+    /// First typed terminal outcome. The legacy atomic class mirrors this
+    /// snapshot for simple liveness checks, but deadline and HTTP typing
+    /// read the snapshot itself so type/status/time cannot be split by a
+    /// scheduling gap.
+    terminal_evidence: Arc<std::sync::Mutex<Option<TerminalEvidence>>>,
     /// Completion of wire teardown, independently of the terminal class.
     stop: meow_transport::datagram::SocketIoStop,
     /// State-transition edge for establishment waiters. `notify_one`
@@ -207,7 +227,9 @@ impl Default for ExitVerdict {
             io_error: Arc::new(std::sync::Mutex::new(None)),
             terminal_io_error: Arc::new(std::sync::Mutex::new(None)),
             recoverable_io_error: Arc::new(std::sync::Mutex::new(None)),
+            external_send_evidence: Arc::new(std::sync::Mutex::new(None)),
             terminal_at: Arc::new(std::sync::Mutex::new(None)),
+            terminal_evidence: Arc::new(std::sync::Mutex::new(None)),
             stop: meow_transport::datagram::SocketIoStop::default(),
             notify: Arc::new(tokio::sync::Notify::new()),
         }
@@ -224,6 +246,10 @@ impl ExitVerdict {
     }
 
     pub(crate) fn mark_ready(&self, has_v4: bool, has_v6: bool) {
+        self.mark_ready_at(has_v4, has_v6, StdInstant::now());
+    }
+
+    pub(crate) fn mark_ready_at(&self, has_v4: bool, has_v6: bool, completed_at: StdInstant) {
         let mask = u8::from(has_v4) | (u8::from(has_v6) << 1);
         self.ready_families.store(mask, Ordering::Relaxed);
         {
@@ -232,7 +258,7 @@ impl ExitVerdict {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if at.is_none() {
-                *at = Some(StdInstant::now());
+                *at = Some(completed_at);
             }
         }
         self.ready.store(true, Ordering::Release);
@@ -310,6 +336,50 @@ impl ExitVerdict {
         }
     }
 
+    /// Publish the first typed terminal outcome at the point the protocol
+    /// evidence is determined. The first outcome wins: cleanup/cancellation
+    /// classes describe teardown after that fact, not the establishment
+    /// result the dial owner must adjudicate.
+    pub(crate) fn publish_terminal_evidence(
+        &self,
+        class: ExitClass,
+        http_status: Option<u16>,
+        at: StdInstant,
+    ) {
+        debug_assert!(class != ExitClass::Running);
+        let evidence = {
+            let mut guard = self
+                .terminal_evidence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(TerminalEvidence {
+                    class,
+                    http_status,
+                    at,
+                });
+            }
+            guard.expect("terminal evidence installed")
+        };
+        if let Some(status) = evidence.http_status {
+            self.http_status
+                .store(usize::from(status), Ordering::Release);
+        }
+        self.stamp_terminal_evidence_at(evidence.at);
+        let ready_bit = self.class.load(Ordering::Acquire) & 0x80;
+        self.ready.store(false, Ordering::Release);
+        self.class
+            .store(evidence.class as u8 | ready_bit, Ordering::Release);
+        self.notify_state();
+    }
+
+    pub(crate) fn terminal_evidence(&self) -> Option<TerminalEvidence> {
+        *self
+            .terminal_evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Keep transient send pressure as fallback evidence without giving
     /// it first-error precedence over the endpoint error that later ends
     /// the session.
@@ -326,16 +396,33 @@ impl ExitVerdict {
         }
     }
 
+    pub(crate) fn attach_send_error_evidence(
+        &self,
+        evidence: meow_transport::datagram::SocketSendErrorEvidence,
+    ) {
+        *self
+            .external_send_evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(evidence);
+    }
+
+    fn external_send_error_before(&self, deadline: StdInstant) -> Option<std::io::Error> {
+        let guard = self
+            .external_send_evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()?
+            .first_before(deadline)
+            .map(|(error, _)| error)
+    }
+
     /// errno/kind/message of the recorded runtime I/O error, rebuilt
     /// as a fresh `io::Error` carrying the same classification. Fatal
     /// write evidence outranks fatal read/endpoint evidence, which in
     /// turn outranks recoverable pressure observed along the way.
     pub(crate) fn io_error_detail(&self) -> Option<std::io::Error> {
-        for slot in [
-            &self.terminal_io_error,
-            &self.io_error,
-            &self.recoverable_io_error,
-        ] {
+        for slot in [&self.terminal_io_error, &self.io_error] {
             let guard = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -345,7 +432,16 @@ impl ExitVerdict {
                 ));
             }
         }
-        None
+        if let Some(error) = self.external_send_error_before(StdInstant::now()) {
+            return Some(error);
+        }
+        let guard = self
+            .recoverable_io_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map(|evidence| meow_common::rebuild_io_error_preserving_type(&evidence.error))
     }
 
     /// Same causal ordering as [`io_error_detail`](Self::io_error_detail),
@@ -353,11 +449,7 @@ impl ExitVerdict {
     /// what keeps pre-deadline local pressure visible when the driver only
     /// times out afterward.
     pub(crate) fn io_error_detail_before(&self, deadline: StdInstant) -> Option<std::io::Error> {
-        for slot in [
-            &self.terminal_io_error,
-            &self.io_error,
-            &self.recoverable_io_error,
-        ] {
+        for slot in [&self.terminal_io_error, &self.io_error] {
             let guard = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -369,7 +461,17 @@ impl ExitVerdict {
                 }
             }
         }
-        None
+        if let Some(error) = self.external_send_error_before(deadline) {
+            return Some(error);
+        }
+        let guard = self
+            .recoverable_io_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().and_then(|evidence| {
+            (evidence.at <= deadline)
+                .then(|| meow_common::rebuild_io_error_preserving_type(&evidence.error))
+        })
     }
 
     pub(crate) fn record_shrink_hint(&self, inner: usize) {
@@ -410,16 +512,25 @@ impl ExitVerdict {
         // before asynchronous wire teardown, while the stop barrier is
         // tracked independently below.
         self.ready.store(false, Ordering::Release);
-        {
-            let mut at = self
-                .terminal_at
+        let now = StdInstant::now();
+        let fallback_at = self.terminal_at().unwrap_or(now);
+        let evidence = {
+            let mut guard = self
+                .terminal_evidence
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if at.is_none() {
-                *at = Some(StdInstant::now());
+            if guard.is_none() {
+                *guard = Some(TerminalEvidence {
+                    class,
+                    http_status: None,
+                    at: fallback_at,
+                });
             }
-        }
-        self.class.store(class as u8 | ready_bit, Ordering::Release);
+            guard.expect("terminal evidence installed")
+        };
+        self.stamp_terminal_evidence_at(evidence.at);
+        self.class
+            .store(evidence.class as u8 | ready_bit, Ordering::Release);
         self.notify_state();
     }
 
@@ -566,6 +677,13 @@ impl MasqueSocket {
         match self {
             Self::Raw(_) => None,
             Self::Io { io } => io.terminal_send_error(),
+        }
+    }
+
+    fn send_error_evidence(&self) -> Option<meow_transport::datagram::SocketSendErrorEvidence> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Io { io } => io.send_error_evidence(),
         }
     }
 
@@ -1318,14 +1436,18 @@ impl MasqueWire {
                         // network-class; every other final non-2xx —
                         // including the 501 mihomo uses for an
                         // unimplemented cf-connect-ip — is deterministic.
-                        self.exit_http_status = Some(status);
-                        self.exit_http_status_at = Some(StdInstant::now());
-                        return Some(match status {
+                        let observed_at = StdInstant::now();
+                        let class = match status {
                             401 | 403 | 407 => ExitClass::Auth,
                             429 => ExitClass::Network,
                             500..=599 if status != 501 => ExitClass::Network,
                             _ => ExitClass::Incompatible,
-                        });
+                        };
+                        self.exit_http_status = Some(status);
+                        self.exit_http_status_at = Some(observed_at);
+                        self.verdict
+                            .publish_terminal_evidence(class, Some(status), observed_at);
+                        return Some(class);
                     }
                     // Spec §5: a final response carrying
                     // `capsule-protocol` must spell `?1` — an explicit
@@ -1489,13 +1611,6 @@ impl MasqueWire {
                         Ok(freeze) => {
                             self.pending_freeze = Some(freeze);
                             self.stage = Stage::Ready;
-                            if self.ready_since.is_none() {
-                                self.ready_since = Some(StdInstant::now());
-                                debug!(
-                                    "masque {}: session Ready (inner mtu {}, v4 {}, v6 {})",
-                                    self.name, freeze.effective_mtu, freeze.v4, freeze.v6
-                                );
-                            }
                         }
                         Err(()) => {
                             warn!(
@@ -1636,6 +1751,10 @@ impl MasqueDriver {
             }),
         };
         let (mut config, pin_failure) = build_quiche_config(&input.identity, &input.pin)?;
+        pin_failure.set_evidence_hook({
+            let verdict = verdict.clone();
+            move |at| verdict.publish_terminal_evidence(ExitClass::PinMismatch, None, at)
+        });
         // §6: a chained transport's `mtu_hint` caps the outer QUIC
         // datagram — the front's per-packet encapsulation sits on top,
         // and a fragmenting wire datagram drops as a whole. The freeze
@@ -1846,12 +1965,33 @@ impl MasqueDriver {
                 udp_close_reaps: true,
             },
         );
+        let completed_at = StdInstant::now();
         self.device = device;
         self.wake = self.stack.wake();
-        self.verdict.mark_ready(freeze.v4, freeze.v6);
 
-        while let Some(msg) = self.pending_admissions.pop_front() {
-            self.handle_msg(msg);
+        // Ready is committed at stack-construction completion, not at the
+        // earlier freeze decision or a later waiter resume. If construction
+        // crossed the absolute deadline — or the owner/generation cancelled
+        // meanwhile — the new stack remains internal but unpublished, so the
+        // egress probe never releases pending wire traffic for it.
+        if completed_at <= self.handshake_deadline && !self.cancelled() {
+            if self.wire.ready_since.is_none() {
+                self.wire.ready_since = Some(completed_at);
+            }
+            self.verdict
+                .mark_ready_at(freeze.v4, freeze.v6, completed_at);
+            debug!(
+                "masque {}: session Ready (inner mtu {}, v4 {}, v6 {})",
+                self.wire.name, freeze.effective_mtu, freeze.v4, freeze.v6
+            );
+            while let Some(msg) = self.pending_admissions.pop_front() {
+                self.handle_msg(msg);
+            }
+        } else {
+            // `Stage::Ready` must mean publishable Ready. Keep the driver
+            // in its pre-Ready state so the ordinary cancellation/deadline
+            // adjudication on the next pass owns the terminal outcome.
+            self.wire.stage = Stage::Advertising;
         }
     }
 
@@ -2572,7 +2712,11 @@ pub(crate) fn build_driver_with_cancel(
     round_cancel: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> std::io::Result<(mpsc::Sender<MasqueMsg>, MasqueDriver, ExitVerdict)> {
     let (tx, rx) = mpsc::channel::<MasqueMsg>(ACTOR_MAILBOX);
+    let send_evidence = input.socket.send_error_evidence();
     let verdict = ExitVerdict::default();
+    if let Some(evidence) = send_evidence {
+        verdict.attach_send_error_evidence(evidence);
+    }
     let driver = MasqueDriver::new(input, rx, verdict.clone(), cancel, round_cancel)?;
     Ok((tx, driver, verdict))
 }
@@ -2658,6 +2802,49 @@ mod verdict_tests {
             verdict.io_error_detail().and_then(|e| e.raw_os_error()),
             Some(libc::ECONNRESET)
         );
+    }
+
+    /// HTTP refusal and pin-mismatch evidence is established inside the
+    /// protocol callback, long before asynchronous teardown. Type, status
+    /// and observation time must therefore become visible as one snapshot;
+    /// the cleanup path may add wire-stop evidence but never rewrite the
+    /// already-published outcome.
+    #[test]
+    fn typed_terminal_publication_is_one_snapshot() {
+        let verdict = ExitVerdict::default();
+        let observed = StdInstant::now();
+        verdict.publish_terminal_evidence(ExitClass::Auth, Some(403), observed);
+
+        let evidence = verdict
+            .terminal_evidence()
+            .expect("typed terminal evidence is visible immediately");
+        assert_eq!(evidence.class, ExitClass::Auth);
+        assert_eq!(evidence.http_status, Some(403));
+        assert_eq!(evidence.at, observed);
+        assert_eq!(verdict.class(), ExitClass::Auth);
+        assert_eq!(verdict.http_status(), Some(403));
+        assert_eq!(verdict.terminal_at(), Some(observed));
+
+        verdict.mark(ExitClass::Shutdown, false);
+        let evidence = verdict
+            .terminal_evidence()
+            .expect("cleanup must not erase the typed snapshot");
+        assert_eq!(evidence.class, ExitClass::Auth);
+        assert_eq!(evidence.http_status, Some(403));
+        assert_eq!(evidence.at, observed);
+        assert_eq!(verdict.class(), ExitClass::Auth);
+    }
+
+    /// Ready is committed when protocol-stack construction completes. The
+    /// completion timestamp is the evidence used by deadline adjudication,
+    /// not a later publication or waiter-resume instant.
+    #[test]
+    fn ready_publication_uses_stack_completion_time() {
+        let verdict = ExitVerdict::default();
+        let completed = StdInstant::now();
+        verdict.mark_ready_at(true, false, completed);
+        assert_eq!(verdict.ready_at(), Some(completed));
+        assert!(verdict.is_ready());
     }
 
     /// The terminal class becomes visible before endpoint teardown while

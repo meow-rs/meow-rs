@@ -16,13 +16,30 @@ const DGRAM_QUEUE_LEN: usize = 256;
 /// shares this constant rather than pinning a second copy downstream.
 pub(crate) const LOCAL_IDLE_TIMEOUT_MS: u64 = 30_000;
 
+type PinEvidenceHook = Arc<dyn Fn(StdInstant) + Send + Sync>;
+
 #[derive(Clone, Default)]
 pub(crate) struct PinFailure {
     mismatched: Arc<AtomicBool>,
     mismatched_at: Arc<Mutex<Option<StdInstant>>>,
+    evidence_hook: Arc<Mutex<Option<PinEvidenceHook>>>,
 }
 
 impl PinFailure {
+    /// Bind the shared verdict sink before the QUIC connection first
+    /// receives peer bytes. The TLS callback itself is synchronous, so the
+    /// typed evidence is published at the same determination point rather
+    /// than imported by a later driver pass.
+    pub(crate) fn set_evidence_hook<F>(&self, hook: F)
+    where
+        F: Fn(StdInstant) + Send + Sync + 'static,
+    {
+        *self
+            .evidence_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(hook));
+    }
+
     pub(crate) fn mismatched(&self) -> bool {
         self.mismatched.load(Ordering::Acquire)
     }
@@ -35,14 +52,27 @@ impl PinFailure {
     }
 
     fn mark(&self) {
-        let mut at = self
-            .mismatched_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if at.is_none() {
-            *at = Some(StdInstant::now());
+        let (observed_at, first) = {
+            let mut at = self
+                .mismatched_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let first = at.is_none();
+            if first {
+                *at = Some(StdInstant::now());
+            }
+            (at.expect("pin mismatch time installed"), first)
+        };
+        if first {
+            let hook = self
+                .evidence_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook(observed_at);
+            }
         }
-        drop(at);
         self.mismatched.store(true, Ordering::Release);
     }
 }
