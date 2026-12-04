@@ -1651,18 +1651,21 @@ async fn pre_install_ready_loss_does_not_cache_and_shares_round_error() {
     let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    super::adapter::set_session_install_test_hook(Box::new(move |verdict| {
-        assert!(
-            verdict.is_ready(),
-            "installation starts after a Ready commit"
-        );
-        assert_eq!(verdict.class(), ExitClass::Running);
-        let _ = entered_tx.send(());
-        release_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("test releases the installation window");
-        verdict.publish_terminal_evidence(ExitClass::Incompatible, None, None);
-    }));
+    super::adapter::set_session_install_test_hook(
+        "pre-install-ready-loss",
+        Box::new(move |verdict| {
+            assert!(
+                verdict.is_ready(),
+                "installation starts after a Ready commit"
+            );
+            assert_eq!(verdict.class(), ExitClass::Running);
+            let _ = entered_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("test releases the installation window");
+            verdict.publish_terminal_evidence(ExitClass::Incompatible, None, None);
+        }),
+    );
 
     let first_adapter = Arc::clone(&adapter);
     let mut first = tokio::spawn(async move {

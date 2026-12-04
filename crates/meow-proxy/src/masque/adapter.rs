@@ -496,21 +496,27 @@ thread_local! {
 type SessionInstallTestHook = Box<dyn FnOnce(&ExitVerdict) + Send>;
 
 #[cfg(test)]
-static SESSION_INSTALL_TEST_HOOK: Mutex<Option<SessionInstallTestHook>> = Mutex::new(None);
+static SESSION_INSTALL_TEST_HOOK: Mutex<Option<(String, SessionInstallTestHook)>> =
+    Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) fn set_session_install_test_hook(hook: SessionInstallTestHook) {
+pub(crate) fn set_session_install_test_hook(session_name: &str, hook: SessionInstallTestHook) {
     *SESSION_INSTALL_TEST_HOOK
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((session_name.to_owned(), hook));
 }
 
 #[cfg(test)]
-fn run_session_install_test_hook(verdict: &ExitVerdict) {
-    let hook = SESSION_INSTALL_TEST_HOOK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+fn run_session_install_test_hook(session_name: &str, verdict: &ExitVerdict) {
+    let hook = {
+        let mut guard = SESSION_INSTALL_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            Some((wanted, _)) if wanted == session_name => guard.take().map(|(_, hook)| hook),
+            _ => None,
+        }
+    };
     if let Some(hook) = hook {
         hook(verdict);
     }
@@ -1132,7 +1138,7 @@ impl MasqueAdapter {
         mtu_key: Option<MtuHintKey>,
     ) -> Result<Arc<SessionHandle>> {
         #[cfg(test)]
-        run_session_install_test_hook(&verdict);
+        run_session_install_test_hook(&self.config.name, &verdict);
         if !verdict.is_ready() || verdict.class() != ExitClass::Running || task.is_finished() {
             return Err(MeowError::Proxy(format!(
                 "masque {}: session candidate exited before publication",
