@@ -1018,10 +1018,13 @@ async fn cancellation_before_certificate_evidence_classifies_shutdown() {
         .expect("server certificate-rejection hook did not fire")
         .expect("server certificate-rejection hook channel closed");
     let (snapshot_tx, _snapshot_rx) = oneshot::channel();
-    // The wake is best-effort: cancellation may already have taken the
-    // driver through its ordinary timer path and closed the mailbox. The
-    // ordering proof is the bounded join below while the server callback
-    // remains blocked, not successful mailbox delivery.
+    // Force the racy shape: cancellation can take the driver through its
+    // ordinary timer path and close the mailbox before the test wake is
+    // even attempted. The wake is therefore best-effort; the ordering proof
+    // is the bounded join below while the server callback remains blocked.
+    tokio::time::timeout(Duration::from_secs(4), tx.closed())
+        .await
+        .expect("cancellation closes the driver mailbox before refusal input");
     let _ = tx
         .send(MasqueMsg::TestUdpSnapshot {
             port: 0,
