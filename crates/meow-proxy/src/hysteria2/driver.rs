@@ -395,7 +395,17 @@ impl DriverSocket {
                     *peer, dest,
                     "injected endpoint must only send to its bound peer"
                 );
-                std::future::poll_fn(|cx| io.poll_send_tracked(cx, buf, writes)).await
+                if io.tracked_write_capability() {
+                    return std::future::poll_fn(|cx| io.poll_send_tracked(cx, buf, writes)).await;
+                }
+                // Ordinary hysteria2 predates strict write settlement and can
+                // use the legacy entry: its completion is only local handoff,
+                // so any batch is settled here rather than forwarded as proof.
+                // `tracked_write_capability` remains false for outer consumers
+                // such as MASQUE, which require the stronger end-to-end edge.
+                let result = std::future::poll_fn(|cx| io.poll_send(cx, buf)).await;
+                drop(writes.take());
+                result
             }
         }
     }

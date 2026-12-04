@@ -1298,6 +1298,55 @@ async fn reset_aborted_driver_releases_udp_close_barrier() {
         .expect("an aborted driver must publish driver-side close completion");
 }
 
+/// A front that cannot prove tracked asynchronous writes still carries an
+/// ordinary hysteria2 connection through the legacy send entry. The strict
+/// capability bit remains false for an outer MASQUE consumer; only the
+/// hysteria2 driver's own ciphertext emission falls back to `poll_send`.
+#[tokio::test]
+async fn untracked_front_uses_legacy_send_entry_without_claiming_strict_writes() {
+    use meow_transport::datagram::SocketIo;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    struct LegacyOnlyIo {
+        sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+    impl SocketIo for LegacyOnlyIo {
+        fn poll_send(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            self.sent.lock().unwrap().push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+    impl crate::dialer::TrackedSocketIo for LegacyOnlyIo {}
+
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let io = LegacyOnlyIo {
+        sent: Arc::clone(&sent),
+    };
+    assert!(
+        !crate::dialer::TrackedSocketIo::tracked_write_capability(&io),
+        "the fixture is deliberately not strict-settlement capable"
+    );
+    let peer_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let mut socket = DriverSocket::Io {
+        io: Box::new(io),
+        peer: peer_addr,
+    };
+    let mut writes = Some(WritePermitBatch::new());
+    socket
+        .send_to_tracked(b"initial", peer_addr, &mut writes)
+        .await
+        .expect("ordinary hysteria2 must keep the legacy send entry");
+    assert_eq!(sent.lock().unwrap().as_slice(), &[b"initial"]);
+}
+
 /// `DriverSocket::Io` semantics at the seam: `send_to` ignores `dest` on a
 /// bound endpoint and `recv_from`/`try_recv_from` report the association
 /// peer — never a per-packet source.
