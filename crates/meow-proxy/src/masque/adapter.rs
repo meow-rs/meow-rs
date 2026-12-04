@@ -3489,12 +3489,49 @@ mod tests {
         let adapter = MasqueAdapter::new(v4_only_config());
         let verdict = ExitVerdict::default();
         let evidence = meow_transport::datagram::SocketSendErrorEvidence::default();
-        evidence.record(std::io::Error::from_raw_os_error(libc::ENOBUFS), false);
+        evidence.record(
+            std::io::Error::from_raw_os_error(libc::ENOBUFS),
+            false,
+            true,
+        );
         verdict.attach_send_error_evidence(evidence);
 
         match adapter.timeout_attempt_failure(&verdict, StdInstant::now()) {
             FailureKind::Io { errno, .. } => assert_eq!(errno, Some(libc::ENOBUFS)),
             _ => panic!("timely ENOBUFS must stay typed I/O evidence"),
+        }
+    }
+
+    /// A probe-sized EMSGSIZE is recoverable path feedback, not local
+    /// pressure. It must not occupy the only recoverable-evidence slot so
+    /// completely that a later ENOBUFS — the outcome that exempts local
+    /// resource exhaustion from group-health blame — is invisible at expiry.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_adjudication_preserves_local_pressure_after_size_feedback() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let verdict = ExitVerdict::default();
+        let evidence = meow_transport::datagram::SocketSendErrorEvidence::default();
+        evidence.record(
+            std::io::Error::from_raw_os_error(libc::EMSGSIZE),
+            false,
+            false,
+        );
+        evidence.record(
+            std::io::Error::from_raw_os_error(libc::ENOBUFS),
+            false,
+            true,
+        );
+        verdict.attach_send_error_evidence(evidence);
+
+        match adapter.timeout_attempt_failure(&verdict, StdInstant::now()) {
+            FailureKind::Io {
+                errno, local_limit, ..
+            } => {
+                assert_eq!(errno, Some(libc::ENOBUFS));
+                assert!(local_limit);
+            }
+            _ => panic!("ENOBUFS after EMSGSIZE must stay typed local pressure"),
         }
     }
 

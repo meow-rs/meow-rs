@@ -44,24 +44,32 @@ struct TimedSocketSendError {
 #[derive(Default)]
 struct SocketSendErrorEvidenceInner {
     recoverable: Option<TimedSocketSendError>,
+    /// First recoverable error that specifically means local resource
+    /// exhaustion. Size feedback and congestion may arrive earlier without
+    /// being allowed to mask this health classification.
+    local_resource: Option<TimedSocketSendError>,
     terminal: Option<TimedSocketSendError>,
 }
 
 /// First asynchronous send-error evidence of each severity, timestamped
 /// before the record becomes visible. The original error object is retained
 /// behind an `Arc` because proxy-layer errors can carry classification data
-/// that `io::ErrorKind` cannot represent.
+/// that `io::ErrorKind` cannot represent. `local_resource` is orthogonal to
+/// the first recoverable error: EMSGSIZE-shaped path feedback may be the
+/// first recoverable outcome while a later ENOBUFS is still the first local
+/// exhaustion outcome.
 #[derive(Clone, Default)]
 pub struct SocketSendErrorEvidence {
     inner: Arc<Mutex<SocketSendErrorEvidenceInner>>,
 }
 
 impl SocketSendErrorEvidence {
-    pub fn record(&self, error: io::Error, terminal: bool) {
-        let evidence = TimedSocketSendError {
-            error: Arc::new(error),
-            at: Instant::now(),
-        };
+    /// Record one pump-observed send error. The caller supplies
+    /// `local_resource` because this leaf transport crate deliberately has
+    /// no access to meow-common's error-classification markers.
+    pub fn record(&self, error: io::Error, terminal: bool, local_resource: bool) {
+        let error = Arc::new(error);
+        let at = Instant::now();
         let mut guard = self
             .inner
             .lock()
@@ -72,7 +80,13 @@ impl SocketSendErrorEvidence {
             &mut guard.recoverable
         };
         if slot.is_none() {
-            *slot = Some(evidence);
+            *slot = Some(TimedSocketSendError {
+                error: Arc::clone(&error),
+                at,
+            });
+        }
+        if !terminal && local_resource && guard.local_resource.is_none() {
+            guard.local_resource = Some(TimedSocketSendError { error, at });
         }
     }
 
@@ -100,14 +114,24 @@ impl SocketSendErrorEvidence {
         Self::before(&guard.recoverable, deadline)
     }
 
+    pub fn local_resource_before(&self, deadline: Instant) -> Option<(Arc<io::Error>, Instant)> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::before(&guard.local_resource, deadline)
+    }
+
     /// Causal evidence for deadline adjudication: terminal refusal outranks
-    /// recoverable pressure, while each severity preserves its first error.
+    /// local exhaustion, which in turn outranks ordinary recoverable
+    /// pressure; each class preserves its first error independently.
     pub fn adjudication_before(&self, deadline: Instant) -> Option<(Arc<io::Error>, Instant)> {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::before(&guard.terminal, deadline)
+            .or_else(|| Self::before(&guard.local_resource, deadline))
             .or_else(|| Self::before(&guard.recoverable, deadline))
     }
 
@@ -310,10 +334,15 @@ mod tests {
     fn send_error_evidence_preserves_first_errno_and_observation_time() {
         let evidence = SocketSendErrorEvidence::default();
         let before_record = Instant::now();
-        evidence.record(io::Error::from_raw_os_error(libc::ENOBUFS), false);
-        evidence.record(io::Error::from_raw_os_error(libc::EPERM), false);
-        evidence.record(io::Error::from_raw_os_error(libc::ECONNREFUSED), true);
-        evidence.record(io::Error::from_raw_os_error(libc::EPIPE), true);
+        evidence.record(io::Error::from_raw_os_error(libc::EMSGSIZE), false, false);
+        evidence.record(io::Error::from_raw_os_error(libc::ENOBUFS), false, true);
+        evidence.record(io::Error::from_raw_os_error(libc::EPERM), false, false);
+        evidence.record(
+            io::Error::from_raw_os_error(libc::ECONNREFUSED),
+            true,
+            false,
+        );
+        evidence.record(io::Error::from_raw_os_error(libc::EPIPE), true, false);
         let after_record = Instant::now();
 
         let (error, at) = evidence
@@ -323,10 +352,22 @@ mod tests {
         assert!(before_record <= at && at <= after_record);
         let (pressure, _) = evidence
             .recoverable_before(after_record)
-            .expect("pressure evidence remains available beside terminal evidence");
-        assert_eq!(pressure.raw_os_error(), Some(libc::ENOBUFS));
+            .expect("the first ordinary recoverable error is independent");
+        assert_eq!(pressure.raw_os_error(), Some(libc::EMSGSIZE));
+        let (local, _) = evidence
+            .local_resource_before(after_record)
+            .expect("local pressure is not masked by earlier size feedback");
+        assert_eq!(local.raw_os_error(), Some(libc::ENOBUFS));
         assert!(evidence
             .adjudication_before(before_record - Duration::from_nanos(1))
             .is_none());
+
+        let local_only = SocketSendErrorEvidence::default();
+        local_only.record(io::Error::from_raw_os_error(libc::EMSGSIZE), false, false);
+        local_only.record(io::Error::from_raw_os_error(libc::ENOBUFS), false, true);
+        let (error, _) = local_only
+            .adjudication_before(Instant::now())
+            .expect("local pressure outranks earlier non-local recoverable feedback");
+        assert_eq!(error.raw_os_error(), Some(libc::ENOBUFS));
     }
 }

@@ -191,6 +191,11 @@ pub(crate) struct ExitVerdict {
     /// when the session never reaches a causal terminal error, but it may
     /// never mask a later fatal endpoint error.
     recoverable_io_error: Arc<std::sync::Mutex<Option<TimedIoError>>>,
+    /// First recoverable error that specifically means local resource
+    /// exhaustion. Size feedback, payload-budget refusals and WouldBlock
+    /// noise may occupy the ordinary recoverable slot without masking this
+    /// health classification.
+    local_resource_io_error: Arc<std::sync::Mutex<Option<TimedIoError>>>,
     /// Pump-owned first send-error evidence. It is attached before the
     /// driver starts so deadline adjudication can read errno+time even if
     /// no later flush ever consumes bounded feedback.
@@ -227,6 +232,7 @@ impl Default for ExitVerdict {
             io_error: Arc::new(std::sync::Mutex::new(None)),
             terminal_io_error: Arc::new(std::sync::Mutex::new(None)),
             recoverable_io_error: Arc::new(std::sync::Mutex::new(None)),
+            local_resource_io_error: Arc::new(std::sync::Mutex::new(None)),
             external_send_evidence: Arc::new(std::sync::Mutex::new(None)),
             terminal_at: Arc::new(std::sync::Mutex::new(None)),
             terminal_evidence: Arc::new(std::sync::Mutex::new(None)),
@@ -393,17 +399,32 @@ impl ExitVerdict {
 
     /// Keep transient send pressure as fallback evidence without giving
     /// it first-error precedence over the endpoint error that later ends
-    /// the session.
+    /// the session. Local exhaustion is additionally preserved in its own
+    /// first-error slot: earlier EMSGSIZE/budget/WouldBlock feedback is
+    /// useful path detail but must not erase the health classification.
     pub(crate) fn record_recoverable_io_error(&self, error: std::io::Error) {
+        let at = StdInstant::now();
+        let local_resource =
+            meow_common::MeowError::Io(meow_common::rebuild_io_error_preserving_type(&error))
+                .is_local_resource_error();
+        if local_resource {
+            let mut guard = self
+                .local_resource_io_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(TimedIoError {
+                    error: meow_common::rebuild_io_error_preserving_type(&error),
+                    at,
+                });
+            }
+        }
         let mut guard = self
             .recoverable_io_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_none() {
-            *guard = Some(TimedIoError {
-                error,
-                at: StdInstant::now(),
-            });
+            *guard = Some(TimedIoError { error, at });
         }
     }
 
@@ -428,6 +449,20 @@ impl ExitVerdict {
         guard
             .as_ref()?
             .terminal_before(deadline)
+            .map(|(error, at)| (meow_common::rebuild_io_error_preserving_type(&error), at))
+    }
+
+    fn external_local_resource_send_error_before(
+        &self,
+        deadline: StdInstant,
+    ) -> Option<(std::io::Error, StdInstant)> {
+        let guard = self
+            .external_send_evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()?
+            .local_resource_before(deadline)
             .map(|(error, at)| (meow_common::rebuild_io_error_preserving_type(&error), at))
     }
 
@@ -477,6 +512,23 @@ impl ExitVerdict {
             if let Some((error, _)) = Self::slot_error_before(slot, deadline) {
                 return Some((error, true));
             }
+        }
+        let external_local = self.external_local_resource_send_error_before(deadline);
+        let driver_local = Self::slot_error_before(&self.local_resource_io_error, deadline);
+        let local = match (external_local, driver_local) {
+            (Some(external), Some((driver_error, driver_at))) => {
+                if external.1 <= driver_at {
+                    Some(external)
+                } else {
+                    Some((driver_error, driver_at))
+                }
+            }
+            (Some(external), None) => Some(external),
+            (None, Some(driver)) => Some(driver),
+            (None, None) => None,
+        };
+        if let Some((error, _)) = local {
+            return Some((error, false));
         }
         if let Some((error, _)) = self.external_recoverable_send_error_before(deadline) {
             return Some((error, false));
@@ -2865,6 +2917,23 @@ mod verdict_tests {
             verdict.io_error_detail().and_then(|e| e.raw_os_error()),
             Some(libc::ECONNRESET)
         );
+    }
+
+    /// Driver-local recoverable noise has the same independence rule as
+    /// pump-owned evidence: EMSGSIZE may remain the first ordinary
+    /// recoverable outcome while ENOBUFS is still preserved as the first
+    /// local-resource outcome.
+    #[cfg(unix)]
+    #[test]
+    fn local_pressure_survives_earlier_driver_recoverable_noise() {
+        let verdict = ExitVerdict::default();
+        verdict.record_recoverable_io_error(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
+        verdict.record_recoverable_io_error(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+
+        let detail = verdict
+            .io_error_detail()
+            .expect("local pressure remains visible");
+        assert_eq!(detail.raw_os_error(), Some(libc::ENOBUFS));
     }
 
     /// HTTP refusal and pin-mismatch evidence is established inside the

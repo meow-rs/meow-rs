@@ -954,6 +954,7 @@ mod packet_conn_socket {
                             pump_send_evidence.record(
                                 meow_common::rebuild_io_error_preserving_type(&io),
                                 !recoverable,
+                                local_resource,
                             );
                             if is_message_too_large(&io) {
                                 let mut retained = pump_size_rejection
@@ -1111,8 +1112,9 @@ mod packet_conn_socket {
                         }
                         Poll::Ready(Err(e)) => {
                             drop(writes.take());
+                            let local_resource = e.is_local_resource_error();
                             let recoverable = e.is_per_packet_payload_budget()
-                                || e.is_local_resource_error()
+                                || local_resource
                                 || e.is_io_kind(io::ErrorKind::WouldBlock)
                                 || matches!(&e, meow_common::MeowError::Io(ioe) if is_message_too_large(ioe));
                             let io = e.into_io_error("udp endpoint send");
@@ -1120,6 +1122,7 @@ mod packet_conn_socket {
                                 self.send_evidence.record(
                                     meow_common::rebuild_io_error_preserving_type(&io),
                                     true,
+                                    local_resource,
                                 );
                                 self.send_dead.store(true, Ordering::Relaxed);
                                 let _ = fast.close();
