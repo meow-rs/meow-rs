@@ -3700,6 +3700,55 @@ mod same_family_progress {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn final_candidate_survives_attempt_cap_once_all_candidates_start() {
+        let _serial = crate::dial::tcp_concurrent_serial().lock().await;
+        let addresses = (1..=3)
+            .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
+            .collect();
+        let starts = std::sync::Mutex::new(Vec::<(u16, Duration)>::new());
+        let start = tokio::time::Instant::now();
+        let result = crate::dial::with_dial_deadline(
+            start + Duration::from_secs(15),
+            connect_tcp_candidates(addresses, |addr| {
+                let starts = &starts;
+                async move {
+                    let launched_at = start.elapsed();
+                    starts.lock().unwrap().push((addr.port(), launched_at));
+                    match addr.port() {
+                        1 => std::future::pending::<io::Result<SocketAddr>>().await,
+                        2 => Err(io::ErrorKind::ConnectionRefused.into()),
+                        _ => {
+                            tokio::time::sleep_until(start + Duration::from_secs(12)).await;
+                            Ok(addr)
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let winner = result
+            .expect("the final connect finishes before the caller deadline")
+            .expect("the final connect must survive past its rotating window");
+        assert_eq!(winner.port(), 3);
+        let elapsed = start.elapsed();
+        assert_eq!(elapsed, Duration::from_secs(12));
+        let starts = starts.lock().unwrap();
+        let (_, launched_at) = starts
+            .iter()
+            .find(|(port, _)| *port == 3)
+            .expect("the final candidate must start");
+        // The last candidate's rotating share is the remaining budget capped
+        // by the scheduler's ten-second attempt limit. Winning later proves
+        // the drained-queue arm preserved the original connect future.
+        let rotating_window = (Duration::from_secs(15) - *launched_at).min(Duration::from_secs(10));
+        assert!(
+            elapsed > *launched_at + rotating_window,
+            "the winner must outlive its rotating window: launched_at={launched_at:?}, elapsed={elapsed:?}, window={rotating_window:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn no_caller_deadline_does_not_introduce_five_second_limit() {
         let _serial = crate::dial::tcp_concurrent_serial().lock().await;
         let addr = SocketAddr::from(([192, 0, 2, 1], 1));
