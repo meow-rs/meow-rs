@@ -227,24 +227,50 @@ static CACHE_WRITE_REGISTRY: std::sync::OnceLock<
 
 impl Drop for CachePathWriteState {
     /// Remove the weak index entry as the last provider/writer releases the
-    /// state. A later provider at the same path then starts a fresh ordering
+    /// state — but only while the entry still points at *this* object. The
+    /// lookup's `Weak::upgrade` fails the moment the last strong reference
+    /// is gone, *before* this destructor runs, so a concurrent
+    /// [`cache_path_write_state`] can insert a live replacement under the
+    /// same key while this drop is still in flight (parked on the registry
+    /// lock, for example). Removing unconditionally would evict the
+    /// replacement's entry: the next generation would start an independent
+    /// ordering state and a stale writer could rename over the newer
+    /// committed payload after all (issue #1062 review). The identity
+    /// comparison is exact because this object's allocation is still live
+    /// while its destructor runs — no other object can occupy its address.
+    /// A later provider at the same path then starts a fresh ordering
     /// generation — safe because no older writer for that path still exists.
     fn drop(&mut self) {
+        #[cfg(test)]
+        run_cache_drop_test_hook(&self.key);
         if let Some(registry) = CACHE_WRITE_REGISTRY.get() {
-            registry.lock().remove(&self.key);
+            let mut entries = registry.lock();
+            if entries
+                .get(&self.key)
+                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+            {
+                entries.remove(&self.key);
+            }
         }
     }
 }
 
-/// Return the write-ordering state for `path`'s canonical cache location.
-/// The registry is a weak index, not an owner: entries are created when a
-/// provider with that cache path is built and upgraded by replacement config
-/// generations targeting the same file, so their commit ordering is
-/// comparable. `Drop` removes the entry when neither a live provider nor an
-/// in-flight writer owns the state; unrelated paths never share ordering.
+/// Return the write-ordering state for `path`'s cache location. The key
+/// canonicalizes only the parent, never the final component
+/// ([`crate::safe_path::canonicalize_write_key`]): the writer renames onto
+/// the lexical path, and rename replaces a symlink rather than following
+/// it, so resolving the final component would rekey the path the moment
+/// the first write lands (issue #1062 review). The registry is a weak
+/// index, not an owner: entries are created when a provider with that
+/// cache path is built and upgraded by replacement config generations
+/// targeting the same file, so their commit ordering is comparable. `Drop`
+/// removes the entry when neither a live provider nor an in-flight writer
+/// owns the state — by identity, so a drop already in flight while its
+/// replacement installs cannot evict the live entry; unrelated paths never
+/// share ordering.
 fn cache_path_write_state(path: &Path) -> Arc<CachePathWriteState> {
     let registry = CACHE_WRITE_REGISTRY.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
-    let key = crate::safe_path::canonicalize_existing_prefix(path);
+    let key = crate::safe_path::canonicalize_write_key(path);
     let mut entries = registry.lock();
     if let Some(state) = entries.get(&key).and_then(Weak::upgrade) {
         return state;
@@ -2463,6 +2489,50 @@ impl Drop for CacheWriteTestHookGuard {
     }
 }
 
+/// Test-only synchronization point inside the write-state destructor,
+/// run *before* the registry lock is taken so a test can park a dropping
+/// state mid-eviction and stage the lookup that replaces it. Keyed by the
+/// registry key exact-match like the write hooks: parallel cache tests on
+/// other temporary directories never observe them.
+#[cfg(test)]
+fn cache_drop_test_hooks() -> &'static parking_lot::Mutex<HashMap<PathBuf, CacheWriteTestHook>> {
+    static HOOKS: std::sync::OnceLock<parking_lot::Mutex<HashMap<PathBuf, CacheWriteTestHook>>> =
+        std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn run_cache_drop_test_hook(key: &Path) {
+    let hook = cache_drop_test_hooks().lock().get(key).cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+struct CacheDropTestHookGuard {
+    key: PathBuf,
+}
+
+#[cfg(test)]
+impl CacheDropTestHookGuard {
+    fn install(key: &Path, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        cache_drop_test_hooks()
+            .lock()
+            .insert(key.to_path_buf(), Arc::new(hook));
+        Self {
+            key: key.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CacheDropTestHookGuard {
+    fn drop(&mut self) {
+        cache_drop_test_hooks().lock().remove(&self.key);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -4022,6 +4092,151 @@ header:
             std::fs::read_to_string(&control_cache).is_ok_and(|body| body == OLD_RULES)
         })
         .await;
+    }
+
+    /// Issue #1062 review: the write-state destructor evicts its registry
+    /// entry unconditionally, but a replacement state can already sit under
+    /// the same key by then — the lookup's `Weak::upgrade` fails the moment
+    /// the last strong reference is gone, *before* the destructor runs, so
+    /// a concurrent lookup inserts a live successor while the drop is still
+    /// in flight. Erasing the key anyway splits the path into independent
+    /// ordering generations, and a stale writer can rename over the newer
+    /// committed payload again. The eviction must apply only when the entry
+    /// still points at the dropping object itself.
+    #[test]
+    fn dropped_write_state_does_not_evict_its_live_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("p.yaml");
+        let state = cache_path_write_state(&cache);
+
+        // Park the destructor *before* it takes the registry lock: the hook
+        // fires inside the drop, when the strong count is already zero and
+        // a lookup can no longer upgrade the entry.
+        let key = state.key.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let hooked_once = AtomicBool::new(false);
+        let _hook = CacheDropTestHookGuard::install(&key, move || {
+            // Only the first drop with this key is parked; the
+            // replacement's own destructor at the end of the test must
+            // pass the hook point unimpeded.
+            if hooked_once.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let _ = started_tx.send(());
+            // A dropped sender (for example after a failing assertion)
+            // also releases the destructor so the thread never wedges.
+            let _ = release_rx.lock().expect("release mutex").recv();
+        });
+
+        let dropper = std::thread::spawn(move || drop(state));
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the write-state destructor reaches the pre-lock hook");
+
+        // Strong count zero, destructor parked: the lookup cannot upgrade
+        // and installs a live replacement under the same key.
+        let replacement = cache_path_write_state(&cache);
+        release_tx.send(()).expect("release the destructor");
+        dropper.join().expect("the destructor finishes");
+
+        // The replacement's entry must survive the older object's
+        // destructor: a later generation upgrades the *same* ordering
+        // state instead of starting an independent one.
+        let next = cache_path_write_state(&cache);
+        assert!(
+            Arc::ptr_eq(&replacement, &next),
+            "the drop of the replaced write state must not erase the live registry entry"
+        );
+    }
+
+    /// Issue #1062 review: the write-ordering key must be stable across
+    /// the first cache write. The writer renames onto the *lexical* cache
+    /// path — and rename replaces a symlink rather than following it — so
+    /// a key that resolves the final component changes identity the moment
+    /// the first refresh lands: the symlinked spelling keys on the target
+    /// before the write and on the replaced regular file after it,
+    /// splitting one cache path into independent ordering states.
+    #[cfg(unix)]
+    #[test]
+    fn cache_write_key_is_stable_across_the_symlink_replacing_first_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.yaml");
+        std::fs::write(&target, OLD_RULES).unwrap();
+        let spelled = dir.path().join("live.yaml");
+        std::os::unix::fs::symlink(&target, &spelled).unwrap();
+
+        // Generation A keys the spelling while it is still a symlink.
+        let before = cache_path_write_state(&spelled);
+
+        // The first refresh renames onto the lexical path, replacing the
+        // symlink itself with a regular file; the target stays untouched.
+        let scratch = dir.path().join("scratch");
+        std::fs::write(&scratch, NEW_RULES).unwrap();
+        std::fs::rename(&scratch, &spelled).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&spelled).unwrap().is_symlink(),
+            "rename replaces the symlink rather than following it"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            OLD_RULES,
+            "the rename target is the lexical path, never the symlink's"
+        );
+
+        // Generation B keys the same spelling: the ordering state must be
+        // the same object, or a stale generation-A writer orders
+        // independently and can rename over the newer committed payload.
+        let after = cache_path_write_state(&spelled);
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "the write-ordering key must not depend on whether the cache file is still a symlink"
+        );
+    }
+
+    /// Key stability across the write itself, second half: the writer
+    /// creates missing parents before renaming, so the key must not change
+    /// when a not-yet-existing intermediate directory appears — the
+    /// canonicalized deepest existing ancestor and the lexically
+    /// re-appended remainder must compose to the same key either way.
+    #[test]
+    fn cache_write_key_is_stable_across_intermediate_dir_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("sub").join("dir").join("p.yaml");
+        let before = cache_path_write_state(&nested);
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, NEW_RULES).unwrap();
+        let after = cache_path_write_state(&nested);
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "creating the cache file's parents must not change its write-ordering key"
+        );
+    }
+
+    /// NTFS is case-insensitive but case-preserving: two spellings of one
+    /// cache file that differ only in case must share one ordering state
+    /// even before the file exists, when canonicalize cannot yet fold the
+    /// casing of the final components. On case-sensitive filesystems the
+    /// same spellings name distinct files — merging their ordering would
+    /// suppress one file's writes behind the other's, so they must key
+    /// independently.
+    #[test]
+    fn cache_write_key_folds_case_only_where_the_filesystem_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = cache_path_write_state(&dir.path().join("Rule-Providers").join("P.YAML"));
+        let lower = cache_path_write_state(&dir.path().join("rule-providers").join("p.yaml"));
+        if cfg!(windows) {
+            assert!(
+                Arc::ptr_eq(&upper, &lower),
+                "case-variant spellings of one file must share one write-ordering state"
+            );
+        } else {
+            assert!(
+                !Arc::ptr_eq(&upper, &lower),
+                "distinct files on a case-sensitive filesystem must key independently"
+            );
+        }
     }
 
     /// A failed download is not repeated by the load passes (startup ran
