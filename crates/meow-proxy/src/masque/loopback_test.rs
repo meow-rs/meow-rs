@@ -9,8 +9,8 @@
 
 use super::driver::{
     expire_close_deadline_for_test, pace_close_outbox_for_test, raw_socket_for,
-    set_close_egress_test_hook, spawn_driver, spawn_driver_with_cancel, DriverInput, ExitClass,
-    MasqueMsg, TestUdpSnapshot,
+    set_close_commit_test_hook, set_close_egress_test_hook, spawn_driver, spawn_driver_with_cancel,
+    DriverInput, ExitClass, MasqueMsg, TestUdpSnapshot,
 };
 use super::wire::{decode_ip_datagram, encode_ip_datagram_into, encode_varint};
 use super::{ClientIdentity, ServerPin};
@@ -2581,6 +2581,73 @@ async fn unexpected_headers_close_is_suppressed_by_reset() {
         only_peer_close(&fixture.capture),
         None,
         "a reset candidate emitted its H3 close after revocation"
+    );
+    fixture.server.abort();
+}
+
+/// A reset landing after the close decision but inside the commit itself
+/// is indistinguishable from one landing just before it: the generation
+/// advance interposed at the serialized commit point must still suppress
+/// the emission, because verification and the socket commit share one
+/// revocation read span.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unexpected_headers_close_is_suppressed_by_reset_at_commit() {
+    let fixture = start_fixture_with(Behavior {
+        post_ready_rejecting_headers: true,
+        ..Behavior::default()
+    })
+    .await;
+    let (generation, generation_rx) = tokio::sync::watch::channel(0u64);
+    set_close_commit_test_hook(
+        fixture.endpoint,
+        Box::new(move || {
+            generation.send_modify(|value| *value += 1);
+        }),
+    );
+    let (tx, task, verdict) = spawn_cancellable_driver(&fixture, generation_rx).await;
+    let _conn = trigger_post_ready_headers(&tx).await;
+
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("driver joins")
+        .expect("driver task");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        only_peer_close(&fixture.capture),
+        None,
+        "a reset completing inside the commit window still emitted the H3 close"
+    );
+    fixture.server.abort();
+}
+
+/// The emission budget is anchored at protocol recognition, so a wake
+/// that reaches the send branch after the budget expired must not emit:
+/// the commit re-verifies the deadline inside its serialized span. The
+/// hook consuming the budget stands for any scheduling delay between the
+/// pacing decision and the actual commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unexpected_headers_close_is_suppressed_when_budget_expires_at_commit() {
+    let fixture = start_fixture_with(Behavior {
+        post_ready_rejecting_headers: true,
+        ..Behavior::default()
+    })
+    .await;
+    set_close_commit_test_hook(
+        fixture.endpoint,
+        Box::new(|| {
+            std::thread::sleep(Duration::from_millis(30));
+        }),
+    );
+    let (tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    let _conn = trigger_post_ready_headers(&tx).await;
+
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        only_peer_close(&fixture.capture),
+        None,
+        "a wake past the recognition-anchored budget still emitted the H3 close"
     );
     fixture.server.abort();
 }

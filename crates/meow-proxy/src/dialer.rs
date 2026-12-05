@@ -1357,6 +1357,55 @@ mod packet_conn_socket {
             Some(self.send_evidence.clone())
         }
 
+        fn try_send_sync(&mut self, buf: &[u8]) -> io::Result<usize> {
+            // Terminal control traffic only: the datagram may leave only
+            // through the conn's own synchronous write, inside this call.
+            // Everything that would park it in the pump FIFO — an
+            // async-only conn, pump backlog, or a conn that cannot take it
+            // right now — refuses without touching the queue, so no write
+            // pump can flush the datagram after the caller's revocation
+            // edge. The refusal is deliberately never `WouldBlock`:
+            // retrying cannot change the structural answer.
+            if self.send_dead.load(Ordering::Relaxed) {
+                return Err(terminal_send_error_or_closed(&self.send_evidence));
+            }
+            let unsupported =
+                |reason: &'static str| io::Error::new(io::ErrorKind::Unsupported, reason);
+            let Some(fast) = &self.fast else {
+                return Err(unsupported(
+                    "udp endpoint sends only through its write pump",
+                ));
+            };
+            if self.pending_outbound.load(Ordering::Acquire) != 0 {
+                return Err(unsupported("udp endpoint write pump is backlogged"));
+            }
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            match fast.poll_write_packet(&mut cx, buf, &self.remote) {
+                Poll::Ready(Ok(n)) => Ok(n),
+                Poll::Ready(Err(e)) => {
+                    let local_resource = e.is_local_resource_error();
+                    let recoverable = e.is_per_packet_payload_budget()
+                        || local_resource
+                        || e.is_io_kind(io::ErrorKind::WouldBlock)
+                        || matches!(&e, meow_common::MeowError::Io(ioe) if is_message_too_large(ioe));
+                    let io = e.into_io_error("udp endpoint send");
+                    if !recoverable {
+                        self.send_evidence.record(
+                            meow_common::rebuild_io_error_preserving_type(&io),
+                            true,
+                            local_resource,
+                        );
+                        self.send_dead.store(true, Ordering::Relaxed);
+                        let _ = fast.close();
+                        self.write_task.abort();
+                    }
+                    Err(io)
+                }
+                Poll::Pending => Err(unsupported("udp endpoint cannot send synchronously now")),
+            }
+        }
+
         fn close(&mut self) {
             if let Some(task) = &self.read_task {
                 task.abort();
@@ -4513,6 +4562,121 @@ mod tests {
         })
         .await
         .expect("the pump must release the ordering slot after writing");
+    }
+
+    /// `try_send_sync` is the terminal-control lane: it may commit only
+    /// through the conn's own synchronous write. An async-only conn, a
+    /// pump backlog or a not-ready fast lane all refuse — never with
+    /// `WouldBlock`, since no retry can change the structural answer —
+    /// and nothing is ever parked in the pump FIFO.
+    #[cfg(any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    ))]
+    #[tokio::test]
+    async fn packet_conn_socket_sync_send_never_uses_the_pump() {
+        use meow_transport::datagram::SocketIo;
+
+        let remote: SocketAddr = "10.0.0.1:7777".parse().unwrap();
+
+        struct AsyncOnlyConn;
+        #[async_trait]
+        impl ProxyPacketConn for AsyncOnlyConn {
+            async fn read_packet(&self, _buf: &mut [u8]) -> MeowResult<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> MeowResult<usize> {
+                Ok(buf.len())
+            }
+            fn local_addr(&self) -> MeowResult<SocketAddr> {
+                Ok("10.0.0.1:7777".parse().unwrap())
+            }
+            fn close(&self) -> MeowResult<()> {
+                Ok(())
+            }
+        }
+
+        // An async-only conn has no synchronous lane at all.
+        let conn: Arc<dyn ProxyPacketConn> = Arc::new(AsyncOnlyConn);
+        let mut sock = super::packet_conn_socket::PacketConnSocket::with_queue(conn, remote, 2, 4);
+        let refusal = sock
+            .try_send_sync(b"close")
+            .expect_err("an async-only conn cannot commit synchronously");
+        assert_ne!(
+            refusal.kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a structural refusal must not invite a retry"
+        );
+        assert_eq!(
+            sock.pending_outbound(),
+            0,
+            "the refusal must not park the datagram in the pump FIFO"
+        );
+
+        // A poll-capable idle conn commits inline.
+        let conn = Arc::new(PollableConn::new(remote));
+        #[allow(
+            clippy::clone_on_ref_ptr,
+            reason = "the Arc<PollableConn> → Arc<dyn ProxyPacketConn> unsize cannot ride Arc::clone(&conn)"
+        )]
+        let conn_dyn: Arc<dyn ProxyPacketConn> = conn.clone();
+        let mut sock =
+            super::packet_conn_socket::PacketConnSocket::with_queue(conn_dyn, remote, 2, 4);
+        assert_eq!(
+            sock.try_send_sync(b"close")
+                .expect("idle fast lane commits"),
+            5
+        );
+        assert_eq!(conn.fast_written.lock().unwrap().as_slice(), &[b"close"]);
+        assert_eq!(sock.pending_outbound(), 0);
+        assert_eq!(
+            PollableConn::calls(&conn.async_write_calls),
+            0,
+            "the write pump must never carry a sync close"
+        );
+
+        // A pump backlog refuses even though the fast lane is idle now:
+        // committing would overtake the datagram the pump still owes.
+        conn.write_pend
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            sock.poll_send(&mut cx, b"data"),
+            std::task::Poll::Ready(Ok(4))
+        ));
+        assert_eq!(sock.pending_outbound(), 1);
+        conn.write_pend
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let refusal = sock
+            .try_send_sync(b"close")
+            .expect_err("a backlogged pump must refuse the close commit");
+        assert_ne!(refusal.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(sock.pending_outbound(), 1, "nothing new may queue");
+        assert_eq!(
+            conn.fast_written.lock().unwrap().as_slice(),
+            &[b"close"],
+            "the refusal must not write inline either"
+        );
+
+        // A fast lane that cannot take the datagram right now refuses
+        // rather than falling back to the queue.
+        conn.write_permits.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while sock.pending_outbound() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the pump drains once permitted");
+        conn.write_pend
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let refusal = sock
+            .try_send_sync(b"close")
+            .expect_err("a not-ready fast lane cannot commit synchronously");
+        assert_ne!(refusal.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(sock.pending_outbound(), 0);
     }
 
     /// Ordering: while the pump still owes the wire a datagram — queued

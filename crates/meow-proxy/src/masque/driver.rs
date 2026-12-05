@@ -976,6 +976,19 @@ impl MasqueSocket {
         }
     }
 
+    /// Commit write for the terminal H3 close. A raw kernel socket is
+    /// already the synchronous boundary; a chained endpoint may only
+    /// answer when its conn moves the datagram inline — an asynchronous
+    /// or backlogged front refuses, and the caller drops the close
+    /// rather than letting a write pump flush it past the revocation
+    /// edge the commit was verified against.
+    fn try_send_close(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Raw(socket) => socket.try_send(buf),
+            Self::Io { io } => io.try_send_sync(buf),
+        }
+    }
+
     fn take_send_error(&mut self) -> Option<meow_transport::datagram::SocketSendError> {
         match self {
             Self::Raw(_) => None,
@@ -2252,6 +2265,10 @@ static CLOSE_EGRESS_TEST_HOOK: std::sync::Mutex<Vec<(SocketAddr, TestHook)>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+static CLOSE_COMMIT_TEST_HOOK: std::sync::Mutex<Vec<(SocketAddr, TestHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 static CLOSE_EGRESS_PACED_OUTBOX_PEERS: std::sync::Mutex<Vec<SocketAddr>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -2294,6 +2311,34 @@ pub(crate) fn set_close_egress_test_hook(peer: SocketAddr, hook: TestHook) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((peer, hook));
+}
+
+#[cfg(test)]
+pub(crate) fn set_close_commit_test_hook(peer: SocketAddr, hook: TestHook) {
+    CLOSE_COMMIT_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((peer, hook));
+}
+
+/// Interposition exactly before the close commit's serialized
+/// verification — outside every revocation read guard, so the hook may
+/// itself advance the generation or consume time without deadlocking
+/// the commit it precedes.
+#[cfg(test)]
+fn run_close_commit_test_hook(peer: SocketAddr) {
+    let hook = {
+        let mut guard = CLOSE_COMMIT_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .position(|(expected, _)| *expected == peer)
+            .map(|index| guard.remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]
@@ -2419,6 +2464,16 @@ fn run_cert_refusal_ingress_test_hook(peer: SocketAddr) {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+/// One close-commit attempt's outcome. `Congested` is the transient
+/// kernel answer worth a single in-budget retry; `Revoked` and
+/// `Failed` both end the close — the datagram may not leave.
+enum CloseCommit {
+    Sent,
+    Congested,
+    Revoked,
+    Failed,
 }
 
 impl MasqueDriver {
@@ -2917,12 +2972,52 @@ impl MasqueDriver {
         changed
     }
 
+    /// The non-blocking close commit, serialized against generation and
+    /// round revocation: the watch read guards are held across the socket
+    /// commit itself, so a reset's write-side update either lands entirely
+    /// before this verification — and suppresses the send — or entirely
+    /// after the datagram moved. The mailbox-close edge and both deadlines
+    /// are re-sampled inside the same span, and the chained endpoint may
+    /// only commit through a proven synchronous path.
+    fn try_close_commit(
+        &mut self,
+        bytes: &Bytes,
+        cutoff: Option<StdInstant>,
+        bounded_end: StdInstant,
+    ) -> CloseCommit {
+        let generation = self.cancel_generation;
+        let cancel_ref = self.cancel.as_ref().map(|rx| rx.borrow());
+        let round_ref = self.round_cancel.as_ref().map(|rx| rx.borrow());
+        let revoked = self.cancel_observed
+            || self.rx.is_closed()
+            || cancel_ref
+                .as_ref()
+                .is_some_and(|guard| Some(**guard) != generation)
+            || round_ref.as_ref().is_some_and(|guard| **guard != 0);
+        let now = StdInstant::now();
+        let expired = cutoff.is_some_and(|deadline| now >= deadline) || now >= bounded_end;
+        if revoked || expired {
+            return CloseCommit::Revoked;
+        }
+        let result = self.wire.socket.try_send_close(bytes);
+        drop(round_ref);
+        drop(cancel_ref);
+        match result {
+            Ok(_) => CloseCommit::Sent,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => CloseCommit::Congested,
+            Err(_) => CloseCommit::Failed,
+        }
+    }
+
     /// Best-effort emission of the H3 connection close, separated from
     /// the invalidated data-plane queue. The close never inherits pacing
     /// or send blockage from earlier ciphertext; whether it may leave at
     /// all is decided at each submission boundary from generation,
     /// cancellation and the establishment cutoff that still applies to a
-    /// never-Ready candidate.
+    /// never-Ready candidate. The emission budget is anchored at the
+    /// protocol recognition instant and re-verified inside the same
+    /// serialized span as every actual commit, so a late wake or a reset
+    /// completing mid-decision cannot push the close past either edge.
     async fn send_h3_unexpected_close(&mut self) {
         #[cfg(test)]
         run_close_egress_test_interposition(self.wire.peer, &mut self.wire);
@@ -2935,6 +3030,9 @@ impl MasqueDriver {
         }
         let timely_ready = self.verdict.ready_committed_before(self.handshake_deadline);
         let cutoff = (!timely_ready).then_some(self.wire.establishment_deadline);
+        // Anchored at recognition, not at the first attempt: scheduling
+        // delay before and inside this function consumes the same budget.
+        let bounded_end = evidence.at + IDLE_SLEEP;
         if self.cancelled() || cutoff.is_some_and(|deadline| StdInstant::now() >= deadline) {
             return;
         }
@@ -2952,8 +3050,6 @@ impl MasqueDriver {
             return;
         };
         let bytes = Bytes::copy_from_slice(&self.wire.send_buf[..write]);
-        let started = StdInstant::now();
-        let bounded_end = started + IDLE_SLEEP;
         let mut retried = false;
         loop {
             if self.cancelled() || cutoff.is_some_and(|deadline| StdInstant::now() >= deadline) {
@@ -2966,20 +3062,22 @@ impl MasqueDriver {
                 }
                 Some(info.at.min(bounded_end))
             } else {
-                match self.wire.socket.try_send(&bytes) {
-                    Ok(_) => {
+                #[cfg(test)]
+                run_close_commit_test_hook(self.wire.peer);
+                match self.try_close_commit(&bytes, cutoff, bounded_end) {
+                    CloseCommit::Sent => {
                         self.wire.service_bytes += bytes.len();
                         self.wire.last_wire_activity = StdInstant::now();
                         return;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !retried => {
+                    CloseCommit::Congested if !retried => {
                         retried = true;
-                        if now >= bounded_end {
+                        if StdInstant::now() >= bounded_end {
                             return;
                         }
-                        Some((now + Duration::from_millis(1)).min(bounded_end))
+                        Some((StdInstant::now() + Duration::from_millis(1)).min(bounded_end))
                     }
-                    Err(_) => return,
+                    CloseCommit::Congested | CloseCommit::Revoked | CloseCommit::Failed => return,
                 }
             };
             let Some(wake) = wake else { continue };
