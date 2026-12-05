@@ -62,7 +62,14 @@ the canonical, in-repo source a release is cut from.
 
 - Accept quoted decimal outbound proxy ports in static nodes and providers, with separate diagnostics for missing, invalid, and out-of-range values.
 
-- Use the requested destination port when the AnyTLS server reuses a cached DNS address.
+- Use the requested destination port when the vendored `meow-anytls`
+  server reuses a cached DNS address: entries key on the bare hostname
+  but carry the populating lookup's port, so a same-host request at a
+  different destination port used to dial that first lookup's port.
+  This is the vendored-server path only (embedded test fixtures and
+  downstream `meow-anytls` crate consumers) — meow's production AnyTLS
+  inbound terminates in the listener and resolves through the tunnel,
+  so its behavior is unchanged. (#1058)
 
 - AnyTLS outbound sessions are exclusively checked out per concurrent
   stream (matching anytls-go/mihomo/sing-anytls). Concurrent streams

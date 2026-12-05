@@ -98,6 +98,24 @@ D6 — Certificate-time formatting uses workspace `time` (RUSTSEC-2026-0543)
     midnight/year boundaries, leap years, subsecond truncation, and the
     year-9999/10000 cutoff).
   Files: Cargo.toml, src/util/cert_analyzer.rs
+
+D7 — DNS cache hits apply the requesting port (PR #1058)
+  The cache key is the bare hostname while the stored `SocketAddr`s
+  carry the populating lookup's port, so upstream returns a hit
+  verbatim and a same-host request at a different destination port
+  dials the first requester's port (cross-port contamination). On a
+  hit `resolve_host_with_cache` now calls `set_port` on the copied
+  round-robin pick before returning it — mutating rather than
+  rebuilding through `SocketAddr::new`, because `IpAddr` cannot carry
+  an IPv6 scope id and a rebuild would silently drop it. The stored
+  entry keeps the populating port, so every hit re-applies its own
+  requesting port; the copy-out, round-robin index and `advance` are
+  upstream behavior, unchanged. The hit `trace!` moves out of
+  `DnsCache::get` into the caller so the logged address shows the
+  applied port. Regression coverage is in-file with
+  `cached_address_uses_each_requests_port_and_preserves_scope`, which
+  walks three requesting ports against one scope-carrying IPv6 entry.
+  Files: src/util/dns_cache.rs
 ```
 
 Invariants every refresh must keep:
