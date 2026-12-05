@@ -22,6 +22,7 @@ bytes = { workspace = true }
 tracing = { workspace = true }
 httparse = { version = "1", default-features = false }
 ipnet = { workspace = true }
+getifaddrs = "0.6"
 subtle = { workspace = true }
 # The logbook's database (ADR-0014), behind `logbook`, which the `minimal`
 # bundle leaves out (ADR-0007 binary-size caps). The SQLite comes bundled

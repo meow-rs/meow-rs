@@ -47,6 +47,7 @@ pub mod replay_window;
 pub mod rule;
 pub mod sniffer;
 pub mod socket_protect;
+pub mod system_dns_state;
 pub mod tcp_opts;
 pub mod traffic;
 pub mod traffic_ledger;
@@ -110,6 +111,11 @@ pub use socket_protect::{
     resolve_host_all, resolve_host_all_system, resolve_host_all_via, routing_mark,
     routing_mark_pinned, set_global_interface_name, set_global_ua, set_routing_mark, BrutalCarrier,
     DialerOpts, GlobalDialerOpts, IpVersion, RoutingMarkPin, DEFAULT_USER_AGENT,
+};
+pub use system_dns_state::{
+    register_system_dns_exclusions, register_system_dns_guard, system_dns_state_snapshot,
+    system_dns_state_version, SystemDnsGuardRegistration, SystemDnsRegistration,
+    SystemDnsStateSnapshot,
 };
 pub use tcp_opts::{
     outbound_tcp_keepalive, set_outbound_tcp_keepalive, OutboundTcpKeepalive, TcpKeepaliveConfig,
