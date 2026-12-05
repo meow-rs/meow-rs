@@ -65,6 +65,7 @@ thiserror = { workspace = true }
 parking_lot = { workspace = true }
 smallvec = { workspace = true }
 ipnet = { workspace = true }
+getifaddrs = "0.6"
 maxminddb = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
@@ -78,7 +79,16 @@ smol_str = { workspace = true }
 # we just fixed. Cost is negligible (one proc-macro crate, build-time only).
 async-trait = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+system-configuration-sys = "0.6"
+
 [dev-dependencies]
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 sysinfo = "0.32"
 hickory-proto = { workspace = true }

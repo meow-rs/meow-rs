@@ -12,6 +12,7 @@ pub mod resolver;
 pub mod respect_rules;
 pub mod response_policy;
 pub mod server;
+mod system_dns;
 pub mod upstream;
 
 #[cfg(feature = "quic-dns")]

@@ -344,6 +344,11 @@ pub struct Resolver {
     /// `DirectHostResolver`). Carried by this generation so a config swap
     /// replaces main and direct lookups together.
     direct: Option<Arc<Resolver>>,
+    /// Owner lifetimes for the fake-IP prefixes the explicit `system`
+    /// upstream must never use as endpoints. Kept on the resolver because an
+    /// old generation can keep answering while its replacement is built.
+    fakeip_v4_registration: Option<meow_common::SystemDnsRegistration>,
+    fakeip_v6_registration: Option<meow_common::SystemDnsRegistration>,
 }
 
 impl Resolver {
@@ -885,6 +890,8 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            fakeip_v4_registration: None,
+            fakeip_v6_registration: None,
         }
     }
 
@@ -1180,6 +1187,8 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            fakeip_v4_registration: None,
+            fakeip_v6_registration: None,
         })
     }
 
@@ -1226,7 +1235,15 @@ impl Resolver {
         resolved: &HashMap<String, IpAddr>,
         proxy: Option<Arc<dyn meow_common::Proxy>>,
     ) -> DnsClient {
+        if matches!(url, NameServerUrl::System) {
+            // The meta-transport owns endpoint discovery and is constructed
+            // before any fixed socket address is derived.
+            return DnsClient::system(crate::system_dns::SystemDns::production());
+        }
         let (socket_addr, proxy_target) = match url {
+            NameServerUrl::System => {
+                unreachable!("system nameservers return before socket address resolution")
+            }
             NameServerUrl::Udp { addr, port }
             | NameServerUrl::Tcp { addr, port }
             | NameServerUrl::Tls { addr, port, .. }
@@ -1333,6 +1350,9 @@ impl Resolver {
                         Cargo feature; rebuild with --features quic-dns"
                     )
                 }
+            }
+            NameServerUrl::System => {
+                unreachable!("system nameservers return before socket client construction")
             }
             NameServerUrl::RCode { .. } => {
                 unreachable!("rcode nameservers return before socket client construction")
@@ -2400,10 +2420,20 @@ impl Resolver {
 
     /// Install a v4 fake-IP pool. Caller wires this after `new_with_bootstrap`.
     pub fn set_fakeip_v4(&mut self, pool: Arc<Pool>) {
+        self.fakeip_v4_registration = Some(meow_common::register_system_dns_exclusions(
+            vec![pool.ipnet()],
+            Default::default(),
+            Vec::new(),
+        ));
         self.fakeip_v4 = Some(pool);
     }
     /// Install a v6 fake-IP pool.
     pub fn set_fakeip_v6(&mut self, pool: Arc<Pool>) {
+        self.fakeip_v6_registration = Some(meow_common::register_system_dns_exclusions(
+            vec![pool.ipnet()],
+            Default::default(),
+            Vec::new(),
+        ));
         self.fakeip_v6 = Some(pool);
     }
     /// Install a bypass skipper.

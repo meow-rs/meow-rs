@@ -1,0 +1,774 @@
+//! Dynamically discovered operating-network DNS endpoints for the explicit
+//! `system` upstream.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use ipnet::IpNet;
+use meow_common::{system_dns_state_snapshot, SystemDnsStateSnapshot};
+use tokio::sync::{broadcast, Mutex};
+
+pub(crate) const SYSTEM_DNS_PORT: u16 = 53;
+pub(crate) const SUCCESS_TTL: Duration = Duration::from_secs(30);
+pub(crate) const FAILURE_BACKOFF: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct SystemDnsServer {
+    pub(crate) ip: IpAddr,
+    /// Numeric interface scope for scoped IPv6 endpoints. `IpAddr` cannot
+    /// carry a zone, so the scope must survive discovery separately.
+    pub(crate) scope_id: u32,
+    /// Production sources always use 53. The field exists so injected test
+    /// sources can exercise the real wire path on unprivileged loopback ports.
+    pub(crate) port: u16,
+}
+
+impl SystemDnsServer {
+    pub(crate) fn new(ip: IpAddr) -> Self {
+        Self {
+            ip,
+            scope_id: 0,
+            port: SYSTEM_DNS_PORT,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    pub(crate) fn socket_addr(self) -> SocketAddr {
+        match self.ip.to_canonical() {
+            IpAddr::V4(ip) => SocketAddr::new(ip.into(), self.port),
+            IpAddr::V6(ip) => SocketAddr::V6(SocketAddrV6::new(ip, self.port, 0, self.scope_id)),
+        }
+    }
+
+    fn canonical_ip(self) -> IpAddr {
+        self.ip.to_canonical()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SystemDnsRead {
+    pub(crate) servers: Vec<SystemDnsServer>,
+    /// Remaining DHCP lease validity when the source knows it. Discovery
+    /// freshness is capped by this value.
+    pub(crate) lease_valid_for: Option<Duration>,
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub(crate) enum SystemDnsError {
+    #[error("no usable system DNS endpoint ({0})")]
+    Empty(Arc<str>),
+    #[error("system DNS discovery failed: {0}")]
+    Read(Arc<str>),
+    #[error("system DNS state changed during discovery")]
+    Stale,
+}
+
+impl SystemDnsError {
+    fn read(err: impl std::fmt::Display) -> Self {
+        Self::Read(Arc::from(err.to_string()))
+    }
+}
+
+pub(crate) trait SystemDnsBackend: Send + Sync {
+    fn discover(&self) -> Result<SystemDnsRead, SystemDnsError>;
+}
+
+pub(crate) trait MonoClock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+struct RealClock;
+impl MonoClock for RealClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SystemDnsSnapshot {
+    pub(crate) endpoints: Arc<Vec<SocketAddr>>,
+    version: u64,
+    fresh_until: Instant,
+}
+
+#[derive(Clone)]
+struct Outcome {
+    result: Result<SystemDnsSnapshot, SystemDnsError>,
+    valid_until: Instant,
+    state_version: u64,
+}
+
+enum Phase {
+    Idle(Option<Outcome>),
+    InFlight(broadcast::Sender<Result<SystemDnsSnapshot, SystemDnsError>>),
+}
+
+/// Shared lazily refreshed discovery state. Endpoint snapshots are immutable;
+/// callers race the endpoints they receive and never mutate this object.
+pub(crate) struct SystemDns {
+    backend: Arc<dyn SystemDnsBackend>,
+    clock: Arc<dyn MonoClock>,
+    phase: Mutex<Phase>,
+}
+
+impl SystemDns {
+    pub(crate) fn new(backend: Arc<dyn SystemDnsBackend>, clock: Arc<dyn MonoClock>) -> Self {
+        Self {
+            backend,
+            clock,
+            phase: Mutex::new(Phase::Idle(None)),
+        }
+    }
+
+    pub(crate) fn production() -> Arc<Self> {
+        static SHARED: OnceLock<Arc<SystemDns>> = OnceLock::new();
+        Arc::clone(
+            SHARED.get_or_init(|| Arc::new(SystemDns::new(default_backend(), Arc::new(RealClock)))),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        backend: Arc<dyn SystemDnsBackend>,
+        clock: Arc<dyn MonoClock>,
+    ) -> Arc<Self> {
+        Arc::new(Self::new(backend, clock))
+    }
+
+    pub(crate) async fn endpoints(
+        self: &Arc<Self>,
+    ) -> Result<Arc<Vec<SocketAddr>>, SystemDnsError> {
+        loop {
+            let mut receiver = {
+                let mut phase = self.phase.lock().await;
+                if let Phase::Idle(Some(outcome)) = &*phase {
+                    let now = self.clock.now();
+                    let current_version = system_dns_state_snapshot().version;
+                    if now < outcome.valid_until && outcome.state_version == current_version {
+                        return outcome.result.clone().map(|snap| snap.endpoints);
+                    }
+                }
+                match &mut *phase {
+                    Phase::InFlight(sender) => sender.subscribe(),
+                    slot @ Phase::Idle(_) => {
+                        let (sender, receiver) = broadcast::channel(1);
+                        *slot = Phase::InFlight(sender.clone());
+                        tokio::spawn(run_discovery(Arc::clone(self), sender));
+                        receiver
+                    }
+                }
+            };
+            match receiver.recv().await {
+                Ok(result) => return result.map(|snap| snap.endpoints),
+                Err(broadcast::error::RecvError::Lagged(_))
+                | Err(broadcast::error::RecvError::Closed) => continue,
+            }
+        }
+    }
+}
+
+async fn run_discovery(
+    system: Arc<SystemDns>,
+    sender: broadcast::Sender<Result<SystemDnsSnapshot, SystemDnsError>>,
+) {
+    let backend = Arc::clone(&system.backend);
+    let clock = Arc::clone(&system.clock);
+    let result = tokio::task::spawn_blocking(move || discover_stable(&*backend, &*clock))
+        .await
+        .unwrap_or_else(|err| {
+            Err(SystemDnsError::read(format!(
+                "discovery task failed: {err}"
+            )))
+        });
+
+    // Publish even if every waiter was cancelled: a later query must not
+    // subscribe to an already-closed generation and wait forever. Results
+    // are bound to the registry version visible at publication; a success
+    // sampled before an owner change degrades to `Stale` rather than being
+    // published under the new owners.
+    let state = system_dns_state_snapshot();
+    let now = system.clock.now();
+    let result = match result {
+        Ok(snapshot) if snapshot.version != state.version => Err(SystemDnsError::Stale),
+        other => other,
+    };
+    let valid_until = match &result {
+        Ok(snapshot) => snapshot.fresh_until,
+        Err(_) => now + FAILURE_BACKOFF,
+    };
+    {
+        let mut phase = system.phase.lock().await;
+        *phase = Phase::Idle(Some(Outcome {
+            result: result.clone(),
+            valid_until,
+            state_version: state.version,
+        }));
+    }
+    let _ = sender.send(result);
+}
+
+fn discover_stable(
+    backend: &dyn SystemDnsBackend,
+    clock: &dyn MonoClock,
+) -> Result<SystemDnsSnapshot, SystemDnsError> {
+    // Owner registration/removal can race a blocking read. Re-read once after
+    // a version change; a constantly mutating registry is reported stale
+    // rather than publishing an endpoint list bound to the wrong owners.
+    let mut last_version = 0;
+    for _ in 0..3 {
+        let before = system_dns_state_snapshot();
+        let started = clock.now();
+        let read = backend.discover()?;
+        let after = system_dns_state_snapshot();
+        if before.version == after.version {
+            let ttl = read
+                .lease_valid_for
+                .map_or(SUCCESS_TTL, |lease| lease.min(SUCCESS_TTL));
+            let endpoints = filter_endpoints(&read, &after)?;
+            return Ok(SystemDnsSnapshot {
+                endpoints: Arc::new(endpoints),
+                version: after.version,
+                fresh_until: started + ttl,
+            });
+        }
+        last_version = after.version;
+    }
+    let _ = last_version;
+    Err(SystemDnsError::Stale)
+}
+
+pub(crate) fn filter_endpoints(
+    read: &SystemDnsRead,
+    state: &SystemDnsStateSnapshot,
+) -> Result<Vec<SocketAddr>, SystemDnsError> {
+    let local_ips = local_interface_ips().unwrap_or_default();
+    filter_endpoints_with_local(read, state, &local_ips)
+}
+
+fn filter_endpoints_with_local(
+    read: &SystemDnsRead,
+    state: &SystemDnsStateSnapshot,
+    local_ips: &BTreeSet<IpAddr>,
+) -> Result<Vec<SocketAddr>, SystemDnsError> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut self_filtered = 0usize;
+    let mut invalid = 0usize;
+    for server in &read.servers {
+        let ip = server.ip.to_canonical();
+        let scoped = SystemDnsServer {
+            ip,
+            scope_id: server.scope_id,
+            port: server.port,
+        };
+        if !valid_upstream(&scoped) {
+            invalid += 1;
+            continue;
+        }
+        if is_self_reference(&scoped, state, local_ips) {
+            self_filtered += 1;
+            continue;
+        }
+        if seen.insert(scoped) {
+            out.push(scoped.socket_addr());
+        }
+    }
+    if out.is_empty() {
+        let reason = if self_filtered > 0 && invalid == 0 {
+            "all discovered endpoints belong to meow"
+        } else if read.servers.is_empty() {
+            "source is empty"
+        } else {
+            "all discovered endpoints are invalid or filtered"
+        };
+        return Err(SystemDnsError::Empty(Arc::from(reason)));
+    }
+    Ok(out)
+}
+
+fn valid_upstream(server: &SystemDnsServer) -> bool {
+    match server.ip {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_multicast() && ip != Ipv4Addr::BROADCAST,
+        IpAddr::V6(ip) => {
+            if ip.is_unspecified() || ip.is_multicast() {
+                return false;
+            }
+            // A zoneless link-local endpoint is not dialable in a meaningful
+            // way; dropping the zone and guessing an interface is expressly
+            // worse than skipping it.
+            !(is_ipv6_link_local(ip) && server.scope_id == 0)
+        }
+    }
+}
+
+fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_self_reference(
+    server: &SystemDnsServer,
+    state: &SystemDnsStateSnapshot,
+    local_ips: &BTreeSet<IpAddr>,
+) -> bool {
+    let ip = server.canonical_ip();
+    if state
+        .fake_ip_nets
+        .iter()
+        .any(|net| ipnet_contains(*net, ip))
+    {
+        return true;
+    }
+    if state.excluded_ips.contains(&ip)
+        || state.guard_reserved_ips.contains(&ip)
+        || state.guard_injected_ips.contains(&ip)
+    {
+        return true;
+    }
+    state
+        .listeners
+        .iter()
+        .any(|listener| listener_conflicts(server.socket_addr(), *listener, local_ips))
+}
+
+fn ipnet_contains(net: IpNet, ip: IpAddr) -> bool {
+    match (net, ip) {
+        (IpNet::V4(net), IpAddr::V4(ip)) => net.contains(&ip),
+        (IpNet::V6(net), IpAddr::V6(ip)) => net.contains(&ip),
+        _ => false,
+    }
+}
+
+fn listener_conflicts(
+    candidate: SocketAddr,
+    listener: SocketAddr,
+    local_ips: &BTreeSet<IpAddr>,
+) -> bool {
+    if listener.port() != candidate.port() {
+        return false;
+    }
+    let candidate_ip = candidate.ip().to_canonical();
+    let listener_ip = listener.ip().to_canonical();
+    if listener_ip == candidate_ip {
+        return true;
+    }
+    if !listener_ip.is_unspecified() {
+        return false;
+    }
+    // `0.0.0.0` covers IPv4 locals; `::` covers IPv6 locals. Loopback is
+    // included explicitly because wildcard listeners always cover it even
+    // when interface enumeration fails.
+    let covered_family = matches!(
+        (listener_ip, candidate_ip),
+        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
+    );
+    covered_family && (candidate_ip.is_loopback() || local_ips.contains(&candidate_ip))
+}
+
+fn local_interface_ips() -> io::Result<BTreeSet<IpAddr>> {
+    let mut out = BTreeSet::from([
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ]);
+    for interface in getifaddrs::getifaddrs()? {
+        use getifaddrs::Address;
+        let ip = match interface.address {
+            Address::V4(addr) => Some(IpAddr::V4(addr.address)),
+            Address::V6(addr) => Some(IpAddr::V6(addr.address)),
+            _ => None,
+        };
+        if let Some(ip) = ip {
+            out.insert(ip.to_canonical());
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a resolver token, preserving a usable numeric or interface-name
+/// IPv6 zone. Returns `Some(None)` for a syntactically valid but scopeless
+/// address; filtering performs that rejection uniformly.
+pub(crate) fn parse_server_token(token: &str) -> Option<Option<SystemDnsServer>> {
+    let (addr, zone) = match token.split_once('%') {
+        Some((addr, zone)) => (addr, Some(zone)),
+        None => (token, None),
+    };
+    let ip: IpAddr = addr.parse().ok()?;
+    let scope_id = match zone {
+        Some(zone) => zone_index(zone)?,
+        None => 0,
+    };
+    let mut server = SystemDnsServer::new(ip);
+    server.scope_id = scope_id;
+    Some(Some(server))
+}
+
+#[cfg(unix)]
+fn zone_index(zone: &str) -> Option<u32> {
+    use std::ffi::CString;
+    if let Ok(index) = zone.parse::<u32>() {
+        return (index != 0).then_some(index);
+    }
+    let zone = CString::new(zone).ok()?;
+    let index = unsafe { libc::if_nametoindex(zone.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
+#[cfg(not(unix))]
+fn zone_index(zone: &str) -> Option<u32> {
+    zone.parse::<u32>().ok().filter(|index| *index != 0)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_resolv_conf(content: &str) -> Vec<SystemDnsServer> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let line = line.split(['#', ';']).next().unwrap_or_default();
+            let mut fields = line.split_whitespace();
+            if fields.next()? != "nameserver" {
+                return None;
+            }
+            parse_server_token(fields.next()?).flatten()
+        })
+        .collect()
+}
+
+pub(crate) fn default_backend() -> Arc<dyn SystemDnsBackend> {
+    #[cfg(target_os = "linux")]
+    {
+        return Arc::new(linux::LinuxBackend::default_paths());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(macos::MacosBackend)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Arc::new(UnsupportedBackend)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+struct UnsupportedBackend;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl SystemDnsBackend for UnsupportedBackend {
+    fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
+        Err(SystemDnsError::Empty(Arc::from(
+            "system upstream is unsupported on this platform",
+        )))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod linux {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    pub(crate) const GUARD_MARKER: &str = "# Generated by meow-rs TUN dns-guard";
+    pub(crate) const PUBLIC_RECOVERY_MARKER: &str = "the original /etc/resolv.conf was lost in an";
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct LinuxBackend {
+        pub(crate) active: PathBuf,
+        pub(crate) sidecar: PathBuf,
+    }
+
+    impl LinuxBackend {
+        pub(crate) fn default_paths() -> Self {
+            Self {
+                active: PathBuf::from("/etc/resolv.conf"),
+                sidecar: PathBuf::from("/etc/resolv.conf.meow-backup"),
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn fixture(active: PathBuf, sidecar: PathBuf) -> Self {
+            Self { active, sidecar }
+        }
+    }
+
+    impl SystemDnsBackend for LinuxBackend {
+        fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
+            let active = fs::read_to_string(&self.active)
+                .map_err(|err| SystemDnsError::read(format!("{}: {err}", self.active.display())))?;
+            let guard_active = active.contains(GUARD_MARKER);
+            if !guard_active && active.contains(PUBLIC_RECOVERY_MARKER) {
+                return Err(SystemDnsError::Empty(Arc::from(
+                    "active resolv.conf is meow's public-resolver recovery text",
+                )));
+            }
+            let selected = if guard_active {
+                let sidecar = fs::read_to_string(&self.sidecar).map_err(|err| {
+                    SystemDnsError::read(format!("{}: {err}", self.sidecar.display()))
+                })?;
+                if sidecar.contains(GUARD_MARKER) || sidecar.contains(PUBLIC_RECOVERY_MARKER) {
+                    return Err(SystemDnsError::Empty(Arc::from(
+                        "guard sidecar is missing or not a usable pre-override baseline",
+                    )));
+                }
+                sidecar
+            } else {
+                active
+            };
+            let mut servers = parse_resolv_conf(&selected);
+            if guard_active {
+                // During a guard override a loopback stub can recursively
+                // consume the same overridden system view meow is trying to
+                // escape. A stub in an unmanaged active file is independent
+                // and remains legal when it does not conflict with meow.
+                servers.retain(|server| !server.ip.to_canonical().is_loopback());
+            }
+            Ok(SystemDnsRead {
+                servers,
+                lease_valid_for: None,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+
+        #[test]
+        fn active_file_precedes_sidecar() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            fs::write(&active, "nameserver 192.0.2.1\nnameserver 192.0.2.1\n").unwrap();
+            fs::write(&sidecar, "nameserver 192.0.2.2\n").unwrap();
+            let read = LinuxBackend::fixture(active, sidecar).discover().unwrap();
+            assert_eq!(
+                read.servers,
+                vec![SystemDnsServer::new("192.0.2.1".parse().unwrap())]
+            );
+        }
+
+        #[test]
+        fn marked_file_uses_clean_sidecar_and_drops_stub() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            fs::write(&active, format!("{GUARD_MARKER}\nnameserver 198.18.0.1\n")).unwrap();
+            fs::write(&sidecar, "nameserver 127.0.0.53\nnameserver 192.0.2.2\n").unwrap();
+            let read = LinuxBackend::fixture(active, sidecar).discover().unwrap();
+            assert_eq!(
+                read.servers,
+                vec![SystemDnsServer::new("192.0.2.2".parse().unwrap())]
+            );
+        }
+
+        #[test]
+        fn marked_file_with_missing_sidecar_is_unavailable() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("missing");
+            let mut file = fs::File::create(&active).unwrap();
+            writeln!(file, "{GUARD_MARKER}").unwrap();
+            drop(file);
+            assert!(LinuxBackend::fixture(active, sidecar).discover().is_err());
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestClock {
+        now: StdMutex<Instant>,
+    }
+
+    impl TestClock {
+        fn new() -> Self {
+            Self {
+                now: StdMutex::new(Instant::now()),
+            }
+        }
+        fn advance(&self, duration: Duration) {
+            let mut now = self.now.lock().unwrap();
+            *now += duration;
+        }
+    }
+
+    impl MonoClock for TestClock {
+        fn now(&self) -> Instant {
+            *self.now.lock().unwrap()
+        }
+    }
+
+    struct FakeBackend {
+        generations: StdMutex<Vec<Result<Vec<IpAddr>, &'static str>>>,
+        reads: AtomicUsize,
+    }
+
+    impl FakeBackend {
+        fn new(generations: Vec<Result<Vec<IpAddr>, &'static str>>) -> Self {
+            Self {
+                generations: StdMutex::new(generations),
+                reads: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SystemDnsBackend for FakeBackend {
+        fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
+            let read = self.reads.fetch_add(1, Ordering::SeqCst);
+            let generations = self.generations.lock().unwrap();
+            let index = read.min(generations.len().saturating_sub(1));
+            let generation = generations[index].clone();
+            drop(generations);
+            generation
+                .map(|ips| SystemDnsRead {
+                    servers: ips.into_iter().map(SystemDnsServer::new).collect(),
+                    lease_valid_for: None,
+                })
+                .map_err(SystemDnsError::read)
+        }
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    fn fake_system(
+        generations: Vec<Result<Vec<IpAddr>, &'static str>>,
+    ) -> (Arc<SystemDns>, Arc<FakeBackend>, Arc<TestClock>) {
+        let backend = Arc::new(FakeBackend::new(generations));
+        let clock = Arc::new(TestClock::new());
+        let cloned_backend = Arc::clone(&backend);
+        let cloned_clock = Arc::clone(&clock);
+        let backend_trait: Arc<dyn SystemDnsBackend> = cloned_backend;
+        let clock_trait: Arc<dyn MonoClock> = cloned_clock;
+        (
+            SystemDns::for_test(backend_trait, clock_trait),
+            backend,
+            clock,
+        )
+    }
+
+    #[tokio::test]
+    async fn success_is_cached_for_thirty_seconds_then_refreshed() {
+        let _serial = SERIAL.lock().await;
+        let (system, backend, clock) =
+            fake_system(vec![Ok(vec![ip("192.0.2.1")]), Ok(vec![ip("192.0.2.2")])]);
+        assert_eq!(
+            system.endpoints().await.unwrap()[0],
+            "192.0.2.1:53".parse().unwrap()
+        );
+        assert_eq!(
+            system.endpoints().await.unwrap()[0],
+            "192.0.2.1:53".parse().unwrap()
+        );
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+        clock.advance(Duration::from_secs(31));
+        assert_eq!(
+            system.endpoints().await.unwrap()[0],
+            "192.0.2.2:53".parse().unwrap()
+        );
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn failure_backs_off_for_three_seconds_and_recovers() {
+        let _serial = SERIAL.lock().await;
+        let (system, backend, clock) =
+            fake_system(vec![Err("read failed"), Ok(vec![ip("192.0.2.3")])]);
+        assert!(system.endpoints().await.is_err());
+        assert!(system.endpoints().await.is_err());
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+        clock.advance(Duration::from_millis(3100));
+        assert!(system.endpoints().await.is_ok());
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn owner_change_invalidates_failure_backoff() {
+        let _serial = SERIAL.lock().await;
+        let (system, backend, _) = fake_system(vec![Err("read failed"), Ok(vec![ip("192.0.2.4")])]);
+        assert!(system.endpoints().await.is_err());
+        let registration = meow_common::register_system_dns_exclusions(
+            Vec::new(),
+            BTreeSet::from([ip("198.51.100.99")]),
+            Vec::new(),
+        );
+        assert!(system.endpoints().await.is_ok());
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
+        drop(registration);
+    }
+
+    #[tokio::test]
+    async fn concurrent_waiters_share_one_read() {
+        let _serial = SERIAL.lock().await;
+        let (system, backend, _) = fake_system(vec![Ok(vec![ip("192.0.2.5")])]);
+        let (a, b) = tokio::join!(system.endpoints(), system.endpoints());
+        assert!(a.is_ok());
+        assert!(b.is_ok());
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn filtering_excludes_fakeip_guard_tun_and_listener_conflicts() {
+        let state = SystemDnsStateSnapshot {
+            fake_ip_nets: vec!["198.18.0.0/30".parse().unwrap()],
+            excluded_ips: BTreeSet::from([ip("172.19.0.1")]),
+            guard_reserved_ips: BTreeSet::from([ip("198.18.0.2")]),
+            listeners: vec!["0.0.0.0:53".parse().unwrap()],
+            ..SystemDnsStateSnapshot::default()
+        };
+        let local = ip("192.168.1.10");
+        let read = SystemDnsRead {
+            servers: vec![
+                SystemDnsServer::new(ip("198.18.0.1")),
+                SystemDnsServer::new(ip("198.18.0.2")),
+                SystemDnsServer::new(ip("172.19.0.1")),
+                SystemDnsServer::new(local),
+                SystemDnsServer::new(ip("192.0.2.8")),
+                SystemDnsServer::new(ip("192.0.2.8")),
+            ],
+            lease_valid_for: None,
+        };
+        let endpoints =
+            filter_endpoints_with_local(&read, &state, &BTreeSet::from([local])).unwrap();
+        assert_eq!(endpoints, vec!["192.0.2.8:53".parse().unwrap()]);
+    }
+
+    #[test]
+    fn filtering_reports_all_self_endpoints_distinctly() {
+        let mut state = SystemDnsStateSnapshot::default();
+        state.listeners.push("127.0.0.1:53".parse().unwrap());
+        let read = SystemDnsRead {
+            servers: vec![SystemDnsServer::new(ip("127.0.0.1"))],
+            lease_valid_for: None,
+        };
+        let err = filter_endpoints(&read, &state).unwrap_err();
+        assert!(err.to_string().contains("belong to meow"), "{err}");
+    }
+
+    #[test]
+    fn invalid_and_scopeless_link_local_endpoints_are_rejected() {
+        let state = SystemDnsStateSnapshot::default();
+        for raw in ["0.0.0.0", "255.255.255.255", "224.0.0.1", "fe80::1"] {
+            let read = SystemDnsRead {
+                servers: vec![SystemDnsServer::new(ip(raw))],
+                lease_valid_for: None,
+            };
+            assert!(filter_endpoints(&read, &state).is_err(), "{raw}");
+        }
+    }
+}

@@ -8,6 +8,8 @@ use hickory_proto::op::ResponseCode;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NameServerUrl {
+    /// The operating network's dynamically discovered recursive resolvers.
+    System,
     Udp {
         addr: HostOrIp,
         port: u16,
@@ -95,6 +97,7 @@ impl fmt::Display for HostOrIp {
 impl fmt::Display for NameServerUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            NameServerUrl::System => write!(f, "system://"),
             NameServerUrl::Udp { addr, port } => write!(f, "udp://{addr}:{port}"),
             NameServerUrl::Tcp { addr, port } => write!(f, "tcp://{addr}:{port}"),
             NameServerUrl::Tls { addr, port, sni } => write!(f, "tls://{addr}:{port}#{sni}"),
@@ -175,6 +178,16 @@ impl NameServerEntry {
         let s = s.trim();
         if s.is_empty() {
             return Err(NameServerParseError::EmptyInput);
+        }
+
+        // System spellings are atomic tokens, not plain-form hostnames: the
+        // plain `#PROXY` rewrite below must not amputate a fragment before
+        // the strict system validator can reject it.
+        if is_system_spelling(s) {
+            return Ok(Self {
+                url: NameServerUrl::parse(s)?,
+                proxy: None,
+            });
         }
 
         // Only encrypted entries (`tls://`, `https://`, `quic://`) may carry
@@ -459,7 +472,7 @@ impl NameServerUrl {
             | NameServerUrl::Tls { addr, .. }
             | NameServerUrl::Https { addr, .. }
             | NameServerUrl::Quic { addr, .. } => addr,
-            NameServerUrl::RCode { .. } => return None,
+            NameServerUrl::System | NameServerUrl::RCode { .. } => return None,
         };
         match addr {
             HostOrIp::Host(h) => Some(h.as_str()),
@@ -471,7 +484,10 @@ impl NameServerUrl {
     pub fn is_plain(&self) -> bool {
         matches!(
             self,
-            NameServerUrl::Udp { .. } | NameServerUrl::Tcp { .. } | NameServerUrl::RCode { .. }
+            NameServerUrl::System
+                | NameServerUrl::Udp { .. }
+                | NameServerUrl::Tcp { .. }
+                | NameServerUrl::RCode { .. }
         )
     }
 
@@ -489,6 +505,10 @@ impl NameServerUrl {
         let s = s.trim();
         if s.is_empty() {
             return Err(NameServerParseError::EmptyInput);
+        }
+
+        if is_system_spelling(s) {
+            return parse_system(s);
         }
 
         // Split off #fragment before any URL parsing — the fragment is NOT a
@@ -635,6 +655,44 @@ fn is_param_name(key: &str) -> bool {
     key.eq_ignore_ascii_case("proxy") || key.eq_ignore_ascii_case("h3")
 }
 
+/// Whether this input belongs to the strict `system`/`dhcp` grammar.
+/// `system:53` deliberately stays outside it: that spelling is an ordinary
+/// UDP hostname+port entry for compatibility.
+fn is_system_spelling(s: &str) -> bool {
+    s == "system"
+        || s.starts_with("system#")
+        || s.starts_with("system?")
+        || s.starts_with("system://")
+        || s.starts_with("dhcp://")
+}
+
+fn parse_system(s: &str) -> Result<NameServerUrl, NameServerParseError> {
+    if s == "system" || s == "system://" || s == "dhcp://system" {
+        return Ok(NameServerUrl::System);
+    }
+    if let Some(target) = s.strip_prefix("dhcp://") {
+        if target.is_empty() {
+            return Err(NameServerParseError::InvalidSystem(
+                "dhcp:// has an empty target; use dhcp://system for the system alias".into(),
+            ));
+        }
+        if target != "system" {
+            if target.starts_with("system") {
+                return Err(NameServerParseError::InvalidSystem(
+                    "system accepts no authority, port, path, query parameters or fragment".into(),
+                ));
+            }
+            let target = target.split(['#', '?', '/']).next().unwrap_or(target);
+            return Err(NameServerParseError::UnsupportedDhcpInterface(
+                target.into(),
+            ));
+        }
+    }
+    Err(NameServerParseError::InvalidSystem(
+        "system accepts no authority, port, path, query parameters or fragment".into(),
+    ))
+}
+
 fn parse_rcode(s: &str) -> Result<NameServerUrl, NameServerParseError> {
     let label = s.trim();
     let code = match label {
@@ -743,6 +801,12 @@ pub enum NameServerParseError {
     UnsupportedRCode(String),
     #[error("invalid nameserver parameters: {0}")]
     InvalidParams(String),
+    #[error("invalid system nameserver: {0}")]
+    InvalidSystem(String),
+    #[error(
+        "按接口进行 DHCP 发现暂不支持 (per-interface DHCP discovery is not supported) for nameserver 'dhcp://{0}'; use 'system' or 'dhcp://system'"
+    )]
+    UnsupportedDhcpInterface(String),
 }
 
 #[cfg(test)]
@@ -755,6 +819,55 @@ mod tests {
     }
     fn host(s: &str) -> HostOrIp {
         HostOrIp::Host(s.to_string())
+    }
+
+    #[test]
+    fn system_aliases_round_trip() {
+        for spelling in ["system", "system://", "dhcp://system"] {
+            let url = NameServerUrl::parse(spelling).unwrap();
+            assert_eq!(url, NameServerUrl::System);
+            assert_eq!(url.to_string(), "system://");
+            assert_eq!(NameServerUrl::parse(&url.to_string()).unwrap(), url);
+            assert_eq!(url.needs_bootstrap(), None);
+        }
+    }
+
+    #[test]
+    fn system_rejects_authority_port_path_query_and_fragment() {
+        for input in [
+            "system#P",
+            "system://#P",
+            "system?proxy=P",
+            "system://host",
+            "system://system:53",
+            "system:///path",
+            "system://?proxy=P",
+            "dhcp://",
+        ] {
+            assert!(
+                NameServerEntry::parse(input).is_err(),
+                "{input} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn dhcp_interface_is_explicitly_unsupported_but_udp_system_stays_hostname() {
+        for input in ["dhcp://en0", "dhcp://eth0"] {
+            let err = NameServerEntry::parse(input).unwrap_err().to_string();
+            assert!(
+                err.contains("按接口进行 DHCP 发现暂不支持"),
+                "{input}: {err}"
+            );
+        }
+        assert!(matches!(
+            NameServerEntry::parse("udp://system").unwrap().url,
+            NameServerUrl::Udp { .. }
+        ));
+        assert!(matches!(
+            NameServerEntry::parse("system:53").unwrap().url,
+            NameServerUrl::Udp { .. }
+        ));
     }
 
     // A1

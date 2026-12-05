@@ -195,8 +195,17 @@ impl DnsServer {
             match pair {
                 Ok((socket, tcp)) => {
                     let bound = socket.local_addr()?;
+                    // Register before the socket is exposed to callers. Port
+                    // zero has now materialised, so the exact bound endpoint
+                    // (UDP/TCP share it in this pair) is what System filters.
+                    let system_dns_registration = meow_common::register_system_dns_exclusions(
+                        Vec::new(),
+                        Default::default(),
+                        vec![bound],
+                    );
                     info!("DNS server listening on {bound}");
                     return Ok(BoundDnsServer {
+                        system_dns_registration,
                         resolver: Arc::clone(&self.resolver),
                         socket,
                         tcp: Some(tcp),
@@ -1211,6 +1220,7 @@ impl DnsServer {
 /// A [`DnsServer`] whose listen socket is already bound. Produced by
 /// [`DnsServer::bind`]; consumed by [`Self::run`].
 pub struct BoundDnsServer {
+    system_dns_registration: meow_common::SystemDnsRegistration,
     resolver: ResolverSlot,
     socket: Arc<UdpSocket>,
     tcp: Option<TcpListener>,
@@ -1231,7 +1241,16 @@ impl BoundDnsServer {
     /// runtime DNS reloads should use [`BoundDnsServer::from_slot`] instead
     /// (issue #514).
     pub fn from_socket(socket: UdpSocket, resolver: Arc<Resolver>) -> Self {
+        let listeners = socket
+            .local_addr()
+            .map(|addr| vec![addr])
+            .unwrap_or_default();
         Self {
+            system_dns_registration: meow_common::register_system_dns_exclusions(
+                Vec::new(),
+                Default::default(),
+                listeners,
+            ),
             resolver: new_resolver_slot(resolver),
             socket: Arc::new(socket),
             tcp: None,
@@ -1242,7 +1261,16 @@ impl BoundDnsServer {
     /// Variant taking a shared slot directly, for callers that hot-swap the
     /// resolver across generations (issue #514).
     pub fn from_slot(socket: UdpSocket, resolver: ResolverSlot) -> Self {
+        let listeners = socket
+            .local_addr()
+            .map(|addr| vec![addr])
+            .unwrap_or_default();
         Self {
+            system_dns_registration: meow_common::register_system_dns_exclusions(
+                Vec::new(),
+                Default::default(),
+                listeners,
+            ),
             resolver,
             socket: Arc::new(socket),
             tcp: None,
@@ -1321,11 +1349,13 @@ impl BoundDnsServer {
         in_flight: Arc<tokio::sync::Semaphore>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let BoundDnsServer {
+            system_dns_registration,
             resolver,
             socket,
             dropped,
             tcp: _,
         } = self;
+        let _system_dns_registration = system_dns_registration;
 
         let mut buf = vec![0u8; 4096];
         // A persistent recv failure must not spin the loop or flood the log;

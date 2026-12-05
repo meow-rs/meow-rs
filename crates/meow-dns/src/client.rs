@@ -8,6 +8,7 @@
 use crate::cache::QueryFamilies;
 #[cfg(feature = "quic-dns")]
 use crate::quic::{QuicMode, QuicUpstream};
+use crate::system_dns::{SystemDns, SystemDnsError};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
@@ -233,6 +234,8 @@ pub enum ClientError {
     Tls(String),
     #[error("upstream returned rcode {0:?}")]
     Rcode(hickory_proto::op::ResponseCode),
+    #[error("system upstream unavailable: {0}")]
+    SystemUnavailable(String),
 }
 
 impl ClientError {
@@ -726,6 +729,9 @@ enum Transport {
         sni: Arc<str>,
         path: Arc<str>,
     },
+    System {
+        source: Arc<SystemDns>,
+    },
     RCode {
         code: ResponseCode,
     },
@@ -743,6 +749,7 @@ impl Transport {
             Self::Dot { addr, .. } | Self::Doh { addr, .. } => *addr,
             #[cfg(feature = "quic-dns")]
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
+            Self::System { .. } => unreachable!("system transport has no fixed dial address"),
             Self::RCode { .. } => unreachable!("rcode transport has no dial address"),
         }
     }
@@ -799,6 +806,17 @@ impl DnsClient {
             #[cfg(feature = "quic-dns")]
             doh_h1: None,
         }
+    }
+
+    /// Dynamic operating-network DNS. The constructor stores only the shared
+    /// source; discovery is lazy and happens inside the caller's query budget.
+    pub(crate) fn system(source: Arc<SystemDns>) -> Self {
+        let mut client = Self::udp(SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            0,
+        ));
+        client.transport = Transport::System { source };
+        client
     }
 
     /// Synthetic DNS response with a fixed response code and no answers.
@@ -1007,6 +1025,12 @@ impl DnsClient {
     /// - A validated truncated UDP answer retries through the same proxy's
     ///   TCP transport under the original query deadline.
     pub fn with_proxy(mut self, proxy: DnsProxy) -> Self {
+        // `system` is a direct-only meta-transport. A programmatic caller
+        // must not be able to smuggle operating-network discovery traffic
+        // through an adapter by attaching one after construction.
+        if matches!(self.transport, Transport::System { .. }) {
+            return self;
+        }
         #[cfg(feature = "quic-dns")]
         {
             if let Some(quic) = self.quic.as_ref() {
@@ -1026,6 +1050,9 @@ impl DnsClient {
     /// lookup of the upstream name is needed (mihomo `newDNSDialer`
     /// semantics). Only meaningful together with [`Self::with_proxy`].
     pub(crate) fn with_proxy_target(mut self, host: Arc<str>, port: u16) -> Self {
+        if matches!(self.transport, Transport::System { .. }) {
+            return self;
+        }
         #[cfg(feature = "quic-dns")]
         {
             if let Some(quic) = self.quic.as_ref() {
@@ -1187,6 +1214,7 @@ impl DnsClient {
                     }
                     None => socket_label(*addr, 53),
                 },
+                Transport::System { .. } => "system://".to_string(),
                 Transport::RCode { code } => format!("rcode:{code:?}"),
                 #[cfg(feature = "encrypted")]
                 Transport::Dot { addr, sni, .. } => {
@@ -2127,6 +2155,11 @@ impl DnsClient {
                     let response = self.proxy_tcp_exchange(proxy, wire).await?;
                     return decode_validated_response(&response, expected);
                 }
+                Transport::System { .. } => {
+                    return Err(ClientError::Protocol(
+                        "system transport must not perform proxied exchange",
+                    ));
+                }
                 Transport::RCode { .. } => {
                     return Err(ClientError::Protocol(
                         "rcode transport should not perform network exchange",
@@ -2147,6 +2180,7 @@ impl DnsClient {
         match &self.transport {
             Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
             Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
+            Transport::System { source } => system_exchange(source, wire, expected).await,
             Transport::RCode { .. } => Err(ClientError::Protocol(
                 "rcode transport should not perform network exchange",
             )),
@@ -2238,6 +2272,118 @@ impl DnsClient {
     }
 }
 
+fn log_system_unavailable(reason: &str) {
+    static LAST: OnceLock<parking_lot::Mutex<Option<Instant>>> = OnceLock::new();
+    let mut last = LAST.get_or_init(|| parking_lot::Mutex::new(None)).lock();
+    let now = Instant::now();
+    if last.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(10)) {
+        *last = Some(now);
+        tracing::warn!("system DNS upstream unavailable: {reason}");
+    }
+}
+
+async fn system_exchange(
+    source: &Arc<SystemDns>,
+    wire: &[u8],
+    expected: &ExpectedResponse,
+) -> Result<Message, ClientError> {
+    let endpoints = source.endpoints().await.map_err(|err| {
+        let (reason, detail) = match err {
+            SystemDnsError::Empty(reason) | SystemDnsError::Read(reason) => {
+                (reason.to_string(), reason.to_string())
+            }
+            SystemDnsError::Stale => (
+                "system network state changed during discovery".to_string(),
+                "system network state changed during discovery".to_string(),
+            ),
+        };
+        log_system_unavailable(&detail);
+        ClientError::SystemUnavailable(reason)
+    })?;
+    race_system_endpoints(&endpoints, wire, expected).await
+}
+
+/// Race one immutable system-endpoint snapshot. Address queries mirror the
+/// resolver pool's positive-answer preference: NXDOMAIN/NODATA is held for a
+/// short bounded window so a slower positive answer can beat a fast negative
+/// from a split-horizon peer. Generic record queries keep the pool's first
+/// valid message behaviour.
+async fn race_system_endpoints(
+    endpoints: &[SocketAddr],
+    wire: &[u8],
+    expected: &ExpectedResponse,
+) -> Result<Message, ClientError> {
+    use futures::{stream::FuturesUnordered, StreamExt};
+
+    const NEGATIVE_GRACE: Duration = Duration::from_millis(300);
+
+    let address_query = matches!(expected.query.query_type, RecordType::A | RecordType::AAAA);
+    let mut races = FuturesUnordered::new();
+    for endpoint in endpoints.iter().copied() {
+        let wire = wire.to_vec();
+        let expected = expected.clone();
+        races.push(
+            Box::pin(async move { udp_exchange(endpoint, &wire, &expected).await })
+                as Pin<Box<dyn Future<Output = Result<Message, ClientError>> + Send>>,
+        );
+    }
+
+    let mut first_error: Option<ClientError> = None;
+    let mut negative: Option<Message> = None;
+    let mut other_valid: Option<Message> = None;
+    let mut negative_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        if races.is_empty() {
+            break;
+        }
+        let next = if let Some(deadline) = negative_deadline {
+            tokio::select! {
+                out = races.next() => out,
+                _ = tokio::time::sleep_until(deadline) => None,
+            }
+        } else {
+            races.next().await
+        };
+        let Some(result) = next else {
+            break;
+        };
+        match result {
+            Ok(message) if !address_query => return Ok(message),
+            Ok(message) => {
+                let positive = message.metadata.response_code == ResponseCode::NoError
+                    && !relevant_ip_answers(&message).0.is_empty();
+                if positive {
+                    return Ok(message);
+                }
+                let is_negative = message.metadata.response_code == ResponseCode::NXDomain
+                    || (message.metadata.response_code == ResponseCode::NoError
+                        && relevant_ip_answers(&message).0.is_empty());
+                if is_negative {
+                    if negative.is_none() {
+                        negative_deadline = Some(tokio::time::Instant::now() + NEGATIVE_GRACE);
+                        negative = Some(message);
+                    }
+                } else if other_valid.is_none() {
+                    other_valid = Some(message);
+                }
+            }
+            Err(err) => first_error = prefer_errno(first_error, Some(err)),
+        }
+    }
+
+    if let Some(message) = negative {
+        return Ok(message);
+    }
+    if let Some(message) = other_valid {
+        return Ok(message);
+    }
+    Err(first_error.unwrap_or(ClientError::SystemUnavailable(
+        "system endpoint snapshot is empty".into(),
+    )))
+}
+
+#[derive(Clone)]
 struct ExpectedResponse {
     id: u16,
     query: Query,
@@ -5164,6 +5310,237 @@ mod tests {
         )
         .unwrap();
         assert!(r.ips.is_empty());
+    }
+
+    struct SystemTestClock {
+        now: parking_lot::Mutex<Instant>,
+    }
+
+    impl crate::system_dns::MonoClock for SystemTestClock {
+        fn now(&self) -> Instant {
+            *self.now.lock()
+        }
+    }
+
+    impl SystemTestClock {
+        fn advance(&self, by: Duration) {
+            *self.now.lock() += by;
+        }
+    }
+
+    struct SystemTestBackend {
+        servers: parking_lot::Mutex<Vec<crate::system_dns::SystemDnsServer>>,
+    }
+
+    impl crate::system_dns::SystemDnsBackend for SystemTestBackend {
+        fn discover(
+            &self,
+        ) -> Result<crate::system_dns::SystemDnsRead, crate::system_dns::SystemDnsError> {
+            Ok(crate::system_dns::SystemDnsRead {
+                servers: self.servers.lock().clone(),
+                lease_valid_for: None,
+            })
+        }
+    }
+
+    fn system_test_source(
+        servers: Vec<crate::system_dns::SystemDnsServer>,
+    ) -> (
+        Arc<crate::system_dns::SystemDns>,
+        Arc<SystemTestBackend>,
+        Arc<SystemTestClock>,
+    ) {
+        let backend = Arc::new(SystemTestBackend {
+            servers: parking_lot::Mutex::new(servers),
+        });
+        let clock = Arc::new(SystemTestClock {
+            now: parking_lot::Mutex::new(Instant::now()),
+        });
+        let cloned_backend = Arc::clone(&backend);
+        let cloned_clock = Arc::clone(&clock);
+        let backend_trait: Arc<dyn crate::system_dns::SystemDnsBackend> = cloned_backend;
+        let clock_trait: Arc<dyn crate::system_dns::MonoClock> = cloned_clock;
+        (
+            crate::system_dns::SystemDns::for_test(backend_trait, clock_trait),
+            backend,
+            clock,
+        )
+    }
+
+    fn positive_answer(request: &Message) -> Message {
+        let mut response = response_for(request, request.metadata.id);
+        response.add_answer(a_record(
+            &request.queries[0].name.to_string(),
+            60,
+            [192, 0, 2, 88],
+        ));
+        response
+    }
+
+    fn spawn_udp_system_fixture(
+        socket: UdpSocket,
+        answers: Arc<AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                let Ok(request) = Message::from_bytes(&buf[..len]) else {
+                    continue;
+                };
+                answers.fetch_add(1, Ordering::SeqCst);
+                let reply = positive_answer(&request);
+                let _ = socket.send_to(&reply.to_bytes().unwrap(), peer).await;
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn system_client_uses_injected_endpoint_and_receives_wire_answer() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let answers = Arc::new(AtomicUsize::new(0));
+        let server = spawn_udp_system_fixture(socket, Arc::clone(&answers));
+        let (source, _backend, _clock) =
+            system_test_source(vec![crate::system_dns::SystemDnsServer::new(
+                "127.0.0.1".parse().unwrap(),
+            )
+            .with_port(port)]);
+
+        let response = DnsClient::system(source)
+            .with_timeout(Duration::from_secs(1))
+            .query("portal.example", RecordType::A)
+            .await
+            .unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(answers.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_system_source_is_unavailable_without_a_dial() {
+        let (source, _backend, _clock) = system_test_source(Vec::new());
+        let err = DnsClient::system(source)
+            .with_timeout(Duration::from_secs(1))
+            .query("portal.example", RecordType::A)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::SystemUnavailable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn system_refresh_moves_queries_from_old_endpoint_to_new_endpoint() {
+        let socket_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port_a = socket_a.local_addr().unwrap().port();
+        let port_b = socket_b.local_addr().unwrap().port();
+        let answers_a = Arc::new(AtomicUsize::new(0));
+        let answers_b = Arc::new(AtomicUsize::new(0));
+        let task_a = spawn_udp_system_fixture(socket_a, Arc::clone(&answers_a));
+        let task_b = spawn_udp_system_fixture(socket_b, Arc::clone(&answers_b));
+        let server = |port| {
+            crate::system_dns::SystemDnsServer::new("127.0.0.1".parse().unwrap()).with_port(port)
+        };
+        let (source, backend, clock) = system_test_source(vec![server(port_a)]);
+        let client = DnsClient::system(source).with_timeout(Duration::from_secs(1));
+
+        client.query("first.example", RecordType::A).await.unwrap();
+        assert_eq!(answers_a.load(Ordering::SeqCst), 1);
+
+        backend.servers.lock()[0] = server(port_b);
+        clock.advance(crate::system_dns::SUCCESS_TTL + Duration::from_secs(1));
+        client.query("second.example", RecordType::A).await.unwrap();
+
+        assert_eq!(answers_a.load(Ordering::SeqCst), 1);
+        assert_eq!(answers_b.load(Ordering::SeqCst), 1);
+        task_a.abort();
+        task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn system_truncated_udp_answer_retries_tcp_on_same_endpoint() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = udp.local_addr().unwrap().port();
+        let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let mut truncated = response_for(&request, request.metadata.id);
+            truncated.metadata.truncation = true;
+            udp.send_to(&truncated.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+        let tcp_task = tokio::spawn(async move {
+            let (mut stream, _) = tcp.accept().await.unwrap();
+            let bytes = read_lp(&mut stream).await.unwrap();
+            let request = Message::from_bytes(&bytes).unwrap();
+            let reply = positive_answer(&request);
+            write_lp(&mut stream, &reply.to_bytes().unwrap())
+                .await
+                .unwrap();
+        });
+        let (source, _backend, _clock) =
+            system_test_source(vec![crate::system_dns::SystemDnsServer::new(
+                "127.0.0.1".parse().unwrap(),
+            )
+            .with_port(port)]);
+
+        let response = DnsClient::system(source)
+            .with_timeout(Duration::from_secs(1))
+            .query("large.example", RecordType::A)
+            .await
+            .unwrap();
+        assert!(!response.answers.is_empty());
+        udp_task.await.unwrap();
+        tcp_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn positive_system_answer_beats_fast_split_horizon_negative() {
+        let negative_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let positive_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let negative_port = negative_socket.local_addr().unwrap().port();
+        let positive_port = positive_socket.local_addr().unwrap().port();
+        let negative_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = negative_socket.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let mut reply = response_for(&request, request.metadata.id);
+            reply.metadata.response_code = ResponseCode::NXDomain;
+            negative_socket
+                .send_to(&reply.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+        let positive_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = positive_socket.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let reply = positive_answer(&request);
+            positive_socket
+                .send_to(&reply.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+        let server = |port| {
+            crate::system_dns::SystemDnsServer::new("127.0.0.1".parse().unwrap()).with_port(port)
+        };
+        let (source, _backend, _clock) =
+            system_test_source(vec![server(negative_port), server(positive_port)]);
+
+        let response = DnsClient::system(source)
+            .with_timeout(Duration::from_secs(1))
+            .query("portal.example", RecordType::A)
+            .await
+            .unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert!(!response.answers.is_empty());
+        negative_task.await.unwrap();
+        positive_task.await.unwrap();
     }
 }
 
