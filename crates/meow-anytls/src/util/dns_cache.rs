@@ -84,8 +84,8 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
 
     if let Some(mut addr) = DNS_CACHE.get(host).await {
         DNS_CACHE.advance(host).await;
-        // The hostname is shared across requests. Set only the port so
-        // the resolved address keeps its IPv6 scope ID.
+        // (meow-rs PR #1058) The hostname is shared across requests. Set
+        // only the port so the resolved address keeps its IPv6 scope ID.
         addr.set_port(port);
         trace!("[DNS] Cache hit for {} -> {}", host, addr);
         return Ok(addr);
