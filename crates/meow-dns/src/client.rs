@@ -48,8 +48,26 @@ pub(crate) fn active_query_deadline() -> Option<tokio::time::Instant> {
 /// The timeout future itself still enforces the budget; the task-local only
 /// propagates it across adapter boundaries the timeout cannot name.
 pub(crate) async fn query_deadline_scope<F: Future>(timeout: Duration, fut: F) -> F::Output {
-    let own = tokio::time::Instant::now() + timeout;
-    let deadline = active_query_deadline().map_or(own, |outer| outer.min(own));
+    // tokio::time::timeout treats an overflowing deadline as "no timer".
+    // Not installing a new scope preserves the same meaning here — and keeps
+    // any earlier enclosing deadline visible instead of extending it.
+    let Some(own) = tokio::time::Instant::now().checked_add(timeout) else {
+        return fut.await;
+    };
+    query_deadline_at_scope(
+        active_query_deadline().map_or(own, |outer| outer.min(own)),
+        fut,
+    )
+    .await
+}
+
+/// Run `fut` under an already-computed query deadline. QUIC driver tasks use
+/// this to restore the deadline carried by the query that started a new
+/// connection generation; the long-lived task itself must not inherit it.
+pub(crate) async fn query_deadline_at_scope<F: Future>(
+    deadline: tokio::time::Instant,
+    fut: F,
+) -> F::Output {
     QUERY_DEADLINE.scope(deadline, fut).await
 }
 
@@ -3813,6 +3831,48 @@ mod tests {
         assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
         assert!(resp.answers.is_empty());
         assert_eq!(resp.queries.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nested_query_deadline_scopes_keep_the_earliest_deadline() {
+        let start = tokio::time::Instant::now();
+        query_deadline_scope(Duration::from_secs(10), async {
+            assert_eq!(
+                active_query_deadline(),
+                Some(start + Duration::from_secs(10))
+            );
+            query_deadline_scope(Duration::from_secs(5), async {
+                assert_eq!(
+                    active_query_deadline(),
+                    Some(start + Duration::from_secs(5))
+                );
+                // An overflowing nested timeout installs no new deadline; the
+                // enclosing one remains visible instead of being extended.
+                query_deadline_scope(Duration::MAX, async {
+                    assert_eq!(
+                        active_query_deadline(),
+                        Some(start + Duration::from_secs(5))
+                    );
+                })
+                .await;
+            })
+            .await;
+            query_deadline_scope(Duration::from_secs(20), async {
+                assert_eq!(
+                    active_query_deadline(),
+                    Some(start + Duration::from_secs(10))
+                );
+            })
+            .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn huge_query_timeout_does_not_panic_installing_the_deadline() {
+        let client = DnsClient::rcode(ResponseCode::NoError).with_timeout(Duration::MAX);
+        let response = client.query("example.test", RecordType::A).await.unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
     }
 
     #[test]

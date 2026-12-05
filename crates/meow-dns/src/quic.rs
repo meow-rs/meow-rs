@@ -90,11 +90,22 @@ enum Cmd {
     Query {
         wire: Vec<u8>,
         reply: ReplySender,
+        // Task-locals do not cross the driver task's spawn. Carry the query
+        // deadline with the command so only the connection generation this
+        // query starts restores it for bootstrap resolution.
+        query_deadline: Option<tokio::time::Instant>,
     },
     /// Close the live connection; the next query re-dials.
-    Reset {
-        ack: oneshot::Sender<()>,
-    },
+    Reset { ack: oneshot::Sender<()> },
+}
+
+impl Cmd {
+    fn query_deadline(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Cmd::Query { query_deadline, .. } => *query_deadline,
+            Cmd::Reset { .. } => None,
+        }
+    }
 }
 
 /// The channel a dispatched query answers on.
@@ -333,6 +344,7 @@ impl QuicUpstream {
                 .send(Cmd::Query {
                     wire: wire.to_vec(),
                     reply,
+                    query_deadline: crate::client::active_query_deadline(),
                 })
                 .is_err()
             {
@@ -510,7 +522,7 @@ impl DriverTask {
         backlog: &mut VecDeque<Cmd>,
         pending: &mut HashMap<u64, Pending>,
     ) -> Result<(), ClientError> {
-        let io = self.open_socket().await?;
+        let io = self.open_socket_for_generation(&first).await?;
         let local = io.local_addr();
         let mut config = build_config(&self.mode, &self.extra_roots)?;
         let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
@@ -554,7 +566,7 @@ impl DriverTask {
                         fail_all(std::mem::take(pending), &closed_error());
                         return Ok(());
                     }
-                    Cmd::Query { wire, reply } => {
+                    Cmd::Query { wire, reply, .. } => {
                         if reply.is_closed() {
                             continue;
                         }
@@ -671,6 +683,18 @@ impl DriverTask {
                 }
                 _ = sleep_opt(timeout) => conn.on_timeout(),
             }
+        }
+    }
+
+    /// Open the socket for a new connection generation. Only this bounded
+    /// establishment step runs under the deadline carried by the command
+    /// that started the generation; the long-lived driver task itself never
+    /// inherits a query task-local.
+    async fn open_socket_for_generation(&self, first: &Cmd) -> Result<Io, ClientError> {
+        let open_socket = self.open_socket();
+        match first.query_deadline() {
+            Some(deadline) => crate::client::query_deadline_at_scope(deadline, open_socket).await,
+            None => open_socket.await,
         }
     }
 
@@ -1138,4 +1162,119 @@ fn quic_error(e: quiche::Error) -> ClientError {
 
 fn h3_error(e: h3::Error) -> ClientError {
     ClientError::Io(io::Error::other(format!("DoH3: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_command_carries_its_query_deadline() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let (reply, _rx) = oneshot::channel();
+        let cmd = Cmd::Query {
+            wire: Vec::new(),
+            reply,
+            query_deadline: Some(deadline),
+        };
+        assert_eq!(cmd.query_deadline(), Some(deadline));
+    }
+
+    struct DeadlineCaptureProxy {
+        health: meow_common::ProxyHealth,
+        seen: SyncMutex<Vec<Option<tokio::time::Instant>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for DeadlineCaptureProxy {
+        fn name(&self) -> &str {
+            "deadline-capture"
+        }
+        fn addr(&self) -> &str {
+            "upstream.example"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Socks5
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(
+            &self,
+            _: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            unreachable!("QUIC uses UDP")
+        }
+        async fn dial_udp(
+            &self,
+            _: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            self.seen
+                .lock()
+                .push(crate::client::active_query_deadline());
+            Err(meow_common::MeowError::Proxy("stop after capture".into()))
+        }
+    }
+
+    impl meow_common::Proxy for DeadlineCaptureProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn generation_open_socket_restores_the_command_deadline_in_the_proxy_dial() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+        });
+        let task = DriverTask {
+            mode: QuicMode::Doq,
+            server: "127.0.0.1:853".parse().unwrap(),
+            sni: Arc::from("upstream.example"),
+            extra_roots: Vec::new(),
+            proxy: Some(Arc::clone(&proxy) as DnsProxy),
+            proxy_target: Some((Arc::from("upstream.example"), 853)),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let (reply, _rx) = oneshot::channel();
+        let cmd = Cmd::Query {
+            wire: Vec::new(),
+            reply,
+            query_deadline: Some(deadline),
+        };
+
+        let Err(err) = task.open_socket_for_generation(&cmd).await else {
+            panic!("the capture proxy intentionally fails its UDP dial");
+        };
+        assert!(err.to_string().contains("stop after capture"), "{err}");
+        assert_eq!(*proxy.seen.lock(), vec![Some(deadline)]);
+        assert_eq!(crate::client::active_query_deadline(), None);
+    }
+
+    #[tokio::test]
+    async fn exact_deadline_scope_does_not_outlive_generation_setup() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        crate::client::query_deadline_at_scope(deadline, async {
+            assert_eq!(crate::client::active_query_deadline(), Some(deadline));
+        })
+        .await;
+        assert_eq!(crate::client::active_query_deadline(), None);
+    }
 }

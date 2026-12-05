@@ -580,16 +580,25 @@ impl FamilySet {
 const NEGATIVE_GRACE_PERIOD: Duration = Duration::from_millis(300);
 
 /// Bootstrap is only the first of three operations that must fit in the
-/// caller's query timeout: the bootstrap tiers, the system-resolver fallback,
-/// and the exchange waiting for this dial. Give the tiers at most one third
-/// of the remaining deadline so an unresponsive bootstrap server cannot eat
-/// the outer query's whole budget. With no enclosing query deadline (a direct
-/// scoped lookup), use the default query timeout as the enclosing budget.
+/// caller's query or dial timeout: the bootstrap tiers, the system-resolver
+/// fallback, and the exchange waiting for this dial. Give the tiers at most
+/// one third of the earliest remaining deadline so an unresponsive bootstrap
+/// server cannot eat the enclosing budget. With no enclosing deadline, use
+/// the default query timeout as the budget.
 fn bootstrap_tier_budget() -> Duration {
-    let remaining = active_query_deadline()
-        .and_then(|deadline| deadline.checked_duration_since(tokio::time::Instant::now()))
-        .unwrap_or(DEFAULT_QUERY_TIMEOUT);
-    remaining / 3
+    let now = tokio::time::Instant::now();
+    let deadline = [active_query_deadline(), meow_common::dial::dial_deadline()]
+        .into_iter()
+        .flatten()
+        .min();
+    match deadline {
+        // An installed but expired enclosing deadline must not be mistaken
+        // for no deadline at all: expiry means there is no bootstrap budget.
+        Some(deadline) => deadline
+            .checked_duration_since(now)
+            .map_or(Duration::ZERO, |remaining| remaining / 3),
+        None => DEFAULT_QUERY_TIMEOUT / 3,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5261,6 +5270,134 @@ mod tests {
         assert_eq!(opts.routing_mark, None);
         assert!(opts.interface_name.is_none());
         assert!(!opts.tfo);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_query_wrapper_bounds_automatic_proxy_bootstrap() {
+        use meow_common::HostResolver;
+        use tokio::sync::mpsc;
+
+        struct HostnameProxy {
+            resolver: std::sync::Weak<Resolver>,
+            elapsed: mpsc::Sender<Duration>,
+            health: meow_common::ProxyHealth,
+        }
+        #[async_trait::async_trait]
+        impl meow_common::ProxyAdapter for HostnameProxy {
+            fn name(&self) -> &str {
+                "test-proxy"
+            }
+            fn adapter_type(&self) -> meow_common::AdapterType {
+                meow_common::AdapterType::Socks5
+            }
+            fn addr(&self) -> &str {
+                "localhost"
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(
+                &self,
+                _: &meow_common::Metadata,
+            ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+                let started = tokio::time::Instant::now();
+                let hook = crate::ResolverHostHook::new(self.resolver.upgrade().unwrap());
+                let _ = hook.resolve_all(self.addr()).await;
+                self.elapsed.send(started.elapsed()).await.unwrap();
+                std::future::pending().await
+            }
+            async fn dial_udp(
+                &self,
+                _: &meow_common::Metadata,
+            ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+                unreachable!()
+            }
+            fn health(&self) -> &meow_common::ProxyHealth {
+                &self.health
+            }
+        }
+        impl meow_common::Proxy for HostnameProxy {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        async fn measure(ipv6: bool) -> Duration {
+            let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let blackhole_addr = blackhole.local_addr().unwrap();
+            let (elapsed, mut rx) = mpsc::channel(1);
+            let resolver = Arc::new_cyclic(|resolver| {
+                let proxy = Arc::new(HostnameProxy {
+                    resolver: std::sync::Weak::clone(resolver),
+                    elapsed,
+                    health: meow_common::ProxyHealth::new(),
+                });
+                let mut dns = Resolver::new(
+                    vec![],
+                    vec![],
+                    DnsMode::Normal,
+                    DomainTrie::new(),
+                    true,
+                    ipv6,
+                );
+                dns.main = vec![
+                    Arc::new(
+                        DnsClient::tcp(blackhole_addr)
+                            .with_timeout(Duration::from_millis(900))
+                            .with_proxy(proxy),
+                    ),
+                    Arc::new(
+                        DnsClient::udp(blackhole_addr).with_timeout(Duration::from_millis(900)),
+                    ),
+                ];
+                dns
+            });
+
+            tokio::select! {
+                elapsed = rx.recv() => elapsed.unwrap(),
+                outer = resolver.resolve_ips("localhost") => panic!("outer lookup finished before bootstrap reported: {outer:?}"),
+            }
+        }
+
+        // The A-only path installs the deadline through `query_name`; the
+        // dual-family path installs it through `lookup_ip_with_ipv6`.
+        assert_eq!(measure(false).await, Duration::from_millis(300));
+        assert_eq!(measure(true).await, Duration::from_millis(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_budget_uses_the_earlier_dial_deadline() {
+        meow_common::dial::with_dial_timeout("dial", async {
+            tokio::time::advance(Duration::from_secs(4)).await;
+            crate::client::query_deadline_scope(Duration::from_secs(5), async {
+                assert_eq!(bootstrap_tier_budget(), Duration::from_secs(1) / 3);
+            })
+            .await;
+            Ok::<(), meow_common::MeowError>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_query_deadline_leaves_no_bootstrap_budget() {
+        crate::client::query_deadline_scope(Duration::from_secs(1), async {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert_eq!(bootstrap_tier_budget(), Duration::ZERO);
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
