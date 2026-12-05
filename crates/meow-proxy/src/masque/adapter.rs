@@ -495,15 +495,19 @@ thread_local! {
 #[cfg(test)]
 type SessionInstallTestHook = Box<dyn FnOnce(&ExitVerdict) + Send>;
 
+// Hooks are keyed per session name and coexist: the harness runs tests
+// in parallel, and a single-slot static would silently drop one test's
+// interposition whenever another installs its own.
 #[cfg(test)]
-static SESSION_INSTALL_TEST_HOOK: Mutex<Option<(String, SessionInstallTestHook)>> =
-    Mutex::new(None);
+static SESSION_INSTALL_TEST_HOOK: Mutex<Vec<(String, SessionInstallTestHook)>> =
+    Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub(crate) fn set_session_install_test_hook(session_name: &str, hook: SessionInstallTestHook) {
-    *SESSION_INSTALL_TEST_HOOK
+    SESSION_INSTALL_TEST_HOOK
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((session_name.to_owned(), hook));
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((session_name.to_owned(), hook));
 }
 
 #[cfg(test)]
@@ -512,13 +516,57 @@ fn run_session_install_test_hook(session_name: &str, verdict: &ExitVerdict) {
         let mut guard = SESSION_INSTALL_TEST_HOOK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match guard.as_ref() {
-            Some((wanted, _)) if wanted == session_name => guard.take().map(|(_, hook)| hook),
-            _ => None,
-        }
+        guard
+            .iter()
+            .position(|(wanted, _)| wanted == session_name)
+            .map(|index| guard.remove(index).1)
     };
     if let Some(hook) = hook {
         hook(verdict);
+    }
+}
+
+/// Authoritative verdict of a round-failure publication, decided inside
+/// the state lock: either this owner's round was still the live one and
+/// now carries the typed outcome, or a reset (or cancellation) had
+/// already retired it — in which case the owner must observe the same
+/// cancellation its waiters received, never the stale typed error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoundPublication {
+    Published,
+    Superseded,
+}
+
+#[cfg(test)]
+type RoundPublishTestHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static ROUND_PUBLISH_TEST_HOOK: Mutex<Vec<(String, RoundPublishTestHook)>> = Mutex::new(Vec::new());
+
+/// Interpose exactly at the round-failure publication point — before the
+/// state lock is taken — so a test can land a reset inside the window the
+/// owner cannot distinguish from a concurrent one.
+#[cfg(test)]
+pub(crate) fn set_round_publish_test_hook(session_name: &str, hook: RoundPublishTestHook) {
+    ROUND_PUBLISH_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((session_name.to_owned(), hook));
+}
+
+#[cfg(test)]
+fn run_round_publish_test_hook(session_name: &str) {
+    let hook = {
+        let mut guard = ROUND_PUBLISH_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .position(|(wanted, _)| wanted == session_name)
+            .map(|index| guard.remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -938,7 +986,17 @@ impl MasqueAdapter {
     /// cache gate itself is the single-flight sharing mechanism: every
     /// waiter that queued behind the round re-reads this same typed
     /// result instead of observing a per-candidate partial failure.
-    fn cache_round_failure(&self, gen: u64, kind: FailureKind, network_class: bool) {
+    /// Generation and round identity are validated inside the same lock
+    /// as the write, so a reset that already retired this round yields
+    /// `Superseded` and the owner must surface the cancellation its
+    /// waiters received rather than the stale typed error.
+    fn cache_round_failure(
+        &self,
+        gen: u64,
+        round: &Arc<DialRound>,
+        kind: FailureKind,
+        network_class: bool,
+    ) -> RoundPublication {
         let mut guard = self
             .state
             .lock()
@@ -946,8 +1004,13 @@ impl MasqueAdapter {
         // The watch can only advance inside this same lock, so the
         // validation and the write are one indivisible generation
         // transition — a reset can never slip in between.
-        if *self.session_gen.borrow() != gen {
-            return;
+        if *self.session_gen.borrow() != gen
+            || !guard
+                .round
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, round))
+        {
+            return RoundPublication::Superseded;
         }
         guard.failure = Some(CachedFailure {
             gen,
@@ -957,23 +1020,46 @@ impl MasqueAdapter {
         if let Some(round) = guard.round.take() {
             round.publish(RoundOutcome::Failed(kind));
         }
+        RoundPublication::Published
     }
 
     /// Resolve the round without creating a failure-cache entry. This is
     /// the proven-then-lost session case: current waiters still share one
     /// typed error, while the next dial may start a fresh round as soon as
     /// the retired writer has gone quiet.
-    fn publish_uncached_round_failure(&self, gen: u64, kind: FailureKind) {
+    fn publish_uncached_round_failure(
+        &self,
+        gen: u64,
+        round: &Arc<DialRound>,
+        kind: FailureKind,
+    ) -> RoundPublication {
+        #[cfg(test)]
+        run_round_publish_test_hook(&self.config.name);
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *self.session_gen.borrow() != gen {
-            return;
+        if *self.session_gen.borrow() != gen
+            || !guard
+                .round
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, round))
+        {
+            return RoundPublication::Superseded;
         }
         if let Some(round) = guard.round.take() {
             round.publish(RoundOutcome::Failed(kind));
         }
+        RoundPublication::Published
+    }
+
+    /// The cancellation every waiter of a retired round observes; a
+    /// superseded owner must surface the identical result.
+    fn cancelled_round_error(&self) -> MeowError {
+        MeowError::Proxy(format!(
+            "masque {}: session establishment was cancelled",
+            self.config.name
+        ))
     }
 
     /// Move one still-unstopped verdict into the shared write-silence
@@ -1591,7 +1677,11 @@ impl MasqueAdapter {
         let prepared = match prep {
             Prep::Prepared(p) => p,
             Prep::Failed(kind) => {
-                self.cache_round_failure(gen, kind.clone(), true);
+                if self.cache_round_failure(gen, &round, kind.clone(), true)
+                    == RoundPublication::Superseded
+                {
+                    return Err(self.cancelled_round_error());
+                }
                 return Err(kind.rebuild());
             }
         };
@@ -1626,7 +1716,11 @@ impl MasqueAdapter {
                 PrepStep::Reset => return Err(reset_error()),
                 PrepStep::TimedOut => {
                     let kind = timeout_kind("waiting for the previous candidate to stop");
-                    self.cache_round_failure(gen, kind.clone(), true);
+                    if self.cache_round_failure(gen, &round, kind.clone(), true)
+                        == RoundPublication::Superseded
+                    {
+                        return Err(self.cancelled_round_error());
+                    }
                     return Err(kind.rebuild());
                 }
             }
@@ -1823,7 +1917,11 @@ impl MasqueAdapter {
                             },
                             |error| FailureKind::capture_io(&error),
                         );
-                        self.publish_uncached_round_failure(gen, kind.clone());
+                        if self.publish_uncached_round_failure(gen, &round, kind.clone())
+                            == RoundPublication::Superseded
+                        {
+                            return Err(self.cancelled_round_error());
+                        }
                         return Err(kind.rebuild());
                     }
                     let typed = self.typed_verdict_failure(class, &verdict);
@@ -1843,7 +1941,11 @@ impl MasqueAdapter {
                             break;
                         }
                         Some((kind, false, _)) => {
-                            self.cache_round_failure(gen, kind.clone(), false);
+                            if self.cache_round_failure(gen, &round, kind.clone(), false)
+                                == RoundPublication::Superseded
+                            {
+                                return Err(self.cancelled_round_error());
+                            }
                             return Err(kind.rebuild());
                         }
                         None if *gen_rx.borrow() != gen => {
@@ -1877,7 +1979,10 @@ impl MasqueAdapter {
                 self.config.name
             ))
         });
-        self.cache_round_failure(gen, kind.clone(), true);
+        if self.cache_round_failure(gen, &round, kind.clone(), true) == RoundPublication::Superseded
+        {
+            return Err(self.cancelled_round_error());
+        }
         Err(kind.rebuild())
     }
 

@@ -2033,6 +2033,86 @@ async fn pre_install_write_pump_death_preserves_errno_for_both_dialers() {
     fixture.server.abort();
 }
 
+/// A reset winning the uncached round-failure publication must give the
+/// owner the same cancellation its waiters already received: the round
+/// the owner is about to resolve no longer exists, so handing it the
+/// stale typed loss would split one round into two contradictory results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reset_winning_uncached_publish_gives_owner_the_waiter_cancellation() {
+    let fixture = start_fixture().await;
+    let adapter = Arc::new(MasqueAdapter::new(fixture_config(
+        &fixture,
+        "reset-wins-uncached-publish",
+    )));
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+
+    // The installation window itself manufactures the proven-then-lost
+    // terminal evidence and then parks the owner, so the second dial is
+    // guaranteed to join the still-unresolved round; releasing the window
+    // lets the owner reach the uncached publication, where the publish
+    // hook lands the reset inside the window the owner cannot distinguish
+    // from a concurrent one.
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    super::adapter::set_session_install_test_hook(
+        "reset-wins-uncached-publish",
+        Box::new(move |verdict| {
+            verdict.publish_terminal_evidence(ExitClass::Incompatible, None, None);
+            let _ = entered_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("test releases the installation window");
+        }),
+    );
+    let hook_adapter = Arc::clone(&adapter);
+    super::adapter::set_round_publish_test_hook(
+        "reset-wins-uncached-publish",
+        Box::new(move || {
+            hook_adapter.reset_sessions();
+        }),
+    );
+
+    let first_adapter = Arc::clone(&adapter);
+    let mut first = tokio::spawn(async move {
+        first_adapter
+            .dial_tcp(&tcp_metadata(target))
+            .await
+            .map(|_| ())
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("first dial reaches the installation window");
+    let second_adapter = Arc::clone(&adapter);
+    let mut second = tokio::spawn(async move {
+        second_adapter
+            .dial_tcp(&tcp_metadata(target))
+            .await
+            .map(|_| ())
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = release_tx.send(());
+
+    let first_error = (&mut first)
+        .await
+        .expect("first dial task")
+        .expect_err("a superseded owner must fail");
+    let second_error = (&mut second)
+        .await
+        .expect("second dial task")
+        .expect_err("the joined dial must observe the round cancellation");
+    assert_eq!(
+        first_error.to_string(),
+        second_error.to_string(),
+        "owner and waiter of a reset-retired round must share one result: \
+         owner got {first_error:?}, waiter got {second_error:?}"
+    );
+    assert!(
+        first_error.to_string().contains("cancelled"),
+        "the shared result must be the cancellation, got {first_error:?}"
+    );
+    fixture.server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adapter_family_precheck_never_spawns() {
     let fixture = start_fixture().await;
