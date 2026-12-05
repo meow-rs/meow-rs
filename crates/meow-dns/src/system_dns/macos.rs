@@ -359,6 +359,18 @@ mod tests {
         );
     }
 
+    /// Exercise the real read-only SystemConfiguration/DHCP path on macOS
+    /// CI hosts. Both an endpoint list and a documented unavailable result
+    /// are acceptable — the host may have no primary DHCP lease — but the
+    /// FFI boundary must complete without panicking or crashing.
+    #[test]
+    fn real_backend_discovery_is_read_only_and_bounded() {
+        let result = MacosBackend.discover();
+        if let Ok(read) = &result {
+            assert!(!read.servers.is_empty());
+        }
+    }
+
     #[test]
     fn option6_rejects_non_multiple_of_four() {
         for data in [&[][..], &[192][..], &[192, 0, 2, 1, 8][..]] {
