@@ -861,6 +861,21 @@ impl TunListener {
             None
         };
 
+        // Publish the addresses this device owns before the DNS override or
+        // any hijack exposure. The registration lives in this task for the
+        // TUN generation; explicit System discovery uses it to avoid dialing
+        // the device or fake-IP gateway as if they were upstream resolvers.
+        let mut tun_owned = std::collections::BTreeSet::new();
+        tun_owned.insert(std::net::IpAddr::V4(used_addr));
+        if let Some(v6) = used_addr6 {
+            tun_owned.insert(std::net::IpAddr::V6(v6));
+        }
+        if let Some(gateway) = fake_ip_gateway {
+            tun_owned.insert(std::net::IpAddr::V4(gateway));
+        }
+        let _tun_system_dns_registration =
+            meow_common::register_system_dns_exclusions(Vec::new(), tun_owned, Vec::new());
+
         // When dns-hijack is on and we're in fake-IP mode, point the OS
         // resolver at the loopback DNS server.  The backup + set calls into
         // PowerShell (Get-DnsClientServerAddress / Set-DnsClientServerAddress)

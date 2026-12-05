@@ -32,6 +32,9 @@ listener-tun = [
     "dep:netlink-packet-core",
     "dep:netlink-packet-route",
     "dep:netlink-sys",
+    "dep:core-foundation",
+    "dep:core-foundation-sys",
+    "dep:system-configuration-sys",
 ]
 # Shadowsocks encrypted-server inbound. AEAD-v1 TCP uses meow-proxy's fast
 # server codec; other TCP ciphers and the UDP relay reuse the `shadowsocks`
@@ -183,6 +186,11 @@ tempfile = { workspace = true }
 
 # listener-tun: the Wintun adapter's addresses are assigned through IP
 # Helper (`tun/windows_device.rs`) so they come up Preferred, not tentative.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", optional = true }
+core-foundation-sys = { version = "0.8", optional = true }
+system-configuration-sys = { version = "0.6", optional = true }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.60", optional = true, features = [
     "Win32_Foundation",
