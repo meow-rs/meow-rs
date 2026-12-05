@@ -158,6 +158,10 @@ struct EstablishmentState {
     ready: bool,
     ready_at: Option<StdInstant>,
     terminal: Option<TerminalEvidence>,
+    /// The concrete I/O failure that caused this terminal exit, when I/O
+    /// was the cause. Historical recoverable pressure lives outside this
+    /// causal slot and can never be promoted into it.
+    causal_io_error: Option<TimedIoError>,
     /// Timeout is a terminal fact once owner adjudication or an expiry-side
     /// publication seals it; later protocol detail may be logged but cannot
     /// replace that already-committed establishment result.
@@ -481,6 +485,51 @@ impl ExitVerdict {
         if guard.is_none() {
             *guard = Some(TimedIoError { error, at });
         }
+    }
+
+    /// Record the concrete I/O failure that is causing the session exit.
+    /// This is deliberately separate from every historical evidence slot:
+    /// teardown-only or recoverable feedback may describe the path, but only
+    /// an error recorded at the terminal cause edge may be rebuilt as the
+    /// result of a proven-then-lost session.
+    pub(crate) fn record_causal_io_error(&self, error: &std::io::Error) {
+        let at = StdInstant::now();
+        let inserted = {
+            let mut state = self
+                .establishment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.terminal.is_none() && state.causal_io_error.is_none() {
+                state.causal_io_error = Some(TimedIoError {
+                    error: meow_common::rebuild_io_error_preserving_type(error),
+                    at,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if inserted {
+            self.stamp_terminal_evidence_at(at);
+        }
+    }
+
+    /// Rebuild I/O detail only when that detail is the committed cause of
+    /// the same terminal Network exit. A bare Network fallback, protocol
+    /// loss, expiry and historical terminal/recoverable slots all return
+    /// `None` here by design.
+    pub(crate) fn causal_io_error_for_terminal(&self) -> Option<std::io::Error> {
+        let state = self
+            .establishment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let terminal = state.terminal?;
+        if terminal.class != ExitClass::Network || terminal.http_status.is_some() {
+            return None;
+        }
+        let cause = state.causal_io_error.as_ref()?;
+        (cause.at <= terminal.at)
+            .then(|| meow_common::rebuild_io_error_preserving_type(&cause.error))
     }
 
     pub(crate) fn record_terminal_io_error(&self, error: &std::io::Error) {
@@ -3199,6 +3248,7 @@ impl MasqueDriver {
                                 }
                             })
                         });
+                        self.verdict.record_causal_io_error(&error);
                         self.verdict.record_io_error(error);
                         exit = ExitClass::Network;
                         break 'outer;
@@ -3249,6 +3299,7 @@ impl MasqueDriver {
                         }
                         Err(e) => {
                             warn!("masque {}: endpoint dead ({e}), stopping driver", self.wire.name);
+                            self.verdict.record_causal_io_error(&e);
                             self.verdict.record_io_error(e);
                             exit = ExitClass::Network;
                             break 'outer;
@@ -4170,3 +4221,35 @@ mod settings_gate_tests {
 }
 
 
+#[cfg(test)]
+mod causal_io_regression_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn causal_terminal_io_preserves_errno_and_rejects_historical_detail() {
+        let verdict = ExitVerdict::default();
+        verdict.mark_ready(true, false);
+        let cause = std::io::Error::from_raw_os_error(libc::ECONNRESET);
+        verdict.record_causal_io_error(&cause);
+        verdict.mark(ExitClass::Network);
+        assert_eq!(
+            verdict
+                .causal_io_error_for_terminal()
+                .and_then(|error| error.raw_os_error()),
+            Some(libc::ECONNRESET)
+        );
+
+        let historical = ExitVerdict::default();
+        historical.mark_ready(true, false);
+        historical.record_terminal_io_error(&cause);
+        historical.mark(ExitClass::Network);
+        assert!(historical.causal_io_error_for_terminal().is_none());
+
+        let protocol = ExitVerdict::default();
+        protocol.mark_ready(true, false);
+        protocol.record_causal_io_error(&cause);
+        protocol.publish_terminal_evidence(ExitClass::Incompatible, None, None);
+        assert!(protocol.causal_io_error_for_terminal().is_none());
+    }
+}

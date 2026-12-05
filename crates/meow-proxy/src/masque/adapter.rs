@@ -1814,7 +1814,7 @@ impl MasqueAdapter {
                         // refuses this configuration. Resolve the round but
                         // leave no cache entry; successor rounds still wait
                         // on the retired writer barrier collected above.
-                        let kind = verdict.io_error_detail().map_or_else(
+                        let kind = verdict.causal_io_error_for_terminal().map_or_else(
                             || {
                                 FailureKind::Proxy(format!(
                                     "masque {}: session lost after Ready before publication",

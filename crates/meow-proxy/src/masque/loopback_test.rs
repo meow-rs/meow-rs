@@ -1682,6 +1682,14 @@ async fn pre_install_ready_loss_does_not_cache_and_shares_round_error() {
             release_rx
                 .recv_timeout(Duration::from_secs(3))
                 .expect("test releases the installation window");
+            #[cfg(unix)]
+            let stale_pressure = std::io::Error::from_raw_os_error(libc::ENOBUFS);
+            #[cfg(not(unix))]
+            let stale_pressure = meow_common::local_resource_limit("stale send pressure");
+            verdict.record_recoverable_io_error_at(
+                stale_pressure,
+                StdInstant::now() - Duration::from_millis(500),
+            );
             verdict.publish_terminal_evidence(ExitClass::Incompatible, None, None);
         }),
     );
@@ -1718,6 +1726,14 @@ async fn pre_install_ready_loss_does_not_cache_and_shares_round_error() {
         first_error.to_string(),
         second_error.to_string(),
         "owner and joined dial must observe one shared session-loss result"
+    );
+    assert!(
+        matches!(first_error, meow_common::MeowError::Proxy(_)),
+        "protocol loss must rebuild as the session-loss proxy error, got {first_error:?}"
+    );
+    assert!(
+        !first_error.is_local_resource_error(),
+        "stale recoverable send pressure must not exempt protocol loss from health blame: {first_error:?}"
     );
 
     let attempts_before_retry = fixture.capture.lock().unwrap().source_ports.len();
