@@ -33,6 +33,6 @@ pub use respect_rules::{
 };
 pub use server::{
     new_dns_outbound_cell, new_resolver_slot, new_resolver_slot_state, BoundDnsServer,
-    DnsOutboundCell, DnsServer, LocalAnswer, ResolverGen, ResolverSlot,
+    DnsOutboundCell, DnsServer, LocalAnswer, RegisteredUdpSocket, ResolverGen, ResolverSlot,
 };
 pub use upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};

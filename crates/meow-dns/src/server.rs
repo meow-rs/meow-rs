@@ -237,9 +237,11 @@ impl DnsServer {
                     );
                     info!("DNS server listening on {bound}");
                     return Ok(BoundDnsServer {
-                        system_dns_registration,
                         resolver: Arc::clone(&self.resolver),
-                        socket,
+                        socket: Arc::new(RegisteredUdpSocket::new(
+                            Arc::into_inner(socket).expect("freshly bound socket is unique"),
+                            system_dns_registration,
+                        )),
                         tcp: Some(tcp),
                         dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     });
@@ -1249,12 +1251,38 @@ impl DnsServer {
     }
 }
 
+/// UDP socket plus the System-DNS listener registration that must live
+/// exactly as long as the socket's last strong reference. Reply tasks upgrade
+/// the same `Arc` the serve loop owns, so neither retirement nor a completed
+/// serve future can deregister the endpoint while a reply path can still
+/// keep the port bound.
+pub struct RegisteredUdpSocket {
+    socket: UdpSocket,
+    _system_dns_registration: meow_common::SystemDnsRegistration,
+}
+
+impl RegisteredUdpSocket {
+    fn new(socket: UdpSocket, registration: meow_common::SystemDnsRegistration) -> Self {
+        Self {
+            socket,
+            _system_dns_registration: registration,
+        }
+    }
+}
+
+impl std::ops::Deref for RegisteredUdpSocket {
+    type Target = UdpSocket;
+
+    fn deref(&self) -> &Self::Target {
+        &self.socket
+    }
+}
+
 /// A [`DnsServer`] whose listen socket is already bound. Produced by
 /// [`DnsServer::bind`]; consumed by [`Self::run`].
 pub struct BoundDnsServer {
-    system_dns_registration: meow_common::SystemDnsRegistration,
     resolver: ResolverSlot,
-    socket: Arc<UdpSocket>,
+    socket: Arc<RegisteredUdpSocket>,
     tcp: Option<TcpListener>,
     /// Queries dropped because `MAX_IN_FLIGHT` upstream-bound tasks were
     /// already running. Exposed for stats/observability (issue #515).
@@ -1277,14 +1305,11 @@ impl BoundDnsServer {
             .local_addr()
             .map(|addr| vec![system_dns_listener(&socket, addr)])
             .unwrap_or_default();
+        let registration =
+            meow_common::register_system_dns_exclusions(Vec::new(), Default::default(), listeners);
         Self {
-            system_dns_registration: meow_common::register_system_dns_exclusions(
-                Vec::new(),
-                Default::default(),
-                listeners,
-            ),
             resolver: new_resolver_slot(resolver),
-            socket: Arc::new(socket),
+            socket: Arc::new(RegisteredUdpSocket::new(socket, registration)),
             tcp: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
@@ -1297,14 +1322,11 @@ impl BoundDnsServer {
             .local_addr()
             .map(|addr| vec![system_dns_listener(&socket, addr)])
             .unwrap_or_default();
+        let registration =
+            meow_common::register_system_dns_exclusions(Vec::new(), Default::default(), listeners);
         Self {
-            system_dns_registration: meow_common::register_system_dns_exclusions(
-                Vec::new(),
-                Default::default(),
-                listeners,
-            ),
             resolver,
-            socket: Arc::new(socket),
+            socket: Arc::new(RegisteredUdpSocket::new(socket, registration)),
             tcp: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
@@ -1340,7 +1362,7 @@ impl BoundDnsServer {
     /// the port was released. An in-flight reply can hold an upgraded ref
     /// briefly past the serve task's death — a same-address rebind must
     /// wait this probe out, not just the task's join.
-    pub fn socket_weak(&self) -> Weak<UdpSocket> {
+    pub fn socket_weak(&self) -> Weak<RegisteredUdpSocket> {
         Arc::downgrade(&self.socket)
     }
 
@@ -1381,13 +1403,11 @@ impl BoundDnsServer {
         in_flight: Arc<tokio::sync::Semaphore>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let BoundDnsServer {
-            system_dns_registration,
             resolver,
             socket,
             dropped,
             tcp: _,
         } = self;
-        let _system_dns_registration = system_dns_registration;
 
         let mut buf = vec![0u8; 4096];
         // A persistent recv failure must not spin the loop or flood the log;
@@ -1466,7 +1486,7 @@ impl BoundDnsServer {
 
             let data = buf[..len].to_vec();
             let resolver_slot = Arc::clone(&resolver);
-            let sock: Weak<UdpSocket> = Arc::downgrade(&socket);
+            let sock: Weak<RegisteredUdpSocket> = Arc::downgrade(&socket);
             tokio::spawn(async move {
                 let charge = Arc::new(permit);
                 // Snapshot the current resolver generation per query —
@@ -4545,6 +4565,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn system_listener_registration_lives_until_last_socket_ref() {
+        let server = DnsServer::new(Arc::new(empty_resolver()), "127.0.0.1:0".parse().unwrap());
+        let bound = server.bind().await.unwrap();
+        let addr = bound.local_addr().unwrap();
+        let weak = bound.socket_weak();
+        let serve = tokio::spawn(bound.run());
+        tokio::task::yield_now().await;
+        let held = weak.upgrade().expect("serve loop owns the socket");
+        serve.abort();
+        let _ = serve.await;
+        tokio::task::yield_now().await;
+
+        let snapshot = meow_common::system_dns_state_snapshot();
+        assert!(
+            snapshot
+                .listeners
+                .iter()
+                .any(|listener| listener.addr == addr),
+            "a live upgraded socket reference means the listener endpoint still exists"
+        );
+        drop(held);
+        tokio::task::yield_now().await;
+        let snapshot = meow_common::system_dns_state_snapshot();
+        assert!(
+            !snapshot
+                .listeners
+                .iter()
+                .any(|listener| listener.addr == addr),
+            "registration must leave once the last socket reference is gone"
+        );
+    }
+
     /// The spawned-task path end-to-end (issue #515): an upstream-bound
     /// query must be answered through the `Weak<UdpSocket>` upgrade +
     /// `send_to`, not just counted.
@@ -5267,6 +5320,223 @@ mod tests {
         edns_query.set_edns(edns);
         let fitted = fit_udp_response(&edns_query, &response);
         assert_eq!(fitted, response);
+    }
+
+    struct MutableSystemBackend {
+        servers: parking_lot::Mutex<Vec<crate::system_dns::SystemDnsServer>>,
+    }
+
+    impl crate::system_dns::SystemDnsBackend for MutableSystemBackend {
+        fn discover(
+            &self,
+        ) -> Result<crate::system_dns::SystemDnsRead, crate::system_dns::SystemDnsError> {
+            Ok(crate::system_dns::SystemDnsRead {
+                servers: self.servers.lock().clone(),
+                lease_valid_for: None,
+            })
+        }
+    }
+
+    struct MutableClock {
+        now: parking_lot::Mutex<std::time::Instant>,
+    }
+
+    impl crate::system_dns::MonoClock for MutableClock {
+        fn now(&self) -> std::time::Instant {
+            *self.now.lock()
+        }
+    }
+
+    fn query_message(id: u16, name: &str, record_type: RecordType) -> Message {
+        let mut query = Message::new(id, MessageType::Query, OpCode::Query);
+        query.metadata.recursion_desired = true;
+        query.add_query(hickory_proto::op::Query::query(
+            Name::from_ascii(name).unwrap(),
+            record_type,
+        ));
+        query
+    }
+
+    fn wire_query(id: u16, name: &str, record_type: RecordType) -> Vec<u8> {
+        query_message(id, name, record_type).to_bytes().unwrap()
+    }
+
+    fn positive_wire_answer(request: &Message) -> Message {
+        let mut response = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+        response.metadata.recursion_desired = true;
+        response.metadata.recursion_available = true;
+        response.add_queries(request.queries.iter().cloned());
+        response.add_answer(Record::from_rdata(
+            request.queries[0].name.clone(),
+            60,
+            RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(192, 0, 2, 77))),
+        ));
+        response
+    }
+
+    async fn server_udp_exchange(
+        client: &UdpSocket,
+        server_addr: SocketAddr,
+        id: u16,
+        name: &str,
+    ) -> Message {
+        client
+            .send_to(&wire_query(id, name, RecordType::A), server_addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 512];
+        let (len, from) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("DNS server must answer")
+        .unwrap();
+        assert_eq!(from, server_addr);
+        Message::from_bytes(&buf[..len]).unwrap()
+    }
+
+    /// The #1071 chain through the real UDP serve loop: fake-IP synthesis
+    /// stays ahead of upstream for an unfiltered name, the filtered captive
+    /// name is owned by an exclusive System policy, an empty source produces
+    /// SERVFAIL, and a recovered source exchanges wire DNS with the fixture
+    /// while the ordinary main pool stays untouched.
+    #[tokio::test]
+    async fn run_udp_fakeip_filter_exclusive_system_policy_wire_chain() {
+        use crate::fakeip::{MemoryStore, Pool, Skipper, SkipperMode};
+        use crate::resolver::{NameserverPolicy, PolicyEntry};
+        use crate::upstream::HostOrIp;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let main_hits = Arc::new(AtomicUsize::new(0));
+        let system_hits = Arc::new(AtomicUsize::new(0));
+
+        let main_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let main_addr = main_socket.local_addr().unwrap();
+        {
+            let main_hits = Arc::clone(&main_hits);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok((len, peer)) = main_socket.recv_from(&mut buf).await {
+                    main_hits.fetch_add(1, Ordering::SeqCst);
+                    let Ok(request) = Message::from_bytes(&buf[..len]) else {
+                        continue;
+                    };
+                    let reply = positive_wire_answer(&request);
+                    let _ = main_socket.send_to(&reply.to_bytes().unwrap(), peer).await;
+                }
+            });
+        }
+
+        let fixture_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fixture_addr = fixture_socket.local_addr().unwrap();
+        {
+            let system_hits = Arc::clone(&system_hits);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok((len, peer)) = fixture_socket.recv_from(&mut buf).await {
+                    let Ok(request) = Message::from_bytes(&buf[..len]) else {
+                        continue;
+                    };
+                    assert_eq!(request.queries[0].name.to_string(), "captive.apple.com.");
+                    system_hits.fetch_add(1, Ordering::SeqCst);
+                    let reply = positive_wire_answer(&request);
+                    let _ = fixture_socket
+                        .send_to(&reply.to_bytes().unwrap(), peer)
+                        .await;
+                }
+            });
+        }
+
+        let backend = Arc::new(MutableSystemBackend {
+            servers: parking_lot::Mutex::new(Vec::new()),
+        });
+        let clock = Arc::new(MutableClock {
+            now: parking_lot::Mutex::new(std::time::Instant::now()),
+        });
+        let backend_trait: Arc<dyn crate::system_dns::SystemDnsBackend> = backend.clone();
+        let clock_trait: Arc<dyn crate::system_dns::MonoClock> = clock.clone();
+        let source = crate::system_dns::SystemDns::for_test(backend_trait, clock_trait);
+        let system_client =
+            crate::DnsClient::system(source).with_timeout(std::time::Duration::from_millis(700));
+
+        let mut policy = NameserverPolicy::new().with_exclusive(true);
+        policy.insert_exact(
+            "captive.apple.com".to_string(),
+            PolicyEntry {
+                nameservers: vec![Arc::new(system_client)],
+            },
+        );
+        let main_url = crate::upstream::NameServerUrl::Udp {
+            addr: HostOrIp::Ip(main_addr.ip()),
+            port: main_addr.port(),
+        };
+        let mut resolver = Resolver::new_with_bootstrap(
+            vec![main_url],
+            vec![],
+            vec![],
+            DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+            Some(policy),
+            None,
+        )
+        .await
+        .unwrap();
+        resolver.set_fakeip_v4(Arc::new(
+            Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(MemoryStore::new(128)),
+            )
+            .unwrap(),
+        ));
+        resolver.set_fakeip_skipper(Skipper::new(
+            &["captive.apple.com".to_string()],
+            SkipperMode::BlackList,
+        ));
+
+        let server = DnsServer::new(Arc::new(resolver), "127.0.0.1:0".parse().unwrap());
+        let bound = server.bind().await.unwrap();
+        let server_addr = bound.local_addr().unwrap();
+        let serve = tokio::spawn(bound.run());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // No filter hit: the fake-IP local answer wins before any upstream.
+        let fake = server_udp_exchange(&client, server_addr, 0x6101, "other.example").await;
+        assert_eq!(fake.metadata.response_code, ResponseCode::NoError);
+        assert!(fake.answers.iter().any(|record| matches!(
+            record.data,
+            RData::A(ip) if ip.0.octets()[0] == 198 && ip.0.octets()[1] == 18
+        )));
+        assert_eq!(system_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(main_hits.load(Ordering::SeqCst), 0);
+
+        // Filtered, but the System source is empty: exclusive ownership means
+        // SERVFAIL rather than a fake answer or a main-pool escape.
+        let empty = server_udp_exchange(&client, server_addr, 0x6102, "captive.apple.com").await;
+        assert_eq!(empty.metadata.id, 0x6102);
+        assert_eq!(empty.metadata.response_code, ResponseCode::ServFail);
+        assert_eq!(system_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(main_hits.load(Ordering::SeqCst), 0);
+
+        backend.servers.lock().push(
+            crate::system_dns::SystemDnsServer::new(fixture_addr.ip())
+                .with_port(fixture_addr.port()),
+        );
+        *clock.now.lock() +=
+            crate::system_dns::FAILURE_BACKOFF + std::time::Duration::from_millis(100);
+
+        let recovered =
+            server_udp_exchange(&client, server_addr, 0x6103, "captive.apple.com").await;
+        assert_eq!(recovered.metadata.id, 0x6103);
+        assert_eq!(recovered.metadata.response_code, ResponseCode::NoError);
+        assert!(recovered.answers.iter().any(|record| matches!(
+            record.data,
+            RData::A(ip) if ip.0 == Ipv4Addr::new(192, 0, 2, 77)
+        )));
+        assert_eq!(system_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(main_hits.load(Ordering::SeqCst), 0);
+        serve.abort();
     }
 }
 

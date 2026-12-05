@@ -168,7 +168,7 @@ pub struct DnsServerHandle {
     /// proof of port release, covering an in-flight reply that holds a
     /// strong ref briefly past the task's join. `None` for handles whose
     /// socket never passed through [`meow_dns::BoundDnsServer`].
-    pub socket: Option<std::sync::Weak<tokio::net::UdpSocket>>,
+    pub socket: Option<std::sync::Weak<meow_dns::RegisteredUdpSocket>>,
 }
 
 /// A listener [`install_dns_publish`] retired: its task was aborted but
@@ -178,7 +178,7 @@ pub struct DnsServerHandle {
 /// can never bind over a still-held port (Codex review).
 struct RetiredDnsListener {
     task: tokio::task::JoinHandle<()>,
-    socket: Option<std::sync::Weak<tokio::net::UdpSocket>>,
+    socket: Option<std::sync::Weak<meow_dns::RegisteredUdpSocket>>,
 }
 
 /// Retired listeners awaiting teardown proof — process-global like the
