@@ -59,6 +59,17 @@ Then:
 `auto-route: fake-ip` narrows the capture to the fake-ip range,
 `dns-hijack: []` turns the in-process DNS off — see *Route scopes*.
 
+On macOS and Linux the DNS upstream entry `system` can be combined with
+`fake-ip-filter` and `nameserver-policy` to escape a captive portal's DNS
+interception without sending every query to the operating-network resolver:
+list the probe/portal names in `fake-ip-filter`, map them to `system` in
+`nameserver-policy`, and route their resulting HTTP traffic DIRECT. The
+entry is direct-only and dynamically follows the primary network service /
+resolv.conf baseline while filtering meow's own TUN, guard, fake-IP and
+listen endpoints. See *system nameserver* in
+`docs/migration-from-go-mihomo.md` for the exact contract and a complete
+example.
+
 ## Windows: address setup, adapter reuse, and conflicts
 
 On Windows the adapter's addresses do not go through the OS's

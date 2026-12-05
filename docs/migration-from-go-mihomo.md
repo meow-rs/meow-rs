@@ -93,6 +93,7 @@ cause problems; items marked ~ work with caveats; items marked ✓ work.
 | `rule-providers:` — file | ✓ | Loaded once; `interval` is ignored (warn). |
 | `rule-providers:` — inline | ✓ | M1.D-5. |
 | `dns:` — udp, tcp nameservers | ✓ | Fully supported. |
+| `dns:` — `system` / `dhcp://system` nameserver | ✓ on macOS/Linux | Dynamic direct UDP upstream discovered from the operating network service. See §system nameserver. Explicitly rejected on Windows, Android, iOS, OpenHarmony and other targets. |
 | `dns:` — DoH (`https://`) | ✓ | See §DNS. |
 | `dns:` — DoT (`tls://`) | ✓ | See §DNS. |
 | `dns:` — DoQ (`quic://`) | ✓ | RFC 9250 on quiche, behind the `dns-quic` feature (in `full`). Without the feature it is a hard error naming it. |
@@ -743,6 +744,61 @@ an IP literal). If you specify `https://cloudflare-dns.com/dns-query` without
 `default-nameserver`, config load fails with a clear error. Hard-coded IP
 literals (`https://1.1.1.1/dns-query#cloudflare-dns.com`) do not need a
 bootstrap server.
+
+### system nameserver
+
+`system`, `system://` and `dhcp://system` are three spellings of the same
+nameserver entry. It is a direct-only meta-transport: every query first
+asks the operating-network source for numeric resolver endpoints, then
+speaks ordinary DNS UDP/53 to those endpoints through meow's normal
+outbound socket binding. A truncated UDP answer retries TCP on the same
+endpoint. It never uses the libc hostname resolver, never falls back to a
+hard-coded public resolver, and cannot be routed through a proxy adapter;
+`respect-rules` therefore does not tag it. Fragments, ports, paths and
+`?proxy=` parameters are configuration errors. `dhcp://en0`-style
+per-interface discovery is deliberately not implemented.
+
+Supported positions are the same plain-nameserver positions as upstream:
+`nameserver`, `fallback`, `default-nameserver`, `direct-nameserver`,
+`proxy-server-nameserver`, and both nameserver-policy maps. Endpoint
+discovery is lazy and query-driven: a successful read is reused for at most
+30 seconds (capped by a known DHCP lease), failures retry after 3 seconds,
+and guard/listener ownership changes invalidate the snapshot immediately.
+An empty or unusable source produces SERVFAIL through the normal DNS server
+path rather than NXDOMAIN or an implicit public-DNS fallback.
+
+macOS reads the current primary service's manual/effective DNS, DnsGuard's
+pre-override backup while TUN override is active, and the same service's
+DHCPv4 Option 6 as appropriate. Linux reads `/etc/resolv.conf`, switching
+to `/etc/resolv.conf.meow-backup` only while meow's marked guard file is
+active; meow's emergency public-resolver recovery text is not treated as a
+system source. Endpoints that belong to meow itself — fake-IP ranges, TUN
+device/gateway addresses, DnsGuard addresses and meow's own DNS listen
+sockets — are filtered out.
+
+For a macOS captive portal behind global TUN, select the portal probe for
+real-resolution and policy-route only that DNS query to `system`:
+
+```yaml
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - captive.apple.com       # add the portal domains your network uses
+  nameserver-policy:
+    captive.apple.com: system
+
+rules:
+  - DOMAIN,captive.apple.com,DIRECT
+  # ... the rest of the rules ...
+```
+
+The DNS half only returns the portal network's real answer. HTTP probe
+requests, the portal login page and any additional portal domains still
+follow ordinary traffic rules and must be reachable under the network's
+pre-authentication policy; meow does not automatically bypass the proxy for
+them. `system` is available on macOS and desktop/server Linux in this
+version and is rejected in effective configs on other platforms.
 
 ### fake-ip mode
 
