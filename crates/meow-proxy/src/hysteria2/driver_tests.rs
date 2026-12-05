@@ -28,6 +28,196 @@ async fn raw_udp_round_trip_without_http3_datagrams() {
     }
 }
 
+async fn registration_test_state(next_udp_session_id: u32) -> (State, quiche::Connection) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = socket.local_addr().unwrap();
+    let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let cfg = Config {
+        server_addr: peer.to_string(),
+        server_name: "localhost".into(),
+        insecure: true,
+        ..Config::default()
+    };
+    let mut quic_config = super::super::tls::build_quiche_config(&cfg).unwrap();
+    let scid = quiche::ConnectionId::from_ref(&[17u8; quiche::MAX_CONN_ID_LEN]);
+    let conn = quiche::connect(Some("localhost"), &scid, local, peer, &mut quic_config).unwrap();
+    let (cmd_tx, cmd_rx) = mpsc::channel(1);
+    (
+        State {
+            socket: DriverSocket::Raw(socket),
+            local,
+            obfs: None,
+            hop: None,
+            cmd_tx: cmd_tx.downgrade(),
+            cmd_rx,
+            read_notify: Arc::new(Notify::new()),
+            streams: HashMap::new(),
+            next_stream_id: FIRST_PROXY_STREAM_ID,
+            udp_sessions: HashMap::new(),
+            udp_lifecycle: DriverUdpLifecycle::default(),
+            queued_udp_writes: VecDeque::new(),
+            next_udp_session_id: Some(next_udp_session_id),
+            next_packet_id: 0,
+            dropped_udp: AtomicU64::new(0),
+            coalesce: AckCoalesce::default(),
+            closed: Arc::new(AtomicBool::new(false)),
+        },
+        conn,
+    )
+}
+
+/// A wire UDP session id can still name old datagrams after its association
+/// unregisters: fragments may sit in quiche, in the socket or in the network.
+/// The id space is therefore monotonic for the life of one QUIC connection;
+/// after `u32::MAX` the driver must refuse another association rather than
+/// wrap back to zero.
+#[tokio::test]
+async fn udp_session_ids_do_not_wrap_for_the_life_of_a_connection() {
+    let (mut st, mut conn) = registration_test_state(u32::MAX).await;
+
+    let (first_tx, first_rx) = oneshot::channel();
+    handle_cmd(
+        &mut st,
+        &mut conn,
+        Cmd::RegisterUdp {
+            reply: first_tx,
+            close: UdpCloseState::new(),
+        },
+    );
+    let (first_id, _packets, _close) = first_rx.await.unwrap().unwrap().into_parts();
+    assert_eq!(first_id, u32::MAX);
+
+    let (second_tx, second_rx) = oneshot::channel();
+    handle_cmd(
+        &mut st,
+        &mut conn,
+        Cmd::RegisterUdp {
+            reply: second_tx,
+            close: UdpCloseState::new(),
+        },
+    );
+    assert!(
+        matches!(second_rx.await.unwrap(), Err(Error::Quic(_))),
+        "wrapping would let a new association receive or race datagrams from id 0"
+    );
+}
+
+/// Close scanning and the explicit unregister command are two orderings of
+/// the same teardown. Whichever one runs first must release both the routing
+/// table and the abort lifecycle table; the later one is only a duplicate.
+#[tokio::test]
+async fn closed_udp_scan_and_unregister_share_lifecycle_cleanup() {
+    let (mut st, mut conn) = registration_test_state(41).await;
+    let close = UdpCloseState::new();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    handle_cmd(
+        &mut st,
+        &mut conn,
+        Cmd::RegisterUdp {
+            reply: reply_tx,
+            close: close.clone(),
+        },
+    );
+    let (session_id, _packets, _close) = reply_rx.await.unwrap().unwrap().into_parts();
+    close.close();
+
+    purge_closed_udp_sessions(&mut st, &mut conn);
+    assert!(!st.udp_sessions.contains_key(&session_id));
+    assert!(
+        !st.udp_lifecycle
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(&session_id),
+        "scan-first teardown must release the lifecycle entry even when \
+         a full mailbox prevented the explicit unregister command"
+    );
+
+    handle_cmd(&mut st, &mut conn, Cmd::UnregisterUdp { session_id });
+    assert!(
+        !st.udp_lifecycle
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(&session_id),
+        "explicit unregister after scan-first teardown must remain a no-op duplicate"
+    );
+}
+
+/// If the registering future is gone before the driver can publish its
+/// reply, the driver still owns the insertion it just made. Dropping that
+/// undelivered registration must close admission and reuse the same
+/// two-table cleanup entry as an explicit unregister.
+#[tokio::test]
+async fn udp_registration_send_failure_reclaims_both_tables() {
+    let (mut st, mut conn) = registration_test_state(72).await;
+    let close = UdpCloseState::new();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    drop(reply_rx);
+
+    handle_cmd(
+        &mut st,
+        &mut conn,
+        Cmd::RegisterUdp {
+            reply: reply_tx,
+            close: close.clone(),
+        },
+    );
+
+    assert!(
+        close.is_closed(),
+        "undelivered registration must close admission"
+    );
+    assert!(!st.udp_sessions.contains_key(&72));
+    assert!(
+        !st.udp_lifecycle
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(&72),
+        "send-failure cleanup must release the lifecycle entry"
+    );
+}
+
+/// A reply can be published successfully and still never be consumed when
+/// the awaiting preparation future is cancelled. The registration object
+/// inside that reply carries the close obligation; once it drops, the
+/// ordinary closed-session scan can reclaim both tables.
+#[tokio::test]
+async fn udp_registration_dropped_before_consume_is_scanned_closed() {
+    let (mut st, mut conn) = registration_test_state(73).await;
+    let close = UdpCloseState::new();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    handle_cmd(
+        &mut st,
+        &mut conn,
+        Cmd::RegisterUdp {
+            reply: reply_tx,
+            close: close.clone(),
+        },
+    );
+    drop(reply_rx);
+
+    assert!(
+        close.is_closed(),
+        "dropping an unconsumed registration must set the scan-visible close bit"
+    );
+    purge_closed_udp_sessions(&mut st, &mut conn);
+    assert!(!st.udp_sessions.contains_key(&73));
+    assert!(
+        !st.udp_lifecycle
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .contains_key(&73),
+        "close scanning must release the lifecycle entry"
+    );
+}
+
 struct Peer {
     addr: SocketAddr,
     read_payload: Arc<AtomicBool>,
@@ -151,7 +341,7 @@ fn peer_on(
     let ping_task = Arc::clone(&ping);
     let ack_lag_us = Arc::new(AtomicU64::new(u64::MAX));
     let ack_lag_task = Arc::clone(&ack_lag_us);
-    let task = DriverTask(tokio::spawn(async move {
+    let task = DriverTask::detached(tokio::spawn(async move {
         let mut incoming = vec![0; 65535];
         let (n, remote) = socket.recv_from(&mut incoming).await.unwrap();
         let header =
@@ -467,7 +657,7 @@ async fn stream_limit_retries_the_intact_tcp_request() {
     drop(first);
     let mut second = timeout(TEST_TIMEOUT, second).await.unwrap().unwrap();
     round_trip(&mut second).await;
-    assert!(!peer.task.0.is_finished());
+    assert!(!peer.task.join.is_finished());
 }
 
 #[tokio::test]
@@ -848,6 +1038,11 @@ struct BridgedConn {
     socket: UdpSocket,
     remote: SocketAddr,
     closed: AtomicBool,
+    write_gate: Option<Arc<tokio::sync::Mutex<()>>>,
+    /// Every async write attempt, including one parked behind `write_gate`.
+    /// Tests use the edge to prove a ciphertext is already inside the lower
+    /// front before an association close starts.
+    write_calls: Arc<AtomicUsize>,
     /// Association-death button: `notify_waiters` ends a parked
     /// `read_packet`, the way a dead front conn ends the pump, and
     /// `killed` fails every subsequent call so the error is permanent.
@@ -879,10 +1074,29 @@ impl meow_common::ProxyPacketConn for BridgedConn {
                 "front association died".into(),
             ));
         }
+        self.write_calls.fetch_add(1, Ordering::Relaxed);
+        let _gate = match &self.write_gate {
+            Some(gate) => Some(gate.lock().await),
+            None => None,
+        };
         self.socket
             .send(buf)
             .await
             .map_err(meow_common::MeowError::Io)
+    }
+    fn tracked_write_capability(&self) -> bool {
+        true
+    }
+    async fn write_packet_tracked(
+        &self,
+        buf: &[u8],
+        addr: &SocketAddr,
+        writes: &mut Option<meow_common::WritePermitBatch>,
+    ) -> meow_common::Result<usize> {
+        let writes = writes.take().unwrap_or_default();
+        let result = self.write_packet(buf, addr).await;
+        drop(writes);
+        result
     }
     fn local_addr(&self) -> meow_common::Result<SocketAddr> {
         self.socket.local_addr().map_err(meow_common::MeowError::Io)
@@ -898,6 +1112,8 @@ impl meow_common::ProxyPacketConn for BridgedConn {
 /// socket so the association actually reaches the peer.
 struct BridgingDialer {
     dials: std::sync::Mutex<Vec<(crate::dialer::UdpTarget, bool)>>,
+    write_gate: Option<Arc<tokio::sync::Mutex<()>>>,
+    write_calls: Arc<AtomicUsize>,
     /// One death switch per produced conn — the test kills a single
     /// association without poisoning the one its redial creates.
     conns: std::sync::Mutex<Vec<(Arc<tokio::sync::Notify>, Arc<AtomicBool>)>>,
@@ -946,6 +1162,8 @@ impl crate::dialer::TcpDialer for BridgingDialer {
             socket,
             remote,
             closed: AtomicBool::new(false),
+            write_gate: self.write_gate.clone(),
+            write_calls: Arc::clone(&self.write_calls),
             kill,
             killed,
         }))
@@ -961,6 +1179,8 @@ async fn quic_transport_rides_injected_socket_io() {
     let peer = peer(true, Some(0), 16).await;
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: None,
+        write_calls: Arc::new(AtomicUsize::new(0)),
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(
@@ -1015,6 +1235,8 @@ async fn injected_socket_mtu_hint_caps_client_datagrams() {
     let peer = peer(true, Some(0), 16).await;
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: None,
+        write_calls: Arc::new(AtomicUsize::new(0)),
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(
@@ -1061,6 +1283,187 @@ async fn injected_socket_mtu_hint_caps_client_datagrams() {
     );
 }
 
+/// A close racing the front write path must prevent accepted-but-unsettled
+/// fragments from completing on the peer. The injected gate also exercises
+/// the documented nested-front boundary: Hysteria2 can only prove its own
+/// driver queue; the lower association owes the outer barrier its own proof.
+#[tokio::test]
+async fn udp_close_revokes_unsettled_fragments_before_they_complete() {
+    let peer = peer(true, Some(0), 16).await;
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let dialer = Arc::new(BridgingDialer {
+        dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: Some(Arc::clone(&gate)),
+        write_calls: Arc::new(AtomicUsize::new(0)),
+        conns: std::sync::Mutex::new(Vec::new()),
+    });
+    #[allow(
+        clippy::clone_on_ref_ptr,
+        reason = "the Arc<BridgingDialer> → Arc<dyn TcpDialer> unsize cannot ride Arc::clone(&_)"
+    )]
+    let dialer_dyn: Arc<dyn crate::dialer::TcpDialer> = dialer.clone();
+    let client = ReconnectableClient::with_dialer(
+        Config {
+            server_addr: peer.addr.to_string(),
+            server_name: "localhost".into(),
+            insecure: true,
+            fast_open: true,
+            ..Config::default()
+        },
+        dialer_dyn,
+        1,
+    );
+    let udp = timeout(TEST_TIMEOUT, client.udp()).await.unwrap().unwrap();
+    let close_state = udp.close_state();
+    let closer = udp.closer();
+    let big_echoes = peer.big_tx.load(Ordering::Relaxed);
+
+    let _block = gate.lock().await;
+    udp.send(&vec![0x43; 4096], TARGET).unwrap();
+    closer.close();
+    close_state.mark_session_done();
+    timeout(TEST_TIMEOUT, close_state.quiesced())
+        .await
+        .expect("driver settles closed UDP commands");
+    drop(_block);
+
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        peer.big_tx.load(Ordering::Relaxed),
+        big_echoes,
+        "unsettled fragments completed on the peer despite session close"
+    );
+}
+
+/// Once a QUIC ciphertext has crossed into the asynchronous front, close can
+/// no longer revoke it. The association barrier must instead wait for the
+/// front's write path to prove final local acceptance; the write pump being
+/// parked inside the lower conn is exactly the state that must not complete.
+#[tokio::test]
+async fn udp_close_waits_for_front_write_already_in_flight() {
+    let peer = peer(true, Some(0), 16).await;
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let dialer = Arc::new(BridgingDialer {
+        dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: Some(Arc::clone(&gate)),
+        write_calls: Arc::new(AtomicUsize::new(0)),
+        conns: std::sync::Mutex::new(Vec::new()),
+    });
+    #[allow(
+        clippy::clone_on_ref_ptr,
+        reason = "the Arc<BridgingDialer> → Arc<dyn TcpDialer> unsize cannot ride Arc::clone(&_)"
+    )]
+    let dialer_dyn: Arc<dyn crate::dialer::TcpDialer> = dialer.clone();
+    let client = ReconnectableClient::with_dialer(
+        Config {
+            server_addr: peer.addr.to_string(),
+            server_name: "localhost".into(),
+            insecure: true,
+            fast_open: true,
+            ..Config::default()
+        },
+        dialer_dyn,
+        1,
+    );
+    let udp = timeout(TEST_TIMEOUT, client.udp()).await.unwrap().unwrap();
+    let close_state = udp.close_state();
+    let closer = udp.closer();
+
+    let before = dialer.write_calls.load(Ordering::Relaxed);
+    let block = gate.lock().await;
+    udp.send(&vec![0x44; 1024], TARGET).unwrap();
+    timeout(TEST_TIMEOUT, async {
+        while dialer.write_calls.load(Ordering::Relaxed) == before {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the UDP ciphertext must reach the front conn write");
+
+    closer.close();
+    close_state.mark_session_done();
+    assert!(
+        timeout(Duration::from_millis(80), close_state.quiesced())
+            .await
+            .is_err(),
+        "the barrier completed while the front write was still in flight"
+    );
+    drop(block);
+    timeout(TEST_TIMEOUT, close_state.quiesced())
+        .await
+        .expect("the barrier completes after final front write acceptance");
+}
+
+/// Reset drops the cached `ConnHandle`, which aborts the driver without
+/// running its graceful unregister path. The UDP close barrier must still
+/// observe the driver half: local send authority ended with the driver,
+/// while settlement of already transferred permits remains independent.
+#[tokio::test]
+async fn reset_aborted_driver_releases_udp_close_barrier() {
+    let peer = peer(true, Some(0), 16).await;
+    let client = Arc::new(peer.client(false));
+    let udp = timeout(TEST_TIMEOUT, client.udp()).await.unwrap().unwrap();
+    let close_state = udp.close_state();
+    let closer = udp.closer();
+
+    assert!(client.reset(), "the authenticated connection is cached");
+    closer.close();
+    close_state.mark_session_done();
+
+    timeout(Duration::from_millis(200), close_state.quiesced())
+        .await
+        .expect("an aborted driver must publish driver-side close completion");
+}
+
+/// A front that cannot prove tracked asynchronous writes still carries an
+/// ordinary hysteria2 connection through the legacy send entry. The strict
+/// capability bit remains false for an outer MASQUE consumer; only the
+/// hysteria2 driver's own ciphertext emission falls back to `poll_send`.
+#[tokio::test]
+async fn untracked_front_uses_legacy_send_entry_without_claiming_strict_writes() {
+    use meow_transport::datagram::SocketIo;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    struct LegacyOnlyIo {
+        sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+    impl SocketIo for LegacyOnlyIo {
+        fn poll_send(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            self.sent.lock().unwrap().push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+    impl crate::dialer::TrackedSocketIo for LegacyOnlyIo {}
+
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let io = LegacyOnlyIo {
+        sent: Arc::clone(&sent),
+    };
+    assert!(
+        !crate::dialer::TrackedSocketIo::tracked_write_capability(&io),
+        "the fixture is deliberately not strict-settlement capable"
+    );
+    let peer_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let mut socket = DriverSocket::Io {
+        io: Box::new(io),
+        peer: peer_addr,
+    };
+    let mut writes = Some(WritePermitBatch::new());
+    socket
+        .send_to_tracked(b"initial", peer_addr, &mut writes)
+        .await
+        .expect("ordinary hysteria2 must keep the legacy send entry");
+    assert_eq!(sent.lock().unwrap().as_slice(), &[b"initial"]);
+}
+
 /// `DriverSocket::Io` semantics at the seam: `send_to` ignores `dest` on a
 /// bound endpoint and `recv_from`/`try_recv_from` report the association
 /// peer — never a per-packet source.
@@ -1075,6 +1478,8 @@ async fn io_socket_reports_the_bound_peer() {
         socket: raw,
         remote: peer_addr,
         closed: AtomicBool::new(false),
+        write_gate: None,
+        write_calls: Arc::new(AtomicUsize::new(0)),
         kill: Arc::new(tokio::sync::Notify::new()),
         killed: Arc::new(AtomicBool::new(false)),
     });
@@ -1134,6 +1539,8 @@ async fn dead_front_association_redials_a_fresh_association() {
     let server = first.addr;
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: None,
+        write_calls: Arc::new(AtomicUsize::new(0)),
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(
@@ -1336,7 +1743,7 @@ fn peer_multi_on(
                     ordinal,
                     Arc::clone(&params),
                 ));
-                conns.lock().unwrap().push(DriverTask(task));
+                conns.lock().unwrap().push(DriverTask::detached(task));
                 peers.insert(from, tx);
             }
         })
@@ -1347,7 +1754,7 @@ fn peer_multi_on(
         stream_seen,
         auth_seen,
         _tasks: PeerMultiTasks {
-            _demux: DriverTask(demux),
+            _demux: DriverTask::detached(demux),
             _conns: conns,
         },
     }
@@ -1728,6 +2135,8 @@ async fn pool_slots_bind_their_own_front_associations() {
     let peer = peer_multi().await;
     let dialer = Arc::new(BridgingDialer {
         dials: std::sync::Mutex::new(Vec::new()),
+        write_gate: None,
+        write_calls: Arc::new(AtomicUsize::new(0)),
         conns: std::sync::Mutex::new(Vec::new()),
     });
     #[allow(

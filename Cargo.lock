@@ -2844,6 +2844,7 @@ dependencies = [
  "tracing-subscriber",
  "x25519-dalek",
  "yamux",
+ "zeroize",
 ]
 
 [[package]]
@@ -2889,6 +2890,7 @@ dependencies = [
  "hmac",
  "http",
  "httparse",
+ "libc",
  "md5",
  "pbkdf2",
  "rand 0.9.5",
@@ -2960,9 +2962,12 @@ dependencies = [
 name = "meow-wgstack"
 version = "0.30.0"
 dependencies = [
+ "async-trait",
  "bytes",
+ "ipnet",
  "libc",
  "meow-common",
+ "rand 0.9.5",
  "smoltcp",
  "socket2 0.5.10",
  "tokio",

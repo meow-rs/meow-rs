@@ -29,6 +29,8 @@ use tokio::sync::mpsc::{self, error::SendError, OwnedPermit};
 mod endpoint;
 pub use endpoint::{BatchEndpoint, BridgedEndpoint, Endpoint, ProxyEndpoint};
 
+pub mod outbound;
+
 /// actor→conn stream events per TCP flow (≈64 × 64 KiB = 4 MiB of read
 /// backpressure per flow — covers the 4 MiB smoltcp socket window so the
 /// relay read side, not the channel, is the stall point; the two layers
@@ -221,6 +223,23 @@ pub struct ChannelDevice {
     pub tx_queue: VecDeque<Vec<u8>>,
     pub tx_pool: VecDeque<Vec<u8>>,
     caps: DeviceCapabilities,
+    /// Hard ingress caps (packet count and bytes across both queues) —
+    /// `None` on the WG shape, where the hold is deliberately unbounded;
+    /// MASQUE's single-task netstack must never copy that. Overflow
+    /// drops the arriving packet: tunnel datagrams are unreliable by
+    /// contract, so loss here is the correct backpressure.
+    rx_cap_packets: Option<usize>,
+    rx_cap_bytes: Option<usize>,
+    /// Bytes currently resident across `rx_queue` + `rx_hold`; credited
+    /// back in `receive`, the only pop.
+    rx_bytes_held: usize,
+    /// Hard bound on `tx_queue` depth for the RX-paired token path,
+    /// covering the packets ingress processing can append (ACKs,
+    /// replies). `None` keeps the WG shape (paired tokens unbounded).
+    paired_tx_cap: Option<usize>,
+    /// Packets dropped at the ingress caps — the receiver-side
+    /// saturation counter the spec asks the netstack to keep.
+    pub rx_cap_dropped: u64,
 }
 
 impl ChannelDevice {
@@ -231,6 +250,19 @@ impl ChannelDevice {
     /// Once `rx_hold` is nonempty every admit goes there: FIFO order is
     /// `rx_queue` then `rx_hold`, never interleaved.
     pub fn push_rx(&mut self, pkt: Bytes) {
+        if self.rx_cap_packets.is_some() || self.rx_cap_bytes.is_some() {
+            let over_packets = self
+                .rx_cap_packets
+                .is_some_and(|cap| self.rx_queue.len() + self.rx_hold.len() >= cap);
+            let over_bytes = self
+                .rx_cap_bytes
+                .is_some_and(|cap| self.rx_bytes_held + pkt.len() > cap);
+            if over_packets || over_bytes {
+                self.rx_cap_dropped += 1;
+                return;
+            }
+        }
+        self.rx_bytes_held += pkt.len();
         if self.rx_hold.is_empty() && self.rx_queue.len() < RX_INGRESS_CAP {
             self.rx_queue.push_back(pkt);
         } else {
@@ -285,7 +317,29 @@ impl ChannelDevice {
             tx_queue: VecDeque::new(),
             tx_pool: VecDeque::new(),
             caps,
+            rx_cap_packets: None,
+            rx_cap_bytes: None,
+            rx_bytes_held: 0,
+            paired_tx_cap: None,
+            rx_cap_dropped: 0,
         }
+    }
+
+    /// The MASQUE bounded-ingress variant (spec §3): hard caps on
+    /// ingress packets and bytes — the receiver direction drops and
+    /// counts overflow rather than copying WG's unbounded hold — and a
+    /// hard bound on the RX-paired token's egress, set at
+    /// [`TX_QUEUE_CAP`] + [`RX_INGRESS_CAP`]. The margin over the plain
+    /// `transmit` cap is the TX headroom: data segments throttle first,
+    /// so ACKs generated during ingress still move while the queue
+    /// drains, and only a wire stalled past the whole margin hard-stops
+    /// ingress processing itself.
+    pub fn new_capped(mtu: usize, rx_max_packets: usize, rx_max_bytes: usize) -> Self {
+        let mut dev = Self::new(mtu);
+        dev.rx_cap_packets = Some(rx_max_packets);
+        dev.rx_cap_bytes = Some(rx_max_bytes);
+        dev.paired_tx_cap = Some(TX_QUEUE_CAP + RX_INGRESS_CAP);
+        dev
     }
 }
 
@@ -331,7 +385,18 @@ impl Device for ChannelDevice {
         &mut self,
         _timestamp: SmolInstant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        // The paired token carries a hard bound on capped devices: past
+        // it the device reports no ingress rather than letting ACK/reply
+        // appends grow `tx_queue` without limit behind a stalled wire.
+        // The packet stays queued — ingress resumes as the queue drains.
+        if self
+            .paired_tx_cap
+            .is_some_and(|cap| self.tx_queue.len() >= cap)
+        {
+            return None;
+        }
         self.rx_queue.pop_front().map(|packet| {
+            self.rx_bytes_held = self.rx_bytes_held.saturating_sub(packet.len());
             (
                 SmolRxToken { packet },
                 SmolTxToken {
@@ -1625,5 +1690,101 @@ mod tests {
         // One bump across several powers reports once.
         assert!(log_crossed(15, 17));
         assert!(log_crossed(1, 100));
+    }
+
+    // ── MASQUE bounded-ingress caps (spec §3, single-task backpressure) ──
+
+    /// A capped device drops ingress past the packet hard cap instead of
+    /// growing `rx_hold` without bound — the WG uncapped shape must stay
+    /// exactly as it was, so the cap is opt-in at construction.
+    #[test]
+    fn capped_device_rx_hold_hard_cap_drops_overflow() {
+        let mut d = ChannelDevice::new_capped(1280, 8, 1 << 20);
+        for i in 0..8 {
+            d.push_rx(udp_datagram_v4(10, i as u8));
+        }
+        assert_eq!(d.rx_queue.len() + d.rx_hold.len(), 8);
+        d.push_rx(udp_datagram_v4(10, 0xff));
+        assert_eq!(
+            d.rx_queue.len() + d.rx_hold.len(),
+            8,
+            "the ninth packet must drop at the hard cap"
+        );
+        assert_eq!(d.rx_cap_dropped, 1);
+    }
+
+    /// The byte half of the ingress cap: admissions past the byte budget
+    /// drop even while packet count is below the cap, and bytes are
+    /// credited back when packets leave the device — otherwise every
+    /// long session ratchets into permanent drops.
+    #[test]
+    fn capped_device_rx_byte_cap_drops_and_credits() {
+        let mut d = ChannelDevice::new_capped(1280, 1000, 100);
+        d.push_rx(udp_datagram_v4(60, 1)); // 88 bytes on the wire
+        assert_eq!(d.rx_queue.len() + d.rx_hold.len(), 1);
+        d.push_rx(udp_datagram_v4(60, 2));
+        assert_eq!(d.rx_queue.len() + d.rx_hold.len(), 1);
+        assert_eq!(d.rx_cap_dropped, 1);
+
+        let (rx, _tx) = d.receive(SmolInstant::ZERO).expect("rx token");
+        rx.consume(|_| {});
+        d.push_rx(udp_datagram_v4(60, 3));
+        assert_eq!(
+            d.rx_cap_dropped, 1,
+            "the credited bytes must admit one more packet"
+        );
+        assert_eq!(d.rx_queue.len() + d.rx_hold.len(), 1);
+    }
+
+    /// The RX-paired TxToken — ACKs and replies generated during ingress
+    /// — must stay admissible past the plain `transmit` cap (the TX
+    /// headroom), yet still carry a hard bound of its own so a stalled
+    /// wire cannot wedge unlimited egress behind one flooded pass.
+    #[test]
+    fn capped_device_paired_token_headroom_then_hard_bound() {
+        let mut d = ChannelDevice::new_capped(1280, 1000, 1 << 20);
+        // Fill tx_queue to exactly TX_QUEUE_CAP through the transmit path.
+        while d.tx_queue.len() < TX_QUEUE_CAP {
+            let t = d.transmit(SmolInstant::ZERO).expect("transmit below cap");
+            t.consume(1, |_| {});
+        }
+        assert!(d.transmit(SmolInstant::ZERO).is_none());
+        // The paired token still admits — ACK headroom.
+        d.rx_queue.push_back(udp_datagram_v4(10, 1));
+        let pair = d.receive(SmolInstant::ZERO);
+        assert!(
+            pair.is_some(),
+            "paired token must admit past TX_QUEUE_CAP (ACK headroom)"
+        );
+        drop(pair);
+        // Fill the margin completely, then the paired token hard-stops.
+        while d.tx_queue.len() < TX_QUEUE_CAP + RX_INGRESS_CAP {
+            d.tx_queue.push_back(vec![0u8; 4]);
+        }
+        d.rx_queue.push_back(udp_datagram_v4(10, 2));
+        assert!(
+            d.receive(SmolInstant::ZERO).is_none(),
+            "the paired token must hard-stop at cap + ingress margin"
+        );
+    }
+
+    /// The WG shape is unchanged: an uncapped device neither drops
+    /// ingress nor bounds the paired token.
+    #[test]
+    fn uncapped_device_keeps_wg_shape() {
+        let mut d = ChannelDevice::new(1420);
+        for _ in 0..RX_INGRESS_CAP + 20 {
+            d.push_rx(udp_datagram_v4(10, 0));
+        }
+        assert_eq!(d.rx_cap_dropped, 0);
+        assert_eq!(d.rx_queue.len() + d.rx_hold.len(), RX_INGRESS_CAP + 20);
+        while d.tx_queue.len() < TX_QUEUE_CAP + RX_INGRESS_CAP + 5 {
+            d.tx_queue.push_back(vec![0u8; 4]);
+        }
+        d.rx_queue.push_back(udp_datagram_v4(10, 1));
+        assert!(
+            d.receive(SmolInstant::ZERO).is_some(),
+            "uncapped (WG) devices never bound the paired token"
+        );
     }
 }

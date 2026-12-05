@@ -28,6 +28,7 @@ meow-rs is the engine of the meow apps:
 - **SOCKS5** -- SOCKS5 outbound proxy with optional TLS and auth
 - **Snell** -- v3/v4/v5/v6 TCP, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5); v4–v6 connection reuse; v6 `default` / `unshaped` / `unsafe-raw` modes
 - **AnyTLS** -- AnyTLS outbound plus `listeners: type: anytls` server inbound (v1/v2 sessions, multi-user, multi-address bind, UDP-over-TCP v2; `anytls`/`listener-anytls` features, both in the `full` bundle, so the release binaries include them)
+- **Cloudflare WARP MASQUE** -- `type: masque` outbound: HTTP/3 `cf-connect-ip`, QUIC DATAGRAM inner IP carriage, mutual-TLS client key plus server SPKI pin, TCP and optional UDP through the embedded smoltcp stack (`masque` feature, in `full`, not `minimal`)
 - **Direct** -- Direct connection to destination
 - **Reject** -- Drop connections (with configurable behavior)
 

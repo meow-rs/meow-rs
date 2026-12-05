@@ -40,6 +40,7 @@ exist yet.
 | `relay` | `meow-proxy` | Relay group |
 | `public-suffix` | `meow-proxy` | Public-suffix list (`psl`, ~500 KB) for load-balance `consistent-hashing` eTLD+1 keys; in `full`, not `minimal`, which keys on the last two labels |
 | `wireguard` | `meow-proxy` | WireGuard outbound (issue #899): vendored boringtun Noise (`meow-wireguard`) + smoltcp userspace stack (`meow-wgstack`) behind a pump-thread actor; implies `meow-wireguard/wireguard-boring`; in `full`, not `minimal` |
+| `masque` | `meow-proxy` | Cloudflare WARP MASQUE outbound (`type: masque`, issue #1043): quiche HTTP/3 `cf-connect-ip` plus QUIC DATAGRAM over the shared `meow-wgstack` smoltcp table; pulls quiche/BoringSSL and the custom-client-DCID wire-contract feature; in `full`, not `minimal` |
 | `wireguard-boring` | `meow-wireguard` | Session data-path AEAD on BoringSSL `AeadCtx` (key schedule once per session, platform assembly) instead of a per-packet RustCrypto cipher — the handshake stays on RustCrypto and wire bytes are identical. Implied by `wireguard` and `listener-wireguard`; a standalone `meow-wireguard` build without it keeps the pure-RustCrypto session path |
 
 The `ss` built-in-plugin contract is fully per-plugin: `ss-obfs` and

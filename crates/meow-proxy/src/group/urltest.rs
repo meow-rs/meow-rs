@@ -386,8 +386,8 @@ impl ProxyAdapter for UrlTestGroup {
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         self.usage.touch_user_traffic(metadata);
-        let proxy = self
-            .pick_for_dial()
+        let lease_key = self as *const Self as usize;
+        let proxy = super::udp_pick_with_lease(lease_key, || self.pick_for_dial())
             .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
         attempt.run(proxy.dial_udp(metadata)).await
@@ -400,6 +400,12 @@ impl ProxyAdapter for UrlTestGroup {
         // upstream `Unwrap` → `fast(touch)`: `touch` gates only usage
         // recording — the recompute and the `fastest` update happen on
         // peeks too, so the probe can never disagree with the next dial.
+        if metadata.network == meow_common::Network::Udp && touch {
+            let lease_key = self as *const Self as usize;
+            return super::udp_pick_with_lease(lease_key, || {
+                self.pick_for(metadata, false).map(|(pick, _)| pick)
+            });
+        }
         self.pick_for(metadata, false).map(|(pick, _)| pick)
     }
 

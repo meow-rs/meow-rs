@@ -86,6 +86,9 @@ gost-plugin = ["ss", "meow-config/gost-plugin", "meow-proxy/gost-plugin"]
 # boringtun over smoltcp; in `full` so release binaries carry it,
 # excluded from `minimal` (ADR-0007 binary-size caps).
 wireguard = ["meow-config/wireguard", "meow-proxy/wireguard"]
+# Cloudflare WARP MASQUE outbound (issue #1043): opt-in like wireguard,
+# ships in the `full` bundle only (ADR-0007 size caps).
+masque = ["meow-config/masque", "meow-proxy/masque"]
 
 # DNS
 dns-server = ["meow-dns/dns-server"]
@@ -142,7 +145,7 @@ listener-vless = ["meow-listener/listener-vless"]
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
 full = [
-    "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "wireguard", "ech-tls-tunnel", "mux", "kcptun",
+    "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "wireguard", "masque", "ech-tls-tunnel", "mux", "kcptun",
     "shadow-tls", "restls", "jls", "gost-plugin",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",

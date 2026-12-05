@@ -287,8 +287,8 @@ impl ProxyAdapter for FallbackGroup {
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         self.usage.touch_user_traffic(metadata);
-        let proxy = self
-            .first_alive()
+        let lease_key = self as *const Self as usize;
+        let proxy = super::udp_pick_with_lease(lease_key, || self.first_alive())
             .ok_or_else(|| MeowError::Proxy("no proxy available".into()))?;
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
         attempt.run(proxy.dial_udp(metadata)).await
@@ -297,6 +297,12 @@ impl ProxyAdapter for FallbackGroup {
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
         if touch {
             self.usage.touch_user_traffic(metadata);
+        }
+        if metadata.network == meow_common::Network::Udp && touch {
+            let lease_key = self as *const Self as usize;
+            return super::udp_pick_with_lease(lease_key, || {
+                self.pick_for(metadata, false).map(|(pick, _)| pick)
+            });
         }
         self.pick_for(metadata, false).map(|(pick, _)| pick)
     }

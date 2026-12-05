@@ -400,16 +400,18 @@ impl ProxyAdapter for LoadBalanceGroup {
         // An empty UDP pick with alive members is a capability refusal
         // (nothing alive can carry UDP), not an availability failure —
         // keep the class exempt from dead-marking like a leaf's refusal.
-        let proxy = self.select_udp(metadata).ok_or_else(|| {
-            if self.any_member(|p| self.eligible(p, false)) {
-                MeowError::NotSupported(format!(
-                    "load-balance {}: no alive member can carry UDP",
-                    self.name
-                ))
-            } else {
-                MeowError::NoProxyAvailable
-            }
-        })?;
+        let lease_key = self as *const Self as usize;
+        let proxy = super::udp_pick_with_lease(lease_key, || self.select_udp(metadata))
+            .ok_or_else(|| {
+                if self.any_member(|p| self.eligible(p, false)) {
+                    MeowError::NotSupported(format!(
+                        "load-balance {}: no alive member can carry UDP",
+                        self.name
+                    ))
+                } else {
+                    MeowError::NoProxyAvailable
+                }
+            })?;
         let attempt = super::DialAttempt::new(&self.name, &self.dial_failures, &proxy);
         attempt.run(proxy.dial_udp(metadata)).await
     }
@@ -422,7 +424,11 @@ impl ProxyAdapter for LoadBalanceGroup {
         // from UDP-capable members only (upstream LB does not filter by UDP,
         // so this asymmetry is local — keep probe and dial consistent).
         if metadata.network == meow_common::Network::Udp {
-            return self.pick(metadata, true, touch);
+            if touch {
+                let lease_key = self as *const Self as usize;
+                return super::udp_pick_with_lease(lease_key, || self.pick(metadata, true, true));
+            }
+            return self.pick(metadata, true, false);
         }
         self.pick_for(metadata, touch).map(|(pick, _)| pick)
     }

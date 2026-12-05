@@ -32,6 +32,15 @@ pub fn is_sensitive_ws_trace(target: &str, level: log::Level) -> bool {
             || target.starts_with("tokio_tungstenite::"))
 }
 
+/// True for quiche TRACE records. quiche's frame and packet formatters print
+/// Retry tokens, stateless-reset tokens and peer close reasons byte-wise at
+/// this level — reusable credentials and session identifiers the spec's
+/// zero-credential clause keeps out of every log path. DEBUG and below
+/// stay: lifecycle diagnostics carry none of it.
+pub fn is_sensitive_quiche_trace(target: &str, level: log::Level) -> bool {
+    level == log::Level::Trace && (target == "quiche" || target.starts_with("quiche::"))
+}
+
 /// A `log` logger delegating to [`LogTracer`] after dropping
 /// [`is_sensitive_ws_trace`] records. Installed in place of the plain
 /// `LogTracer` that `tracing_subscriber`'s `init()` would register — the
@@ -57,11 +66,14 @@ impl Default for SanitizingLogTracer {
 impl log::Log for SanitizingLogTracer {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
         !is_sensitive_ws_trace(metadata.target(), metadata.level())
+            && !is_sensitive_quiche_trace(metadata.target(), metadata.level())
             && log::Log::enabled(&self.inner, metadata)
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        if is_sensitive_ws_trace(record.target(), record.level()) {
+        if is_sensitive_ws_trace(record.target(), record.level())
+            || is_sensitive_quiche_trace(record.target(), record.level())
+        {
             return;
         }
         log::Log::log(&self.inner, record);
@@ -108,7 +120,6 @@ mod tests {
         for target in [
             "meow_transport::ws",
             "rustls",
-            "quiche",
             "tungstenite_extras",
             "not_tungstenite",
         ] {
@@ -117,5 +128,25 @@ mod tests {
                 "{target} is out of scope"
             );
         }
+    }
+
+    #[test]
+    fn drops_quiche_trace_but_keeps_lower_levels() {
+        for target in ["quiche", "quiche::frame", "quiche::recovery"] {
+            assert!(
+                is_sensitive_quiche_trace(target, log::Level::Trace),
+                "{target} trace must be dropped"
+            );
+            for level in [log::Level::Debug, log::Level::Info, log::Level::Warn] {
+                assert!(
+                    !is_sensitive_quiche_trace(target, level),
+                    "{target} {level} lifecycle diagnostics must survive"
+                );
+            }
+        }
+        assert!(
+            !is_sensitive_quiche_trace("quiche_wrapper", log::Level::Trace),
+            "prefix lookalikes stay out of scope"
+        );
     }
 }

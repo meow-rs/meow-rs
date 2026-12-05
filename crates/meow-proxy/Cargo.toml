@@ -78,6 +78,19 @@ trusttunnel-h3 = [
     "meow-transport/tls",
     "meow-transport/datagram",
 ]
+# Cloudflare WARP MASQUE (`type: masque`, `cf-connect-ip` over HTTP/3 and
+# QUIC DATAGRAM). The custom-client-dcid quiche feature is part of the wire
+# contract: Cloudflare intermittently rejects shorter client DCIDs.
+masque = [
+    "dep:quiche",
+    "dep:zeroize",
+    "quiche/custom-client-dcid",
+    "dep:boring",
+    "meow-transport/datagram",
+    "dep:meow-wgstack",
+    "dep:smoltcp",
+    "dep:ipnet",
+]
 # sing-mux connection multiplexing for VLESS/Trojan/Shadowsocks/VMess. Pulls h2 + yamux +
 # tokio-util/compat — opt-out in `minimal` builds (ADR-0007 binary-size caps).
 mux = ["dep:h2", "dep:yamux", "dep:tokio-util", "meow-transport/h2"]
@@ -133,6 +146,7 @@ quiche = { workspace = true, optional = true }
 # and the Snell / VMess / VLESS-encryption record AEAD (`src/aead.rs`). Same
 # `boring` crate (and vendored library) meow-transport links.
 boring = { workspace = true, optional = true }
+zeroize = { version = "1.9", optional = true }
 blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }

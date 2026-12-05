@@ -8,7 +8,8 @@ use crate::hysteria2::{gecko_packet_sizes, ObfsConfig};
 use async_trait::async_trait;
 use bytes::Bytes;
 use meow_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    Result, WritePermitBatch,
 };
 use smol_str::SmolStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -294,6 +295,7 @@ enum UdpCommand {
     Send {
         data: Bytes,
         addr: String,
+        writes: WritePermitBatch,
         done: oneshot::Sender<Result<usize>>,
     },
     Close,
@@ -301,22 +303,44 @@ enum UdpCommand {
 
 pub struct Hy2PacketConn {
     commands: mpsc::Sender<UdpCommand>,
+    closer: crate::hysteria2::UdpSessionCloser,
+    close_state: crate::hysteria2::UdpCloseState,
     packets: Mutex<mpsc::Receiver<Result<(Bytes, SocketAddr)>>>,
     /// A chained `UdpTarget::Name` binds the session to the domain: every
     /// datagram's address field carries `host:port` verbatim and the
     /// server resolves it (issue #657). `None` keeps per-packet stamping.
     write_target: Option<String>,
+    tracked_writes: bool,
 }
 
 impl Hy2PacketConn {
     fn new(session: crate::hysteria2::UdpSession, write_target: Option<String>) -> Self {
         let (command_tx, command_rx) = mpsc::channel(UDP_COMMAND_QUEUE);
         let (packet_tx, packet_rx) = mpsc::channel(UDP_PACKET_QUEUE);
-        tokio::spawn(run_udp_session(session, command_rx, packet_tx));
+        let closer = session.closer();
+        let close_state = closer.state().clone();
+        let tracked_writes = session.tracked_write_capability();
+        let session_done = close_state.clone();
+        tokio::spawn(async move {
+            // Own the completion marker before the first poll: cancellation
+            // or an immediate command-channel close still publishes the
+            // adapter half of the close barrier.
+            struct SessionDone(crate::hysteria2::UdpCloseState);
+            impl Drop for SessionDone {
+                fn drop(&mut self) {
+                    self.0.mark_session_done();
+                }
+            }
+            let _done = SessionDone(session_done);
+            run_udp_session(session, command_rx, packet_tx).await;
+        });
         Self {
             commands: command_tx,
+            closer,
+            close_state,
             packets: Mutex::new(packet_rx),
             write_target,
+            tracked_writes,
         }
     }
 }
@@ -326,19 +350,23 @@ async fn run_udp_session(
     mut commands: mpsc::Receiver<UdpCommand>,
     packets: mpsc::Sender<Result<(Bytes, SocketAddr)>>,
 ) {
+    let close = session.close_state();
     loop {
+        if close.is_closed() {
+            return;
+        }
         tokio::select! {
             command = commands.recv() => {
                 match command {
-                    Some(UdpCommand::Send { data, addr, done }) => {
+                    Some(UdpCommand::Send { data, addr, writes, done }) if !close.is_closed() => {
                         let len = data.len();
                         let result = session
-                            .send(&data, &addr)
+                            .send_tracked(&data, &addr, writes)
                             .map(|()| len)
                             .map_err(|e| hy2_error("udp send", e));
                         let _ = done.send(result);
                     }
-                    Some(UdpCommand::Close) | None => return,
+                    Some(UdpCommand::Send { .. }) | Some(UdpCommand::Close) | None => return,
                 }
             }
             received = session.recv() => {
@@ -350,8 +378,14 @@ async fn run_udp_session(
                         // with a fatal read error.
                         match addr.parse::<SocketAddr>() {
                             Ok(src) => {
-                                if packets.send(Ok((Bytes::from(data), src))).await.is_err() {
-                                    return;
+                                let item = Ok((Bytes::from(data), src));
+                                tokio::select! {
+                                    sent = packets.send(item) => {
+                                        if sent.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    _ = close.wait_closed() => return,
                                 }
                             }
                             Err(e) => debug!(
@@ -360,7 +394,18 @@ async fn run_udp_session(
                         }
                     }
                     Err(e) => {
-                        let _ = packets.send(Err(hy2_error("udp recv", e))).await;
+                        // Terminal receive state must not queue behind a full
+                        // adapter queue: the bridge keeps that receiver alive
+                        // while waiting for close, so unconditional delivery
+                        // deadlocks the session's own completion edge.
+                        tokio::select! {
+                            sent = packets.send(Err(hy2_error("udp recv", e))) => {
+                                if sent.is_err() {
+                                    return;
+                                }
+                            }
+                            _ = close.wait_closed() => return,
+                        }
                         return;
                     }
                 }
@@ -385,6 +430,9 @@ impl ProxyPacketConn for Hy2PacketConn {
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
+        if self.close_state.is_closed() {
+            return Err(MeowError::Proxy("hysteria2 udp: session closed".into()));
+        }
         let (done_tx, done_rx) = oneshot::channel();
         let addr = match &self.write_target {
             Some(t) => t.clone(),
@@ -394,6 +442,45 @@ impl ProxyPacketConn for Hy2PacketConn {
             .send(UdpCommand::Send {
                 data: Bytes::copy_from_slice(buf),
                 addr,
+                writes: WritePermitBatch::new(),
+                done: done_tx,
+            })
+            .await
+            .map_err(|_| MeowError::Proxy("hysteria2 udp: session closed".into()))?;
+        done_rx
+            .await
+            .map_err(|_| MeowError::Proxy("hysteria2 udp: send task stopped".into()))?
+    }
+
+    fn tracked_write_capability(&self) -> bool {
+        self.tracked_writes
+    }
+
+    async fn write_packet_tracked(
+        &self,
+        buf: &[u8],
+        addr: &SocketAddr,
+        writes: &mut Option<WritePermitBatch>,
+    ) -> Result<usize> {
+        if !self.tracked_writes {
+            return Err(MeowError::NotSupported(
+                "hysteria2 udp front cannot track asynchronous writes".into(),
+            ));
+        }
+        if self.close_state.is_closed() {
+            return Err(MeowError::Proxy("hysteria2 udp: session closed".into()));
+        }
+        let (done_tx, done_rx) = oneshot::channel();
+        let addr = match &self.write_target {
+            Some(t) => t.clone(),
+            None => addr.to_string(),
+        };
+        let batch = writes.take().unwrap_or_default();
+        self.commands
+            .send(UdpCommand::Send {
+                data: Bytes::copy_from_slice(buf),
+                addr,
+                writes: batch,
                 done: done_tx,
             })
             .await
@@ -408,8 +495,14 @@ impl ProxyPacketConn for Hy2PacketConn {
     }
 
     fn close(&self) -> Result<()> {
+        self.closer.close();
         let _ = self.commands.try_send(UdpCommand::Close);
         Ok(())
+    }
+
+    async fn writes_quiesced(&self) {
+        let _ = self.close();
+        self.close_state.quiesced().await;
     }
 }
 
@@ -503,6 +596,7 @@ impl ProxyAdapter for Hy2Adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn base_options() -> Hy2Options {
         Hy2Options {
@@ -684,5 +778,84 @@ mod tests {
             Err(other) => panic!("expected NotSupported, got {other:?}"),
             Ok(_) => panic!("oversized domain target must not associate"),
         }
+    }
+    /// Closing the adapter conn must not publish its write barrier when
+    /// the driver side is still holding the association. This controlled
+    /// mailbox stands in for the driver: the barrier completes only after
+    /// the unregister command is consumed and the driver half is settled.
+    #[tokio::test]
+    async fn packet_conn_write_barrier_waits_for_session_and_driver() {
+        use crate::hysteria2::Cmd;
+        use crate::hysteria2::{UdpCloseState, UdpSession};
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (_packet_tx, packet_rx) = mpsc::channel(1);
+        let close = UdpCloseState::new();
+        let driver_close = close.clone();
+        let session = UdpSession::new(3, cmd_tx, packet_rx, close, true);
+        let conn = Hy2PacketConn::new(session, None);
+
+        conn.close().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), conn.writes_quiesced())
+                .await
+                .is_err(),
+            "barrier must wait while the driver mailbox still owns the close"
+        );
+        let consumer = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if matches!(cmd, Cmd::UnregisterUdp { session_id: 3 }) {
+                    driver_close.mark_driver_done();
+                    return;
+                }
+            }
+            driver_close.mark_driver_done();
+        });
+        tokio::time::timeout(Duration::from_secs(1), consumer)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), conn.writes_quiesced())
+            .await
+            .unwrap();
+    }
+
+    /// A terminal receive error is association terminal state, not another
+    /// datagram that may wait behind a full inbound queue. With the queue
+    /// still full and the receiver alive, close must release the session
+    /// task rather than deadlocking the write-quiescence barrier.
+    #[tokio::test(flavor = "current_thread")]
+    async fn udp_recv_error_close_does_not_wait_for_full_packet_queue() {
+        use crate::hysteria2::{UdpCloseState, UdpSession};
+
+        let (driver_cmd_tx, _driver_cmd_rx) = mpsc::channel(1);
+        let (_adapter_cmd_tx, adapter_cmd_rx) = mpsc::channel(1);
+        let (driver_packet_tx, driver_packet_rx) = mpsc::channel(1);
+        let close = UdpCloseState::new();
+        let session_close = close.clone();
+        let session = UdpSession::new(9, driver_cmd_tx, driver_packet_rx, close.clone(), true);
+        let (packet_tx, packet_rx) = mpsc::channel(1);
+        packet_tx
+            .try_send(Ok((
+                Bytes::from_static(b"full"),
+                "127.0.0.1:53".parse().unwrap(),
+            )))
+            .expect("fill the adapter receive queue");
+        let task = tokio::spawn(run_udp_session(session, adapter_cmd_rx, packet_tx));
+
+        tokio::task::yield_now().await;
+        drop(driver_packet_tx);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        session_close.close();
+        // The bridge keeps the receiver alive while it waits for write
+        // quiescence. That ownership must not keep the session task stuck
+        // behind terminal-error delivery.
+        let _receiver_kept_alive_by_bridge = packet_rx;
+        tokio::time::timeout(Duration::from_millis(250), task)
+            .await
+            .expect("close must release the terminal receive-error path")
+            .expect("session task joins");
     }
 }

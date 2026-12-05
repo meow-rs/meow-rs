@@ -36,6 +36,11 @@ tokio = { version = "1", features = ["net", "sync", "time"] }
 bytes = { workspace = true }
 tracing = { workspace = true }
 socket2 = { workspace = true }
+# `outbound.rs`: the ephemeral port pool's randomized start (`rand`), the
+# conn shims' `#[async_trait]` impls, and the WG-policy `allowed` list type.
+rand = { workspace = true }
+async-trait = { workspace = true }
+ipnet = { workspace = true }
 
 # `force_recv_buffer` (SO_RCVBUFFORCE inside `enlarge_recv_buffer`) and
 # the batched-syscall types/constants in `endpoint.rs`: `sendmmsg`/

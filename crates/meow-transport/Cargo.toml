@@ -226,6 +226,7 @@ webpki-root-certs  = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 
 [dev-dependencies]
+libc = "0.2"
 # `test-util` enables paused-time tests (start_paused / time::advance) —
 # not part of tokio's `full` set.
 tokio        = { workspace = true, features = ["test-util"] }

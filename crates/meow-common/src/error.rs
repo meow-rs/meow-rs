@@ -18,6 +18,50 @@ fn is_local_limit(e: &io::Error) -> bool {
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<LocalResourceLimit>)
 }
 
+/// Explicit single-datagram size refusal. The type marker lets relay
+/// policy distinguish a healthy association's oversize packet from the
+/// whole `InvalidInput` class without matching text.
+#[derive(Debug, Error)]
+#[error("{0} udp: datagram exceeds path payload budget")]
+struct PerPacketPayloadBudget(&'static str);
+
+/// A per-packet payload-budget refusal: drop this datagram, keep the
+/// association. Only transport TX validators may construct it.
+pub fn per_packet_payload_budget_error(label: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, PerPacketPayloadBudget(label))
+}
+
+fn is_payload_budget(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<PerPacketPayloadBudget>)
+}
+
+/// Rebuild an `io::Error` across a storage/clone boundary without erasing
+/// the classification producers attached to it. `std::io::Error` is not
+/// cloneable, and `Error::new(kind, message)` would strip the private typed
+/// markers group health and relay policy read; raw errnos, explicit local
+/// admission pressure, typed per-packet budget refusals and errno-less
+/// `OutOfMemory` therefore round-trip through their original constructors.
+/// Other synthesized errors keep kind and display text.
+pub fn rebuild_io_error_preserving_type(e: &io::Error) -> io::Error {
+    if let Some(errno) = e.raw_os_error() {
+        return io::Error::from_raw_os_error(errno);
+    }
+    if let Some(inner) = e
+        .get_ref()
+        .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<LocalResourceLimit>)
+    {
+        return io::Error::new(e.kind(), LocalResourceLimit(inner.0));
+    }
+    if let Some(inner) = e
+        .get_ref()
+        .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<PerPacketPayloadBudget>)
+    {
+        return io::Error::new(e.kind(), PerPacketPayloadBudget(inner.0));
+    }
+    io::Error::new(e.kind(), e.to_string())
+}
+
 #[derive(Error, Debug)]
 pub enum MeowError {
     #[error("IO error: {0}")]
@@ -98,6 +142,31 @@ impl MeowError {
         }
     }
 
+    /// True when the error is an io error of exactly `kind`, at any
+    /// [`RelayHopFailed`] depth.
+    ///
+    /// [`RelayHopFailed`]: MeowError::RelayHopFailed
+    pub fn is_io_kind(&self, kind: io::ErrorKind) -> bool {
+        match self {
+            Self::Io(e) => e.kind() == kind,
+            Self::RelayHopFailed { source, .. } => source.is_io_kind(kind),
+            _ => false,
+        }
+    }
+
+    /// True only for the typed single-datagram payload-budget refusal,
+    /// at any [`RelayHopFailed`] depth. Generic `InvalidInput` remains
+    /// upstream failure policy.
+    ///
+    /// [`RelayHopFailed`]: MeowError::RelayHopFailed
+    pub fn is_per_packet_payload_budget(&self) -> bool {
+        match self {
+            Self::Io(e) => is_payload_budget(e),
+            Self::RelayHopFailed { source, .. } => source.is_per_packet_payload_budget(),
+            _ => false,
+        }
+    }
+
     /// Whether an `io::Error` carries a raw errno or an errno-less
     /// `OutOfMemory` allocation failure — a concrete socket failure that
     /// classification must not lose to a later context-only error.
@@ -170,9 +239,9 @@ impl MeowError {
 
     /// Wrap a transport-layer `io::Error` at an adapter boundary (e.g.
     /// `ss tcp connect: {e}`). An error carrying a preservable io
-    /// payload (raw errno, explicit admission limit, or errno-less
-    /// `OutOfMemory`), or one carrying the `Unsupported` capability
-    /// class, passes through as
+    /// payload (raw errno, explicit admission limit, typed per-packet
+    /// budget refusal, or errno-less `OutOfMemory`), or one carrying the
+    /// `Unsupported` capability class, passes through as
     /// `Io` verbatim — `Proxy`/`Other` stringification would erase the
     /// classification dead-marking reads to tell local resource
     /// exhaustion and capability refusals from member health (issues
@@ -180,7 +249,10 @@ impl MeowError {
     /// synthesized io errors keep the historical `{context}: {e}`
     /// `Proxy` shape.
     pub fn io_with(context: &str, e: io::Error) -> Self {
-        if Self::io_errno_backed(&e) || is_local_limit(&e) || e.kind() == io::ErrorKind::Unsupported
+        if Self::io_errno_backed(&e)
+            || is_local_limit(&e)
+            || is_payload_budget(&e)
+            || e.kind() == io::ErrorKind::Unsupported
         {
             Self::Io(e)
         } else {
@@ -244,6 +316,27 @@ pub type Result<T> = std::result::Result<T, MeowError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_budget_marker_survives_relay_hops_and_stays_narrow() {
+        let error = MeowError::Io(per_packet_payload_budget_error("masque"));
+        assert!(error.is_per_packet_payload_budget());
+        let nested = MeowError::RelayHopFailed {
+            hop: 1,
+            source: Box::new(error),
+        };
+        assert!(nested.is_per_packet_payload_budget());
+        assert!(nested.is_io_kind(io::ErrorKind::InvalidInput));
+        let boundary = MeowError::io_with("adapter", per_packet_payload_budget_error("masque"));
+        assert!(boundary.is_per_packet_payload_budget());
+
+        let generic = MeowError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "generic invalid input",
+        ));
+        assert!(!generic.is_per_packet_payload_budget());
+        assert!(generic.is_io_kind(io::ErrorKind::InvalidInput));
+    }
 
     #[test]
     fn explicit_admission_limit_survives_context_and_relay_hops() {

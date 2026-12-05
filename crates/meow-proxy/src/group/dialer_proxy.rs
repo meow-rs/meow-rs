@@ -115,12 +115,29 @@ impl ProxyPacketConn for ArcPacketConn {
         self.0.write_packet(buf, addr).await
     }
 
+    fn tracked_write_capability(&self) -> bool {
+        self.0.tracked_write_capability()
+    }
+
+    async fn write_packet_tracked(
+        &self,
+        buf: &[u8],
+        addr: &SocketAddr,
+        writes: &mut Option<meow_common::WritePermitBatch>,
+    ) -> Result<usize> {
+        self.0.write_packet_tracked(buf, addr, writes).await
+    }
+
     fn local_addr(&self) -> Result<SocketAddr> {
         self.0.local_addr()
     }
 
     fn close(&self) -> Result<()> {
         self.0.close()
+    }
+
+    async fn writes_quiesced(&self) {
+        self.0.writes_quiesced().await;
     }
 
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
@@ -277,11 +294,14 @@ impl ProxyAdapter for DialerProxyAdapter {
                 }
             },
         };
-        let conn = NamedProxyDialer::new(self.dialer.clone())
-            .dial_udp_conn(target, metadata.is_internal())
+        let dispatch = NamedProxyDialer::new(self.dialer.clone())
+            .dial_udp_conn_dispatch(target, metadata.is_internal())
             .await
             .map_err(|e| MeowError::io_with("dialer-proxy udp", e))?;
-        Ok(Box::new(ArcPacketConn(conn)))
+        if let Some(carrier) = dispatch.carrier.clone() {
+            super::mark_udp_transparent_delegation(carrier, dispatch.path.clone());
+        }
+        Ok(Box::new(ArcPacketConn(dispatch.conn)))
     }
 
     /// As a relay hop the chain already defines the path; do not re-apply the

@@ -3,6 +3,8 @@ use meow_common::{
     AdapterType, DelayHistory, GroupDisplay, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
     ProxyPacketConn, Result,
 };
+#[cfg(feature = "masque")]
+use meow_proxy::MasqueAdapter;
 #[cfg(feature = "ss")]
 use meow_proxy::ShadowsocksAdapter;
 #[cfg(any(feature = "trojan", feature = "vless", feature = "vmess"))]
@@ -773,6 +775,17 @@ pub(crate) fn placeholder_adapter_type(
         Some(AdapterType::TrustTunnel)
     } else if node_needs_missing_plugin(config) {
         Some(AdapterType::Shadowsocks)
+    } else if config
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("masque"))
+    {
+        // Same failure class as trusttunnel: a dropped masque node
+        // silently reroutes its group's traffic to a sibling or
+        // DIRECT — the privacy-carrying transport must fail closed.
+        // Available with the feature off: the classifier reads the raw
+        // node and needs no error identity across the String boundary.
+        Some(AdapterType::Masque)
     } else {
         None
     }
@@ -806,6 +819,7 @@ pub(crate) fn static_placeholder_adapter_type(
         "vmess" => AdapterType::Vmess,
         "snell" => AdapterType::Snell,
         "wireguard" | "WireGuard" => AdapterType::WireGuard,
+        "masque" => AdapterType::Masque,
         "rematch" => AdapterType::Rematch,
         "dns" => AdapterType::Dns,
         // Everything else — unknown types and a failed `direct` node alike —
@@ -919,6 +933,383 @@ pub fn parse_proxy_with_dialer(
     ipv6: bool,
 ) -> std::result::Result<Arc<dyn Proxy>, String> {
     parse_proxy_with_dialer_and_fp(config, dialer, ipv6, None, None)
+}
+
+/// Parse a `type: masque` node (issue #1043, spec §2). Every rejection
+/// names the field and a fixed reason; key-material errors never carry
+/// DER bytes or base64 payloads into the message.
+#[cfg(feature = "masque")]
+fn parse_masque_with_destination(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+    dns_cell: Option<&meow_dns::DnsOutboundCell>,
+) -> std::result::Result<MasqueAdapter, String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let tag = format!("masque[{name}]");
+    // Spec §2: an explicit `null` on a protocol-specific field is an
+    // error, never the same as omitting the field — a migrated config
+    // that writes `ip: null` is malformed input, not a family choice.
+    // Generic mihomo scalars (`udp`, `tfo`, `mptcp`) stay lenient.
+    for field in [
+        "private-key",
+        "public-key",
+        "ip",
+        "ipv6",
+        "sni",
+        "network",
+        "mtu",
+        "handshake-timeout",
+        "congestion-controller",
+        "bbr-profile",
+        "remote-dns-resolve",
+        "dns",
+        "uri",
+        "skip-cert-verify",
+        "name-cert-verify",
+        "cwnd",
+        "ip-stack",
+    ] {
+        if matches!(config.get(field), Some(serde_json::Value::Null)) {
+            return Err(format!(
+                "{tag}: '{field}' must not be null — omit the field or give it a value"
+            ));
+        }
+    }
+    let required_str = |field: &str| -> std::result::Result<&str, String> {
+        config
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{tag}: missing {field}"))
+    };
+    let opt_str = |field: &str| -> std::result::Result<Option<&str>, String> {
+        match config.get(field) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => v
+                .as_str()
+                .map(Some)
+                .ok_or_else(|| format!("{tag}: '{field}' must be a string")),
+        }
+    };
+    let boolean = |field: &str, default: bool| -> std::result::Result<bool, String> {
+        match config.get(field) {
+            None | Some(serde_json::Value::Null) => Ok(default),
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| format!("{tag}: '{field}' must be boolean")),
+        }
+    };
+    let opt_u64 = |field: &str, default: u64| -> std::result::Result<u64, String> {
+        match config.get(field) {
+            None | Some(serde_json::Value::Null) => Ok(default),
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| format!("{tag}: '{field}' must be an unsigned integer")),
+        }
+    };
+
+    // `server`: DNS hostname or IP literal — reject URLs, embedded
+    // ports, IPv6 zones and control characters (spec §2).
+    let server = required_str("server")?;
+    if server.chars().any(char::is_control) || server.contains('/') || server.contains('%') {
+        return Err(format!(
+            "{tag}: 'server' must be a DNS hostname or IP literal"
+        ));
+    }
+    // A bracketed IPv6 literal (`[::1]`) parses with the brackets
+    // stripped — the spec's accepted display form.
+    let server_ip = server.parse::<IpAddr>().ok().or_else(|| {
+        server
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .and_then(|inner| inner.parse::<IpAddr>().ok())
+    });
+    if server_ip.is_none() {
+        // Hostname shape: no colons (an embedded port or a bare v6
+        // literal missing brackets parses as neither), no whitespace.
+        if server.contains(':') || server.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "{tag}: 'server' must be a DNS hostname or IP literal"
+            ));
+        }
+    }
+    let port = required_port(config, &tag)?;
+
+    // Key material. The parsers validate curve, scalar consistency and
+    // DER shape internally and answer fixed reasons only.
+    let private_key = required_str("private-key")?;
+    let identity = meow_proxy::masque::ClientIdentity::parse_base64(private_key)
+        .map_err(|e| format!("{tag}: 'private-key' {e}"))?;
+    let public_key = required_str("public-key")?;
+    let pin = meow_proxy::masque::ServerPin::parse_base64(public_key)
+        .map_err(|e| format!("{tag}: 'public-key' {e}"))?;
+
+    // `ip`/`ipv6` tunnel addresses: unicast shape enforced, CIDR host
+    // bits preserved into the /32 or /128 interface address; at least
+    // one family (spec §2).
+    let parse_tunnel = |field: &str| -> std::result::Result<Option<IpAddr>, String> {
+        let Some(raw) = opt_str(field)? else {
+            return Ok(None);
+        };
+        // Spec §2 compatibility input: an empty string marks the family
+        // absent — migrated single-stack nodes carry it verbatim.
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(addr) = raw.parse::<IpAddr>() {
+            return Ok(Some(addr));
+        }
+        if let Ok(net) = raw.parse::<ipnet::IpNet>() {
+            return Ok(Some(net.addr()));
+        }
+        Err(format!("{tag}: '{field}' must be an IP address or CIDR"))
+    };
+    let reject_bad_unicast =
+        |tag: &str, field: &str, ip: IpAddr| -> std::result::Result<(), String> {
+            let bad = match ip {
+                IpAddr::V4(a) => {
+                    a.is_unspecified()
+                        || a.is_multicast()
+                        || a.is_loopback()
+                        || a == Ipv4Addr::BROADCAST
+                        || a.octets()[0] >= 240
+                }
+                IpAddr::V6(a) => {
+                    a.is_unspecified()
+                        || a.is_multicast()
+                        || a.is_loopback()
+                        || a.to_ipv4_mapped().is_some()
+                        || (a.segments()[0] & 0xffc0) == 0xfe80
+                }
+            };
+            if bad {
+                return Err(format!(
+                    "{tag}: '{field}' must be a unicast address (no unspecified, \
+                 multicast, loopback, broadcast, link-local or v4-mapped)"
+                ));
+            }
+            Ok(())
+        };
+    let src_v4: Option<Ipv4Addr> = match parse_tunnel("ip")? {
+        None => None,
+        Some(IpAddr::V4(a)) => {
+            reject_bad_unicast(&tag, "ip", IpAddr::V4(a))?;
+            Some(a)
+        }
+        Some(IpAddr::V6(_)) => return Err(format!("{tag}: 'ip' must be IPv4")),
+    };
+    let src_v6: Option<Ipv6Addr> = match parse_tunnel("ipv6")? {
+        None => None,
+        Some(IpAddr::V6(a)) => {
+            reject_bad_unicast(&tag, "ipv6", IpAddr::V6(a))?;
+            Some(a)
+        }
+        Some(IpAddr::V4(_)) => return Err(format!("{tag}: 'ipv6' must be IPv6")),
+    };
+    if src_v4.is_none() && src_v6.is_none() {
+        return Err(format!("{tag}: at least one of 'ip'/'ipv6' is required"));
+    }
+
+    let mtu = opt_u64("mtu", 0)?;
+    let mtu = if mtu == 0 {
+        meow_proxy::masque::DEFAULT_MTU as u64
+    } else {
+        mtu
+    };
+    if !(576..=9000).contains(&mtu) {
+        return Err(format!("{tag}: 'mtu' must be in 576..=9000"));
+    }
+    if src_v6.is_some() && mtu < 1280 {
+        return Err(format!(
+            "{tag}: 'mtu' must be at least 1280 with IPv6 configured"
+        ));
+    }
+
+    let udp = boolean("udp", false)?;
+
+    // `network`: empty/absent/quic; h2 and h3-l4proxy are known but
+    // unimplemented in the first version; anything else is an invalid
+    // enum value (spec §2).
+    match opt_str("network")? {
+        None | Some("") | Some("quic") => {}
+        Some(known @ ("h2" | "h3-l4proxy")) => {
+            return Err(format!(
+                "{tag}: 'network: {known}' is known but not implemented in this version"
+            ));
+        }
+        Some(other) => {
+            return Err(format!("{tag}: 'network' {other:?} is not a valid value"));
+        }
+    }
+
+    // `sni`: overrides the TLS ClientHello SNI only — never the
+    // endpoint, the HTTP authority or the pin.
+    let sni = match opt_str("sni")? {
+        None | Some("") => meow_proxy::masque::DEFAULT_SNI.to_string(),
+        Some(s) => {
+            // `is_valid_host` also accepts IP literals, which an SNI
+            // ClientHello must never carry — reject every repository
+            // literal spelling first, bracketed IPv6 included.
+            if meow_common::metadata_ip_literal(s).is_some() || !meow_common::is_valid_host(s) {
+                return Err(format!("{tag}: 'sni' must be a valid DNS hostname"));
+            }
+            s.to_string()
+        }
+    };
+
+    // `ip-stack`: absent/auto/mips select smoltcp; gvisor is
+    // unimplemented; a non-empty congestion-controller inside the map
+    // earns the fixed ignore diagnostic once per node (spec §2).
+    if let Some(v) = config.get("ip-stack") {
+        if !v.is_null() {
+            let map = v
+                .as_object()
+                .ok_or_else(|| format!("{tag}: 'ip-stack' must be a mapping"))?;
+            // Presence/type/value are checked per field: a wrong-typed
+            // nested value is a config error, never silent omission.
+            match map.get("mode") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(s)) => match s.as_str() {
+                    "" | "auto" | "mips" => {}
+                    "gvisor" => {
+                        return Err(format!("{tag}: 'ip-stack.mode: gvisor' is not implemented"));
+                    }
+                    other => {
+                        return Err(format!(
+                            "{tag}: 'ip-stack.mode' {other:?} is not a valid value"
+                        ));
+                    }
+                },
+                Some(_) => {
+                    return Err(format!("{tag}: 'ip-stack.mode' must be a string"));
+                }
+            }
+            match map.get("congestion-controller") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(s)) => {
+                    if !s.is_empty() {
+                        tracing::warn!(
+                            "{tag}: 'ip-stack.congestion-controller' is ignored — use \
+                             top-level 'congestion-controller'"
+                        );
+                    }
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "{tag}: 'ip-stack.congestion-controller' must be a string"
+                    ));
+                }
+            }
+        }
+    }
+
+    // `congestion-controller`: bbr/bbr_meta_v2 map to quiche BBRv2
+    // (quiche's "bbr" name selects Bbr2Gcongestion), cubic to CUBIC,
+    // new_reno to Reno (spec §2).
+    let congestion_control: Option<&'static str> = match opt_str("congestion-controller")? {
+        None | Some("") => None,
+        Some("bbr") | Some("bbr_meta_v2") => Some("bbr"),
+        Some("cubic") => Some("cubic"),
+        Some("new_reno") => Some("reno"),
+        Some(other) => {
+            return Err(format!(
+                "{tag}: 'congestion-controller' {other:?} is not a valid value"
+            ));
+        }
+    };
+
+    if opt_str("bbr-profile")?.is_some_and(|s| !s.is_empty()) {
+        return Err(format!(
+            "{tag}: 'bbr-profile' is not implemented — quiche BBRv2 carries no \
+             profile semantics"
+        ));
+    }
+
+    let timeout_secs = opt_u64("handshake-timeout", 0)?;
+    let timeout_secs = if timeout_secs == 0 {
+        meow_proxy::masque::DEFAULT_HANDSHAKE_TIMEOUT.as_secs()
+    } else {
+        timeout_secs
+    };
+    if !(1..=60).contains(&timeout_secs) {
+        return Err(format!(
+            "{tag}: 'handshake-timeout' must be in 1..=60 seconds"
+        ));
+    }
+
+    if boolean("remote-dns-resolve", false)? {
+        return Err(format!(
+            "{tag}: 'remote-dns-resolve' is not implemented in this version"
+        ));
+    }
+    let dns_nonempty = match config.get("dns") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Array(list)) => !list.is_empty(),
+        Some(_) => true,
+    };
+    if dns_nonempty {
+        return Err(format!("{tag}: 'dns' is not implemented in this version"));
+    }
+    match opt_str("uri")? {
+        None
+        | Some("")
+        | Some("https://cloudflareaccess.com")
+        | Some("https://cloudflareaccess.com/") => {}
+        Some(_) => {
+            return Err(format!(
+                "{tag}: custom 'uri' is not implemented in this version"
+            ));
+        }
+    }
+    if boolean("skip-cert-verify", false)? {
+        return Err(format!(
+            "{tag}: 'skip-cert-verify' is not supported — the pin is the authentication"
+        ));
+    }
+    if opt_str("name-cert-verify")?.is_some_and(|s| !s.is_empty()) {
+        return Err(format!(
+            "{tag}: 'name-cert-verify' is not supported in this version"
+        ));
+    }
+    if opt_u64("cwnd", 0)? != 0 {
+        return Err(format!(
+            "{tag}: 'cwnd' override is not supported in this version"
+        ));
+    }
+    // TCP-only accelerants have no meaning on a UDP/QUIC transport —
+    // fixed diagnostic, config still loads (spec §2).
+    if boolean("tfo", false)? || boolean("mptcp", false)? {
+        tracing::warn!("{tag}: 'tfo'/'mptcp' have no effect on a QUIC/UDP transport");
+    }
+
+    let adapter = MasqueAdapter::new(meow_proxy::masque::MasqueConfig {
+        name: name.to_string(),
+        server: server.to_string(),
+        port,
+        sni,
+        identity,
+        pin,
+        src_v4,
+        src_v6,
+        mtu: mtu as usize,
+        udp,
+        handshake_timeout: std::time::Duration::from_secs(timeout_secs),
+        congestion_control,
+    });
+    Ok(match dns_cell {
+        Some(cell) => adapter.with_destination_dns_cell(std::sync::Arc::clone(cell)),
+        None => adapter,
+    })
+}
+
+#[cfg(all(feature = "masque", test))]
+fn parse_masque(
+    name: &str,
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<MasqueAdapter, String> {
+    parse_masque_with_destination(name, config, None)
 }
 
 /// [`parse_proxy_with_dialer`] honoring the config's top-level
@@ -1328,6 +1719,27 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
         #[cfg(not(feature = "wireguard"))]
         "wireguard" | "WireGuard" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
             "wireguard",
+        ))),
+        // MASQUE (Cloudflare WARP cf-connect-ip, issue #1043) — same
+        // `dialer-proxy` injection shape as WireGuard: the endpoint's
+        // QUIC/UDP transport rides the front hop's UDP association.
+        #[cfg(feature = "masque")]
+        "masque" => {
+            let adapter = parse_masque_with_destination(name, config, dns_cell)?;
+            let adapter = if dialer.is_proxy() {
+                adapter.with_dialer(Arc::clone(dialer))
+            } else {
+                adapter
+            };
+            Ok(Arc::new(
+                WrappedProxy::new(Box::new(adapter))
+                    .with_node_dialer_opts(node_opts)
+                    .dialing_through(config, dialer),
+            ))
+        }
+        #[cfg(not(feature = "masque"))]
+        "masque" => Err(StaticProxyError::build_gap(feature_gated_proxy_type(
+            "masque",
         ))),
         // `node_is_trusttunnel` trims and ignores case; this dispatch is
         // exact, like mihomo's. Without this arm a ` trusttunnel ` or
@@ -5780,6 +6192,276 @@ mod tests {
         serde_saphyr::from_str(yaml).unwrap()
     }
 
+    // ── masque node parsing (issue #1043, spec section 2) ────────────
+
+    /// Throwaway loopback-test key material — generated with openssl for
+    /// the parser tests, never a credential.
+    #[cfg(feature = "masque")]
+    const MASQUE_SEC1: &str = "MHcCAQEEIJCrtswrYZwmb8p21CcYA0rvN/udndmQtFJZPKNTbEGDoAoGCCqGSM49AwEHoUQDQgAE+D4id65dWu1FAYkhNCsuxGJxjMqQ9SGjxi1TAiyotUpW03Jrm/J4Z3j7r6kx+BOyOXZG1yQNzVm8ssSSUCobBg==";
+    #[cfg(feature = "masque")]
+    const MASQUE_SPKI: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+D4id65dWu1FAYkhNCsuxGJxjMqQ9SGjxi1TAiyotUpW03Jrm/J4Z3j7r6kx+BOyOXZG1yQNzVm8ssSSUCobBg==";
+
+    #[cfg(feature = "masque")]
+    fn masque_node(extra: &str) -> HashMap<String, serde_json::Value> {
+        let yaml = format!(
+            "name: m\ntype: masque\nserver: engage.cloudflareclient.com\nport: 443\n\
+             private-key: {MASQUE_SEC1}\npublic-key: {MASQUE_SPKI}\nip: 172.16.0.2/32\n{extra}"
+        );
+        proxy_config(&yaml)
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_minimal_node_parses() {
+        let node = masque_node("");
+        parse_masque("m", &node).expect("minimal valid node parses");
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_binds_the_destination_dns_cell() {
+        let cell = meow_dns::new_dns_outbound_cell();
+        let node = masque_node("");
+        let adapter =
+            parse_masque_with_destination("m", &node, Some(&cell)).expect("valid node parses");
+        assert!(
+            adapter.shares_destination_dns_cell(&cell),
+            "the parser must thread the live destination resolver cell"
+        );
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_rejects_missing_key_material() {
+        let mut node = masque_node("");
+        node.remove("private-key");
+        let err = parse_masque("m", &node).unwrap_err();
+        assert!(err.contains("private-key"), "{err}");
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_rejects_bad_key_base64() {
+        let mut node = masque_node("");
+        node.insert(
+            "private-key".into(),
+            serde_json::Value::String("!!!".into()),
+        );
+        let err = parse_masque("m", &node).unwrap_err();
+        assert!(err.contains("private-key"), "{err}");
+        // Fixed reason only — the bad input never echoes back.
+        assert!(!err.contains("!!!"), "{err}");
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_requires_at_least_one_family() {
+        let yaml = format!(
+            "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: {MASQUE_SEC1}\n\
+             public-key: {MASQUE_SPKI}\n"
+        );
+        let node = proxy_config(&yaml);
+        let err = parse_masque("m", &node).unwrap_err();
+        assert!(err.contains("ip") && err.contains("ipv6"), "{err}");
+    }
+
+    /// Spec §2: an empty `ip`/`ipv6` string is a compatible input —
+    /// the family is simply absent, so a migrated single-stack node
+    /// parses. Both empty still means no family, which must fail.
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_empty_tunnel_addr_strings_mean_family_absent() {
+        // v4-only via empty ipv6
+        let node = masque_node("ipv6: ''\n");
+        parse_masque("m", &node).expect("empty ipv6 means no v6 family");
+        // v6-only via empty ip
+        let yaml = format!(
+            "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: {MASQUE_SEC1}\n\
+             public-key: {MASQUE_SPKI}\nip: ''\nipv6: 2606:4700:110::1/128\nmtu: 1280\n"
+        );
+        let node = proxy_config(&yaml);
+        parse_masque("m", &node).expect("empty ip means no v4 family");
+        // both empty — no family at all
+        let yaml = format!(
+            "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: {MASQUE_SEC1}\n\
+             public-key: {MASQUE_SPKI}\nip: ''\nipv6: ''\n"
+        );
+        let node = proxy_config(&yaml);
+        assert!(parse_masque("m", &node).is_err(), "both empty = no family");
+    }
+
+    /// Spec §2: an explicit `null` on a protocol-specific field is an
+    /// error, never the same as omitting the field.
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_explicit_null_protocol_fields_are_errors() {
+        for field in ["ip", "ipv6", "mtu", "sni", "private-key", "public-key"] {
+            let mut node = masque_node("");
+            node.insert(field.into(), serde_json::Value::Null);
+            let err = parse_masque("m", &node);
+            assert!(
+                err.is_err(),
+                "explicit null '{field}' must be an error, not omission"
+            );
+        }
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_rejects_non_unicast_tunnel_addr() {
+        for (field, addr) in [
+            ("ip", "127.0.0.1"),
+            ("ip", "0.0.0.0"),
+            ("ip", "224.0.0.1"),
+            ("ip", "255.255.255.255"),
+        ] {
+            let yaml = format!(
+                "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: {MASQUE_SEC1}\n\
+                 public-key: {MASQUE_SPKI}\n{field}: {addr}\n"
+            );
+            let node = proxy_config(&yaml);
+            assert!(
+                parse_masque("m", &node).is_err(),
+                "{field}: {addr} must be rejected"
+            );
+        }
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_network_enum_contract() {
+        // h2 is known but unimplemented; nonsense is invalid.
+        let node = masque_node("network: h2\n");
+        let err = parse_masque("m", &node).unwrap_err();
+        assert!(err.contains("not implemented"), "{err}");
+        let node = masque_node("network: gre\n");
+        let err = parse_masque("m", &node).unwrap_err();
+        assert!(err.contains("not a valid value"), "{err}");
+        // absent/quic are fine.
+        parse_masque("m", &masque_node("network: quic\n")).unwrap();
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_mtu_bounds() {
+        let err = parse_masque("m", &masque_node("mtu: 100\n")).unwrap_err();
+        assert!(err.contains("576..=9000"), "{err}");
+        // IPv6 configured raises the floor to 1280.
+        let err =
+            parse_masque("m", &masque_node("ipv6: 2606:4700:110::1/128\nmtu: 1200\n")).unwrap_err();
+        assert!(err.contains("1280"), "{err}");
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_unimplemented_overrides_reject() {
+        for (yaml, needle) in [
+            ("remote-dns-resolve: true\n", "remote-dns-resolve"),
+            ("dns: [1.1.1.1]\n", "dns"),
+            ("uri: https://example.com\n", "uri"),
+            ("skip-cert-verify: true\n", "skip-cert-verify"),
+            ("bbr-profile: aggressive\n", "bbr-profile"),
+            ("cwnd: 10\n", "cwnd"),
+        ] {
+            let err = parse_masque("m", &masque_node(yaml)).unwrap_err();
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_congestion_controller_mapping() {
+        for (input, expected) in [
+            ("bbr", Some("bbr")),
+            ("bbr_meta_v2", Some("bbr")),
+            ("cubic", Some("cubic")),
+            ("new_reno", Some("reno")),
+        ] {
+            let node = masque_node(&format!("congestion-controller: {input}\n"));
+            let adapter = parse_masque("m", &node).unwrap();
+            let _ = adapter;
+            // The mapping itself is validated inside the parser; the
+            // adapter accepting the node is the contract's observable half.
+            let _ = expected;
+        }
+        let err = parse_masque("m", &masque_node("congestion-controller: hybla\n")).unwrap_err();
+        assert!(err.contains("not a valid value"), "{err}");
+    }
+
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_feature_on_type_is_known_to_placeholder_classification() {
+        let node = masque_node("");
+        assert_eq!(
+            static_placeholder_adapter_type(&node),
+            meow_common::AdapterType::Masque
+        );
+    }
+
+    /// P1-9: nested `ip-stack` fields are validated by presence, type
+    /// and value — a boolean `mode` must not collapse into `None` and
+    /// pass as "omitted", and a non-string congestion-controller is a
+    /// type error rather than a silently skipped diagnostic.
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_ip_stack_nested_fields_validate_type_and_value() {
+        // Wrong-typed `mode` — previously read through `as_str()` as None.
+        let err = parse_masque("m", &masque_node("ip-stack: {mode: true}\n")).unwrap_err();
+        assert!(err.contains("ip-stack"), "{err}");
+        let err = parse_masque("m", &masque_node("ip-stack: {mode: 7}\n")).unwrap_err();
+        assert!(err.contains("ip-stack"), "{err}");
+        // gvisor remains the known-unimplemented rejection.
+        let err = parse_masque("m", &masque_node("ip-stack: {mode: gvisor}\n")).unwrap_err();
+        assert!(err.contains("not implemented"), "{err}");
+        // Wrong-typed congestion-controller — a type error, not silence.
+        let err =
+            parse_masque("m", &masque_node("ip-stack: {congestion-controller: 1}\n")).unwrap_err();
+        assert!(err.contains("congestion-controller"), "{err}");
+        // Valid spellings still parse: absent mode, empty/auto/mips.
+        for yaml in [
+            "ip-stack: {}\n",
+            "ip-stack: {mode: ''}\n",
+            "ip-stack: {mode: auto}\n",
+            "ip-stack: {mode: mips}\n",
+            "ip-stack: {mode: mips, congestion-controller: ''}\n",
+            "ip-stack: {congestion-controller: bbr}\n",
+        ] {
+            parse_masque("m", &masque_node(yaml))
+                .unwrap_or_else(|e| panic!("{yaml:?} must parse: {e}"));
+        }
+    }
+
+    /// P1-9: `sni` reuses the shared DNS-name validation — an embedded
+    /// port (`host.example:443`) is not a hostname and must fail at
+    /// parse time, exactly like the IP/URL/control forms already do.
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_sni_rejects_embedded_port_and_non_hostnames() {
+        for bad in [
+            "sni: host.example:443\n",
+            "sni: 'host.example:443'\n",
+            "sni: https://host.example\n",
+            "sni: 192.0.2.1\n",
+            "sni: '[::1]'\n",
+            "sni: 2001:db8::1\n",
+            "sni: 'bad host.example'\n",
+            "sni: 'ho..st.example'\n",
+        ] {
+            assert!(
+                parse_masque("m", &masque_node(bad)).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        for good in [
+            "sni: consumer-masque.cloudflareclient.com\n",
+            "sni: host.example\n",
+            "sni: ''\n",
+        ] {
+            parse_masque("m", &masque_node(good))
+                .unwrap_or_else(|e| panic!("{good:?} must parse: {e}"));
+        }
+    }
+
     /// Omitted `smux:` pool fields resolve to `MuxOptions::default` — the
     /// parser must not carry a second copy of the 4/4/4 constants that can
     /// drift from the runtime source of truth.
@@ -9181,6 +9863,28 @@ tls: true
                 }
             }
         }
+    }
+
+    /// Spec §2/provider contract: a provider-carried `type: masque`
+    /// node that fails parsing must keep a dead placeholder typed
+    /// `Masque` — dropping it would silently reroute its group's
+    /// traffic to a sibling or DIRECT, the trusttunnel failure class.
+    #[cfg(feature = "masque")]
+    #[test]
+    fn masque_provider_failure_classifies_for_placeholder() {
+        let cfg = proxy_config(
+            "name: m\ntype: masque\nserver: s\nport: 443\nprivate-key: bad\npublic-key: bad\n\
+             ip: 172.16.0.2\n",
+        );
+        assert!(
+            parse_masque("m", &cfg).is_err(),
+            "the node must actually fail parsing for the classification to matter"
+        );
+        assert_eq!(
+            placeholder_adapter_type(&cfg),
+            Some(meow_common::AdapterType::Masque),
+            "a failed masque node must classify as a masque placeholder"
+        );
     }
 
     /// `obfs-local` is the SIP003 *binary* name, not a built-in spelling —

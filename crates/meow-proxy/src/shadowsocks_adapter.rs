@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use meow_common::atomic::{checked_increment, AtomicU};
 use meow_common::{
     AdapterType, MeowError, Metadata, Network, PollPacketConn, ProxyAdapter, ProxyConn,
-    ProxyHealth, ProxyPacketConn, Result,
+    ProxyHealth, ProxyPacketConn, Result, WritePermitBatch,
 };
 #[cfg(feature = "ss-obfs")]
 use meow_transport::simple_obfs::client::{HttpObfs, TlsObfs};
@@ -952,10 +952,14 @@ pub fn sanitize_server_config_error(err: &shadowsocks::config::ServerConfigError
             format!("invalid base64 iPSK encoding for {method}")
         }
         E::InvalidKeyLength(method, expected, found) => {
-            format!("invalid key length for {method}: expecting {expected} bytes, but found {found} bytes")
+            format!(
+                "invalid key length for {method}: expecting {expected} bytes, but found {found} bytes"
+            )
         }
         E::InvalidUserKeyLength(method, expected, found) => {
-            format!("invalid iPSK length for {method}: expecting {expected} bytes, but found {found} bytes")
+            format!(
+                "invalid iPSK length for {method}: expecting {expected} bytes, but found {found} bytes"
+            )
         }
     }
 }
@@ -1434,6 +1438,100 @@ impl SsPacketConn {
             write_target,
         }
     }
+    async fn write_packet_inner(
+        &self,
+        buf: &[u8],
+        addr: &SocketAddr,
+        writes: &mut Option<WritePermitBatch>,
+        tracked: bool,
+    ) -> Result<usize> {
+        let writes = writes.take().unwrap_or_default();
+        // A front-side domain association stamps its bound name as the
+        // decrypted target; otherwise the caller's per-packet addr rules.
+        let arg_target;
+        let target = match &self.write_target {
+            Some(t) => t,
+            None => {
+                arg_target = Address::SocketAddress(*addr);
+                &arg_target
+            }
+        };
+        // An exhausted packet-ID space kills the association: the tunnel
+        // drops the session on this error and the next datagram re-dials
+        // under a fresh `SsUdpSession` — sslocal's recovery on counter
+        // overflow (socket reset + session renewal).
+        let Some(control) = self.session.send_control() else {
+            return Err(MeowError::Proxy(
+                "ss udp: client packet-ID space exhausted".into(),
+            ));
+        };
+        match &self.io {
+            SsUdpIo::Raw(socket) => {
+                // ProxySocket::send_with_ctrl returns the encrypted packet size
+                // (with protocol overhead), but callers expect the payload size.
+                socket
+                    .send_with_ctrl(target, &control, buf)
+                    .await
+                    .map_err(|e| MeowError::Proxy(format!("ss udp send: {e}")))?;
+            }
+            SsUdpIo::Chained {
+                conn,
+                remote,
+                context,
+                method,
+                key,
+                identity_keys,
+            } => {
+                // Same bytes `ProxySocket::send_with_ctrl` emits — the SS
+                // header + target are inside the ciphertext; the wire
+                // datagram always goes to `remote` (the SS server's UDP
+                // endpoint bound by the front's association).
+                let mut send_buf = bytes::BytesMut::with_capacity(buf.len() + 256);
+                encrypt_client_payload(
+                    context,
+                    *method,
+                    key,
+                    target,
+                    &control,
+                    identity_keys,
+                    buf,
+                    &mut send_buf,
+                );
+                // AEAD-2022 overhead (header + EIH + up to 900 B padding +
+                // addr + tag) can push ciphertext past u16::MAX for a legal
+                // max-size UDP payload. Every stream-framed front encodes
+                // datagrams with a u16 length — a wrap would desync the
+                // front's stream permanently, so error the association like
+                // EMSGSIZE does on the raw socket.
+                if send_buf.len() > u16::MAX as usize {
+                    return Err(MeowError::Proxy(format!(
+                        "ss udp: chained datagram {}B exceeds u16 frame limit",
+                        send_buf.len()
+                    )));
+                }
+                // A datagram conn must be atomic — a short write means the
+                // front truncated ciphertext, which no retry can repair.
+                // `write_dst` is the literal for `Addr` targets and an
+                // advisory placeholder for a name-bound front conn (it
+                // stamps its own resolved target).
+                let mut inherited = Some(writes);
+                let sent = if tracked {
+                    conn.write_packet_tracked(&send_buf, &remote.write_dst(), &mut inherited)
+                        .await?
+                } else {
+                    conn.write_packet(&send_buf, &remote.write_dst()).await?
+                };
+                drop(inherited);
+                if sent != send_buf.len() {
+                    return Err(MeowError::Proxy(format!(
+                        "ss udp: front conn truncated datagram ({sent}/{} B)",
+                        send_buf.len()
+                    )));
+                }
+            }
+        }
+        Ok(buf.len())
+    }
 }
 
 #[async_trait]
@@ -1527,84 +1625,29 @@ impl ProxyPacketConn for SsPacketConn {
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
-        // A front-side domain association stamps its bound name as the
-        // decrypted target; otherwise the caller's per-packet addr rules.
-        let arg_target;
-        let target = match &self.write_target {
-            Some(t) => t,
-            None => {
-                arg_target = Address::SocketAddress(*addr);
-                &arg_target
-            }
-        };
-        // An exhausted packet-ID space kills the association: the tunnel
-        // drops the session on this error and the next datagram re-dials
-        // under a fresh `SsUdpSession` — sslocal's recovery on counter
-        // overflow (socket reset + session renewal).
-        let Some(control) = self.session.send_control() else {
-            return Err(MeowError::Proxy(
-                "ss udp: client packet-ID space exhausted".into(),
-            ));
-        };
+        let mut writes = Some(WritePermitBatch::new());
+        self.write_packet_inner(buf, addr, &mut writes, false).await
+    }
+
+    fn tracked_write_capability(&self) -> bool {
         match &self.io {
-            SsUdpIo::Raw(socket) => {
-                // ProxySocket::send_with_ctrl returns the encrypted packet size
-                // (with protocol overhead), but callers expect the payload size.
-                socket
-                    .send_with_ctrl(target, &control, buf)
-                    .await
-                    .map_err(|e| MeowError::Proxy(format!("ss udp send: {e}")))?;
-            }
-            SsUdpIo::Chained {
-                conn,
-                remote,
-                context,
-                method,
-                key,
-                identity_keys,
-            } => {
-                // Same bytes `ProxySocket::send_with_ctrl` emits — the SS
-                // header + target are inside the ciphertext; the wire
-                // datagram always goes to `remote` (the SS server's UDP
-                // endpoint bound by the front's association).
-                let mut send_buf = bytes::BytesMut::with_capacity(buf.len() + 256);
-                encrypt_client_payload(
-                    context,
-                    *method,
-                    key,
-                    target,
-                    &control,
-                    identity_keys,
-                    buf,
-                    &mut send_buf,
-                );
-                // AEAD-2022 overhead (header + EIH + up to 900 B padding +
-                // addr + tag) can push ciphertext past u16::MAX for a legal
-                // max-size UDP payload. Every stream-framed front encodes
-                // datagrams with a u16 length — a wrap would desync the
-                // front's stream permanently, so error the association like
-                // EMSGSIZE does on the raw socket.
-                if send_buf.len() > u16::MAX as usize {
-                    return Err(MeowError::Proxy(format!(
-                        "ss udp: chained datagram {}B exceeds u16 frame limit",
-                        send_buf.len()
-                    )));
-                }
-                // A datagram conn must be atomic — a short write means the
-                // front truncated ciphertext, which no retry can repair.
-                // `write_dst` is the literal for `Addr` targets and an
-                // advisory placeholder for a name-bound front conn (it
-                // stamps its own resolved target).
-                let sent = conn.write_packet(&send_buf, &remote.write_dst()).await?;
-                if sent != send_buf.len() {
-                    return Err(MeowError::Proxy(format!(
-                        "ss udp: front conn truncated datagram ({sent}/{} B)",
-                        send_buf.len()
-                    )));
-                }
-            }
+            SsUdpIo::Raw(_) => true,
+            SsUdpIo::Chained { conn, .. } => conn.tracked_write_capability(),
         }
-        Ok(buf.len())
+    }
+
+    async fn write_packet_tracked(
+        &self,
+        buf: &[u8],
+        addr: &SocketAddr,
+        writes: &mut Option<WritePermitBatch>,
+    ) -> Result<usize> {
+        if !self.tracked_write_capability() {
+            return Err(MeowError::NotSupported(
+                "ss udp front cannot track asynchronous writes".into(),
+            ));
+        }
+        self.write_packet_inner(buf, addr, writes, true).await
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
@@ -1666,7 +1709,7 @@ impl PollPacketConn for SsPacketConn {
                     continue;
                 }
                 Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Err(MeowError::Proxy(format!("ss udp recv: {e}"))))
+                    return Poll::Ready(Err(MeowError::Proxy(format!("ss udp recv: {e}"))));
                 }
                 Poll::Pending => return Poll::Pending,
             };
@@ -2250,7 +2293,10 @@ mod tests {
                     // assert on the table's verdict rather than the name.
                     assert_eq!(
                         message,
-                        format!("plugin '{name}' is not compiled into this build; rebuild with `--features {}`", disabled_feature.unwrap())
+                        format!(
+                            "plugin '{name}' is not compiled into this build; rebuild with `--features {}`",
+                            disabled_feature.unwrap()
+                        )
                     );
                 }
                 Err(other) => panic!("{name}: unexpected error: {other}"),
@@ -2324,7 +2370,9 @@ mod tests {
                 Err(MeowError::Config(message)) => {
                     assert_eq!(
                         message,
-                        format!("plugin '{name}' is not compiled into this build; rebuild with `--features {feature}`")
+                        format!(
+                            "plugin '{name}' is not compiled into this build; rebuild with `--features {feature}`"
+                        )
                     );
                 }
                 Ok(_) => panic!("{name} must not construct without {feature}"),

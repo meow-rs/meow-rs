@@ -240,7 +240,10 @@ pub trait ProxyAdapter: Send + Sync {
     fn terminal_is_local_resolution(&self, _metadata: &Metadata) -> bool {
         matches!(
             self.adapter_type(),
-            AdapterType::Direct | AdapterType::Compatible | AdapterType::WireGuard
+            AdapterType::Direct
+                | AdapterType::Compatible
+                | AdapterType::WireGuard
+                | AdapterType::Masque
         )
     }
     /// For an outbound that reaches its server through a `dialer-proxy`,

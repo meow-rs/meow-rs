@@ -6,17 +6,165 @@
 use super::driver::Cmd;
 use super::proto::{UdpMessage, MAX_UDP_SIZE};
 use super::{Error, Result};
+use meow_common::{WritePermit, WritePermitBatch, WriteTracker};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 const FRAGMENT_TTL: Duration = Duration::from_secs(10);
+
+const CLOSE_BIT: u8 = 1;
+const SESSION_DONE_BIT: u8 = 2;
+const DRIVER_DONE_BIT: u8 = 4;
+
+/// Shared close/settlement state for one UDP association. `close` is
+/// synchronous admission control; the two done bits are independent
+/// barriers for the adapter command task and the driver's QUIC queue.
+#[derive(Clone)]
+pub(crate) struct UdpCloseState {
+    inner: std::sync::Arc<UdpCloseInner>,
+}
+
+struct UdpCloseInner {
+    bits: AtomicU64,
+    changed: watch::Sender<u8>,
+    admission_open: std::sync::Mutex<bool>,
+    write_tracker: WriteTracker,
+}
+
+impl UdpCloseState {
+    pub(crate) fn new() -> Self {
+        let (changed, _) = watch::channel(0u8);
+        Self {
+            inner: std::sync::Arc::new(UdpCloseInner {
+                bits: AtomicU64::new(0),
+                changed,
+                admission_open: std::sync::Mutex::new(true),
+                write_tracker: WriteTracker::new(),
+            }),
+        }
+    }
+
+    fn bits(&self) -> u8 {
+        self.inner.bits.load(Ordering::Acquire) as u8
+    }
+
+    fn set(&self, bit: u8) {
+        self.inner.bits.fetch_or(u64::from(bit), Ordering::AcqRel);
+        self.inner.changed.send_modify(|bits| *bits |= bit);
+    }
+
+    pub(crate) fn close(&self) {
+        // The mutex is the admission barrier: once close holds it and flips
+        // the flag, no later send can mint a write permit. A permit already
+        // minted is in flight and owns the settlement barrier.
+        *self
+            .inner
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.set(CLOSE_BIT);
+    }
+
+    /// Admit one outbound datagram into the settlement domain. `None` means
+    /// close already won the admission race; the datagram must not enter any
+    /// downstream queue.
+    pub(crate) fn begin_write(&self) -> Option<WritePermit> {
+        let open = self
+            .inner
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (*open).then(|| self.inner.write_tracker.permit())
+    }
+
+    /// The driver-local half of the barrier: no new datagrams may be admitted
+    /// and the driver-side queues can no longer emit this association. Permits
+    /// already transferred into lower asynchronous fronts settle independently
+    /// in [`quiesced`](Self::quiesced); coupling the two is what made an
+    /// aborted driver indistinguishable from a permanently unsettled write.
+    pub(crate) fn finish_driver_writes(&self) {
+        self.mark_driver_done();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.bits() & CLOSE_BIT != 0
+    }
+
+    pub(crate) fn mark_session_done(&self) {
+        self.set(SESSION_DONE_BIT);
+    }
+
+    pub(crate) fn mark_driver_done(&self) {
+        self.set(DRIVER_DONE_BIT);
+    }
+
+    pub(crate) fn same(a: &Self, b: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&a.inner, &b.inner)
+    }
+
+    pub(crate) async fn wait_closed(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let mut rx = self.inner.changed.subscribe();
+        while !self.is_closed() {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(crate) async fn quiesced(&self) {
+        const DONE: u8 = SESSION_DONE_BIT | DRIVER_DONE_BIT;
+        if self.bits() & DONE != DONE {
+            let mut rx = self.inner.changed.subscribe();
+            while self.bits() & DONE != DONE {
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+        // Even a legacy direct `mark_driver_done` cannot bypass obligations
+        // already transferred into nested async front queues.
+        self.inner.write_tracker.quiesced().await;
+    }
+}
+
+/// A lightweight close handle that survives moving the session into its
+/// adapter task.
+#[derive(Clone)]
+pub(crate) struct UdpSessionCloser {
+    session_id: u32,
+    cmd_tx: mpsc::Sender<Cmd>,
+    close: UdpCloseState,
+}
+
+impl UdpSessionCloser {
+    pub(crate) fn close(&self) {
+        self.close.close();
+        if matches!(
+            self.cmd_tx.try_send(Cmd::UnregisterUdp {
+                session_id: self.session_id,
+            }),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ) {
+            self.close.mark_driver_done();
+        }
+    }
+
+    pub(crate) fn state(&self) -> &UdpCloseState {
+        &self.close
+    }
+}
 
 pub struct UdpSession {
     session_id: u32,
     cmd_tx: mpsc::Sender<Cmd>,
     packets: mpsc::Receiver<UdpMessage>,
+    close: UdpCloseState,
+    tracked_writes: bool,
     defragger: UdpDefragger,
     /// This session's dropped-datagram count — see [`note_drop`].
     dropped: AtomicU64,
@@ -27,17 +175,54 @@ impl UdpSession {
         session_id: u32,
         cmd_tx: mpsc::Sender<Cmd>,
         packets: mpsc::Receiver<UdpMessage>,
+        close: UdpCloseState,
+        tracked_writes: bool,
     ) -> Self {
         Self {
             session_id,
             cmd_tx,
             packets,
+            close,
+            tracked_writes,
             defragger: UdpDefragger::new(),
             dropped: AtomicU64::new(0),
         }
     }
 
+    pub(crate) fn closer(&self) -> UdpSessionCloser {
+        UdpSessionCloser {
+            session_id: self.session_id,
+            cmd_tx: self.cmd_tx.clone(),
+            close: self.close.clone(),
+        }
+    }
+
+    pub(crate) fn close_state(&self) -> UdpCloseState {
+        self.close.clone()
+    }
+
+    pub(crate) fn tracked_write_capability(&self) -> bool {
+        self.tracked_writes
+    }
+
+    #[cfg(test)]
     pub fn send(&self, data: &[u8], addr: &str) -> Result<()> {
+        self.send_tracked(data, addr, WritePermitBatch::new())
+    }
+
+    /// `send` with obligations inherited from an upper encapsulating session.
+    /// Dropping the datagram at any later queue is legal UDP loss, but only
+    /// because dropping the batch settles those obligations deterministically.
+    pub(crate) fn send_tracked(
+        &self,
+        data: &[u8],
+        addr: &str,
+        mut inherited: WritePermitBatch,
+    ) -> Result<()> {
+        let Some(permit) = self.close.begin_write() else {
+            return Err(Error::Closed);
+        };
+        inherited.push(permit);
         if data.len() > MAX_UDP_SIZE {
             // Too big for the protocol: drop it as a link would, rather
             // than fail the whole association (same teardown as `Full`).
@@ -60,6 +245,8 @@ impl UdpSession {
             session_id: self.session_id,
             addr: addr.to_string(),
             data: data.to_vec(),
+            close: self.close.clone(),
+            writes: inherited,
         }) {
             // A full driver queue is congestion, not a dead session: drop
             // the datagram as UDP would (reported on OpenWrt). Reporting
@@ -104,9 +291,15 @@ pub(super) fn note_drop(dropped: &AtomicU64, reason: impl std::fmt::Display) {
 
 impl Drop for UdpSession {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.try_send(Cmd::UnregisterUdp {
-            session_id: self.session_id,
-        });
+        self.close.close();
+        if matches!(
+            self.cmd_tx.try_send(Cmd::UnregisterUdp {
+                session_id: self.session_id,
+            }),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ) {
+            self.close.mark_driver_done();
+        }
     }
 }
 
@@ -222,7 +415,7 @@ mod tests {
     fn send_drops_on_full_queue_and_fails_only_when_closed() {
         let (tx, rx) = mpsc::channel(1);
         let (_ptx, prx) = mpsc::channel(1);
-        let session = UdpSession::new(7, tx, prx);
+        let session = UdpSession::new(7, tx, prx, UdpCloseState::new(), true);
         session.send(b"a", "1.2.3.4:5").expect("queued");
         session
             .send(b"b", "1.2.3.4:5")

@@ -9,12 +9,11 @@ use super::config::Config;
 use super::driver::{self, Cmd, ConnHandle, DriverSocket};
 use super::proto;
 use super::tcp::DuplexStream;
-use super::udp::UdpSession;
+use super::udp::{UdpCloseState, UdpSession};
 use super::{Error, Result};
-use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
+use crate::dialer::{PacketConnSocket, TcpDialer, TrackedSocketIo, UdpTarget};
 use meow_common::atomic::{AtomicU, Uint};
 use meow_common::ProxyPacketConn;
-use meow_transport::datagram::SocketIo;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -175,13 +174,25 @@ impl ReconnectableClient {
             return Err(Error::protocol("UDP disabled by hysteria2 server"));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
+        let close = UdpCloseState::new();
         handle
             .cmd_tx
-            .send(Cmd::RegisterUdp { reply: reply_tx })
+            .send(Cmd::RegisterUdp {
+                reply: reply_tx,
+                close: close.clone(),
+            })
             .await
             .map_err(|_| Error::Closed)?;
-        let (session_id, rx) = reply_rx.await.map_err(|_| Error::Closed)?;
-        Ok(UdpSession::new(session_id, handle.cmd_tx.clone(), rx))
+        let registration = reply_rx.await.map_err(|_| Error::Closed)??;
+        let (session_id, rx, registration_close) = registration.into_parts();
+        debug_assert!(UdpCloseState::same(&registration_close, &close));
+        Ok(UdpSession::new(
+            session_id,
+            handle.cmd_tx.clone(),
+            rx,
+            close,
+            handle.tracked_writes,
+        ))
     }
 
     /// Round-robin over the pool and hand out the claimed slot's live
@@ -501,7 +512,7 @@ pub(super) async fn connect_addr(
 /// `connect_addr` generalized: `Some(io)` runs the connection over an
 /// injected connected endpoint (a `dialer-proxy` front association), `None`
 /// binds a `UdpSocket` for `server_addr` exactly as the direct path always
-/// has. For `Io`, `local` comes from the endpoint's [`SocketIo::local_addr_hint`]
+/// has. For `Io`, `local` comes from the endpoint's [`TrackedSocketIo::local_addr_hint`]
 /// — the association may report none, in which case quiche gets an
 /// unspecified `to` of the peer's family (cosmetic: a bound association
 /// owns no dialable local tuple).
@@ -510,7 +521,7 @@ pub(super) async fn connect_addr_with_io(
     server_addr: SocketAddr,
     server_name: &str,
     coalesce: driver::AckCoalesce,
-    socket_io: Option<Box<dyn SocketIo>>,
+    socket_io: Option<Box<dyn TrackedSocketIo>>,
 ) -> Result<ConnHandle> {
     // The socket's family follows the canonical server address.
     let server_addr = meow_common::canonical_socket_addr(server_addr);
@@ -529,7 +540,7 @@ pub(super) async fn connect_addr_with_io(
             // An injected endpoint knows its path's safe payload size:
             // a front proxy's per-packet encapsulation on top of the
             // stock 1452 send cap fragments the wire datagram (see
-            // [`SocketIo::mtu_hint`]), and a lost fragment drops the
+            // [`TrackedSocketIo::mtu_hint`]), and a lost fragment drops the
             // whole QUIC packet.
             let mtu_hint = io.mtu_hint();
             (

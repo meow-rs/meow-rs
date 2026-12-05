@@ -456,6 +456,7 @@ async fn relay_udp(
     proxies: &[Arc<dyn Proxy>],
     metadata: &Metadata,
 ) -> Result<Box<dyn ProxyPacketConn>> {
+    let lease_base = super::udp_front_lease_order_len();
     let hops = flatten_hops(proxies, metadata, true)?;
     let Some(exit) = udp_exit(&hops) else {
         debug!(
@@ -467,6 +468,7 @@ async fn relay_udp(
     if !exit.support_udp() {
         return Err(MeowError::UdpNotSupported);
     }
+    super::replace_udp_front_lease_order_from(lease_base, exit);
     debug!(
         relay.proxy = exit.name(),
         relay.target = %metadata.remote_address(),
@@ -1562,6 +1564,40 @@ mod tests {
         group.dial_udp(&udp_target()).await.expect("dial_udp via B");
         assert_eq!(*b_udp.lock(), vec!["target.example".to_string()]);
         assert!(direct_udp.lock().is_empty(), "DIRECT must not send the UDP");
+    }
+
+    // C1b: the lease proves the exit that actually sent the association.
+    // Resolving a transparent selector tail is speculative convergence
+    // evidence only; it must not displace Trojan as the dispatch fact.
+    #[cfg(feature = "masque")]
+    #[tokio::test]
+    async fn relay_udp_lease_path_uses_exit_not_speculative_transparent_tail_pick() {
+        use crate::dialer::TcpDialer;
+
+        let trojan: Arc<dyn Proxy> = MockProxy::new_udp("Trojan", "10.0.0.2", 1080, 2);
+        let selector = SelectorGroup::new("tail", vec![MockProxy::direct()]);
+        assert!(selector.select("DIRECT"));
+        let selector: Arc<dyn Proxy> = Arc::new(selector);
+        let relay: Arc<dyn Proxy> = Arc::new(RelayGroup::new(
+            "udp-path-relay",
+            vec![Arc::clone(&trojan), selector],
+        ));
+        let dialer = crate::dialer::ProxyDialer::new(relay);
+        let remote: std::net::SocketAddr = "203.0.113.8:53".parse().unwrap();
+
+        let ((result,), path) = crate::group::with_udp_front_lease(async {
+            (dialer
+                .dial_udp_conn(crate::dialer::UdpTarget::Addr(remote), false)
+                .await,)
+        })
+        .await;
+        result.expect("the relay exits at Trojan");
+        let names = path
+            .path()
+            .iter()
+            .map(|proxy| proxy.name().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["udp-path-relay", "Trojan"]);
     }
 
     // C2: two proxy hops would need chained UDP, so the dial fails closed
