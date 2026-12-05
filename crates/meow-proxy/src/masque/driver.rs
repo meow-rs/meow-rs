@@ -532,6 +532,61 @@ impl ExitVerdict {
             .then(|| meow_common::rebuild_io_error_preserving_type(&cause.error))
     }
 
+    /// Commit a fatal endpoint-I/O terminal outcome as one adjudication:
+    /// the causal record with its original observation instant, the
+    /// Network terminal evidence and the Ready revocation move inside the
+    /// same establishment critical section — before any logging, so no
+    /// install re-check can publish a session whose fatal cause is already
+    /// known. When the read-side close is the write pump's own artifact
+    /// the caller passes the pump's original errno and observation
+    /// instant, never the synthetic teardown error. An error observed past
+    /// the candidate budget of a never-Ready session seals timeout instead,
+    /// exactly like protocol evidence arriving too late.
+    pub(crate) fn commit_fatal_io_terminal(
+        &self,
+        error: &std::io::Error,
+        observed_at: StdInstant,
+        establishment_deadline: Option<StdInstant>,
+    ) -> TerminalEvidence {
+        let (evidence, ready_bit) = {
+            let mut state = self
+                .establishment
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.terminal.is_none() {
+                let timely_ready = establishment_deadline.is_some_and(|deadline| {
+                    state.ready_at.is_some_and(|ready_at| ready_at <= deadline)
+                });
+                let expired = establishment_deadline
+                    .is_some_and(|deadline| observed_at > deadline && !timely_ready);
+                state.terminal = Some(TerminalEvidence {
+                    class: ExitClass::Network,
+                    http_status: None,
+                    at: observed_at,
+                });
+                state.expiry_sealed = expired;
+                if !expired && state.causal_io_error.is_none() {
+                    state.causal_io_error = Some(TimedIoError {
+                        error: meow_common::rebuild_io_error_preserving_type(error),
+                        at: observed_at,
+                    });
+                }
+            }
+            state.ready = false;
+            self.ready.store(false, Ordering::Release);
+            let ready_bit = u8::from(state.ready_at.is_some()) << 7;
+            (
+                state.terminal.expect("terminal evidence installed"),
+                ready_bit,
+            )
+        };
+        self.stamp_terminal_evidence_at(evidence.at);
+        self.class
+            .store(evidence.class as u8 | ready_bit, Ordering::Release);
+        self.notify_state();
+        evidence
+    }
+
     pub(crate) fn record_terminal_io_error(&self, error: &std::io::Error) {
         let at = StdInstant::now();
         let inserted = {
@@ -1022,6 +1077,23 @@ impl MasqueSocket {
             Self::Raw(_) => None,
             Self::Io { io } => io.send_error_evidence(),
         }
+    }
+
+    /// The write pump's own terminal failure with its original errno and
+    /// pump-side observation instant. While this exists, a read-side error
+    /// is the pump teardown's synthetic artifact — the read pump is
+    /// aborted and the conn closed by the same terminal write — never
+    /// independent path truth.
+    fn write_terminal_cause(
+        &mut self,
+        fallback_at: StdInstant,
+    ) -> Option<(std::io::Error, StdInstant)> {
+        if let Some(evidence) = self.send_error_evidence() {
+            if let Some((error, at)) = evidence.terminal_before(StdInstant::now()) {
+                return Some((meow_common::rebuild_io_error_preserving_type(&error), at));
+            }
+        }
+        self.terminal_send_error().map(|error| (error, fallback_at))
     }
 
     fn close(&mut self) {
@@ -3396,9 +3468,26 @@ impl MasqueDriver {
                             self.wire.drain_datagrams(&mut self.device);
                         }
                         Err(e) => {
-                            warn!("masque {}: endpoint dead ({e}), stopping driver", self.wire.name);
-                            self.verdict.record_causal_io_error(&e);
-                            self.verdict.record_io_error(e);
+                            let observed_at = StdInstant::now();
+                            // A terminal write-pump failure kills the read
+                            // side by construction, so a read error observed
+                            // while that evidence exists is the teardown's
+                            // synthetic artifact: the terminal verdict must
+                            // carry the pump's original errno and its own
+                            // observation instant, not the provoked close.
+                            let (cause, cause_at) = self
+                                .wire
+                                .socket
+                                .write_terminal_cause(observed_at)
+                                .unwrap_or((e, observed_at));
+                            self.verdict.commit_fatal_io_terminal(
+                                &cause,
+                                cause_at,
+                                Some(self.wire.establishment_deadline),
+                            );
+                            self.verdict
+                                .record_io_error_at(meow_common::rebuild_io_error_preserving_type(&cause), cause_at);
+                            warn!("masque {}: endpoint dead ({cause}), stopping driver", self.wire.name);
                             exit = ExitClass::Network;
                             break 'outer;
                         }
@@ -3409,20 +3498,30 @@ impl MasqueDriver {
                             None => std::future::pending().await,
                         }
                     } => {
-                        let error = self
+                        let observed_at = StdInstant::now();
+                        let (cause, cause_at) = self
                             .wire
                             .socket
-                            .terminal_send_error()
-                            .unwrap_or_else(|| std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                "front UDP write pump stopped",
-                            ));
+                            .write_terminal_cause(observed_at)
+                            .unwrap_or_else(|| {
+                                (
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::BrokenPipe,
+                                        "front UDP write pump stopped",
+                                    ),
+                                    observed_at,
+                                )
+                            });
+                        self.verdict.commit_fatal_io_terminal(
+                            &cause,
+                            cause_at,
+                            Some(self.wire.establishment_deadline),
+                        );
+                        self.verdict.record_terminal_io_error(&cause);
                         warn!(
-                            "masque {}: front UDP write pump stopped ({error})",
+                            "masque {}: front UDP write pump stopped ({cause})",
                             self.wire.name
                         );
-                        self.verdict.record_causal_io_error(&error);
-                        self.verdict.record_terminal_io_error(&error);
                         exit = ExitClass::Network;
                         break 'outer;
                     },

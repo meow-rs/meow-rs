@@ -1787,6 +1787,252 @@ async fn pre_install_ready_loss_does_not_cache_and_shares_round_error() {
     fixture.server.abort();
 }
 
+/// A pre-install fatal write-pump death must carry the pump's original
+/// errno to every dialer of the round. The front conn is async-only so
+/// the production pump bridge carries writes; once armed it fails them
+/// all with EPERM. The pump's terminal write closes the read side by
+/// construction, so the read error surfacing first is the synthetic
+/// artifact — owner and joined dialer must both still observe EPERM,
+/// never the teardown's BrokenPipe.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_install_write_pump_death_preserves_errno_for_both_dialers() {
+    use meow_common::{
+        DelayHistory, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
+        ProxyPacketConn,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct PermConn {
+        socket: UdpSocket,
+        remote: SocketAddr,
+        armed: Arc<AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl ProxyPacketConn for PermConn {
+        async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+            let n = self.socket.recv(buf).await?;
+            Ok((n, self.remote))
+        }
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> meow_common::Result<usize> {
+            if self.armed.load(Ordering::Relaxed) {
+                return Err(std::io::Error::from_raw_os_error(libc::EPERM).into());
+            }
+            Ok(self.socket.send(buf).await?)
+        }
+        fn tracked_write_capability(&self) -> bool {
+            true
+        }
+        async fn write_packet_tracked(
+            &self,
+            buf: &[u8],
+            addr: &SocketAddr,
+            writes: &mut Option<meow_common::WritePermitBatch>,
+        ) -> meow_common::Result<usize> {
+            let writes = writes.take().unwrap_or_default();
+            let result = self.write_packet(buf, addr).await;
+            drop(writes);
+            result
+        }
+        fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+            Ok(self.socket.local_addr()?)
+        }
+        fn close(&self) -> meow_common::Result<()> {
+            Ok(())
+        }
+        fn local_udp_destination(&self, _requested: SocketAddr) -> Option<SocketAddr> {
+            Some(self.remote)
+        }
+    }
+
+    struct PermLeaf {
+        health: ProxyHealth,
+        remote: SocketAddr,
+        armed: Arc<AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl ProxyAdapter for PermLeaf {
+        fn name(&self) -> &str {
+            "A"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Trojan
+        }
+        fn addr(&self) -> &str {
+            "front.invalid:443"
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(&self, _metadata: &Metadata) -> meow_common::Result<Box<dyn ProxyConn>> {
+            Err(MeowError::NotSupported("udp-only scripted front".into()))
+        }
+        async fn dial_udp(
+            &self,
+            metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+            if !metadata.host.is_empty() {
+                return Err(MeowError::NotSupported(
+                    "front cannot carry domain UDP targets".into(),
+                ));
+            }
+            let socket =
+                UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+            socket.connect(self.remote).await?;
+            Ok(Box::new(PermConn {
+                socket,
+                remote: self.remote,
+                armed: Arc::clone(&self.armed),
+            }))
+        }
+        fn health(&self) -> &ProxyHealth {
+            &self.health
+        }
+    }
+    impl Proxy for PermLeaf {
+        fn alive(&self) -> bool {
+            self.health.alive()
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            self.health.alive()
+        }
+        fn last_delay(&self) -> u16 {
+            1
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            1
+        }
+        fn delay_history(&self) -> Vec<DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    struct LoopbackResolver;
+    #[async_trait::async_trait]
+    impl meow_common::HostResolver for LoopbackResolver {
+        async fn resolve(&self, _host: &str) -> std::io::Result<IpAddr> {
+            Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        }
+        async fn resolve_all(&self, _host: &str) -> std::io::Result<Vec<IpAddr>> {
+            Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        }
+    }
+
+    // The flood keeps ack-eliciting DATAGRAM frames flowing in, so the
+    // client owes continuous ACK egress through the write pump: the first
+    // pump write after the arming dies with EPERM within milliseconds
+    // rather than after a keepalive period.
+    let fixture = start_fixture_with(Behavior {
+        flood_datagrams: 2000,
+        ..Behavior::default()
+    })
+    .await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let leaf: Arc<dyn Proxy> = Arc::new(PermLeaf {
+        health: ProxyHealth::new(),
+        remote: fixture.endpoint,
+        armed: Arc::clone(&armed),
+    });
+    let group: Arc<dyn Proxy> = Arc::new(crate::SelectorGroup::new("front", vec![leaf]));
+    let registry = crate::dialer::ProxyRegistry::default();
+    registry.publish(Arc::new(std::collections::HashMap::from([(
+        smol_str::SmolStr::from("front"),
+        group,
+    )])));
+    let dialer: Arc<dyn crate::dialer::TcpDialer> = Arc::new(crate::dialer::NamedProxyDialer::new(
+        crate::dialer::DialerTarget::new("front", &registry),
+    ));
+    let mut config = fixture_config(&fixture, "pre-install-eperm");
+    config.server = "endpoint.example".into();
+    let adapter = Arc::new(
+        MasqueAdapter::new(config)
+            .with_resolver(Arc::new(LoopbackResolver))
+            .with_dialer(dialer),
+    );
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+
+    // The installation window arms the write failure and then holds the
+    // owner suspended: the driver task lives on, its keepalive egress
+    // dies in the pump with EPERM, and only once the terminal verdict is
+    // committed does the test release the owner into its install re-check.
+    let verdict_cell = Arc::new(Mutex::new(None::<super::driver::ExitVerdict>));
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let hook_armed = Arc::clone(&armed);
+    let hook_cell = Arc::clone(&verdict_cell);
+    super::adapter::set_session_install_test_hook(
+        "pre-install-eperm",
+        Box::new(move |verdict| {
+            *hook_cell.lock().unwrap() = Some(verdict.clone());
+            hook_armed.store(true, Ordering::Relaxed);
+            let _ = entered_tx.send(());
+            release_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test releases the installation window");
+        }),
+    );
+
+    let first_adapter = Arc::clone(&adapter);
+    let mut first = tokio::spawn(async move {
+        first_adapter
+            .dial_tcp(&tcp_metadata(target))
+            .await
+            .map(|_| ())
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first dial reaches the pre-installation window");
+    let second_adapter = Arc::clone(&adapter);
+    let mut second = tokio::spawn(async move {
+        second_adapter
+            .dial_tcp(&tcp_metadata(target))
+            .await
+            .map(|_| ())
+    });
+
+    // The driver dies on its own keepalive schedule: poll the verdict
+    // the hook captured rather than guessing at timing.
+    let verdict = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(verdict) = verdict_cell.lock().unwrap().as_ref() {
+                if verdict.terminal_evidence().is_some() {
+                    break verdict.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the write-pump death must commit terminal evidence while the owner is parked");
+    assert_eq!(
+        verdict.class(),
+        ExitClass::Network,
+        "a fatal endpoint I/O death is Network-class"
+    );
+    let _ = release_tx.send(());
+
+    let first_error = (&mut first)
+        .await
+        .expect("first dial task")
+        .expect_err("pre-installation pump death must fail the owner");
+    let second_error = (&mut second)
+        .await
+        .expect("second dial task")
+        .expect_err("joined dial must receive the round failure");
+    for (who, err) in [("owner", &first_error), ("waiter", &second_error)] {
+        let MeowError::Io(io_err) = err else {
+            panic!("{who} must observe the io failure, got {err:?}");
+        };
+        assert_eq!(
+            io_err.raw_os_error(),
+            Some(libc::EPERM),
+            "{who} must receive the write pump's original errno, not the \
+             synthetic read-side close: {io_err:?}"
+        );
+    }
+    fixture.server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn adapter_family_precheck_never_spawns() {
     let fixture = start_fixture().await;
