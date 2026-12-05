@@ -69,6 +69,7 @@ pub async fn parse_dns(
                 proxy_resolver: None,
                 respect_rules_cell: None,
                 respect_rules_bootstrap: None,
+                system_dns_registrations: Vec::new(),
             });
         }
     };
@@ -114,6 +115,13 @@ pub async fn parse_dns(
     // would just time out. An explicit `?h3=` entry still works and
     // is still capability-gated below.
     let effective_proxy_policy = active_node_policy(raw).cloned();
+
+    validate_system_nameserver_positions(
+        raw,
+        dns,
+        effective_policy.as_ref(),
+        effective_proxy_policy.as_ref(),
+    )?;
 
     // A `prefer-h3` / `?h3=` entry needs a build that can speak QUIC. Reject
     // the config here — client construction would otherwise panic, which is a
@@ -356,6 +364,40 @@ pub async fn parse_dns(
     };
 
     let listen_addr = crate::parse_optional_socket_addr("dns.listen", dns.listen.as_deref())?;
+
+    // System discovery can first run inside policy or hostname bootstrap below,
+    // long before `install_fakeip` attaches pools to the completed resolver.
+    // Register the candidate's configured prefixes and listen endpoint now;
+    // the registration belongs to the returned DnsConfig, so a rejected
+    // candidate cannot leave private addresses in the shared filter state.
+    let mut candidate_fake_nets = Vec::new();
+    if mode == DnsMode::FakeIp {
+        if let Ok(prefix) = dns
+            .fake_ip_range
+            .as_deref()
+            .unwrap_or(DEFAULT_FAKE_IP_RANGE_V4)
+            .parse::<ipnet::IpNet>()
+        {
+            candidate_fake_nets.push(prefix);
+        }
+        if let Some(range6) = dns.fake_ip_range6.as_deref() {
+            if let Ok(prefix) = range6.parse::<ipnet::Ipv6Net>() {
+                candidate_fake_nets.push(ipnet::IpNet::V6(prefix));
+            }
+        }
+    }
+    let candidate_listeners: Vec<SocketAddr> = listen_addr.into_iter().collect();
+    let system_dns_registrations =
+        if candidate_fake_nets.is_empty() && candidate_listeners.is_empty() {
+            Vec::new()
+        } else {
+            vec![meow_common::register_system_dns_exclusions(
+                candidate_fake_nets,
+                Default::default(),
+                candidate_listeners,
+            )]
+        };
+
     let mut hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
 
     if use_hosts && use_system_hosts {
@@ -649,6 +691,7 @@ pub async fn parse_dns(
         proxy_resolver,
         respect_rules_cell,
         respect_rules_bootstrap,
+        system_dns_registrations,
     })
 }
 
@@ -939,6 +982,78 @@ fn prefer_h3_policy_map(
 
 /// Parse nameserver strings into `NameServerEntry`s — every entry must
 /// parse or load fails. No silent warn-and-drop.
+fn raw_system_spelling(value: &str) -> bool {
+    let value = value.trim();
+    value == "system"
+        || value.starts_with("system#")
+        || value.starts_with("system?")
+        || value.starts_with("system://")
+        || value.starts_with("dhcp://")
+}
+
+fn validate_one_system_spelling(field: &str, value: &str) -> Result<(), anyhow::Error> {
+    if !raw_system_spelling(value) {
+        return Ok(());
+    }
+    match NameServerEntry::parse(value) {
+        Ok(entry) if matches!(entry.url, NameServerUrl::System) => {
+            if !cfg!(any(target_os = "macos", target_os = "linux")) {
+                anyhow::bail!(
+                    "{field}: nameserver '{value}' uses the system upstream, which is not supported on this platform"
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            // Policy lists are lenient for ordinary malformed URLs, but a
+            // system/DHCP-shaped token is a feature request: silently
+            // skipping it would fall through to another server and erase
+            // the operator's captive-portal intent.
+            anyhow::bail!("{field}: invalid system nameserver '{value}': {err}");
+        }
+    }
+    Ok(())
+}
+
+fn validate_system_nameserver_positions(
+    _raw: &RawConfig,
+    dns: &crate::raw::RawDns,
+    policy: Option<&crate::raw::RawNameserverPolicy>,
+    proxy_policy: Option<&crate::raw::RawNameserverPolicy>,
+) -> Result<(), anyhow::Error> {
+    for (field, values) in [
+        ("dns.nameserver", dns.nameserver.as_deref().unwrap_or(&[])),
+        ("dns.fallback", dns.fallback.as_deref().unwrap_or(&[])),
+        (
+            "dns.default-nameserver",
+            dns.default_nameserver.as_deref().unwrap_or(&[]),
+        ),
+        (
+            "dns.proxy-server-nameserver",
+            dns.proxy_server_nameserver.as_deref().unwrap_or(&[]),
+        ),
+        (
+            "dns.direct-nameserver",
+            dns.direct_nameserver.as_deref().unwrap_or(&[]),
+        ),
+    ] {
+        for value in values {
+            validate_one_system_spelling(field, value)?;
+        }
+    }
+    for (field, map) in [
+        ("dns.nameserver-policy", policy),
+        ("dns.proxy-server-nameserver-policy", proxy_policy),
+    ] {
+        if let Some(map) = map {
+            for value in map.values().flat_map(|entry| entry.as_urls()) {
+                validate_one_system_spelling(field, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_nameserver_entries(servers: &[String]) -> Result<Vec<NameServerEntry>, anyhow::Error> {
     servers
         .iter()
@@ -1060,8 +1175,10 @@ fn validate_node_policy_proxy_tags(
                                 })
                                 .is_some()
                         });
-                anyhow::ensure!(is_ip_literal_addr(proxy.addr()) && !chained,
-                    "dns.proxy-server-nameserver-policy: proxy '{name}' needs independent bootstrap; use an unchained IP-literal node or an untagged nameserver (hostname nodes and groups can re-enter the node resolver)");
+                anyhow::ensure!(
+                    is_ip_literal_addr(proxy.addr()) && !chained,
+                    "dns.proxy-server-nameserver-policy: proxy '{name}' needs independent bootstrap; use an unchained IP-literal node or an untagged nameserver (hostname nodes and groups can re-enter the node resolver)"
+                );
             }
         }
     }
@@ -1464,7 +1581,7 @@ async fn build_policy_resolvers(
                     // Fail closed: an unproxied client here would silently
                     // dial a `respect-rules` upstream direct, which is the
                     // one thing the flag must never do.
-                    None if respect_rules => {
+                    None if respect_rules && !matches!(entry.url, NameServerUrl::System) => {
                         rule_routed = true;
                         Some(
                             proxy_registry
@@ -1481,21 +1598,23 @@ async fn build_policy_resolvers(
                     }
                     None => None,
                 };
-                let url = if tagged_route || rule_routed {
-                    Some(entry.url)
-                } else if crate::is_offline_validate() {
-                    // Offline validation substitutes the unreachable
-                    // placeholder synchronously. `-t` performs no real I/O,
-                    // so the whole build polls as one unbroken cascade on the
-                    // caller's stack; descending into the async lookup
-                    // machinery here — work offline mode never executes —
-                    // is what tips a Windows main thread (1 MiB) over in
-                    // debug builds. The runtime path below keeps the full
-                    // resolution, where genuine awaits break the cascade.
-                    offline_policy_url(entry.url, key, url_str, bootstrap_clients)
-                } else {
-                    resolve_policy_hostname_url(entry.url, key, url_str, bootstrap_clients).await
-                };
+                let url =
+                    if tagged_route || rule_routed || matches!(entry.url, NameServerUrl::System) {
+                        Some(entry.url)
+                    } else if crate::is_offline_validate() {
+                        // Offline validation substitutes the unreachable
+                        // placeholder synchronously. `-t` performs no real I/O,
+                        // so the whole build polls as one unbroken cascade on the
+                        // caller's stack; descending into the async lookup
+                        // machinery here — work offline mode never executes —
+                        // is what tips a Windows main thread (1 MiB) over in
+                        // debug builds. The runtime path below keeps the full
+                        // resolution, where genuine awaits break the cascade.
+                        offline_policy_url(entry.url, key, url_str, bootstrap_clients)
+                    } else {
+                        resolve_policy_hostname_url(entry.url, key, url_str, bootstrap_clients)
+                            .await
+                    };
                 let Some(url) = url else {
                     continue;
                 };
@@ -1545,7 +1664,12 @@ fn apply_respect_rules(entries: Vec<NameServerEntry>) -> Vec<NameServerEntry> {
         .map(|mut entry| {
             // An explicit tag is the operator's own route decision; `rcode://`
             // entries never dial at all.
-            if entry.proxy.is_none() && !matches!(entry.url, NameServerUrl::RCode { .. }) {
+            if entry.proxy.is_none()
+                && !matches!(
+                    entry.url,
+                    NameServerUrl::RCode { .. } | NameServerUrl::System
+                )
+            {
                 entry.proxy = Some(meow_dns::RESPECT_RULES_PROXY.to_string());
             }
             entry
@@ -2092,6 +2216,92 @@ async fn parse_system_hosts() -> Vec<(String, Vec<IpAddr>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn parse_test_dns(yaml: &str) -> Result<DnsConfig, anyhow::Error> {
+        let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+        parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn system_is_valid_in_every_nameserver_position() {
+        let cfg = parse_test_dns(
+            "dns:
+  enable: true
+  nameserver: [system]
+  fallback: [system]
+  default-nameserver: [system]
+  proxy-server-nameserver: [system]
+  direct-nameserver: [system]
+  nameserver-policy:
+    example.com: system
+  proxy-server-nameserver-policy:
+    node.example: system
+",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cfg.resolver.main_nameservers()[0].upstream_label(),
+            "system://"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_dhcp_policy_entry_is_rejected_even_when_lenient() {
+        let Err(err) = parse_test_dns(
+            "dns:
+  enable: true
+  nameserver: [1.1.1.1]
+  nameserver-policy:
+    example.com:
+      - 1.1.1.1
+      - dhcp://en0
+",
+        )
+        .await
+        else {
+            panic!("mixed policy list containing dhcp://en0 must be rejected")
+        };
+        let text = err.to_string();
+        assert!(text.contains("dns.nameserver-policy"), "{text}");
+        assert!(text.contains("dhcp://en0"), "{text}");
+        assert!(text.contains("按接口进行 DHCP 发现暂不支持"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn respect_rules_does_not_tag_system_but_tags_plain_entries() {
+        let cfg = parse_test_dns(
+            "dns:
+  enable: true
+  respect-rules: true
+  nameserver: [system, 8.8.8.8]
+  default-nameserver: [223.5.5.5]
+  proxy-server-nameserver: [223.5.5.5]
+",
+        )
+        .await
+        .unwrap();
+        let labels: Vec<String> = cfg
+            .resolver
+            .main_nameservers()
+            .iter()
+            .map(|client| client.upstream_label())
+            .collect();
+        assert_eq!(labels[0], "system://");
+        assert!(
+            labels[1].contains(meow_dns::RESPECT_RULES_PROXY),
+            "{labels:?}"
+        );
+    }
 
     /// `dns.prefer-h3` adds the parameter only to `https://` entries, and an
     /// entry that already decided keeps its own answer.
