@@ -946,12 +946,18 @@ impl MasqueAdapter {
             ExitClass::Network => Some((
                 status.map_or_else(
                     || {
-                        // A runtime I/O error keeps its errno/kind
-                        // through the typed rebuild — ENOBUFS-style
-                        // local resource pressure must stay visible to
+                        // The causal record belongs to the same terminal
+                        // commit the owner adjudicated; legacy history slots
+                        // are only fallback detail because the driver may
+                        // publish them after the owner has already woken.
+                        // Either way errno/kind survive the typed rebuild —
+                        // ENOBUFS-style local pressure must stay visible to
                         // group health instead of flattening into the
                         // timeout/backoff a blackholed path earns.
-                        match verdict.io_error_detail() {
+                        match verdict
+                            .causal_io_error_for_terminal()
+                            .or_else(|| verdict.io_error_detail())
+                        {
                             Some(e) => FailureKind::capture_io(&e),
                             None => FailureKind::timed_out(format!(
                                 "masque {}: session establishment timed out or the path failed",
@@ -2475,6 +2481,39 @@ mod tests {
             .expect("reset must release the generation-watched step")
             .expect("waiter task joins");
         assert!(matches!(result, GenerationStep::Reset));
+    }
+
+    /// The fatal endpoint commit carries its causal errno in the same
+    /// establishment snapshot as the Network terminal evidence. A
+    /// never-Ready owner that adjudicates before the older historical I/O
+    /// slot is written must still rebuild ECONNREFUSED rather than the
+    /// timeout fallback.
+    #[cfg(unix)]
+    #[test]
+    fn network_terminal_failure_reads_causal_snapshot_before_history_slots() {
+        let adapter = MasqueAdapter::new(v4_only_config());
+        let verdict = ExitVerdict::default();
+        let observed_at = StdInstant::now();
+        let deadline = observed_at + Duration::from_secs(1);
+        verdict.commit_fatal_io_terminal(
+            &std::io::Error::from_raw_os_error(libc::ECONNREFUSED),
+            observed_at,
+            Some(deadline),
+        );
+        assert!(
+            verdict.io_error_detail().is_none(),
+            "the fixture intentionally precedes the legacy history-slot write"
+        );
+
+        let (kind, network_class, fallback) = adapter
+            .typed_verdict_failure(ExitClass::Network, &verdict)
+            .expect("a never-Ready Network exit is typed");
+        assert!(network_class);
+        assert!(fallback);
+        match kind {
+            FailureKind::Io { errno, .. } => assert_eq!(errno, Some(libc::ECONNREFUSED)),
+            other => panic!("expected causal ECONNREFUSED, got {}", other.rebuild()),
+        }
     }
 
     /// Local pressure observed inside the candidate budget survives a
