@@ -164,9 +164,16 @@ own OS-assigned port.
   REALITY v2 defaults to `mimic.mode: dial-first`: accepting a connection may
   start one bounded cover-target dial before the ClientHello is complete, and
   authenticated compatible connections reuse that connection to mirror the
-  target handshake-record envelope. Set `mimic.mode: off` and restart to keep
+  target handshake-record envelope. Mirroring waits out a bounded quiet
+  window before committing — an idle-gap budget, not a correctness guarantee
+  — which is the designed per-connection setup cost of shape capture (a
+  ~15 ms floor by default on low-latency paths);
+  `quiescence-min-ms`/`quiescence-max-ms` tune only its bounds, and the
+  validated 5 ms floor is a target-specific canary setting rather than a
+  general recommendation. Set `mimic.mode: off` and restart to keep
   the v1 behavior in which authenticated clients never dial `dest`; there is
-  no automatic v2-to-v1 downgrade. The authenticated username is available to `IN-USER`, and `IN-TYPE,VLESS`
+  no automatic v2-to-v1 downgrade, and `off` is not shape-equivalent to
+  mihomo's REALITY, which still mirrors target record lengths. The authenticated username is available to `IN-USER`, and `IN-TYPE,VLESS`
   matches the inbound alongside `IN-NAME`, `IN-PORT`, or a listener
   `proxy:`/`rule:` override. See
   [docs/specs/listener-vless.md](https://github.com/meow-rs/meow-rs/blob/main/docs/specs/listener-vless.md)
