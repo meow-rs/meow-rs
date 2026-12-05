@@ -69,7 +69,6 @@ pub async fn parse_dns(
                 proxy_resolver: None,
                 respect_rules_cell: None,
                 respect_rules_bootstrap: None,
-                system_dns_registrations: Vec::new(),
             });
         }
     };
@@ -288,6 +287,46 @@ pub async fn parse_dns(
     } else {
         None
     };
+    let mode = match dns.enhanced_mode.as_deref() {
+        Some("fake-ip") => DnsMode::FakeIp,
+        Some("redir-host") => DnsMode::Mapping,
+        Some(other) if strict => {
+            anyhow::bail!("dns.enhanced-mode: unknown value '{other}' (strict mode)");
+        }
+        Some(other) => {
+            warn!("dns.enhanced-mode: unknown value '{other}'; using the default resolver mode");
+            DnsMode::Normal
+        }
+        _ => DnsMode::Normal,
+    };
+
+    let listen_addr = crate::parse_optional_socket_addr("dns.listen", dns.listen.as_deref())?;
+
+    // System discovery can first run inside policy or hostname bootstrap below,
+    // long before `install_fakeip` attaches pools to the completed resolver.
+    // Keep those candidate-only addresses in this generation's System source:
+    // the candidate sees its own self-reference filters, while the online
+    // resolver's process-wide owner registry is never mutated by a pending
+    // (possibly rejected) reload.
+    let mut candidate_fake_nets = Vec::new();
+    if mode == DnsMode::FakeIp {
+        if let Ok(prefix) = dns
+            .fake_ip_range
+            .as_deref()
+            .unwrap_or(DEFAULT_FAKE_IP_RANGE_V4)
+            .parse::<ipnet::IpNet>()
+        {
+            candidate_fake_nets.push(prefix);
+        }
+        if let Some(range6) = dns.fake_ip_range6.as_deref() {
+            if let Ok(prefix) = range6.parse::<ipnet::Ipv6Net>() {
+                candidate_fake_nets.push(ipnet::IpNet::V6(prefix));
+            }
+        }
+    }
+    let system_dns =
+        meow_dns::SystemDnsContext::scoped(candidate_fake_nets, listen_addr.into_iter().collect());
+
     // Bootstrap roots stay outside the rule-routed set, as in mihomo: only
     // `default-nameserver` may bootstrap a policy/proxy-server hostname.
     // Falling back to `nameserver`/`fallback` here would send *direct*
@@ -304,9 +343,9 @@ pub async fn parse_dns(
                  (rule-routed hostname upstreams already failed validation at load)"
             );
         }
-        build_policy_bootstrap_clients(&default_ns_urls, &[])
+        build_policy_bootstrap_clients_with_system(&default_ns_urls, &[], &system_dns)
     } else {
-        build_policy_bootstrap_clients(&default_ns_urls, &main_urls)
+        build_policy_bootstrap_clients_with_system(&default_ns_urls, &main_urls, &system_dns)
     };
     let respect_registry = respect_rules_cell.as_ref().map(|cell| {
         let mut registry = proxy_registry.clone();
@@ -350,57 +389,6 @@ pub async fn parse_dns(
         }
     }
 
-    let mode = match dns.enhanced_mode.as_deref() {
-        Some("fake-ip") => DnsMode::FakeIp,
-        Some("redir-host") => DnsMode::Mapping,
-        Some(other) if strict => {
-            anyhow::bail!("dns.enhanced-mode: unknown value '{other}' (strict mode)");
-        }
-        Some(other) => {
-            warn!("dns.enhanced-mode: unknown value '{other}'; using the default resolver mode");
-            DnsMode::Normal
-        }
-        _ => DnsMode::Normal,
-    };
-
-    let listen_addr = crate::parse_optional_socket_addr("dns.listen", dns.listen.as_deref())?;
-
-    // System discovery can first run inside policy or hostname bootstrap below,
-    // long before `install_fakeip` attaches pools to the completed resolver.
-    // Register the candidate's configured prefixes and listen endpoint now;
-    // the registration belongs to the returned DnsConfig, so a rejected
-    // candidate cannot leave private addresses in the shared filter state.
-    let mut candidate_fake_nets = Vec::new();
-    if mode == DnsMode::FakeIp {
-        if let Ok(prefix) = dns
-            .fake_ip_range
-            .as_deref()
-            .unwrap_or(DEFAULT_FAKE_IP_RANGE_V4)
-            .parse::<ipnet::IpNet>()
-        {
-            candidate_fake_nets.push(prefix);
-        }
-        if let Some(range6) = dns.fake_ip_range6.as_deref() {
-            if let Ok(prefix) = range6.parse::<ipnet::Ipv6Net>() {
-                candidate_fake_nets.push(ipnet::IpNet::V6(prefix));
-            }
-        }
-    }
-    let candidate_listeners: Vec<meow_common::SystemDnsListener> = listen_addr
-        .into_iter()
-        .map(meow_common::SystemDnsListener::conservative)
-        .collect();
-    let system_dns_registrations =
-        if candidate_fake_nets.is_empty() && candidate_listeners.is_empty() {
-            Vec::new()
-        } else {
-            vec![meow_common::register_system_dns_exclusions(
-                candidate_fake_nets,
-                Default::default(),
-                candidate_listeners,
-            )]
-        };
-
     let mut hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
 
     if use_hosts && use_system_hosts {
@@ -432,7 +420,7 @@ pub async fn parse_dns(
             validate_node_policy_proxy_tags(map, proxy_registry)?;
             let bootstrap = policy_bootstrap_clients.clone();
             Some(
-                build_nameserver_policy(
+                build_nameserver_policy_with_system(
                     map,
                     geosite.as_ref(),
                     &bootstrap,
@@ -440,6 +428,7 @@ pub async fn parse_dns(
                     rule_providers,
                     strict,
                     false,
+                    &system_dns,
                 )
                 .await?
                 // Same exclusive flag as the main policy: it is a
@@ -457,7 +446,7 @@ pub async fn parse_dns(
             merge_system_hosts(&mut proxy_hosts).await;
         }
         Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
+            Resolver::new_with_bootstrap_with_proxies_and_system(
                 proxy_ns_urls,
                 vec![],
                 default_ns_urls.clone(),
@@ -469,6 +458,7 @@ pub async fn parse_dns(
                 None,
                 proxy_registry,
                 crate::is_offline_validate(),
+                &system_dns,
             )
             .await
             .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?,
@@ -492,7 +482,7 @@ pub async fn parse_dns(
             merge_system_hosts(&mut bootstrap_hosts).await;
         }
         Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
+            Resolver::new_with_bootstrap_with_proxies_and_system(
                 default_ns_urls.clone(),
                 vec![],
                 vec![],
@@ -511,6 +501,7 @@ pub async fn parse_dns(
                 None,
                 proxy_registry,
                 crate::is_offline_validate(),
+                &system_dns,
             )
             .await
             .map_err(|e| anyhow::anyhow!("default-nameserver: {e}"))?,
@@ -525,7 +516,7 @@ pub async fn parse_dns(
             None
         } else {
             let bootstrap_clients = policy_bootstrap_clients.clone();
-            let mut policy = build_nameserver_policy(
+            let mut policy = build_nameserver_policy_with_system(
                 nsp_map,
                 geosite.as_ref(),
                 &bootstrap_clients,
@@ -533,6 +524,7 @@ pub async fn parse_dns(
                 rule_providers,
                 strict,
                 respect_rules,
+                &system_dns,
             )
             .await?;
             if let Some(exclusive) = dns.nameserver_policy_exclusive {
@@ -565,7 +557,7 @@ pub async fn parse_dns(
                 // upstreams its policy borrows (mihomo hands the direct
                 // resolver the same `[]Policy` slice under
                 // `DirectFollowPolicy`).
-                let mut policy = build_nameserver_policy(
+                let mut policy = build_nameserver_policy_with_system(
                     nsp_map,
                     geosite.as_ref(),
                     &bootstrap_clients,
@@ -573,6 +565,7 @@ pub async fn parse_dns(
                     rule_providers,
                     strict,
                     respect_rules,
+                    &system_dns,
                 )
                 .await?;
                 if let Some(exclusive) = dns.nameserver_policy_exclusive {
@@ -587,7 +580,7 @@ pub async fn parse_dns(
             merge_system_hosts(&mut direct_hosts).await;
         }
         Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
+            Resolver::new_with_bootstrap_with_proxies_and_system(
                 direct_ns_urls,
                 vec![],
                 default_ns_urls.clone(),
@@ -599,6 +592,7 @@ pub async fn parse_dns(
                 None,
                 proxy_registry,
                 crate::is_offline_validate(),
+                &system_dns,
             )
             .await
             .map_err(|e| anyhow::anyhow!("direct-nameserver: {e}"))?,
@@ -620,7 +614,7 @@ pub async fn parse_dns(
         )
     };
 
-    let mut resolver = Resolver::new_with_bootstrap_with_proxies(
+    let mut resolver = Resolver::new_with_bootstrap_with_proxies_and_system(
         main_urls,
         fallback_urls,
         default_ns_urls,
@@ -632,6 +626,7 @@ pub async fn parse_dns(
         fallback_filter,
         proxy_registry,
         crate::is_offline_validate(),
+        &system_dns,
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -694,7 +689,6 @@ pub async fn parse_dns(
         proxy_resolver,
         respect_rules_cell,
         respect_rules_bootstrap,
-        system_dns_registrations,
     })
 }
 
@@ -1199,6 +1193,30 @@ fn validate_node_policy_proxy_tags(
 /// Other prefixed patterns (anything with `:`) warn once and skip.
 ///
 /// `map` is a [`crate::raw::RawNameserverPolicy`]: its iteration order is
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn build_nameserver_policy(
+    map: &crate::raw::RawNameserverPolicy,
+    geosite: Option<&Arc<meow_rules::geosite::GeositeDB>>,
+    bootstrap_clients: &[Arc<DnsClient>],
+    proxy_registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
+    rule_providers: &HashMap<String, Arc<RuleProvider>>,
+    strict: bool,
+    respect_rules: bool,
+) -> Result<NameserverPolicy, anyhow::Error> {
+    build_nameserver_policy_with_system(
+        map,
+        geosite,
+        bootstrap_clients,
+        proxy_registry,
+        rule_providers,
+        strict,
+        respect_rules,
+        &meow_dns::SystemDnsContext::production(),
+    )
+    .await
+}
+
 /// the YAML document order, which IS the lookup priority — domain keys
 /// merge into the open `Domains` arm, `geosite:`/`rule-set:` keys append
 /// `Matcher` arms, and the first matching arm wins (mihomo
@@ -1206,7 +1224,7 @@ fn validate_node_policy_proxy_tags(
 ///
 /// An entry with no valid nameservers after skipping → hard error.
 /// Class A per ADR-0002: DNS leakage risk for internal/corporate domains.
-async fn build_nameserver_policy(
+async fn build_nameserver_policy_with_system(
     map: &crate::raw::RawNameserverPolicy,
     geosite: Option<&Arc<meow_rules::geosite::GeositeDB>>,
     bootstrap_clients: &[Arc<DnsClient>],
@@ -1221,6 +1239,7 @@ async fn build_nameserver_policy(
     // `dns.respect-rules`: untagged policy upstreams join the rule-routed
     // set instead of dialling direct (see `RawDns::respect_rules`).
     respect_rules: bool,
+    system_dns: &meow_dns::SystemDnsContext,
 ) -> Result<NameserverPolicy, anyhow::Error> {
     let mut policy = NameserverPolicy::new();
     let mut warned_unsupported_prefix = false;
@@ -1369,13 +1388,14 @@ async fn build_nameserver_policy(
             }
             continue;
         }
-        let resolvers = build_policy_resolvers(
+        let resolvers = build_policy_resolvers_with_system(
             key,
             value,
             bootstrap_clients,
             proxy_registry,
             strict,
             respect_rules,
+            system_dns,
         )
         .await?;
 
@@ -1475,9 +1495,10 @@ pub(crate) fn expand_policy_keys(key: &str) -> Vec<String> {
         .collect()
 }
 
-fn build_policy_bootstrap_clients(
+fn build_policy_bootstrap_clients_with_system(
     default_ns: &[NameServerEntry],
     main_urls: &[NameServerEntry],
+    system_dns: &meow_dns::SystemDnsContext,
 ) -> Vec<Arc<DnsClient>> {
     let source = if default_ns.is_empty() {
         main_urls
@@ -1490,11 +1511,19 @@ fn build_policy_bootstrap_clients(
         .filter(|entry| entry.proxy.is_none())
         .filter(|entry| entry.url.needs_bootstrap().is_none())
         .filter(|entry| !matches!(entry.url, NameServerUrl::RCode { .. }))
-        .map(|entry| Resolver::build_single_resolver(&entry.url, &empty_resolved))
+        .map(|entry| {
+            Resolver::build_single_resolver_with_proxy_and_system(
+                &entry.url,
+                &empty_resolved,
+                None,
+                system_dns,
+            )
+        })
         .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn build_policy_resolvers(
     key: &str,
     value: &crate::raw::RawNspValue,
@@ -1502,6 +1531,28 @@ async fn build_policy_resolvers(
     proxy_registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
     strict: bool,
     respect_rules: bool,
+) -> Result<Vec<Arc<meow_dns::DnsClient>>, anyhow::Error> {
+    build_policy_resolvers_with_system(
+        key,
+        value,
+        bootstrap_clients,
+        proxy_registry,
+        strict,
+        respect_rules,
+        &meow_dns::SystemDnsContext::production(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_policy_resolvers_with_system(
+    key: &str,
+    value: &crate::raw::RawNspValue,
+    bootstrap_clients: &[Arc<DnsClient>],
+    proxy_registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
+    strict: bool,
+    respect_rules: bool,
+    system_dns: &meow_dns::SystemDnsContext,
 ) -> Result<Vec<Arc<meow_dns::DnsClient>>, anyhow::Error> {
     let url_strs = value.as_urls();
     let empty_resolved = HashMap::new();
@@ -1623,8 +1674,12 @@ async fn build_policy_resolvers(
                 let Some(url) = url else {
                     continue;
                 };
-                let resolver =
-                    Resolver::build_single_resolver_with_proxy(&url, &empty_resolved, proxy);
+                let resolver = Resolver::build_single_resolver_with_proxy_and_system(
+                    &url,
+                    &empty_resolved,
+                    proxy,
+                    system_dns,
+                );
                 resolvers.push(resolver);
             }
             Err(e) => {
@@ -2357,6 +2412,25 @@ mod tests {
             err.to_string().contains("按接口进行 DHCP 发现暂不支持"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn candidate_fakeip_range_is_not_published_to_the_process_wide_filter() {
+        let cfg = parse_test_dns(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: [1.1.1.1]\n",
+        )
+        .await
+        .unwrap();
+        let snapshot = meow_common::system_dns_state_snapshot();
+        assert!(
+            !snapshot
+                .fake_ip_nets
+                .iter()
+                .any(|net| net.network() == "198.18.0.0".parse::<std::net::Ipv4Addr>().unwrap()),
+            "candidate prefixes must stay private to that resolver generation: {:?}",
+            snapshot.fake_ip_nets
+        );
+        drop(cfg);
     }
 
     #[cfg(any(

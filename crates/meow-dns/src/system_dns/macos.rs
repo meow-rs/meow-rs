@@ -9,7 +9,7 @@ use core_foundation::base::TCFType;
 use core_foundation::string::CFString;
 use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
 use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFTypeRef};
-use core_foundation_sys::data::{CFDataGetBytePtr, CFDataGetLength, CFDataRef};
+use core_foundation_sys::data::{CFDataGetBytePtr, CFDataGetLength, CFDataGetTypeID, CFDataRef};
 use core_foundation_sys::date::{CFAbsoluteTimeGetCurrent, CFDateGetTypeID};
 use core_foundation_sys::dictionary::{
     CFDictionaryGetTypeID, CFDictionaryGetValue, CFDictionaryRef,
@@ -49,6 +49,78 @@ impl SystemDnsBackend for MacosBackend {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MacosSourceChoice {
+    Backup(Vec<IpAddr>),
+    Static(Vec<SystemDnsServer>),
+    Dhcp,
+}
+
+fn survives_shared_filter(
+    servers: &[SystemDnsServer],
+    state: &meow_common::SystemDnsStateSnapshot,
+) -> bool {
+    !servers.is_empty()
+        && super::filter_endpoints(
+            &SystemDnsRead {
+                servers: servers.to_vec(),
+                lease_valid_for: None,
+            },
+            state,
+        )
+        .is_ok()
+}
+
+fn choose_macos_source(
+    state: &meow_common::SystemDnsStateSnapshot,
+    service_id: &str,
+    service_name: Option<&str>,
+    display_name_unique: bool,
+    manual: Option<Vec<SystemDnsServer>>,
+    effective: Option<Vec<SystemDnsServer>>,
+) -> MacosSourceChoice {
+    // Duplicate display names make every name-keyed backup unattributable.
+    // While any guard state exists, the only safe service-specific source is
+    // the DHCP lease queried by the primary service UUID.
+    if state.guard_active && !display_name_unique {
+        return MacosSourceChoice::Dhcp;
+    }
+
+    let name_key = if display_name_unique {
+        service_name.map(str::to_string)
+    } else {
+        None
+    };
+    let covered = state.guard_covered_services.contains(service_id)
+        || name_key
+            .as_ref()
+            .is_some_and(|name| state.guard_covered_services.contains(name));
+    if covered {
+        let backup = state
+            .guard_backups
+            .get(&Some(service_id.to_string()))
+            .or_else(|| {
+                name_key
+                    .as_ref()
+                    .and_then(|name| state.guard_backups.get(&Some(name.clone())))
+            });
+        return match backup {
+            Some(servers) if !servers.is_empty() => MacosSourceChoice::Backup(servers.clone()),
+            // An empty backup is positive evidence that the service used
+            // automatic DNS before the override, not missing data.
+            _ => MacosSourceChoice::Dhcp,
+        };
+    }
+
+    if let Some(manual) = manual.filter(|servers| survives_shared_filter(servers, state)) {
+        return MacosSourceChoice::Static(manual);
+    }
+    if let Some(effective) = effective.filter(|servers| survives_shared_filter(servers, state)) {
+        return MacosSourceChoice::Static(effective);
+    }
+    MacosSourceChoice::Dhcp
+}
+
 unsafe fn discover_macos() -> Result<SystemDnsRead, SystemDnsError> {
     let store = create_store()?;
     let _store_owner = OwnedStore(store);
@@ -65,61 +137,30 @@ unsafe fn discover_macos() -> Result<SystemDnsRead, SystemDnsError> {
         .as_ref()
         .is_some_and(|selected| mapping.iter().filter(|(_, name)| name == selected).count() == 1);
     let state = meow_common::system_dns_state_snapshot();
-    let guard_active = state.guard_active;
     // Prefer the stable service UUID published by DnsGuard. A display-name
     // backup is only unambiguous when that display name is unique in the
     // same SystemConfiguration snapshot; otherwise this service is treated
     // as automatic and only its service-ID-keyed DHCP lease may be used.
-    let backup = state
-        .guard_backups
-        .get(&Some(service_id.clone()))
-        .cloned()
-        .or_else(|| {
-            if display_name_unique {
-                service_name
-                    .as_ref()
-                    .and_then(|name| state.guard_backups.get(&Some(name.clone())).cloned())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default();
-
-    let result = if guard_active && !backup.is_empty() {
-        Ok(SystemDnsRead {
+    let manual = unsafe { service_dns_servers(store, &service_id, "Setup") };
+    let effective = unsafe { service_dns_servers(store, &service_id, "State") };
+    let choice = choose_macos_source(
+        &state,
+        &service_id,
+        service_name.as_deref(),
+        display_name_unique,
+        manual,
+        effective,
+    );
+    let result = match choice {
+        MacosSourceChoice::Backup(backup) => Ok(SystemDnsRead {
             servers: backup.into_iter().map(SystemDnsServer::new).collect(),
             lease_valid_for: None,
-        })
-    } else if !guard_active {
-        // Outside a guard override the manually configured DNS is the most
-        // specific primary-service view. Then use that service's effective
-        // DNS; when both are absent the DHCP lease is the automatic source.
-        let manual = unsafe { service_dns_servers(store, &service_id, "Setup") }
-            .filter(|servers| !servers.is_empty());
-        if let Some(manual) = manual {
-            Ok(SystemDnsRead {
-                servers: manual,
-                lease_valid_for: None,
-            })
-        } else {
-            let effective = unsafe { service_dns_servers(store, &service_id, "State") };
-            let usable = effective.filter(|servers| {
-                !servers.is_empty()
-                    && !servers
-                        .iter()
-                        .all(|server| state.guard_injected_ips.contains(&server.ip.to_canonical()))
-            });
-            if let Some(effective) = usable {
-                Ok(SystemDnsRead {
-                    servers: effective,
-                    lease_valid_for: None,
-                })
-            } else {
-                unsafe { dhcp_option6(store, &service_id) }
-            }
-        }
-    } else {
-        unsafe { dhcp_option6(store, &service_id) }
+        }),
+        MacosSourceChoice::Static(servers) => Ok(SystemDnsRead {
+            servers,
+            lease_valid_for: None,
+        }),
+        MacosSourceChoice::Dhcp => unsafe { dhcp_option6(store, &service_id) },
     };
 
     // The service selection and the source read are not one atomic
@@ -299,6 +340,12 @@ unsafe fn dhcp_option6(
             "primary service has no DHCPv4 information",
         )));
     }
+    if unsafe { CFGetTypeID(info as CFTypeRef) } != unsafe { CFDictionaryGetTypeID() } {
+        unsafe { CFRelease(info as CFTypeRef) };
+        return Err(SystemDnsError::Empty(Arc::from(
+            "primary service DHCP information has an unexpected CoreFoundation type",
+        )));
+    }
     let result = unsafe {
         let expiration = DHCPInfoGetLeaseExpirationTime(info);
         let lease_valid_for =
@@ -323,6 +370,10 @@ unsafe fn dhcp_option6(
                     Err(SystemDnsError::Empty(Arc::from(
                         "primary service DHCP lease has no option 6",
                     )))
+                } else if CFGetTypeID(data as CFTypeRef) != CFDataGetTypeID() {
+                    Err(SystemDnsError::Empty(Arc::from(
+                        "primary service DHCP option 6 has an unexpected CoreFoundation type",
+                    )))
                 } else {
                     let len = CFDataGetLength(data);
                     let bytes = if len > 0 {
@@ -346,6 +397,91 @@ unsafe fn dhcp_option6(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn server(text: &str) -> SystemDnsServer {
+        SystemDnsServer::new(text.parse().unwrap())
+    }
+
+    #[test]
+    fn uncovered_primary_service_uses_manual_dns_even_when_another_guard_exists() {
+        let mut state = meow_common::system_dns_state_snapshot();
+        state.guard_active = true;
+        state
+            .guard_covered_services
+            .insert("OTHER-SERVICE".to_string());
+        let choice = choose_macos_source(
+            &state,
+            "PRIMARY-ID",
+            Some("Wi-Fi"),
+            true,
+            Some(vec![server("192.0.2.10")]),
+            None,
+        );
+        assert_eq!(
+            choice,
+            MacosSourceChoice::Static(vec![server("192.0.2.10")])
+        );
+    }
+
+    #[test]
+    fn covered_empty_backup_means_automatic_service_uses_dhcp() {
+        let mut state = meow_common::system_dns_state_snapshot();
+        state.guard_active = true;
+        state
+            .guard_covered_services
+            .insert("PRIMARY-ID".to_string());
+        state
+            .guard_backups
+            .insert(Some("PRIMARY-ID".to_string()), Vec::new());
+        let choice = choose_macos_source(
+            &state,
+            "PRIMARY-ID",
+            Some("Wi-Fi"),
+            true,
+            Some(vec![server("198.18.0.2")]),
+            None,
+        );
+        assert_eq!(choice, MacosSourceChoice::Dhcp);
+    }
+
+    #[test]
+    fn filtered_guard_residue_does_not_block_effective_or_dhcp_sources() {
+        let mut state = meow_common::system_dns_state_snapshot();
+        state
+            .guard_injected_ips
+            .insert("198.18.0.2".parse().unwrap());
+        let choice = choose_macos_source(
+            &state,
+            "PRIMARY-ID",
+            Some("Wi-Fi"),
+            true,
+            Some(vec![server("198.18.0.2")]),
+            Some(vec![server("192.0.2.11")]),
+        );
+        assert_eq!(
+            choice,
+            MacosSourceChoice::Static(vec![server("192.0.2.11")])
+        );
+    }
+
+    #[test]
+    fn duplicate_display_names_fall_back_only_to_service_keyed_dhcp() {
+        let mut state = meow_common::system_dns_state_snapshot();
+        state.guard_active = true;
+        state.guard_backups.insert(
+            Some("Wi-Fi".to_string()),
+            vec!["192.0.2.12".parse().unwrap()],
+        );
+        let choice = choose_macos_source(
+            &state,
+            "PRIMARY-ID",
+            Some("Wi-Fi"),
+            false,
+            Some(vec![server("192.0.2.13")]),
+            None,
+        );
+        assert_eq!(choice, MacosSourceChoice::Dhcp);
+    }
 
     #[test]
     fn option6_decodes_multiple_addresses_in_order() {

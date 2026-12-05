@@ -344,11 +344,6 @@ pub struct Resolver {
     /// `DirectHostResolver`). Carried by this generation so a config swap
     /// replaces main and direct lookups together.
     direct: Option<Arc<Resolver>>,
-    /// Owner lifetimes for the fake-IP prefixes the explicit `system`
-    /// upstream must never use as endpoints. Kept on the resolver because an
-    /// old generation can keep answering while its replacement is built.
-    fakeip_v4_registration: Option<meow_common::SystemDnsRegistration>,
-    fakeip_v6_registration: Option<meow_common::SystemDnsRegistration>,
 }
 
 impl Resolver {
@@ -807,6 +802,22 @@ fn authority_label(addr: &HostOrIp, port: u16, default_port: u16) -> String {
 /// races first-Ok-wins — any validated `Message` (including a negative
 /// rcode) answers, so pool semantics differ from the address pipeline's
 /// positive-preference and grace period.
+async fn query_generic_logged(
+    client: &Arc<DnsClient>,
+    name: &Name,
+    record_type: RecordType,
+) -> Result<Message, crate::ClientError> {
+    let result = client.query_name(name, record_type).await;
+    if let Err(error) = &result {
+        tracing::debug!(
+            upstream = %client.upstream_label(),
+            error = %error,
+            "typed DNS upstream query failed"
+        );
+    }
+    result
+}
+
 async fn query_pool_generic(
     clients: &[Arc<DnsClient>],
     name: &Name,
@@ -814,10 +825,12 @@ async fn query_pool_generic(
 ) -> Option<Message> {
     match clients.len() {
         0 => None,
-        1 => clients[0].query_name(name, record_type).await.ok(),
+        1 => query_generic_logged(&clients[0], name, record_type)
+            .await
+            .ok(),
         2 => {
-            let f1 = clients[0].query_name(name, record_type);
-            let f2 = clients[1].query_name(name, record_type);
+            let f1 = query_generic_logged(&clients[0], name, record_type);
+            let f2 = query_generic_logged(&clients[1], name, record_type);
             tokio::pin!(f1);
             tokio::pin!(f2);
             tokio::select! {
@@ -829,7 +842,11 @@ async fn query_pool_generic(
             let futs: Vec<_> = clients
                 .iter()
                 .map(|c| {
-                    Box::pin(async move { c.query_name(name, record_type).await.map_err(|_| ()) })
+                    Box::pin(async move {
+                        query_generic_logged(c, name, record_type)
+                            .await
+                            .map_err(|_| ())
+                    })
                 })
                 .collect();
             futures::future::select_ok(futs).await.ok().map(|(m, _)| m)
@@ -890,8 +907,6 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
-            fakeip_v4_registration: None,
-            fakeip_v6_registration: None,
         }
     }
 
@@ -964,6 +979,41 @@ impl Resolver {
         fallback_filter: Option<FallbackFilter>,
         proxy_registry: &HashMap<SmolStr, Arc<dyn meow_common::Proxy>>,
         skip_bootstrap: bool,
+    ) -> Result<Self, BootstrapError> {
+        Self::new_with_bootstrap_with_proxies_and_system(
+            main_urls,
+            fallback_urls,
+            default_ns,
+            mode,
+            hosts,
+            use_hosts,
+            ipv6,
+            policy,
+            fallback_filter,
+            proxy_registry,
+            skip_bootstrap,
+            &crate::SystemDnsContext::production(),
+        )
+        .await
+    }
+
+    /// Variant whose explicit System upstreams share the supplied
+    /// configuration-generation source rather than the process-wide
+    /// production source.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_bootstrap_with_proxies_and_system(
+        main_urls: Vec<NameServerEntry>,
+        fallback_urls: Vec<NameServerEntry>,
+        default_ns: Vec<NameServerEntry>,
+        mode: DnsMode,
+        hosts: DomainTrie<HostEntry>,
+        use_hosts: bool,
+        ipv6: bool,
+        policy: Option<NameserverPolicy>,
+        fallback_filter: Option<FallbackFilter>,
+        proxy_registry: &HashMap<SmolStr, Arc<dyn meow_common::Proxy>>,
+        skip_bootstrap: bool,
+        system_dns: &crate::SystemDnsContext,
     ) -> Result<Self, BootstrapError> {
         // ── Validate proxy references up front so misconfig fails loud.
         // `default_ns` entries are forbidden from carrying a proxy tag —
@@ -1107,7 +1157,7 @@ impl Resolver {
                     .iter()
                     .map(|ns| {
                         Arc::new(
-                            Self::build_resolver_client(ns, &HashMap::new(), None)
+                            Self::build_resolver_client(ns, &HashMap::new(), None, system_dns)
                                 .with_timeout(Duration::from_secs(3)),
                         )
                     })
@@ -1154,7 +1204,14 @@ impl Resolver {
         let main: Vec<Arc<DnsClient>> = main_urls
             .iter()
             .zip(main_proxies)
-            .map(|(url, proxy)| Self::build_single_resolver_with_proxy(url, &resolved_map, proxy))
+            .map(|(url, proxy)| {
+                Self::build_single_resolver_with_proxy_and_system(
+                    url,
+                    &resolved_map,
+                    proxy,
+                    system_dns,
+                )
+            })
             .collect();
         let fallback = if fallback_urls.is_empty() {
             None
@@ -1164,7 +1221,12 @@ impl Resolver {
                     .iter()
                     .zip(fallback_proxies)
                     .map(|(url, proxy)| {
-                        Self::build_single_resolver_with_proxy(url, &resolved_map, proxy)
+                        Self::build_single_resolver_with_proxy_and_system(
+                            url,
+                            &resolved_map,
+                            proxy,
+                            system_dns,
+                        )
                     })
                     .collect(),
             )
@@ -1187,8 +1249,6 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
-            fakeip_v4_registration: None,
-            fakeip_v6_registration: None,
         })
     }
 
@@ -1213,6 +1273,19 @@ impl Resolver {
         Self::build_single_resolver_with_proxy(url, resolved, None)
     }
 
+    /// [`build_single_resolver_with_proxy`] with an explicit per-generation
+    /// System source.
+    pub fn build_single_resolver_with_proxy_and_system(
+        url: &NameServerUrl,
+        resolved: &HashMap<String, IpAddr>,
+        proxy: Option<Arc<dyn meow_common::Proxy>>,
+        system_dns: &crate::SystemDnsContext,
+    ) -> Arc<DnsClient> {
+        Arc::new(Self::build_resolver_client(
+            url, resolved, proxy, system_dns,
+        ))
+    }
+
     /// Like [`Resolver::build_single_resolver`] but also attaches an optional
     /// proxy adapter so queries route via `proxy.dial_tcp` (issue #67
     /// phase 2). Pass `None` to get the unrouted client.
@@ -1227,18 +1300,24 @@ impl Resolver {
         resolved: &HashMap<String, IpAddr>,
         proxy: Option<Arc<dyn meow_common::Proxy>>,
     ) -> Arc<DnsClient> {
-        Arc::new(Self::build_resolver_client(url, resolved, proxy))
+        Arc::new(Self::build_resolver_client(
+            url,
+            resolved,
+            proxy,
+            &crate::SystemDnsContext::production(),
+        ))
     }
 
     fn build_resolver_client(
         url: &NameServerUrl,
         resolved: &HashMap<String, IpAddr>,
         proxy: Option<Arc<dyn meow_common::Proxy>>,
+        system_dns: &crate::SystemDnsContext,
     ) -> DnsClient {
         if matches!(url, NameServerUrl::System) {
             // The meta-transport owns endpoint discovery and is constructed
             // before any fixed socket address is derived.
-            return DnsClient::system(crate::system_dns::SystemDns::production());
+            return DnsClient::system(system_dns.source());
         }
         let (socket_addr, proxy_target) = match url {
             NameServerUrl::System => {
@@ -2420,20 +2499,10 @@ impl Resolver {
 
     /// Install a v4 fake-IP pool. Caller wires this after `new_with_bootstrap`.
     pub fn set_fakeip_v4(&mut self, pool: Arc<Pool>) {
-        self.fakeip_v4_registration = Some(meow_common::register_system_dns_exclusions(
-            vec![pool.ipnet()],
-            Default::default(),
-            Vec::new(),
-        ));
         self.fakeip_v4 = Some(pool);
     }
     /// Install a v6 fake-IP pool.
     pub fn set_fakeip_v6(&mut self, pool: Arc<Pool>) {
-        self.fakeip_v6_registration = Some(meow_common::register_system_dns_exclusions(
-            vec![pool.ipnet()],
-            Default::default(),
-            Vec::new(),
-        ));
         self.fakeip_v6 = Some(pool);
     }
     /// Install a bypass skipper.

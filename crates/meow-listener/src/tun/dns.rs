@@ -58,7 +58,7 @@ pub(super) struct DnsGuard {
     #[cfg(target_os = "windows")]
     backup: String,
     #[cfg(target_os = "macos")]
-    backup: Vec<(String, Vec<IpAddr>)>,
+    backup: Vec<macos::ServiceBackup>,
     #[cfg(target_os = "linux")]
     backup: Option<linux::ResolvConfBackup>,
     system_dns_registration: Option<meow_common::SystemDnsGuardRegistration>,
@@ -102,18 +102,34 @@ impl DnsGuard {
             let dns_addr = addrs.dns;
             match macos::backup(&addrs.own) {
                 Ok(backup) => {
-                    for (service, servers) in &backup {
-                        system_dns_registration.set_backup(Some(service.clone()), servers.clone());
-                        if let Some(service_id) = macos::service_id(service) {
-                            system_dns_registration.set_backup(Some(service_id), servers.clone());
+                    for entry in &backup {
+                        system_dns_registration
+                            .set_backup(Some(entry.name.clone()), entry.servers.clone());
+                        if let Some(service_id) = &entry.service_id {
+                            system_dns_registration
+                                .set_backup(Some(service_id.clone()), entry.servers.clone());
                         }
                     }
-                    if let Err(e) = macos::set_all(dns_addr, &backup) {
-                        warn!("tun dns-guard: failed to set DNS to {dns_addr}: {e}");
+                    let succeeded = macos::set_all(dns_addr, &backup);
+                    for entry in &backup {
+                        if !succeeded.iter().any(|name| name == &entry.name) {
+                            continue;
+                        }
+                        system_dns_registration.set_covered_service(entry.name.clone(), true);
+                        if let Some(service_id) = &entry.service_id {
+                            system_dns_registration.set_covered_service(service_id.clone(), true);
+                        }
+                    }
+                    if succeeded.len() != backup.len() {
+                        warn!(
+                            "tun dns-guard: set DNS to {dns_addr} on {} of {} network services",
+                            succeeded.len(),
+                            backup.len()
+                        );
                     }
                     debug!(
                         "tun dns-guard: DNS set to {dns_addr} on {} network services",
-                        backup.len()
+                        succeeded.len()
                     );
                     Some(Self {
                         backup,
@@ -128,9 +144,17 @@ impl DnsGuard {
         }
         #[cfg(target_os = "linux")]
         {
+            // Do not publish guard state before resolv.conf actually carries
+            // the override: discovery keys its source selection off that
+            // versioned state, and a premature version can cache the stub for
+            // the whole success TTL.
+            drop(system_dns_registration);
             let dns_addr = addrs.dns;
             match linux::backup_and_set(dns_addr) {
                 Ok(backup) => {
+                    let system_dns_registration =
+                        meow_common::register_system_dns_guard(BTreeSet::from(addrs.own));
+                    system_dns_registration.set_injected(BTreeSet::from([addrs.dns]));
                     debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
                     Some(Self {
                         backup: Some(backup),
@@ -189,13 +213,35 @@ impl Drop for DnsGuard {
         }
         #[cfg(target_os = "macos")]
         {
-            if let Err(e) = macos::restore(&self.backup) {
-                warn!("tun dns-guard: failed to restore DNS settings: {e}");
+            let mut failed = 0usize;
+            for entry in &self.backup {
+                match macos::restore_one(&entry.name, &entry.servers) {
+                    Ok(()) => {
+                        if let Some(registration) = &self.system_dns_registration {
+                            registration.clear_backup(Some(entry.name.clone()));
+                            registration.set_covered_service(entry.name.clone(), false);
+                            if let Some(service_id) = &entry.service_id {
+                                registration.clear_backup(Some(service_id.clone()));
+                                registration.set_covered_service(service_id.clone(), false);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "tun dns-guard: failed to restore DNS on '{}': {e}",
+                            entry.name
+                        );
+                        failed += 1;
+                    }
+                }
+            }
+            if failed == 0 {
+                debug!("tun dns-guard: DNS settings restored");
+            } else {
+                warn!("tun dns-guard: {failed} network services could not be restored");
                 if let Some(registration) = self.system_dns_registration.take() {
                     std::mem::forget(registration);
                 }
-            } else {
-                debug!("tun dns-guard: DNS settings restored");
             }
         }
         #[cfg(target_os = "linux")]
@@ -536,14 +582,25 @@ mod macos {
     use std::net::IpAddr;
     use std::process::Command;
 
-    pub(super) fn backup(own: &[IpAddr]) -> io::Result<Vec<(String, Vec<IpAddr>)>> {
+    pub(super) struct ServiceBackup {
+        pub(super) name: String,
+        pub(super) service_id: Option<String>,
+        pub(super) servers: Vec<IpAddr>,
+    }
+
+    pub(super) fn backup(own: &[IpAddr]) -> io::Result<Vec<ServiceBackup>> {
         let services = list_services()?;
         let mut result = Vec::with_capacity(services.len());
         for svc in services {
             match get_dns(&svc, own) {
                 Ok(servers) => {
                     super::debug!("tun dns-guard: '{svc}' DNS before setup: {servers:?}");
-                    result.push((svc, servers));
+                    let service_id = service_id(&svc);
+                    result.push(ServiceBackup {
+                        name: svc,
+                        service_id,
+                        servers,
+                    });
                 }
                 Err(e) => super::warn!(
                     "tun dns-guard: failed to get DNS for '{svc}', leaving it untouched: {e}"
@@ -586,52 +643,39 @@ mod macos {
             }
             let services = SCNetworkServiceCopyAll(prefs);
             let mut found = None;
+            let mut matches = 0usize;
             if !services.is_null() {
                 for index in 0..CFArrayGetCount(services) {
                     let service = CFArrayGetValueAtIndex(services, index);
                     let name = string(SCNetworkServiceGetName(service as _));
                     if name.as_deref() == Some(wanted) {
+                        matches += 1;
                         found = string(SCNetworkServiceGetServiceID(service as _));
-                        break;
                     }
                 }
                 CFRelease(services as CFTypeRef);
+            }
+            if matches != 1 {
+                found = None;
             }
             CFRelease(prefs as CFTypeRef);
             found
         }
     }
 
-    pub(super) fn set_all(dns_addr: IpAddr, saved: &[(String, Vec<IpAddr>)]) -> io::Result<()> {
-        let mut failed = 0usize;
-        for (svc, _) in saved {
-            if let Err(e) = set_dns(svc, std::slice::from_ref(&dns_addr)) {
-                super::warn!("tun dns-guard: failed to set DNS on '{svc}': {e}");
-                failed += 1;
+    pub(super) fn set_all(dns_addr: IpAddr, saved: &[ServiceBackup]) -> Vec<String> {
+        let mut succeeded = Vec::new();
+        for entry in saved {
+            match set_dns(&entry.name, std::slice::from_ref(&dns_addr)) {
+                Ok(()) => succeeded.push(entry.name.clone()),
+                Err(e) => super::warn!("tun dns-guard: failed to set DNS on '{}': {e}", entry.name),
             }
         }
-        summarize(failed, saved.len())
+        succeeded
     }
 
-    pub(super) fn restore(saved: &[(String, Vec<IpAddr>)]) -> io::Result<()> {
-        let mut failed = 0usize;
-        for (svc, servers) in saved {
-            if let Err(e) = set_dns(svc, servers) {
-                super::warn!("tun dns-guard: failed to restore DNS on '{svc}': {e}");
-                failed += 1;
-            }
-        }
-        summarize(failed, saved.len())
-    }
-
-    fn summarize(failed: usize, total: usize) -> io::Result<()> {
-        if failed == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "{failed} of {total} network services failed"
-            )))
-        }
+    pub(super) fn restore_one(service: &str, servers: &[IpAddr]) -> io::Result<()> {
+        set_dns(service, servers)
     }
 
     fn list_services() -> io::Result<Vec<String>> {

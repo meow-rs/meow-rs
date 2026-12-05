@@ -72,6 +72,12 @@ pub(crate) enum SystemDnsError {
     Empty(Arc<str>),
     #[error("system DNS discovery failed: {0}")]
     Read(Arc<str>),
+    #[cfg_attr(
+        not(all(target_os = "linux", not(target_env = "ohos"))),
+        allow(dead_code)
+    )]
+    #[error("system DNS discovery failed: {0}")]
+    Io(Arc<io::Error>),
     #[error("system DNS state changed during discovery")]
     Stale,
 }
@@ -79,6 +85,14 @@ pub(crate) enum SystemDnsError {
 impl SystemDnsError {
     fn read(err: impl std::fmt::Display) -> Self {
         Self::Read(Arc::from(err.to_string()))
+    }
+
+    #[cfg_attr(
+        not(all(target_os = "linux", not(target_env = "ohos"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn io(err: io::Error) -> Self {
+        Self::Io(Arc::new(err))
     }
 }
 
@@ -94,6 +108,50 @@ struct RealClock;
 impl MonoClock for RealClock {
     fn now(&self) -> Instant {
         Instant::now()
+    }
+}
+
+/// Private addresses belonging to one resolver generation. Unlike the
+/// process-wide owner registry, these exist before the candidate is accepted
+/// (fake-IP pools are installed only at the end of a successful build), so
+/// they travel with the System source instead of mutating the online view.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SystemDnsScope {
+    fake_ip_nets: Vec<IpNet>,
+    listeners: Vec<SocketAddr>,
+}
+
+/// Opaque per-configuration System source handle. Clones share one discovery
+/// cache; separate configurations do not publish their pending fake-IP or
+/// listen addresses to each other.
+#[derive(Clone)]
+pub struct SystemDnsContext {
+    inner: Arc<SystemDns>,
+}
+
+impl SystemDnsContext {
+    pub fn production() -> Self {
+        Self {
+            inner: SystemDns::production(),
+        }
+    }
+
+    pub fn scoped(fake_ip_nets: Vec<IpNet>, listeners: Vec<SocketAddr>) -> Self {
+        let scope = SystemDnsScope {
+            fake_ip_nets,
+            listeners,
+        };
+        Self {
+            inner: Arc::new(SystemDns::with_scope(
+                default_backend(),
+                Arc::new(RealClock),
+                scope,
+            )),
+        }
+    }
+
+    pub(crate) fn source(&self) -> Arc<SystemDns> {
+        Arc::clone(&self.inner)
     }
 }
 
@@ -122,14 +180,24 @@ pub(crate) struct SystemDns {
     backend: Arc<dyn SystemDnsBackend>,
     clock: Arc<dyn MonoClock>,
     phase: Mutex<Phase>,
+    scope: SystemDnsScope,
 }
 
 impl SystemDns {
     pub(crate) fn new(backend: Arc<dyn SystemDnsBackend>, clock: Arc<dyn MonoClock>) -> Self {
+        Self::with_scope(backend, clock, SystemDnsScope::default())
+    }
+
+    fn with_scope(
+        backend: Arc<dyn SystemDnsBackend>,
+        clock: Arc<dyn MonoClock>,
+        scope: SystemDnsScope,
+    ) -> Self {
         Self {
             backend,
             clock,
             phase: Mutex::new(Phase::Idle(None)),
+            scope,
         }
     }
 
@@ -156,7 +224,7 @@ impl SystemDns {
                 let mut phase = self.phase.lock().await;
                 if let Phase::Idle(Some(outcome)) = &*phase {
                     let now = self.clock.now();
-                    let current_version = system_dns_state_snapshot().version;
+                    let current_version = scoped_state_snapshot(&self.scope).version;
                     if now < outcome.valid_until && outcome.state_version == current_version {
                         return outcome.result.clone().map(|snap| snap.endpoints);
                     }
@@ -174,7 +242,7 @@ impl SystemDns {
             match receiver.recv().await {
                 Ok(outcome) => {
                     let now = self.clock.now();
-                    let current_version = system_dns_state_snapshot().version;
+                    let current_version = scoped_state_snapshot(&self.scope).version;
                     if outcome_usable(&outcome, now, current_version) {
                         return outcome.result.clone().map(|snap| snap.endpoints);
                     }
@@ -207,7 +275,8 @@ struct DiscoveryOutcome {
 async fn run_discovery(system: Arc<SystemDns>, sender: broadcast::Sender<Outcome>) {
     let backend = Arc::clone(&system.backend);
     let clock = Arc::clone(&system.clock);
-    let outcome = tokio::task::spawn_blocking(move || discover_stable(&*backend, &*clock))
+    let scope = system.scope.clone();
+    let outcome = tokio::task::spawn_blocking(move || discover_stable(&*backend, &*clock, &scope))
         .await
         .unwrap_or_else(|err| DiscoveryOutcome {
             result: Err(SystemDnsError::read(format!(
@@ -238,17 +307,40 @@ async fn run_discovery(system: Arc<SystemDns>, sender: broadcast::Sender<Outcome
     let _ = sender.send(outcome);
 }
 
-fn discover_stable(backend: &dyn SystemDnsBackend, clock: &dyn MonoClock) -> DiscoveryOutcome {
+fn scoped_state_snapshot(scope: &SystemDnsScope) -> SystemDnsStateSnapshot {
+    let mut snapshot = system_dns_state_snapshot();
+    snapshot
+        .fake_ip_nets
+        .extend(scope.fake_ip_nets.iter().copied());
+    snapshot.listeners.extend(
+        scope
+            .listeners
+            .iter()
+            .copied()
+            .map(meow_common::SystemDnsListener::conservative),
+    );
+    snapshot.fake_ip_nets.sort_unstable();
+    snapshot.fake_ip_nets.dedup();
+    snapshot.listeners.sort_unstable();
+    snapshot.listeners.dedup();
+    snapshot
+}
+
+fn discover_stable(
+    backend: &dyn SystemDnsBackend,
+    clock: &dyn MonoClock,
+    scope: &SystemDnsScope,
+) -> DiscoveryOutcome {
     // Owner registration/removal can race a blocking read. This applies to
     // failures just as much as to server lists: re-read after a version
     // change, and report a constantly mutating registry as stale rather than
     // binding either kind of outcome to the wrong owners.
-    let mut last_version = system_dns_state_snapshot().version;
+    let mut last_version = scoped_state_snapshot(scope).version;
     for _ in 0..3 {
-        let before = system_dns_state_snapshot();
+        let before = scoped_state_snapshot(scope);
         let started = clock.now();
         let read = backend.discover();
-        let after = system_dns_state_snapshot();
+        let after = scoped_state_snapshot(scope);
         last_version = after.version;
         if before.version != after.version {
             continue;
@@ -566,8 +658,7 @@ pub(crate) mod linux {
 
     impl SystemDnsBackend for LinuxBackend {
         fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
-            let active = fs::read_to_string(&self.active)
-                .map_err(|err| SystemDnsError::read(format!("{}: {err}", self.active.display())))?;
+            let active = fs::read_to_string(&self.active).map_err(SystemDnsError::io)?;
             let guard_active = active.contains(GUARD_MARKER);
             if !guard_active && active.contains(PUBLIC_RECOVERY_MARKER) {
                 return Err(SystemDnsError::Empty(Arc::from(
@@ -575,9 +666,7 @@ pub(crate) mod linux {
                 )));
             }
             let selected = if guard_active {
-                let sidecar = fs::read_to_string(&self.sidecar).map_err(|err| {
-                    SystemDnsError::read(format!("{}: {err}", self.sidecar.display()))
-                })?;
+                let sidecar = fs::read_to_string(&self.sidecar).map_err(SystemDnsError::io)?;
                 if sidecar.contains(GUARD_MARKER) || sidecar.contains(PUBLIC_RECOVERY_MARKER) {
                     return Err(SystemDnsError::Empty(Arc::from(
                         "guard sidecar is missing or not a usable pre-override baseline",

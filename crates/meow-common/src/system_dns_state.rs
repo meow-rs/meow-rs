@@ -60,6 +60,9 @@ struct GuardEntry {
     reserved_ips: BTreeSet<IpAddr>,
     injected_ips: BTreeSet<IpAddr>,
     backups: BTreeMap<Option<String>, Vec<IpAddr>>,
+    /// Services actually carrying this guard's injected address, keyed by
+    /// stable service ID where known and otherwise by unique display name.
+    covered_services: BTreeSet<String>,
 }
 
 /// Point-in-time exclusion and DNS-override state used by system-resolver
@@ -75,6 +78,7 @@ pub struct SystemDnsStateSnapshot {
     /// Manual DNS backups captured before an override, keyed by network
     /// service where the platform has one (`None` is the host-wide backup).
     pub guard_backups: BTreeMap<Option<String>, Vec<IpAddr>>,
+    pub guard_covered_services: BTreeSet<String>,
     pub guard_active: bool,
 }
 
@@ -90,6 +94,7 @@ fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
     let mut guard_reserved_ips = BTreeSet::new();
     let mut guard_injected_ips = BTreeSet::new();
     let mut guard_backups: BTreeMap<Option<String>, Vec<IpAddr>> = BTreeMap::new();
+    let mut guard_covered_services = BTreeSet::new();
     for entry in state.entries.values() {
         fake_ip_nets.extend(entry.fake_ip_nets.iter().copied());
         excluded_ips.extend(entry.excluded_ips.iter().copied());
@@ -97,6 +102,7 @@ fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
         if let Some(guard) = &entry.guard {
             guard_reserved_ips.extend(guard.reserved_ips.iter().copied());
             guard_injected_ips.extend(guard.injected_ips.iter().copied());
+            guard_covered_services.extend(guard.covered_services.iter().cloned());
             for (service, servers) in &guard.backups {
                 guard_backups
                     .entry(service.clone())
@@ -119,6 +125,7 @@ fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
         guard_reserved_ips,
         guard_injected_ips,
         guard_backups,
+        guard_covered_services,
         guard_active: state.entries.values().any(|entry| entry.guard.is_some()),
     }
 }
@@ -182,6 +189,22 @@ impl SystemDnsGuardRegistration {
     pub fn set_backup(&self, service: Option<String>, servers: Vec<IpAddr>) {
         self.mutate_guard(|guard| {
             guard.backups.insert(service, servers);
+        });
+    }
+
+    pub fn clear_backup(&self, service: Option<String>) {
+        self.mutate_guard(|guard| {
+            guard.backups.remove(&service);
+        });
+    }
+
+    pub fn set_covered_service(&self, service: String, covered: bool) {
+        self.mutate_guard(|guard| {
+            if covered {
+                guard.covered_services.insert(service);
+            } else {
+                guard.covered_services.remove(&service);
+            }
         });
     }
 

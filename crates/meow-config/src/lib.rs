@@ -584,11 +584,6 @@ pub struct DnsConfig {
     /// validation already failed any config carrying a rule-routed hostname
     /// upstream, so the missing resolver is unreachable.
     pub respect_rules_bootstrap: Option<Arc<Resolver>>,
-    /// Candidate-owned system-DNS exclusions registered before any System
-    /// bootstrap in this generation. Dropping a rejected candidate removes
-    /// them; committing the config keeps them alive with the generation.
-    #[doc(hidden)]
-    pub system_dns_registrations: Vec<meow_common::SystemDnsRegistration>,
 }
 
 /// Listener specification — the `type:` field of a `listeners:` entry together

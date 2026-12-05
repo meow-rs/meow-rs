@@ -93,10 +93,11 @@ impl RulesDialer {
                     )))
                 }
                 Err(error) => {
-                    return Err(MeowError::Proxy(format!(
-                        "dns.respect-rules: upstream '{}' lookup failed: {error}",
-                        resolved.host
-                    )))
+                    // The resolver's io boundary carries the upstream dial
+                    // errno (EMFILE/ENOBUFS/…). Keep it typed so group health
+                    // can distinguish local resource exhaustion from a dead
+                    // upstream instead of reducing it to context text.
+                    return Err(MeowError::Io(error));
                 }
             }
         }

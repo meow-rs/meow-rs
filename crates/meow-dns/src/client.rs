@@ -2292,6 +2292,24 @@ fn log_system_unavailable(reason: &str) {
     }
 }
 
+fn system_discovery_error(err: SystemDnsError) -> ClientError {
+    match err {
+        SystemDnsError::Empty(reason) | SystemDnsError::Read(reason) => {
+            log_system_unavailable(&reason);
+            ClientError::SystemUnavailable(reason.to_string())
+        }
+        SystemDnsError::Io(err) => {
+            log_system_unavailable(&err.to_string());
+            ClientError::Io(meow_common::rebuild_io_error_preserving_type(&err))
+        }
+        SystemDnsError::Stale => {
+            const REASON: &str = "system network state changed during discovery";
+            log_system_unavailable(REASON);
+            ClientError::SystemUnavailable(REASON.to_string())
+        }
+    }
+}
+
 async fn system_exchange(
     source: &Arc<SystemDns>,
     wire: &[u8],
@@ -2302,19 +2320,7 @@ async fn system_exchange(
     let endpoints = tokio::time::timeout_at(deadline, source.endpoints())
         .await
         .map_err(|_| ClientError::Timeout(timeout))?
-        .map_err(|err| {
-            let (reason, detail) = match err {
-                SystemDnsError::Empty(reason) | SystemDnsError::Read(reason) => {
-                    (reason.to_string(), reason.to_string())
-                }
-                SystemDnsError::Stale => (
-                    "system network state changed during discovery".to_string(),
-                    "system network state changed during discovery".to_string(),
-                ),
-            };
-            log_system_unavailable(&detail);
-            ClientError::SystemUnavailable(reason)
-        })?;
+        .map_err(system_discovery_error)?;
     race_system_endpoints(&endpoints, wire, expected, deadline, timeout).await
 }
 
@@ -5457,6 +5463,15 @@ mod tests {
         assert_eq!(response.metadata.response_code, ResponseCode::NoError);
         assert_eq!(answers.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[test]
+    fn system_discovery_io_error_preserves_errno() {
+        let err = system_discovery_error(crate::system_dns::SystemDnsError::io(
+            std::io::Error::from_raw_os_error(24),
+        ));
+        assert!(matches!(err, ClientError::Io(_)));
+        assert_eq!(err.to_io().raw_os_error(), Some(24));
     }
 
     #[tokio::test]
