@@ -209,6 +209,8 @@ pub(crate) enum Dial {
     Fail,
     /// Never completes — an upstream with no protocol-level connect timeout.
     Hang,
+    /// A stalled same-family address followed by a reachable local origin.
+    StallFirstCandidate(SocketAddr),
     /// Moves the paused clock `by`, resumes it, then hangs. Under
     /// `start_paused` that expires a dial timeout of `by` or less at once,
     /// while any later real socket I/O runs on the real clock: with a plain
@@ -261,6 +263,21 @@ impl meow_common::ProxyAdapter for ScriptedProxy {
                 self.name
             ))),
             Dial::Hang => std::future::pending().await,
+            Dial::StallFirstCandidate(origin) => {
+                let stalled = SocketAddr::from(([127, 0, 0, 1], 0));
+                let stream =
+                    meow_common::connect_tcp_candidates(vec![stalled, origin], |addr| async move {
+                        if addr == stalled {
+                            std::future::pending().await
+                        } else {
+                            // The stall uses virtual time; the origin uses real TCP.
+                            tokio::time::resume();
+                            tokio::net::TcpStream::connect(addr).await
+                        }
+                    })
+                    .await?;
+                Ok(Box::new(stream))
+            }
             Dial::Expire { by } => {
                 tokio::time::advance(by).await;
                 tokio::time::resume();

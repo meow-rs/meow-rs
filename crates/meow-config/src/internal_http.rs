@@ -17,6 +17,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use meow_common::adapter::Proxy;
+use meow_common::dial::with_dial_deadline;
 use meow_common::metadata::Metadata;
 use meow_common::{connect_tcp_host, ConnType, Network};
 use meow_transport::tls::{TlsConfig, TlsLayer};
@@ -26,6 +27,7 @@ use std::ffi::OsStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use url::Url;
 
@@ -40,6 +42,31 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const MAX_BODY_BYTES: usize = 256 * 1024 * 1024; // 256 MiB hard ceiling
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+
+#[cfg(test)]
+type DirectTcpFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<tokio::net::TcpStream>> + Send>,
+>;
+
+#[cfg(test)]
+type DirectTcpHook = dyn Fn(String, u16) -> DirectTcpFuture + Send + Sync;
+
+#[cfg(test)]
+static DIRECT_TCP_HOOK: parking_lot::RwLock<Option<Arc<DirectTcpHook>>> =
+    parking_lot::RwLock::new(None);
+
+/// Direct dials stay behind one small function so unit tests can script
+/// candidate timing; the OS does not let a loopback peer delay a TCP handshake
+/// deterministically.
+async fn direct_tcp_connect(host: &str, port: u16) -> std::io::Result<tokio::net::TcpStream> {
+    #[cfg(test)]
+    let hook = DIRECT_TCP_HOOK.read().clone();
+    #[cfg(test)]
+    if let Some(hook) = hook {
+        return hook(host.to_owned(), port).await;
+    }
+    connect_tcp_host(host, port).await
+}
 
 /// Header names this client writes itself or that frame the request, so a
 /// user-supplied entry with one of these names is dropped instead of emitted
@@ -390,15 +417,18 @@ async fn fetch_one(
                 internal: true,
                 ..Metadata::default()
             };
-            let conn = tokio::time::timeout(CONNECT_TIMEOUT, proxy.dial_tcp(&metadata))
-                .await
-                .map_err(|_| {
-                    ProxyDialFailed(anyhow!(
-                        "dial via proxy '{}' timed out after {CONNECT_TIMEOUT:?}",
-                        proxy.name()
-                    ))
-                })?
-                .map_err(|e| ProxyDialFailed(anyhow!("dial via proxy '{}': {e}", proxy.name())))?;
+            let conn =
+                with_dial_deadline(Instant::now() + CONNECT_TIMEOUT, proxy.dial_tcp(&metadata))
+                    .await
+                    .map_err(|_| {
+                        ProxyDialFailed(anyhow!(
+                            "dial via proxy '{}' timed out after {CONNECT_TIMEOUT:?}",
+                            proxy.name()
+                        ))
+                    })?
+                    .map_err(|e| {
+                        ProxyDialFailed(anyhow!("dial via proxy '{}': {e}", proxy.name()))
+                    })?;
             Box::new(conn)
         }
         None => {
@@ -406,12 +436,13 @@ async fn fetch_one(
             // `HostResolver` / `SocketProtector` hooks (VPN apps), then falls
             // back to the system resolver.
             let host_str = host.trim_start_matches('[').trim_end_matches(']');
-            let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_tcp_host(host_str, port))
-                .await
-                .map_err(|_| {
-                    anyhow!("connect to {host}:{port} timed out after {CONNECT_TIMEOUT:?}")
-                })?
-                .map_err(|e| anyhow!("connect to {host}:{port}: {e}"))?;
+            let conn = with_dial_deadline(
+                Instant::now() + CONNECT_TIMEOUT,
+                direct_tcp_connect(host_str, port),
+            )
+            .await
+            .map_err(|_| anyhow!("connect to {host}:{port} timed out after {CONNECT_TIMEOUT:?}"))?
+            .map_err(|e| anyhow!("connect to {host}:{port}: {e}"))?;
             Box::new(conn)
         }
     };
@@ -713,6 +744,77 @@ pub fn first_named_proxy(
 mod tests {
     use super::*;
     use crate::test_support::{Dial, ScriptedProxy};
+    use std::net::{IpAddr, SocketAddr};
+
+    const CONTROLLED_HOST: &str = "controlled.invalid";
+
+    type CandidateDial = dyn Fn(SocketAddr) -> DirectTcpFuture + Send + Sync;
+
+    struct ControlledResolver {
+        addrs: Vec<IpAddr>,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::HostResolver for ControlledResolver {
+        async fn resolve(&self, host: &str) -> std::io::Result<IpAddr> {
+            self.resolve_all(host)
+                .await?
+                .first()
+                .copied()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no address"))
+        }
+
+        async fn resolve_all(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
+            if host == CONTROLLED_HOST {
+                return Ok(self.addrs.clone());
+            }
+            // Keep the process-global hook transparent to sibling tests that
+            // resolve ordinary loopback URLs while this one is installed.
+            let addrs = tokio::net::lookup_host((host, 0)).await?;
+            Ok(addrs.map(|addr| addr.ip()).collect())
+        }
+    }
+
+    struct DirectControlGuard {
+        previous_resolver: Option<Arc<dyn meow_common::HostResolver>>,
+    }
+
+    impl DirectControlGuard {
+        fn install(addrs: Vec<IpAddr>, dial: Arc<CandidateDial>) -> Self {
+            let previous_resolver = meow_common::host_resolver();
+            let hook: Arc<DirectTcpHook> = Arc::new(move |host, port| {
+                let dial = Arc::clone(&dial);
+                let fut: DirectTcpFuture = Box::pin(async move {
+                    if host != CONTROLLED_HOST {
+                        return connect_tcp_host(&host, port).await;
+                    }
+                    // Mirror `connect_tcp_host` — production resolution and
+                    // candidate scheduling; only the terminal kernel connect is scripted.
+                    let addrs = meow_common::resolve_host_all(&host, port).await?;
+                    meow_common::connect_tcp_candidates(addrs, move |addr| dial(addr)).await
+                });
+                fut
+            });
+            *DIRECT_TCP_HOOK.write() = Some(hook);
+            meow_common::set_host_resolver(Arc::new(ControlledResolver { addrs }));
+            Self { previous_resolver }
+        }
+    }
+
+    impl Drop for DirectControlGuard {
+        fn drop(&mut self) {
+            *DIRECT_TCP_HOOK.write() = None;
+            match self.previous_resolver.take() {
+                Some(resolver) => meow_common::set_host_resolver(resolver),
+                None => meow_common::clear_host_resolver(),
+            }
+        }
+    }
+
+    fn direct_control_serial() -> &'static tokio::sync::Mutex<()> {
+        static SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
 
     #[tokio::test]
     async fn read_response_decodes_chunked_body_and_extensions() {
@@ -876,6 +978,109 @@ mod tests {
         assert!(
             err.to_string().contains("timed out"),
             "expected connect timeout, got: {err}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_fetch_reaches_next_address_within_connect_timeout() {
+        let _serial = meow_common::dial::tcp_concurrent_serial().lock().await;
+        let (origin, _) = crate::test_support::serve_body(b"ok").await;
+        let proxy = ScriptedProxy::arc("two-address", Dial::StallFirstCandidate(origin));
+
+        let body = fetch_via_proxy("http://example.invalid/rules.yaml", &proxy)
+            .await
+            .expect("the fetch connect budget should leave time for the second address");
+
+        assert_eq!(body, b"ok");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_fetch_deadline_rotates_past_a_blackholed_first_candidate() {
+        let _tcp_serial = meow_common::dial::tcp_concurrent_serial().lock().await;
+        let _direct_serial = direct_control_serial().lock().await;
+        let (origin, hits) = crate::test_support::serve_body(b"ok").await;
+        let first = IpAddr::from([127, 0, 0, 1]);
+        let second = IpAddr::from([127, 0, 0, 2]);
+        let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dial_started = Arc::clone(&started);
+        let dial: Arc<CandidateDial> = Arc::new(move |addr| {
+            let started = Arc::clone(&dial_started);
+            let fut: DirectTcpFuture = Box::pin(async move {
+                started.lock().unwrap().push(addr);
+                if addr.ip() == first {
+                    std::future::pending::<std::io::Result<tokio::net::TcpStream>>().await
+                } else {
+                    // The blackhole uses virtual time; the winning origin is real TCP.
+                    tokio::time::resume();
+                    tokio::net::TcpStream::connect(origin).await
+                }
+            });
+            fut
+        });
+        let _control = DirectControlGuard::install(vec![first, second], dial);
+
+        let body = fetch_direct(&format!("http://{CONTROLLED_HOST}/rules.yaml"))
+            .await
+            .expect("the propagated connect deadline must rotate past the blackhole");
+
+        assert_eq!(body, b"ok");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            started
+                .lock()
+                .unwrap()
+                .iter()
+                .map(SocketAddr::ip)
+                .collect::<Vec<_>>(),
+            vec![first, second],
+            "both resolved candidates must be exercised in resolver order"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_fetch_keeps_slow_viable_first_candidate_while_backups_rotate() {
+        let _tcp_serial = meow_common::dial::tcp_concurrent_serial().lock().await;
+        let _direct_serial = direct_control_serial().lock().await;
+        let (origin, hits) = crate::test_support::serve_body(b"ok").await;
+        let first = IpAddr::from([127, 0, 0, 1]);
+        let second = IpAddr::from([127, 0, 0, 2]);
+        let third = IpAddr::from([127, 0, 0, 3]);
+        let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dial_started = Arc::clone(&started);
+        let dial: Arc<CandidateDial> = Arc::new(move |addr| {
+            let started = Arc::clone(&dial_started);
+            let fut: DirectTcpFuture = Box::pin(async move {
+                started.lock().unwrap().push(addr);
+                if addr.ip() == first {
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    // The stall uses virtual time; the winning origin is real TCP.
+                    tokio::time::resume();
+                    tokio::net::TcpStream::connect(origin).await
+                } else if addr.ip() == second {
+                    std::future::pending::<std::io::Result<tokio::net::TcpStream>>().await
+                } else {
+                    Err(std::io::ErrorKind::ConnectionRefused.into())
+                }
+            });
+            fut
+        });
+        let _control = DirectControlGuard::install(vec![first, second, third], dial);
+
+        let body = fetch_direct(&format!("http://{CONTROLLED_HOST}/rules.yaml"))
+            .await
+            .expect("a slow viable first candidate must not be cancelled for queued backups");
+
+        assert_eq!(body, b"ok");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            started
+                .lock()
+                .unwrap()
+                .iter()
+                .map(SocketAddr::ip)
+                .collect::<Vec<_>>(),
+            vec![first, second, third],
+            "the backups must rotate while the slow winner stays connected"
         );
     }
 
