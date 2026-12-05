@@ -4001,9 +4001,7 @@ macro_rules! test_tracked_socket_io {
     };
 }
 
-test_tracked_socket_io!(
-    StoppedWriteSocket,
-    StoppedWriteReadErrorSocket,
-    SizeRejectingIo,
-    ThrottledIo,
-);
+test_tracked_socket_io!(StoppedWriteSocket, StoppedWriteReadErrorSocket, ThrottledIo,);
+
+#[cfg(unix)]
+test_tracked_socket_io!(SizeRejectingIo);

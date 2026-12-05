@@ -1,4 +1,6 @@
-#![cfg(feature = "wireguard")]
+#![cfg(all(feature = "wireguard", unix))]
+// CPU-time accounting is POSIX `getrusage`-based; the harness is
+// comparative infrastructure run on unix developers' machines.
 //! Opt-in WireGuard loopback performance harness.
 //!
 //! The peer is a real responder `Tunn` on loopback UDP. Inner TCP is a
