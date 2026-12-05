@@ -570,6 +570,36 @@ fn run_round_publish_test_hook(session_name: &str) {
     }
 }
 
+#[cfg(test)]
+type AwaitRoundTestHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static AWAIT_ROUND_TEST_HOOK: Mutex<Vec<(String, AwaitRoundTestHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn set_await_round_test_hook(session_name: &str, hook: AwaitRoundTestHook) {
+    AWAIT_ROUND_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((session_name.to_owned(), hook));
+}
+
+#[cfg(test)]
+fn run_await_round_test_hook(session_name: &str) {
+    let hook = {
+        let mut guard = AWAIT_ROUND_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .position(|(wanted, _)| wanted == session_name)
+            .map(|index| guard.remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Deterministic scheduling edge for the owner-adjudication regression:
 /// tests can interpose exactly after the owner has consumed its pre-sleep
 /// establishment view but before it decides whether the deadline expired.
@@ -1302,42 +1332,27 @@ impl MasqueAdapter {
     /// Wait for the registered round this dial joined. The published
     /// outcome is authoritative even if the one-second backoff expires
     /// while the waiter is parked: expiring backoff only gates *new*
-    /// rounds, never reinterprets an in-flight one.
-    async fn await_round_result(
-        &self,
-        round: Arc<DialRound>,
-        gen_rx: &mut watch::Receiver<u64>,
-        gen: u64,
-    ) -> Result<Arc<SessionHandle>> {
+    /// rounds, never reinterprets an in-flight one. Reset and owner loss
+    /// both publish their cancellation into this same durable slot, so a
+    /// joined dial never substitutes the generation edge for the round's
+    /// already committed result.
+    async fn await_round_result(&self, round: Arc<DialRound>) -> Result<Arc<SessionHandle>> {
         let mut outcome_rx = round.outcome.subscribe();
         loop {
             if let Some(outcome) = outcome_rx.borrow().clone() {
                 return match outcome {
                     RoundOutcome::Ready(handle) => Ok(handle),
                     RoundOutcome::Failed(kind) => Err(kind.rebuild()),
-                    RoundOutcome::Cancelled => Err(MeowError::Proxy(format!(
-                        "masque {}: session establishment was cancelled",
-                        self.config.name
-                    ))),
+                    RoundOutcome::Cancelled => Err(self.cancelled_round_error()),
                 };
             }
-            if *gen_rx.borrow() != gen {
+            #[cfg(test)]
+            run_await_round_test_hook(&self.config.name);
+            if outcome_rx.changed().await.is_err() {
                 return Err(MeowError::Proxy(format!(
-                    "masque {}: sessions reset during startup",
+                    "masque {}: session establishment round vanished",
                     self.config.name
                 )));
-            }
-            tokio::select! {
-                biased;
-                _ = gen_rx.changed() => {},
-                changed = outcome_rx.changed() => {
-                    if changed.is_err() {
-                        return Err(MeowError::Proxy(format!(
-                            "masque {}: session establishment round vanished",
-                            self.config.name
-                        )));
-                    }
-                }
             }
         }
     }
@@ -1507,7 +1522,7 @@ impl MasqueAdapter {
                         self.config.name
                     )));
                 }
-                return self.await_round_result(round, &mut gen_rx, entry_gen).await;
+                return self.await_round_result(round).await;
             }
         };
         let _owner_guard = RoundOwner {
@@ -2290,6 +2305,78 @@ mod tests {
         assert!(
             matches!(rx.borrow().as_ref(), Some(RoundOutcome::Failed(_))),
             "the terminal outcome must survive publication before subscription"
+        );
+    }
+
+    fn named_v4_only_config(name: &str) -> MasqueConfig {
+        let mut config = v4_only_config();
+        config.name = name.into();
+        config
+    }
+
+    /// Once a joined waiter has observed the round's empty slot, a typed
+    /// publication followed by reset is still the round's durable result.
+    /// The waiter must not reinterpret the generation edge and skip the
+    /// already committed HTTP failure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn joined_waiter_consumes_failure_published_before_reset() {
+        let adapter = Arc::new(MasqueAdapter::new(named_v4_only_config(
+            "await-failure-then-reset",
+        )));
+        let round = DialRound::new();
+        adapter.state.lock().unwrap().round = Some(Arc::clone(&round));
+        let hook_adapter = Arc::clone(&adapter);
+        let hook_round = Arc::clone(&round);
+        set_await_round_test_hook(
+            "await-failure-then-reset",
+            Box::new(move || {
+                assert_eq!(
+                    hook_adapter.cache_round_failure(
+                        0,
+                        &hook_round,
+                        FailureKind::HttpStatus(503),
+                        true,
+                    ),
+                    RoundPublication::Published
+                );
+                hook_adapter.reset_sessions();
+            }),
+        );
+
+        let err = adapter
+            .await_round_result(round)
+            .await
+            .err()
+            .expect("a failed round cannot install a session");
+        assert!(
+            matches!(err, MeowError::HttpConnectFailed(503)),
+            "the waiter must consume the durable typed outcome, got {err:?}"
+        );
+    }
+
+    /// When reset is the winning publication, the cancellation waiters
+    /// consume is the same persistent round outcome a superseded owner
+    /// reports — not a separate generation interpretation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn joined_waiter_consumes_reset_published_cancellation() {
+        let adapter = Arc::new(MasqueAdapter::new(named_v4_only_config("await-reset-wins")));
+        let round = DialRound::new();
+        adapter.state.lock().unwrap().round = Some(Arc::clone(&round));
+        let hook_adapter = Arc::clone(&adapter);
+        set_await_round_test_hook(
+            "await-reset-wins",
+            Box::new(move || hook_adapter.reset_sessions()),
+        );
+
+        let err = adapter
+            .await_round_result(round)
+            .await
+            .err()
+            .expect("a reset round cannot install a session");
+        assert_eq!(
+            err.to_string(),
+            adapter.cancelled_round_error().to_string(),
+            "waiter and superseded owner must share the round cancellation"
         );
     }
 
