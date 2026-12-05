@@ -1685,17 +1685,17 @@ impl MasqueWire {
 
     /// Poll H3 events and advance the session stage machine. Returns
     /// the exit verdict when the session is definitively over.
-    fn pump_h3(&mut self) -> Option<ExitClass> {
+    fn pump_h3(&mut self) -> Option<(ExitClass, bool)> {
         if self.conn.is_established() && self.h3.is_none() {
             if self.conn.application_proto() != b"h3" {
                 warn!("masque {}: ALPN is not h3", self.name);
-                return Some(ExitClass::Incompatible);
+                return Some((ExitClass::Incompatible, false));
             }
             let mut h3_config = match h3::Config::new() {
                 Ok(c) => c,
                 Err(e) => {
                     debug!("masque {}: h3 config: {e}", self.name);
-                    return Some(ExitClass::Network);
+                    return Some((ExitClass::Network, false));
                 }
             };
             h3_config.enable_extended_connect(true);
@@ -1706,7 +1706,7 @@ impl MasqueWire {
                 }
                 Err(e) => {
                     debug!("masque {}: h3 setup: {e}", self.name);
-                    return Some(ExitClass::Network);
+                    return Some((ExitClass::Network, false));
                 }
             }
         }
@@ -1733,7 +1733,7 @@ impl MasqueWire {
                 );
                 self.capsule_read_pending = pending;
                 if class.is_some() {
-                    return class;
+                    return class.map(|class| (class, false));
                 }
             } else {
                 self.capsule_read_pending = false;
@@ -1755,17 +1755,13 @@ impl MasqueWire {
                             None,
                             Some(self.establishment_deadline),
                         );
-                        let _ =
-                            self.conn
-                                .close(true, h3::WireErrorCode::FrameUnexpected as u64, b"");
-                        self.flush_quic(&mut || false);
                         #[cfg(test)]
                         run_protocol_recognition_test_hook(self.peer);
                         warn!(
                             "masque {}: HEADERS on completed CONNECT stream (H3_FRAME_UNEXPECTED)",
                             self.name
                         );
-                        return Some(ExitClass::Incompatible);
+                        return Some((ExitClass::Incompatible, true));
                     }
                     let Some(status) = header_u16(&list, b":status") else {
                         self.verdict.publish_terminal_evidence(
@@ -1776,7 +1772,7 @@ impl MasqueWire {
                         #[cfg(test)]
                         run_protocol_recognition_test_hook(self.peer);
                         warn!("masque {}: CONNECT response has no status", self.name);
-                        return Some(ExitClass::Incompatible);
+                        return Some((ExitClass::Incompatible, false));
                     };
                     if (100..200).contains(&status) {
                         continue;
@@ -1804,7 +1800,7 @@ impl MasqueWire {
                             self.exit_http_status_at = Some(evidence.at);
                         }
                         warn!("masque {}: CONNECT returned status {status}", self.name);
-                        return Some(class);
+                        return Some((class, false));
                     }
                     // Spec §5: a final response carrying
                     // `capsule-protocol` must spell `?1` — an explicit
@@ -1827,7 +1823,7 @@ impl MasqueWire {
                                 "masque {}: CONNECT response refuses the capsule contract",
                                 self.name
                             );
-                            return Some(ExitClass::Incompatible);
+                            return Some((ExitClass::Incompatible, false));
                         }
                     }
                     debug!(
@@ -1856,7 +1852,7 @@ impl MasqueWire {
                     );
                     self.capsule_read_pending = pending;
                     if class.is_some() {
-                        return class;
+                        return class.map(|class| (class, false));
                     }
                 }
                 Ok((stream_id, h3::Event::Finished)) => {
@@ -1881,22 +1877,22 @@ impl MasqueWire {
                                 "masque {}: CONNECT FIN inside an incomplete capsule TLV",
                                 self.name
                             );
-                            return Some(ExitClass::Incompatible);
+                            return Some((ExitClass::Incompatible, false));
                         }
                         debug!("masque {}: CONNECT stream finished", self.name);
-                        return Some(ExitClass::Network);
+                        return Some((ExitClass::Network, false));
                     }
                 }
                 Ok((stream_id, h3::Event::Reset(_))) => {
                     if Some(stream_id) == self.connect_stream {
                         self.capsule_read_pending = false;
                         debug!("masque {}: CONNECT stream reset", self.name);
-                        return Some(ExitClass::Network);
+                        return Some((ExitClass::Network, false));
                     }
                 }
                 Ok((_, h3::Event::GoAway)) => {
                     debug!("masque {}: H3 GOAWAY", self.name);
-                    return Some(ExitClass::Network);
+                    return Some((ExitClass::Network, false));
                 }
                 Ok((_, h3::Event::PriorityUpdate)) => {}
                 Err(h3::Error::Done) => break,
@@ -1909,7 +1905,7 @@ impl MasqueWire {
                     #[cfg(test)]
                     run_protocol_recognition_test_hook(self.peer);
                     warn!("masque {}: malformed H3 wire input: {e}", self.name);
-                    return Some(ExitClass::Incompatible);
+                    return Some((ExitClass::Incompatible, false));
                 }
             }
         }
@@ -1934,7 +1930,7 @@ impl MasqueWire {
                     "masque {}: peer settings fail the CONNECT gate: {reason:?}",
                     self.name
                 );
-                return Some(ExitClass::Incompatible);
+                return Some((ExitClass::Incompatible, false));
             }
             let headers = connect_headers();
             match h3.send_request(&mut self.conn, &headers, false) {
@@ -1945,7 +1941,7 @@ impl MasqueWire {
                 Err(e) if is_stream_credit_blocked(&e) => {}
                 Err(e) => {
                     debug!("masque {}: CONNECT send failed: {e}", self.name);
-                    return Some(ExitClass::Network);
+                    return Some((ExitClass::Network, false));
                 }
             }
         }
@@ -1970,7 +1966,7 @@ impl MasqueWire {
                     Err(h3::Error::Done) => break,
                     Err(e) => {
                         debug!("masque {}: ROUTE_ADVERTISEMENT send failed: {e}", self.name);
-                        return Some(ExitClass::Network);
+                        return Some((ExitClass::Network, false));
                     }
                 }
             }
@@ -2007,7 +2003,7 @@ impl MasqueWire {
                                 "masque {}: path budget supports no configured family",
                                 self.name
                             );
-                            return Some(ExitClass::Incompatible);
+                            return Some((ExitClass::Incompatible, false));
                         }
                     }
                 }
@@ -2203,6 +2199,18 @@ static PROTOCOL_RECOGNITION_TEST_HOOK: std::sync::Mutex<Vec<(SocketAddr, TestHoo
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+static CLOSE_EGRESS_TEST_HOOK: std::sync::Mutex<Vec<(SocketAddr, TestHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static CLOSE_EGRESS_PACED_OUTBOX_PEERS: std::sync::Mutex<Vec<SocketAddr>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+static CLOSE_EGRESS_EXPIRED_DEADLINE_PEERS: std::sync::Mutex<Vec<SocketAddr>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
 pub(crate) fn set_capsule_refusal_test_hook(peer: SocketAddr, hook: TestHook) {
     *CAPSULE_REFUSAL_TEST_HOOK
         .lock()
@@ -2229,6 +2237,30 @@ pub(crate) fn set_protocol_recognition_test_hook(peer: SocketAddr, hook: TestHoo
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((peer, hook));
+}
+
+#[cfg(test)]
+pub(crate) fn set_close_egress_test_hook(peer: SocketAddr, hook: TestHook) {
+    CLOSE_EGRESS_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((peer, hook));
+}
+
+#[cfg(test)]
+pub(crate) fn pace_close_outbox_for_test(peer: SocketAddr) {
+    CLOSE_EGRESS_PACED_OUTBOX_PEERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(peer);
+}
+
+#[cfg(test)]
+pub(crate) fn expire_close_deadline_for_test(peer: SocketAddr) {
+    CLOSE_EGRESS_EXPIRED_DEADLINE_PEERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(peer);
 }
 
 #[cfg(test)]
@@ -2267,6 +2299,51 @@ fn run_settings_refusal_test_hook(peer: SocketAddr) {
 fn run_protocol_recognition_test_hook(peer: SocketAddr) {
     let hook = {
         let mut guard = PROTOCOL_RECOGNITION_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .position(|(expected, _)| *expected == peer)
+            .map(|index| guard.remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn run_close_egress_test_interposition(peer: SocketAddr, wire: &mut MasqueWire) {
+    let paced = {
+        let mut guard = CLOSE_EGRESS_PACED_OUTBOX_PEERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .position(|expected| *expected == peer)
+            .map(|index| guard.remove(index))
+            .is_some()
+    };
+    if paced {
+        wire.outbox.push_front((
+            Bytes::from_static(b"close-path paced sentinel"),
+            Some(StdInstant::now() + Duration::from_secs(60)),
+        ));
+    }
+    let expired = {
+        let mut guard = CLOSE_EGRESS_EXPIRED_DEADLINE_PEERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .position(|expected| *expected == peer)
+            .map(|index| guard.remove(index))
+            .is_some()
+    };
+    if expired {
+        wire.establishment_deadline = StdInstant::now() - Duration::from_millis(1);
+    }
+    let hook = {
+        let mut guard = CLOSE_EGRESS_TEST_HOOK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
@@ -2791,6 +2868,97 @@ impl MasqueDriver {
         changed
     }
 
+    /// Best-effort emission of the H3 connection close, separated from
+    /// the invalidated data-plane queue. The close never inherits pacing
+    /// or send blockage from earlier ciphertext; whether it may leave at
+    /// all is decided at each submission boundary from generation,
+    /// cancellation and the establishment cutoff that still applies to a
+    /// never-Ready candidate.
+    async fn send_h3_unexpected_close(&mut self) {
+        #[cfg(test)]
+        run_close_egress_test_interposition(self.wire.peer, &mut self.wire);
+
+        let Some(evidence) = self.verdict.terminal_evidence() else {
+            return;
+        };
+        if evidence.class != ExitClass::Incompatible || evidence.http_status.is_some() {
+            return;
+        }
+        let timely_ready = self.verdict.ready_committed_before(self.handshake_deadline);
+        let cutoff = (!timely_ready).then_some(self.wire.establishment_deadline);
+        if self.cancelled() || cutoff.is_some_and(|deadline| StdInstant::now() >= deadline) {
+            return;
+        }
+
+        self.wire.outbox.clear();
+        if self
+            .wire
+            .conn
+            .close(true, h3::WireErrorCode::FrameUnexpected as u64, b"")
+            .is_err()
+        {
+            return;
+        }
+        let Ok((write, info)) = self.wire.conn.send(&mut self.wire.send_buf) else {
+            return;
+        };
+        let bytes = Bytes::copy_from_slice(&self.wire.send_buf[..write]);
+        let started = StdInstant::now();
+        let bounded_end = started + IDLE_SLEEP;
+        let mut retried = false;
+        loop {
+            if self.cancelled() || cutoff.is_some_and(|deadline| StdInstant::now() >= deadline) {
+                return;
+            }
+            let now = StdInstant::now();
+            let wake = if info.at > now {
+                if now >= bounded_end {
+                    return;
+                }
+                Some(info.at.min(bounded_end))
+            } else {
+                match self.wire.socket.try_send(&bytes) {
+                    Ok(_) => {
+                        self.wire.service_bytes += bytes.len();
+                        self.wire.last_wire_activity = StdInstant::now();
+                        return;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !retried => {
+                        retried = true;
+                        if now >= bounded_end {
+                            return;
+                        }
+                        Some((now + Duration::from_millis(1)).min(bounded_end))
+                    }
+                    Err(_) => return,
+                }
+            };
+            let Some(wake) = wake else { continue };
+            let cancel = self.cancel.clone();
+            let generation = self.cancel_generation;
+            let round_cancel = self.round_cancel.clone();
+            let revocation = async move {
+                loop {
+                    let generation_revoked = cancel.as_ref().is_some_and(|rx| {
+                        rx.has_changed().unwrap_or(true) || Some(*rx.borrow()) != generation
+                    });
+                    let round_revoked = round_cancel.as_ref().is_some_and(|rx| *rx.borrow() != 0);
+                    if generation_revoked || round_revoked {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::pin!(revocation);
+            let wake_duration = wake.saturating_duration_since(StdInstant::now());
+            tokio::select! {
+                biased;
+                _ = &mut revocation => return,
+                _ = tokio::time::sleep(wake_duration) => {},
+            }
+        }
+    }
+
     pub(crate) async fn run(mut self) {
         // Cancellation observed before the first poll still uses the same
         // teardown path as every later exit: terminal publication, socket
@@ -2907,7 +3075,10 @@ impl MasqueDriver {
                     }
                 }
 
-                if let Some(class) = self.wire.pump_h3() {
+                if let Some((class, close_unexpected)) = self.wire.pump_h3() {
+                    if close_unexpected {
+                        self.send_h3_unexpected_close().await;
+                    }
                     exit = class;
                     break 'outer;
                 }
@@ -3016,20 +3187,19 @@ impl MasqueDriver {
                         if hint > 0 {
                             self.verdict.record_shrink_hint(hint);
                         }
-                        self.verdict.record_io_error(
-                            self.wire.rejected_udp_error.take().unwrap_or_else(|| {
-                                std::io::Error::from_raw_os_error({
-                                    #[cfg(unix)]
-                                    {
-                                        libc::EMSGSIZE
-                                    }
-                                    #[cfg(not(unix))]
-                                    {
-                                        10040
-                                    }
-                                })
-                            }),
-                        );
+                        let error = self.wire.rejected_udp_error.take().unwrap_or_else(|| {
+                            std::io::Error::from_raw_os_error({
+                                #[cfg(unix)]
+                                {
+                                    libc::EMSGSIZE
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    10040
+                                }
+                            })
+                        });
+                        self.verdict.record_io_error(error);
                         exit = ExitClass::Network;
                         break 'outer;
                     }
@@ -3102,6 +3272,7 @@ impl MasqueDriver {
                             "masque {}: front UDP write pump stopped ({error})",
                             self.wire.name
                         );
+                        self.verdict.record_causal_io_error(&error);
                         self.verdict.record_terminal_io_error(&error);
                         exit = ExitClass::Network;
                         break 'outer;
@@ -3997,3 +4168,5 @@ mod settings_gate_tests {
         assert!(evaluate_peer_settings(&[(FINAL, 1)], true, Some(3)).is_ok());
     }
 }
+
+

@@ -8,8 +8,9 @@
 #![cfg(test)]
 
 use super::driver::{
-    raw_socket_for, spawn_driver, spawn_driver_with_cancel, DriverInput, ExitClass, MasqueMsg,
-    TestUdpSnapshot,
+    expire_close_deadline_for_test, pace_close_outbox_for_test, raw_socket_for,
+    set_close_egress_test_hook, spawn_driver, spawn_driver_with_cancel, DriverInput, ExitClass,
+    MasqueMsg, TestUdpSnapshot,
 };
 use super::wire::{decode_ip_datagram, encode_ip_datagram_into, encode_varint};
 use super::{ClientIdentity, ServerPin};
@@ -151,6 +152,8 @@ struct Capture {
     /// Datagram count per client source port — reset acceptance uses
     /// this to prove the old generation stopped emitting on the wire.
     packets_by_port: std::collections::HashMap<SocketAddr, usize>,
+    /// First peer-visible close observed per client source port.
+    peer_close: std::collections::HashMap<SocketAddr, (bool, u64)>,
 }
 
 /// Negative-path knobs: which protocol contract the mock upholds and
@@ -194,6 +197,8 @@ struct Behavior {
     omit_connect_status: bool,
     /// Send a non-numeric `:status` in the final CONNECT response.
     invalid_connect_status: bool,
+    /// Send an extra HEADERS block immediately after the final response.
+    trailing_headers_after_response: bool,
     /// After the established client sends its first inner datagram,
     /// close the QUIC transport with a certificate-alert-shaped code.
     /// This is post-authentication evidence and must not reclassify as
@@ -217,6 +222,7 @@ impl Default for Behavior {
             connect_status: 200,
             omit_connect_status: false,
             invalid_connect_status: false,
+            trailing_headers_after_response: false,
             cert_alert_after_connect: false,
         }
     }
@@ -312,6 +318,14 @@ async fn serve_echo(
                 let peer = conn.as_mut().unwrap();
                 let info = quiche::RecvInfo { from, to: local };
                 let _ = peer.recv(&mut incoming[..n], info);
+                if let Some(error) = peer.peer_error() {
+                    capture
+                        .lock()
+                        .unwrap()
+                        .peer_close
+                        .entry(from)
+                        .or_insert((error.is_app, error.error_code));
+                }
                 if peer.is_established() && h3conn.is_none() {
                     h3conn = Some(h3::Connection::with_transport(peer, &h3_config).unwrap());
                     if behavior.malformed_h3_control {
@@ -359,6 +373,11 @@ async fn serve_echo(
                             response.push(h3::Header::new(b"capsule-protocol", value.as_bytes()));
                         }
                         h3c.send_response(peer, stream, &response, false).unwrap();
+                        if behavior.trailing_headers_after_response {
+                            let trailing = vec![h3::Header::new(b"x-trailing", b"yes")];
+                            let _ =
+                                h3c.send_additional_headers(peer, stream, &trailing, true, false);
+                        }
                         if behavior.post_capsule.is_some() {
                             capsule_stream = Some(stream);
                             capsule_offset = 0;
@@ -2389,6 +2408,157 @@ async fn post_ready_headers_are_h3_frame_unexpected() {
     assert!(
         verdict.was_ready(),
         "post-Ready frame loss must preserve timely Ready history"
+    );
+    fixture.server.abort();
+}
+
+async fn trigger_post_ready_headers(
+    tx: &mpsc::Sender<MasqueMsg>,
+) -> Box<dyn meow_common::ProxyPacketConn> {
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    let conn = tokio::time::timeout(Duration::from_secs(10), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("udp bind succeeds");
+    let target = SocketAddr::new(IpAddr::V4(SERVER_INNER), ECHO_PORT);
+    conn.write_packet(b"late-headers", &target)
+        .await
+        .expect("udp write");
+    conn
+}
+
+fn only_peer_close(capture: &Arc<Mutex<Capture>>) -> Option<(bool, u64)> {
+    let captured = capture.lock().unwrap();
+    let port = captured.source_ports.iter().next()?;
+    captured.peer_close.get(port).copied()
+}
+
+async fn await_peer_close(capture: &Arc<Mutex<Capture>>) -> (bool, u64) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(close) = only_peer_close(capture) {
+                return close;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("peer must observe the H3 close")
+}
+
+/// The terminal close is independent ciphertext: a stale paced data-plane
+/// head must neither go out first nor prevent the peer from receiving
+/// H3_FRAME_UNEXPECTED, even after the original establishment deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_ready_headers_send_close_past_paced_outbox() {
+    let fixture = start_fixture_with(Behavior {
+        post_ready_rejecting_headers: true,
+        ..Behavior::default()
+    })
+    .await;
+    pace_close_outbox_for_test(fixture.endpoint);
+    expire_close_deadline_for_test(fixture.endpoint);
+    let (tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    let _conn = trigger_post_ready_headers(&tx).await;
+
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    assert_eq!(
+        await_peer_close(&fixture.capture).await,
+        (true, h3::WireErrorCode::FrameUnexpected as u64)
+    );
+    fixture.server.abort();
+}
+
+async fn spawn_cancellable_driver(
+    fixture: &Fixture,
+    cancel: tokio::sync::watch::Receiver<u64>,
+) -> (
+    mpsc::Sender<MasqueMsg>,
+    tokio::task::JoinHandle<()>,
+    super::driver::ExitVerdict,
+) {
+    let socket = raw_socket_for(fixture.endpoint).await.unwrap();
+    spawn_driver_with_cancel(
+        DriverInput {
+            name: "close-cancel-test".into(),
+            sni: "consumer-masque.cloudflareclient.com".into(),
+            identity: fixture.client_identity.clone(),
+            pin: fixture.pin(),
+            socket,
+            peer: fixture.endpoint,
+            src_v4: Some(CLIENT_INNER),
+            src_v6: None,
+            inner_mtu: 1280,
+            handshake_deadline: StdInstant::now() + Duration::from_secs(8),
+            tcp_socket_buf: 64 * 1024,
+            congestion_control: None,
+        },
+        Some(cancel),
+        None,
+    )
+    .expect("driver construction")
+}
+
+/// A generation advance observed at the close-egress boundary revokes
+/// even the terminal close itself: the old candidate must go silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unexpected_headers_close_is_suppressed_by_reset() {
+    let fixture = start_fixture_with(Behavior {
+        post_ready_rejecting_headers: true,
+        ..Behavior::default()
+    })
+    .await;
+    let (generation, generation_rx) = tokio::sync::watch::channel(0u64);
+    set_close_egress_test_hook(
+        fixture.endpoint,
+        Box::new(move || {
+            generation.send_modify(|value| *value += 1);
+        }),
+    );
+    let (tx, task, verdict) = spawn_cancellable_driver(&fixture, generation_rx).await;
+    let _conn = trigger_post_ready_headers(&tx).await;
+
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("driver joins")
+        .expect("driver task");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        only_peer_close(&fixture.capture),
+        None,
+        "a reset candidate emitted its H3 close after revocation"
+    );
+    fixture.server.abort();
+}
+
+/// For a candidate that never committed Ready, the establishment deadline
+/// remains the final wire-emission cutoff even after timely publication of
+/// the protocol evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unexpected_headers_close_is_suppressed_by_expiry() {
+    let fixture = start_fixture_with(Behavior {
+        trailing_headers_after_response: true,
+        ..Behavior::default()
+    })
+    .await;
+    expire_close_deadline_for_test(fixture.endpoint);
+    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+
+    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        only_peer_close(&fixture.capture),
+        None,
+        "an expired never-Ready candidate emitted its H3 close"
     );
     fixture.server.abort();
 }
