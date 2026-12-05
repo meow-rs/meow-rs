@@ -35,6 +35,30 @@ pub mod transport_chain;
 pub mod trusttunnel;
 pub mod unavailable;
 
+// Windows `libc` errno constants belong to the MSVC CRT, while socket
+// errors use the Winsock namespace.
+#[cfg(all(
+    test,
+    any(unix, windows),
+    any(
+        feature = "kcptun",
+        feature = "hysteria2",
+        feature = "trusttunnel-h3",
+        feature = "masque"
+    )
+))]
+mod test_socket_errno {
+    #[cfg(unix)]
+    pub(crate) const SOCKET_ENOBUFS: i32 = libc::ENOBUFS;
+    #[cfg(windows)]
+    pub(crate) const SOCKET_ENOBUFS: i32 = 10055;
+
+    #[cfg(unix)]
+    pub(crate) const SOCKET_EMSGSIZE: i32 = libc::EMSGSIZE;
+    #[cfg(windows)]
+    pub(crate) const SOCKET_EMSGSIZE: i32 = 10040;
+}
+
 /// Thread-local allocation counter for regression tests that must prove a
 /// hot path is allocation-free. Counting is opt-in per thread, so parallel
 /// unit tests do not contaminate one another.

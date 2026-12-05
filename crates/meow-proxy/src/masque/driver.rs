@@ -2294,7 +2294,7 @@ fn run_ready_commit_test_hook() {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 fn install_sync_send_test_hook(hook: TestHook) {
     SYNC_SEND_TEST_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
 }
@@ -3857,17 +3857,23 @@ mod verdict_tests {
     /// pump-owned evidence: EMSGSIZE may remain the first ordinary
     /// recoverable outcome while ENOBUFS is still preserved as the first
     /// local-resource outcome.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn local_pressure_survives_earlier_driver_recoverable_noise() {
+        use crate::test_socket_errno as test_errno;
+
         let verdict = ExitVerdict::default();
-        verdict.record_recoverable_io_error(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
-        verdict.record_recoverable_io_error(std::io::Error::from_raw_os_error(libc::ENOBUFS));
+        verdict.record_recoverable_io_error(std::io::Error::from_raw_os_error(
+            test_errno::SOCKET_EMSGSIZE,
+        ));
+        verdict.record_recoverable_io_error(std::io::Error::from_raw_os_error(
+            test_errno::SOCKET_ENOBUFS,
+        ));
 
         let detail = verdict
             .io_error_detail()
             .expect("local pressure remains visible");
-        assert_eq!(detail.raw_os_error(), Some(libc::ENOBUFS));
+        assert_eq!(detail.raw_os_error(), Some(test_errno::SOCKET_ENOBUFS));
     }
 
     /// HTTP refusal and pin-mismatch evidence is established inside the
@@ -4046,9 +4052,11 @@ mod verdict_tests {
     /// The synchronous local-pressure branch must make its errno visible
     /// before the potentially blocking debug-log call. The hook runs at
     /// the log boundary; on the old ordering the verdict is still empty.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn synchronous_enobufs_is_recorded_before_log() {
+        use crate::test_socket_errno as test_errno;
+
         struct EnobufsSocket;
 
         impl meow_transport::datagram::SocketIo for EnobufsSocket {
@@ -4057,7 +4065,9 @@ mod verdict_tests {
                 _cx: &mut std::task::Context<'_>,
                 _buf: &[u8],
             ) -> std::task::Poll<std::io::Result<usize>> {
-                std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(libc::ENOBUFS)))
+                std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(
+                    test_errno::SOCKET_ENOBUFS,
+                )))
             }
 
             fn poll_recv(
@@ -4110,7 +4120,7 @@ mod verdict_tests {
             seen_rx
                 .recv_timeout(Duration::from_secs(1))
                 .expect("sync-send hook fired"),
-            Some(libc::ENOBUFS),
+            Some(test_errno::SOCKET_ENOBUFS),
             "ENOBUFS must already be timestamped verdict evidence at the log boundary"
         );
         assert_eq!(

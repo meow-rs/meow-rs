@@ -1404,9 +1404,10 @@ async fn post_ready_certificate_shaped_close_is_not_auth() {
 /// must redial with the inherited inner-MTU clamp: small echo traffic
 /// recovers while a payload between the inherited ceiling and the originally
 /// configured ceiling is rejected before another wire probe.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chained_async_front_reuses_shrink_hint_on_the_same_path() {
+    use crate::test_socket_errno as test_errno;
     use meow_common::{
         DelayHistory, MeowError, Metadata, Network, Proxy, ProxyAdapter, ProxyConn, ProxyHealth,
         ProxyPacketConn,
@@ -1426,7 +1427,7 @@ async fn chained_async_front_reuses_shrink_hint_on_the_same_path() {
         }
         async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> meow_common::Result<usize> {
             if self.reject.load(Ordering::Relaxed) && buf.len() > 800 && buf.len() != 1200 {
-                return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE).into());
+                return Err(std::io::Error::from_raw_os_error(test_errno::SOCKET_EMSGSIZE).into());
             }
             Ok(self.socket.send(buf).await?)
         }
@@ -3163,13 +3164,13 @@ async fn frozen_mtu_drives_udp_payload_cap() {
 /// A socket that starts rejecting sends with EMSGSIZE only after the
 /// session is Ready — the runtime path-shrink signal, not a handshake
 /// failure.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct SizeRejectingIo {
     inner: UdpSocket,
     reject: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl meow_transport::datagram::SocketIo for SizeRejectingIo {
     fn poll_send(
         &mut self,
@@ -3177,7 +3178,9 @@ impl meow_transport::datagram::SocketIo for SizeRejectingIo {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         if self.reject.load(std::sync::atomic::Ordering::Relaxed) && buf.len() > 800 {
-            return std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE)));
+            return std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(
+                crate::test_socket_errno::SOCKET_EMSGSIZE,
+            )));
         }
         use tokio::net::UdpSocket as U;
         U::poll_send(&self.inner, cx, buf)
@@ -3198,7 +3201,7 @@ impl meow_transport::datagram::SocketIo for SizeRejectingIo {
 /// EMSGSIZE is not a per-packet drop for MASQUE: the kernel has
 /// contradicted the path budget, so the session closes network-class
 /// and publishes a strict shrink hint for the next establishment.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn emsgsize_closes_network_and_records_shrink_hint() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3268,9 +3271,10 @@ async fn emsgsize_closes_network_and_records_shrink_hint() {
 /// not lose the session — the refused probe is loss to PMTUD, and
 /// traffic at the confirmed size keeps flowing. Before the probe /
 /// confirmed split, any rejection tore the session down network-class.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
+    use crate::test_socket_errno as test_errno;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct ProbeRejectingIo {
@@ -3290,7 +3294,7 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
             if self.reject.load(Ordering::Relaxed) && buf.len() > 1200 {
                 self.rejections.fetch_add(1, Ordering::Relaxed);
                 return std::task::Poll::Ready(Err(std::io::Error::from_raw_os_error(
-                    libc::EMSGSIZE,
+                    test_errno::SOCKET_EMSGSIZE,
                 )));
             }
             use tokio::net::UdpSocket as U;
@@ -3388,8 +3392,10 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
 /// accepted by `PacketConnSocket`'s write pump and EMSGSIZE arrives later
 /// through `SocketSendError`. The exact rejected length is what lets the
 /// driver classify this as probe-inflated loss rather than path shrinkage.
+#[cfg(any(unix, windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_bridge_probe_rejection_uses_exact_rejected_length() {
+    use crate::test_socket_errno as test_errno;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct AsyncProbeConn {
@@ -3410,7 +3416,7 @@ async fn async_bridge_probe_rejection_uses_exact_rejected_length() {
             if self.reject.load(Ordering::Relaxed) && buf.len() > 1200 {
                 self.rejections.fetch_add(1, Ordering::Relaxed);
                 return Err(meow_common::MeowError::Io(
-                    std::io::Error::from_raw_os_error(libc::EMSGSIZE),
+                    std::io::Error::from_raw_os_error(test_errno::SOCKET_EMSGSIZE),
                 ));
             }
             self.inner
@@ -4008,5 +4014,5 @@ test_tracked_socket_io!(ThrottledIo);
 #[cfg(unix)]
 test_tracked_socket_io!(StoppedWriteSocket, StoppedWriteReadErrorSocket);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 test_tracked_socket_io!(SizeRejectingIo);

@@ -3901,8 +3901,10 @@ mod tests {
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn packet_conn_socket_retains_smallest_size_rejection_when_feedback_is_full() {
+        use crate::test_socket_errno as test_errno;
         use futures::future::poll_fn;
         use meow_transport::datagram::SocketIo;
 
@@ -3918,9 +3920,9 @@ mod tests {
                 let mut writes = self.writes.lock().unwrap();
                 *writes += 1;
                 if *writes <= 8 {
-                    Err(std::io::Error::from_raw_os_error(libc::ENOBUFS).into())
+                    Err(std::io::Error::from_raw_os_error(test_errno::SOCKET_ENOBUFS).into())
                 } else {
-                    Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE).into())
+                    Err(std::io::Error::from_raw_os_error(test_errno::SOCKET_EMSGSIZE).into())
                 }
             }
             fn local_addr(&self) -> MeowResult<SocketAddr> {
@@ -3961,7 +3963,7 @@ mod tests {
         let (error, observed_at) = pump_evidence
             .adjudication_before(std::time::Instant::now())
             .expect("the first ENOBUFS is readable before feedback consumption");
-        assert_eq!(error.raw_os_error(), Some(libc::ENOBUFS));
+        assert_eq!(error.raw_os_error(), Some(test_errno::SOCKET_ENOBUFS));
         assert!(observed_at <= std::time::Instant::now());
 
         let mut drained = 0;
@@ -3976,7 +3978,10 @@ mod tests {
             .take_size_rejection()
             .expect("the smallest size refusal must survive a full feedback queue");
         assert_eq!(rejection.packet_len, 1200);
-        assert_eq!(rejection.error.raw_os_error(), Some(libc::EMSGSIZE));
+        assert_eq!(
+            rejection.error.raw_os_error(),
+            Some(test_errno::SOCKET_EMSGSIZE)
+        );
     }
 
     /// Once the write pump dies — a `write_packet` error ends the
@@ -4815,9 +4820,10 @@ mod tests {
         feature = "trusttunnel-h3",
         feature = "masque"
     ))]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn packet_conn_socket_fast_emsgsize_is_per_packet() {
+        use crate::test_socket_errno as test_errno;
         use meow_transport::datagram::SocketIo;
 
         struct SizeOnceConn {
@@ -4864,7 +4870,7 @@ mod tests {
                         .swap(false, std::sync::atomic::Ordering::Relaxed)
                 {
                     return std::task::Poll::Ready(Err(MeowError::Io(
-                        std::io::Error::from_raw_os_error(libc::EMSGSIZE),
+                        std::io::Error::from_raw_os_error(test_errno::SOCKET_EMSGSIZE),
                     )));
                 }
                 self.written.lock().unwrap().push(buf.to_vec());
@@ -4887,7 +4893,7 @@ mod tests {
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         match sock.poll_send(&mut cx, &vec![1u8; 1300]) {
             std::task::Poll::Ready(Err(e)) => {
-                assert_eq!(e.raw_os_error(), Some(libc::EMSGSIZE));
+                assert_eq!(e.raw_os_error(), Some(test_errno::SOCKET_EMSGSIZE));
             }
             other => panic!("the probe rejection must surface with its errno: {other:?}"),
         }
