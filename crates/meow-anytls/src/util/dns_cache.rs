@@ -46,9 +46,7 @@ impl DnsCache {
             && !entry.addresses.is_empty()
         {
             let index = entry.next_index % entry.addresses.len();
-            let addr = entry.addresses[index];
-            trace!("[DNS] Cache hit for {} -> {}", host, addr);
-            return Some(addr);
+            return Some(entry.addresses[index]);
         }
         None
     }
@@ -84,8 +82,12 @@ pub async fn resolve_host_with_cache(host: &str, port: u16) -> Result<SocketAddr
         return Ok(SocketAddr::new(ip, port));
     }
 
-    if let Some(addr) = DNS_CACHE.get(host).await {
+    if let Some(mut addr) = DNS_CACHE.get(host).await {
         DNS_CACHE.advance(host).await;
+        // (meow-rs PR #1058) The hostname is shared across requests. Set
+        // only the port so the resolved address keeps its IPv6 scope ID.
+        addr.set_port(port);
+        trace!("[DNS] Cache hit for {} -> {}", host, addr);
         return Ok(addr);
     }
 
@@ -225,4 +227,23 @@ fn parse_dns_server(entry: &str) -> std::io::Result<SocketAddr> {
         ErrorKind::InvalidInput,
         format!("invalid DNS server '{}'", entry),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
+    #[tokio::test]
+    async fn cached_address_uses_each_requests_port_and_preserves_scope() {
+        let host = "cached-port.test";
+        let ip: Ipv6Addr = "fe80::1".parse().unwrap();
+        let cached = SocketAddr::V6(SocketAddrV6::new(ip, 10053, 0, 7));
+        DNS_CACHE.insert(host.into(), vec![cached]).await;
+
+        for port in [10053, 20053, 30053] {
+            let address = resolve_host_with_cache(host, port).await.unwrap();
+            assert_eq!(address, SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 7)));
+        }
+    }
 }
