@@ -690,7 +690,7 @@ impl MasqueAdapter {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn live_session_task_finished(&self) -> bool {
         self.state
             .lock()

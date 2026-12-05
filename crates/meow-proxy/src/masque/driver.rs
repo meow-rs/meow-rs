@@ -2294,7 +2294,7 @@ fn run_ready_commit_test_hook() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn install_sync_send_test_hook(hook: TestHook) {
     SYNC_SEND_TEST_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
 }

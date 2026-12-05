@@ -1110,10 +1110,12 @@ async fn cancellation_before_certificate_evidence_classifies_shutdown() {
     fixture.server.abort();
 }
 
+#[cfg(unix)]
 struct StoppedWriteSocket {
     stop: meow_transport::datagram::SocketIoStop,
 }
 
+#[cfg(unix)]
 impl meow_transport::datagram::SocketIo for StoppedWriteSocket {
     fn poll_send(
         &mut self,
@@ -1179,10 +1181,12 @@ async fn front_write_pump_completion_terminates_driver() {
     fixture.server.abort();
 }
 
+#[cfg(unix)]
 struct StoppedWriteReadErrorSocket {
     stop: meow_transport::datagram::SocketIoStop,
 }
 
+#[cfg(unix)]
 impl meow_transport::datagram::SocketIo for StoppedWriteReadErrorSocket {
     fn poll_send(
         &mut self,
@@ -4001,7 +4005,10 @@ macro_rules! test_tracked_socket_io {
     };
 }
 
-test_tracked_socket_io!(StoppedWriteSocket, StoppedWriteReadErrorSocket, ThrottledIo,);
+test_tracked_socket_io!(ThrottledIo);
+
+#[cfg(unix)]
+test_tracked_socket_io!(StoppedWriteSocket, StoppedWriteReadErrorSocket);
 
 #[cfg(unix)]
 test_tracked_socket_io!(SizeRejectingIo);
