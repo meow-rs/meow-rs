@@ -174,13 +174,9 @@ tokio::task_local! {
 /// `Resolver::resolve_ips` directly (e.g. `DirectAdapter`'s injected
 /// resolver) is not inside a hook call, so the fence above cannot see the
 /// re-entry. The DNS exchange therefore marks the whole `proxy.dial_tcp`
-/// with this task-local; `Resolver::resolve_ips` checks it at entry and,
-/// instead of running the upstream pipeline — whose single-flight
-/// `inflight` entry the outer lookup may already hold — answers from
-/// `resolve_ips_local` (`hosts:` + cache) and falls back to the system
-/// resolver on a miss. `#DIRECT` + domain upstream stays a degraded
-/// configuration (the proxy resolves locally anyway); IP-literal
-/// upstreams are unaffected.
+/// with this task-local. `Resolver::resolve_ips` checks hosts and cache
+/// first, then queries unproxied nameservers without joining the outer
+/// query's single-flight entry. The system resolver is the last resort.
 pub fn in_dns_via_proxy_dial() -> bool {
     IN_DNS_VIA_PROXY_DIAL.try_with(|()| ()).is_ok()
 }

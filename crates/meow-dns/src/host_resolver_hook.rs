@@ -73,8 +73,8 @@ impl ResolverHostHook {
     /// it may be serving the very lookup whose exchange is dialing this
     /// proxy (a `#NODE` upstream answering for `NODE`'s own server name) —
     /// the exempt pipeline would re-enter the same single-flight entry and
-    /// wait on itself until the upstream timeout, where the fenced path
-    /// answers from hosts/cache or falls back to the system resolver.
+    /// wait on itself until the upstream timeout. The fenced path checks
+    /// hosts and cache, then queries unproxied nameservers independently.
     fn dedicated(&self) -> bool {
         self.proxy_resolver.is_some()
     }
@@ -90,10 +90,8 @@ impl HostResolver for ResolverHostHook {
         let result = if self.dedicated() {
             self.active().resolve_ip_for_proxy_server(host).await
         } else {
-            // No dedicated bootstrap resolver: the lookup runs on the main
-            // resolver, which can be the one serving the query this dial
-            // belongs to — keep it fenced (hosts/cache, then the system
-            // resolver) rather than re-entering its upstream pipeline.
+            // The main resolver may already be serving the query that
+            // issued this dial, so keep its bootstrap lookup fenced.
             self.active().resolve_ip(host).await
         };
         match result {
@@ -276,8 +274,7 @@ mod tests {
         }
 
         // No dedicated resolver: the hook is the main resolver — inside the
-        // fence it must NOT run the pipeline (hosts/cache/system only), so
-        // the counting upstream is never dialed.
+        // fence it skips proxied nameservers, including the counting upstream.
         let dials = Arc::new(AtomicUsize::new(0));
         let main = pipeline_counting_resolver(Arc::clone(&dials));
         let hook = ResolverHostHook::new(main);
