@@ -31,6 +31,28 @@ use meow_transport::tls::{TlsConfig, TlsLayer};
 /// Default per-query timeout (matches the hickory-resolver value previously
 /// used in `Resolver::build_*`).
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+tokio::task_local! {
+    /// The earliest active DNS query deadline enclosing this task.
+    static QUERY_DEADLINE: tokio::time::Instant;
+}
+
+/// The deadline of the DNS query this task is answering, if one is active.
+/// Nested lookups take the earliest enclosing deadline rather than extending
+/// the caller's budget.
+pub(crate) fn active_query_deadline() -> Option<tokio::time::Instant> {
+    QUERY_DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
+/// Run `fut` with this query's deadline visible to nested bootstrap lookups.
+/// The timeout future itself still enforces the budget; the task-local only
+/// propagates it across adapter boundaries the timeout cannot name.
+pub(crate) async fn query_deadline_scope<F: Future>(timeout: Duration, fut: F) -> F::Output {
+    let own = tokio::time::Instant::now() + timeout;
+    let deadline = active_query_deadline().map_or(own, |outer| outer.min(own));
+    QUERY_DEADLINE.scope(deadline, fut).await
+}
+
 /// Maximum number of *idle* pooled `tcp://` streams per [`DnsClient`].
 ///
 /// This bounds only the keep-alive pool: a stream is pushed on return
@@ -1251,9 +1273,12 @@ impl DnsClient {
         name: &Name,
         record_type: RecordType,
     ) -> Result<Message, ClientError> {
-        tokio::time::timeout(
+        query_deadline_scope(
             self.timeout,
-            self.query_parsed(Query::query(name.clone(), record_type)),
+            tokio::time::timeout(
+                self.timeout,
+                self.query_parsed(Query::query(name.clone(), record_type)),
+            ),
         )
         .await
         .map_err(|_| ClientError::Timeout(self.timeout))?
@@ -1302,9 +1327,12 @@ impl DnsClient {
         name: &str,
         ipv6_enabled: bool,
     ) -> Result<IpLookupResult, ClientError> {
-        tokio::time::timeout(
+        query_deadline_scope(
             self.timeout,
-            self.lookup_ip_with_ipv6_inner(name, ipv6_enabled),
+            tokio::time::timeout(
+                self.timeout,
+                self.lookup_ip_with_ipv6_inner(name, ipv6_enabled),
+            ),
         )
         .await
         .map_err(|_| ClientError::Timeout(self.timeout))?

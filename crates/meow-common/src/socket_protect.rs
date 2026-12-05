@@ -79,14 +79,26 @@ pub trait HostResolver: Send + Sync {
     /// static mappings, warm cache — without any lookup that could itself
     /// need an outbound dial.
     ///
-    /// Consulted instead of [`Self::resolve_all`] when the hook is re-entered
-    /// — a nameserver that dials a proxy to answer a query, for the very
-    /// hostname that proxy is reached at. `None` means "nothing known", and the
-    /// caller falls through to the system resolver. The default answers
-    /// nothing, which is always safe.
+    /// This is the synchronous seed for [`Self::resolve_all_bootstrap`].
+    /// `None` means "nothing known". The default answers nothing, which is
+    /// always safe.
     fn resolve_all_local(&self, host: &str) -> Option<Vec<IpAddr>> {
         let _ = host;
         None
+    }
+
+    /// Resolve `host` through sources that cannot re-enter this hook —
+    /// statically known answers and, for implementations backed by a DNS
+    /// resolver, its unproxied bootstrap upstreams. Implementations must not
+    /// call [`Self::resolve_all`] here: this method is consulted precisely
+    /// when an unrestricted lookup could wait on itself.
+    ///
+    /// `None` means the bootstrap-safe sources know nothing usable, and the
+    /// caller falls through to the system resolver. The default uses only
+    /// [`Self::resolve_all_local`], preserving the pre-bootstrap behavior for
+    /// hooks that have no safe upstream view.
+    async fn resolve_all_bootstrap(&self, host: &str) -> Option<Vec<IpAddr>> {
+        self.resolve_all_local(host)
     }
 }
 
@@ -1175,6 +1187,19 @@ fn apply_interface_binding(
     }
 }
 
+/// Run a re-entrant bootstrap lookup under the same DNS-plumbing socket
+/// scope as [`resolve_via_hook`]. The caller is already inside
+/// [`IN_HOST_RESOLVER`]; repeating that scope is unnecessary, but upstream
+/// sockets still need the node's dialer options and carrier cell stripped.
+async fn resolve_bootstrap_via_hook(r: &dyn HostResolver, host: &str) -> Option<Vec<IpAddr>> {
+    dialer_opts_scope(
+        DialerOpts::global_only(),
+        BRUTAL_CARRIER.scope(None, r.resolve_all_bootstrap(host)),
+    )
+    .await
+    .filter(|ips| !ips.is_empty())
+}
+
 /// Single resolution chokepoint shared by [`connect_tcp_host`],
 /// [`resolve_host`] and [`resolve_host_all`]. Resolution order:
 ///
@@ -1207,9 +1232,10 @@ async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     // (spec-delta for issue #974: the hook path must not escape it).
     let addrs = match host_resolver() {
         Some(r) if in_host_resolver() => {
-            // Re-entered: answer from what the hook already knows, and only
-            // fall through to the system resolver when it knows nothing.
-            match r.resolve_all_local(host).filter(|ips| !ips.is_empty()) {
+            // Re-entered: use only the hook's bootstrap-safe view, never the
+            // unrestricted resolver pipeline that may already be waiting on
+            // this dial. The system resolver remains the final fallback.
+            match resolve_bootstrap_via_hook(r.as_ref(), host).await {
                 Some(ips) => ips
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, port))
@@ -1320,10 +1346,10 @@ async fn resolve_addrs_system(host: &str, port: u16) -> io::Result<Vec<SocketAdd
 /// `IN_HOST_RESOLVER` scope `resolve_via_hook` applies to the global
 /// hook: an *unscoped* `resolve_all` would let a `#PROXY`-tagged nameserver
 /// inside the hook re-enter this very dial and deadlock on the resolver's
-/// single-flight map (see `in_host_resolver`). A re-entrant call answers
-/// from `resolve_all_local` — what the hook already holds — then falls back
-/// to the system resolver, matching `resolve_addrs`'s re-entry arm. Literal
-/// hosts short-circuit before any hook, also as `resolve_addrs` does.
+/// single-flight map (see `in_host_resolver`). A re-entrant call uses the
+/// hook's bootstrap-safe view, then falls back to the system resolver,
+/// matching `resolve_addrs`'s re-entry arm. Literal hosts short-circuit
+/// before any hook, also as `resolve_addrs` does.
 pub async fn resolve_host_all_via(
     r: &dyn HostResolver,
     host: &str,
@@ -1333,7 +1359,7 @@ pub async fn resolve_host_all_via(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let addrs = if in_host_resolver() {
-        match r.resolve_all_local(host).filter(|ips| !ips.is_empty()) {
+        match resolve_bootstrap_via_hook(r, host).await {
             Some(ips) => ips
                 .into_iter()
                 .map(|ip| SocketAddr::new(ip, port))
@@ -2620,6 +2646,62 @@ mod tests {
             inner,
             vec![SocketAddr::from(([192, 0, 2, 55], 8388))],
             "the nested hop must take the hook's local answer, not the OS resolver"
+        );
+
+        clear_host_resolver();
+    }
+
+    /// A re-entered production hook may have an unproxied bootstrap upstream
+    /// even when its synchronous local view is empty. The nested dial must
+    /// use that bootstrap-only view — not the system resolver immediately,
+    /// and never the unrestricted hook pipeline that could wait on itself.
+    struct BootstrapAnswerResolver {
+        resolve_calls: AtomicUsize,
+        bootstrap_calls: AtomicUsize,
+        inner: parking_lot::Mutex<Option<io::Result<Vec<SocketAddr>>>>,
+    }
+    #[async_trait]
+    impl HostResolver for BootstrapAnswerResolver {
+        async fn resolve(&self, host: &str) -> io::Result<IpAddr> {
+            self.resolve_all(host).await.map(|ips| ips[0])
+        }
+
+        async fn resolve_all(&self, _host: &str) -> io::Result<Vec<IpAddr>> {
+            self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+            *self.inner.lock() = Some(resolve_host_all("node.example", 8388).await);
+            Ok(vec![IpAddr::from([203, 0, 113, 7])])
+        }
+
+        async fn resolve_all_bootstrap(&self, _host: &str) -> Option<Vec<IpAddr>> {
+            self.bootstrap_calls.fetch_add(1, Ordering::SeqCst);
+            Some(vec![IpAddr::from([192, 0, 2, 55])])
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_dial_uses_the_hooks_bootstrap_answer() {
+        let _g = LOCK.lock().await;
+        clear_host_resolver();
+        let r = Arc::new(BootstrapAnswerResolver {
+            resolve_calls: AtomicUsize::new(0),
+            bootstrap_calls: AtomicUsize::new(0),
+            inner: parking_lot::Mutex::new(None),
+        });
+        set_host_resolver(Arc::clone(&r) as Arc<dyn HostResolver>);
+
+        resolve_host_all("proxy.example", 443).await.unwrap();
+
+        assert_eq!(
+            r.resolve_calls.load(Ordering::SeqCst),
+            1,
+            "the nested hop must not re-enter the unrestricted hook"
+        );
+        assert_eq!(r.bootstrap_calls.load(Ordering::SeqCst), 1);
+        let inner = r.inner.lock().take().unwrap().unwrap();
+        assert_eq!(
+            inner,
+            vec![SocketAddr::from(([192, 0, 2, 55], 8388))],
+            "the nested hop must use the bootstrap-only answer"
         );
 
         clear_host_resolver();

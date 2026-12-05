@@ -1,5 +1,8 @@
 use crate::cache::{DnsCache, DnsCacheSnapshotEntry, FamilyCacheHit, FamilyNeg, QueryFamilies};
-use crate::client::{prefer_errno, ClientError, DnsClient, FamilyAnswer, FamilySet};
+use crate::client::{
+    active_query_deadline, prefer_errno, ClientError, DnsClient, FamilyAnswer, FamilySet,
+    DEFAULT_QUERY_TIMEOUT,
+};
 use crate::fakeip::{Pool, Skipper};
 use crate::response_policy::{ResponseAction, ResponseRule};
 use crate::upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerUrl};
@@ -575,6 +578,19 @@ impl FamilySet {
 /// accrues up to ~3× this period (≈900 ms) of extra latency before the
 /// negative is returned.
 const NEGATIVE_GRACE_PERIOD: Duration = Duration::from_millis(300);
+
+/// Bootstrap is only the first of three operations that must fit in the
+/// caller's query timeout: the bootstrap tiers, the system-resolver fallback,
+/// and the exchange waiting for this dial. Give the tiers at most one third
+/// of the remaining deadline so an unresponsive bootstrap server cannot eat
+/// the outer query's whole budget. With no enclosing query deadline (a direct
+/// scoped lookup), use the default query timeout as the enclosing budget.
+fn bootstrap_tier_budget() -> Duration {
+    let remaining = active_query_deadline()
+        .and_then(|deadline| deadline.checked_duration_since(tokio::time::Instant::now()))
+        .unwrap_or(DEFAULT_QUERY_TIMEOUT);
+    remaining / 3
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpstreamRouting {
@@ -1365,6 +1381,52 @@ impl Resolver {
         }
     }
 
+    /// Resolve `host` through bootstrap-safe sources only: `hosts:` and the
+    /// shared cache first, then the applicable policy/main/fallback tiers
+    /// with every proxied client removed. The tier pass bypasses
+    /// single-flight and never writes the shared cache — the caller may be
+    /// the outer lookup for this same name — and it runs under the global
+    /// DNS socket scope because upstream connections are shared resolver
+    /// plumbing, not the dialing node's egress. `None` means the bootstrap
+    /// sources produced no usable positive answer; whether to try the system
+    /// resolver is the caller's decision.
+    pub(crate) async fn resolve_ips_bootstrap_only(&self, host: &str) -> Option<Vec<IpAddr>> {
+        if let Some(ips) = self.resolve_ips_local(host) {
+            return Some(ips);
+        }
+        let lookup_host = match self
+            .use_hosts
+            .then(|| self.lookup_hosts_entry(host))
+            .flatten()
+        {
+            Some(HostsLookup::Alias(alias)) => alias,
+            _ => host,
+        };
+        let want = if self.ipv6 {
+            QueryFamilies::BOTH
+        } else {
+            QueryFamilies::IPV4
+        };
+        let budget = bootstrap_tier_budget();
+        if budget.is_zero() {
+            return None;
+        }
+        // The outer query may already hold this name's single-flight
+        // entry. Run the tiers directly so this lookup neither waits on
+        // that entry nor publishes its bootstrap answer to the shared cache.
+        let bootstrap = meow_common::dialer_opts_scope(
+            meow_common::DialerOpts::global_only(),
+            meow_common::brutal_carrier_scope(
+                None,
+                self.pipeline_inner(lookup_host, want, UpstreamRouting::UnproxiedOnly),
+            ),
+        );
+        let Ok((set, _)) = tokio::time::timeout(budget, bootstrap).await else {
+            return None;
+        };
+        set.and_then(|set| self.filter_enabled_ips(&set.positive_ips()))
+    }
+
     /// Resolve `host` to every enabled address.
     ///
     /// `Ok(Some(ips))` — at least one dialable address; `Ok(None)` — the
@@ -1377,29 +1439,7 @@ impl Resolver {
     /// "host unresolvable" member-health failure (#682).
     pub async fn resolve_ips(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         if meow_common::socket_protect::in_dns_via_proxy_dial() {
-            if let Some(ips) = self.resolve_ips_local(host) {
-                return Ok(Some(ips));
-            }
-            let lookup_host = match self
-                .use_hosts
-                .then(|| self.lookup_hosts_entry(host))
-                .flatten()
-            {
-                Some(HostsLookup::Alias(alias)) => alias,
-                _ => host,
-            };
-            let want = if self.ipv6 {
-                QueryFamilies::BOTH
-            } else {
-                QueryFamilies::IPV4
-            };
-            // The outer query may already hold this name's single-flight
-            // entry. Run the tiers directly so this lookup neither waits on
-            // that entry nor publishes its bootstrap answer to the shared cache.
-            let (set, _) = self
-                .pipeline_inner(lookup_host, want, UpstreamRouting::UnproxiedOnly)
-                .await;
-            if let Some(ips) = set.and_then(|set| self.filter_enabled_ips(&set.positive_ips())) {
+            if let Some(ips) = self.resolve_ips_bootstrap_only(host).await {
                 return Ok(Some(ips));
             }
             let mut ips: Vec<IpAddr> = tokio::net::lookup_host((host, 0u16))
@@ -2550,7 +2590,9 @@ mod tests {
     use hickory_proto::rr::rdata::{A, AAAA, SOA};
     use hickory_proto::rr::{RData, Record};
     use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+    use std::future::Future;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn one_shot_a_upstream(
@@ -2577,6 +2619,97 @@ mod tests {
                 .unwrap();
         });
         addr
+    }
+
+    /// Persistent `tcp://` upstream answering every query with one A record,
+    /// counting accepted connections and queries.
+    async fn answering_tcp_a_upstream(
+        answer: Ipv4Addr,
+        accepted: Arc<AtomicUsize>,
+        queries: Arc<AtomicUsize>,
+    ) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let queries = Arc::clone(&queries);
+                tokio::spawn(async move {
+                    loop {
+                        let mut len = [0u8; 2];
+                        if stream.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut request = vec![0u8; u16::from_be_bytes(len) as usize];
+                        if stream.read_exact(&mut request).await.is_err() {
+                            return;
+                        }
+                        queries.fetch_add(1, Ordering::SeqCst);
+                        let request = Message::from_bytes(&request).unwrap();
+                        let query = request.queries[0].clone();
+                        let mut response =
+                            Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                        response.add_query(query.clone());
+                        response.add_answer(Record::from_rdata(
+                            query.name,
+                            60,
+                            RData::A(A(answer)),
+                        ));
+                        let wire = response.to_bytes().unwrap();
+                        let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
+                        framed.extend_from_slice(&wire);
+                        if stream.write_all(&framed).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    tokio::task_local! {
+        static CAPTURE_DIALER_OPTS: ();
+    }
+
+    #[derive(Default)]
+    struct DialerOptsCaptureFactory {
+        seen: parking_lot::Mutex<Vec<meow_common::DialerOpts>>,
+    }
+
+    impl DialerOptsCaptureFactory {
+        fn capture(&self) {
+            if CAPTURE_DIALER_OPTS.try_with(|()| ()).is_ok() {
+                self.seen.lock().push(meow_common::dialer_opts());
+            }
+        }
+    }
+
+    impl crate::SocketFactory for DialerOptsCaptureFactory {
+        fn bind_udp(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = io::Result<tokio::net::UdpSocket>> + Send + '_>> {
+            self.capture();
+            Box::pin(meow_common::bind_udp(SocketAddr::from(([0u8; 4], 0))))
+        }
+
+        fn bind_udp_for_peer(
+            &self,
+            peer: IpAddr,
+        ) -> Pin<Box<dyn Future<Output = io::Result<tokio::net::UdpSocket>> + Send + '_>> {
+            self.capture();
+            Box::pin(meow_common::bind_udp_for_peer(peer))
+        }
+
+        fn connect_tcp(
+            &self,
+            addr: SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = io::Result<tokio::net::TcpStream>> + Send + '_>> {
+            self.capture();
+            Box::pin(async move { meow_common::connect_tcp(addr).await })
+        }
     }
 
     /// Persistent `tcp://` upstream answering every query with an empty
@@ -5071,6 +5204,108 @@ mod tests {
         .expect("bootstrap lookup must complete while the outer query is in flight");
         assert_eq!(ips, vec![IpAddr::V4(expected)]);
         assert!(resolver.cache.get_lookup("localhost").is_none());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_socket_uses_global_only_scope_before_pool_reuse() {
+        let factory = Arc::new(DialerOptsCaptureFactory::default());
+        if crate::set_socket_factory(Arc::clone(&factory) as Arc<dyn crate::SocketFactory>).is_err()
+        {
+            panic!("test socket factory already installed");
+        }
+
+        let answer = Ipv4Addr::new(192, 0, 2, 99);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let upstream =
+            answering_tcp_a_upstream(answer, Arc::clone(&accepted), Arc::clone(&queries)).await;
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            false,
+        );
+        resolver.main = vec![Arc::new(DnsClient::tcp(upstream))];
+
+        let node = meow_common::DialerOpts {
+            routing_mark: Some(77),
+            interface_name: Some(Arc::from("node0")),
+            tfo: true,
+            ..Default::default()
+        };
+        let host = "bootstrap-scope.test";
+        let bootstrap =
+            meow_common::socket_protect::dns_via_proxy_dial_scope(resolver.resolve_ips(host));
+        let got = CAPTURE_DIALER_OPTS
+            .scope((), meow_common::dialer_opts_scope(node, bootstrap))
+            .await
+            .unwrap();
+        assert_eq!(got, Some(vec![IpAddr::V4(answer)]));
+        assert_eq!(queries.load(Ordering::SeqCst), 1);
+
+        // The bootstrap answer is intentionally uncached, so the ordinary
+        // lookup queries again — over the pooled connection created above.
+        let got = resolver.resolve_ips(host).await.unwrap();
+        assert_eq!(got, Some(vec![IpAddr::V4(answer)]));
+        assert_eq!(queries.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "the second lookup must reuse the pooled bootstrap connection"
+        );
+
+        let seen = factory.seen.lock();
+        let opts = seen.first().expect("the upstream socket was created");
+        assert_eq!(opts.routing_mark, None);
+        assert!(opts.interface_name.is_none());
+        assert!(!opts.tfo);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_budget_leaves_room_for_system_fallback() {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            true,
+        );
+        resolver.main = vec![Arc::new(
+            DnsClient::udp(blackhole_addr).with_timeout(DEFAULT_QUERY_TIMEOUT),
+        )];
+
+        let outer = Duration::from_millis(900);
+        let started = tokio::time::Instant::now();
+        let got = crate::client::query_deadline_scope(
+            outer,
+            meow_common::socket_protect::dns_via_proxy_dial_scope(
+                resolver.resolve_ips("localhost"),
+            ),
+        )
+        .await
+        .expect("system fallback must resolve localhost")
+        .expect("localhost must have an enabled address");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= outer / 3,
+            "the silent upstream must consume its bootstrap budget: {elapsed:?}"
+        );
+        assert!(
+            elapsed < outer,
+            "bootstrap must stop before the enclosing query deadline: {elapsed:?}"
+        );
+        assert!(got.iter().all(IpAddr::is_loopback), "{got:?}");
+        let mut buf = [0u8; 512];
+        assert!(
+            blackhole.try_recv_from(&mut buf).is_ok(),
+            "the bootstrap tier must actually have queried the silent upstream"
+        );
     }
 
     /// A proxy-server lookup (`dns.proxy-server-nameserver`, the

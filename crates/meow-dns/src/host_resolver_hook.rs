@@ -120,6 +120,10 @@ impl HostResolver for ResolverHostHook {
         }
     }
 
+    async fn resolve_all_bootstrap(&self, host: &str) -> Option<Vec<IpAddr>> {
+        self.active().resolve_ips_bootstrap_only(host).await
+    }
+
     fn resolve_all_local(&self, host: &str) -> Option<Vec<IpAddr>> {
         self.active().resolve_ips_local(host)
     }
@@ -150,6 +154,84 @@ mod tests {
             true,
             true,
         ))
+    }
+
+    /// Counting mock: every `dial_tcp` is one upstream exchange attempt —
+    /// observable proof the pipeline ran. Fails the dial instantly.
+    struct Counting {
+        health: meow_common::ProxyHealth,
+        dials: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for Counting {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Direct
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(
+            &self,
+            _m: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(meow_common::MeowError::Proxy("no upstream".into()))
+        }
+        async fn dial_udp(
+            &self,
+            _m: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(meow_common::MeowError::Proxy("no upstream".into()))
+        }
+    }
+
+    impl meow_common::Proxy for Counting {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    fn pipeline_counting_resolver(dials: Arc<std::sync::atomic::AtomicUsize>) -> Arc<Resolver> {
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            true,
+        );
+        resolver.replace_main_for_test(vec![Arc::new(
+            crate::client::DnsClient::udp("192.0.2.53:53".parse().unwrap()).with_proxy(Arc::new(
+                Counting {
+                    health: meow_common::ProxyHealth::new(),
+                    dials,
+                },
+            )),
+        )]);
+        Arc::new(resolver)
     }
 
     #[tokio::test]
@@ -197,82 +279,6 @@ mod tests {
     async fn in_fence_only_a_dedicated_resolver_runs_the_pipeline() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        /// Counting mock: every `dial_tcp` is one upstream exchange attempt
-        /// — observable proof the pipeline ran. Fails the dial instantly.
-        struct Counting {
-            health: meow_common::ProxyHealth,
-            dials: Arc<AtomicUsize>,
-        }
-        #[async_trait::async_trait]
-        impl meow_common::ProxyAdapter for Counting {
-            fn name(&self) -> &str {
-                "counting"
-            }
-            fn addr(&self) -> &str {
-                ""
-            }
-            fn adapter_type(&self) -> meow_common::AdapterType {
-                meow_common::AdapterType::Direct
-            }
-            fn health(&self) -> &meow_common::ProxyHealth {
-                &self.health
-            }
-            fn support_udp(&self) -> bool {
-                true
-            }
-            async fn dial_tcp(
-                &self,
-                _m: &meow_common::Metadata,
-            ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
-                self.dials.fetch_add(1, Ordering::SeqCst);
-                Err(meow_common::MeowError::Proxy("no upstream".into()))
-            }
-            async fn dial_udp(
-                &self,
-                _m: &meow_common::Metadata,
-            ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
-                self.dials.fetch_add(1, Ordering::SeqCst);
-                Err(meow_common::MeowError::Proxy("no upstream".into()))
-            }
-        }
-        impl meow_common::Proxy for Counting {
-            fn alive(&self) -> bool {
-                true
-            }
-            fn alive_for_url(&self, _url: &str) -> bool {
-                true
-            }
-            fn last_delay(&self) -> u16 {
-                0
-            }
-            fn last_delay_for_url(&self, _url: &str) -> u16 {
-                0
-            }
-            fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
-                Vec::new()
-            }
-        }
-
-        fn pipeline_counting_resolver(dials: Arc<AtomicUsize>) -> Arc<Resolver> {
-            let mut resolver = Resolver::new(
-                vec![],
-                vec![],
-                DnsMode::Normal,
-                DomainTrie::new(),
-                true,
-                true,
-            );
-            resolver.replace_main_for_test(vec![Arc::new(
-                crate::client::DnsClient::udp("192.0.2.53:53".parse().unwrap()).with_proxy(
-                    Arc::new(Counting {
-                        health: meow_common::ProxyHealth::new(),
-                        dials,
-                    }),
-                ),
-            )]);
-            Arc::new(resolver)
-        }
-
         // No dedicated resolver: the hook is the main resolver — inside the
         // fence it skips proxied nameservers, including the counting upstream.
         let dials = Arc::new(AtomicUsize::new(0));
@@ -301,6 +307,67 @@ mod tests {
         assert!(
             dials.load(Ordering::SeqCst) > 0,
             "the dedicated proxy-server resolver keeps the exemption"
+        );
+    }
+
+    /// The hook's re-entry view is the same bootstrap-only tier pass the
+    /// fenced resolver uses: unproxied upstreams may answer, proxied ones
+    /// are skipped even outside an explicit DNS-via-proxy scope.
+    #[tokio::test]
+    async fn bootstrap_hook_view_uses_only_unproxied_upstreams() {
+        use hickory_proto::op::{Message, MessageType, OpCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record};
+        use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let expected = Ipv4Addr::new(192, 0, 2, 23);
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let query = request.queries[0].clone();
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_query(query.clone());
+            response.add_answer(Record::from_rdata(query.name, 60, RData::A(A(expected))));
+            socket
+                .send_to(&response.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            false,
+        );
+        resolver.replace_main_for_test(vec![
+            Arc::new(
+                crate::client::DnsClient::udp(upstream).with_proxy(Arc::new(Counting {
+                    health: meow_common::ProxyHealth::new(),
+                    dials: Arc::clone(&dials),
+                })),
+            ),
+            Arc::new(crate::client::DnsClient::udp(upstream)),
+        ]);
+        let hook = ResolverHostHook::new(Arc::new(resolver));
+
+        assert_eq!(
+            hook.resolve_all_bootstrap("node.example").await,
+            Some(vec![IpAddr::V4(expected)])
+        );
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            0,
+            "bootstrap-only lookup must skip proxied upstreams"
         );
     }
 }

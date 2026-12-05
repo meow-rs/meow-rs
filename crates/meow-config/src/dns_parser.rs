@@ -378,9 +378,9 @@ pub async fn parse_dns(
                 "dns.proxy-server-nameserver '{nameserver}' references proxy '{proxy}', but \
                  '{proxy}' is itself reached by hostname — resolving that hostname is what \
                  this nameserver exists to do, so the lookup re-enters the resolver, is \
-                 fenced to hosts: + cache, and falls through to the system resolver on a \
-                 miss. Pin the node's server in hosts:, give it an IP-literal server:, or \
-                 drop the proxy tag."
+                 fenced to unproxied bootstrap upstreams, and falls through to the system \
+                 resolver on a miss. Pin the node's server in hosts:, give it an IP-literal \
+                 server:, or drop the proxy tag."
             );
         }
         let proxy_policy = if let Some(map) = &effective_proxy_policy {
