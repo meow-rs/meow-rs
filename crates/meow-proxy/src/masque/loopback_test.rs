@@ -197,6 +197,14 @@ struct Behavior {
     omit_connect_status: bool,
     /// Send a non-numeric `:status` in the final CONNECT response.
     invalid_connect_status: bool,
+    /// Literal `:status` bytes for strict grammar cases.
+    connect_status_bytes: Option<&'static str>,
+    /// Emit the same `:status` header twice in the final response.
+    duplicate_connect_status: bool,
+    /// Informational response sent before the final CONNECT response.
+    informational_status_bytes: Option<&'static str>,
+    /// Duplicate the informational `:status` field.
+    duplicate_informational_status: bool,
     /// Send an extra HEADERS block immediately after the final response.
     trailing_headers_after_response: bool,
     /// After the established client sends its first inner datagram,
@@ -222,6 +230,10 @@ impl Default for Behavior {
             connect_status: 200,
             omit_connect_status: false,
             invalid_connect_status: false,
+            connect_status_bytes: None,
+            duplicate_connect_status: false,
+            informational_status_bytes: None,
+            duplicate_informational_status: false,
             trailing_headers_after_response: false,
             cert_alert_after_connect: false,
         }
@@ -362,17 +374,34 @@ async fn serve_echo(
                         let status_text = behavior.connect_status.to_string();
                         let mut response = Vec::new();
                         if !behavior.omit_connect_status {
-                            let value = if behavior.invalid_connect_status {
+                            let value = if let Some(value) = behavior.connect_status_bytes {
+                                value.as_bytes()
+                            } else if behavior.invalid_connect_status {
                                 b"not-a-status".as_slice()
                             } else {
                                 status_text.as_bytes()
                             };
                             response.push(h3::Header::new(b":status", value));
+                            if behavior.duplicate_connect_status {
+                                response.push(h3::Header::new(b":status", value));
+                            }
                         }
                         if let Some(value) = behavior.capsule_header {
                             response.push(h3::Header::new(b"capsule-protocol", value.as_bytes()));
                         }
-                        h3c.send_response(peer, stream, &response, false).unwrap();
+                        if let Some(info) = behavior.informational_status_bytes {
+                            let mut informational =
+                                vec![h3::Header::new(b":status", info.as_bytes())];
+                            if behavior.duplicate_informational_status {
+                                informational.push(h3::Header::new(b":status", info.as_bytes()));
+                            }
+                            h3c.send_response(peer, stream, &informational, false)
+                                .unwrap();
+                            h3c.send_additional_headers(peer, stream, &response, false, false)
+                                .unwrap();
+                        } else {
+                            h3c.send_response(peer, stream, &response, false).unwrap();
+                        }
                         if behavior.trailing_headers_after_response {
                             let trailing = vec![h3::Header::new(b"x-trailing", b"yes")];
                             let _ =
@@ -3237,6 +3266,96 @@ async fn stress_blocked_tx_rx_flood_and_commands() {
     }
 
     assert_eq!(verdict.class(), ExitClass::Running);
+    tx.send(MasqueMsg::Shutdown).await.ok();
+    fixture.server.abort();
+}
+
+async fn await_terminal_prompt(verdict: &super::driver::ExitVerdict) -> ExitClass {
+    tokio::time::timeout(Duration::from_millis(750), async {
+        loop {
+            let class = verdict.class();
+            if class != ExitClass::Running {
+                return class;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("malformed CONNECT status must terminate recognition promptly")
+}
+
+/// RFC 9112/9114 status grammar is part of the CONNECT gate: success-looking
+/// duplicates and overlong digit strings must never reach Advertising.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_success_statuses_are_incompatible_before_advertising() {
+    for behavior in [
+        Behavior {
+            duplicate_connect_status: true,
+            ..Behavior::default()
+        },
+        Behavior {
+            connect_status_bytes: Some("0200"),
+            ..Behavior::default()
+        },
+    ] {
+        let fixture = start_fixture_with(behavior).await;
+        let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+        assert_eq!(
+            await_terminal_prompt(&verdict).await,
+            ExitClass::Incompatible
+        );
+        assert!(
+            !verdict.was_ready(),
+            "malformed status must never publish Ready"
+        );
+        fixture.server.abort();
+    }
+}
+
+/// Validation precedes informational-response branching: even a duplicate
+/// 103 is malformed rather than permission to wait for the final response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_informational_status_is_incompatible() {
+    let fixture = start_fixture_with(Behavior {
+        informational_status_bytes: Some("103"),
+        duplicate_informational_status: true,
+        ..Behavior::default()
+    })
+    .await;
+    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    assert_eq!(
+        await_terminal_prompt(&verdict).await,
+        ExitClass::Incompatible
+    );
+    assert!(!verdict.was_ready());
+    fixture.server.abort();
+}
+
+/// A valid informational response is not final: the driver remains in
+/// AwaitResponse, accepts the final 2xx that follows and reaches Ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn valid_informational_response_precedes_final_ready() {
+    let fixture = start_fixture_with(Behavior {
+        informational_status_bytes: Some("103"),
+        connect_status: 299,
+        ..Behavior::default()
+    })
+    .await;
+    let (tx, verdict) = spawn_test_driver_verdict(&fixture).await;
+    let (reply, answer) = oneshot::channel();
+    tx.send(MasqueMsg::UdpBind {
+        has_v4: true,
+        has_v6: false,
+        reply,
+    })
+    .await
+    .expect("mailbox open");
+    tokio::time::timeout(Duration::from_secs(5), answer)
+        .await
+        .expect("bind reply")
+        .expect("reply channel")
+        .expect("valid 103 then final 299 must reach Ready");
+    assert!(verdict.is_ready());
     tx.send(MasqueMsg::Shutdown).await.ok();
     fixture.server.abort();
 }

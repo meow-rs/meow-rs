@@ -1812,7 +1812,7 @@ impl MasqueWire {
                         );
                         return Some((ExitClass::Incompatible, true));
                     }
-                    let Some(status) = header_u16(&list, b":status") else {
+                    let Some(status) = connect_response_status(&list) else {
                         self.verdict.publish_terminal_evidence(
                             ExitClass::Incompatible,
                             None,
@@ -3474,11 +3474,25 @@ fn peer_refused_client_certificate(conn: &quiche::Connection, authentication_win
     ) && err.error_code < 0x200
 }
 
-fn header_u16(list: &[h3::Header], name: &[u8]) -> Option<u16> {
-    list.iter()
-        .find(|h| h.name() == name)
-        .and_then(|h| std::str::from_utf8(h.value()).ok())
-        .and_then(|v| v.parse().ok())
+/// CONNECT response status grammar at the protocol gate: exactly one
+/// field, exactly three ASCII digits, and the HTTP status range. The
+/// parser intentionally validates bytes rather than using a numeric
+/// `u16` parse — leading zeroes and duplicate fields are wire-format
+/// violations, not successful numeric coercion.
+fn connect_response_status(list: &[h3::Header]) -> Option<u16> {
+    let mut statuses = list.iter().filter(|h| h.name() == b":status");
+    let status = statuses.next()?;
+    if statuses.next().is_some() {
+        return None;
+    }
+    let value = status.value();
+    if value.len() != 3 || !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let value = u16::from(value[0] - b'0') * 100
+        + u16::from(value[1] - b'0') * 10
+        + u16::from(value[2] - b'0');
+    (100..=599).contains(&value).then_some(value)
 }
 
 fn connect_headers() -> Vec<h3::Header> {
@@ -4220,10 +4234,48 @@ mod settings_gate_tests {
     }
 }
 
-
 #[cfg(test)]
-mod causal_io_regression_tests {
+mod r14_regression_tests {
     use super::*;
+
+    fn status_headers(values: &[&[u8]]) -> Vec<h3::Header> {
+        values
+            .iter()
+            .map(|value| h3::Header::new(b":status", value))
+            .collect()
+    }
+
+    #[test]
+    fn connect_status_requires_exactly_one_three_digit_http_value() {
+        assert_eq!(
+            connect_response_status(&status_headers(&[b"200"])),
+            Some(200)
+        );
+        assert_eq!(
+            connect_response_status(&status_headers(&[b"599"])),
+            Some(599)
+        );
+        for value in [
+            b"099".as_slice(),
+            b"600",
+            b"0200",
+            b"20",
+            b"2000",
+            b"2x0",
+            b"not-a-status",
+        ] {
+            assert_eq!(connect_response_status(&status_headers(&[value])), None);
+        }
+        assert_eq!(
+            connect_response_status(&status_headers(&[b"200", b"200"])),
+            None
+        );
+        assert_eq!(
+            connect_response_status(&status_headers(&[b"200", b"403"])),
+            None
+        );
+        assert_eq!(connect_response_status(&[]), None);
+    }
 
     #[cfg(unix)]
     #[test]
