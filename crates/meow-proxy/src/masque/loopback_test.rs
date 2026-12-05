@@ -5,8 +5,6 @@
 //! server smoltcp → echo → back) with no production encoder sharing on
 //! the assert side.
 
-#![cfg(test)]
-
 use super::driver::{
     expire_close_deadline_for_test, pace_close_outbox_for_test, raw_socket_for,
     set_close_commit_test_hook, set_close_egress_test_hook, spawn_driver, spawn_driver_with_cancel,

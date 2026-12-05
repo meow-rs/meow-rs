@@ -666,7 +666,7 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         "AF_PACKET ARP frame on an explicit interface; not IP-routed",
     ),
     (
-        "crates/meow-proxy/src/wireguard/pump.rs",
+        "crates/meow-wgstack/src/outbound.rs",
         "Socket::new(",
         2,
         "smoltcp tcp::Socket/udp::Socket struct constructors — userspace \

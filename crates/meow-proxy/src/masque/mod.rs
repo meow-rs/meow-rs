@@ -5,6 +5,7 @@ mod config;
 mod driver;
 mod ipproc;
 mod keys;
+#[cfg(test)]
 mod loopback_test;
 #[cfg(test)]
 mod mock;
