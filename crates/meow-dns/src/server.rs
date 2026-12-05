@@ -148,6 +148,38 @@ pub struct DnsServer {
     listen_addr: SocketAddr,
 }
 
+#[cfg(unix)]
+fn udp_v6_wildcard_is_dual_stack(socket: &UdpSocket, addr: SocketAddr) -> bool {
+    use std::os::fd::AsRawFd;
+
+    if !matches!(addr.ip(), std::net::IpAddr::V6(ip) if ip.is_unspecified()) {
+        return false;
+    }
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&mut value as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    // Conservative on lookup failure: a UDP socket that might cover IPv4 is
+    // excluded as if it did, rather than allowing a recursive upstream path.
+    rc != 0 || value == 0
+}
+
+#[cfg(not(unix))]
+fn udp_v6_wildcard_is_dual_stack(_socket: &UdpSocket, addr: SocketAddr) -> bool {
+    matches!(addr.ip(), std::net::IpAddr::V6(ip) if ip.is_unspecified())
+}
+
+fn system_dns_listener(socket: &UdpSocket, addr: SocketAddr) -> meow_common::SystemDnsListener {
+    meow_common::SystemDnsListener::new(addr, udp_v6_wildcard_is_dual_stack(socket, addr))
+}
+
 impl DnsServer {
     pub fn new(resolver: Arc<Resolver>, listen_addr: SocketAddr) -> Self {
         Self {
@@ -201,7 +233,7 @@ impl DnsServer {
                     let system_dns_registration = meow_common::register_system_dns_exclusions(
                         Vec::new(),
                         Default::default(),
-                        vec![bound],
+                        vec![system_dns_listener(&socket, bound)],
                     );
                     info!("DNS server listening on {bound}");
                     return Ok(BoundDnsServer {
@@ -1243,7 +1275,7 @@ impl BoundDnsServer {
     pub fn from_socket(socket: UdpSocket, resolver: Arc<Resolver>) -> Self {
         let listeners = socket
             .local_addr()
-            .map(|addr| vec![addr])
+            .map(|addr| vec![system_dns_listener(&socket, addr)])
             .unwrap_or_default();
         Self {
             system_dns_registration: meow_common::register_system_dns_exclusions(
@@ -1263,7 +1295,7 @@ impl BoundDnsServer {
     pub fn from_slot(socket: UdpSocket, resolver: ResolverSlot) -> Self {
         let listeners = socket
             .local_addr()
-            .map(|addr| vec![addr])
+            .map(|addr| vec![system_dns_listener(&socket, addr)])
             .unwrap_or_default();
         Self {
             system_dns_registration: meow_common::register_system_dns_exclusions(

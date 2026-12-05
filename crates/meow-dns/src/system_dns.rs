@@ -27,6 +27,11 @@ pub(crate) struct SystemDnsServer {
 }
 
 impl SystemDnsServer {
+    #[cfg(any(
+        test,
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
     pub(crate) fn new(ip: IpAddr) -> Self {
         Self {
             ip,
@@ -108,7 +113,7 @@ struct Outcome {
 
 enum Phase {
     Idle(Option<Outcome>),
-    InFlight(broadcast::Sender<Result<SystemDnsSnapshot, SystemDnsError>>),
+    InFlight(broadcast::Sender<Outcome>),
 }
 
 /// Shared lazily refreshed discovery state. Endpoint snapshots are immutable;
@@ -167,82 +172,109 @@ impl SystemDns {
                 }
             };
             match receiver.recv().await {
-                Ok(result) => return result.map(|snap| snap.endpoints),
+                Ok(outcome) => {
+                    let now = self.clock.now();
+                    let current_version = system_dns_state_snapshot().version;
+                    if outcome_usable(&outcome, now, current_version) {
+                        return outcome.result.clone().map(|snap| snap.endpoints);
+                    }
+                }
                 Err(broadcast::error::RecvError::Lagged(_))
-                | Err(broadcast::error::RecvError::Closed) => continue,
+                | Err(broadcast::error::RecvError::Closed) => {}
             }
         }
     }
 }
 
-async fn run_discovery(
-    system: Arc<SystemDns>,
-    sender: broadcast::Sender<Result<SystemDnsSnapshot, SystemDnsError>>,
-) {
+fn outcome_usable(outcome: &Outcome, now: Instant, current_version: u64) -> bool {
+    now < outcome.valid_until
+        && outcome.state_version == current_version
+        && outcome
+            .result
+            .as_ref()
+            .ok()
+            .is_none_or(|snapshot| snapshot.version == current_version)
+}
+
+struct DiscoveryOutcome {
+    result: Result<SystemDnsSnapshot, SystemDnsError>,
+    /// Registry version the discovery attempt actually covered. Errors need
+    /// it too: a failure sampled under old owners must not back off a newer
+    /// network/listener generation.
+    state_version: u64,
+}
+
+async fn run_discovery(system: Arc<SystemDns>, sender: broadcast::Sender<Outcome>) {
     let backend = Arc::clone(&system.backend);
     let clock = Arc::clone(&system.clock);
-    let result = tokio::task::spawn_blocking(move || discover_stable(&*backend, &*clock))
+    let outcome = tokio::task::spawn_blocking(move || discover_stable(&*backend, &*clock))
         .await
-        .unwrap_or_else(|err| {
-            Err(SystemDnsError::read(format!(
+        .unwrap_or_else(|err| DiscoveryOutcome {
+            result: Err(SystemDnsError::read(format!(
                 "discovery task failed: {err}"
-            )))
+            ))),
+            state_version: system_dns_state_snapshot().version,
         });
 
     // Publish even if every waiter was cancelled: a later query must not
-    // subscribe to an already-closed generation and wait forever. Results
-    // are bound to the registry version visible at publication; a success
-    // sampled before an owner change degrades to `Stale` rather than being
-    // published under the new owners.
-    let state = system_dns_state_snapshot();
+    // subscribe to an already-closed generation and wait forever. The
+    // outcome remains bound to the version it sampled, never to whichever
+    // version happens to be current when the blocking read finishes.
     let now = system.clock.now();
-    let result = match result {
-        Ok(snapshot) if snapshot.version != state.version => Err(SystemDnsError::Stale),
-        other => other,
-    };
-    let valid_until = match &result {
+    let valid_until = match &outcome.result {
         Ok(snapshot) => snapshot.fresh_until,
+        Err(SystemDnsError::Stale) => now,
         Err(_) => now + FAILURE_BACKOFF,
+    };
+    let outcome = Outcome {
+        result: outcome.result,
+        valid_until,
+        state_version: outcome.state_version,
     };
     {
         let mut phase = system.phase.lock().await;
-        *phase = Phase::Idle(Some(Outcome {
-            result: result.clone(),
-            valid_until,
-            state_version: state.version,
-        }));
+        *phase = Phase::Idle(Some(outcome.clone()));
     }
-    let _ = sender.send(result);
+    let _ = sender.send(outcome);
 }
 
-fn discover_stable(
-    backend: &dyn SystemDnsBackend,
-    clock: &dyn MonoClock,
-) -> Result<SystemDnsSnapshot, SystemDnsError> {
-    // Owner registration/removal can race a blocking read. Re-read once after
-    // a version change; a constantly mutating registry is reported stale
-    // rather than publishing an endpoint list bound to the wrong owners.
-    let mut last_version = 0;
+fn discover_stable(backend: &dyn SystemDnsBackend, clock: &dyn MonoClock) -> DiscoveryOutcome {
+    // Owner registration/removal can race a blocking read. This applies to
+    // failures just as much as to server lists: re-read after a version
+    // change, and report a constantly mutating registry as stale rather than
+    // binding either kind of outcome to the wrong owners.
+    let mut last_version = system_dns_state_snapshot().version;
     for _ in 0..3 {
         let before = system_dns_state_snapshot();
         let started = clock.now();
-        let read = backend.discover()?;
+        let read = backend.discover();
         let after = system_dns_state_snapshot();
-        if before.version == after.version {
-            let ttl = read
-                .lease_valid_for
-                .map_or(SUCCESS_TTL, |lease| lease.min(SUCCESS_TTL));
-            let endpoints = filter_endpoints(&read, &after)?;
-            return Ok(SystemDnsSnapshot {
-                endpoints: Arc::new(endpoints),
-                version: after.version,
-                fresh_until: started + ttl,
-            });
-        }
         last_version = after.version;
+        if before.version != after.version {
+            continue;
+        }
+        let result = match read {
+            Ok(read) => {
+                let ttl = read
+                    .lease_valid_for
+                    .map_or(SUCCESS_TTL, |lease| lease.min(SUCCESS_TTL));
+                filter_endpoints(&read, &after).map(|endpoints| SystemDnsSnapshot {
+                    endpoints: Arc::new(endpoints),
+                    version: after.version,
+                    fresh_until: started + ttl,
+                })
+            }
+            Err(err) => Err(err),
+        };
+        return DiscoveryOutcome {
+            result,
+            state_version: after.version,
+        };
     }
-    let _ = last_version;
-    Err(SystemDnsError::Stale)
+    DiscoveryOutcome {
+        result: Err(SystemDnsError::Stale),
+        state_version: last_version,
+    }
 }
 
 pub(crate) fn filter_endpoints(
@@ -266,7 +298,7 @@ fn filter_endpoints_with_local(
         let ip = server.ip.to_canonical();
         let scoped = SystemDnsServer {
             ip,
-            scope_id: server.scope_id,
+            scope_id: if ip.is_ipv4() { 0 } else { server.scope_id },
             port: server.port,
         };
         if !valid_upstream(&scoped) {
@@ -348,27 +380,36 @@ fn ipnet_contains(net: IpNet, ip: IpAddr) -> bool {
 
 fn listener_conflicts(
     candidate: SocketAddr,
-    listener: SocketAddr,
+    listener: meow_common::SystemDnsListener,
     local_ips: &BTreeSet<IpAddr>,
 ) -> bool {
-    if listener.port() != candidate.port() {
+    let listener_addr = listener.addr;
+    if listener_addr.port() != candidate.port() {
         return false;
     }
     let candidate_ip = candidate.ip().to_canonical();
-    let listener_ip = listener.ip().to_canonical();
+    let listener_ip = listener_addr.ip().to_canonical();
     if listener_ip == candidate_ip {
-        return true;
+        return match (listener_addr, candidate) {
+            (SocketAddr::V6(listener), SocketAddr::V6(candidate)) => {
+                listener.scope_id() == candidate.scope_id()
+            }
+            _ => true,
+        };
     }
     if !listener_ip.is_unspecified() {
         return false;
     }
-    // `0.0.0.0` covers IPv4 locals; `::` covers IPv6 locals. Loopback is
-    // included explicitly because wildcard listeners always cover it even
-    // when interface enumeration fails.
-    let covered_family = matches!(
-        (listener_ip, candidate_ip),
-        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
-    );
+    // `0.0.0.0` covers IPv4 locals. Whether `::` also covers them is a
+    // property of the bound socket (`IPV6_V6ONLY`), not of the address
+    // family. Loopback is included explicitly because wildcard listeners
+    // always cover it even when interface enumeration fails.
+    let covered_family = match listener_ip {
+        IpAddr::V4(_) => candidate_ip.is_ipv4(),
+        IpAddr::V6(_) => {
+            candidate_ip.is_ipv6() || (listener.wildcard_dual_stack && candidate_ip.is_ipv4())
+        }
+    };
     covered_family && (candidate_ip.is_loopback() || local_ips.contains(&candidate_ip))
 }
 
@@ -394,6 +435,11 @@ fn local_interface_ips() -> io::Result<BTreeSet<IpAddr>> {
 /// Parse a resolver token, preserving a usable numeric or interface-name
 /// IPv6 zone. Returns `Some(None)` for a syntactically valid but scopeless
 /// address; filtering performs that rejection uniformly.
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 pub(crate) fn parse_server_token(token: &str) -> Option<Option<SystemDnsServer>> {
     let (addr, zone) = match token.split_once('%') {
         Some((addr, zone)) => (addr, Some(zone)),
@@ -409,7 +455,14 @@ pub(crate) fn parse_server_token(token: &str) -> Option<Option<SystemDnsServer>>
     Some(Some(server))
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    any(
+        test,
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
 fn zone_index(zone: &str) -> Option<u32> {
     use std::ffi::CString;
     if let Ok(index) = zone.parse::<u32>() {
@@ -420,12 +473,19 @@ fn zone_index(zone: &str) -> Option<u32> {
     (index != 0).then_some(index)
 }
 
-#[cfg(not(unix))]
+#[cfg(all(
+    not(unix),
+    any(
+        test,
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
 fn zone_index(zone: &str) -> Option<u32> {
     zone.parse::<u32>().ok().filter(|index| *index != 0)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub(crate) fn parse_resolv_conf(content: &str) -> Vec<SystemDnsServer> {
     content
         .lines()
@@ -441,7 +501,7 @@ pub(crate) fn parse_resolv_conf(content: &str) -> Vec<SystemDnsServer> {
 }
 
 pub(crate) fn default_backend() -> Arc<dyn SystemDnsBackend> {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     {
         return Arc::new(linux::LinuxBackend::default_paths());
     }
@@ -449,15 +509,24 @@ pub(crate) fn default_backend() -> Arc<dyn SystemDnsBackend> {
     {
         Arc::new(macos::MacosBackend)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )))]
     {
         Arc::new(UnsupportedBackend)
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+)))]
 struct UnsupportedBackend;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", not(target_env = "ohos"))
+)))]
 impl SystemDnsBackend for UnsupportedBackend {
     fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
         Err(SystemDnsError::Empty(Arc::from(
@@ -466,7 +535,7 @@ impl SystemDnsBackend for UnsupportedBackend {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub(crate) mod linux {
     use super::*;
     use std::fs;
@@ -543,7 +612,7 @@ pub(crate) mod linux {
             let dir = tempfile::tempdir().unwrap();
             let active = dir.path().join("resolv.conf");
             let sidecar = dir.path().join("backup");
-            fs::write(&active, "nameserver 192.0.2.1\nnameserver 192.0.2.1\n").unwrap();
+            fs::write(&active, "nameserver 192.0.2.1\n").unwrap();
             fs::write(&sidecar, "nameserver 192.0.2.2\n").unwrap();
             let read = LinuxBackend::fixture(active, sidecar).discover().unwrap();
             assert_eq!(
@@ -697,6 +766,56 @@ mod tests {
         assert_eq!(backend.reads.load(Ordering::SeqCst), 2);
     }
 
+    struct ReleaseBackend {
+        started: std::sync::atomic::AtomicBool,
+        release: std::sync::atomic::AtomicBool,
+        inner: FakeBackend,
+    }
+
+    impl SystemDnsBackend for ReleaseBackend {
+        fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
+            self.started.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.inner.discover()
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_sampled_before_owner_change_does_not_back_off_new_version() {
+        let _serial = SERIAL.lock().await;
+        let inner = FakeBackend::new(vec![Err("read failed"), Ok(vec![ip("192.0.2.6")])]);
+        let backend = Arc::new(ReleaseBackend {
+            started: std::sync::atomic::AtomicBool::new(false),
+            release: std::sync::atomic::AtomicBool::new(false),
+            inner,
+        });
+        let clock = Arc::new(TestClock::new());
+        let backend_trait: Arc<dyn SystemDnsBackend> = backend.clone();
+        let clock_trait: Arc<dyn MonoClock> = clock.clone();
+        let system = SystemDns::for_test(backend_trait, clock_trait);
+
+        let first = tokio::spawn({
+            let system = Arc::clone(&system);
+            async move { system.endpoints().await }
+        });
+        while !backend.started.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let registration = meow_common::register_system_dns_exclusions(
+            Vec::new(),
+            BTreeSet::from([ip("198.51.100.98")]),
+            Vec::new(),
+        );
+        backend.release.store(true, Ordering::SeqCst);
+        let _ = first.await.unwrap();
+
+        assert!(system.endpoints().await.is_ok());
+        assert_eq!(backend.inner.reads.load(Ordering::SeqCst), 2);
+        drop(registration);
+    }
+
     #[tokio::test]
     async fn owner_change_invalidates_failure_backoff() {
         let _serial = SERIAL.lock().await;
@@ -728,7 +847,9 @@ mod tests {
             fake_ip_nets: vec!["198.18.0.0/30".parse().unwrap()],
             excluded_ips: BTreeSet::from([ip("172.19.0.1")]),
             guard_reserved_ips: BTreeSet::from([ip("198.18.0.2")]),
-            listeners: vec!["0.0.0.0:53".parse().unwrap()],
+            listeners: vec![meow_common::SystemDnsListener::conservative(
+                "0.0.0.0:53".parse().unwrap(),
+            )],
             ..SystemDnsStateSnapshot::default()
         };
         let local = ip("192.168.1.10");
@@ -751,13 +872,64 @@ mod tests {
     #[test]
     fn filtering_reports_all_self_endpoints_distinctly() {
         let mut state = SystemDnsStateSnapshot::default();
-        state.listeners.push("127.0.0.1:53".parse().unwrap());
+        state
+            .listeners
+            .push(meow_common::SystemDnsListener::conservative(
+                "127.0.0.1:53".parse().unwrap(),
+            ));
         let read = SystemDnsRead {
             servers: vec![SystemDnsServer::new(ip("127.0.0.1"))],
             lease_valid_for: None,
         };
         let err = filter_endpoints(&read, &state).unwrap_err();
         assert!(err.to_string().contains("belong to meow"), "{err}");
+    }
+
+    #[test]
+    fn dual_stack_v6_wildcard_listener_conflicts_with_ipv4_loopback() {
+        let mut state = SystemDnsStateSnapshot::default();
+        state.listeners.push(meow_common::SystemDnsListener::new(
+            "[::]:53".parse().unwrap(),
+            true,
+        ));
+        let read = SystemDnsRead {
+            servers: vec![SystemDnsServer::new(ip("127.0.0.1"))],
+            lease_valid_for: None,
+        };
+        let err = filter_endpoints(&read, &state).unwrap_err();
+        assert!(err.to_string().contains("belong to meow"), "{err}");
+    }
+
+    #[test]
+    fn listener_ipv6_scope_is_part_of_the_conflict_key() {
+        let listener = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 53, 0, 2));
+        let mut state = SystemDnsStateSnapshot::default();
+        state
+            .listeners
+            .push(meow_common::SystemDnsListener::conservative(listener));
+        let mut server = SystemDnsServer::new("fe80::1".parse().unwrap());
+        server.scope_id = 1;
+        let read = SystemDnsRead {
+            servers: vec![server],
+            lease_valid_for: None,
+        };
+        assert!(
+            filter_endpoints(&read, &state).is_ok(),
+            "the same link-local address on another interface is a distinct listener"
+        );
+    }
+
+    #[test]
+    fn v4_mapped_scope_is_dropped_before_endpoint_dedup() {
+        let state = SystemDnsStateSnapshot::default();
+        let first = parse_server_token("::ffff:192.0.2.1%5").flatten().unwrap();
+        let second = parse_server_token("::ffff:192.0.2.1%6").flatten().unwrap();
+        let read = SystemDnsRead {
+            servers: vec![first, second],
+            lease_valid_for: None,
+        };
+        let endpoints = filter_endpoints(&read, &state).unwrap();
+        assert_eq!(endpoints, vec!["192.0.2.1:53".parse().unwrap()]);
     }
 
     #[test]

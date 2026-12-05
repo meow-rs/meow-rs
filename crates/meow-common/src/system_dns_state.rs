@@ -14,6 +14,32 @@ use std::sync::OnceLock;
 use ipnet::IpNet;
 use parking_lot::RwLock;
 
+/// One bound meow DNS endpoint. `wildcard_dual_stack` records whether a
+/// `[::]` UDP socket also accepts IPv4 packets; it is meaningless for
+/// non-wildcard endpoints but is kept with the socket so conflict decisions
+/// do not depend on platform defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SystemDnsListener {
+    pub addr: SocketAddr,
+    pub wildcard_dual_stack: bool,
+}
+
+impl SystemDnsListener {
+    pub fn new(addr: SocketAddr, wildcard_dual_stack: bool) -> Self {
+        Self {
+            addr,
+            wildcard_dual_stack,
+        }
+    }
+
+    /// Conservative registration for an endpoint whose socket options are
+    /// unavailable: treat an IPv6 wildcard as dual-stack rather than risking
+    /// IPv4 recursion into meow.
+    pub fn conservative(addr: SocketAddr) -> Self {
+        Self::new(addr, addr.ip().is_ipv6() && addr.ip().is_unspecified())
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     version: u64,
@@ -25,7 +51,7 @@ struct State {
 struct Entry {
     fake_ip_nets: Vec<IpNet>,
     excluded_ips: BTreeSet<IpAddr>,
-    listeners: Vec<SocketAddr>,
+    listeners: Vec<SystemDnsListener>,
     guard: Option<GuardEntry>,
 }
 
@@ -43,7 +69,7 @@ pub struct SystemDnsStateSnapshot {
     pub version: u64,
     pub fake_ip_nets: Vec<IpNet>,
     pub excluded_ips: BTreeSet<IpAddr>,
-    pub listeners: Vec<SocketAddr>,
+    pub listeners: Vec<SystemDnsListener>,
     pub guard_reserved_ips: BTreeSet<IpAddr>,
     pub guard_injected_ips: BTreeSet<IpAddr>,
     /// Manual DNS backups captured before an override, keyed by network
@@ -134,7 +160,7 @@ fn insert_entry(entry: Entry) -> SystemDnsRegistration {
 pub fn register_system_dns_exclusions(
     fake_ip_nets: Vec<IpNet>,
     excluded_ips: BTreeSet<IpAddr>,
-    listeners: Vec<SocketAddr>,
+    listeners: Vec<SystemDnsListener>,
 ) -> SystemDnsRegistration {
     insert_entry(Entry {
         fake_ip_nets,
@@ -155,11 +181,7 @@ impl SystemDnsGuardRegistration {
     /// the old value for that key.
     pub fn set_backup(&self, service: Option<String>, servers: Vec<IpAddr>) {
         self.mutate_guard(|guard| {
-            if servers.is_empty() {
-                guard.backups.remove(&service);
-            } else {
-                guard.backups.insert(service, servers);
-            }
+            guard.backups.insert(service, servers);
         });
     }
 

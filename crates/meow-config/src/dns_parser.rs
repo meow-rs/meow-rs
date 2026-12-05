@@ -386,7 +386,10 @@ pub async fn parse_dns(
             }
         }
     }
-    let candidate_listeners: Vec<SocketAddr> = listen_addr.into_iter().collect();
+    let candidate_listeners: Vec<meow_common::SystemDnsListener> = listen_addr
+        .into_iter()
+        .map(meow_common::SystemDnsListener::conservative)
+        .collect();
     let system_dns_registrations =
         if candidate_fake_nets.is_empty() && candidate_listeners.is_empty() {
             Vec::new()
