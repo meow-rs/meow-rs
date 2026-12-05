@@ -40,7 +40,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::net::{TcpStream, ToSocketAddrs, UdpSocket};
 
 // ─── Host-resolver hook (cross-platform) ──────────────────────────────────
@@ -1424,12 +1424,14 @@ pub async fn connect_tcp_host(host: &str, port: u16) -> io::Result<TcpStream> {
 }
 
 /// Connect resolved physical addresses using the caller's existing dial budget.
-/// With a deadline, at most two attempts run at once and later addresses receive
-/// a share of the remaining time. Without a deadline, preserve the ordinary
-/// two-family fallback without introducing a new overall timeout. Callers must
-/// retain their socket protection/binding and configured per-connect timeout —
-/// under a deadline that per-connect timeout is a ceiling the fairness window
-/// may tighten, so no candidate is guaranteed its full configured slice.
+/// With a deadline, at most two attempts run at once: the earliest live
+/// candidate keeps one slot until it resolves, while the other rotates later
+/// addresses through shares of the remaining time. Without a deadline, preserve
+/// the ordinary two-family fallback without introducing a new overall timeout.
+/// Callers must retain their socket protection/binding and configured
+/// per-connect timeout — under a deadline that per-connect timeout is a ceiling
+/// the rotating lane's fairness window may tighten, so a backup candidate is
+/// not guaranteed its full configured slice while alternatives remain untried.
 ///
 /// `tcp-concurrent: false` (the [`crate::dial::tcp_concurrent`] live policy)
 /// switches this to a strictly sequential walk of `addrs` — same order, one
@@ -1512,6 +1514,57 @@ where
     }))
 }
 
+const NO_ACTIVE_CANDIDATE: usize = usize::MAX;
+
+/// Fixed-size live-candidate state for the two scheduler lanes. Keeping it
+/// out of a per-candidate tree avoids adding heap traffic to every dial.
+struct CandidateProgress {
+    all_started: bool,
+    active: [usize; 2],
+}
+
+impl CandidateProgress {
+    const fn new() -> Self {
+        Self {
+            all_started: false,
+            active: [NO_ACTIVE_CANDIDATE; 2],
+        }
+    }
+
+    /// Insert `index`, returning whether it is the only live candidate.
+    fn insert(&mut self, index: usize) -> bool {
+        let only_live = self
+            .active
+            .iter()
+            .all(|active| *active == NO_ACTIVE_CANDIDATE);
+        let slot = self
+            .active
+            .iter_mut()
+            .find(|active| **active == NO_ACTIVE_CANDIDATE)
+            .expect("the TCP candidate scheduler runs at most two attempts");
+        *slot = index;
+        only_live
+    }
+
+    fn remove(&mut self, index: usize) {
+        let slot = self
+            .active
+            .iter_mut()
+            .find(|active| **active == index)
+            .expect("a completed TCP candidate must still be live");
+        *slot = NO_ACTIVE_CANDIDATE;
+    }
+
+    fn is_preferred(&self, index: usize) -> bool {
+        self.active
+            .iter()
+            .copied()
+            .filter(|active| *active != NO_ACTIVE_CANDIDATE)
+            .min()
+            == Some(index)
+    }
+}
+
 async fn connect_candidates_before<T, F, Fut>(
     addrs: Vec<SocketAddr>,
     deadline: tokio::time::Instant,
@@ -1543,11 +1596,15 @@ where
             ordered.push_back(addr);
         }
     }
-    // All attempts belong to this one future. Once the queue is drained,
-    // slicing no longer needs to free a slot: survivors can use the rest of
-    // the caller budget. Atomic storage keeps the enclosing future Send.
-    let all_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // All attempts belong to this one future. The earliest live candidate is
+    // the resolver's preferred still-viable choice: keep it in one slot rather
+    // than cancelling a slow connect merely because backups are queued. The
+    // other lane divides its windows among the untried candidates, so a
+    // blackholed preferred address still cannot starve the fallback walk. Once
+    // the queue is drained, survivors can use the rest of the caller budget.
+    let progress = Arc::new(Mutex::new(CandidateProgress::new()));
     let mut pending = FuturesUnordered::new();
+    let mut launched = 0usize;
     let mut next = Instant::now();
     let mut last_err = None;
     loop {
@@ -1556,26 +1613,49 @@ where
             return Err(last_err.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
         }
         if pending.is_empty() || (pending.len() < 2 && now >= next) {
-            let waves = (pending.len() + ordered.len()).div_ceil(2).max(1);
-            let window = (deadline - now).div_f64(waves as f64).min(ATTEMPT_TIMEOUT);
             if let Some(addr) = ordered.pop_front() {
+                // Only one lane rotates: the other is held by the earliest
+                // live candidate. Divide time across the candidates still
+                // needing that lane, this one included.
+                let window = (deadline - now)
+                    .div_f64((ordered.len() + 1) as f64)
+                    .min(ATTEMPT_TIMEOUT);
                 let attempt = dial(addr);
-                let attempt_deadline = (now + window).min(deadline);
-                all_started.store(ordered.is_empty(), std::sync::atomic::Ordering::Relaxed);
-                let all_started = Arc::clone(&all_started);
+                let index = launched;
+                launched += 1;
+                let preferred = {
+                    let mut progress = progress.lock();
+                    progress.all_started = ordered.is_empty();
+                    progress.insert(index)
+                };
+                let attempt_deadline = if preferred {
+                    deadline
+                } else {
+                    (now + window).min(deadline)
+                };
+                let progress = Arc::clone(&progress);
                 pending.push(async move {
                     tokio::pin!(attempt);
-                    match timeout_at(attempt_deadline, &mut attempt).await {
+                    let result = match timeout_at(attempt_deadline, &mut attempt).await {
                         Ok(result) => result,
-                        Err(_) if all_started.load(std::sync::atomic::Ordering::Relaxed) => {
-                            // Keep the original connect future; never restart a socket.
-                            attempt.await
+                        Err(_) => {
+                            let keep = {
+                                let progress = progress.lock();
+                                progress.all_started || progress.is_preferred(index)
+                            };
+                            if keep {
+                                // Keep the original connect future; never restart a socket.
+                                attempt.await
+                            } else {
+                                Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "TCP candidate timed out",
+                                ))
+                            }
                         }
-                        Err(_) => Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "TCP candidate timed out",
-                        )),
-                    }
+                    };
+                    progress.lock().remove(index);
+                    result
                 });
                 // Compress staggering for a nearly exhausted caller budget;
                 // reserve time for the remaining addresses rather than sleeping
@@ -3525,6 +3605,100 @@ mod same_family_progress {
         assert_eq!(result.unwrap().port(), 3);
         assert!(start.elapsed() < crate::dial::DIAL_TIMEOUT);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_preferred_candidate_survives_while_alternatives_rotate() {
+        let _serial = crate::dial::tcp_concurrent_serial().lock().await;
+        let addresses = (1..=3)
+            .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
+            .collect();
+        let starts = std::sync::Mutex::new(Vec::<(u16, Duration)>::new());
+        let start = tokio::time::Instant::now();
+        let result = crate::dial::with_dial_deadline(
+            start + Duration::from_secs(15),
+            connect_tcp_candidates(addresses, |addr| {
+                let starts = &starts;
+                async move {
+                    starts.lock().unwrap().push((addr.port(), start.elapsed()));
+                    match addr.port() {
+                        1 => {
+                            tokio::time::sleep(Duration::from_secs(8)).await;
+                            Ok(addr)
+                        }
+                        2 => std::future::pending::<io::Result<SocketAddr>>().await,
+                        _ => Err(io::ErrorKind::ConnectionRefused.into()),
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let winner = result
+            .expect("the slow preferred connect finishes before the deadline")
+            .expect("the preferred connect must not be cancelled for queued backups");
+        assert_eq!(winner.port(), 1);
+        assert_eq!(start.elapsed(), Duration::from_secs(8));
+        let starts = starts.lock().unwrap();
+        assert_eq!(starts.len(), 3, "both backup candidates must rotate in");
+        assert!(
+            starts
+                .iter()
+                .any(|(port, at)| *port == 3 && *at < Duration::from_secs(8)),
+            "the rotating lane must reach the final backup while the winner is live: {starts:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rotating_candidate_becomes_preferred_when_the_leader_fails() {
+        let _serial = crate::dial::tcp_concurrent_serial().lock().await;
+        let addresses = (1..=4)
+            .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
+            .collect();
+        let started = std::sync::Mutex::new(Vec::<u16>::new());
+        let start = tokio::time::Instant::now();
+        let result = crate::dial::with_dial_deadline(
+            start + Duration::from_secs(6),
+            connect_tcp_candidates(addresses, |addr| {
+                let started = &started;
+                async move {
+                    started.lock().unwrap().push(addr.port());
+                    match addr.port() {
+                        1 => {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            Err(io::ErrorKind::ConnectionRefused.into())
+                        }
+                        2 => {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            Ok(addr)
+                        }
+                        3 => std::future::pending::<io::Result<SocketAddr>>().await,
+                        _ => Err(io::ErrorKind::ConnectionRefused.into()),
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let winner = result
+            .expect("the promoted connect finishes before the deadline")
+            .expect("a rotating connect promoted to preferred must keep its socket");
+        assert_eq!(winner.port(), 2);
+        assert!(
+            start.elapsed() > Duration::from_secs(2),
+            "port 2 must live past its original rotating-lane share"
+        );
+        assert!(
+            started
+                .lock()
+                .unwrap()
+                .iter()
+                .take(3)
+                .copied()
+                .eq([1, 2, 3]),
+            "the next backup must rotate in while the promoted winner is live"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn no_caller_deadline_does_not_introduce_five_second_limit() {
         let _serial = crate::dial::tcp_concurrent_serial().lock().await;
