@@ -55,11 +55,15 @@ const MAX_SESSIONS: usize = 1024;
 /// destinations key by the already-lowercased `SmolStr` host plus port —
 /// cloning it is an inline copy or refcount bump, not a `format!` alloc.
 /// Resolution happens inside the session task, so a slow lookup can no
-/// longer stall the read loop.
+/// longer stall the read loop. A fake-IP destination rewritten to its host
+/// keys by the fake IP too: its replies carry that fake IP as their source,
+/// so it must not share a session with a domain-form request for the same
+/// host, whose replies carry the real sender.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum SessionKey {
     Addr(SocketAddr),
     Host(SmolStr, u16),
+    FakeIpHost(SmolStr, u16, IpAddr),
 }
 
 /// Per-destination outbound session within one association. The read loop
@@ -320,15 +324,19 @@ fn handle_client_datagram(
     // slightly finer dedup granularity. The key is built from the
     // lowercased `metadata.host` so `EXAMPLE.com` and `example.com` share
     // one session.
-    let key = match metadata.dst_ip {
-        Some(ip) => SessionKey::Addr(SocketAddr::new(ip, dst_port)),
-        None => SessionKey::Host(metadata.host.clone(), dst_port),
+    let fake_ip = claimed
+        .map(|addr| addr.ip())
+        .filter(|ip| inner.resolver().in_fake_ip_range(*ip));
+    let key = match (metadata.dst_ip, fake_ip) {
+        (Some(ip), _) => SessionKey::Addr(SocketAddr::new(ip, dst_port)),
+        (None, Some(fake)) => SessionKey::FakeIpHost(metadata.host.clone(), dst_port, fake),
+        (None, None) => SessionKey::Host(metadata.host.clone(), dst_port),
     };
 
     // The post-pipeline key differs from the provisional one only when
     // the probe rewrote a fake-IP destination — try the rewritten key
     // once more before paying for a session (a stale datagram to a still-
-    // allocated mapping rejoins the existing Host-keyed session).
+    // allocated mapping rejoins the existing fake-IP session).
     if key != provisional {
         match deliver_to_existing(nat, &key, payload) {
             Deliver::Done => return Ok(()),
@@ -1398,13 +1406,13 @@ mod tests {
         packet.extend_from_slice(b"first");
 
         // Datagram 1: provisional `Addr(fake-ip)` provably misses; the probe
-        // rewrites to `Host("example.com")` and spawns one session.
+        // rewrites to the host and spawns one session keyed by both.
         handle_client_datagram(&inner, &relay, &mut nat, &packet, client, &inbound).unwrap();
         assert_eq!(nat.len(), 1);
-        let host_key = SessionKey::Host("example.com".into(), 443);
+        let host_key = SessionKey::FakeIpHost("example.com".into(), 443, fake_ip);
         assert!(
             nat.contains_key(&host_key),
-            "fake-ip datagram must key the session by rewritten host, got keys: {:?}",
+            "fake-ip datagram must key the session by rewritten host and fake IP, got keys: {:?}",
             nat.keys().collect::<Vec<_>>()
         );
 
@@ -1444,11 +1452,9 @@ mod tests {
         assert_eq!(nat.len(), 1, "unmapped fake-ip datagram must not spawn");
     }
 
-    /// A reply from the address a fake IP resolved to carries the fake IP
-    /// the client sent to, not the real address: a connected client socket
-    /// drops datagrams from any other source (mihomo `handleUDPToLocal`).
-    #[tokio::test]
-    async fn fake_ip_replies_keep_the_claimed_source() {
+    /// A DIRECT tunnel whose fake-IP pool maps `echo.test` to a loopback
+    /// echo server; returns the tunnel, the fake IP and the echo address.
+    async fn fake_ip_echo_tunnel() -> (meow_tunnel::Tunnel, IpAddr, SocketAddr) {
         let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1485,24 +1491,27 @@ mod tests {
         tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(
             "DIRECT",
         ))]);
+        (tunnel, fake_ip, echo_addr)
+    }
 
-        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut nat: HashMap<SessionKey, Session> = HashMap::new();
-        let dst = SocketAddr::new(fake_ip, echo_addr.port());
-        let mut packet: SmallVec<[u8; 1500]> = SmallVec::new();
-        encode_udp_header(&mut packet, &dst);
-        packet.extend_from_slice(b"ping");
+    /// Sends one datagram through the association and returns the reply's
+    /// SOCKS5 source address and payload.
+    async fn exchange_via(
+        tunnel: &meow_tunnel::Tunnel,
+        relay: &Arc<UdpSocket>,
+        app: &UdpSocket,
+        nat: &mut HashMap<SessionKey, Session>,
+        packet: &[u8],
+    ) -> (SocketAddr, Vec<u8>) {
         handle_client_datagram(
             tunnel.inner(),
-            &relay,
-            &mut nat,
-            &packet,
+            relay,
+            nat,
+            packet,
             app.local_addr().unwrap(),
             &Metadata::default(),
         )
         .unwrap();
-
         let mut buf = [0u8; 128];
         let (n, from) = tokio::time::timeout(Duration::from_secs(2), app.recv_from(&mut buf))
             .await
@@ -1510,8 +1519,55 @@ mod tests {
             .unwrap();
         assert_eq!(from, relay.local_addr().unwrap());
         let (ip, _host, port, off) = parse_udp_request(&buf[..n]).unwrap();
-        assert_eq!(SocketAddr::new(ip.unwrap(), port), dst);
-        assert_eq!(&buf[off..n], b"ping");
+        (SocketAddr::new(ip.unwrap(), port), buf[off..n].to_vec())
+    }
+
+    /// A reply from the address a fake IP resolved to carries the fake IP
+    /// the client sent to, not the real address: a connected client socket
+    /// drops datagrams from any other source (mihomo `handleUDPToLocal`).
+    #[tokio::test]
+    async fn fake_ip_replies_keep_the_claimed_source() {
+        let (tunnel, fake_ip, echo_addr) = fake_ip_echo_tunnel().await;
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut nat: HashMap<SessionKey, Session> = HashMap::new();
+        let dst = SocketAddr::new(fake_ip, echo_addr.port());
+        let mut packet: SmallVec<[u8; 1500]> = SmallVec::new();
+        encode_udp_header(&mut packet, &dst);
+        packet.extend_from_slice(b"ping");
+        let (from, payload) = exchange_via(&tunnel, &relay, &app, &mut nat, &packet).await;
+        assert_eq!(from, dst);
+        assert_eq!(payload, b"ping");
+    }
+
+    /// One association that reaches a host first through its fake IP and
+    /// then by name keeps two sessions: the domain-form request's replies
+    /// carry the real sender, not the other request's fake IP.
+    #[tokio::test]
+    async fn fake_ip_and_domain_requests_keep_their_own_reply_source() {
+        let (tunnel, fake_ip, echo_addr) = fake_ip_echo_tunnel().await;
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut nat: HashMap<SessionKey, Session> = HashMap::new();
+
+        let fake_dst = SocketAddr::new(fake_ip, echo_addr.port());
+        let mut by_fake: SmallVec<[u8; 1500]> = SmallVec::new();
+        encode_udp_header(&mut by_fake, &fake_dst);
+        by_fake.extend_from_slice(b"fake");
+        let (from, payload) = exchange_via(&tunnel, &relay, &app, &mut nat, &by_fake).await;
+        assert_eq!((from, payload.as_slice()), (fake_dst, &b"fake"[..]));
+
+        let mut by_name = vec![0, 0, 0, ATYP_DOMAIN, b"echo.test".len() as u8];
+        by_name.extend_from_slice(b"echo.test");
+        by_name.extend_from_slice(&echo_addr.port().to_be_bytes());
+        by_name.extend_from_slice(b"name");
+        let (from, payload) = exchange_via(&tunnel, &relay, &app, &mut nat, &by_name).await;
+        assert_eq!((from, payload.as_slice()), (echo_addr, &b"name"[..]));
+        assert_eq!(
+            nat.len(),
+            2,
+            "fake-IP and domain-form requests share a session"
+        );
     }
 
     #[test]
