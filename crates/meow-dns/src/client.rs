@@ -1539,10 +1539,8 @@ impl DnsClient {
     /// [`meow_common::socket_protect::IN_DNS_VIA_PROXY_DIAL`]: a
     /// resolver-injected adapter (`DirectAdapter` with `resolve_ips`) that
     /// resolves its own dial target inside this dial re-enters
-    /// `Resolver::resolve_ips`, and the fence makes that re-entry answer
-    /// locally/system-side instead of re-running the upstream pipeline
-    /// that issued this query in the first place (self-deadlock
-    /// otherwise — see socket_protect.rs).
+    /// `Resolver::resolve_ips`. The fence lets that lookup use hosts,
+    /// cache and unproxied nameservers without waiting on the outer query.
     async fn proxy_dial(
         &self,
         proxy: &DnsProxy,
