@@ -285,7 +285,7 @@ pub trait ProxyPacketConn: Send + Sync {
     /// was accepted and the caller still decides retry versus drop. An
     /// implementation that accepts the bytes must take the batch and either
     /// forward it with those bytes or settle it after a locally final
-    /// outcome. Implementations without [`tracked_write_capability`] return
+    /// outcome. Implementations without [`tracked_write_capability`](Self::tracked_write_capability) return
     /// `NotSupported` without taking the slot.
     async fn write_packet_tracked(
         &self,
