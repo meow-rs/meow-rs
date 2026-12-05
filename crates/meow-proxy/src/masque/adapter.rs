@@ -283,11 +283,11 @@ impl DialRound {
         self.cancel.subscribe()
     }
 
-    fn clear_candidate(&self) {
+    fn take_candidate(&self) -> Option<ExitVerdict> {
         self.candidate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+            .take()
     }
 
     fn publish(&self, outcome: RoundOutcome) {
@@ -574,7 +574,14 @@ fn run_round_publish_test_hook(session_name: &str) {
 type AwaitRoundTestHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
+type CandidateRetireTestHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
 static AWAIT_ROUND_TEST_HOOK: Mutex<Vec<(String, AwaitRoundTestHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+static CANDIDATE_RETIRE_TEST_HOOK: Mutex<Vec<(String, CandidateRetireTestHook)>> =
+    Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn set_await_round_test_hook(session_name: &str, hook: AwaitRoundTestHook) {
@@ -588,6 +595,30 @@ fn set_await_round_test_hook(session_name: &str, hook: AwaitRoundTestHook) {
 fn run_await_round_test_hook(session_name: &str) {
     let hook = {
         let mut guard = AWAIT_ROUND_TEST_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .iter()
+            .position(|(wanted, _)| wanted == session_name)
+            .map(|index| guard.remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_candidate_retire_test_hook(session_name: &str, hook: CandidateRetireTestHook) {
+    CANDIDATE_RETIRE_TEST_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((session_name.to_owned(), hook));
+}
+
+#[cfg(test)]
+fn run_candidate_retire_test_hook(session_name: &str) {
+    let hook = {
+        let mut guard = CANDIDATE_RETIRE_TEST_HOOK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
@@ -1900,19 +1931,28 @@ impl MasqueAdapter {
                 // a deadline while holding `spawn_lock`.
                 drop(tx.take());
                 drop(task.take());
-                round.clear_candidate();
-                if !verdict.is_stopped() {
+                {
+                    // Removal from the round and publication into the reset-
+                    // visible retired barrier are one state transition. Lock
+                    // order stays state → candidate, the same order reset uses.
                     let mut guard = self
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let candidate = round.take_candidate();
+                    #[cfg(test)]
+                    run_candidate_retire_test_hook(&self.config.name);
+                    if let Some(candidate) = candidate {
+                        Self::retire_unstopped_locked(&mut guard, &candidate);
+                    }
                     Self::retire_unstopped_locked(&mut guard, &verdict);
-                    if !fallback_barriers
+                }
+                if !verdict.is_stopped()
+                    && !fallback_barriers
                         .iter()
                         .any(|retired| retired.id() == verdict.id())
-                    {
-                        fallback_barriers.push(verdict.clone());
-                    }
+                {
+                    fallback_barriers.push(verdict.clone());
                 }
                 self.harvest_candidate_hint(gen, mtu_key.clone(), &verdict);
             }
@@ -2716,6 +2756,224 @@ mod tests {
         ) -> std::io::Result<Arc<dyn ProxyPacketConn>> {
             Ok(Arc::new(NeverQuiescentConn))
         }
+    }
+
+    struct GatedWritesConn {
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        quiesce: Option<watch::Receiver<bool>>,
+    }
+
+    impl GatedWritesConn {
+        async fn wait_gate(&self) {
+            if let Some(mut rx) = self.quiesce.clone() {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProxyPacketConn for GatedWritesConn {
+        async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+        async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
+            self.wait_gate().await;
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(buf.len())
+        }
+        fn local_addr(&self) -> Result<SocketAddr> {
+            Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345))
+        }
+        fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        fn tracked_write_capability(&self) -> bool {
+            true
+        }
+        async fn write_packet_tracked(
+            &self,
+            buf: &[u8],
+            addr: &SocketAddr,
+            writes: &mut Option<meow_common::WritePermitBatch>,
+        ) -> Result<usize> {
+            let writes = writes.take().unwrap_or_default();
+            let result = self.write_packet(buf, addr).await;
+            drop(writes);
+            result
+        }
+        async fn writes_quiesced(&self) {
+            if let Some(mut rx) = self.quiesce.clone() {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    struct ControlledWritesDialer {
+        calls: std::sync::atomic::AtomicUsize,
+        first_writes: Arc<std::sync::atomic::AtomicUsize>,
+        successor_writes: Arc<std::sync::atomic::AtomicUsize>,
+        first_quiesce: watch::Receiver<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl TcpDialer for ControlledWritesDialer {
+        async fn dial(
+            &self,
+            _host: &str,
+            _port: u16,
+            _internal: bool,
+        ) -> std::io::Result<Box<dyn meow_transport::Stream>> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "udp-only fixture",
+            ))
+        }
+        async fn dial_udp_conn(
+            &self,
+            _remote: UdpTarget,
+            _internal: bool,
+        ) -> std::io::Result<Arc<dyn ProxyPacketConn>> {
+            let invocation = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (writes, quiesce) = if invocation == 0 {
+                (
+                    Arc::clone(&self.first_writes),
+                    Some(self.first_quiesce.clone()),
+                )
+            } else {
+                (Arc::clone(&self.successor_writes), None)
+            };
+            Ok(Arc::new(GatedWritesConn { writes, quiesce }))
+        }
+    }
+
+    /// Candidate removal and retired-barrier registration are one state
+    /// transition. The hook parks the failed owner between those operations
+    /// while reset runs; without that atomicity reset observes an empty
+    /// candidate slot and the successor emits while the old writer is still
+    /// unquiesced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reset_cannot_open_successor_before_failed_candidate_barrier_registration() {
+        let name = "retire-reset-successor-order";
+        let mut config = named_v4_only_config(name);
+        config.handshake_timeout = Duration::from_millis(500);
+        let (quiesce_tx, quiesce_rx) = watch::channel(false);
+        let successor_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dialer = Arc::new(ControlledWritesDialer {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            first_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            successor_writes: Arc::clone(&successor_writes),
+            first_quiesce: quiesce_rx,
+        });
+        let adapter =
+            Arc::new(MasqueAdapter::new(config).with_dialer(dialer as Arc<dyn TcpDialer>));
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        set_candidate_retire_test_hook(
+            name,
+            Box::new(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            }),
+        );
+
+        let meta = Metadata {
+            network: Network::Tcp,
+            host: "192.0.2.1".into(),
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let first_adapter = Arc::clone(&adapter);
+        let first_meta = meta.clone();
+        let first = tokio::spawn(async move { first_adapter.dial_tcp(&first_meta).await });
+        tokio::time::timeout(Duration::from_secs(3), entered_rx)
+            .await
+            .expect("the failed owner must reach the retirement edge")
+            .expect("retirement hook entered");
+
+        let reset_adapter = Arc::clone(&adapter);
+        let reset_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reset_before_release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (reset_done_tx, reset_done_rx) = oneshot::channel();
+        let reset_completed_thread = Arc::clone(&reset_completed);
+        std::thread::spawn(move || {
+            reset_adapter.reset_sessions();
+            reset_completed_thread.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = reset_done_tx.send(());
+        });
+        let reset_completed_probe = Arc::clone(&reset_completed);
+        let reset_before_release_probe = Arc::clone(&reset_before_release);
+        let release_sent_probe = Arc::clone(&release_sent);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            reset_before_release_probe.store(
+                reset_completed_probe.load(std::sync::atomic::Ordering::SeqCst),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            release_sent_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = release_tx.send(());
+        });
+        while !release_sent.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !reset_before_release.load(std::sync::atomic::Ordering::SeqCst),
+            "reset completed inside the candidate-removal/retirement window"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), reset_done_rx)
+            .await
+            .expect("reset must finish after the atomic retirement transition")
+            .expect("reset thread joins");
+        assert!(
+            adapter
+                .state
+                .lock()
+                .unwrap()
+                .retired_candidates
+                .iter()
+                .any(|candidate| !candidate.is_stopped()),
+            "reset must observe the retired writer barrier"
+        );
+
+        let second_adapter = Arc::clone(&adapter);
+        let second = tokio::spawn(async move { second_adapter.dial_tcp(&meta).await });
+        for _ in 0..12 {
+            assert_eq!(
+                successor_writes.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "successor emitted before the superseded writer settled"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        quiesce_tx
+            .send(true)
+            .expect("the first conn fixture is still alive");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if successor_writes.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("successor must emit once the retired writer settles");
+
+        first.abort();
+        second.abort();
     }
 
     /// A candidate whose lower write pump may settle only after the round
