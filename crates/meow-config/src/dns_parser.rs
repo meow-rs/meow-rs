@@ -1224,6 +1224,7 @@ async fn build_nameserver_policy(
 ///
 /// An entry with no valid nameservers after skipping → hard error.
 /// Class A per ADR-0002: DNS leakage risk for internal/corporate domains.
+#[allow(clippy::too_many_arguments)]
 async fn build_nameserver_policy_with_system(
     map: &crate::raw::RawNameserverPolicy,
     geosite: Option<&Arc<meow_rules::geosite::GeositeDB>>,

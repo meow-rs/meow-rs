@@ -236,7 +236,7 @@ impl SystemDns {
                         return outcome
                             .result
                             .as_ref()
-                            .map(|snap| snap.endpoints.clone())
+                            .map(|snap| Arc::clone(&snap.endpoints))
                             .map_err(Clone::clone);
                     }
                 }
@@ -255,7 +255,7 @@ impl SystemDns {
                     let now = self.clock.now();
                     let current_version = scoped_state_snapshot(&self.scope).version;
                     if outcome_usable(&outcome, now, current_version) {
-                        return outcome.result.clone().map(|snap| snap.endpoints);
+                        return outcome.result.map(|snap| snap.endpoints);
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_))
