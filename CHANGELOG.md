@@ -84,6 +84,9 @@ the canonical, in-repo source a release is cut from.
   cleanup still close the transport; `close().await` returns only
   after the session is idle again. (#1015)
 
+- Internal HTTP downloads share their connect deadline with the outbound
+  dial, so an unresponsive address leaves time to try later candidates.
+
 - `proxy-providers.*.filter` / `exclude-filter` and the group-level fields
   of the same name now compile with `fancy-regex`, which supports the
   look-around assertions mihomo accepts. A config using the common airport

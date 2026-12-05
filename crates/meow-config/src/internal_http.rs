@@ -17,6 +17,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use meow_common::adapter::Proxy;
+use meow_common::dial::with_dial_deadline;
 use meow_common::metadata::Metadata;
 use meow_common::{connect_tcp_host, ConnType, Network};
 use meow_transport::tls::{TlsConfig, TlsLayer};
@@ -26,6 +27,7 @@ use std::ffi::OsStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use url::Url;
 
@@ -390,15 +392,18 @@ async fn fetch_one(
                 internal: true,
                 ..Metadata::default()
             };
-            let conn = tokio::time::timeout(CONNECT_TIMEOUT, proxy.dial_tcp(&metadata))
-                .await
-                .map_err(|_| {
-                    ProxyDialFailed(anyhow!(
-                        "dial via proxy '{}' timed out after {CONNECT_TIMEOUT:?}",
-                        proxy.name()
-                    ))
-                })?
-                .map_err(|e| ProxyDialFailed(anyhow!("dial via proxy '{}': {e}", proxy.name())))?;
+            let conn =
+                with_dial_deadline(Instant::now() + CONNECT_TIMEOUT, proxy.dial_tcp(&metadata))
+                    .await
+                    .map_err(|_| {
+                        ProxyDialFailed(anyhow!(
+                            "dial via proxy '{}' timed out after {CONNECT_TIMEOUT:?}",
+                            proxy.name()
+                        ))
+                    })?
+                    .map_err(|e| {
+                        ProxyDialFailed(anyhow!("dial via proxy '{}': {e}", proxy.name()))
+                    })?;
             Box::new(conn)
         }
         None => {
@@ -406,12 +411,13 @@ async fn fetch_one(
             // `HostResolver` / `SocketProtector` hooks (VPN apps), then falls
             // back to the system resolver.
             let host_str = host.trim_start_matches('[').trim_end_matches(']');
-            let conn = tokio::time::timeout(CONNECT_TIMEOUT, connect_tcp_host(host_str, port))
-                .await
-                .map_err(|_| {
-                    anyhow!("connect to {host}:{port} timed out after {CONNECT_TIMEOUT:?}")
-                })?
-                .map_err(|e| anyhow!("connect to {host}:{port}: {e}"))?;
+            let conn = with_dial_deadline(
+                Instant::now() + CONNECT_TIMEOUT,
+                connect_tcp_host(host_str, port),
+            )
+            .await
+            .map_err(|_| anyhow!("connect to {host}:{port} timed out after {CONNECT_TIMEOUT:?}"))?
+            .map_err(|e| anyhow!("connect to {host}:{port}: {e}"))?;
             Box::new(conn)
         }
     };
@@ -877,6 +883,19 @@ mod tests {
             err.to_string().contains("timed out"),
             "expected connect timeout, got: {err}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_fetch_reaches_next_address_within_connect_timeout() {
+        let _serial = meow_common::dial::tcp_concurrent_serial().lock().await;
+        let (origin, _) = crate::test_support::serve_body(b"ok").await;
+        let proxy = ScriptedProxy::arc("two-address", Dial::StallFirstCandidate(origin));
+
+        let body = fetch_via_proxy("http://example.invalid/rules.yaml", &proxy)
+            .await
+            .expect("the fetch connect budget should leave time for the second address");
+
+        assert_eq!(body, b"ok");
     }
 
     /// Spawns a bare TCP server on `127.0.0.1` that writes `raw_response`
