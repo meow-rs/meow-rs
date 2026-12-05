@@ -39,6 +39,8 @@ fn json_shape(value: &serde_json::Value) -> &'static str {
 }
 
 /// Accept the integer and quoted decimal spellings used by Clash subscriptions.
+/// Quoted forms must be canonical decimal: a leading zero is ambiguous with
+/// mihomo's base-zero integer parsing, so reject it rather than guessing.
 fn parse_endpoint_port(
     value: &serde_json::Value,
     context: &str,
@@ -48,6 +50,11 @@ fn parse_endpoint_port(
         serde_json::Value::String(text)
             if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
         {
+            if text.len() > 1 && text.as_bytes()[0] == b'0' {
+                return Err(format!(
+                    "{context}: port has a leading zero; write the decimal port without leading zeros"
+                ));
+            }
             text.parse::<u64>()
                 .map_err(|_| format!("{context}: port exceeds 65535"))?
         }
@@ -6631,24 +6638,35 @@ mod tests {
     #[cfg(feature = "trojan")]
     #[test]
     fn trojan_accepts_quoted_port_in_static_and_provider_nodes() {
-        for port in ["443", "'443'", r#""443""#, "'65535'"] {
+        for (port, want_addr) in [
+            ("443", "127.0.0.1:443"),
+            ("'443'", "127.0.0.1:443"),
+            (r#""443""#, "127.0.0.1:443"),
+            ("'65535'", "127.0.0.1:65535"),
+        ] {
             let cfg = proxy_config(&format!(
                 "name: sample\ntype: trojan\nserver: 127.0.0.1\npassword: fixture\nport: {port}\n"
             ));
             let dialer: Arc<dyn meow_proxy::dialer::TcpDialer> =
                 Arc::new(meow_proxy::dialer::DirectDialer);
-            assert!(parse_proxy(&cfg).is_ok(), "static port {port}");
-            assert!(
-                super::parse_proxy_provider_node(&cfg, true, false, &dialer).is_ok(),
-                "provider port {port}"
-            );
+            let proxy = parse_proxy(&cfg)
+                .unwrap_or_else(|err| panic!("static port {port} must parse: {err}"));
+            assert_eq!(proxy.addr(), want_addr, "static port {port}");
+            let provider = super::parse_proxy_provider_node(&cfg, true, false, &dialer)
+                .unwrap_or_else(|err| panic!("provider port {port} must parse: {err}"));
+            assert_eq!(provider.addr(), want_addr, "provider port {port}");
         }
     }
 
     #[test]
     fn endpoint_port_rejects_invalid_strings_and_types() {
+        const LEADING_ZERO: &str =
+            "port has a leading zero; write the decimal port without leading zeros";
         for (port, message) in [
             ("'0'", "non-zero"),
+            ("'0443'", LEADING_ZERO),
+            ("'007'", LEADING_ZERO),
+            ("'00'", LEADING_ZERO),
             ("'65536'", "exceeds 65535"),
             ("'18446744073709551616'", "exceeds 65535"),
             ("'-1'", "decimal string"),
