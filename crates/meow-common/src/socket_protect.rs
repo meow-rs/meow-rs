@@ -1614,12 +1614,13 @@ where
         }
         if pending.is_empty() || (pending.len() < 2 && now >= next) {
             if let Some(addr) = ordered.pop_front() {
-                // Only one lane rotates: the other is held by the earliest
-                // live candidate. Divide time across the candidates still
-                // needing that lane, this one included.
-                let window = (deadline - now)
-                    .div_f64((ordered.len() + 1) as f64)
-                    .min(ATTEMPT_TIMEOUT);
+                // Preserve the scheduler's long-standing wave divisor rather
+                // than charging this attempt for every queued candidate.
+                // `ordered` has already yielded it, so count it again; fast
+                // failures return unused budget because the next slice is
+                // recomputed from the then-remaining deadline.
+                let waves = (pending.len() + ordered.len() + 1).div_ceil(2).max(1);
+                let window = (deadline - now).div_f64(waves as f64).min(ATTEMPT_TIMEOUT);
                 let attempt = dial(addr);
                 let index = launched;
                 launched += 1;
@@ -3746,6 +3747,44 @@ mod same_family_progress {
             elapsed > *launched_at + rotating_window,
             "the winner must outlive its rotating window: launched_at={launched_at:?}, elapsed={elapsed:?}, window={rotating_window:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn six_candidate_backup_keeps_mainline_wave_share() {
+        let _serial = crate::dial::tcp_concurrent_serial().lock().await;
+        let addresses = (1..=6)
+            .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
+            .collect();
+        let started = std::sync::Mutex::new(Vec::<u16>::new());
+        let start = tokio::time::Instant::now();
+        let result = crate::dial::with_dial_deadline(
+            start + Duration::from_secs(5),
+            connect_tcp_candidates(addresses, |addr| {
+                let started = &started;
+                async move {
+                    started.lock().unwrap().push(addr.port());
+                    match addr.port() {
+                        1 => std::future::pending::<io::Result<SocketAddr>>().await,
+                        2 => {
+                            tokio::time::sleep(Duration::from_millis(1100)).await;
+                            Ok(addr)
+                        }
+                        _ => Err(io::ErrorKind::ConnectionRefused.into()),
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let winner = result
+            .expect("the reachable backup finishes before the caller deadline")
+            .expect("queued failures must not shrink the backup's wave share");
+        assert_eq!(winner.port(), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(1350));
+        // The lane cap means none of the fast failures needs to launch before
+        // the reachable backup wins; their presence in the queue must not
+        // consume budget share before they ever run.
+        assert_eq!(started.lock().unwrap().as_slice(), &[1, 2]);
     }
 
     #[tokio::test(start_paused = true)]
