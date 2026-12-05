@@ -459,13 +459,20 @@ pub(super) async fn run_udp(
         }
 
         let (tx, rx) = mpsc::channel(FLOW_QUEUE);
+        // Capture the flush watch BEFORE the datagram enters the queue:
+        // the capture is the admission's linearization point. A reset
+        // completing on another worker between the enqueue and the
+        // capture would subscribe past it, and neither flush check in
+        // `relay_flow` would see it — admitted pre-reset traffic would
+        // dial anyway.
+        let flush = tunnel.inner().udp_flush_watch();
         tx.try_send(data).expect("fresh flow queue has capacity");
         let last_activity = Arc::new(AtomicU64::new(activity_ms()));
         let identity = Arc::clone(&last_activity);
         let task = tasks.spawn(flow_task(
             tunnel.clone(),
             FlowSpec {
-                flush: tunnel.inner().udp_flush_watch(),
+                flush,
                 rx,
                 reply_tx: reply_tx.clone(),
                 key,
