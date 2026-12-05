@@ -1279,12 +1279,17 @@ impl DnsClient {
         name: &Name,
         record_type: RecordType,
     ) -> Result<Message, ClientError> {
-        tokio::time::timeout(
-            self.timeout,
-            self.query_parsed(Query::query(name.clone(), record_type)),
-        )
-        .await
-        .map_err(|_| ClientError::Timeout(self.timeout))?
+        let query = Query::query(name.clone(), record_type);
+        if matches!(self.transport, Transport::System { .. }) {
+            // System races a snapshot and may hold an already accepted
+            // negative answer while slower peers finish. The transport enforces
+            // the same overall budget internally so that deadline expiry can
+            // return the accepted answer instead of cancelling it.
+            return self.query_parsed(query).await;
+        }
+        tokio::time::timeout(self.timeout, self.query_parsed(query))
+            .await
+            .map_err(|_| ClientError::Timeout(self.timeout))?
     }
 
     async fn query_inner(
@@ -1330,12 +1335,7 @@ impl DnsClient {
         name: &str,
         ipv6_enabled: bool,
     ) -> Result<IpLookupResult, ClientError> {
-        tokio::time::timeout(
-            self.timeout,
-            self.lookup_ip_with_ipv6_inner(name, ipv6_enabled),
-        )
-        .await
-        .map_err(|_| ClientError::Timeout(self.timeout))?
+        self.lookup_ip_with_ipv6_inner(name, ipv6_enabled).await
     }
 
     pub(crate) async fn lookup_family(
@@ -1452,10 +1452,14 @@ impl DnsClient {
         // written to the shared cache.
         if !ipv6_enabled {
             // IPv4-only path: a single A query, no AAAA.
-            let answer = match self.query_inner(name, RecordType::A).await {
-                Ok(message) => classify_family_message(&message),
-                Err(error) => return Err(error),
-            };
+            let answer =
+                match tokio::time::timeout(self.timeout, self.query_inner(name, RecordType::A))
+                    .await
+                {
+                    Ok(Ok(message)) => classify_family_message(&message),
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => return Err(ClientError::Timeout(self.timeout)),
+                };
             let (ips, ttl) = match &answer {
                 FamilyAnswer::Answer { ips, ttl } => (ips.clone(), *ttl),
                 FamilyAnswer::NoData(ttl) | FamilyAnswer::NxDomain(ttl) => (Vec::new(), *ttl),
@@ -1472,10 +1476,14 @@ impl DnsClient {
         }
 
         // Dual-stack path: race A and AAAA concurrently.
-        let (v4_result, v6_result) = tokio::join!(
-            self.query_inner(name, RecordType::A),
-            self.query_inner(name, RecordType::AAAA)
-        );
+        let timeout = self.timeout;
+        let query_family = |record_type| async move {
+            tokio::time::timeout(timeout, self.query_inner(name, record_type))
+                .await
+                .unwrap_or(Err(ClientError::Timeout(timeout)))
+        };
+        let (v4_result, v6_result) =
+            tokio::join!(query_family(RecordType::A), query_family(RecordType::AAAA));
         merge_family_results(v4_result, v6_result)
     }
 
@@ -2180,7 +2188,9 @@ impl DnsClient {
         match &self.transport {
             Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
             Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
-            Transport::System { source } => system_exchange(source, wire, expected).await,
+            Transport::System { source } => {
+                system_exchange(source, wire, expected, self.timeout).await
+            }
             Transport::RCode { .. } => Err(ClientError::Protocol(
                 "rcode transport should not perform network exchange",
             )),
@@ -2286,21 +2296,26 @@ async fn system_exchange(
     source: &Arc<SystemDns>,
     wire: &[u8],
     expected: &ExpectedResponse,
+    timeout: Duration,
 ) -> Result<Message, ClientError> {
-    let endpoints = source.endpoints().await.map_err(|err| {
-        let (reason, detail) = match err {
-            SystemDnsError::Empty(reason) | SystemDnsError::Read(reason) => {
-                (reason.to_string(), reason.to_string())
-            }
-            SystemDnsError::Stale => (
-                "system network state changed during discovery".to_string(),
-                "system network state changed during discovery".to_string(),
-            ),
-        };
-        log_system_unavailable(&detail);
-        ClientError::SystemUnavailable(reason)
-    })?;
-    race_system_endpoints(&endpoints, wire, expected).await
+    let deadline = tokio::time::Instant::now() + timeout;
+    let endpoints = tokio::time::timeout_at(deadline, source.endpoints())
+        .await
+        .map_err(|_| ClientError::Timeout(timeout))?
+        .map_err(|err| {
+            let (reason, detail) = match err {
+                SystemDnsError::Empty(reason) | SystemDnsError::Read(reason) => {
+                    (reason.to_string(), reason.to_string())
+                }
+                SystemDnsError::Stale => (
+                    "system network state changed during discovery".to_string(),
+                    "system network state changed during discovery".to_string(),
+                ),
+            };
+            log_system_unavailable(&detail);
+            ClientError::SystemUnavailable(reason)
+        })?;
+    race_system_endpoints(&endpoints, wire, expected, deadline, timeout).await
 }
 
 /// Race one immutable system-endpoint snapshot. Address queries mirror the
@@ -2312,6 +2327,8 @@ async fn race_system_endpoints(
     endpoints: &[SocketAddr],
     wire: &[u8],
     expected: &ExpectedResponse,
+    overall_deadline: tokio::time::Instant,
+    timeout: Duration,
 ) -> Result<Message, ClientError> {
     use futures::{stream::FuturesUnordered, StreamExt};
 
@@ -2337,13 +2354,11 @@ async fn race_system_endpoints(
         if races.is_empty() {
             break;
         }
-        let next = if let Some(deadline) = negative_deadline {
-            tokio::select! {
-                out = races.next() => out,
-                _ = tokio::time::sleep_until(deadline) => None,
-            }
-        } else {
-            races.next().await
+        let wait_deadline =
+            negative_deadline.map_or(overall_deadline, |negative| negative.min(overall_deadline));
+        let next = tokio::select! {
+            out = races.next() => out,
+            _ = tokio::time::sleep_until(wait_deadline) => None,
         };
         let Some(result) = next else {
             break;
@@ -2378,9 +2393,13 @@ async fn race_system_endpoints(
     if let Some(message) = other_valid {
         return Ok(message);
     }
-    Err(first_error.unwrap_or(ClientError::SystemUnavailable(
-        "system endpoint snapshot is empty".into(),
-    )))
+    Err(
+        first_error.unwrap_or(if tokio::time::Instant::now() >= overall_deadline {
+            ClientError::Timeout(timeout)
+        } else {
+            ClientError::SystemUnavailable("system endpoint snapshot is empty".into())
+        }),
+    )
 }
 
 #[derive(Clone)]
@@ -4548,6 +4567,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dual_stack_lookup_keeps_completed_a_answer_when_aaaa_is_silent() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                let Ok(request) = Message::from_bytes(&buf[..len]) else {
+                    continue;
+                };
+                if request.queries[0].query_type != RecordType::A {
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let reply = positive_answer(&request);
+                let _ = socket.send_to(&reply.to_bytes().unwrap(), peer).await;
+            }
+        });
+        let client = DnsClient::udp(addr).with_timeout(Duration::from_millis(100));
+        let (ips, _) = client.lookup_ip("partial.example").await.unwrap();
+        assert_eq!(ips, vec![IpAddr::from([192, 0, 2, 88])]);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn tcp_pool_reuses_connections_without_capping_concurrency() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -5496,6 +5539,39 @@ mod tests {
         assert!(!response.answers.is_empty());
         udp_task.await.unwrap();
         tcp_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepted_system_negative_survives_the_outer_query_deadline() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let mut reply = response_for(&request, request.metadata.id);
+            reply.metadata.response_code = ResponseCode::NXDomain;
+            socket
+                .send_to(&reply.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+        let silent_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent_socket.local_addr().unwrap().port();
+        let server = |port| {
+            crate::system_dns::SystemDnsServer::new("127.0.0.1".parse().unwrap()).with_port(port)
+        };
+        let (source, _backend, _clock) =
+            system_test_source(vec![server(port), server(silent_port)]);
+
+        let response = DnsClient::system(source)
+            .with_timeout(Duration::from_millis(100))
+            .query("negative.example", RecordType::A)
+            .await
+            .unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+        task.await.unwrap();
     }
 
     #[tokio::test]
