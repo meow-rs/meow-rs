@@ -45,7 +45,7 @@ fn parse_endpoint_port(
     value: &serde_json::Value,
     context: &str,
 ) -> std::result::Result<u16, String> {
-    let invalid = || format!("{context}: port must be an integer or a decimal string");
+    let invalid = || format!("{context}: port must be an unsigned integer or a decimal string");
     let raw = match value {
         serde_json::Value::String(text)
             if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
@@ -6670,6 +6670,7 @@ mod tests {
             ("'65536'", "exceeds 65535"),
             ("'18446744073709551616'", "exceeds 65535"),
             ("'-1'", "decimal string"),
+            ("-1", "port must be an unsigned integer or a decimal string"),
             ("'443.5'", "decimal string"),
             ("'443-444'", "decimal string"),
             ("true", "decimal string"),
