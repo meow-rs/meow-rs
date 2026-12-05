@@ -192,7 +192,8 @@ impl SystemDnsGuardRegistration {
         });
     }
 
-    pub fn clear_backup(&self, service: Option<String>) {
+    pub fn clear_backup(&self, service: Option<&str>) {
+        let service = service.map(str::to_string);
         self.mutate_guard(|guard| {
             guard.backups.remove(&service);
         });

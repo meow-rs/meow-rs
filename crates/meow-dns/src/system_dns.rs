@@ -127,12 +127,14 @@ pub(crate) struct SystemDnsScope {
 #[derive(Clone)]
 pub struct SystemDnsContext {
     inner: Arc<SystemDns>,
+    process_registry: bool,
 }
 
 impl SystemDnsContext {
     pub fn production() -> Self {
         Self {
             inner: SystemDns::production(),
+            process_registry: true,
         }
     }
 
@@ -147,7 +149,12 @@ impl SystemDnsContext {
                 Arc::new(RealClock),
                 scope,
             )),
+            process_registry: false,
         }
+    }
+
+    pub(crate) fn registers_process_wide(&self) -> bool {
+        self.process_registry
     }
 
     pub(crate) fn source(&self) -> Arc<SystemDns> {
@@ -226,7 +233,11 @@ impl SystemDns {
                     let now = self.clock.now();
                     let current_version = scoped_state_snapshot(&self.scope).version;
                     if now < outcome.valid_until && outcome.state_version == current_version {
-                        return outcome.result.clone().map(|snap| snap.endpoints);
+                        return outcome
+                            .result
+                            .as_ref()
+                            .map(|snap| snap.endpoints.clone())
+                            .map_err(Clone::clone);
                     }
                 }
                 match &mut *phase {
@@ -881,8 +892,8 @@ mod tests {
             inner,
         });
         let clock = Arc::new(TestClock::new());
-        let backend_trait: Arc<dyn SystemDnsBackend> = backend.clone();
-        let clock_trait: Arc<dyn MonoClock> = clock.clone();
+        let backend_trait: Arc<dyn SystemDnsBackend> = Arc::<ReleaseBackend>::clone(&backend);
+        let clock_trait: Arc<dyn MonoClock> = Arc::<TestClock>::clone(&clock);
         let system = SystemDns::for_test(backend_trait, clock_trait);
 
         let first = tokio::spawn({

@@ -218,10 +218,10 @@ impl Drop for DnsGuard {
                 match macos::restore_one(&entry.name, &entry.servers) {
                     Ok(()) => {
                         if let Some(registration) = &self.system_dns_registration {
-                            registration.clear_backup(Some(entry.name.clone()));
+                            registration.clear_backup(Some(&entry.name));
                             registration.set_covered_service(entry.name.clone(), false);
                             if let Some(service_id) = &entry.service_id {
-                                registration.clear_backup(Some(service_id.clone()));
+                                registration.clear_backup(Some(service_id));
                                 registration.set_covered_service(service_id.clone(), false);
                             }
                         }

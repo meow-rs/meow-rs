@@ -5454,8 +5454,9 @@ mod tests {
         let clock = Arc::new(MutableClock {
             now: parking_lot::Mutex::new(std::time::Instant::now()),
         });
-        let backend_trait: Arc<dyn crate::system_dns::SystemDnsBackend> = backend.clone();
-        let clock_trait: Arc<dyn crate::system_dns::MonoClock> = clock.clone();
+        let backend_trait: Arc<dyn crate::system_dns::SystemDnsBackend> =
+            Arc::<MutableSystemBackend>::clone(&backend);
+        let clock_trait: Arc<dyn crate::system_dns::MonoClock> = Arc::<MutableClock>::clone(&clock);
         let source = crate::system_dns::SystemDns::for_test(backend_trait, clock_trait);
         let system_client =
             crate::DnsClient::system(source).with_timeout(std::time::Duration::from_millis(700));

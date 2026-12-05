@@ -344,6 +344,13 @@ pub struct Resolver {
     /// `DirectHostResolver`). Carried by this generation so a config swap
     /// replaces main and direct lookups together.
     direct: Option<Arc<Resolver>>,
+    /// Owner lifetimes for process-wide fake-IP exclusions. Programmatic
+    /// resolver construction keeps the historical global behavior; config
+    /// generations built with a scoped System source set this to false
+    /// because their prefixes were already captured in that private scope.
+    fakeip_v4_registration: Option<meow_common::SystemDnsRegistration>,
+    fakeip_v6_registration: Option<meow_common::SystemDnsRegistration>,
+    register_fakeip_process_wide: bool,
 }
 
 impl Resolver {
@@ -907,6 +914,9 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            fakeip_v4_registration: None,
+            fakeip_v6_registration: None,
+            register_fakeip_process_wide: true,
         }
     }
 
@@ -1249,6 +1259,9 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            fakeip_v4_registration: None,
+            fakeip_v6_registration: None,
+            register_fakeip_process_wide: system_dns.registers_process_wide(),
         })
     }
 
@@ -2499,10 +2512,24 @@ impl Resolver {
 
     /// Install a v4 fake-IP pool. Caller wires this after `new_with_bootstrap`.
     pub fn set_fakeip_v4(&mut self, pool: Arc<Pool>) {
+        if self.register_fakeip_process_wide {
+            self.fakeip_v4_registration = Some(meow_common::register_system_dns_exclusions(
+                vec![pool.ipnet()],
+                Default::default(),
+                Vec::new(),
+            ));
+        }
         self.fakeip_v4 = Some(pool);
     }
     /// Install a v6 fake-IP pool.
     pub fn set_fakeip_v6(&mut self, pool: Arc<Pool>) {
+        if self.register_fakeip_process_wide {
+            self.fakeip_v6_registration = Some(meow_common::register_system_dns_exclusions(
+                vec![pool.ipnet()],
+                Default::default(),
+                Vec::new(),
+            ));
+        }
         self.fakeip_v6 = Some(pool);
     }
     /// Install a bypass skipper.
