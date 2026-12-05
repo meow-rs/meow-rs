@@ -325,16 +325,16 @@ fn handle_client_datagram(
     // lowercased `metadata.host` so `EXAMPLE.com` and `example.com` share
     // one session.
     // `claimed` only says the client used a literal — real literals produce
-    // it too. In this listener the probe's post-state is the exact fake-IP
-    // verdict: a SOCKS5 UDP datagram never carries a separate host or sniffed
-    // name beside its literal, so `pre_handle_metadata` clears `dst_ip` only
-    // after validating an in-range fake IP against a live reverse mapping;
-    // real and snooped literals keep theirs. Capture that verdict once here:
-    // a reload that swaps the pools while the session establishes must not
-    // strip restoration from a flow already admitted as fake-IP.
-    let fake_ip = claimed
-        .map(|addr| addr.ip())
-        .filter(|_| metadata.dst_ip.is_none() && !metadata.host.is_empty());
+    // it too. The probe's post-state alone is not the fake-IP verdict:
+    // `reverse_lookup` can rewrite an in-range address through the ordinary
+    // reverse cache as well as through a pool allocation. Only a live pool
+    // allocation keys the session as fake-IP; a cache-hit rescue keys by its
+    // host instead and its replies keep the real sender. Capture that verdict
+    // once here: a reload that swaps the pools while the session establishes
+    // must not strip restoration from a flow already admitted as fake-IP.
+    let fake_ip = claimed.map(|addr| addr.ip()).filter(|ip| {
+        metadata.dst_ip.is_none() && !metadata.host.is_empty() && inner.resolver().is_fake_ip(*ip)
+    });
     let key = match (metadata.dst_ip, fake_ip) {
         (Some(ip), _) => SessionKey::Addr(SocketAddr::new(ip, dst_port)),
         (None, Some(fake)) => SessionKey::FakeIpHost(metadata.host.clone(), dst_port, fake),
@@ -1984,6 +1984,83 @@ mod tests {
         let (from, payload) = exchange_via(&tunnel, &relay, &app, &mut nat, &packet).await;
         assert_eq!(from, dst);
         assert_eq!(payload, b"ping");
+    }
+
+    /// An in-range address recovered only through the ordinary reverse cache
+    /// is a cache-hit rescue, not a fake-IP allocation: the session keys by
+    /// the recovered host and its replies keep the real sender rather than
+    /// being re-stamped with the in-range literal.
+    #[tokio::test]
+    async fn reverse_cache_hit_in_fake_range_is_not_a_fake_ip_session() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok((n, from)) = echo.recv_from(&mut buf).await {
+                let _ = echo.send_to(&buf[..n], from).await;
+            }
+        });
+        let mut hosts: meow_trie::DomainTrie<meow_dns::HostEntry> = meow_trie::DomainTrie::new();
+        hosts.insert(
+            "cached.test",
+            meow_dns::HostEntry::Addresses(vec![echo_addr.ip()]),
+        );
+        let mut resolver = meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            hosts,
+            true,
+            true,
+        );
+        let pool = std::sync::Arc::new(
+            meow_dns::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                std::sync::Arc::new(meow_dns::fakeip::MemoryStore::new(1024)),
+            )
+            .unwrap(),
+        );
+        resolver.set_fakeip_v4(pool);
+        // In range, but never allocated by the pool: the only reverse mapping
+        // is the ordinary DNS reverse cache.
+        let cached_ip: IpAddr = "198.18.7.7".parse().unwrap();
+        resolver.restore_reverse_cache([meow_dns::ReverseSnapshotEntry {
+            ip: cached_ip,
+            domain: "cached.test".into(),
+            remaining: Duration::from_secs(60),
+        }]);
+        let tunnel = meow_tunnel::Tunnel::new(std::sync::Arc::new(resolver));
+        let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+        tunnel.update_proxies(res.proxies, res.dialer_registry);
+        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(
+            "DIRECT",
+        ))]);
+
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut nat: HashMap<SessionKey, Session> = HashMap::new();
+        let dst = SocketAddr::new(cached_ip, echo_addr.port());
+        let mut packet: SmallVec<[u8; 1500]> = SmallVec::new();
+        encode_udp_header(&mut packet, &dst);
+        packet.extend_from_slice(b"cached");
+        let (from, payload) = exchange_via(&tunnel, &relay, &app, &mut nat, &packet).await;
+        assert_eq!(
+            from, echo_addr,
+            "cache-hit replies must not take the in-range literal"
+        );
+        assert_eq!(payload, b"cached");
+
+        let host_key = SessionKey::Host("cached.test".into(), echo_addr.port());
+        assert!(
+            nat.contains_key(&host_key),
+            "cache-hit rescue must key by host, got keys: {:?}",
+            nat.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !nat.keys()
+                .any(|key| matches!(key, SessionKey::FakeIpHost(..))),
+            "cache-hit rescue must not become a fake-IP session"
+        );
     }
 
     /// One association that reaches a host first through its fake IP and
