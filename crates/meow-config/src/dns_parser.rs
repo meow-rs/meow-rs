@@ -77,6 +77,13 @@ pub async fn parse_dns(
     let use_hosts = dns.use_hosts.unwrap_or(true);
     let use_system_hosts = dns.use_system_hosts.unwrap_or(true);
 
+    validate_system_nameserver_positions(
+        raw,
+        dns,
+        dns.nameserver_policy.as_ref(),
+        active_node_policy(raw),
+    )?;
+
     // mihomo `prefer-h3`: applied to every `https://` entry before parsing,
     // so an entry that spells its own `?h3=` keeps the last word.
     let prefer_h3 = dns.prefer_h3.unwrap_or(false);
@@ -115,13 +122,6 @@ pub async fn parse_dns(
     // would just time out. An explicit `?h3=` entry still works and
     // is still capability-gated below.
     let effective_proxy_policy = active_node_policy(raw).cloned();
-
-    validate_system_nameserver_positions(
-        raw,
-        dns,
-        effective_policy.as_ref(),
-        effective_proxy_policy.as_ref(),
-    )?;
 
     // A `prefer-h3` / `?h3=` entry needs a build that can speak QUIC. Reject
     // the config here — client construction would otherwise panic, which is a
@@ -983,12 +983,14 @@ fn prefer_h3_policy_map(
 /// Parse nameserver strings into `NameServerEntry`s — every entry must
 /// parse or load fails. No silent warn-and-drop.
 fn raw_system_spelling(value: &str) -> bool {
-    let value = value.trim();
-    value == "system"
-        || value.starts_with("system#")
-        || value.starts_with("system?")
-        || value.starts_with("system://")
-        || value.starts_with("dhcp://")
+    meow_dns::upstream::is_system_spelling(value)
+}
+
+fn system_supported_platform() -> bool {
+    cfg!(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))
 }
 
 fn validate_one_system_spelling(field: &str, value: &str) -> Result<(), anyhow::Error> {
@@ -997,7 +999,7 @@ fn validate_one_system_spelling(field: &str, value: &str) -> Result<(), anyhow::
     }
     match NameServerEntry::parse(value) {
         Ok(entry) if matches!(entry.url, NameServerUrl::System) => {
-            if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            if !system_supported_platform() {
                 anyhow::bail!(
                     "{field}: nameserver '{value}' uses the system upstream, which is not supported on this platform"
                 );
@@ -1623,10 +1625,9 @@ async fn build_policy_resolvers(
                 resolvers.push(resolver);
             }
             Err(e) => {
-                if strict {
+                if strict || raw_system_spelling(url_str) {
                     return Err(anyhow::anyhow!(
-                        "nameserver-policy entry '{key}': invalid URL '{url_str}' \
-                         (strict mode): {e}"
+                        "nameserver-policy entry '{key}': invalid URL '{url_str}': {e}"
                     ));
                 }
                 warn!(
@@ -2231,6 +2232,10 @@ mod tests {
         .await
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
     #[tokio::test]
     async fn system_is_valid_in_every_nameserver_position() {
         let cfg = parse_test_dns(
@@ -2255,6 +2260,10 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
     #[tokio::test]
     async fn malformed_dhcp_policy_entry_is_rejected_even_when_lenient() {
         let Err(err) = parse_test_dns(
@@ -2277,6 +2286,80 @@ mod tests {
         assert!(text.contains("按接口进行 DHCP 发现暂不支持"), "{text}");
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    #[tokio::test]
+    async fn system_fragment_after_whitespace_is_rejected() {
+        let Err(err) =
+            parse_test_dns("dns:\n  enable: true\n  nameserver: ['system #DIRECT']\n").await
+        else {
+            panic!("system with whitespace before a fragment must be rejected")
+        };
+        let text = err.to_string();
+        assert!(text.contains("dns.nameserver"), "{text}");
+        assert!(text.contains("system #DIRECT"), "{text}");
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    #[tokio::test]
+    async fn system_path_in_mixed_policy_is_rejected() {
+        let Err(err) = parse_test_dns(
+            "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n  nameserver-policy:\n    example.com:\n      - 1.1.1.1\n      - system/path\n",
+        )
+        .await
+        else {
+            panic!("system/path must not be leniently skipped")
+        };
+        let text = err.to_string();
+        assert!(text.contains("dns.nameserver-policy"), "{text}");
+        assert!(text.contains("system/path"), "{text}");
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    #[tokio::test]
+    async fn direct_nameserver_system_error_names_the_field() {
+        let Err(err) = parse_test_dns(
+            "dns:\n  enable: true\n  nameserver: [1.1.1.1]\n  direct-nameserver: [dhcp://en0]\n",
+        )
+        .await
+        else {
+            panic!("dhcp://en0 must be rejected")
+        };
+        let text = err.to_string();
+        assert!(text.contains("dns.direct-nameserver"), "{text}");
+        assert!(text.contains("dhcp://en0"), "{text}");
+        assert!(text.contains("按接口进行 DHCP 发现暂不支持"), "{text}");
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    #[tokio::test]
+    async fn dhcp_system0_is_an_interface_request_not_malformed_system() {
+        let Err(err) =
+            parse_test_dns("dns:\n  enable: true\n  nameserver: [dhcp://system0]\n").await
+        else {
+            panic!("dhcp://system0 must be rejected")
+        };
+        assert!(
+            err.to_string().contains("按接口进行 DHCP 发现暂不支持"),
+            "{err}"
+        );
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
     #[tokio::test]
     async fn respect_rules_does_not_tag_system_but_tags_plain_entries() {
         let cfg = parse_test_dns(

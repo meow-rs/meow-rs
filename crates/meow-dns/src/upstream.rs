@@ -657,13 +657,34 @@ fn is_param_name(key: &str) -> bool {
 
 /// Whether this input belongs to the strict `system`/`dhcp` grammar.
 /// `system:53` deliberately stays outside it: that spelling is an ordinary
-/// UDP hostname+port entry for compatibility.
-fn is_system_spelling(s: &str) -> bool {
-    s == "system"
-        || s.starts_with("system#")
-        || s.starts_with("system?")
-        || s.starts_with("system://")
-        || s.starts_with("dhcp://")
+/// UDP hostname+port entry for compatibility. Whitespace, `/`, `?` and `#`
+/// after the reserved alias are part of the strict grammar so malformed
+/// forms cannot escape through the generic URL/proxy-fragment path.
+pub fn is_system_spelling(s: &str) -> bool {
+    let s = s.trim();
+    if s == "system" || s.starts_with("dhcp://") {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix("system") else {
+        return false;
+    };
+    rest.starts_with("://")
+        || rest.starts_with('#')
+        || rest.starts_with('?')
+        || rest.starts_with('/')
+        || rest.chars().next().is_some_and(char::is_whitespace)
+}
+
+fn system_alias_with_suffix(target: &str) -> bool {
+    let Some(rest) = target.strip_prefix("system") else {
+        return false;
+    };
+    !rest.is_empty()
+        && (rest.starts_with('#')
+            || rest.starts_with('?')
+            || rest.starts_with('/')
+            || rest.starts_with(':')
+            || rest.chars().next().is_some_and(char::is_whitespace))
 }
 
 fn parse_system(s: &str) -> Result<NameServerUrl, NameServerParseError> {
@@ -677,7 +698,7 @@ fn parse_system(s: &str) -> Result<NameServerUrl, NameServerParseError> {
             ));
         }
         if target != "system" {
-            if target.starts_with("system") {
+            if system_alias_with_suffix(target) {
                 return Err(NameServerParseError::InvalidSystem(
                     "system accepts no authority, port, path, query parameters or fragment".into(),
                 ));
