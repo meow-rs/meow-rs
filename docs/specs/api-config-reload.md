@@ -110,7 +110,11 @@ no line breaks).
   a malformed YAML body returns 400 even with `?force=true`. Structural
   invariants that cannot be degraded — duplicate proxy-group names, group
   declaration/membership cycles — fail under force too; the raw config is persisted
-  while the previous routing is retained. Default: `false`.
+  while the previous routing is retained. Since issue #1062, force also never
+  bypasses the rule-admission policy the candidate itself declares: malformed
+  `rules:`/`sub-rules:` items and malformed local `file:`/`inline:` rule-provider
+  payloads reject instead of being laundered through the lenient retry or
+  verbatim fallback. Default: `false`.
 
   Persistence is in-memory only when the daemon was started via
   `--config-string` — there is no backing file to write (issue #717).
@@ -363,7 +367,10 @@ line breaks. This matches what dashboard tools encode (MetaCubeXD, Yacd).
    Structural invariants that cannot be degraded to a warning (duplicate
    proxy-group names, group declaration/membership cycles) fail the
    lenient retry too: the endpoint returns 204, persists the raw config,
-   and keeps the previous routing.
+   and keeps the previous routing. Rule-admission defects are not
+   force-degradable after issue #1062: the candidate must satisfy the
+   strictness policy it will persist (ordinary leniency requires explicit
+   `strict: false`) or the PUT returns 400 without mutating live routing.
 
 3. **`GET /configs` field scope**: return only non-null fields. Use
    `#[serde(skip_serializing_if = "Option::is_none")]` on all `Option<_>` fields

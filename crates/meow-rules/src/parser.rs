@@ -89,6 +89,37 @@ impl ParserContext {
 pub const MAX_LOGIC_DEPTH: usize = 64;
 pub const MAX_RULE_LINE_LEN: usize = 64 * 1024;
 
+/// Bounded excerpt of operator input for a reason string. Rule text
+/// reaches these errors from remote surfaces — subscriptions, provider
+/// payloads, API candidates — and the admission diagnostics wrapping
+/// them truncate their own item preview, so an unbounded echo here
+/// would defeat that bound and land whole kilobytes in API responses
+/// (issue #1062 review). Char-boundary safe; truncation is marked.
+fn truncate_excerpt(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+pub(crate) fn input_excerpt(text: &str) -> String {
+    truncate_excerpt(text, 120)
+}
+
+/// Bounded echo for an underlying reason string that itself embeds
+/// operator input — a regex compile error replays the pattern inside its
+/// caret diagram, so formatting it verbatim would re-introduce the
+/// unbounded echo [`input_excerpt`] exists to prevent (issue #1062
+/// review). The budget is larger than the item excerpt so the error kind
+/// survives.
+pub(crate) fn bounded_reason(text: &str) -> String {
+    truncate_excerpt(text, 240)
+}
+
 /// Named rule-providers a `RULE-SET,<name>` sub-rule can reference.
 pub type RuleSets = HashMap<String, Arc<dyn RuleSet>>;
 
@@ -143,9 +174,6 @@ fn parse_rule_depth(
     }
 
     let parts: Vec<&str> = line.splitn(4, ',').collect();
-    if parts.len() < 2 {
-        return Err(format!("invalid rule: {line}"));
-    }
 
     // mihomo's API spelling (`GET /rules` reports `DomainSuffix`) maps to
     // the config grammar, so dashboard and bundled-UI round-trips parse.
@@ -166,12 +194,32 @@ fn parse_rule_depth(
 
     // MATCH only needs adapter
     if rule_type == "MATCH" {
+        if parts.len() < 2 {
+            return Err(format!(
+                "MATCH expects 2 comma-separated fields (MATCH,<target>), got {}: {}",
+                parts.len(),
+                input_excerpt(line)
+            ));
+        }
         let adapter = parts.get(1).unwrap_or(&"DIRECT").trim();
         return Ok(Box::new(FinalRule::new(adapter)));
     }
 
+    if parts.len() < 2 {
+        return Err(format!(
+            "invalid rule: expected at least 2 comma-separated fields \
+             (TYPE,payload,target), got {}: {}",
+            parts.len(),
+            input_excerpt(line)
+        ));
+    }
+
     if parts.len() < 3 {
-        return Err(format!("rule needs at least 3 parts: {line}"));
+        return Err(format!(
+            "rule needs at least 3 parts (TYPE,payload,target), got {}: {}",
+            parts.len(),
+            input_excerpt(line)
+        ));
     }
 
     let payload = parts[1].trim();
@@ -180,9 +228,12 @@ fn parse_rule_depth(
 
     match rule_type {
         "RULE-SET" => {
-            let set = rule_sets
-                .get(payload)
-                .ok_or_else(|| format!("unknown rule-provider '{payload}'"))?;
+            let set = rule_sets.get(payload).ok_or_else(|| {
+                // The name is operator input of arbitrary length echoed
+                // into an operator/API diagnostic — excerpt it like every
+                // other input echo here (issue #1062 review).
+                format!("unknown rule-provider '{}'", input_excerpt(payload))
+            })?;
             Ok(Box::new(RuleSetRule::new(
                 payload,
                 Arc::clone(set),
@@ -201,15 +252,18 @@ fn parse_rule_depth(
             // The shared `splitn(4)` above would cut the expression at its
             // first comma, so re-split `line` on the last comma instead.
             let Some((_, rest)) = line.split_once(',') else {
-                return Err(format!("rule needs at least 3 parts: {line}"));
+                return Err(format!(
+                    "rule needs at least 3 parts: {}",
+                    input_excerpt(line)
+                ));
             };
             let (pattern, adapter) = rest
                 .rsplit_once(',')
                 .map(|(p, a)| (p.trim(), a.trim()))
-                .ok_or_else(|| format!("rule needs at least 3 parts: {line}"))?;
+                .ok_or_else(|| format!("rule needs at least 3 parts: {}", input_excerpt(line)))?;
             DomainRegexRule::new(pattern, adapter)
                 .map(|r| Box::new(r) as Box<dyn Rule>)
-                .map_err(|e| format!("invalid regex: {e}"))
+                .map_err(|e| format!("invalid regex: {}", bounded_reason(&e.to_string())))
         }
         "IP-CIDR" | "IP-CIDR6" => {
             // Trailing `,src` (upstream `ParseParams`) makes the rule
@@ -238,12 +292,15 @@ fn parse_rule_depth(
                 meow_common::RuleType::ProcessPathRegex
             };
             let Some((_, rest)) = line.split_once(',') else {
-                return Err(format!("rule needs at least 3 parts: {line}"));
+                return Err(format!(
+                    "rule needs at least 3 parts: {}",
+                    input_excerpt(line)
+                ));
             };
             let (pattern, adapter) = rest
                 .rsplit_once(',')
                 .map(|(p, a)| (p.trim(), a.trim()))
-                .ok_or_else(|| format!("rule needs at least 3 parts: {line}"))?;
+                .ok_or_else(|| format!("rule needs at least 3 parts: {}", input_excerpt(line)))?;
             if adapter.is_empty() {
                 return Err(format!("{rule_type}: empty adapter"));
             }
@@ -312,7 +369,10 @@ fn parse_rule_depth(
             // trailing params (`no-resolve` included) in `extra`, ignored
             // exactly like upstream's `ParseParams` leftovers (issue #974).
             if adapter.is_empty() {
-                return Err(format!("REMATCH-NAME: missing target in '{line}'"));
+                return Err(format!(
+                    "REMATCH-NAME: missing target in '{}'",
+                    input_excerpt(line)
+                ));
             }
             RematchNameRule::new(payload, adapter).map(|r| Box::new(r) as Box<dyn Rule>)
         }
@@ -369,10 +429,13 @@ fn parse_rule_depth(
 }
 
 fn parse_asn_payload(payload: &str) -> Result<u32, String> {
-    payload
-        .trim()
-        .parse()
-        .map_err(|e| format!("invalid IP-ASN value '{}': {}", payload.trim(), e))
+    payload.trim().parse().map_err(|e| {
+        format!(
+            "invalid IP-ASN value '{}': {}",
+            input_excerpt(payload.trim()),
+            e
+        )
+    })
 }
 
 /// Parsed trailing flags of a rule (`no-resolve`, `src`). Named fields so
@@ -424,51 +487,312 @@ fn split_once_trimmed(s: &str, sep: char) -> Option<(&str, &str)> {
 /// after a comma (`IP-CIDR,REMATCH-NAME,…`, `DOMAIN-KEYWORD,REMATCH-NAME`)
 /// is data, not a declaration, and so is a `(` that opens inside a token
 /// (`^(REMATCH-NAME)x` in a regex).
+///
+/// The scan mirrors the parser's own structure decisions rather than
+/// guessing token boundaries: comma-protected regex payloads are opaque
+/// regions — everything between the type head and the end of the rule
+/// region is expression text, so even a `(REMATCH-NAME)` sitting exactly
+/// where the naive scan reads a predicate boundary (`(x,(REMATCH-NAME),(`)
+/// stays data (issue #1062 review). Malformed input fails open toward
+/// detection: an unbalanced logic payload is rescanned group by group so
+/// a structural rematch defect inside still escalates instead of
+/// warn-skipping.
 pub fn line_mentions_rematch_name(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    // `(` opens a predicate whose first token is again a type field —
-    // but only at a token boundary (line start, after `,`, after another
-    // `(`). Mid-token it is payload text: regex groups like
-    // `^(REMATCH-NAME)x` must not flag the line (issue #974 review).
-    let mut type_position = true;
-    let mut prev: Option<u8> = None;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => {
-                if matches!(prev, None | Some(b',') | Some(b'(')) {
-                    type_position = true;
-                }
-                prev = Some(b'(');
+    TypePositionScanner::default().scan_rule_type_positions(line.trim(), 0)
+}
+
+#[cfg(test)]
+fn rematch_scan_visits_for_test(line: &str) -> (bool, usize) {
+    let mut scanner = TypePositionScanner::default();
+    let mentions = scanner.scan_rule_type_positions(line.trim(), 0);
+    (mentions, scanner.visits)
+}
+
+/// The rematch type token in any accepted spelling — config uppercase,
+/// upstream's case-folded parse, or the mihomo API name.
+fn rematch_type_token(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("REMATCH-NAME")
+        || matches!(
+            meow_common::RuleType::from_mihomo_name(tok),
+            Some(meow_common::RuleType::RematchName)
+        )
+}
+
+/// The canonical type name the parser's structural decisions key on —
+/// mihomo API spellings translate, anything else upper-cases (the same
+/// permissiveness `group_is_regex_payload` applies to type heads).
+fn canonical_type_token(tok: &str) -> String {
+    meow_common::RuleType::from_mihomo_name(tok)
+        .map_or_else(|| tok.to_ascii_uppercase(), |t| t.as_str().to_string())
+}
+
+/// The scanner's mutually recursive interpretations of one text region.
+/// They are separate memo keys because rule grammar and condition grammar
+/// can classify the same bytes differently; memoizing each exact
+/// `(mode, region, depth)` still collapses the exponential re-traversal
+/// because malformed input may otherwise reach the same region through
+/// both interpretations once per wrapper (issue #1062 BREAKER review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ScanMode {
+    Rule,
+    LogicPayload,
+    SubRuleHead,
+    CondExpr,
+    GroupRegions,
+    FragileGroups,
+}
+
+/// Per-line memo table for the type-position scanner. Keys use the slice's
+/// address and length rather than copying the region: every scanned slice
+/// is a subslice of the immutable input line and the scanner never outlives
+/// that line. The depth is part of the key because the parser budget makes
+/// results depth-dependent; depths beyond the cap are saturated because
+/// they all share the same false verdict.
+#[derive(Default)]
+struct TypePositionScanner {
+    memo: HashMap<(ScanMode, usize, usize, usize), bool>,
+    #[cfg(test)]
+    visits: usize,
+}
+
+impl TypePositionScanner {
+    fn key(mode: ScanMode, text: &str, depth: usize) -> (ScanMode, usize, usize, usize) {
+        (
+            mode,
+            text.as_ptr() as usize,
+            text.len(),
+            depth.min(MAX_LOGIC_DEPTH + 1),
+        )
+    }
+
+    fn memoized(
+        &mut self,
+        mode: ScanMode,
+        text: &str,
+        depth: usize,
+        scan: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        let key = Self::key(mode, text, depth);
+        if let Some(&hit) = self.memo.get(&key) {
+            return hit;
+        }
+        #[cfg(test)]
+        {
+            self.visits += 1;
+        }
+        let hit = scan(self);
+        self.memo.insert(key, hit);
+        hit
+    }
+}
+
+/// Scan a rule-line region whose head is a type token: the top-level
+/// line, a logic-group leg, or a condition leaf. Only the head position
+/// and the structural recursion it opens can carry further type
+/// positions — every fixed-field payload is opaque, and a comma-protected
+/// regex payload is opaque all the way to the region end.
+impl TypePositionScanner {
+    fn scan_rule_type_positions(&mut self, text: &str, depth: usize) -> bool {
+        self.memoized(ScanMode::Rule, text, depth, |this| {
+            if depth > MAX_LOGIC_DEPTH {
+                return false;
             }
-            b',' | b')' => {
-                type_position = false;
-                prev = Some(bytes[i]);
+            let text = text.trim();
+            if text.is_empty() {
+                return false;
             }
-            b' ' | b'\t' => {}
-            _ => {
-                let start = i;
-                while i < bytes.len() && !matches!(bytes[i], b',' | b'(' | b')') {
-                    i += 1;
+            let (head, rest) = match text.split_once(',') {
+                Some((head, rest)) => (head.trim(), rest),
+                None => (text, ""),
+            };
+            if rematch_type_token(head) {
+                return true;
+            }
+            match canonical_type_token(head).as_str() {
+                // The depth budget spends exactly what the parser's does: one
+                // level per nested rule — the increment lands where a leg or
+                // condition atom is scanned, not here. Entering the payload
+                // region is the same node the parser already charged for, so
+                // spending again here double-counted every logic wrapper and let
+                // a 33-deep wrapped rematch leg escape the fatal gate while the
+                // parser's own 64-cap still accepted the line (issue #1062
+                // review).
+                "AND" | "OR" | "NOT" => this.scan_logic_payload_positions(rest, depth),
+                "SUB-RULE" => this.scan_sub_rule_head_positions(rest, depth),
+                // Everything else — including the comma-protected expression
+                // payloads (DOMAIN-REGEX/PROCESS-*-REGEX), inside which no
+                // structure exists — opens no type position at this level.
+                _ => false,
+            }
+        })
+    }
+
+    /// Scan the payload region after an `AND`/`OR`/`NOT` head. Well-formed
+    /// input splits into legs the way the parser does; unbalanced or
+    /// mis-shaped input falls back to the fragile group scan so a malformed
+    /// rematch predicate inside still reports.
+    fn scan_logic_payload_positions(&mut self, rest: &str, depth: usize) -> bool {
+        self.memoized(ScanMode::LogicPayload, rest, depth, |this| {
+            let rest = rest.trim_start();
+            if !rest.starts_with('(') {
+                return false;
+            }
+            match matching_paren(rest) {
+                Some(end) => {
+                    let inner = &rest[1..end];
+                    match split_logic_groups(inner) {
+                        Ok(groups) => groups
+                            .iter()
+                            .any(|group| this.scan_rule_type_positions(group, depth + 1)),
+                        Err(_) => this.scan_fragile_group_positions(inner, depth + 1),
+                    }
                 }
-                let tok = line[start..i].trim();
-                if type_position
-                    && (tok.eq_ignore_ascii_case("REMATCH-NAME")
-                        || matches!(
-                            meow_common::RuleType::from_mihomo_name(tok),
-                            Some(meow_common::RuleType::RematchName)
-                        ))
-                {
+                None => this.scan_fragile_group_positions(&rest[1..], depth + 1),
+            }
+        })
+    }
+
+    /// Scan the region after a `SUB-RULE` head: only the conditional form's
+    /// balanced `(cond)` region can carry type positions. The extraction
+    /// mirrors `parse_sub_rule_reference`, including the parenthesised plain
+    /// block name (`SUB-RULE,(local)`) not being a condition.
+    fn scan_sub_rule_head_positions(&mut self, rest: &str, depth: usize) -> bool {
+        self.memoized(ScanMode::SubRuleHead, rest, depth, |this| {
+            let rest = rest.trim_start();
+            if !rest.starts_with('(') {
+                return false;
+            }
+            match matching_paren(rest) {
+                Some(close) => {
+                    if close == rest.len() - 1 && !rest[1..close].contains(',') {
+                        return false;
+                    }
+                    // Entering the condition region costs no level — the parser
+                    // charges one depth unit per nested atom, and the group
+                    // walker inside spends it there. Charging here as well
+                    // double-counted the wrapper exactly like the logic payload
+                    // did (issue #1062 review).
+                    this.scan_cond_expr_positions(&rest[1..close], depth)
+                }
+                None => this.scan_fragile_group_positions(&rest[1..], depth + 1),
+            }
+        })
+    }
+
+    /// Scan a `SUB-RULE` condition expression. A region opening with a type
+    /// token is a leaf or prefix-combinator atom — the leaf payload behind
+    /// it is opaque — anything else is a nest of parenthesised atoms, each
+    /// scanned the same way. Regex-classified groups are skipped whole, so
+    /// expression text never reports.
+    fn scan_cond_expr_positions(&mut self, text: &str, depth: usize) -> bool {
+        self.memoized(ScanMode::CondExpr, text, depth, |this| {
+            if depth > MAX_LOGIC_DEPTH {
+                return false;
+            }
+            let text = text.trim();
+            if text.is_empty() {
+                return false;
+            }
+            let head_len = text
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                .count();
+            let head = &text[..head_len];
+            if !head.is_empty() {
+                // Head position in a condition expression is always a type
+                // position — leaf payloads only exist behind a typed head, so a
+                // bare `REMATCH-NAME` token can never be data. The missing comma
+                // makes the predicate malformed, but malformed rematch grammar is
+                // exactly what the fatal gate exists for (issue #1062 review).
+                if rematch_type_token(head) {
                     return true;
                 }
-                type_position = false;
-                prev = Some(bytes[i - 1]);
-                continue;
+                // Any other comma-followed typed head makes the region one atom —
+                // leaf payloads are opaque; combinator items are still found by
+                // the group scan below (a leaf carries no balanced groups but its
+                // own).
+                if text[head_len..].trim_start().starts_with(',')
+                    && !matches!(canonical_type_token(head).as_str(), "AND" | "OR" | "NOT")
+                {
+                    return false;
+                }
             }
-        }
-        i += 1;
+            this.scan_group_regions_positions(text, depth)
+        })
     }
-    false
+
+    /// Scan every parenthesised group inside `text` for type positions —
+    /// the shared walker for condition expressions and the fragile fallback.
+    /// Regex-payload groups (classified exactly like the parser's paren
+    /// matcher) are opaque and skipped whole; unbalanced input degrades to
+    /// scanning what follows the opening paren.
+    fn scan_group_regions_positions(&mut self, text: &str, depth: usize) -> bool {
+        self.memoized(ScanMode::GroupRegions, text, depth, |this| {
+            if depth > MAX_LOGIC_DEPTH {
+                return false;
+            }
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] != b'(' {
+                    i += 1;
+                    continue;
+                }
+                let after = &text[i + 1..];
+                if group_is_regex_payload(after) {
+                    match matching_paren(&text[i..]) {
+                        Some(end) => {
+                            i += end + 1;
+                            continue;
+                        }
+                        // An unterminated regex group swallows the rest of the
+                        // region as far as structure can tell — nothing after it
+                        // is a type position either way.
+                        None => return false,
+                    }
+                }
+                match matching_paren(&text[i..]) {
+                    Some(end) => {
+                        let inner = &text[i + 1..i + end];
+                        if this.scan_rule_type_positions(inner, depth + 1)
+                            || this.scan_cond_expr_positions(inner, depth + 1)
+                        {
+                            return true;
+                        }
+                        i += end + 1;
+                    }
+                    None => {
+                        return this.scan_rule_type_positions(after, depth + 1)
+                            || this.scan_fragile_group_positions(after, depth + 1);
+                    }
+                }
+            }
+            false
+        })
+    }
+
+    /// Best-effort scan of malformed text: the structure extraction already
+    /// failed, so every remaining parenthesised opening is inspected —
+    /// regex-classified groups stay opaque, anything else may still hide a
+    /// malformed rematch predicate the fatal gate exists for. The fragment
+    /// itself is rescanned as a type position first: a payload whose legs
+    /// never formed `((r),(r))` groups is malformed grammar, but the type
+    /// token opening it is still a type position (issue #1062 review).
+    fn scan_fragile_group_positions(&mut self, text: &str, depth: usize) -> bool {
+        self.memoized(ScanMode::FragileGroups, text, depth, |this| {
+            if this.scan_rule_type_positions(text, depth) {
+                return true;
+            }
+            // A fragment opening with a comma-protected regex head is expression
+            // text all the way down — the broken parens inside it are regex
+            // syntax noise, never nested predicates, so the group scan below
+            // must not mine them (issue #1062 review).
+            if group_is_regex_payload(text) {
+                return false;
+            }
+            this.scan_group_regions_positions(text, depth)
+        })
+    }
 }
 
 /// Parse `AND,((r1),(r2),...),ADAPTER` / `OR,(...)`, / `NOT,((r1)),ADAPTER`.
@@ -489,7 +813,8 @@ fn parse_logic_rule(
     let rest = rest.trim_start();
     if !rest.starts_with('(') {
         return Err(format!(
-            "{rule_type} rule: expected '(' after rule type, got: {rest}"
+            "{rule_type} rule: expected '(' after rule type, got: {}",
+            input_excerpt(rest)
         ));
     }
     // Find the matching ')' for the outer group-list parenthesis.
@@ -667,7 +992,7 @@ pub(crate) fn parse_inner_leg(
     // `DOMAIN-KEYWORD,` → contains("")) — same class as MATCH.
     // Reject loudly.
     if fields.next().map_or("", str::trim).is_empty() {
-        return Err(format!("'{entry}' has no payload"));
+        return Err(format!("'{}' has no payload", input_excerpt(entry)));
     }
     // A comma-containing DOMAIN-REGEX / process-regex payload parses
     // through the splice's last-field adapter split — upstream
@@ -1361,6 +1686,29 @@ mod rematch_name_tests {
 
     fn ctx() -> ParserContext {
         ParserContext::empty()
+    }
+
+    /// Issue #1062 BREAKER probe: malformed rule-shaped wrappers and
+    /// well-formed logic wrappers must not multiply rule-path and
+    /// condition-path scans of the same regions. The exact review probe is
+    /// sub-1KiB but used to reach the innermost atom millions of times.
+    #[test]
+    fn scanner_visits_nested_malformed_regions_linearly() {
+        let mut line = "DOMAIN,x".to_string();
+        for _ in 0..22 {
+            line = format!("AND,(x({line})),DIRECT");
+        }
+        for _ in 0..20 {
+            line = format!("AND,(({line}),(DOMAIN,x)),DIRECT");
+        }
+        assert!(line.len() < 1024, "probe length: {}", line.len());
+        let (mentions, visits) = rematch_scan_visits_for_test(&line);
+        assert!(!mentions, "the probe carries no REMATCH-NAME token");
+        assert!(
+            visits <= 4096,
+            "scanner must be linear on the probe: {visits} visits for {} bytes",
+            line.len()
+        );
     }
 
     /// Config and API spellings plus upstream's `ToUpper` fold all reach

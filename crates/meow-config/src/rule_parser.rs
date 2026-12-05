@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use meow_common::{Rule, RuleType};
@@ -7,10 +7,80 @@ use tracing::warn;
 
 use crate::sub_rules_parser::{build_sub_rule_rule, parse_sub_rule_reference, SubRuleBlocks};
 
+/// Quote one operator-authored item for an admission error, bounded so a
+/// pathological scalar cannot echo a whole document into a log or API
+/// response. Rust's string debug form supplies the escaping; an ellipsis
+/// inside the quoted text marks truncation.
+pub(crate) fn quote_config_item(item: &str) -> String {
+    const MAX_ITEM_BYTES: usize = 160;
+    if item.len() <= MAX_ITEM_BYTES {
+        return format!("{item:?}");
+    }
+    let mut end = MAX_ITEM_BYTES;
+    while !item.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{:?}", format!("{}…", &item[..end]))
+}
+
+/// Bounded excerpt of operator input echoed inside a diagnostic *reason* —
+/// the reason is operator/API-visible exactly like the item preview, so
+/// the same excerpt discipline as meow-rules' `input_excerpt` applies: a
+/// `RULE-SET` naming a 16 KiB nonexistent provider must not echo whole
+/// kilobytes into the 400 response (issue #1062 review). An ellipsis marks
+/// truncation.
+pub(crate) fn input_excerpt(text: &str) -> String {
+    truncate_excerpt(text, 120)
+}
+
+/// One operator-authored component of a diagnostic source (a provider or
+/// sub-rule block name, or a payload path). Sources need a larger budget
+/// than reason echoes so an ordinary absolute path survives, but a near-
+/// PATH_MAX component must not defeat the diagnostic's bounded shape.
+pub(crate) fn diagnostic_source_component(text: &str) -> String {
+    truncate_excerpt(text, 240)
+}
+
+fn truncate_excerpt(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// One admission diagnostic in the contract shape: source, one-based
+/// original item number, quoted item, then the underlying reason.
+///
+/// Source and reason are bounded too: input-derived source components are
+/// already excerpted at construction, and every input echo inside a reason
+/// is already excerpted at its site, so anything past these budgets is
+/// nested wrapper repetition or a missed echo site — either way an
+/// operator/API diagnostic has no business carrying it (issue #1062
+/// review). Backstop truncation is ellipsis-marked. The reason budget sits
+/// comfortably above the deepest structural chain the parser can produce
+/// (~1.1 KiB at the 64-level logic cap), so no legitimate diagnostic ever
+/// truncates.
+pub(crate) fn rule_item_error(source: &str, index: usize, item: &str, reason: &str) -> String {
+    const MAX_REASON_BYTES: usize = 2048;
+    const MAX_SOURCE_BYTES: usize = 640;
+    let bounded_source = truncate_excerpt(source, MAX_SOURCE_BYTES);
+    let bounded_reason = truncate_excerpt(reason, MAX_REASON_BYTES);
+    format!(
+        "{bounded_source} item {}: {}: {bounded_reason}",
+        index + 1,
+        quote_config_item(item)
+    )
+}
+
 /// Parse rules with no rule-providers or sub-rule blocks available.
 ///
-/// `strict` (top-level `strict: true`, issue #533) promotes an unparseable
-/// rule from warn-and-skip to a hard error.
+/// `strict` promotes an unparseable rule from warn-and-skip to a hard error.
+/// It is the effective routing-admission policy, not always the raw
+/// `strict: true` spelling (issue #1062).
 pub fn parse_rules(
     raw_rules: &[String],
     ctx: &ParserContext,
@@ -34,8 +104,8 @@ pub fn parse_rules_with_providers(
 /// Parse the `rules:` block with full resolver context — providers, ctx,
 /// and pre-resolved sub-rule blocks for `SUB-RULE,<name>` entries.
 ///
-/// `strict` (top-level `strict: true`, issue #533) promotes an unparseable
-/// rule from warn-and-skip to a hard config error.
+/// `strict` promotes an unparseable rule from warn-and-skip to a hard config
+/// error. Callers pass the effective routing-admission policy.
 pub fn parse_rules_full(
     raw_rules: &[String],
     providers: &HashMap<String, Arc<dyn RuleSet>>,
@@ -43,12 +113,32 @@ pub fn parse_rules_full(
     sub_rules: &SubRuleBlocks,
     strict: bool,
 ) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
+    parse_rules_full_with_lenient_items(raw_rules, providers, ctx, sub_rules, strict, None)
+}
+
+/// [`parse_rules_full`] with per-item leniency for third-party subscription
+/// rule contributions. `strict` remains the operator-authored policy;
+/// indexes in `lenient_items` keep the historical warn-and-skip behavior
+/// even when omitted `strict` is strict for the local document (issue #1062).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parser needs every routing namespace"
+)]
+pub(crate) fn parse_rules_full_with_lenient_items(
+    raw_rules: &[String],
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
+    sub_rules: &SubRuleBlocks,
+    strict: bool,
+    lenient_items: Option<&HashSet<usize>>,
+) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
     let mut rules: Vec<Box<dyn Rule>> = Vec::new();
-    for line in raw_rules {
-        let line = line.trim();
+    for (index, raw_line) in raw_rules.iter().enumerate() {
+        let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let item_strict = strict && !lenient_items.is_some_and(|items| items.contains(&index));
         match parse_one_rule_or_subrule(line, providers, ctx, sub_rules) {
             Ok(rule) => {
                 // A domain rule payload that can never equal/match the
@@ -59,9 +149,9 @@ pub fn parse_rules_full(
                 // silent match-all (issue #869). Lenient warns and keeps
                 // the rule; strict fails the load.
                 if let Some(reason) = domain_payload_defect(rule.as_ref()) {
-                    let message = format!("rules: '{line}' has {reason}");
-                    if strict {
-                        return Err(anyhow::anyhow!("{message} (strict mode)"));
+                    let message = rule_item_error("rules", index, line, reason);
+                    if item_strict {
+                        return Err(anyhow::anyhow!("{message}"));
                     }
                     warn!("{message}");
                 }
@@ -74,12 +164,19 @@ pub fn parse_rules_full(
                 // route by a different rule than written.
                 if meow_rules::line_mentions_rematch_name(line) {
                     return Err(anyhow::anyhow!(
-                        "rules: malformed REMATCH-NAME predicate in '{line}': {e}"
+                        "{}",
+                        rule_item_error(
+                            "rules",
+                            index,
+                            line,
+                            &format!("malformed REMATCH-NAME predicate: {e}"),
+                        )
                     ));
                 }
-                if strict {
+                if item_strict {
                     return Err(anyhow::anyhow!(
-                        "rules: failed to parse '{line}' (strict mode): {e}"
+                        "{}",
+                        rule_item_error("rules", index, line, e.as_str())
                     ));
                 }
                 warn!("Failed to parse rule '{}': {}", line, e);
@@ -229,7 +326,12 @@ fn try_parse_rule_set(
     let flags = parse_rule_flags(parts.get(3).copied());
 
     let Some(set) = providers.get(name) else {
-        return Some(Err(format!("unknown rule-provider '{name}'")));
+        // The name is operator input of arbitrary length echoed into an
+        // operator/API diagnostic — excerpt it (issue #1062 review).
+        return Some(Err(format!(
+            "unknown rule-provider '{}'",
+            input_excerpt(name)
+        )));
     };
 
     // `,src` on a domain-behavior set is a no-op upstream — the warn lives
@@ -264,6 +366,78 @@ mod tests {
         ));
         map.insert("doms".to_string(), doms);
         map
+    }
+
+    /// Issue #1062 review (final): the reason string echoes operator input
+    /// excerpted, exactly like the item preview — a `RULE-SET` naming a
+    /// 16 KiB nonexistent provider must produce a bounded diagnostic whose
+    /// echo is truncation-marked, not the whole input repeated.
+    #[test]
+    fn rule_set_unknown_provider_echoes_bounded() {
+        let huge = "x".repeat(16 * 1024);
+        let raw = vec![format!("RULE-SET,{huge},DIRECT")];
+        let err = parse_rules(&raw, &ParserContext::default(), true)
+            .err()
+            .expect("an unknown provider must reject under strict");
+        let msg = err.to_string();
+        assert!(
+            msg.len() < 1024,
+            "the diagnostic stays bounded, got {} bytes",
+            msg.len()
+        );
+        assert!(
+            msg.contains("unknown rule-provider '"),
+            "the reason kind survives: {msg}"
+        );
+        assert!(
+            msg.contains('…'),
+            "the echoed name is truncation-marked: {msg}"
+        );
+        assert!(!msg.contains(&huge), "the full input is never echoed");
+
+        // A short name echoes verbatim — the excerpt only fires on
+        // pathological length.
+        let err = parse_rules(
+            &["RULE-SET,nope,DIRECT".to_string()],
+            &ParserContext::default(),
+            true,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("unknown rule-provider 'nope'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn quote_config_item_escapes_and_bounds_the_echo() {
+        assert_eq!(quote_config_item("a\nb\"c"), "\"a\\nb\\\"c\"");
+
+        let long = format!("{}é", "x".repeat(200));
+        let quoted = quote_config_item(&long);
+        assert!(quoted.starts_with("\"xxx"), "{quoted}");
+        assert!(quoted.ends_with("…\""), "{quoted}");
+        assert!(quoted.len() < 180, "{quoted}");
+    }
+
+    /// Issue #1062 review: the central reason/source backstops truncate
+    /// with an explicit marker. Input echo sites are supposed to keep the
+    /// backstop from firing, but when one is missed the diagnostic must
+    /// still admit that material was elided instead of ending silently
+    /// mid-reason.
+    #[test]
+    fn rule_item_error_marks_backstop_truncation() {
+        let reason = "r".repeat(2100);
+        let msg = rule_item_error("rules", 0, "MATCH", &reason);
+        assert!(msg.len() < 2400, "bounded output, got {} bytes", msg.len());
+        assert!(msg.ends_with('…'), "reason truncation is marked: {msg}");
+        assert!(!msg.contains(&reason), "the full input is never echoed");
+
+        let source = format!("rules '{}'", "s".repeat(1024));
+        let msg = rule_item_error(&source, 0, "MATCH", "bad");
+        assert!(msg.contains('…'), "source truncation is marked: {msg}");
+        assert!(msg.ends_with("bad"), "the reason survives: {msg}");
     }
 
     /// Issue #625 — `SUB-RULE,<name>` takes exactly one field: a third

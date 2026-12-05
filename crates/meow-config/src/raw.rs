@@ -935,21 +935,24 @@ pub struct RawConfig {
     /// section. Referenced from `rules:` via `SUB-RULE,<name>`.
     pub sub_rules: Option<HashMap<String, Vec<String>>>,
     pub subscriptions: Option<Vec<RawSubscription>>,
-    /// Opt-in strict parsing (issue #533): when `true`, a defect in
-    /// *operator-authored* content — a `proxies:`/`proxy-groups:`/`rules:`
-    /// item, a `proxy-providers:`/`rule-providers:` definition, a
-    /// `file:`/`inline:` provider payload, a dangling `use:`/`RULE-SET`
-    /// reference — is a hard config error instead of a warn-and-skip.
-    /// Group members/`use:` names that don't resolve, entries shadowing
-    /// built-in adapter names, and malformed `dialer-proxy` values are
-    /// also promoted. Remote payload bytes are third-party content the
-    /// config's editor cannot repair: a defect there degrades to
-    /// registered-empty + background retry (transient fetch failures
-    /// already did) instead of failing the config — the feed's operator
-    /// must not hold a daemon-wide kill switch. `use:`/`RULE-SET` still
-    /// resolve an empty-registered provider. Off by default because it
-    /// rejects real-world mihomo subscriptions that mix in node types
-    /// meow-rs does not support.
+    /// Strict parsing control. Since issue #1062 the rule-admission half is
+    /// strict unless this key is explicitly `false`: malformed
+    /// `rules:`/`sub-rules:` items, unknown rule types/providers, dead or
+    /// match-all domain payloads, and malformed local `file:`/`inline:`
+    /// rule-provider entries are hard config errors by default. `strict:
+    /// false` restores the historical warn-and-skip behavior for those
+    /// ordinary rule defects.
+    ///
+    /// `strict: true` remains the broader opt-in from issue #533: it also
+    /// promotes defects in `proxies:`/`proxy-groups:` items, provider
+    /// definitions, dangling `use:` references, shadowing entries, malformed
+    /// `dialer-proxy` values, and related operator-authored non-rule
+    /// sections. Remote payload bytes remain third-party content even under
+    /// `true`: a defect there degrades to registered-empty + background
+    /// retry instead of failing the config. `use:`/`RULE-SET` still resolve
+    /// an empty-registered provider. The broad non-rule promotion is off by
+    /// default because it rejects real-world mihomo subscriptions that mix
+    /// in node types meow-rs does not support.
     pub strict: Option<bool>,
     /// mihomo's `tproxy-port` shorthand. Maps to meow's managed-REDIRECT
     /// listener (TCP, host `output` chain, meow-owned rules) for backward

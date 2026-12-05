@@ -29,7 +29,8 @@ use meow_common::{Rule, RuleType};
 
 use crate::logic::{AndRule, NotRule, OrRule};
 use crate::parser::{
-    matching_paren, parse_inner_leg, ParserContext, RuleSets, LOGIC_INNER_PLACEHOLDER,
+    input_excerpt, matching_paren, parse_inner_leg, ParserContext, RuleSets,
+    LOGIC_INNER_PLACEHOLDER,
 };
 
 /// Nesting budget shared with the logic-group parser (`MAX_LOGIC_DEPTH`):
@@ -82,14 +83,18 @@ pub fn parse_sub_rule_reference(line: &str) -> Result<Option<SubRuleRef>, String
     }
     let rest = rest.trim();
     if rest.is_empty() {
-        return Err(format!("SUB-RULE requires a block name: '{line}'"));
+        return Err(format!(
+            "SUB-RULE requires a block name: '{}'",
+            input_excerpt(line)
+        ));
     }
     if !rest.starts_with('(') {
         // Plain form: exactly one field.
         if rest.contains(',') {
             return Err(format!(
                 "SUB-RULE takes <name> or (<cond>),<name>[,<target>] — \
-                 trailing fields are not supported: '{line}'"
+                 trailing fields are not supported: '{}'",
+                input_excerpt(line)
             ));
         }
         return Ok(Some(SubRuleRef {
@@ -100,8 +105,12 @@ pub fn parse_sub_rule_reference(line: &str) -> Result<Option<SubRuleRef>, String
     }
     // Conditional form: the balanced region is the condition; the name
     // and optional fallback follow after its closing paren.
-    let close = matching_paren(rest)
-        .ok_or_else(|| format!("SUB-RULE: unbalanced parentheses in '{line}'"))?;
+    let close = matching_paren(rest).ok_or_else(|| {
+        format!(
+            "SUB-RULE: unbalanced parentheses in '{}'",
+            input_excerpt(line)
+        )
+    })?;
     // A single parenthesised, comma-free field is a plain block name that
     // happens to carry parens — `SUB-RULE,(local)` — not a condition (a
     // predicate always carries `<TYPE>,<payload>`). Anything with a tail
@@ -115,24 +124,34 @@ pub fn parse_sub_rule_reference(line: &str) -> Result<Option<SubRuleRef>, String
     }
     let cond_text = rest[..=close].to_string();
     let tail = rest[close + 1..].trim_start();
-    let tail = tail
-        .strip_prefix(',')
-        .ok_or_else(|| format!("SUB-RULE: expected ',<name>' after the condition in '{line}'"))?;
+    let tail = tail.strip_prefix(',').ok_or_else(|| {
+        format!(
+            "SUB-RULE: expected ',<name>' after the condition in '{}'",
+            input_excerpt(line)
+        )
+    })?;
     let fields: Vec<&str> = tail.split(',').map(str::trim).collect();
     let (name, fallback) = match fields.as_slice() {
         [name] => (*name, None),
         [name, target] => (*name, Some((*target).to_string())),
         _ => {
             return Err(format!(
-                "SUB-RULE takes (<cond>),<name>[,<target>] — too many fields: '{line}'"
+                "SUB-RULE takes (<cond>),<name>[,<target>] — too many fields: {}",
+                input_excerpt(line)
             ))
         }
     };
     if name.is_empty() {
-        return Err(format!("SUB-RULE: empty block name in '{line}'"));
+        return Err(format!(
+            "SUB-RULE: empty block name in '{}'",
+            input_excerpt(line)
+        ));
     }
     if fallback.as_deref().is_some_and(str::is_empty) {
-        return Err(format!("SUB-RULE: empty fallback target in '{line}'"));
+        return Err(format!(
+            "SUB-RULE: empty fallback target in '{}'",
+            input_excerpt(line)
+        ));
     }
     Ok(Some(SubRuleRef {
         name: name.to_string(),
@@ -233,8 +252,9 @@ pub fn parse_cond(text: &str) -> Result<CondExpr, String> {
     parser.skip_ws();
     if parser.pos != text.len() {
         return Err(format!(
-            "SUB-RULE condition: unexpected trailing text at byte {} in '{text}'",
-            parser.pos
+            "SUB-RULE condition: unexpected trailing text at byte {} in '{}'",
+            parser.pos,
+            input_excerpt(text)
         ));
     }
     Ok(expr)
@@ -332,7 +352,7 @@ impl CondParser<'_> {
         let close = matching_paren(&self.text[self.pos..]).ok_or_else(|| {
             format!(
                 "SUB-RULE condition: unbalanced parentheses in '{}'",
-                self.text
+                input_excerpt(self.text)
             )
         })?;
         let inner = &self.text[self.pos + 1..self.pos + close];
@@ -353,7 +373,8 @@ impl CondParser<'_> {
             sub.skip_ws();
             if sub.pos != inner_trim.len() {
                 return Err(format!(
-                    "SUB-RULE condition: unexpected text inside group '{inner_trim}'"
+                    "SUB-RULE condition: unexpected text inside group '{}'",
+                    input_excerpt(inner_trim)
                 ));
             }
             return Ok(expr);
@@ -371,7 +392,8 @@ impl CondParser<'_> {
     fn parse_predicate(&mut self, inner: &str, depth: usize) -> Result<CondExpr, String> {
         let Some((ty, tail)) = inner.split_once(',') else {
             return Err(format!(
-                "SUB-RULE condition: expected '(TYPE,payload)', got '({inner})'"
+                "SUB-RULE condition: expected '(TYPE,payload)', got '({})'",
+                input_excerpt(inner)
             ));
         };
         let ty = meow_common::RuleType::from_mihomo_name(ty.trim()).map_or_else(
@@ -408,7 +430,10 @@ impl CondParser<'_> {
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
             .ok_or_else(|| {
-                format!("SUB-RULE condition: '{ty}' expects a '(item,…)' group, got '{tail}'")
+                format!(
+                    "SUB-RULE condition: '{ty}' expects a '(item,…)' group, got '{}'",
+                    input_excerpt(tail)
+                )
             })?;
         // Items split on commas at paren depth 0 — each item is a full
         // expression (predicate, `!`-unary or an infix chain).
@@ -423,7 +448,8 @@ impl CondParser<'_> {
             sub.skip_ws();
             if sub.pos != item.trim().len() {
                 return Err(format!(
-                    "SUB-RULE condition: trailing text in '{ty}' item '{item}'"
+                    "SUB-RULE condition: trailing text in '{ty}' item '{}'",
+                    input_excerpt(item)
                 ));
             }
             exprs.push(expr);
@@ -480,7 +506,8 @@ fn split_group_items(inner: &str) -> Result<Vec<&str>, String> {
                 let item = inner[start..i].trim();
                 if item.is_empty() {
                     return Err(format!(
-                        "SUB-RULE condition: empty item in group '({inner})'"
+                        "SUB-RULE condition: empty item in group '({})'",
+                        input_excerpt(inner)
                     ));
                 }
                 items.push(item);
@@ -492,7 +519,8 @@ fn split_group_items(inner: &str) -> Result<Vec<&str>, String> {
     let last = inner[start..].trim();
     if last.is_empty() {
         return Err(format!(
-            "SUB-RULE condition: empty item in group '({inner})'"
+            "SUB-RULE condition: empty item in group '({})'",
+            input_excerpt(inner)
         ));
     }
     items.push(last);
@@ -514,13 +542,15 @@ fn parse_cond_leaf(ty: &str, tail: &str, inner: &str) -> Result<CondExpr, String
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
     {
         return Err(format!(
-            "SUB-RULE condition: expected '(TYPE,payload)', got '({inner})'"
+            "SUB-RULE condition: expected '(TYPE,payload)', got '({})'",
+            input_excerpt(inner)
         ));
     }
     let payload = tail.split(',').next().map_or("", str::trim);
     if payload.is_empty() {
         return Err(format!(
-            "SUB-RULE condition: '({ty},)' has an empty payload"
+            "SUB-RULE condition: '({},)' has an empty payload",
+            input_excerpt(ty)
         ));
     }
     Ok(CondExpr::Leaf(CondLeaf {

@@ -6039,6 +6039,7 @@ sub-rules:
         async fn provider_malformed_marker_drops_line_not_set() {
             let tunnel = rematch_tunnel(
                 r#"
+strict: false
 rule-providers:
   prov:
     type: inline

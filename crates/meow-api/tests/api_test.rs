@@ -11995,6 +11995,391 @@ async fn put_config_yaml(state: &Arc<AppState>, yaml: &str, force: bool) -> Stat
     put_config_yaml_response(state, yaml, force).await.status()
 }
 
+/// Issue #1062: rule admission is strict when `strict` is omitted, including
+/// on the forced fallback lane. Explicit `strict: false` is the only spelling
+/// that may persist ordinary malformed rule entries leniently.
+#[tokio::test]
+async fn put_configs_rule_admission_strict_default_and_force_gate() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let live_rules_before = body_json(api_call(&state, "GET", "/rules").await).await;
+    const BAD_RULES: &str = "mode: rule\nrules:\n  - MATCH\n";
+
+    let resp = put_config_yaml_response(&state, BAD_RULES, false).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(resp).await;
+    assert!(body.contains("rules item 1"), "unexpected: {body}");
+    assert!(body.contains("MATCH"), "unexpected: {body}");
+    assert_ne!(
+        state.raw_config.read().rules.as_deref(),
+        Some(&["MATCH".to_string()][..]),
+        "a rejected candidate must not replace the committed document"
+    );
+    assert_eq!(
+        body_json(api_call(&state, "GET", "/rules").await).await,
+        live_rules_before,
+        "a rejected candidate must not replace live routing"
+    );
+
+    assert_eq!(
+        put_config_yaml(&state, &format!("strict: false\n{BAD_RULES}"), false).await,
+        StatusCode::NO_CONTENT,
+        "explicit strict false keeps the historical lenient commit"
+    );
+    assert_eq!(state.raw_config.read().strict, Some(false));
+
+    // Force a fresh lane with duplicate groups: both full builds fail before
+    // or outside rule parsing, so this exercises the independent fallback
+    // admission gate rather than the ordinary rebuild error.
+    let state = test_state(test_raw_config());
+    let force_live_rules_before = body_json(api_call(&state, "GET", "/rules").await).await;
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+    let resp = put_config_yaml_response(
+        &state,
+        &format!("mode: rule\n{UNBUILDABLE}rules:\n  - MATCH\n"),
+        true,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not launder a malformed omitted-strict rules section"
+    );
+    assert!(
+        state.raw_config.read().proxy_groups.is_none(),
+        "the rejected forced candidate must leave the committed document alone"
+    );
+    assert_eq!(
+        body_json(api_call(&state, "GET", "/rules").await).await,
+        force_live_rules_before,
+        "the rejected forced candidate must leave live routing alone"
+    );
+
+    let resp = put_config_yaml_response(
+        &state,
+        &format!(
+            "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+             \x20 local:\n\
+             \x20   type: inline\n\
+             \x20   behavior: classical\n\
+             \x20   payload:\n\
+             \x20     - MATCH\n\
+             rules:\n  - RULE-SET,local,DIRECT\n"
+        ),
+        true,
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not launder a malformed omitted-strict local provider payload"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected forced provider candidate must leave the committed document alone"
+    );
+
+    assert_eq!(
+        put_config_yaml(
+            &state,
+            &format!("strict: false\nmode: rule\n{UNBUILDABLE}rules:\n  - MATCH\n"),
+            true,
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+        "explicit strict false preserves the forced verbatim fallback"
+    );
+}
+
+/// Issue #1062 review (F1): the forced-admission fallback must replicate
+/// the real loader's download-proxy resolution — an http rule-provider
+/// whose `proxy:` names nothing the candidate builds registers empty in a
+/// lenient boot, so a `RULE-SET` reference to it is an unknown-provider
+/// admission failure at the next boot. Force must reject that document
+/// rather than commit it verbatim.
+///
+/// The control arm pins non-vacuity (cycle-2 review): the same
+/// unbuildable-in-both-modes document with VALID rules must sail through
+/// the verbatim fallback, so the defect arm's rejection is attributable
+/// to rule admission alone — never to the unrelated failure that routes
+/// the PUT into the fallback.
+#[tokio::test]
+async fn put_configs_force_rejects_ruleset_via_unresolvable_download_proxy() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+
+    // Control: duplicate group names fail the strict AND lenient builds
+    // but no verbatim-fallback gate — the document commits as written.
+    // Without this arm the defect arm below could pass for reasons that
+    // have nothing to do with rule admission.
+    let control = format!("mode: rule\n{UNBUILDABLE}rules: ['MATCH,DIRECT']\n");
+    assert_eq!(
+        put_config_yaml(&state, &control, true).await,
+        StatusCode::NO_CONTENT,
+        "control: the rule-valid unbuildable document must commit verbatim"
+    );
+
+    let state = test_state(test_raw_config());
+    let yaml = format!(
+        "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+         \x20 remote:\n\
+         \x20   type: http\n\
+         \x20   behavior: classical\n\
+         \x20   url: http://127.0.0.1/feed.txt\n\
+         \x20   proxy: no-such-proxy\n\
+         rules: ['RULE-SET,remote,DIRECT']\n"
+    );
+    let resp = put_config_yaml_response(&state, &yaml, true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not commit a RULE-SET whose provider can never build"
+    );
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("RULE-SET,remote") || body.contains("remote"),
+        "the diagnostic must name the unresolved provider/rule admission: {body}"
+    );
+    assert!(
+        body.contains("rule") || body.contains("RULE-SET"),
+        "the diagnostic must identify this as a rule-admission rejection: {body}"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected candidate must leave the committed document alone"
+    );
+}
+
+/// Issue #1062 review (final): a file rule-provider whose `path:` escapes
+/// the provider cache directory fails the whole boot at `validate_paths` —
+/// in every mode, strict or lenient. The forced-admission stand-in mirror
+/// registered it anyway on `path:` presence alone, so a `RULE-SET`
+/// reference resolved, the verbatim fallback committed with 204, and the
+/// next boot rejected the saved document. The exact probe sequence must
+/// 400.
+#[tokio::test]
+async fn put_configs_force_rejects_ruleset_via_escaping_provider_path() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+
+    // Control: the same unbuildable-in-both-modes document with valid
+    // rules commits verbatim — the defect arm's rejection is attributable
+    // to the escaping-path admission alone.
+    let control = format!("mode: rule\n{UNBUILDABLE}rules: ['MATCH,DIRECT']\n");
+    assert_eq!(
+        put_config_yaml(&state, &control, true).await,
+        StatusCode::NO_CONTENT,
+        "control: the rule-valid unbuildable document must commit verbatim"
+    );
+
+    let state = test_state(test_raw_config());
+    let yaml = format!(
+        "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+         \x20 p:\n\
+         \x20   type: file\n\
+         \x20   behavior: classical\n\
+         \x20   path: ../outside.yaml\n\
+         rules: ['RULE-SET,p,DIRECT']\n"
+    );
+    let resp = put_config_yaml_response(&state, &yaml, true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "force must not commit a RULE-SET whose provider path the boot rejects"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected candidate must leave the committed document alone"
+    );
+}
+
+/// Issue #1062 BREAKER probe: the path gate is unconditional even when no
+/// rule references the provider. With no `RULE-SET` reference the stand-in
+/// mirror's "leave the provider out" verdict is invisible, so force used to
+/// commit a file-backed document the next boot's `validate_paths` rejects.
+#[tokio::test]
+async fn put_configs_force_rejects_unreferenced_escaping_provider_path() {
+    let _globals_lane = process_globals_lane().await;
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+    let document = |path: &str| {
+        format!(
+            "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+             \x20 p:\n\
+             \x20   type: http\n\
+             \x20   behavior: classical\n\
+             \x20   url: http://127.0.0.1:1/feed.txt\n\
+             \x20   path: {path}\n\
+             rules: ['MATCH,DIRECT']\n"
+        )
+    };
+
+    // Positive control: a valid but unreferenced provider does not block
+    // the verbatim fallback the unrelated duplicate-group defect drives.
+    let state = test_state(test_raw_config());
+    let resp = put_config_yaml_response(&state, &document("sub/inside.yaml"), true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "a valid unreferenced provider must still commit: {}",
+        body_string(resp).await
+    );
+
+    let state = test_state(test_raw_config());
+    let resp = put_config_yaml_response(&state, &document("../outside.yaml"), true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "an unreferenced escaping provider path must reject under force"
+    );
+    let body = body_string(resp).await;
+    assert!(
+        body.contains("escapes the provider directory") || body.contains("rule admission"),
+        "the diagnostic must identify the unconditional path/admission gate: {body}"
+    );
+    assert!(
+        state.raw_config.read().rule_providers.is_none(),
+        "the rejected candidate must leave the committed document alone"
+    );
+}
+
+/// Issue #1062 review (final): an inline rule-provider's `format:` is
+/// report-only — the real loader defaults an unrecognized one to yaml and
+/// accepts the provider. The stand-in mirror treated it as a defect and
+/// false-rejected the candidate's `RULE-SET` reference with 400. The force
+/// trigger must instead degrade the unrelated defect and commit with 204,
+/// the valid inline provider intact.
+#[tokio::test]
+async fn put_configs_force_commits_inline_provider_with_unknown_format() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    const UNBUILDABLE: &str = "proxy-groups:\n\
+         \x20 - {name: dup, type: select, proxies: [DIRECT]}\n\
+         \x20 - {name: dup, type: select, proxies: [REJECT]}\n";
+    let yaml = format!(
+        "mode: rule\n{UNBUILDABLE}rule-providers:\n\
+         \x20 local:\n\
+         \x20   type: inline\n\
+         \x20   behavior: classical\n\
+         \x20   format: bogus-format\n\
+         \x20   payload:\n\
+         \x20     - DOMAIN,example.com,DIRECT\n\
+         rules: ['RULE-SET,local,DIRECT']\n"
+    );
+    let resp = put_config_yaml_response(&state, &yaml, true).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NO_CONTENT,
+        "an inline provider's unrecognized format must degrade, not reject: {}",
+        body_string(resp).await
+    );
+    let committed = state.raw_config.read().clone();
+    let provider = committed
+        .rule_providers
+        .as_ref()
+        .and_then(|providers| providers.get("local"))
+        .expect("the committed document keeps the inline provider");
+    assert_eq!(provider.format.as_deref(), Some("bogus-format"));
+    assert!(
+        state.rule_providers.read().get("local").is_none(),
+        "the verbatim fallback keeps the previous provider registry — \
+         the committed document is what the next boot loads"
+    );
+}
+
+/// Issue #1062 review (final): a REJECTED candidate must not write the
+/// shared provider cache — downloads validate in memory and the cache
+/// write defers to the commit. Before the fix the load pass persisted the
+/// payload as soon as it parsed, so a config admission 400s still poisoned
+/// the on-disk cache the unchanged config's next boot reads first.
+#[tokio::test]
+async fn put_configs_rejected_candidate_does_not_write_provider_cache() {
+    let _globals_lane = process_globals_lane().await;
+    let origin = UserinfoOrigin::spawn(OriginReply {
+        status: 200,
+        userinfo: None,
+        body: "payload:\n  - 'feed-b.example'\n",
+    })
+    .await;
+    let state = test_state(test_raw_config());
+    let dir = backing_dir(&state);
+    let cache = dir.join("rule-providers").join("a.yaml");
+    assert!(!cache.exists(), "precondition: no cache yet");
+
+    // Rejected arm: a bare `MATCH` is invalid under omitted strict, so
+    // admission 400s the candidate — after its download already parsed.
+    let yaml = format!(
+        "mode: rule\nrule-providers:\n  a:\n    type: http\n    behavior: domain\n    url: {}\n    interval: 3600\nrules:\n  - MATCH\n",
+        origin.url
+    );
+    let resp = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        origin.hits() >= 1,
+        "the candidate really downloaded the payload before admission"
+    );
+    // The write is deferred past the commit — give any (buggy) in-flight
+    // writer a beat, then assert the cache never appeared.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !cache.exists(),
+        "the rejected candidate must not persist the downloaded payload"
+    );
+
+    // Control arm: the same document with valid rules commits — and the
+    // deferred cache write lands for the committed config.
+    let yaml = format!(
+        "mode: rule\nrule-providers:\n  a:\n    type: http\n    behavior: domain\n    url: {}\n    interval: 3600\nrules:\n  - MATCH,DIRECT\n",
+        origin.url
+    );
+    let resp = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    for _ in 0..40 {
+        if cache.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&cache).expect("a committed config keeps the cache write"),
+        "payload:\n  - 'feed-b.example'\n",
+        "the committed payload persists verbatim"
+    );
+}
+
+/// Issue #1062 review (final): the 400 diagnostic quotes the offending
+/// item bounded — but the *reason* echoed the whole input too, so a
+/// `RULE-SET` naming a 16 KiB nonexistent provider produced an unbounded
+/// API response. Echoed input inside the reason is excerpted now.
+#[tokio::test]
+async fn put_configs_bounds_diagnostic_reason_echo() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let huge = "x".repeat(16 * 1024);
+    let yaml = format!("mode: rule\nrules:\n  - RULE-SET,{huge},DIRECT\n");
+    let resp = put_config_yaml_response(&state, &yaml, false).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(resp).await;
+    assert!(
+        body.len() < 4096,
+        "the rejection body stays bounded, got {} bytes",
+        body.len()
+    );
+    assert!(
+        body.contains("unknown rule-provider"),
+        "the reason kind survives: {body}"
+    );
+}
+
 /// The strict PUT response is an operator/API diagnostic surface too: a
 /// SIP003 string-form private key must not be echoed through the plugin
 /// loader's path-oriented error (codex r2).

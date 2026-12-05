@@ -11,11 +11,18 @@ fall into two classes:
 
 - **Class A — hard error.** The config cannot mean what the operator
   asked for (a malformed value, an unreachable reference, a duplicated
-  name). The load fails with a named error. `strict: true` additionally
-  promotes *operator-authored* defects — bad `proxies:`/`proxy-groups:`/
-  `rules:` entries, provider definitions, `file:`/`inline:` payloads —
-  from warn-and-skip to hard errors. Remote payload bytes stay
-  warn-and-skip so a third-party feed cannot veto the daemon.
+  name). The load fails with a named error. Since issue #1062, malformed
+  `rules:`/`sub-rules:` items, unknown rule types or rule-provider
+  references, dead/match-all domain payloads, and malformed local
+  `file:`/`inline:` rule-provider entries are hard errors unless the
+  document explicitly says `strict: false`. `strict: true` additionally
+  promotes other *operator-authored* defects — bad
+  `proxies:`/`proxy-groups:` entries, provider definitions, dangling
+  `use:` references, and related non-rule sections — from warn-and-skip
+  to hard errors. Remote payload bytes stay warn-and-skip so a
+  third-party feed cannot veto the daemon; rules tracked as subscription
+  contributions count as feed content when `strict` is omitted, while
+  explicit `strict: true` keeps checking the merged rule table.
 - **Class B — warn and ignore.** The config asks for something meow-rs
   does not implement or honor, but the load can proceed meaningfully.
   These surface as `WARN` log lines, never errors — a verbatim mihomo

@@ -46,15 +46,21 @@ bind-address: "127.0.0.1"
 mode: rule
 log-level: info
 ipv6: false
-# Fail startup (and reject `PUT /configs`) on defects in *operator-authored*
-# content instead of warn-and-skip: malformed proxies/groups/rules entries,
-# bad provider definitions, `file:`/`inline:` provider payloads, and dangling
-# `use:`/`RULE-SET` references all become hard errors. Remote payloads —
+# Rule admission is strict unless explicitly disabled: malformed
+# rules/sub-rules entries, unknown rule types or RULE-SET providers, dead or
+# match-all domain payloads, and malformed local file/inline rule-provider
+# entries fail startup (and reject `PUT /configs`) by default. Uncomment the
+# next line only to restore the historical warn-and-skip rule behavior.
+# strict: false
+#
+# `strict: true` is a broader opt-in for non-rule operator-authored content:
+# malformed proxies/groups entries, bad provider definitions, dangling `use:`
+# references, and related defects also become hard errors. Remote payloads —
 # http provider and subscription fetches, and the caches they leave — are
 # third-party content: a defect there registers the provider empty and
-# retries in the background (transient fetch failures already did), so a
-# feed cannot veto the daemon by serving malformed bytes.
-# `?force=true` overrides strict.
+# retries in the background, so a feed cannot veto the daemon by serving
+# malformed bytes. `?force=true` can degrade unrelated strict-only defects,
+# but never bypasses the rule-admission policy being persisted.
 # strict: true
 
 # Inbound-socket TCP keepalive — detects silently-dead LAN peers that

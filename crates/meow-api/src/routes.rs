@@ -2297,6 +2297,7 @@ async fn apply_raw_to_tunnel(
         state.provider_dialer_registry.clone(),
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
+        None,
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -3304,6 +3305,10 @@ pub async fn publish_dns(
     install_dns_publish(tunnel, dns_server, dns, plan);
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the runtime rebuild wires independent live-owner slots plus the force rule-policy override"
+)]
 async fn rebuild_from_raw_runtime_async(
     raw: RawConfig,
     resolver_slot: meow_dns::ResolverSlot,
@@ -3318,6 +3323,7 @@ async fn rebuild_from_raw_runtime_async(
     // The tunnel's dns-outbound indirection — `type: dns` leaves the
     // candidate builds resolve the live slot through it (issue #974).
     provider_dns_cell: meow_dns::DnsOutboundCell,
+    rule_admission_override: Option<meow_config::RuleAdmissionOverride>,
 ) -> Result<meow_config::RebuildResult, anyhow::Error> {
     // The error stays typed across the boundary: the PUT handler downcasts
     // the built-map `ntp.dialer-proxy` rejection — a verdict the forced
@@ -3329,7 +3335,7 @@ async fn rebuild_from_raw_runtime_async(
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
-            meow_config::rebuild_from_raw_runtime(
+            meow_config::rebuild_from_raw_runtime_with_rule_strict(
                 &raw,
                 Some(&resolver_slot),
                 &providers,
@@ -3337,6 +3343,7 @@ async fn rebuild_from_raw_runtime_async(
                 &provider_dialer_registry,
                 &selection,
                 &provider_dns_cell,
+                rule_admission_override,
             )
         })
     })
@@ -3771,6 +3778,7 @@ async fn delete_proxy_group(
         } else {
             return Err((StatusCode::NOT_FOUND, "no groups".into()));
         }
+        let prior_rules = raw.rules.clone().unwrap_or_default();
         if let Some(ref mut rules) = raw.rules {
             rules.retain(|r| {
                 let parts: Vec<&str> = r.split(',').collect();
@@ -3781,7 +3789,7 @@ async fn delete_proxy_group(
         // this group or the pruned rules — release stale claims so a
         // later refresh/`DELETE` cannot eat a user re-created entry
         // (issue #640 review).
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
+        meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let change = config_change(format!("Deleted proxy group '{name}'")).subject(name.as_str());
@@ -3843,8 +3851,9 @@ async fn replace_rules(
                 }
             }
         }
+        let prior_rules = raw.rules.clone().unwrap_or_default();
         raw.rules = Some(body.rules);
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
+        meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let change = config_change(format!("Replaced the rules ({count})")).field("rules", count);
@@ -3876,12 +3885,13 @@ async fn update_rule_at_index(
                 ));
             }
         }
+        let prior_rules = raw.rules.clone().unwrap_or_default();
         let rules = raw.rules.get_or_insert_with(Vec::new);
         if body.index >= rules.len() {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
         }
         rules[body.index] = body.rule;
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
+        meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let change = config_change(format!("Changed rule {}", body.index)).field("index", body.index);
@@ -3916,8 +3926,9 @@ async fn append_rule(
                 ));
             }
         }
+        let prior_rules = raw.rules.clone().unwrap_or_default();
         raw.rules.get_or_insert_with(Vec::new).push(body.rule);
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
+        meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let _mutation = commit_raw_candidate(
@@ -3965,12 +3976,13 @@ async fn delete_rule(
     let mutation = CONFIG_MUTATION.lock().await;
     let snapshot = {
         let mut raw = state.raw_config.read().clone();
+        let prior_rules = raw.rules.clone().unwrap_or_default();
         let rules = raw.rules.get_or_insert_with(Vec::new);
         if index >= rules.len() {
             return Err((StatusCode::BAD_REQUEST, "index out of range".into()));
         }
         rules.remove(index);
-        meow_config::subscription::reconcile_contribution_claims(&mut raw);
+        meow_config::subscription::reconcile_contribution_claims(&mut raw, &prior_rules);
         raw
     };
     let change = config_change(format!("Deleted rule {index}")).field("index", index);
@@ -5537,7 +5549,7 @@ async fn put_configs(
     // URL changed are a different feed: their claims start empty —
     // trusting document-supplied sets there would let a stale or crafted
     // `applied-*` mark user content for removal.
-    {
+    let prior_rules = {
         let live = state.raw_config.read();
         let live_subs = live.subscriptions.as_deref().unwrap_or(&[]);
         if let Some(new_subs) = raw_config.subscriptions.as_mut() {
@@ -5559,11 +5571,15 @@ async fn put_configs(
                 }
             }
         }
-    }
+        live.rules.clone().unwrap_or_default()
+    };
     // The document may rewrite the sections independently of the
     // subscriptions it keeps — clamp claims to entries that actually
-    // made it into the PUT.
-    meow_config::subscription::reconcile_contribution_claims(&mut raw_config);
+    // made it into the PUT, and invalidate claims whose surviving copies
+    // can no longer be proven feed-owned (issue #1062 review: deleting
+    // one occurrence of a feed/operator duplicate must not transfer the
+    // feed's leniency to whichever copy survives).
+    meow_config::subscription::reconcile_contribution_claims(&mut raw_config, &prior_rules);
 
     // Semantic rebuild (proxy/rule parsing). Share the tunnel's resolver
     // slot so the rebuilt map's DIRECT adapter tracks later
@@ -5593,6 +5609,7 @@ async fn put_configs(
         state.provider_dialer_registry.clone(),
         state.tunnel.selection_backing(),
         state.tunnel.dns_outbound_cell(),
+        None,
     )
     .await
     {
@@ -5608,6 +5625,36 @@ async fn put_configs(
                 tracing::error!(
                     "config reload: rebuild failed ({e}); retrying leniently under force"
                 );
+                // Force degrades unrelated sections, never the rule-admission
+                // policy the document will persist. Validate that policy
+                // independently before the retry: the rebuild may stop on a
+                // proxy/DNS defect before it ever reaches rule parsing, and
+                // the verbatim fallback below must not become a persistence
+                // bypass (issue #1062).
+                let admission_raw = raw_config.clone();
+                let admission_cache_dir = cache_dir.clone();
+                let admission = match tokio::task::spawn_blocking(move || {
+                    meow_config::validate_rule_admission_candidate(
+                        &admission_raw,
+                        admission_cache_dir.as_deref(),
+                    )
+                })
+                .await
+                {
+                    Ok(admission) => admission,
+                    Err(join) => {
+                        return reload_rejected(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!("rule admission validation task failed: {join}"),
+                        );
+                    }
+                };
+                if let Err(rule_err) = admission {
+                    return reload_rejected(
+                        StatusCode::BAD_REQUEST,
+                        &format!("forced config violates rule admission policy: {rule_err}"),
+                    );
+                }
                 forced.push(e.to_string());
                 let mut lenient = raw_config.clone();
                 lenient.strict = Some(false);
@@ -5619,6 +5666,10 @@ async fn put_configs(
                     state.provider_dialer_registry.clone(),
                     state.tunnel.selection_backing(),
                     state.tunnel.dns_outbound_cell(),
+                    Some(meow_config::RuleAdmissionOverride {
+                        strict: meow_config::effective_rule_strict(raw_config.strict),
+                        strict_key_present: raw_config.strict.is_some(),
+                    }),
                 )
                 .await
                 {
@@ -5651,6 +5702,27 @@ async fn put_configs(
                                      is the candidate's ntp.dialer-proxy gate — a document \
                                      the build itself rejected there cannot be committed \
                                      verbatim: {e2}"
+                                ),
+                            );
+                        }
+                        // Same authoritative-verdict treatment for rule
+                        // admission (issue #1062 review): the retry parsed
+                        // the candidate's rules under the policy the document
+                        // will persist, so this failure re-occurs verbatim at
+                        // the next boot — it is not an unrelated defect force
+                        // may degrade, and the fallback must not launder it
+                        // into a commit. The pre-retry admission validation
+                        // already judges the same policy; this is the
+                        // defense-in-depth backstop for any divergence.
+                        if e2.chain().any(
+                            <dyn std::error::Error + 'static>::is::<
+                                meow_config::RuleAdmissionRejection,
+                            >,
+                        ) {
+                            return reload_rejected(
+                                StatusCode::BAD_REQUEST,
+                                &format!(
+                                    "config validation failed under force, and the failure                                      is the candidate's rule admission — a document the                                      build itself rejected there cannot be committed                                      verbatim: {e2}"
                                 ),
                             );
                         }

@@ -176,6 +176,12 @@ saved.
 `PUT /configs` accepts `{ "path": "/path/to/config.yaml" }` or
 `{ "payload": "<base64-yaml>" }`. Add `?force=true` to apply despite validation errors
 (logged). Returns 204 on success, or 400 `{ message }` on a parse/validation failure.
+Force is deliberately **not** an escape hatch for rule admission: the candidate's
+`rules:`/`sub-rules:`/local rule-provider payloads are always validated under the
+strictness the document itself will persist (strict unless it spells `strict: false`),
+and a rule-invalid document is rejected with 400 even under `?force=true`, because the
+next boot would reject it identically. Force only degrades non-rule defects — dead
+proxy nodes, unresolvable optional fields, and the other lenient-degradable sections.
 Changing or removing the configured `secret` requires a restart. A reload that changes
 it returns 400 even with `?force=true`.
 For `subscriptions:` entries kept by name+URL the daemon carries its

@@ -38,6 +38,7 @@ use crate::proxy_provider::{
     BACKGROUND_RETRY_MAX, BACKGROUND_RETRY_MIN, MAX_REVALIDATION_ATTEMPTS,
 };
 use crate::raw::RawRuleProvider;
+use crate::rule_parser::{diagnostic_source_component, rule_item_error};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -82,6 +83,203 @@ struct FetchContext {
     _dialer_registry: Option<meow_proxy::dialer::ProxyRegistry>,
 }
 
+/// Total ordering for one payload write to a rule-provider cache path.
+/// `instance` is assigned in commit order per path; `refresh` orders the
+/// initial commit write (0) against later refreshes of that same provider
+/// instance. Ordering by instance first is the cross-generation rule: any
+/// payload of a newer committed provider supersedes every payload of an
+/// older one, even when the older writer finishes later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CacheWriteGeneration {
+    instance: u64,
+    refresh: u64,
+}
+
+#[derive(Debug, Default)]
+struct CachePathWriteInner {
+    next_instance: u64,
+    highest_written: Option<CacheWriteGeneration>,
+}
+
+/// Write ordering shared by every provider instance targeting one canonical
+/// cache path. The state is kept alive by the providers and their in-flight
+/// writers; the process-wide registry below holds only a weak reference, so
+/// a removed provider generation cannot pin it — or its path entry — forever.
+#[derive(Debug)]
+struct CachePathWriteState {
+    key: PathBuf,
+    inner: parking_lot::Mutex<CachePathWriteInner>,
+}
+
+impl CachePathWriteState {
+    fn new(key: PathBuf) -> Self {
+        Self {
+            key,
+            inner: parking_lot::Mutex::new(CachePathWriteInner::default()),
+        }
+    }
+
+    /// Allocate the next instance slot in commit order. Holes left by
+    /// rejected candidates or dropped writers are harmless: only the order
+    /// of committed registrations matters.
+    fn register_instance(&self) -> u64 {
+        let mut inner = self.inner.lock();
+        let instance = inner.next_instance;
+        inner.next_instance = inner.next_instance.saturating_add(1);
+        instance
+    }
+
+    fn already_written_or_newer(&self, generation: CacheWriteGeneration) -> bool {
+        self.inner
+            .lock()
+            .highest_written
+            .is_some_and(|highest| highest >= generation)
+    }
+
+    /// Write `bytes` through scratch+rename iff `generation` is still the
+    /// newest payload scheduled for this path. The scratch write itself is
+    /// outside the mutex (scratch names are unique), while the generation
+    /// check and rename are one critical section: a newer writer either
+    /// renames after the older one and wins, or renames first and makes the
+    /// older one drop its scratch without renaming.
+    fn write_if_newest(&self, path: &Path, bytes: &[u8], generation: CacheWriteGeneration) -> bool {
+        if self.already_written_or_newer(generation) {
+            debug!(
+                "rule-provider cache: skipping generation {} write to {}: newer payload already written",
+                generation.refresh,
+                path.display()
+            );
+            return false;
+        }
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                warn!(
+                    "rule-provider cache: failed to create {}: {}",
+                    parent.display(),
+                    e
+                );
+                return false;
+            }
+        }
+        // Write-then-rename (the same pattern `save_config` uses): a
+        // `refresh()` and a commit's cache-first read can race outside the
+        // config lane — a truncate-in-place write could be torn mid-read,
+        // injecting mixed-generation bytes into the commit snapshot (issue
+        // #543 review). `.tmp` is appended to the full name (not
+        // `with_extension`) so `live.yaml` and `live.mrs` in the same dir
+        // never share a temp file, and the unique per-call suffix keeps two
+        // racing writes from splicing into each other (issue #543 review).
+        // Sweep scratch siblings a crashed writer orphaned (issue #621) —
+        // this fn only ever runs on blocking threads, so the read_dir is
+        // fine here.
+        meow_common::fs_util::sweep_scratch_siblings(path, meow_common::fs_util::SCRATCH_STALE_AGE);
+        let tmp = crate::unique_scratch_path(path);
+        if let Err(e) = std::fs::write(&tmp, bytes) {
+            let _ = std::fs::remove_file(&tmp);
+            warn!(
+                "rule-provider cache: failed to write {}: {}",
+                path.display(),
+                e
+            );
+            return false;
+        }
+
+        #[cfg(test)]
+        run_cache_write_test_hook(path);
+
+        let mut inner = self.inner.lock();
+        if inner
+            .highest_written
+            .is_some_and(|highest| highest >= generation)
+        {
+            drop(inner);
+            let _ = std::fs::remove_file(&tmp);
+            debug!(
+                "rule-provider cache: dropping stale generation {} write to {}",
+                generation.refresh,
+                path.display()
+            );
+            return false;
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => {
+                inner.highest_written = Some(generation);
+                debug!("rule-provider cache updated: {}", path.display());
+                true
+            }
+            Err(e) => {
+                drop(inner);
+                let _ = std::fs::remove_file(&tmp);
+                warn!(
+                    "rule-provider cache: failed to write {}: {}",
+                    path.display(),
+                    e
+                );
+                false
+            }
+        }
+    }
+}
+
+static CACHE_WRITE_REGISTRY: std::sync::OnceLock<
+    parking_lot::Mutex<HashMap<PathBuf, Weak<CachePathWriteState>>>,
+> = std::sync::OnceLock::new();
+
+impl Drop for CachePathWriteState {
+    /// Remove the weak index entry as the last provider/writer releases the
+    /// state — but only while the entry still points at *this* object. The
+    /// lookup's `Weak::upgrade` fails the moment the last strong reference
+    /// is gone, *before* this destructor runs, so a concurrent
+    /// [`cache_path_write_state`] can insert a live replacement under the
+    /// same key while this drop is still in flight (parked on the registry
+    /// lock, for example). Removing unconditionally would evict the
+    /// replacement's entry: the next generation would start an independent
+    /// ordering state and a stale writer could rename over the newer
+    /// committed payload after all (issue #1062 review). The identity
+    /// comparison is exact because this object's allocation is still live
+    /// while its destructor runs — no other object can occupy its address.
+    /// A later provider at the same path then starts a fresh ordering
+    /// generation — safe because no older writer for that path still exists.
+    fn drop(&mut self) {
+        #[cfg(test)]
+        run_cache_drop_test_hook(&self.key);
+        if let Some(registry) = CACHE_WRITE_REGISTRY.get() {
+            let mut entries = registry.lock();
+            if entries
+                .get(&self.key)
+                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+            {
+                entries.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Return the write-ordering state for `path`'s cache location. The key
+/// canonicalizes only the parent, never the final component
+/// ([`crate::safe_path::canonicalize_write_key`]): the writer renames onto
+/// the lexical path, and rename replaces a symlink rather than following
+/// it, so resolving the final component would rekey the path the moment
+/// the first write lands (issue #1062 review). The registry is a weak
+/// index, not an owner: entries are created when a provider with that
+/// cache path is built and upgraded by replacement config generations
+/// targeting the same file, so their commit ordering is comparable. `Drop`
+/// removes the entry when neither a live provider nor an in-flight writer
+/// owns the state — by identity, so a drop already in flight while its
+/// replacement installs cannot evict the live entry; unrelated paths never
+/// share ordering.
+fn cache_path_write_state(path: &Path) -> Arc<CachePathWriteState> {
+    let registry = CACHE_WRITE_REGISTRY.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let key = crate::safe_path::canonicalize_write_key(path);
+    let mut entries = registry.lock();
+    if let Some(state) = entries.get(&key).and_then(Weak::upgrade) {
+        return state;
+    }
+    let state = Arc::new(CachePathWriteState::new(key.clone()));
+    entries.insert(key, Arc::downgrade(&state));
+    state
+}
+
 /// A loaded rule-provider. Cheap to share via `Arc`; rule-set reads are
 /// protected by a short-held `RwLock` (just a pointer swap on write);
 /// refresh parse work runs on a blocking thread (ADR-0008 §7 sub-area 3).
@@ -123,13 +321,19 @@ pub struct RuleProvider {
     /// restart, which loads cache-first, starts from the newest refresh
     /// instead of the initial-load-era file (issue #543).
     cache_path: Option<PathBuf>,
-    /// Serializes `write_cache` across concurrent `refresh()` calls —
-    /// a supervisor tick and a `PUT /providers/rules/{name}` can run at
-    /// once, and without ordering a slow writer carrying an older payload
-    /// could win the rename last (issue #621). The `u64` is the highest
-    /// refresh generation already persisted; an older generation
-    /// acquiring the lock after a newer one wrote skips its write.
-    cache_write_lock: Arc<parking_lot::Mutex<u64>>,
+    /// Write ordering shared by every provider instance targeting
+    /// `cache_path`. The per-path critical section orders concurrent
+    /// refreshes of this instance (issue #621) and, because the state is
+    /// shared across config generations, also prevents a deferred writer
+    /// owned by a replaced provider from renaming over the newer committed
+    /// generation (issue #1062 BREAKER review).
+    cache_write_state: Option<Arc<CachePathWriteState>>,
+    /// This provider instance's commit-order slot at `cache_path`, assigned
+    /// once by the commit hook. Kept behind a mutex rather than embedded in
+    /// the generation calculation so a refresh that somehow runs before the
+    /// hook still has a deterministic slot, while normal committed providers
+    /// are ordered by the hook alone.
+    cache_instance: parking_lot::Mutex<Option<u64>>,
     /// Highest refresh generation installed into `self.rules`. A stale
     /// refresh that finishes parsing last must not regress live memory
     /// just because its cache write was already (correctly) skipped —
@@ -144,6 +348,14 @@ pub struct RuleProvider {
     /// committed ([`Self::spawn_initial_fetch`]): a candidate that is built
     /// twice, or never committed, records nothing.
     load_note: parking_lot::Mutex<Option<LoadNote>>,
+    /// A downloaded payload the load parsed but must not persist yet:
+    /// the cache is shared with the committed config, and the candidate
+    /// this provider was built for can still lose admission and never
+    /// commit — persisting at load time poisoned the on-disk cache a
+    /// restart reads first with bytes the rejected candidate fetched
+    /// (issue #1062 review). [`Self::spawn_initial_fetch`] drains it at
+    /// the commit point; a provider that never commits drops it here.
+    pending_cache_write: parking_lot::Mutex<Option<Vec<u8>>>,
     /// Holds a payload: false only for the empty set a provider whose
     /// payload was unavailable is registered with, until one lands.
     filled: AtomicBool,
@@ -270,6 +482,34 @@ impl RuleProvider {
         refreshed
     }
 
+    /// Register this provider instance in the commit order of its cache
+    /// path, once. `spawn_initial_fetch` — the in-tree commit hook — calls
+    /// this before any write it spawns; the lazy fallback inside
+    /// [`Self::cache_write_target`] only covers direct uses outside that
+    /// contract. No write path holds the per-path state lock while taking
+    /// this instance mutex, so the two locks cannot invert.
+    fn register_cache_instance(&self) -> Option<u64> {
+        let state = self.cache_write_state.as_ref()?;
+        let mut instance = self.cache_instance.lock();
+        if instance.is_none() {
+            *instance = Some(state.register_instance());
+        }
+        *instance
+    }
+
+    /// The ordered write identity for refresh generation `refresh` (0 is
+    /// the initial commit write), or `None` when this provider has no
+    /// on-disk cache.
+    fn cache_write_target(
+        &self,
+        refresh: u64,
+    ) -> Option<(PathBuf, Arc<CachePathWriteState>, CacheWriteGeneration)> {
+        let path = self.cache_path.clone()?;
+        let state = self.cache_write_state.as_ref().cloned()?;
+        let instance = self.register_cache_instance()?;
+        Some((path, state, CacheWriteGeneration { instance, refresh }))
+    }
+
     async fn fetch_and_install(&self) -> Result<()> {
         let bytes = match self.provider_type {
             ProviderType::Http => {
@@ -317,15 +557,21 @@ impl RuleProvider {
         let strict = self.strict;
         let ctx_clone = self.ctx.clone();
         let format = self.format;
-        let cache_path = self.cache_path.clone();
-        let cache_write_lock = Arc::clone(&self.cache_write_lock);
+        let cache_write = self.cache_write_target(gen);
         // A file provider's refresh re-reads user-authored bytes, so the
         // REMATCH-NAME gate that armed at load applies again; http bytes
         // stay third-party content (issue #974).
         let local = self.provider_type == ProviderType::File;
+        let provider_name = self.name.clone();
+        let vehicle = self.vehicle.clone();
         let (boxed, parsed_as) = crate::spawn_blocking_with_current_dispatcher(move || {
+            let source = if local {
+                provider_payload_source(&provider_name, "file", Some(&vehicle))
+            } else {
+                provider_payload_source(&provider_name, "http", None)
+            };
             let parsed = parse_bytes_to_ruleset_with_format(
-                &bytes, behavior, format, &ctx_clone, strict, local,
+                &bytes, behavior, format, &ctx_clone, strict, local, &source,
             )?;
             // Persist the payload only *after* the parse succeeds so the
             // cache always holds the last usable payload — a cache-first
@@ -333,11 +579,8 @@ impl RuleProvider {
             // initial-load-era file (issue #543). The
             // write+rename runs on this blocking thread: synchronous fs
             // I/O on the async worker can stall the executor (issue #621).
-            if let Some(path) = &cache_path {
-                let mut written_gen = cache_write_lock.lock();
-                if *written_gen < gen && write_cache(path, &bytes) {
-                    *written_gen = gen;
-                }
+            if let Some((path, state, generation)) = cache_write {
+                state.write_if_newest(&path, &bytes, generation);
             }
             Ok::<_, anyhow::Error>(parsed)
         })
@@ -425,16 +668,45 @@ impl RuleProvider {
     /// is owed. A load failure is recorded here too, once. [`crate::rule_provider_refresh::RefreshSupervisor::reconcile`]
     /// calls it for every committed provider.
     pub fn spawn_initial_fetch(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        // This is the provider commit hook in every in-tree registry
+        // install. Commit-order registration must happen even when no
+        // initial payload is owed: later refresh writes are ordered against
+        // replacement provider generations by the instance slot assigned
+        // here (issue #1062 BREAKER review).
+        self.register_cache_instance();
         match self.load_note.lock().take() {
             Some(LoadNote::Failed(error)) => self.logbook_failed(&error),
             Some(LoadNote::Fresh) => self.logbook_updated(None, self.rule_count()),
             None => {}
+        }
+        // The commit point: the download this provider's load parsed may
+        // now persist — a candidate that never reaches here drops the
+        // bytes unwritten, so a rejected config can no longer poison the
+        // on-disk cache the committed config's next boot reads (issue
+        // #1062 review).
+        if let Some(bytes) = self.pending_cache_write.lock().take() {
+            self.persist_committed_cache(bytes);
         }
         let owed = std::mem::replace(&mut *self.initial_fetch.lock(), InitialFetch::Settled);
         if matches!(owed, InitialFetch::Settled) {
             return None;
         }
         Some(tokio::spawn(initial_fetch_loop(Arc::downgrade(self), owed)))
+    }
+
+    /// Persist the load-time download now that the provider is committed.
+    /// The write is this instance's refresh generation 0 — any refresh of
+    /// the same instance is newer — inside the cross-instance ordering
+    /// refresh-time writes follow. It runs on a blocking thread for the
+    /// same reason as those writes (synchronous fs I/O stalls the async
+    /// executor, issue #621).
+    fn persist_committed_cache(&self, bytes: Vec<u8>) {
+        let Some((path, state, generation)) = self.cache_write_target(0) else {
+            return;
+        };
+        tokio::task::spawn_blocking(move || {
+            state.write_if_newest(&path, &bytes, generation);
+        });
     }
 
     fn owe(&self, owed: InitialFetch) {
@@ -613,13 +885,11 @@ impl PrefetchedPayloads {
 enum Prefetched {
     /// Bytes parsed as-is: a `file` payload, or one a caller supplied.
     Fresh(Vec<u8>),
-    /// An http download that just completed. The first load pass that
-    /// parses it writes the provider's cache, so the cache only ever holds
-    /// a payload that parsed.
-    Downloaded {
-        bytes: Vec<u8>,
-        persisted: AtomicBool,
-    },
+    /// An http download that just completed. A load pass that parses it
+    /// stashes it on the provider for the commit point to persist, so the
+    /// cache only ever holds a payload that parsed *and* survived
+    /// admission (issue #1062 review).
+    Downloaded { bytes: Vec<u8> },
     /// An http provider's on-disk cache, read without a request.
     Cached {
         bytes: Vec<u8>,
@@ -798,10 +1068,7 @@ fn download_all(downloads: Vec<Download>, deadline: Option<Duration>) -> Vec<(St
         .zip(states.iter_mut())
         .map(|(name, state)| {
             let entry = match std::mem::replace(state, DownloadState::Taken) {
-                DownloadState::Done(Ok(bytes)) => Prefetched::Downloaded {
-                    bytes,
-                    persisted: AtomicBool::new(false),
-                },
+                DownloadState::Done(Ok(bytes)) => Prefetched::Downloaded { bytes },
                 DownloadState::Done(Err(e)) => {
                     debug!("rule-provider '{name}': download failed: {e}");
                     Prefetched::Failed(e)
@@ -952,7 +1219,15 @@ pub fn prefetch_payloads_within(
             Ok(entry) => {
                 out.entries.insert(name.clone(), entry);
             }
-            Err(e) => warn!("rule-provider '{}': payload prefetch failed: {:#}", name, e),
+            Err(e) => {
+                warn!("rule-provider '{}': payload prefetch failed: {:#}", name, e);
+                // The load passes consume this same verdict instead of
+                // re-acquiring the payload: one (re)load must never judge
+                // one set of bytes and install another read afterward
+                // (issue #1062 review).
+                out.entries
+                    .insert(name.clone(), Prefetched::Failed(format!("{e:#}")));
+            }
         }
     }
     out.entries.extend(download_all(downloads, deadline));
@@ -1075,6 +1350,41 @@ pub fn load_providers_prefetched(
     strict: bool,
     dropped: &mut DroppedProviders,
 ) -> Result<HashMap<String, Arc<RuleProvider>>, anyhow::Error> {
+    load_providers_prefetched_split(
+        raw_providers,
+        cache_dir,
+        ctx,
+        default_proxy,
+        lookup,
+        prefetched,
+        dialer_registry,
+        strict,
+        strict,
+        dropped,
+    )
+}
+
+/// [`load_providers_prefetched`] with issue #1062's split admission:
+/// `strict` remains the broad provider-definition/remote-feed policy, while
+/// `local_payload_strict` independently controls operator-authored
+/// `file:`/`inline:` payload entries. Omitted `strict` callers pass
+/// `(false, true)`; explicit values pass the same value for both.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct piece of one provider's load context"
+)]
+pub fn load_providers_prefetched_split(
+    raw_providers: &HashMap<String, RawRuleProvider>,
+    cache_dir: Option<&Path>,
+    ctx: &ParserContext,
+    default_proxy: Option<&Arc<dyn Proxy>>,
+    lookup: ProxyLookup<'_>,
+    prefetched: &PrefetchedPayloads,
+    dialer_registry: Option<&meow_proxy::dialer::ProxyRegistry>,
+    strict: bool,
+    local_payload_strict: bool,
+    dropped: &mut DroppedProviders,
+) -> Result<HashMap<String, Arc<RuleProvider>>, anyhow::Error> {
     let mut out = HashMap::new();
     if raw_providers.is_empty() {
         return Ok(out);
@@ -1099,6 +1409,7 @@ pub fn load_providers_prefetched(
             None
         };
         let payload = prefetched.entries.get(name);
+        let local_payload = matches!(cfg.provider_type.as_str(), "inline" | "file");
         match load_one(
             name,
             cfg,
@@ -1109,6 +1420,7 @@ pub fn load_providers_prefetched(
             prefetched.user_agent(),
             dialer_registry,
             strict,
+            local_payload_strict,
         ) {
             Ok(provider) => {
                 debug!(
@@ -1145,10 +1457,28 @@ pub fn load_providers_prefetched(
                 }
                 out.insert(name.clone(), Arc::new(*provider));
             }
-            Err(e) if strict => {
-                return Err(anyhow::anyhow!(
-                    "rule-provider '{name}' failed to load (strict mode): {e:#}"
-                ));
+            Err(e)
+                if strict
+                    || (local_payload
+                        && local_payload_strict
+                        && matches!(e, LoadError::Payload(_))) =>
+            {
+                // A local payload parse failure is operator-authored rule
+                // content the document will persist: it is an authoritative
+                // rule-admission verdict, not an environment defect force
+                // may degrade. Tag it so the forced API fallback can never
+                // launder it into a verbatim commit (issue #1062 review) —
+                // an externally mutable `file:` payload can validate clean
+                // and still be replaced before the lenient retry rereads
+                // it, so the retry's own verdict must carry the type.
+                // Remote/http acquisition failures deliberately stay
+                // untyped: feed outages are the degradation force exists
+                // for.
+                let err = anyhow::anyhow!("rule-provider '{name}' failed to load: {e:#}");
+                if local_payload && matches!(e, LoadError::Payload(_)) {
+                    return Err(crate::rule_admission_err(&err));
+                }
+                return Err(err);
             }
             Err(e) => {
                 warn!("Failed to load rule-provider '{}': {:#}", name, e);
@@ -1240,21 +1570,22 @@ fn load_one(
     fetch_user_agent: Option<&str>,
     dialer_registry: Option<&meow_proxy::dialer::ProxyRegistry>,
     strict: bool,
+    local_payload_strict: bool,
 ) -> Result<RuleProvider, LoadError> {
     let behavior: RuleSetBehavior = cfg
         .behavior
         .parse()
         .map_err(|e: String| LoadError::Defect(anyhow!("{e}")))?;
     match cfg.provider_type.as_str() {
-        "inline" => load_inline(name, cfg, behavior, ctx, strict),
+        "inline" => load_inline(name, cfg, behavior, ctx, local_payload_strict),
         "file" => load_file(
             name,
             cfg,
             cache_dir,
             behavior,
             ctx,
-            prefetched.and_then(Prefetched::bytes),
-            strict,
+            prefetched,
+            local_payload_strict,
         ),
         "http" => load_http(
             name,
@@ -1312,17 +1643,86 @@ fn filter_malformed_rematch_entries(
         .collect()
 }
 
+/// A payload entry with its one-based position in the original payload
+/// document. Blank and comment entries still occupy positions; they are
+/// filtered only after indexing so diagnostics do not renumber user input.
+#[derive(Clone)]
+struct PayloadEntry {
+    index: usize,
+    text: String,
+}
+
+fn indexed_entries(entries: &[String]) -> Vec<PayloadEntry> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, text)| PayloadEntry {
+            index,
+            text: text.clone(),
+        })
+        .collect()
+}
+
+/// Diagnostic source for one payload parse. Provider names and payload
+/// paths are operator input of arbitrary length, so each component is
+/// excerpted before joining — the structural `"payload"` suffix must
+/// survive even for a near-PATH_MAX file name (issue #1062 review).
+fn provider_payload_source(provider_name: &str, kind: &str, vehicle: Option<&str>) -> String {
+    let name = diagnostic_source_component(provider_name);
+    match vehicle {
+        Some(vehicle) => format!(
+            "rule-provider '{name}' {kind} '{}' payload",
+            diagnostic_source_component(vehicle)
+        ),
+        None => format!("rule-provider '{name}' {kind} payload"),
+    }
+}
+
+/// Checked payload construction with the source/item/quoted-entry contract
+/// of issue #1062. This reuses the same behavior-specific builders as
+/// [`build_rule_set_checked`]; only the diagnostic framing differs.
+fn build_indexed_rule_set_checked(
+    behavior: RuleSetBehavior,
+    entries: &[PayloadEntry],
+    ctx: &ParserContext,
+    source: &str,
+) -> Result<Box<dyn RuleSet>, String> {
+    macro_rules! build {
+        ($builder:expr) => {{
+            let mut builder = $builder;
+            for entry in entries {
+                builder.push_checked(&entry.text).map_err(|reason| {
+                    rule_item_error(source, entry.index, entry.text.trim(), &reason)
+                })?;
+            }
+            builder.build()
+        }};
+    }
+    match behavior {
+        RuleSetBehavior::Domain => Ok(Box::new(build!(
+            meow_rules::rule_set::DomainRuleSetBuilder::new()
+        ))),
+        RuleSetBehavior::IpCidr => Ok(Box::new(build!(
+            meow_rules::rule_set::IpCidrRuleSetBuilder::new()
+        ))),
+        RuleSetBehavior::Classical => Ok(Box::new(build!(
+            meow_rules::rule_set::ClassicalRuleSetBuilder::new(ctx)
+        ))),
+    }
+}
+
 /// Parse payload bytes into a rule set, honoring `strict` per-entry: strict
-/// uses [`build_rule_set_checked`] so one malformed line fails the payload
-/// instead of installing a partial set (issue #533).
+/// uses the checked behavior-specific builders so one malformed line fails
+/// the payload instead of installing a partial set (issue #533).
 fn entries_to_rule_set(
     behavior: RuleSetBehavior,
     entries: &[String],
     ctx: &ParserContext,
     strict: bool,
+    source: &str,
 ) -> Result<Box<dyn RuleSet>, LoadError> {
     if strict {
-        build_rule_set_checked(behavior, entries, ctx)
+        build_indexed_rule_set_checked(behavior, &indexed_entries(entries), ctx, source)
             .map_err(|e| LoadError::Payload(anyhow!("{e}")))
     } else {
         // Inline `payload:` is authored in the config itself — local: a
@@ -1350,7 +1750,8 @@ fn load_inline(
             "rule-provider '{name}': inline type requires `payload:`"
         ))
     })?;
-    let rules = entries_to_rule_set(behavior, payload, ctx, strict)?;
+    let source = provider_payload_source(name, "inline", None);
+    let rules = entries_to_rule_set(behavior, payload, ctx, strict, &source)?;
     // `format:` does not apply to a payload written in the config itself,
     // but a declared one is still what the provider reports.
     let declared = parse_explicit_format(cfg)
@@ -1379,7 +1780,7 @@ fn load_file(
     cache_dir: Option<&Path>,
     behavior: RuleSetBehavior,
     ctx: &ParserContext,
-    prefetched: Option<&[u8]>,
+    prefetched: Option<&Prefetched>,
     strict: bool,
 ) -> Result<RuleProvider, LoadError> {
     if cfg.interval.is_some_and(|i| i > 0) {
@@ -1419,7 +1820,27 @@ fn load_file(
     );
     let bytes_owned;
     let bytes: &[u8] = match prefetched {
-        Some(b) => b,
+        Some(Prefetched::Failed(e)) => {
+            return Err(LoadError::Acquisition(
+                Box::new(provider),
+                anyhow!(e.clone()),
+            ));
+        }
+        Some(Prefetched::Pending(_)) => {
+            return Err(LoadError::Acquisition(
+                Box::new(provider),
+                anyhow!("file payload prefetch finished without bytes"),
+            ));
+        }
+        Some(entry) => match entry.bytes() {
+            Some(bytes) => bytes,
+            None => {
+                return Err(LoadError::Acquisition(
+                    Box::new(provider),
+                    anyhow!("file payload prefetch carried neither bytes nor an error"),
+                ));
+            }
+        },
         None => match std::fs::read(&path) {
             Ok(b) => {
                 bytes_owned = b;
@@ -1438,9 +1859,16 @@ fn load_file(
     };
     // A file provider's payload is user-authored bytes — local for the
     // REMATCH-NAME structural gate (issue #974).
-    let parsed =
-        parse_bytes_to_ruleset_with_format(bytes, behavior, explicit_format, ctx, strict, true)
-            .map_err(LoadError::Payload)?;
+    let parsed = parse_bytes_to_ruleset_with_format(
+        bytes,
+        behavior,
+        explicit_format,
+        ctx,
+        strict,
+        true,
+        &provider_payload_source(name, "file", Some(&path.display().to_string())),
+    )
+    .map_err(LoadError::Payload)?;
     provider.fill_fresh(parsed);
     Ok(provider)
 }
@@ -1514,10 +1942,7 @@ fn load_http(
                     download_proxy,
                     &with_user_agent(headers, fetch_user_agent),
                 )
-                .map(|bytes| Prefetched::Downloaded {
-                    bytes,
-                    persisted: AtomicBool::new(false),
-                }),
+                .map(|bytes| Prefetched::Downloaded { bytes }),
             };
             match fetched {
                 Ok(entry) => {
@@ -1532,7 +1957,15 @@ fn load_http(
         }
     };
     let parse = |bytes: &[u8]| {
-        parse_bytes_to_ruleset_with_format(bytes, behavior, explicit_format, ctx, strict, false)
+        parse_bytes_to_ruleset_with_format(
+            bytes,
+            behavior,
+            explicit_format,
+            ctx,
+            strict,
+            false,
+            &provider_payload_source(name, "http", None),
+        )
     };
     match entry {
         // Caller-supplied bytes for an http provider are still remote
@@ -1548,7 +1981,7 @@ fn load_http(
                 ));
             }
         },
-        Prefetched::Downloaded { bytes, persisted } => {
+        Prefetched::Downloaded { bytes } => {
             match parse(bytes) {
                 // Remote bytes are third-party content: a strict parse
                 // defect degrades to the acquisition shape rather than
@@ -1564,11 +1997,13 @@ fn load_http(
                 Ok(parsed) => provider.fill_fresh(parsed),
             }
             // Rejected bytes never reach the cache — only a payload that
-            // parsed is persisted.
-            if let Some(path) = &cache_path {
-                if !persisted.swap(true, Ordering::Relaxed) {
-                    write_cache(path, bytes);
-                }
+            // parsed is persisted, and only once the provider commits:
+            // this load happens before admission, so writing here would
+            // persist a rejected candidate's download into the shared
+            // cache the unchanged config's next boot reads first (issue
+            // #1062 review). The stash is taken at the commit point.
+            if cache_path.is_some() {
+                *provider.pending_cache_write.lock() = Some(bytes.clone());
             }
         }
         Prefetched::Cached { bytes, modified } => match parse(bytes) {
@@ -1632,6 +2067,7 @@ fn make_provider(
         .as_secs();
     // Empty until a payload lands (`swap_rules`).
     let rules_arc: Arc<dyn RuleSet> = Arc::from(empty_rule_set(behavior, &ctx));
+    let cache_write_state = cache_path.as_deref().map(cache_path_write_state);
     RuleProvider {
         name: name.to_string(),
         provider_type,
@@ -1646,13 +2082,15 @@ fn make_provider(
         format,
         payload_format: parking_lot::Mutex::new(format.unwrap_or(RuleSetFormat::Yaml)),
         cache_path,
-        cache_write_lock: Arc::new(parking_lot::Mutex::new(0)),
+        cache_write_state,
+        cache_instance: parking_lot::Mutex::new(None),
         install_gen: parking_lot::Mutex::new(0),
-        // Starts at 1 so the first refresh (gen 1) beats the initial
-        // `written_gen` of 0 under `cache_write_lock`.
+        // Starts at 1 so the first refresh (gen 1) is newer than this
+        // instance's initial commit write (refresh generation 0).
         refresh_gen: meow_common::atomic::AtomicU::new(1),
         initial_fetch: parking_lot::Mutex::new(InitialFetch::Settled),
         load_note: parking_lot::Mutex::new(None),
+        pending_cache_write: parking_lot::Mutex::new(None),
         filled: AtomicBool::new(false),
     }
 }
@@ -1748,35 +2186,37 @@ fn parse_bytes_to_ruleset_with_format(
     ctx: &ParserContext,
     strict: bool,
     local: bool,
+    source: &str,
 ) -> Result<(Box<dyn RuleSet>, RuleSetFormat)> {
     let use_mrs = explicit_format == Some(RuleSetFormat::Mrs) || is_mrs_bytes(bytes);
     if use_mrs {
         return build_rule_set_from_mrs_with_behavior(bytes, ctx, Some(behavior), strict)
             .map(|rules| (rules, RuleSetFormat::Mrs))
-            .map_err(|e| anyhow!("mrs parse error: {e}"));
+            .map_err(|e| anyhow!("{source}: mrs parse error: {e}"));
     }
-    let text = std::str::from_utf8(bytes).context("payload is not valid UTF-8")?;
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| anyhow!("{source}: payload is not valid UTF-8"))?;
     let format = explicit_format.unwrap_or(RuleSetFormat::Yaml);
     let entries = match format {
-        RuleSetFormat::Yaml => parse_yaml_payload(text, strict)?,
+        RuleSetFormat::Yaml => parse_yaml_payload(text, strict, source)?,
         RuleSetFormat::Text => parse_text_payload(text),
         RuleSetFormat::Mrs => unreachable!("handled above"),
     };
     if strict {
-        return build_rule_set_checked(behavior, &entries, ctx)
+        return build_indexed_rule_set_checked(behavior, &entries, ctx, source)
             .map(|rules| (rules, format))
-            .map_err(|e| anyhow!("rule-set entry error: {e}"));
+            .map_err(|e| anyhow!("{e}"));
     }
-    let mut entries = entries;
+    let mut entries: Vec<String> = entries.into_iter().map(|entry| entry.text).collect();
     if local {
         entries = filter_malformed_rematch_entries(&entries, behavior, ctx);
     }
     Ok((build_rule_set(behavior, &entries, ctx), format))
 }
 
-fn parse_yaml_payload(raw: &str, strict: bool) -> Result<Vec<String>> {
+fn parse_yaml_payload(raw: &str, strict: bool, source: &str) -> Result<Vec<PayloadEntry>> {
     if !crate::yaml_within_depth(raw) {
-        return Err(anyhow!("rule-set yaml exceeds the nesting-depth limit"));
+        return Err(anyhow!("{source}: yaml exceeds the nesting-depth limit"));
     }
     // The whole document is converted up front — intentionally
     // fail-closed: a `!tag` node or complex mapping key anywhere in the
@@ -1784,20 +2224,28 @@ fn parse_yaml_payload(raw: &str, strict: bool) -> Result<Vec<String>> {
     // slipping part of it through (`reject_unsupported_tags` in the
     // shared ingest options backs this at the parser level).
     let root: serde_json::Value =
-        crate::parse_yaml_value(raw).context("rule-set yaml parse error")?;
+        crate::parse_yaml_value(raw).map_err(|e| anyhow!("{source}: yaml parse error: {e}"))?;
     let payload = root
         .get("payload")
-        .ok_or_else(|| anyhow!("rule-set yaml missing 'payload' key"))?
+        .ok_or_else(|| anyhow!("{source}: yaml missing 'payload' key"))?
         .as_array()
-        .ok_or_else(|| anyhow!("rule-set 'payload' is not a sequence"))?;
+        .ok_or_else(|| anyhow!("{source}: 'payload' is not a sequence"))?;
     let mut entries = Vec::with_capacity(payload.len());
     for (i, v) in payload.iter().enumerate() {
         match v.as_str() {
-            Some(s) if !s.trim().is_empty() => entries.push(s.trim().to_string()),
+            Some(s) if !s.trim().is_empty() => entries.push(PayloadEntry {
+                index: i,
+                text: s.trim().to_string(),
+            }),
             // Non-string items are silently dropped leniently (mihomo
             // parity); strict treats them as a malformed payload.
             None if strict => {
-                return Err(anyhow!("rule-set 'payload' item {i} is not a string"));
+                return Err(anyhow!(rule_item_error(
+                    source,
+                    i,
+                    &v.to_string(),
+                    "payload item is not a string",
+                )));
             }
             _ => {}
         }
@@ -1805,11 +2253,17 @@ fn parse_yaml_payload(raw: &str, strict: bool) -> Result<Vec<String>> {
     Ok(entries)
 }
 
-fn parse_text_payload(raw: &str) -> Vec<String> {
+fn parse_text_payload(raw: &str) -> Vec<PayloadEntry> {
     raw.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(std::string::ToString::to_string)
+        .enumerate()
+        .filter(|(_, line)| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#')
+        })
+        .map(|(index, line)| PayloadEntry {
+            index,
+            text: line.trim().to_string(),
+        })
         .collect()
 }
 
@@ -1825,8 +2279,15 @@ pub(crate) fn payload_entries_for_scan(cfg: &RawRuleProvider, text: &str) -> Opt
         .flatten()
         .unwrap_or(RuleSetFormat::Yaml);
     match format {
-        RuleSetFormat::Yaml => parse_yaml_payload(text, false).ok(),
-        RuleSetFormat::Text => Some(parse_text_payload(text)),
+        RuleSetFormat::Yaml => parse_yaml_payload(text, false, "rule-provider payload scan")
+            .ok()
+            .map(|entries| entries.into_iter().map(|entry| entry.text).collect()),
+        RuleSetFormat::Text => Some(
+            parse_text_payload(text)
+                .into_iter()
+                .map(|entry| entry.text)
+                .collect(),
+        ),
         // MRS bytes are skipped upstream of this call; a declared-mrs
         // provider whose bytes are not MRS decodes as nothing the geo
         // regexes could read anyway — let the caller scan raw text.
@@ -1858,7 +2319,11 @@ pub(crate) fn payload_entries_for_scan(cfg: &RawRuleProvider, text: &str) -> Opt
 /// [`validate_paths`] exactly once before any fetch/load pass, so only that
 /// call passes `true` — otherwise the same warn would fire up to three times
 /// per provider per rebuild (validate, prefetch, and load all resolve).
-fn resolve_path(
+///
+/// `pub(crate)` so the forced-admission stand-in mirror in `lib.rs` can
+/// replicate the boot's path gate verdict exactly — a definition whose path
+/// fails containment can never register, in any mode (issue #1062 review).
+pub(crate) fn resolve_path(
     cfg: &RawRuleProvider,
     cache_dir: Option<&Path>,
     name: &str,
@@ -1978,43 +2443,93 @@ pub(crate) async fn fetch_http_async(
     internal_http::fetch(url, proxy, headers).await
 }
 
-fn write_cache(path: &Path, bytes: &[u8]) -> bool {
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            warn!(
-                "rule-provider cache: failed to create {}: {}",
-                parent.display(),
-                e
-            );
-            return false;
+/// Test-only synchronization point inside the cache writer. Hooks are keyed
+/// by the exact target path so parallel cache tests on other temporary
+/// directories never observe them, and the closure is cloned out before it
+/// runs so a blocking hook cannot deadlock hook registration.
+#[cfg(test)]
+type CacheWriteTestHook = Arc<dyn Fn() + Send + Sync + 'static>;
+
+#[cfg(test)]
+fn cache_write_test_hooks() -> &'static parking_lot::Mutex<HashMap<PathBuf, CacheWriteTestHook>> {
+    static HOOKS: std::sync::OnceLock<parking_lot::Mutex<HashMap<PathBuf, CacheWriteTestHook>>> =
+        std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn run_cache_write_test_hook(path: &Path) {
+    let hook = cache_write_test_hooks().lock().get(path).cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+struct CacheWriteTestHookGuard {
+    path: PathBuf,
+}
+
+#[cfg(test)]
+impl CacheWriteTestHookGuard {
+    fn install(path: &Path, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        cache_write_test_hooks()
+            .lock()
+            .insert(path.to_path_buf(), Arc::new(hook));
+        Self {
+            path: path.to_path_buf(),
         }
     }
-    // Write-then-rename (the same pattern `save_config` uses): a
-    // `refresh()` and a commit's cache-first read can race outside the
-    // config lane — a truncate-in-place write could be torn mid-read,
-    // injecting mixed-generation bytes into the commit snapshot (issue
-    // #543 review).
-    // `.tmp` is appended to the full name (not `with_extension`) so
-    // `live.yaml` and `live.mrs` in the same dir never share a temp file,
-    // and the unique per-call suffix keeps two racing `refresh()` writes
-    // (supervisor tick vs `PUT /providers/rules/{name}`, neither laned)
-    // from splicing into each other (issue #543 review). Sweep scratch
-    // siblings a crashed writer orphaned (issue #621) — this fn only ever
-    // runs on blocking threads, so the read_dir is fine here.
-    meow_common::fs_util::sweep_scratch_siblings(path, meow_common::fs_util::SCRATCH_STALE_AGE);
-    let tmp = crate::unique_scratch_path(path);
-    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
-        warn!(
-            "rule-provider cache: failed to write {}: {}",
-            path.display(),
-            e
-        );
-        false
-    } else {
-        debug!("rule-provider cache updated: {}", path.display());
-        true
+}
+
+#[cfg(test)]
+impl Drop for CacheWriteTestHookGuard {
+    fn drop(&mut self) {
+        cache_write_test_hooks().lock().remove(&self.path);
+    }
+}
+
+/// Test-only synchronization point inside the write-state destructor,
+/// run *before* the registry lock is taken so a test can park a dropping
+/// state mid-eviction and stage the lookup that replaces it. Keyed by the
+/// registry key exact-match like the write hooks: parallel cache tests on
+/// other temporary directories never observe them.
+#[cfg(test)]
+fn cache_drop_test_hooks() -> &'static parking_lot::Mutex<HashMap<PathBuf, CacheWriteTestHook>> {
+    static HOOKS: std::sync::OnceLock<parking_lot::Mutex<HashMap<PathBuf, CacheWriteTestHook>>> =
+        std::sync::OnceLock::new();
+    HOOKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn run_cache_drop_test_hook(key: &Path) {
+    let hook = cache_drop_test_hooks().lock().get(key).cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+struct CacheDropTestHookGuard {
+    key: PathBuf,
+}
+
+#[cfg(test)]
+impl CacheDropTestHookGuard {
+    fn install(key: &Path, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        cache_drop_test_hooks()
+            .lock()
+            .insert(key.to_path_buf(), Arc::new(hook));
+        Self {
+            key: key.to_path_buf(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CacheDropTestHookGuard {
+    fn drop(&mut self) {
+        cache_drop_test_hooks().lock().remove(&self.key);
     }
 }
 
@@ -2248,6 +2763,41 @@ mod tests {
         );
     }
 
+    /// Issue #1062 review: the diagnostic source is assembled from bounded
+    /// input components. A huge provider name or near-PATH_MAX payload path
+    /// is excerpted before joining, so the structural payload suffix is
+    /// never pushed out of the diagnostic frame.
+    #[test]
+    fn payload_source_bounds_input_components() {
+        let name = "n".repeat(600);
+        let path = format!("/{}/payload.yaml", "p".repeat(600));
+        let source = provider_payload_source(&name, "file", Some(&path));
+        assert!(
+            source.len() < 640,
+            "bounded source, got {} bytes",
+            source.len()
+        );
+        assert!(
+            source.ends_with("' payload"),
+            "source shape survives: {source}"
+        );
+        assert!(
+            source.contains('…'),
+            "component truncation is marked: {source}"
+        );
+        assert!(
+            !source.contains(&name),
+            "the full provider name is never echoed"
+        );
+        assert!(!source.contains(&path), "the full path is never echoed");
+
+        assert_eq!(
+            provider_payload_source("p", "file", Some("/tmp/p.yaml")),
+            "rule-provider 'p' file '/tmp/p.yaml' payload",
+            "ordinary-length components stay verbatim"
+        );
+    }
+
     #[test]
     fn mrs_format_auto_detected_by_magic_bytes() {
         let bytes = write_ruleset_mrs(TYPE_DOMAIN, &["example.com", "+.foo.com"]).unwrap();
@@ -2275,6 +2825,95 @@ mod tests {
         let p = out.get("mrs-test").expect("provider should load");
         assert_eq!(p.rule_count(), 2);
         assert_eq!(p.format(), RuleSetFormat::Mrs, "reports what it parsed as");
+    }
+
+    /// Issue #1062 review (cycle-2): a local payload parse failure is an
+    /// authoritative rule-admission verdict — the document persists the
+    /// payload — so the hard-error path tags it
+    /// [`crate::RuleAdmissionRejection`]. An externally mutable `file:`
+    /// payload can validate clean and still be replaced before the forced
+    /// lenient retry rereads it; only the type lets the force handler
+    /// reject instead of committing verbatim. Environmental and remote
+    /// failures deliberately stay untyped: they are the degradation force
+    /// exists for.
+    #[test]
+    fn local_payload_failure_is_typed_rule_admission_rejection() {
+        let mut providers = HashMap::new();
+        providers.insert(
+            "bad-inline".to_string(),
+            RawRuleProvider {
+                provider_type: "inline".to_string(),
+                behavior: "classical".to_string(),
+                format: None,
+                url: None,
+                path: None,
+                interval: None,
+                proxy: None,
+                header: None,
+                payload: Some(vec!["MATCH".to_string()]),
+                extra: Default::default(),
+            },
+        );
+        let lookup: for<'a> fn(&'a str) -> Option<Arc<dyn Proxy>> = |_| None;
+        let prefetched = PrefetchedPayloads::default();
+        let mut dropped = DroppedProviders::default();
+        let err = load_providers_prefetched_split(
+            &providers,
+            None,
+            &ctx(),
+            None,
+            &lookup,
+            &prefetched,
+            None,
+            false,
+            true,
+            &mut dropped,
+        )
+        .expect_err("a bare-MATCH inline payload must hard-error under payload strictness");
+        assert!(
+            err.downcast_ref::<crate::RuleAdmissionRejection>()
+                .is_some(),
+            "the local payload verdict must be typed for the force handler: {err:#}"
+        );
+
+        // The negative control: a missing file is acquisition —
+        // environmental, not payload shape — and must never be typed even
+        // when broad strictness makes it fatal.
+        let mut providers = HashMap::new();
+        providers.insert(
+            "missing-file".to_string(),
+            RawRuleProvider {
+                provider_type: "file".to_string(),
+                behavior: "domain".to_string(),
+                format: None,
+                url: None,
+                path: Some("/nonexistent-987/feed.yaml".to_string()),
+                interval: None,
+                proxy: None,
+                header: None,
+                payload: None,
+                extra: Default::default(),
+            },
+        );
+        let mut dropped = DroppedProviders::default();
+        let err = load_providers_prefetched_split(
+            &providers,
+            None,
+            &ctx(),
+            None,
+            &lookup,
+            &prefetched,
+            None,
+            true,
+            true,
+            &mut dropped,
+        )
+        .expect_err("broad strictness makes the acquisition failure fatal");
+        assert!(
+            err.downcast_ref::<crate::RuleAdmissionRejection>()
+                .is_none(),
+            "an acquisition failure is environmental — never a rule verdict: {err:#}"
+        );
     }
 
     fn file_cfg(path: &Path, format: Option<&str>) -> RawRuleProvider {
@@ -2909,12 +3548,20 @@ header:
         let out =
             load_providers(&providers, Some(dir.path()), &ctx(), None, false).expect("load failed");
         let provider = out.get("live").unwrap();
-        // The load wrote the implicit `<cache_dir>/rule-providers/live.yaml`.
+        // The load itself must not persist — the write lands at the
+        // commit point, here driven by hand (issue #1062 review).
         let cache = dir.path().join("rule-providers").join("live.yaml");
-        assert_eq!(
-            std::fs::read_to_string(&cache).unwrap(),
-            "payload:\n  - 'old.example'\n"
+        assert!(
+            !cache.exists(),
+            "a load ahead of admission never touches the shared cache"
         );
+        let provider = Arc::clone(provider);
+        provider.spawn_initial_fetch();
+        eventually("the committed cache write lands", || {
+            std::fs::read_to_string(&cache)
+                .is_ok_and(|body| body == "payload:\n  - 'old.example'\n")
+        })
+        .await;
 
         provider.refresh().await.expect("refresh");
         server.join().unwrap();
@@ -3341,13 +3988,255 @@ header:
         let providers = load_pass(&raw, dir.path(), &prefetched, false).await;
         for name in ["a", "b"] {
             assert_eq!(providers[name].rule_count(), 2);
-            assert!(providers[name].spawn_initial_fetch().is_none());
-            assert_eq!(
-                std::fs::read_to_string(cache_file(dir.path(), name)).unwrap(),
-                NEW_RULES
+            assert!(
+                !cache_file(dir.path(), name).exists(),
+                "the load itself must not persist — the write waits for the commit"
             );
+            assert!(providers[name].spawn_initial_fetch().is_none());
+            // The commit point spawns the deferred write on a blocking
+            // thread — poll for it instead of racing it.
+            eventually("the committed cache write lands", || {
+                std::fs::read_to_string(cache_file(dir.path(), name))
+                    .is_ok_and(|body| body == NEW_RULES)
+            })
+            .await;
         }
         assert_eq!(origin.hits(), 2);
+    }
+
+    /// Build one committed-generation-shaped http provider whose startup
+    /// payload was downloaded and parsed but whose cache write is still
+    /// deferred for its commit point.
+    fn provider_with_downloaded_payload(name: &str, body: &str, dir: &Path) -> Arc<RuleProvider> {
+        let raw = HashMap::from([(
+            name.to_string(),
+            http_provider("http://127.0.0.1:1/rules.yaml", 0),
+        )]);
+        let mut prefetched = PrefetchedPayloads::default();
+        prefetched.entries.insert(
+            name.to_string(),
+            Prefetched::Downloaded {
+                bytes: body.as_bytes().to_vec(),
+            },
+        );
+        let mut out = load_providers_prefetched(
+            &raw,
+            Some(dir),
+            &ctx(),
+            None,
+            &|_| None,
+            &prefetched,
+            None,
+            false,
+            &mut DroppedProviders::default(),
+        )
+        .expect("the downloaded payload must load");
+        out.remove(name).expect("the provider must register")
+    }
+
+    /// Issue #1062 BREAKER probe: two committed provider generations may
+    /// share one cache path across a config replacement. If the older
+    /// generation's deferred writer is paused after its scratch write while
+    /// the newer generation commits and lands, resuming the older writer
+    /// must not overwrite the newer payload.
+    #[tokio::test]
+    async fn stale_deferred_cache_write_cannot_overwrite_newer_committed_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_file(dir.path(), "p");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let hooked_once = AtomicBool::new(false);
+        let _hook = CacheWriteTestHookGuard::install(&cache, move || {
+            // Only the older writer is paused; the newer writer must pass
+            // the same target-path hook point unimpeded.
+            if hooked_once.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let _ = started_tx.send(());
+            // A dropped sender (for example after a failing assertion) also
+            // releases the writer so the detached blocking thread never wedges.
+            let _ = release_rx.lock().expect("release mutex").recv();
+        });
+
+        let provider_a = provider_with_downloaded_payload("p", OLD_RULES, dir.path());
+        assert!(provider_a.spawn_initial_fetch().is_none());
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the older deferred writer reaches the pre-rename hook");
+        assert!(
+            !cache.exists(),
+            "the paused older writer must not have renamed yet"
+        );
+
+        let provider_b = provider_with_downloaded_payload("p", NEW_RULES, dir.path());
+        assert!(provider_b.spawn_initial_fetch().is_none());
+        eventually("the newer committed payload lands", || {
+            std::fs::read_to_string(&cache).is_ok_and(|body| body == NEW_RULES)
+        })
+        .await;
+
+        release_tx.send(()).expect("release the stale writer");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            std::fs::read_to_string(&cache).expect("the committed cache remains"),
+            NEW_RULES,
+            "the stale deferred write must be dropped, not renamed over the newer generation"
+        );
+
+        // Positive control: an uncontended commit-generation write still lands.
+        let control_cache = cache_file(dir.path(), "control");
+        let control = provider_with_downloaded_payload("control", OLD_RULES, dir.path());
+        assert!(control.spawn_initial_fetch().is_none());
+        eventually("the control commit write lands", || {
+            std::fs::read_to_string(&control_cache).is_ok_and(|body| body == OLD_RULES)
+        })
+        .await;
+    }
+
+    /// Issue #1062 review: the write-state destructor evicts its registry
+    /// entry unconditionally, but a replacement state can already sit under
+    /// the same key by then — the lookup's `Weak::upgrade` fails the moment
+    /// the last strong reference is gone, *before* the destructor runs, so
+    /// a concurrent lookup inserts a live successor while the drop is still
+    /// in flight. Erasing the key anyway splits the path into independent
+    /// ordering generations, and a stale writer can rename over the newer
+    /// committed payload again. The eviction must apply only when the entry
+    /// still points at the dropping object itself.
+    #[test]
+    fn dropped_write_state_does_not_evict_its_live_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("p.yaml");
+        let state = cache_path_write_state(&cache);
+
+        // Park the destructor *before* it takes the registry lock: the hook
+        // fires inside the drop, when the strong count is already zero and
+        // a lookup can no longer upgrade the entry.
+        let key = state.key.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let hooked_once = AtomicBool::new(false);
+        let _hook = CacheDropTestHookGuard::install(&key, move || {
+            // Only the first drop with this key is parked; the
+            // replacement's own destructor at the end of the test must
+            // pass the hook point unimpeded.
+            if hooked_once.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let _ = started_tx.send(());
+            // A dropped sender (for example after a failing assertion)
+            // also releases the destructor so the thread never wedges.
+            let _ = release_rx.lock().expect("release mutex").recv();
+        });
+
+        let dropper = std::thread::spawn(move || drop(state));
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the write-state destructor reaches the pre-lock hook");
+
+        // Strong count zero, destructor parked: the lookup cannot upgrade
+        // and installs a live replacement under the same key.
+        let replacement = cache_path_write_state(&cache);
+        release_tx.send(()).expect("release the destructor");
+        dropper.join().expect("the destructor finishes");
+
+        // The replacement's entry must survive the older object's
+        // destructor: a later generation upgrades the *same* ordering
+        // state instead of starting an independent one.
+        let next = cache_path_write_state(&cache);
+        assert!(
+            Arc::ptr_eq(&replacement, &next),
+            "the drop of the replaced write state must not erase the live registry entry"
+        );
+    }
+
+    /// Issue #1062 review: the write-ordering key must be stable across
+    /// the first cache write. The writer renames onto the *lexical* cache
+    /// path — and rename replaces a symlink rather than following it — so
+    /// a key that resolves the final component changes identity the moment
+    /// the first refresh lands: the symlinked spelling keys on the target
+    /// before the write and on the replaced regular file after it,
+    /// splitting one cache path into independent ordering states.
+    #[cfg(unix)]
+    #[test]
+    fn cache_write_key_is_stable_across_the_symlink_replacing_first_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.yaml");
+        std::fs::write(&target, OLD_RULES).unwrap();
+        let spelled = dir.path().join("live.yaml");
+        std::os::unix::fs::symlink(&target, &spelled).unwrap();
+
+        // Generation A keys the spelling while it is still a symlink.
+        let before = cache_path_write_state(&spelled);
+
+        // The first refresh renames onto the lexical path, replacing the
+        // symlink itself with a regular file; the target stays untouched.
+        let scratch = dir.path().join("scratch");
+        std::fs::write(&scratch, NEW_RULES).unwrap();
+        std::fs::rename(&scratch, &spelled).unwrap();
+        assert!(
+            !std::fs::symlink_metadata(&spelled).unwrap().is_symlink(),
+            "rename replaces the symlink rather than following it"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            OLD_RULES,
+            "the rename target is the lexical path, never the symlink's"
+        );
+
+        // Generation B keys the same spelling: the ordering state must be
+        // the same object, or a stale generation-A writer orders
+        // independently and can rename over the newer committed payload.
+        let after = cache_path_write_state(&spelled);
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "the write-ordering key must not depend on whether the cache file is still a symlink"
+        );
+    }
+
+    /// Key stability across the write itself, second half: the writer
+    /// creates missing parents before renaming, so the key must not change
+    /// when a not-yet-existing intermediate directory appears — the
+    /// canonicalized deepest existing ancestor and the lexically
+    /// re-appended remainder must compose to the same key either way.
+    #[test]
+    fn cache_write_key_is_stable_across_intermediate_dir_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("sub").join("dir").join("p.yaml");
+        let before = cache_path_write_state(&nested);
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, NEW_RULES).unwrap();
+        let after = cache_path_write_state(&nested);
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "creating the cache file's parents must not change its write-ordering key"
+        );
+    }
+
+    /// NTFS is case-insensitive but case-preserving: two spellings of one
+    /// cache file that differ only in case must share one ordering state
+    /// even before the file exists, when canonicalize cannot yet fold the
+    /// casing of the final components. On case-sensitive filesystems the
+    /// same spellings name distinct files — merging their ordering would
+    /// suppress one file's writes behind the other's, so they must key
+    /// independently.
+    #[test]
+    fn cache_write_key_folds_case_only_where_the_filesystem_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = cache_path_write_state(&dir.path().join("Rule-Providers").join("P.YAML"));
+        let lower = cache_path_write_state(&dir.path().join("rule-providers").join("p.yaml"));
+        if cfg!(windows) {
+            assert!(
+                Arc::ptr_eq(&upper, &lower),
+                "case-variant spellings of one file must share one write-ordering state"
+            );
+        } else {
+            assert!(
+                !Arc::ptr_eq(&upper, &lower),
+                "distinct files on a case-sensitive filesystem must key independently"
+            );
+        }
     }
 
     /// A failed download is not repeated by the load passes (startup ran
@@ -3557,7 +4446,6 @@ header:
             "p".to_string(),
             Prefetched::Downloaded {
                 bytes: MIXED_BAD.as_bytes().to_vec(),
-                persisted: AtomicBool::new(false),
             },
         );
         let mut dropped = DroppedProviders::default();
@@ -3727,6 +4615,7 @@ header:
             &ctx,
             false,
             true,
+            "test payload",
         )
         .expect("a malformed REMATCH-NAME line drops itself, not the payload");
         assert_eq!(set.len(), 1, "only the DOMAIN entry installs");
@@ -3738,6 +4627,7 @@ header:
             &ctx,
             false,
             false,
+            "test payload",
         )
         .expect("remote feeds keep the lenient skip");
         assert_eq!(set.len(), 1, "only the DOMAIN entry installs");
@@ -3750,6 +4640,7 @@ header:
             &ctx,
             false,
             true,
+            "test payload",
         )
         .expect("a well-formed REMATCH-NAME entry is not gated");
         assert_eq!(set.len(), 1);

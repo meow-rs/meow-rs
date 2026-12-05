@@ -229,7 +229,7 @@ fn normalize_absolute(path: &Path) -> Result<PathBuf, String> {
 
 /// Canonicalize the deepest existing ancestor of `path` (resolving symlinks)
 /// and re-append the — already lexically normalized — non-existing remainder.
-fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let mut existing = path;
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     loop {
@@ -252,6 +252,52 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
             },
         }
     }
+}
+
+/// Canonicalize the deepest existing ancestor of `path`'s *parent*
+/// (resolving symlinks) and re-append the remainder lexically — the final
+/// component included, never resolved. Containment checks must keep using
+/// [`canonicalize_existing_prefix`], which resolves the final component; a
+/// write-ordering key cannot, because the writer renames onto the lexical
+/// path and rename REPLACES a symlinked final component rather than
+/// following it. A key that resolves it changes identity the moment the
+/// first write lands — the symlinked spelling keys on the target before
+/// the write and on the replaced regular file after it, splitting one
+/// cache file into independent write-ordering states (issue #1062 review).
+/// Keying only on the parent is stable across that transition, and also
+/// across the writer's own `create_dir_all`: intermediate directories the
+/// write creates are real directories whose canonical form equals their
+/// lexically re-appended spelling, so the key composes identically whether
+/// they exist yet or not. (A layout whose intermediate symlinks are
+/// themselves swapped out mid-run still rekeys — a containment-relevant
+/// mutation far outside the write's own doing.)
+///
+/// On Windows the key is case-folded wholesale: NTFS is case-insensitive
+/// but case-preserving, and the on-disk casing of not-yet-created
+/// components is unknowable, so two spellings of one file that differ only
+/// in case would otherwise key independently. The fold is lossy for
+/// non-UTF-8 paths, which can only ever merge distinct keys — over-shared
+/// ordering, the conservative direction — never split one file's
+/// spellings. Case-insensitive filesystems exist elsewhere (APFS by
+/// default), but only Windows is uniformly so, so elsewhere a case-only
+/// spelling change across config generations can still rekey. Written
+/// with `cfg!` so every leg type-checks on every host.
+pub(crate) fn canonicalize_write_key(path: &Path) -> PathBuf {
+    let key = match (path.file_name(), path.parent()) {
+        (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+            canonicalize_existing_prefix(parent).join(name)
+        }
+        // A bare relative filename has no directory to anchor on, and a
+        // path terminating in a root or prefix has no final component to
+        // preserve. Cache paths never reach here — `resolve_contained`
+        // always returns normalized absolutes — so the fallback only keeps
+        // degenerate inputs deterministic.
+        _ => canonicalize_existing_prefix(path),
+    };
+    if cfg!(windows) {
+        return PathBuf::from(key.to_string_lossy().to_lowercase());
+    }
+    key
 }
 
 #[cfg(test)]
@@ -469,5 +515,34 @@ mod tests {
         let alias = holder.path().join("alias");
         std::os::unix::fs::symlink(real.path(), &alias).unwrap();
         resolve_contained(&alias, Path::new("rules.yaml")).expect("contained path must resolve");
+    }
+
+    /// The write-ordering key resolves the parent but re-appends the final
+    /// component lexically — even when it exists as a symlink — so the key
+    /// cannot change when a rename replaces that symlink (issue #1062
+    /// review).
+    #[cfg(unix)]
+    #[test]
+    fn write_key_never_resolves_the_final_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.yaml");
+        std::fs::write(&target, "x").unwrap();
+        let link = dir.path().join("live.yaml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            canonicalize_write_key(&link),
+            canonicalize_existing_prefix(dir.path()).join("live.yaml"),
+            "the symlinked final component must survive lexically"
+        );
+        // The parent chain still resolves: a symlinked intermediate
+        // directory keys on its target, matching where rename's
+        // intermediate-component resolution actually writes.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("ram")).unwrap();
+        assert_eq!(
+            canonicalize_write_key(&dir.path().join("ram").join("p.yaml")),
+            canonicalize_existing_prefix(elsewhere.path()).join("p.yaml"),
+            "intermediate symlinks must keep resolving"
+        );
     }
 }

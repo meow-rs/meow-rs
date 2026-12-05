@@ -22,7 +22,7 @@ Use it as a pre-flight check.
 | `mode` | string | `rule` | Tunnel mode: `rule`, `global`, or `direct` |
 | `log-level` | string | `info` | `debug` · `info` · `warning`/`warn` · `error` · `silent` |
 | `ipv6` | bool | `false` | Enable IPv6 (AAAA) resolution |
-| `strict` | bool | `false` | Fail on unparseable entries instead of warn-and-skip |
+| `strict` | bool | — | Broad warn-and-skip leniency for proxies/groups/providers stays the default; operator-authored `rules:`, `sub-rules:`, and local rule-provider payloads are strict-checked unless this key is explicitly `false` |
 | `external-controller` | string | — | REST API listen address, e.g. `127.0.0.1:9090` |
 | `external-controller-tls` | string | — | Additional HTTPS API listen address, coexisting with the plain one; identity comes from `tls.certificate`/`tls.private-key` (inline PEM pair or paths under the daemon home/`SAFE_PATHS`), or an ephemeral self-signed cert when both are unset. Needs the `api-tls` build feature (in `full`/`default`, not `minimal` — there it warns "not compiled into this build") |
 | `external-controller-unix` | string | — | API over a Unix socket (relative resolves under the daemon home); owner-only `0600`, same Bearer auth, only a verified stale socket is reclaimed |
@@ -282,16 +282,42 @@ to upstream mihomo, the following are hard load-time errors instead of warnings:
 Forward-compatibility fields that meow-rs does not implement (e.g. some `geodata`
 sub-keys) are accepted and ignored with a one-time warning so upstream configs still load.
 
-### `strict: true` — fail loudly on unparseable entries
+### `strict` — fail loudly on unparseable entries
 
-By default an entry that fails to parse — a `proxies:` node, a `proxy-groups:` block, a
-`rules:` line, a `proxy-providers:` or `rule-providers:` definition, or a node inside a
-provider payload — is logged and skipped so one bad line cannot take down the whole
-config. Setting `strict: true` promotes every such skip to a hard load-time error:
+Strictness is split in two. **Local routing policy is strict by default**: an
+operator-authored `rules:` line, a `sub-rules:` block entry, or a malformed entry inside
+a local (`type: inline`/`type: file`) rule-provider payload that fails to parse is a hard
+load-time error when the `strict` key is omitted — one bad rule line means the config
+does not load. This is deliberate: routing policy decides where your traffic goes, and a
+silently skipped rule is a silent misroute. Spell the compatibility behavior explicitly
+if you need the historical warn-and-skip:
+
+```yaml
+strict: false
+```
+
+Everything else — a `proxies:` node, a `proxy-groups:` block, a `proxy-providers:` or
+`rule-providers:` definition, or a node inside an acquired provider payload — still
+defaults to lenient: it is logged and skipped so one bad line cannot take down the whole
+config. Setting `strict: true` promotes every such skip to a hard load-time error as
+well (and rules stay strict, as under omission):
 
 ```yaml
 strict: true
 ```
+
+Subscription-contributed rules keep their feed leniency under an omitted `strict` key —
+the split exists so feeds you do not control cannot break startup, while lines you wrote
+yourself are checked. Rules you add through the REST API are always strict-checked under
+omission, regardless of what a subscription contributed. Attribution is conservative:
+when a rule string could be either a feed copy or an operator copy, it strict-checks.
+
+Before restarting into a hand-edited config, validate it with `meow -f config.yaml -t` —
+the strict rule admission means a typo that lenient mode used to skip now stops the
+daemon entirely. The one deliberate exception is `PUT /configs?force=true`: a force
+commit may persist a document whose *non-rule* sections fail strict validation, but rule
+admission is always validated first and a rule-invalid document is rejected even under
+force, because it would fail the next boot identically.
 
 Strict also promotes a few related warn-and-drop behaviors: a group `proxies:` member or
 `use:` provider name that resolves to nothing, a `proxies:`/`proxy-groups:` entry named
@@ -319,4 +345,6 @@ a strict PUT can be rejected by a payload a lenient load accepted. And
 `strict: true` combined with `subscriptions:` means a
 subscription delivering an unparseable node makes every refresh fail — the
 previous config is kept, but check subscription contents before enabling
-strict.
+strict. Note `strict: true` also strict-checks subscription-contributed
+*rules* — the feed leniency described above applies only when the key is
+omitted.

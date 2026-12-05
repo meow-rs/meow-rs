@@ -64,7 +64,11 @@ impl ProcessPatternRule {
             .build()
             .map_err(|e| {
                 let hint = regexp2_hint(pattern).map_or_else(String::new, |h| format!(" ({h})"));
-                format!("invalid regex '{pattern}': {e}{hint}")
+                format!(
+                    "invalid regex '{}': {}{hint}",
+                    crate::parser::input_excerpt(pattern),
+                    crate::parser::bounded_reason(&e.to_string())
+                )
             })?;
         Ok(Self {
             rule_type,

@@ -2090,9 +2090,11 @@ rules:
 
 #[tokio::test]
 async fn test_missing_rule_provider_is_skipped() {
-    // Referencing an undefined rule-set should warn and skip, not panic.
+    // Historical leniency remains available, but only when the operator
+    // explicitly opts out of strict rule admission (issue #1062).
     let yaml = r#"
 mixed-port: 7890
+strict: false
 rules:
   - RULE-SET,nonexistent,REJECT
   - MATCH,DIRECT
@@ -2101,6 +2103,26 @@ rules:
     // Only the MATCH rule survives.
     assert_eq!(config.rules.len(), 1);
     assert_eq!(config.rules[0].rule_type().to_string(), "MATCH");
+}
+
+#[tokio::test]
+async fn test_missing_rule_provider_rejected_when_strict_is_omitted() {
+    let yaml = r#"
+mixed-port: 7890
+rules:
+  - RULE-SET,nonexistent,REJECT
+  - MATCH,DIRECT
+"#;
+    let Err(err) = load_config_from_str(yaml).await else {
+        panic!("an omitted strict key must reject an unknown rule-provider");
+    };
+    let msg = format!("{err:#}");
+    assert!(msg.contains("rules item 1"), "unexpected: {msg}");
+    assert!(
+        msg.contains("RULE-SET,nonexistent,REJECT"),
+        "unexpected: {msg}"
+    );
+    assert!(msg.contains("nonexistent"), "unexpected: {msg}");
 }
 
 // ─── SUB-RULE (M1.D-7) ─────────────────────────────────────────────
@@ -4689,7 +4711,7 @@ proxies:
     #[test]
     fn unknown_key_with_nonstring_nested_keys_loads() {
         let (config, logs) = load_and_capture_warns(
-            "mode: rule\nx-tpl: &h {123: 1.1.1.1, true: x, 1.5: y}\nrules: [MATCH,DIRECT]\n",
+            "mode: rule\nx-tpl: &h {123: 1.1.1.1, true: x, 1.5: y}\nrules: ['MATCH,DIRECT']\n",
         );
         assert!(
             logs.contains("unknown keys in top-level config: x-tpl"),
