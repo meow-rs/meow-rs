@@ -1141,6 +1141,11 @@ mod tests {
                         crate::group::inherit_or_scope_udp_front_lease(group.dial_udp(&dns)).await;
                 })
                 .await;
+                // The "nor overwrite" half: a second payload dial under the
+                // same lease must still replay the payload member. Had the
+                // DNS-scoped pick written into the payload lease, this dial
+                // would replay the DNS member instead.
+                let _ = group.dial_udp(&payload).await;
             })
             .await;
 
@@ -1151,8 +1156,9 @@ mod tests {
         };
         assert_eq!(
             (payload_dials, dns_dials),
-            (1, 1),
-            "payload member {payload_member}: DNS must hash independently"
+            (2, 1),
+            "payload member {payload_member}: DNS must hash independently, and the \
+             payload lease must still replay the payload member after it"
         );
     }
 
