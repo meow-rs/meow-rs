@@ -139,15 +139,92 @@ struct ResolvConfScan {
     fail_closed: bool,
 }
 
-fn scan_contents(initial: &str, tun_backup: Option<&str>, reread: Option<&str>) -> ResolvConfScan {
-    let effective = if initial.starts_with(TUN_GUARD_MARKER) {
-        tun_backup.or_else(|| reread.filter(|contents| !contents.starts_with(TUN_GUARD_MARKER)))
-    } else {
-        Some(initial)
+/// What a scan learned about the dns-guard's pre-hijack backup sidecar.
+#[derive(Clone, Copy)]
+enum BackupWitness<'a> {
+    /// The scan never needed the backup: the primary file already yielded
+    /// nameservers (or the platform has no resolv.conf scan at all).
+    NotConsulted,
+    /// The backup does not exist — either no guard ever ran on this system,
+    /// or the restore finished removing it while the scan was in flight.
+    Missing,
+    /// The backup exists but could not be read.
+    Unreadable,
+    /// The backup was read; its contents may still parse to zero nameservers.
+    Contents(&'a str),
+}
+
+/// Merge one scan's reads into a discovery result.
+///
+/// `initial` is the first read of resolv.conf, `backup` the outcome of
+/// consulting the guard's sidecar, and `reread` a second read of resolv.conf
+/// taken after the backup could not be consulted. The decision tree:
+///
+/// - Guard-owned file (marker present): the backup is always the correct
+///   pre-hijack source. If it is missing, a restored non-marker reread wins
+///   because restore writes the original before removing the sidecar;
+///   anything else fails closed rather than querying meow itself.
+/// - Marker-less file with nameservers: the ordinary platform configuration.
+/// - Marker-less file *without* nameservers: either the genuine system state
+///   or the guard's non-atomic install/restore write caught between truncate
+///   and write. The sidecar is the witness: while it exists its contents are
+///   the pre-hijack truth (restore writes exactly those bytes), so they win.
+///   An empty-parsing or unreadable backup cannot prove the empty read was
+///   genuine, so the scan fails closed instead of poisoning the platform
+///   cache with a five-minute empty answer. Only when no sidecar exists at
+///   all is the empty scan the ordinary cacheable result it always was.
+fn scan_contents(initial: &str, backup: BackupWitness<'_>, reread: Option<&str>) -> ResolvConfScan {
+    if initial.starts_with(TUN_GUARD_MARKER) {
+        let effective = match backup {
+            BackupWitness::Contents(contents) => Some(contents),
+            _ => reread.filter(|contents| !contents.starts_with(TUN_GUARD_MARKER)),
+        };
+        return ResolvConfScan {
+            servers: effective.map_or_else(Vec::new, parse_resolv_conf),
+            fail_closed: effective.is_none(),
+        };
+    }
+
+    let servers = parse_resolv_conf(initial);
+    if !servers.is_empty() {
+        return ResolvConfScan {
+            servers,
+            fail_closed: false,
+        };
+    }
+
+    let empty = |fail_closed| ResolvConfScan {
+        servers: Vec::new(),
+        fail_closed,
     };
-    ResolvConfScan {
-        servers: effective.map_or_else(Vec::new, parse_resolv_conf),
-        fail_closed: effective.is_none(),
+    match backup {
+        BackupWitness::Contents(contents) => {
+            let servers = parse_resolv_conf(contents);
+            ResolvConfScan {
+                fail_closed: servers.is_empty(),
+                servers,
+            }
+        }
+        BackupWitness::Unreadable => empty(true),
+        BackupWitness::Missing | BackupWitness::NotConsulted => match reread {
+            // The install write landed mid-scan: the truth is the backup,
+            // which was already gone or unreadable, so nothing trustworthy
+            // remains — transient, retry rather than cache.
+            Some(contents) if contents.starts_with(TUN_GUARD_MARKER) => empty(true),
+            // The restore finished mid-scan (or the file was never touched):
+            // the reread is the ordinary platform configuration, cacheable
+            // even when it genuinely has no nameservers.
+            Some(contents) => ResolvConfScan {
+                servers: parse_resolv_conf(contents),
+                fail_closed: false,
+            },
+            // No witness either way: keep the ordinary result unchanged for
+            // systems where no guard ever ran.
+            None => ResolvConfScan {
+                servers,
+                fail_closed: false,
+            },
+        },
     }
 }
 
@@ -165,20 +242,41 @@ async fn scan_resolv_conf_paths_with_hook(
     let initial = tokio::fs::read_to_string(resolv_conf)
         .await
         .unwrap_or_default();
-    let mut backup_contents = None;
-    let mut reread = None;
-    if initial.starts_with(TUN_GUARD_MARKER) {
-        // Production passes a no-op. Tests use the hook to reproduce the
-        // guard's restore ordering deterministically between the two reads.
-        before_backup_read();
-        match tokio::fs::read_to_string(tun_backup).await {
-            Ok(contents) => backup_contents = Some(contents),
-            Err(backup_error) => {
-                // Restore writes the original file before removing the
-                // sidecar. If removal won that race, the first contents are
-                // stale; read the path once more before failing closed.
-                match tokio::fs::read_to_string(resolv_conf).await {
-                    Ok(contents) => {
+    let guard_owned = initial.starts_with(TUN_GUARD_MARKER);
+    if !guard_owned && !parse_resolv_conf(&initial).is_empty() {
+        // An ordinary resolv.conf with nameservers has no witness to consult.
+        return scan_contents(&initial, BackupWitness::NotConsulted, None);
+    }
+    // A guard-owned file substitutes the backup for the generated contents,
+    // and an empty marker-less scan needs the sidecar to tell the genuine
+    // system state apart from the guard's non-atomic write caught
+    // mid-truncate. Both consult the backup before deciding. Production
+    // passes a no-op hook; tests use it to reproduce the guard's restore
+    // ordering deterministically between the two reads.
+    before_backup_read();
+    let scan = match tokio::fs::read_to_string(tun_backup).await {
+        Ok(contents) => {
+            if !guard_owned {
+                tracing::debug!(
+                    backup = %tun_backup.display(),
+                    "system DNS discovery: marker-less resolv.conf scan yielded no nameservers; consulting the dns-guard backup as the pre-hijack witness"
+                );
+            }
+            scan_contents(&initial, BackupWitness::Contents(&contents), None)
+        }
+        Err(backup_error) => {
+            let witness = if backup_error.kind() == std::io::ErrorKind::NotFound {
+                BackupWitness::Missing
+            } else {
+                BackupWitness::Unreadable
+            };
+            // Restore writes the original file before removing the sidecar.
+            // If removal won that race — or the restore completed while the
+            // scan was reading the empty write window — the first contents
+            // are stale; read the path once more before deciding.
+            match tokio::fs::read_to_string(resolv_conf).await {
+                Ok(contents) => {
+                    if guard_owned {
                         if contents.starts_with(TUN_GUARD_MARKER) {
                             tracing::warn!(
                                 error = %backup_error,
@@ -192,9 +290,11 @@ async fn scan_resolv_conf_paths_with_hook(
                                 "system DNS discovery: pre-hijack backup disappeared during the scan; using the restored resolv.conf"
                             );
                         }
-                        reread = Some(contents);
                     }
-                    Err(reread_error) => {
+                    scan_contents(&initial, witness, Some(&contents))
+                }
+                Err(reread_error) => {
+                    if guard_owned {
                         tracing::warn!(
                             error = %backup_error,
                             reread_error = %reread_error,
@@ -202,11 +302,18 @@ async fn scan_resolv_conf_paths_with_hook(
                             "system DNS discovery: TUN dns-guard owns resolv.conf but the pre-hijack backup is unreadable; failing closed"
                         );
                     }
+                    scan_contents(&initial, witness, None)
                 }
             }
         }
+    };
+    if !guard_owned && scan.fail_closed {
+        tracing::warn!(
+            backup = %tun_backup.display(),
+            "system DNS discovery: resolv.conf yielded no nameservers and the dns-guard backup could not vouch for the pre-hijack configuration; failing closed rather than caching a transient empty scan"
+        );
     }
-    scan_contents(&initial, backup_contents.as_deref(), reread.as_deref())
+    scan
 }
 
 async fn scan_resolv_conf() -> ResolvConfScan {
@@ -216,7 +323,7 @@ async fn scan_resolv_conf() -> ResolvConfScan {
     }
     #[cfg(not(unix))]
     {
-        scan_contents("", None, None)
+        scan_contents("", BackupWitness::NotConsulted, None)
     }
 }
 
@@ -237,7 +344,7 @@ async fn discover() -> ResolvConfScan {
         target_os = "netbsd",
         target_os = "openbsd",
     )) {
-        return scan_contents("", None, None);
+        return scan_contents("", BackupWitness::NotConsulted, None);
     }
     scan_resolv_conf().await
 }
@@ -352,19 +459,21 @@ mod tests {
         let backup = "nameserver 192.0.2.53\n";
         let original = SocketAddr::from(([192, 0, 2, 53], 53));
 
-        let scan = scan_contents(generated, Some(backup), None);
+        let scan = scan_contents(generated, BackupWitness::Contents(backup), None);
         assert_eq!(scan.servers, vec![original]);
         assert!(!scan.fail_closed);
 
-        for reread in [None, Some(generated)] {
-            let scan = scan_contents(generated, None, reread);
-            assert!(
-                scan.servers.is_empty() && scan.fail_closed,
-                "an unreadable backup must fail closed rather than query meow itself"
-            );
+        for witness in [BackupWitness::Missing, BackupWitness::Unreadable] {
+            for reread in [None, Some(generated)] {
+                let scan = scan_contents(generated, witness, reread);
+                assert!(
+                    scan.servers.is_empty() && scan.fail_closed,
+                    "an unreadable backup must fail closed rather than query meow itself"
+                );
+            }
         }
 
-        let scan = scan_contents(backup, None, None);
+        let scan = scan_contents(backup, BackupWitness::NotConsulted, None);
         assert_eq!(scan.servers, vec![original]);
         assert!(!scan.fail_closed);
     }
@@ -373,12 +482,67 @@ mod tests {
     fn tun_guard_restore_rereads_the_now_unmarked_file() {
         let generated = "# Generated by meow-rs TUN dns-guard\nnameserver 198.18.0.2\n";
         let restored = "nameserver 192.0.2.53\n";
-        let scan = scan_contents(generated, None, Some(restored));
+        let scan = scan_contents(generated, BackupWitness::Missing, Some(restored));
         assert_eq!(scan.servers, vec![SocketAddr::from(([192, 0, 2, 53], 53))]);
         assert!(
             !scan.fail_closed,
             "the restore writes the original file before removing the backup"
         );
+    }
+
+    #[test]
+    fn empty_scan_with_backup_witness_prefers_the_pre_hijack_truth() {
+        let backup = "nameserver 192.0.2.53\n";
+        let original = SocketAddr::from(([192, 0, 2, 53], 53));
+
+        // The restore's non-atomic write caught mid-truncate: an empty (or
+        // nameserver-less) marker-less file while the sidecar still exists.
+        // The backup holds the bytes restore is writing, so it wins.
+        for initial in ["", "# nothing yet\n", "search example.test\n"] {
+            let scan = scan_contents(initial, BackupWitness::Contents(backup), None);
+            assert_eq!(scan.servers, vec![original], "initial {initial:?}");
+            assert!(!scan.fail_closed);
+        }
+
+        // A backup that itself parses to zero nameservers cannot prove the
+        // empty read was genuine: fail closed rather than cache the window.
+        for backup in ["", "search example.test\n"] {
+            let scan = scan_contents("", BackupWitness::Contents(backup), None);
+            assert!(scan.servers.is_empty() && scan.fail_closed);
+        }
+
+        // An existing but unreadable backup is the same unproven transient.
+        let scan = scan_contents(
+            "",
+            BackupWitness::Unreadable,
+            Some("nameserver 192.0.2.53\n"),
+        );
+        assert!(scan.servers.is_empty() && scan.fail_closed);
+    }
+
+    #[test]
+    fn empty_scan_without_backup_witness_stays_ordinary() {
+        // No guard ever ran: the genuinely empty configuration is cacheable
+        // exactly as before, whether or not a reread happened.
+        for witness in [BackupWitness::Missing, BackupWitness::NotConsulted] {
+            let scan = scan_contents("", witness, None);
+            assert!(scan.servers.is_empty() && !scan.fail_closed);
+            let scan = scan_contents("", witness, Some(""));
+            assert!(scan.servers.is_empty() && !scan.fail_closed);
+        }
+
+        // The restore completing mid-scan leaves the restored file for the
+        // reread once the sidecar is gone.
+        let restored = "nameserver 192.0.2.53\n";
+        let scan = scan_contents("", BackupWitness::Missing, Some(restored));
+        assert_eq!(scan.servers, vec![SocketAddr::from(([192, 0, 2, 53], 53))]);
+        assert!(!scan.fail_closed);
+
+        // The install write landing mid-scan instead means the truth is a
+        // backup the scan could not read: transient, fail closed.
+        let generated = "# Generated by meow-rs TUN dns-guard\nnameserver 198.18.0.2\n";
+        let scan = scan_contents("", BackupWitness::Missing, Some(generated));
+        assert!(scan.servers.is_empty() && scan.fail_closed);
     }
 
     #[test]
@@ -479,6 +643,70 @@ mod tests {
 
         assert_eq!(scan.servers, vec![SocketAddr::from(([192, 0, 2, 53], 53))]);
         assert!(!scan.fail_closed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_write_window_scan_uses_the_sidecar_witness() {
+        let dir = TestDir::new();
+        let resolv_conf = dir.0.join("resolv.conf");
+        let backup = dir.0.join("resolv.conf.meow-backup");
+        // The restore's non-atomic write caught mid-truncate: resolv.conf is
+        // empty and marker-less while the sidecar still holds the pre-hijack
+        // contents restore is copying back.
+        std::fs::write(&resolv_conf, "").unwrap();
+        std::fs::write(&backup, "nameserver 192.0.2.53\n").unwrap();
+
+        let scan = scan_resolv_conf_paths(&resolv_conf, &backup).await;
+        assert_eq!(scan.servers, vec![SocketAddr::from(([192, 0, 2, 53], 53))]);
+        assert!(
+            !scan.fail_closed,
+            "the witness answers the scan, but as an ordinary cacheable result"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_completion_race_rereads_after_sidecar_removal() {
+        let dir = TestDir::new();
+        let resolv_conf = dir.0.join("resolv.conf");
+        let backup = dir.0.join("resolv.conf.meow-backup");
+        let original = "nameserver 192.0.2.53\n";
+        // The scan reads the empty write window, then the restore finishes
+        // completely — write and sidecar removal — before the backup read.
+        std::fs::write(&resolv_conf, "").unwrap();
+        std::fs::write(&backup, original).unwrap();
+
+        let restore_resolv_conf = resolv_conf.clone();
+        let restore_backup = backup.clone();
+        let scan = scan_resolv_conf_paths_with_hook(&resolv_conf, &backup, move || {
+            std::fs::write(&restore_resolv_conf, original).unwrap();
+            std::fs::remove_file(&restore_backup).unwrap();
+        })
+        .await;
+
+        assert_eq!(
+            scan.servers,
+            vec![SocketAddr::from(([192, 0, 2, 53], 53))],
+            "the reread picks up the completed restore instead of caching the empty window"
+        );
+        assert!(!scan.fail_closed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_resolv_conf_without_sidecar_stays_ordinary() {
+        let dir = TestDir::new();
+        let resolv_conf = dir.0.join("resolv.conf");
+        let backup = dir.0.join("resolv.conf.meow-backup");
+        std::fs::write(&resolv_conf, "").unwrap();
+
+        let scan = scan_resolv_conf_paths(&resolv_conf, &backup).await;
+        assert!(scan.servers.is_empty());
+        assert!(
+            !scan.fail_closed,
+            "without a guard sidecar the empty scan remains the ordinary cacheable result"
+        );
     }
 
     async fn error_response_server(code: ResponseCode) -> SocketAddr {
