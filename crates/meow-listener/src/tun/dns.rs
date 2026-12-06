@@ -159,15 +159,9 @@ impl DnsGuard {
     /// On Windows `addrs` is ignored — the system DNS is always set
     /// to `127.0.0.1` (IPv4) and `::1` (IPv6) so queries reach the
     /// local DNS server (`tun/local_dns.rs`).
+    #[cfg(not(target_os = "linux"))]
     pub(super) fn setup(addrs: GuardAddrs) -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            Self::setup_inner(addrs, LinuxGuardInstallControl::new())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Self::setup_inner(addrs)
-        }
+        Self::setup_inner(addrs)
     }
 
     #[cfg(target_os = "linux")]
@@ -2150,10 +2144,10 @@ mod linux {
                 .create_new(true)
                 .open(&temp)?;
             write_logical(&mut file, bytes, path)?;
-            file.sync_all()?;
             if let Ok(metadata) = fs::metadata(&target) {
                 let _ = fs::set_permissions(&temp, metadata.permissions());
             }
+            file.sync_all()?;
             fs::rename(&temp, &target)?;
             if let Ok(directory) = fs::File::open(parent) {
                 let _ = directory.sync_all();
@@ -2223,14 +2217,6 @@ mod linux {
             rollback_content,
             sidecar_written,
         })
-    }
-
-    pub(super) fn backup_and_set(dns_addr: IpAddr) -> io::Result<ResolvConfBackup> {
-        backup_and_set_at(
-            dns_addr,
-            PathBuf::from("/etc/resolv.conf"),
-            PathBuf::from(SIDECAR),
-        )
     }
 
     fn restore_unlocked(backup: &ResolvConfBackup) -> io::Result<()> {
@@ -2369,6 +2355,29 @@ mod linux {
                 original,
                 "a failed replacement must not truncate or partially rewrite the live file"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// systemd-resolved commonly makes /etc/resolv.conf a symlink. The
+        /// replacement must atomically replace the canonical target while
+        /// leaving that symlink itself intact.
+        #[test]
+        fn replacement_preserves_the_resolv_conf_symlink() {
+            let (root, active, sidecar) = fixture("symlink-target");
+            let target = root.join("systemd-resolv.conf");
+            fs::write(&target, b"nameserver 192.0.2.1\n").unwrap();
+            std::os::unix::fs::symlink(&target, &active).unwrap();
+
+            let _backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), active.clone(), sidecar).unwrap();
+            assert!(
+                fs::symlink_metadata(&active)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "atomic replacement must not rename over the resolv.conf symlink"
+            );
+            assert!(fs::read(&active).unwrap().starts_with(MARKER.as_bytes()));
             let _ = fs::remove_dir_all(root);
         }
 
