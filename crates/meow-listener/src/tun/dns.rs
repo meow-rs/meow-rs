@@ -2797,17 +2797,36 @@ pub(crate) mod linux {
         encoded
     }
 
-    fn target_archive_path(sidecar: &Path, target: &[u8]) -> PathBuf {
-        let canonical_sidecar = canonical_target(sidecar);
+    fn target_archive_path_at_base(sidecar_base: &Path, target: &[u8]) -> PathBuf {
         let name = format!(
             "{}.target-{}",
-            target_file_name(&canonical_sidecar),
+            target_file_name(sidecar_base),
             sha256_hex(target)
         );
-        canonical_sidecar
+        sidecar_base
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .join(name)
+    }
+
+    fn target_archive_path(sidecar: &Path, target: &[u8]) -> PathBuf {
+        target_archive_path_at_base(&canonical_target(sidecar), target)
+    }
+
+    /// Archive lookup must cover every layout a meow release could have
+    /// written. The canonical layout is the only write target because it is
+    /// the one directory the crash sweeper can safely scan; the logical
+    /// layout is read purely for upgrade compatibility, since pre-canonical
+    /// writes derived the archive directory and filename from the link. It
+    /// is also the derivation a deleted link would have flipped back to.
+    fn target_archive_lookup_paths(sidecar: &Path, target: &[u8]) -> Vec<PathBuf> {
+        let canonical = target_archive_path(sidecar, target);
+        let logical = target_archive_path_at_base(sidecar, target);
+        let mut paths = vec![canonical];
+        if !paths.contains(&logical) {
+            paths.push(logical);
+        }
+        paths
     }
 
     fn targetless_archive_bytes(journal: &BackupJournal) -> Vec<u8> {
@@ -2839,14 +2858,15 @@ pub(crate) mod linux {
         target: &Path,
     ) -> io::Result<Option<BackupJournalCandidate>> {
         let target_bytes = target.as_os_str().as_bytes();
-        let archive = target_archive_path(sidecar, target_bytes);
-        if let Some(journal) = read_backup_journal(&archive)? {
-            if journal.target.as_deref() == Some(target_bytes) {
-                return Ok(Some(BackupJournalCandidate {
-                    journal,
-                    fixed: false,
-                    archive_path: Some(archive),
-                }));
+        for archive in target_archive_lookup_paths(sidecar, target_bytes) {
+            if let Some(journal) = read_backup_journal(&archive)? {
+                if journal.target.as_deref() == Some(target_bytes) {
+                    return Ok(Some(BackupJournalCandidate {
+                        journal,
+                        fixed: false,
+                        archive_path: Some(archive),
+                    }));
+                }
             }
         }
         // Identity-less archives are preservation evidence, not attribution:
@@ -2917,12 +2937,20 @@ pub(crate) mod linux {
 
     fn remove_owned_backup_journal(path: &Path, target: &Path, payload: &[u8]) {
         if backup_journal_belongs_to(path, target, payload) {
-            let _ = fs::remove_file(path);
+            // The atomic writer replaces the canonical object the sidecar
+            // path resolves to, so cleanup must remove that same object —
+            // never the link itself. Deleting the link would flip archive
+            // derivation back to the logical layout and strand every
+            // target-keyed archive written while the link was alive; a
+            // dangling link keeps resolving to the same canonical pathname.
+            let _ = fs::remove_file(canonical_target(path));
         }
     }
 
     fn remove_target_archive(sidecar: &Path, target: &Path) {
-        let _ = fs::remove_file(target_archive_path(sidecar, target.as_os_str().as_bytes()));
+        for archive in target_archive_lookup_paths(sidecar, target.as_os_str().as_bytes()) {
+            let _ = fs::remove_file(archive);
+        }
     }
 
     /// `renameat2(RENAME_NOREPLACE)`: the only rename primitive this module
@@ -3275,46 +3303,56 @@ pub(crate) mod linux {
     /// these names and the duplicate pass is a harmless no-op.
     fn reconcile_sidecar_temporaries_at(sidecar: &Path) -> io::Result<()> {
         let canonical = canonical_target(sidecar);
-        let Some(parent) = canonical.parent() else {
-            return Ok(());
-        };
-        let entries = match fs::read_dir(parent) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        let sidecar_name = target_file_name(&canonical);
-        let fixed_prefix = format!(".{sidecar_name}.meow-");
-        let target_archive_prefix = format!(".{sidecar_name}.target-");
-        let targetless_archive_prefix = format!(".{sidecar_name}.targetless-");
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let archive_temporary = [&target_archive_prefix, &targetless_archive_prefix]
-                .into_iter()
-                .filter_map(|prefix| name.strip_prefix(prefix))
-                .any(|rest| {
-                    let Some((digest, suffix)) = rest.split_once(".meow-") else {
-                        return false;
-                    };
-                    digest.len() == 64
-                        && digest
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                        && has_pid_counter_temp_suffix(suffix)
-                });
-            let orphaned = name
-                .strip_prefix(&fixed_prefix)
-                .is_some_and(has_pid_counter_temp_suffix)
-                || archive_temporary;
-            if !orphaned {
+        let mut bases = vec![canonical];
+        // Archive temporaries written by the pre-canonical layout live next
+        // to the logical link under the link's name; sweep that derivation
+        // too. When both resolve to the same directory entry names the
+        // duplicate pass only sees already-removed paths, which are ignored.
+        if !bases.contains(&sidecar.to_path_buf()) {
+            bases.push(sidecar.to_path_buf());
+        }
+        for base in bases {
+            let Some(parent) = base.parent().map(Path::to_path_buf) else {
                 continue;
-            }
-            match fs::remove_file(entry.path()) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            };
+            let entries = match fs::read_dir(&parent) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
+            };
+            let sidecar_name = target_file_name(&base);
+            let fixed_prefix = format!(".{sidecar_name}.meow-");
+            let target_archive_prefix = format!(".{sidecar_name}.target-");
+            let targetless_archive_prefix = format!(".{sidecar_name}.targetless-");
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let archive_temporary = [&target_archive_prefix, &targetless_archive_prefix]
+                    .into_iter()
+                    .filter_map(|prefix| name.strip_prefix(prefix))
+                    .any(|rest| {
+                        let Some((digest, suffix)) = rest.split_once(".meow-") else {
+                            return false;
+                        };
+                        digest.len() == 64
+                            && digest
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                            && has_pid_counter_temp_suffix(suffix)
+                    });
+                let orphaned = name
+                    .strip_prefix(&fixed_prefix)
+                    .is_some_and(has_pid_counter_temp_suffix)
+                    || archive_temporary;
+                if !orphaned {
+                    continue;
+                }
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(())
@@ -6084,6 +6122,178 @@ pub(crate) mod linux {
                 "a torn archive write beside the canonical sidecar must be swept"
             );
             assert!(super::restore_unlocked(&backup).unwrap());
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Restore/rollback cleanup verifies the fixed journal through the
+        /// symlinked sidecar path but must remove the canonical object the
+        /// atomic writer replaces — never the link itself. Deleting the link
+        /// flips archive derivation back to the logical layout and strands
+        /// target-keyed archives saved while the link was alive.
+        #[test]
+        fn symlinked_sidecar_cleanup_preserves_the_archive_lookup_chain() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let root = std::env::temp_dir().join(format!(
+                "meow-resolvconf-sidecar-link-cleanup-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let link_dir = root.join("linkdir");
+            let canonical_dir = root.join("canonicaldir");
+            fs::create_dir_all(&link_dir).unwrap();
+            fs::create_dir_all(&canonical_dir).unwrap();
+            let target_x = root.join("resolv.conf.x");
+            let target_y = root.join("resolv.conf.y");
+            let user_x = b"nameserver 192.0.2.1\n";
+            let user_y = b"nameserver 203.0.113.10\n";
+            fs::write(&target_x, user_x).unwrap();
+            fs::write(&target_y, user_y).unwrap();
+            let active = link_dir.join("resolv.conf");
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+            let logical_sidecar = link_dir.join("resolv.conf.meow-backup");
+            let canonical_sidecar = canonical_dir.join("canonical-backup");
+            std::os::unix::fs::symlink(&canonical_sidecar, &logical_sidecar).unwrap();
+
+            // Guard X and never restore it: the residue stays in target_x
+            // and the fixed journal is bound to X inside the canonical object.
+            let control_x = LinuxGuardInstallControl::new();
+            let (_backup_x, _registration_x, _generation_x) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_x,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                logical_sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(fs::read(&target_x).unwrap().starts_with(MARKER.as_bytes()));
+
+            // Guarding Y next archives X's journal beside the canonical
+            // sidecar, then writes Y's journal into the canonical object.
+            fs::remove_file(&active).unwrap();
+            std::os::unix::fs::symlink(&target_y, &active).unwrap();
+            let control_y = LinuxGuardInstallControl::new();
+            let (backup_y, _registration_y, generation_y) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_y,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                logical_sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            let target_x_bytes = super::canonical_target(&target_x)
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            let archive = super::target_archive_path(&logical_sidecar, &target_x_bytes);
+            assert!(
+                archive.exists(),
+                "repurposing the fixed slot must archive X's journal first"
+            );
+
+            assert!(super::restore_owned(&backup_y, generation_y).is_ok());
+            assert!(
+                fs::symlink_metadata(&logical_sidecar)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "cleanup must remove the canonical journal object, not the sidecar link"
+            );
+            assert!(
+                !canonical_sidecar.exists(),
+                "the consumed canonical journal object itself is removed"
+            );
+
+            // Switching back to the still-guarded X must find the archived
+            // baseline through the same derivation the write used.
+            fs::remove_file(&active).unwrap();
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+            let control_z = LinuxGuardInstallControl::new();
+            let (backup_z, _registration_z, generation_z) = install_guard_at(
+                "198.18.0.4".parse().unwrap(),
+                &control_z,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                logical_sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup_z, generation_z).unwrap();
+            assert_eq!(
+                fs::read(&target_x).unwrap(),
+                user_x,
+                "the archived X baseline must survive a cleanup of the symlinked fixed slot"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Pre-canonical meow wrote target-keyed archives next to the logical
+        /// sidecar, named after the link. While the fixed sidecar symlink is
+        /// alive those archives still hold the only target-bound upgrade
+        /// baselines, so lookup must cover both link layouts.
+        #[test]
+        fn logical_layout_target_archive_is_still_found_after_upgrade() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let root = std::env::temp_dir().join(format!(
+                "meow-resolvconf-logical-archive-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let link_dir = root.join("linkdir");
+            let canonical_dir = root.join("canonicaldir");
+            fs::create_dir_all(&link_dir).unwrap();
+            fs::create_dir_all(&canonical_dir).unwrap();
+            let target_x = root.join("resolv.conf.x");
+            let user_x = b"nameserver 192.0.2.1\n";
+            fs::write(
+                &target_x,
+                super::guard_content("198.18.0.2".parse().unwrap(), 1),
+            )
+            .unwrap();
+            let active = link_dir.join("resolv.conf");
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+            let logical_sidecar = link_dir.join("resolv.conf.meow-backup");
+            let canonical_sidecar = canonical_dir.join("canonical-backup");
+            std::os::unix::fs::symlink(&canonical_sidecar, &logical_sidecar).unwrap();
+            let target_x_bytes = super::canonical_target(&target_x)
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            let logical_archive = link_dir.join(format!(
+                "resolv.conf.meow-backup.target-{}",
+                super::sha256_hex(&target_x_bytes)
+            ));
+            fs::write(
+                &logical_archive,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    &target_x_bytes,
+                    user_x,
+                ),
+            )
+            .unwrap();
+
+            let control = LinuxGuardInstallControl::new();
+            let (backup, _registration, generation) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                logical_sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup, generation).unwrap();
+            assert_eq!(
+                fs::read(&target_x).unwrap(),
+                user_x,
+                "a target-keyed archive written by the pre-canonical layout must still be found"
+            );
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
