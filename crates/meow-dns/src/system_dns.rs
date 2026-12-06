@@ -1318,6 +1318,20 @@ pub(crate) mod linux {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static AFTER_ACTIVE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    fn run_after_active_read_hook() {
+        let hook = AFTER_ACTIVE_READ_HOOK.with(|hook| hook.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Match the listener guard's canonical target spelling even when the
     /// resolver file transiently disappears or a final symlink is dangling.
     /// The shared resolver applies `..` only after intermediate symlink
@@ -1331,7 +1345,13 @@ pub(crate) mod linux {
             &self,
             state: &SystemDnsStateSnapshot,
         ) -> Result<SystemDnsRead, SystemDnsError> {
-            let active = fs::read_to_string(&self.active).map_err(SystemDnsError::io)?;
+            // Resolve first, then read that exact canonical target. A resolver
+            // symlink switch must not let one read supply the active bytes
+            // while a later resolution supplies the sidecar's target identity.
+            let target = canonical_target(&self.active);
+            let active = fs::read_to_string(&target).map_err(SystemDnsError::io)?;
+            #[cfg(test)]
+            run_after_active_read_hook();
             // Two distinct signals: the file marker says the override has
             // landed on disk; the registry guard says the install has
             // begun. Between pre-registration and the rewrite the file is
@@ -1355,7 +1375,6 @@ pub(crate) mod linux {
                         "guard sidecar is missing, corrupt, or not a usable pre-override baseline",
                     )));
                 };
-                let target = canonical_target(&self.active);
                 if !meow_common::system_dns_backup_journal_matches_target(
                     &journal,
                     target.as_os_str().as_encoded_bytes(),
@@ -1363,6 +1382,12 @@ pub(crate) mod linux {
                     return Err(SystemDnsError::Empty(Arc::from(
                         "guard sidecar baseline belongs to another resolv.conf target",
                     )));
+                }
+                let unchanged = canonical_target(&self.active) == target
+                    && fs::read(&target).map_err(SystemDnsError::io)?.as_slice()
+                        == active.as_bytes();
+                if !unchanged {
+                    return Err(SystemDnsError::Stale);
                 }
                 String::from_utf8(journal.payload).map_err(|_| {
                     SystemDnsError::Empty(Arc::from(
@@ -1380,7 +1405,6 @@ pub(crate) mod linux {
                 // a baseline server equal to a residual can recurse into
                 // meow and stays filtered. Once an external unmarked file is
                 // read, none of these addresses is filtered here at all.
-                let target = canonical_target(&self.active);
                 if let Some(residuals) = state.residual_guard_ips.get(&target) {
                     servers.retain(|server| !residuals.contains(&server.ip.to_canonical()));
                 }
@@ -1437,6 +1461,56 @@ pub(crate) mod linux {
             assert_eq!(
                 read.servers,
                 vec![SystemDnsServer::new("192.0.2.2".parse().unwrap())]
+            );
+        }
+
+        /// A symlink switch between the active-file read and target/sidecar
+        /// resolution must not splice X's guard marker together with Y's
+        /// journal. The read is either one consistent target generation or a
+        /// stale/error outcome; it is never accepted as a cacheable baseline.
+        #[cfg(unix)]
+        #[test]
+        fn target_switch_cannot_mix_active_bytes_with_foreign_journal() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let target_x = dir.path().join("resolv.conf.x");
+            let target_y = dir.path().join("resolv.conf.y");
+            let sidecar = dir.path().join("backup");
+            fs::write(
+                &target_x,
+                format!("{GUARD_MARKER}\nnameserver 198.18.0.1\n"),
+            )
+            .unwrap();
+            fs::write(&target_y, "nameserver 203.0.113.10\n").unwrap();
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+            fs::write(&sidecar, b"stale\n").unwrap();
+
+            let hook_active = active.clone();
+            let hook_target_y = target_y;
+            let hook_sidecar = sidecar.clone();
+            AFTER_ACTIVE_READ_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::remove_file(&hook_active).unwrap();
+                    std::os::unix::fs::symlink(&hook_target_y, &hook_active).unwrap();
+                    fs::write(
+                        &hook_sidecar,
+                        meow_common::encode_system_dns_backup_journal_for_target(
+                            meow_common::SystemDnsJournalState::Guarded,
+                            meow_common::canonicalize_or_resolve_dangling(&hook_target_y)
+                                .as_os_str()
+                                .as_encoded_bytes(),
+                            b"nameserver 192.0.2.55\n",
+                        ),
+                    )
+                    .unwrap();
+                }));
+            });
+
+            let result =
+                LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default());
+            assert!(
+                result.is_err(),
+                "mixed X/Y discovery must not become a cacheable server list: {result:?}"
             );
         }
 
