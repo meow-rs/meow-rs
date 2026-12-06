@@ -1464,6 +1464,27 @@ mod tests {
     /// the process FD footprint without limit.
     #[test]
     fn deferred_sender_tombstones_are_bounded() {
+        // Filling the process-wide cap would race the other tombstone tests in
+        // this harness, so the measurement runs in a filtered child process
+        // whose registry is independent.
+        if std::env::var_os("MEOW_DNS_SENDER_CAP_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("system_dns::tests::deferred_sender_tombstones_are_bounded")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("MEOW_DNS_SENDER_CAP_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated cap regression failed with {:?}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let local: SocketAddr = "127.0.0.1:23994".parse().unwrap();
         let destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
         let rounds = MAX_DEFERRED_SYSTEM_UDP_SENDERS + 16;
@@ -1482,6 +1503,58 @@ mod tests {
             retained <= MAX_DEFERRED_SYSTEM_UDP_SENDERS,
             "{retained} tombstones retained, above the {MAX_DEFERRED_SYSTEM_UDP_SENDERS} cap"
         );
+    }
+
+    /// Exercise the thread-exhaustion branch for real. The test is ignored in
+    /// the normal suite because it deliberately consumes every task slot in
+    /// its process; run it filtered inside a PID-limited container.
+    #[test]
+    #[ignore = "requires a constrained PID budget"]
+    fn reaper_spawn_failure_reclaims_sender_without_panicking() {
+        let stop = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        let mut exhausted = false;
+        for _ in 0..2048 {
+            let thread_stop = Arc::clone(&stop);
+            match std::thread::Builder::new()
+                .name("system-udp-test-pid-filler".into())
+                .spawn(move || {
+                    while thread_stop.load(Ordering::Relaxed) == 0 {
+                        std::thread::park();
+                    }
+                }) {
+                Ok(handle) => threads.push(handle),
+                Err(_) => {
+                    exhausted = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            exhausted,
+            "the container PID budget was not exhausted; rerun with a constrained pids limit"
+        );
+
+        let local: SocketAddr = "127.0.0.1:23995".parse().unwrap();
+        let destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let mut registration = register_system_udp_sender(local, destination, 0x72ff);
+        registration.note_first_datagram_sent();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(registration);
+        }));
+
+        stop.store(1, Ordering::Relaxed);
+        for handle in &threads {
+            handle.thread().unpark();
+        }
+        for handle in threads {
+            handle.join().unwrap();
+        }
+        assert!(
+            outcome.is_ok(),
+            "reaper thread exhaustion must fall back to synchronous reclamation"
+        );
+        assert!(!is_system_udp_sender(local, destination, 0x72ff));
     }
 
     /// Address reuse alone must not condemn a legitimate query: the sender
