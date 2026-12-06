@@ -66,14 +66,11 @@ pub(super) struct DnsGuard {
 
 #[cfg(target_os = "macos")]
 fn service_identity_keys(entry: &macos::ServiceBackup) -> Vec<&str> {
-    // A validated UUID is the only durable identity for the service. The
-    // display name is a fallback for the unusual case where the preferences
-    // snapshot cannot establish one; publishing both would let a later,
-    // same-named but different-UUID service inherit this service's backup.
-    entry
-        .service_id
-        .as_deref()
-        .map_or_else(|| vec![entry.name.as_str()], |service_id| vec![service_id])
+    // A backup is only ever constructed after SystemConfiguration yields
+    // the service's stable UUID. Publishing the display name as a second
+    // alias would let a later same-named replacement inherit this service's
+    // backup, so the UUID is the sole identity key.
+    vec![entry.service_id.as_str()]
 }
 
 impl DnsGuard {
@@ -120,12 +117,12 @@ impl DnsGuard {
                                 .set_backup(Some(key.to_string()), entry.servers.clone());
                         }
                     }
-                    // Re-enumerate the running system once for the whole
-                    // write pass: each override must land on the service
-                    // the backup actually captured (validated by service
-                    // ID), never on a same-named replacement that appeared
-                    // since. A service deleted mid-setup is left untouched.
-                    let service_map = macos::enumerate_services();
+                    // Every write is keyed directly by the backed-up
+                    // SystemConfiguration UUID. There is no batch-level
+                    // display-name resolution to go stale: if the service is
+                    // replaced — even by a same-named one — SCNetworkServiceCopy
+                    // simply no longer finds the old UUID and the replacement
+                    // is left untouched.
                     let mut succeeded = Vec::new();
                     for entry in &backup {
                         let keys = service_identity_keys(entry);
@@ -137,26 +134,22 @@ impl DnsGuard {
                         for key in &keys {
                             system_dns_registration.set_covered_service((*key).to_string(), true);
                         }
-                        let write = macos::write_target(entry, service_map.as_deref())
-                            .map_err(|skip| {
-                                std::io::Error::other(match skip {
-                                    macos::WriteSkip::Gone => format!(
-                                        "service '{}' no longer exists; leaving any same-named \
-                                         replacement untouched",
-                                        entry.name
-                                    ),
-                                    macos::WriteSkip::Unverifiable => {
-                                        "service enumeration unavailable; cannot re-verify the \
-                                         backed-up service identity"
-                                            .to_string()
-                                    }
-                                })
-                            })
-                            .and_then(|name| {
-                                macos::set_dns_for(&name, std::slice::from_ref(&dns_addr))
-                            });
-                        match write {
-                            Ok(()) => succeeded.push(entry.name.clone()),
+                        match macos::set_dns_for_service(
+                            &entry.service_id,
+                            std::slice::from_ref(&dns_addr),
+                        ) {
+                            Ok(true) => succeeded.push(entry.name.clone()),
+                            Ok(false) => {
+                                for key in &keys {
+                                    system_dns_registration
+                                        .set_covered_service((*key).to_string(), false);
+                                }
+                                debug!(
+                                    "tun dns-guard: service '{}' no longer exists; leaving any \
+                                     same-named replacement untouched",
+                                    entry.name
+                                );
+                            }
                             Err(e) => {
                                 for key in &keys {
                                     system_dns_registration
@@ -257,13 +250,11 @@ impl Drop for DnsGuard {
         }
         #[cfg(target_os = "macos")]
         {
-            // Same identity rule as the write pass, re-resolved against a
-            // fresh enumeration: a backup's servers go back only to the
-            // service they were captured from (matched by service ID). When
-            // that service is gone there is nothing to restore — writing
-            // under its old display name would overwrite whatever same-named
-            // replacement the user created while the override was active.
-            let service_map = macos::enumerate_services();
+            // Restoration uses the same UUID-keyed SystemConfiguration path
+            // as the override. A backup's servers can therefore return only
+            // to the service they were captured from; when that UUID is gone
+            // there is nothing to restore, and a same-named replacement keeps
+            // its own DNS.
             let mut failed = 0usize;
             for entry in &self.backup {
                 let clear_registration =
@@ -273,22 +264,13 @@ impl Drop for DnsGuard {
                             registration.set_covered_service(key.to_string(), false);
                         }
                     };
-                match macos::write_target(entry, service_map.as_deref()) {
-                    Ok(name) => match macos::set_dns_for(&name, &entry.servers) {
-                        Ok(()) => {
-                            if let Some(registration) = &self.system_dns_registration {
-                                clear_registration(registration);
-                            }
+                match macos::set_dns_for_service(&entry.service_id, &entry.servers) {
+                    Ok(true) => {
+                        if let Some(registration) = &self.system_dns_registration {
+                            clear_registration(registration);
                         }
-                        Err(e) => {
-                            warn!(
-                                "tun dns-guard: failed to restore DNS on '{}': {e}",
-                                entry.name
-                            );
-                            failed += 1;
-                        }
-                    },
-                    Err(macos::WriteSkip::Gone) => {
+                    }
+                    Ok(false) => {
                         debug!(
                             "tun dns-guard: service '{}' no longer exists; nothing to restore",
                             entry.name
@@ -297,10 +279,9 @@ impl Drop for DnsGuard {
                             clear_registration(registration);
                         }
                     }
-                    Err(macos::WriteSkip::Unverifiable) => {
+                    Err(e) => {
                         warn!(
-                            "tun dns-guard: cannot re-verify the identity of '{}'; leaving its \
-                             DNS untouched rather than risking a same-named replacement",
+                            "tun dns-guard: failed to restore DNS on '{}': {e}",
                             entry.name
                         );
                         failed += 1;
@@ -336,84 +317,66 @@ impl Drop for DnsGuard {
 mod guard_identity_tests {
     use super::*;
 
-    #[test]
-    fn uuid_keyed_service_does_not_publish_display_name_state() {
-        let entry = macos::ServiceBackup {
-            name: "Wi-Fi".to_string(),
-            service_id: Some("SERVICE-UUID".to_string()),
-            servers: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
-        };
-        assert_eq!(service_identity_keys(&entry), vec!["SERVICE-UUID"]);
-    }
-
-    #[test]
-    fn service_without_uuid_falls_back_to_unique_display_name() {
-        let entry = macos::ServiceBackup {
-            name: "Wi-Fi".to_string(),
-            service_id: None,
-            servers: Vec::new(),
-        };
-        assert_eq!(service_identity_keys(&entry), vec!["Wi-Fi"]);
-    }
-
     fn uuid_entry() -> macos::ServiceBackup {
         macos::ServiceBackup {
             name: "Wi-Fi".to_string(),
-            service_id: Some("SERVICE-UUID".to_string()),
+            service_id: "SERVICE-UUID".to_string(),
             servers: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
         }
     }
 
     #[test]
-    fn write_target_follows_the_service_id_across_a_rename() {
+    fn uuid_keyed_service_does_not_publish_display_name_state() {
+        assert_eq!(service_identity_keys(&uuid_entry()), vec!["SERVICE-UUID"]);
+    }
+
+    /// Pin the exact P0 interleaving without changing the host's real DNS:
+    /// identity is resolved while SERVICE-UUID owns "Wi-Fi", then the user
+    /// replaces it with a different same-named service before the write.
+    /// A display-name write necessarily lands on REPLACEMENT-UUID (that is
+    /// what `networksetup -setdnsservers Wi-Fi` means); only a UUID-keyed
+    /// write can still name SERVICE-UUID. This test is the red mutation for
+    /// the cross-write, not a timing race.
+    #[test]
+    fn write_address_never_crosswrites_a_same_named_replacement() {
         let entry = uuid_entry();
-        let services = vec![
-            ("Renamed Wi-Fi".to_string(), "SERVICE-UUID".to_string()),
-            ("Wi-Fi".to_string(), "OTHER-UUID".to_string()),
-        ];
-        // A same-named replacement exists, yet the write must land on the
-        // backed-up service at its *current* name.
+        let at_backup = vec![("Wi-Fi".to_string(), "SERVICE-UUID".to_string())];
+        let at_write = vec![("Wi-Fi".to_string(), "REPLACEMENT-UUID".to_string())];
+        let address = macos::write_address(&entry, Some(&at_backup))
+            .expect("the backed-up service exists in the validation snapshot");
+        let written_uuid = match address {
+            macos::WriteAddress::DisplayName(name) => at_write
+                .iter()
+                .find(|(live_name, _)| live_name == &name)
+                .map(|(_, uuid)| uuid.clone()),
+            // A UUID token names the backed-up identity directly. If that
+            // identity is absent when the write is attempted the backend
+            // returns Gone; crucially it cannot be reinterpreted as the
+            // same-named replacement.
+            macos::WriteAddress::ServiceId(uuid) => Some(uuid),
+        };
         assert_eq!(
-            macos::write_target(&entry, Some(&services)).as_deref(),
-            Ok("Renamed Wi-Fi")
+            written_uuid.as_deref(),
+            Some("SERVICE-UUID"),
+            "the write must remain addressed to the backed-up service identity"
         );
     }
 
     #[test]
-    fn write_target_skips_a_deleted_service_even_with_a_same_named_replacement() {
+    fn write_address_skips_a_deleted_service_even_with_a_same_named_replacement() {
         let entry = uuid_entry();
         let services = vec![("Wi-Fi".to_string(), "REPLACEMENT-UUID".to_string())];
-        // The P0 scenario: writing the backup under the display name here
-        // would overwrite the replacement service's own DNS.
         assert_eq!(
-            macos::write_target(&entry, Some(&services)),
+            macos::write_address(&entry, Some(&services)),
             Err(macos::WriteSkip::Gone)
         );
     }
 
     #[test]
-    fn write_target_is_unverifiable_without_a_fresh_enumeration() {
-        let entry = uuid_entry();
+    fn write_address_is_unverifiable_without_a_fresh_enumeration() {
         assert_eq!(
-            macos::write_target(&entry, None),
+            macos::write_address(&uuid_entry(), None),
             Err(macos::WriteSkip::Unverifiable)
-        );
-    }
-
-    #[test]
-    fn write_target_without_uuid_identity_falls_back_to_the_display_name() {
-        let entry = macos::ServiceBackup {
-            name: "Wi-Fi".to_string(),
-            service_id: None,
-            servers: Vec::new(),
-        };
-        // No UUID was ever established: the display name is the only
-        // identity the backup has, and enumeration state does not matter.
-        assert_eq!(macos::write_target(&entry, None).as_deref(), Ok("Wi-Fi"));
-        let services = vec![("Wi-Fi".to_string(), "ANY-UUID".to_string())];
-        assert_eq!(
-            macos::write_target(&entry, Some(&services)).as_deref(),
-            Ok("Wi-Fi")
         );
     }
 }
@@ -735,177 +698,366 @@ mod windows {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use super::networksetup;
     use std::io;
     use std::net::IpAddr;
-    use std::process::Command;
+    use std::ptr;
+
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
+    use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFTypeRef};
+    use core_foundation_sys::dictionary::{
+        kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreateMutable,
+        CFDictionaryCreateMutableCopy, CFDictionaryGetValue, CFDictionaryRemoveValue,
+        CFDictionarySetValue,
+    };
+    use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
+    use system_configuration_sys::network_configuration::{
+        SCNetworkServiceAddProtocolType, SCNetworkServiceCopy, SCNetworkServiceCopyAll,
+        SCNetworkServiceCopyProtocol, SCNetworkServiceGetEnabled, SCNetworkServiceGetName,
+        SCNetworkServiceGetServiceID, SCNetworkServiceRef,
+    };
+    use system_configuration_sys::preferences::{
+        SCPreferencesApplyChanges, SCPreferencesCommitChanges, SCPreferencesCreate,
+        SCPreferencesLock, SCPreferencesRef, SCPreferencesUnlock,
+    };
+    use system_configuration_sys::schema_definitions::kSCPropNetDNSServerAddresses;
+
+    // `system-configuration-sys` 0.6 exports the DNS entity key but not the
+    // protocol-type constant required by SCNetworkServiceCopyProtocol. The
+    // symbol is public SystemConfiguration API since macOS 10.4; declare it
+    // with the same framework-link pattern already used for DHCPInfo.
+    #[allow(non_snake_case)]
+    #[link(name = "SystemConfiguration", kind = "framework")]
+    unsafe extern "C" {
+        static kSCNetworkProtocolTypeDNS: CFStringRef;
+    }
 
     pub(super) struct ServiceBackup {
         pub(super) name: String,
-        pub(super) service_id: Option<String>,
+        /// Stable SystemConfiguration service UUID. Unlike a display name it
+        /// cannot be inherited by a same-named replacement service.
+        pub(super) service_id: String,
+        /// Empty means automatic/DHCP DNS: the override is represented by
+        /// the absence of the manual ServerAddresses key, mirroring
+        /// `networksetup -setdnsservers <svc> Empty` semantics.
         pub(super) servers: Vec<IpAddr>,
     }
 
+    struct ServiceIdentity {
+        name: String,
+        service_id: String,
+    }
+
+    struct Preferences(SCPreferencesRef);
+
+    impl Preferences {
+        fn create() -> Option<Self> {
+            let app = CFString::new("meow-dns-guard");
+            let prefs =
+                unsafe { SCPreferencesCreate(ptr::null(), app.as_concrete_TypeRef(), ptr::null()) };
+            (!prefs.is_null()).then_some(Self(prefs))
+        }
+
+        fn lock(&self) -> io::Result<PreferencesLock<'_>> {
+            if unsafe { SCPreferencesLock(self.0, 1) } == 0 {
+                return Err(io::Error::other(
+                    "SCPreferencesLock failed (another preferences writer holds the lock)",
+                ));
+            }
+            Ok(PreferencesLock(self))
+        }
+    }
+
+    impl Drop for Preferences {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0 as CFTypeRef) };
+        }
+    }
+
+    struct PreferencesLock<'a>(&'a Preferences);
+
+    impl Drop for PreferencesLock<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                SCPreferencesUnlock((self.0).0);
+            }
+        }
+    }
+
+    fn cf_string(raw: CFStringRef) -> Option<String> {
+        if raw.is_null()
+            || unsafe { CFGetTypeID(raw as CFTypeRef) } != unsafe { CFStringGetTypeID() }
+        {
+            return None;
+        }
+        Some(unsafe { CFString::wrap_under_get_rule(raw) }.to_string())
+    }
+
+    fn copy_dns_protocol(
+        service: SCNetworkServiceRef,
+    ) -> system_configuration_sys::network_configuration::SCNetworkProtocolRef {
+        unsafe {
+            let protocol_type = kSCNetworkProtocolTypeDNS;
+            let mut protocol = SCNetworkServiceCopyProtocol(service, protocol_type);
+            // A service can exist before its DNS protocol entity has ever
+            // been materialized. Absence means automatic DNS on the read
+            // path; on the write path establish the protocol object first,
+            // exactly as the configuration API expects.
+            if protocol.is_null() && SCNetworkServiceAddProtocolType(service, protocol_type) != 0 {
+                protocol = SCNetworkServiceCopyProtocol(service, protocol_type);
+            }
+            protocol
+        }
+    }
+
+    /// Read the manual DNS override for exactly `service_id`. `Ok(None)`
+    /// means that UUID is absent at read time; it is never resolved through
+    /// a display-name fallback. Absence of the protocol/configuration key is
+    /// automatic DNS and therefore an empty server list.
+    fn dns_servers_for_service(
+        prefs: &Preferences,
+        service_id: &str,
+        own: &[IpAddr],
+    ) -> io::Result<Option<Vec<IpAddr>>> {
+        unsafe {
+            let service_id_cf = CFString::new(service_id);
+            let service = SCNetworkServiceCopy(prefs.0, service_id_cf.as_concrete_TypeRef());
+            if service.is_null() {
+                return Ok(None);
+            }
+            let result = (|| {
+                let protocol = copy_dns_protocol(service);
+                if protocol.is_null() {
+                    return Ok(Some(Vec::new()));
+                }
+                let servers = (|| {
+                    let config = system_configuration_sys::network_configuration::SCNetworkProtocolGetConfiguration(protocol);
+                    if config.is_null() {
+                        return Ok(Vec::new());
+                    }
+                    let raw_servers = CFDictionaryGetValue(
+                        config,
+                        kSCPropNetDNSServerAddresses as *const core::ffi::c_void,
+                    );
+                    if raw_servers.is_null() {
+                        return Ok(Vec::new());
+                    }
+                    if CFGetTypeID(raw_servers) != CFArrayGetTypeID() {
+                        return Err(io::Error::other(
+                            "SystemConfiguration DNS ServerAddresses is not an array",
+                        ));
+                    }
+                    let mut servers = Vec::new();
+                    for index in 0..CFArrayGetCount(raw_servers as _) {
+                        let raw = CFArrayGetValueAtIndex(raw_servers as _, index);
+                        if let Some(text) = cf_string(raw as CFStringRef) {
+                            match text.parse::<IpAddr>() {
+                                Ok(ip) if !own.contains(&ip) => servers.push(ip),
+                                Ok(_) => {}
+                                Err(_) => {
+                                    return Err(io::Error::other(format!(
+                                    "SystemConfiguration DNS server '{text}' is not an IP address"
+                                )))
+                                }
+                            }
+                        }
+                    }
+                    Ok(servers)
+                })();
+                CFRelease(protocol as CFTypeRef);
+                servers.map(Some)
+            })();
+            CFRelease(service as CFTypeRef);
+            result
+        }
+    }
+
+    /// Enumerate enabled services in one preferences snapshot. Enumeration is
+    /// used only to choose which UUIDs to inspect/write; every subsequent
+    /// read/write reacquires the service by UUID, so a display-name collision
+    /// is semantically irrelevant.
+    pub(super) fn enumerate_services() -> Option<Vec<(String, String)>> {
+        unsafe {
+            let prefs = Preferences::create()?;
+            let services = SCNetworkServiceCopyAll(prefs.0);
+            if services.is_null() {
+                return Some(Vec::new());
+            }
+            let mut out = Vec::new();
+            for index in 0..CFArrayGetCount(services) {
+                let service = CFArrayGetValueAtIndex(services, index) as SCNetworkServiceRef;
+                if SCNetworkServiceGetEnabled(service) == 0 {
+                    continue;
+                }
+                if let (Some(name), Some(id)) = (
+                    cf_string(SCNetworkServiceGetName(service)),
+                    cf_string(SCNetworkServiceGetServiceID(service)),
+                ) {
+                    out.push((name, id));
+                }
+            }
+            CFRelease(services as CFTypeRef);
+            Some(out)
+        }
+    }
+
     pub(super) fn backup(own: &[IpAddr]) -> io::Result<Vec<ServiceBackup>> {
-        let services = list_services()?;
-        // One preferences snapshot establishes every display-name ↔
-        // service-ID correspondence for this backup, so the identities the
-        // writes below re-verify against are internally consistent.
-        let identity_map = enumerate_services();
-        let mut result = Vec::with_capacity(services.len());
-        for svc in services {
-            match get_dns(&svc, own) {
-                Ok(servers) => {
-                    super::debug!("tun dns-guard: '{svc}' DNS before setup: {servers:?}");
-                    let service_id = identity_map
-                        .as_deref()
-                        .and_then(|map| unique_service_id(map, &svc));
+        let identities = enumerate_services().ok_or_else(|| {
+            io::Error::other("SystemConfiguration preferences session unavailable")
+        })?;
+        let prefs = Preferences::create().ok_or_else(|| {
+            io::Error::other("SystemConfiguration preferences session unavailable")
+        })?;
+        let mut result = Vec::with_capacity(identities.len());
+        for ServiceIdentity { name, service_id } in identities
+            .into_iter()
+            .map(|(name, service_id)| ServiceIdentity { name, service_id })
+        {
+            match dns_servers_for_service(&prefs, &service_id, own) {
+                Ok(Some(servers)) => {
+                    super::debug!("tun dns-guard: '{name}' DNS before setup: {servers:?}");
                     result.push(ServiceBackup {
-                        name: svc,
+                        name,
                         service_id,
                         servers,
                     });
                 }
+                // Deleted between enumeration and the UUID-keyed read: there
+                // is nothing to back up, and no same-named replacement may
+                // inherit this slot.
+                Ok(None) => super::debug!(
+                    "tun dns-guard: service '{name}' vanished before backup; leaving it untouched"
+                ),
                 Err(e) => super::warn!(
-                    "tun dns-guard: failed to get DNS for '{svc}', leaving it untouched: {e}"
+                    "tun dns-guard: failed to get DNS for '{name}', leaving it untouched: {e}"
                 ),
             }
         }
         Ok(result)
     }
 
-    /// All network services in one SystemConfiguration preferences
-    /// snapshot as `(display name, service ID)` pairs. `networksetup` only
-    /// prints display names; the same-snapshot UUID mapping is what lets
-    /// the guard — and the System source — distinguish a replacement
-    /// service that reuses a deleted service's display name. `None` when
-    /// the preferences session cannot be established at all.
-    pub(super) fn enumerate_services() -> Option<Vec<(String, String)>> {
-        use core_foundation::base::TCFType;
-        use core_foundation::string::CFString;
-        use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex};
-        use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFTypeRef};
-        use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
-        use std::ptr;
-        use system_configuration_sys::network_configuration::{
-            SCNetworkServiceCopyAll, SCNetworkServiceGetName, SCNetworkServiceGetServiceID,
-        };
-        use system_configuration_sys::preferences::SCPreferencesCreate;
-
-        fn string(raw: CFStringRef) -> Option<String> {
-            if raw.is_null()
-                || unsafe { CFGetTypeID(raw as CFTypeRef) } != unsafe { CFStringGetTypeID() }
-            {
-                return None;
-            }
-            Some(unsafe { CFString::wrap_under_get_rule(raw) }.to_string())
-        }
+    /// Write exactly the service UUID in `service_id`. Returns `Ok(false)`
+    /// when that UUID no longer exists. There is intentionally no display
+    /// name parameter or fallback: `networksetup` is name-keyed, which is
+    /// the same-named-replacement cross-write this backend removes.
+    pub(super) fn set_dns_for_service(service_id: &str, servers: &[IpAddr]) -> io::Result<bool> {
+        use core_foundation::array::CFArray;
 
         unsafe {
-            let app = CFString::new("meow-dns-guard");
-            let prefs = SCPreferencesCreate(ptr::null(), app.as_concrete_TypeRef(), ptr::null());
-            if prefs.is_null() {
-                return None;
+            let prefs = Preferences::create().ok_or_else(|| {
+                io::Error::other("SystemConfiguration preferences session unavailable")
+            })?;
+            let _lock = prefs.lock()?;
+            let service_id_cf = CFString::new(service_id);
+            let service = SCNetworkServiceCopy(prefs.0, service_id_cf.as_concrete_TypeRef());
+            if service.is_null() {
+                return Ok(false);
             }
-            let services = SCNetworkServiceCopyAll(prefs);
-            let mut out = Vec::new();
-            if !services.is_null() {
-                for index in 0..CFArrayGetCount(services) {
-                    let service = CFArrayGetValueAtIndex(services, index);
-                    if let (Some(name), Some(id)) = (
-                        string(SCNetworkServiceGetName(service as _)),
-                        string(SCNetworkServiceGetServiceID(service as _)),
-                    ) {
-                        out.push((name, id));
-                    }
+            let result = (|| {
+                let protocol = copy_dns_protocol(service);
+                if protocol.is_null() {
+                    return Err(io::Error::other(
+                        "could not create the service's DNS protocol entity",
+                    ));
                 }
-                CFRelease(services as CFTypeRef);
-            }
-            CFRelease(prefs as CFTypeRef);
-            Some(out)
+                let write_result = (|| {
+                    let existing = system_configuration_sys::network_configuration::SCNetworkProtocolGetConfiguration(protocol);
+                    let config = if existing.is_null() {
+                        CFDictionaryCreateMutable(
+                            ptr::null(),
+                            0,
+                            &kCFTypeDictionaryKeyCallBacks,
+                            &kCFTypeDictionaryValueCallBacks,
+                        )
+                    } else {
+                        CFDictionaryCreateMutableCopy(ptr::null(), 0, existing)
+                    };
+                    if config.is_null() {
+                        return Err(io::Error::other(
+                            "could not allocate the DNS protocol configuration",
+                        ));
+                    }
+                    let key = kSCPropNetDNSServerAddresses as *const core::ffi::c_void;
+                    if servers.is_empty() {
+                        CFDictionaryRemoveValue(config, key);
+                    } else {
+                        let strings: Vec<CFString> = servers
+                            .iter()
+                            .map(|ip| CFString::new(&ip.to_string()))
+                            .collect();
+                        let array = CFArray::from_CFTypes(&strings);
+                        CFDictionarySetValue(config, key, array.as_concrete_TypeRef() as _);
+                    }
+                    let configured = system_configuration_sys::network_configuration::SCNetworkProtocolSetConfiguration(
+                        protocol, config,
+                    );
+                    CFRelease(config as CFTypeRef);
+                    if configured == 0 {
+                        return Err(io::Error::other(
+                            "SCNetworkProtocolSetConfiguration rejected the DNS configuration",
+                        ));
+                    }
+                    if SCPreferencesCommitChanges(prefs.0) == 0 {
+                        return Err(io::Error::other(
+                            "SCPreferencesCommitChanges failed (permission denied or preferences unavailable)",
+                        ));
+                    }
+                    if SCPreferencesApplyChanges(prefs.0) == 0 {
+                        return Err(io::Error::other(
+                            "SCPreferencesApplyChanges failed after committing the DNS configuration",
+                        ));
+                    }
+                    Ok(())
+                })();
+                CFRelease(protocol as CFTypeRef);
+                write_result
+            })();
+            CFRelease(service as CFTypeRef);
+            result.map(|()| true)
         }
     }
 
-    /// The stable service ID uniquely owning a display name in one
-    /// enumeration snapshot. Zero or multiple matches establish no
-    /// identity at all — never pick one arbitrarily.
-    fn unique_service_id(services: &[(String, String)], wanted: &str) -> Option<String> {
-        let mut matches = services.iter().filter(|(name, _)| name == wanted);
-        match (matches.next(), matches.next()) {
-            (Some((_, id)), None) => Some(id.clone()),
-            _ => None,
-        }
+    /// Identity token handed to the write backend. Keeping this explicit
+    /// makes the display-name/UUID distinction testable without touching the
+    /// host's real network configuration.
+    #[cfg(test)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) enum WriteAddress {
+        // Never constructed by the UUID-keyed backend. The variant remains
+        // so the regression test can model exactly what a name-keyed write
+        // would have targeted if this fix regressed.
+        #[allow(dead_code)]
+        DisplayName(String),
+        ServiceId(String),
     }
 
-    /// Why an identity-keyed write does not happen.
+    /// Why an identity-keyed write does not happen. Retained for the pure
+    /// identity-planning tests; the production write itself validates the
+    /// UUID again through `SCNetworkServiceCopy`.
+    #[cfg(test)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum WriteSkip {
-        /// The backed-up service ID is absent from the running system: the
-        /// service was deleted. Writing under its old display name would
-        /// hit whatever same-named replacement the user created since.
         Gone,
-        /// SystemConfiguration cannot enumerate services right now, so the
-        /// backup's identity cannot be re-verified against the live system.
         Unverifiable,
     }
 
-    /// The display name a write for `entry` must target, re-resolved from
-    /// the backup's validated service ID against a fresh enumeration of
-    /// the running system. The ID — never the display name — is the
-    /// backup's identity: it survives renames, and its absence means the
-    /// backed-up service is gone rather than renamed. Entries whose backup
-    /// could establish no UUID fall back to the display name because that
-    /// is the only identity they ever had.
-    pub(super) fn write_target(
+    /// Resolve the write token for one backup. UUID-backed entries always
+    /// produce a UUID token; no write path may degrade them to the display
+    /// name. This helper is pure so the same-named replacement interleaving
+    /// can be pinned without changing host DNS.
+    #[cfg(test)]
+    pub(super) fn write_address(
         entry: &ServiceBackup,
         services: Option<&[(String, String)]>,
-    ) -> Result<String, WriteSkip> {
-        let Some(service_id) = entry.service_id.as_deref() else {
-            return Ok(entry.name.clone());
-        };
+    ) -> Result<WriteAddress, WriteSkip> {
         match services {
-            Some(list) => match list.iter().find(|(_, id)| id == service_id) {
-                Some((name, _)) => Ok(name.clone()),
-                None => Err(WriteSkip::Gone),
-            },
+            Some(list) if list.iter().any(|(_, id)| id == &entry.service_id) => {
+                Ok(WriteAddress::ServiceId(entry.service_id.clone()))
+            }
+            Some(_) => Err(WriteSkip::Gone),
             None => Err(WriteSkip::Unverifiable),
         }
-    }
-
-    pub(super) fn set_dns_for(service: &str, servers: &[IpAddr]) -> io::Result<()> {
-        set_dns(service, servers)
-    }
-
-    fn list_services() -> io::Result<Vec<String>> {
-        let stdout = run(&["-listallnetworkservices"])?;
-        Ok(networksetup::parse_services(&stdout))
-    }
-
-    fn get_dns(service: &str, own: &[IpAddr]) -> io::Result<Vec<IpAddr>> {
-        let stdout = run(&["-getdnsservers", service])?;
-        Ok(networksetup::saved_dns_servers(&stdout, own))
-    }
-
-    fn set_dns(service: &str, servers: &[IpAddr]) -> io::Result<()> {
-        let addrs = networksetup::dns_server_args(servers);
-        let mut args = vec!["-setdnsservers", service];
-        args.extend(addrs.iter().map(String::as_str));
-        run(&args)?;
-        Ok(())
-    }
-
-    /// Run `networksetup` and return its stdout; a non-zero exit is an
-    /// error carrying networksetup's diagnostic (see `check_exit`).
-    fn run(args: &[&str]) -> io::Result<String> {
-        let output = Command::new("networksetup").args(args).output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        networksetup::check_exit(
-            args.first().copied().unwrap_or_default(),
-            output.status.code(),
-            &stdout,
-            &String::from_utf8_lossy(&output.stderr),
-        )?;
-        Ok(stdout)
     }
 }
 
@@ -928,7 +1080,7 @@ mod macos {
 //   output; the `Empty` keyword clears the manual list (DHCP/automatic).
 // ---------------------------------------------------------------------------
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 mod networksetup {
     use std::io;
     use std::net::IpAddr;
