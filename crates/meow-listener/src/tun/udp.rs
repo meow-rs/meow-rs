@@ -1039,6 +1039,123 @@ mod tests {
         ));
     }
 
+    /// UDP proxy canary for the captive matrix. The exclusive policy must
+    /// make main/fallback unreachable; if a regression lets the query fall
+    /// through, this adapter records the dial and the first datagram instead
+    /// of requiring a socket leak to be observed indirectly.
+    struct CountingUdpProxy {
+        health: meow_common::ProxyHealth,
+        dials: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        packets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct CountingPacketConn {
+        packets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        last_query: std::sync::Arc<std::sync::Mutex<Option<(Vec<u8>, SocketAddr)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyPacketConn for CountingPacketConn {
+        async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+            use hickory_proto::op::{Message, MessageType, OpCode};
+            use hickory_proto::rr::rdata::A;
+            use hickory_proto::rr::{RData, Record};
+            use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+            use std::net::Ipv4Addr;
+
+            loop {
+                let query = self.last_query.lock().unwrap().clone();
+                if let Some((query, peer)) = query {
+                    if let Ok(request) = Message::from_bytes(&query) {
+                        let mut response =
+                            Message::new(request.id, MessageType::Response, OpCode::Query);
+                        response.metadata.recursion_desired = true;
+                        response.metadata.recursion_available = true;
+                        response.add_queries(request.queries.iter().cloned());
+                        if let Some(question) = request.queries.first() {
+                            response.add_answer(Record::from_rdata(
+                                question.name.clone(),
+                                30,
+                                RData::A(A(Ipv4Addr::new(192, 0, 2, 154))),
+                            ));
+                        }
+                        let wire = response.to_bytes().unwrap();
+                        if wire.len() <= buf.len() {
+                            buf[..wire.len()].copy_from_slice(&wire);
+                            return Ok((wire.len(), peer));
+                        }
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        async fn write_packet(&self, data: &[u8], peer: &SocketAddr) -> meow_common::Result<usize> {
+            self.packets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.last_query.lock().unwrap() = Some((data.to_vec(), *peer));
+            Ok(data.len())
+        }
+        fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+            Ok(([127, 0, 0, 1], 0).into())
+        }
+        fn close(&self) -> meow_common::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for CountingUdpProxy {
+        fn name(&self) -> &str {
+            "captive-canary"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Direct
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+        async fn dial_tcp(
+            &self,
+            _: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            Err(meow_common::MeowError::NotSupported("udp canary".into()))
+        }
+        async fn dial_udp(
+            &self,
+            _: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(CountingPacketConn {
+                packets: std::sync::Arc::clone(&self.packets),
+                last_query: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            }))
+        }
+    }
+
+    impl meow_common::Proxy for CountingUdpProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum CaptiveCase {
         NoFilter,
@@ -1056,13 +1173,36 @@ mod tests {
         system_dns: &meow_dns::SystemDnsContext,
         main_addr: SocketAddr,
         fallback_addr: SocketAddr,
+        proxy_dials: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        proxy_packets: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> meow_dns::Resolver {
         use meow_dns::fakeip::{MemoryStore, Pool, Skipper, SkipperMode};
         use meow_dns::response_policy::{ResponseAction, ResponseRule};
         use std::collections::HashMap;
 
-        let main = meow_dns::NameServerEntry::parse(&format!("udp://{main_addr}")).unwrap();
-        let fallback = meow_dns::NameServerEntry::parse(&format!("udp://{fallback_addr}")).unwrap();
+        let main =
+            meow_dns::NameServerEntry::parse(&format!("udp://{main_addr}#captive-canary")).unwrap();
+        let fallback =
+            meow_dns::NameServerEntry::parse(&format!("udp://{fallback_addr}#captive-canary"))
+                .unwrap();
+        let mut proxy_registry = HashMap::new();
+        proxy_registry.insert(
+            smol_str::SmolStr::from("captive-canary"),
+            std::sync::Arc::new(CountingUdpProxy {
+                health: meow_common::ProxyHealth::new(),
+                dials: std::sync::Arc::clone(proxy_dials),
+                packets: std::sync::Arc::clone(proxy_packets),
+            }) as std::sync::Arc<dyn meow_common::Proxy>,
+        );
+        let mut fallback_domains = meow_trie::DomainTrie::new();
+        fallback_domains.insert("captive.apple.com", ());
+        let fallback_filter = Some(meow_dns::resolver::FallbackFilter {
+            geoip_enabled: false,
+            geoip_code: String::new(),
+            ipcidr: Vec::new(),
+            domain: fallback_domains,
+            geoip_reader: None,
+        });
         let mut policy = meow_dns::NameserverPolicy::new().with_exclusive(true);
         policy.insert_exact(
             "captive.apple.com".to_string(),
@@ -1082,8 +1222,8 @@ mod tests {
             true,
             true,
             policy,
-            None,
-            &HashMap::new(),
+            fallback_filter,
+            &proxy_registry,
             false,
             system_dns,
         )
@@ -1231,6 +1371,8 @@ mod tests {
         });
         let (system_dns, control) =
             meow_dns::system_dns_context_for_test(vec![(system_addr.ip(), system_addr.port())]);
+        let proxy_dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy_packets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         for (case, id, expect_real) in [
             (CaptiveCase::NoFilter, 0x7101, false),
@@ -1240,7 +1382,17 @@ mod tests {
             let system_before = system_hits.load(Ordering::SeqCst);
             let main_before = main_hits.load(Ordering::SeqCst);
             let fallback_before = fallback_hits.load(Ordering::SeqCst);
-            let resolver = captive_resolver(case, &system_dns, main_addr, fallback_addr).await;
+            let proxy_dials_before = proxy_dials.load(Ordering::SeqCst);
+            let proxy_packets_before = proxy_packets.load(Ordering::SeqCst);
+            let resolver = captive_resolver(
+                case,
+                &system_dns,
+                main_addr,
+                fallback_addr,
+                &proxy_dials,
+                &proxy_packets,
+            )
+            .await;
             let (payload, reply_src, reply_dst) = drive_hijack(resolver, id).await;
             let response = Message::from_bytes(&payload).unwrap();
             assert_eq!(response.metadata.id, id);
@@ -1249,6 +1401,16 @@ mod tests {
             assert_eq!(
                 response.metadata.response_code,
                 hickory_proto::op::ResponseCode::NoError
+            );
+            assert_eq!(
+                proxy_dials.load(Ordering::SeqCst),
+                proxy_dials_before,
+                "exclusive policy must never enter the proxied main/fallback tiers"
+            );
+            assert_eq!(
+                proxy_packets.load(Ordering::SeqCst),
+                proxy_packets_before,
+                "no captive packet may be written through the proxy path"
             );
             let address = response
                 .answers
@@ -1293,6 +1455,8 @@ mod tests {
             &system_dns,
             main_addr,
             fallback_addr,
+            &proxy_dials,
+            &proxy_packets,
         )
         .await;
         let (payload, reply_src, reply_dst) = drive_hijack(resolver, 0x7104).await;
@@ -1330,6 +1494,8 @@ mod tests {
             &system_dns,
             main_addr,
             fallback_addr,
+            &proxy_dials,
+            &proxy_packets,
         )
         .await;
         let (payload, _, _) = drive_hijack(resolver, 0x7105).await;
