@@ -2799,7 +2799,15 @@ pub(crate) mod linux {
             .join(name)
     }
 
-    fn read_targetless_backup_archive(sidecar: &Path) -> io::Result<Option<BackupJournal>> {
+    struct BackupJournalCandidate {
+        journal: BackupJournal,
+        fixed: bool,
+        archive_path: Option<PathBuf>,
+    }
+
+    fn read_targetless_backup_archive(
+        sidecar: &Path,
+    ) -> io::Result<Option<BackupJournalCandidate>> {
         let Some(parent) = sidecar.parent() else {
             return Ok(None);
         };
@@ -2828,15 +2836,22 @@ pub(crate) mod linux {
                 continue;
             };
             if journal.target.is_none()
-                && !candidates.iter().any(|candidate: &BackupJournal| {
-                    candidate.state == journal.state && candidate.payload == journal.payload
-                })
+                && !candidates
+                    .iter()
+                    .any(|(candidate, _): &(BackupJournal, PathBuf)| {
+                        candidate.state == journal.state && candidate.payload == journal.payload
+                    })
             {
-                candidates.push(journal);
+                candidates.push((journal, entry.path()));
             }
         }
         if candidates.len() == 1 {
-            Ok(candidates.pop())
+            let (journal, path) = candidates.pop().expect("one candidate was checked");
+            Ok(Some(BackupJournalCandidate {
+                journal,
+                fixed: false,
+                archive_path: Some(path),
+            }))
         } else {
             // Two different identity-less baselines cannot be attributed to
             // one target. Preserve both and fail closed rather than guessing.
@@ -2844,24 +2859,36 @@ pub(crate) mod linux {
         }
     }
 
-    fn read_backup_journal_for_target(
+    fn read_archived_backup_journal_for_target(
         sidecar: &Path,
         target: &Path,
-    ) -> io::Result<Option<BackupJournal>> {
+    ) -> io::Result<Option<BackupJournalCandidate>> {
         let target_bytes = target.as_os_str().as_bytes();
-        let fixed = read_backup_journal(sidecar)?;
-        if fixed.as_ref().is_some_and(|journal| {
-            meow_common::system_dns_backup_journal_matches_target(journal, target_bytes)
-        }) {
-            return Ok(fixed);
-        }
-        match read_backup_journal(&target_archive_path(sidecar, target_bytes))? {
-            Some(journal) if journal.target.as_deref() == Some(target_bytes) => {
-                return Ok(Some(journal));
+        let archive = target_archive_path(sidecar, target_bytes);
+        if let Some(journal) = read_backup_journal(&archive)? {
+            if journal.target.as_deref() == Some(target_bytes) {
+                return Ok(Some(BackupJournalCandidate {
+                    journal,
+                    fixed: false,
+                    archive_path: Some(archive),
+                }));
             }
-            _ => {}
         }
         read_targetless_backup_archive(sidecar)
+    }
+
+    fn publish_archived_backup_journal(
+        sidecar: &Path,
+        target: &Path,
+        fixed: Option<&BackupJournal>,
+        candidate: &BackupJournalCandidate,
+    ) -> io::Result<bool> {
+        if candidate.fixed {
+            return Ok(false);
+        }
+        archive_foreign_backup_journal(sidecar, target, fixed)?;
+        write_backup_journal(sidecar, &candidate.journal.payload, target)?;
+        Ok(true)
     }
 
     fn archive_foreign_backup_journal(
@@ -3721,6 +3748,7 @@ pub(crate) mod linux {
         installed_content: Vec<u8>,
         generation: u64,
         sidecar_written: bool,
+        consumed_archive_path: Option<PathBuf>,
     }
 
     fn public_recovery_payload() -> Vec<u8> {
@@ -3773,9 +3801,13 @@ pub(crate) mod linux {
             )
         });
         let journal = if fixed_matches_target {
-            fixed_journal.clone()
+            fixed_journal.clone().map(|journal| BackupJournalCandidate {
+                journal,
+                fixed: true,
+                archive_path: None,
+            })
         } else {
-            read_backup_journal_for_target(&sidecar, &target)?
+            read_archived_backup_journal_for_target(&sidecar, &target)?
         };
         let residue = active_is_guard_residue(&current);
         let complete_frame = has_complete_guard_frame(&current);
@@ -3793,12 +3825,34 @@ pub(crate) mod linux {
         // write-then-truncate restore even when the tail is only a few bytes.
         // Prefix equality alone is not enough: a complete external config may
         // legitimately reuse those first lines and append its own directives.
-        let legacy_restoring = journal.as_ref().is_some_and(|journal| {
-            journal.state == JournalState::Restoring
+        let legacy_restoring = journal.as_ref().is_some_and(|candidate| {
+            candidate.journal.state == JournalState::Restoring
                 && (has_guard_write_evidence(&current)
-                    || (current.starts_with(&journal.payload)
-                        && is_payload_overlay_on_guard_frame(&current, journal.payload.len())))
+                    || (current.starts_with(&candidate.journal.payload)
+                        && is_payload_overlay_on_guard_frame(
+                            &current,
+                            candidate.journal.payload.len(),
+                        )))
         });
+        let publish_candidate = |candidate: BackupJournalCandidate| {
+            let archive_path = if candidate.fixed {
+                None
+            } else {
+                candidate.archive_path.clone()
+            };
+            let written = publish_archived_backup_journal(
+                &sidecar,
+                &target,
+                fixed_journal.as_ref(),
+                &candidate,
+            )?;
+            Ok::<(Vec<u8>, bool, Option<PathBuf>), io::Error>((
+                candidate.journal.payload,
+                written,
+                archive_path,
+            ))
+        };
+        let mut consumed_archive_path = None;
         let (content, sidecar_written) = if legacy_restoring {
             // Pre-atomic meow builds could restore a bind-mounted target in
             // place. A crash in that window can leave a hybrid active file
@@ -3807,23 +3861,27 @@ pub(crate) mod linux {
             // upgrade case: it is authoritative even when the active file no
             // longer starts with the guard marker. Never overwrite it with
             // the hybrid bytes before the file mutation has a chance to fail.
-            let journal = journal.expect("legacy restoring state implies a journal");
+            let candidate = journal.expect("legacy restoring state implies a journal");
             super::warn!(
                 "tun dns-guard: recovered an interrupted legacy resolv.conf restore \
                  from the sidecar journal"
             );
-            (journal.payload, false)
+            let (payload, written, archive_path) = publish_candidate(candidate)?;
+            consumed_archive_path = archive_path;
+            (payload, written)
         } else if residue || complete_frame {
             // A marked, partial, or torn meow file is never a user baseline.
             // Recover the journaled payload; a missing/torn journal keeps the
             // historical public-resolver fallback rather than backing up meow.
             match journal {
-                Some(journal) => {
+                Some(candidate) => {
                     super::warn!(
                         "tun dns-guard: /etc/resolv.conf was left over from an unclean \
                          shutdown; recovered the original from the sidecar journal"
                     );
-                    (journal.payload, false)
+                    let (payload, written, archive_path) = publish_candidate(candidate)?;
+                    consumed_archive_path = archive_path;
+                    (payload, written)
                 }
                 None => {
                     super::warn!(
@@ -3877,7 +3935,9 @@ pub(crate) mod linux {
                     && sidecar_written
                 {
                     remove_owned_backup_journal(&sidecar, &target, &content);
-                    remove_target_archive(&sidecar, &target);
+                    if consumed_archive_path.is_none() {
+                        remove_target_archive(&sidecar, &target);
+                    }
                 }
                 return Err(error);
             }
@@ -3896,6 +3956,7 @@ pub(crate) mod linux {
             installed_content: new_content,
             generation,
             sidecar_written,
+            consumed_archive_path,
         })
     }
 
@@ -3945,6 +4006,9 @@ pub(crate) mod linux {
             // else (or undecidable), so preservation beats cleanup.
             remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
             remove_target_archive(&backup.sidecar, &backup.target);
+            if let Some(archive_path) = &backup.consumed_archive_path {
+                let _ = fs::remove_file(archive_path);
+            }
         }
         Ok(restored)
     }
@@ -3965,7 +4029,9 @@ pub(crate) mod linux {
         }
         if backup.sidecar_written {
             remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
-            remove_target_archive(&backup.sidecar, &backup.target);
+            if backup.consumed_archive_path.is_none() {
+                remove_target_archive(&backup.sidecar, &backup.target);
+            }
         }
         Ok(())
     }
@@ -4019,6 +4085,14 @@ pub(crate) mod linux {
             ACTIVE_GUARD_GENERATION
                 .store(control.generation(), std::sync::atomic::Ordering::SeqCst);
             let registration = installation.complete();
+            if let Some(archive_path) = &backup.consumed_archive_path {
+                // Completion is the first point at which cancellation can no
+                // longer remove the republished fixed sidecar. The cold copy
+                // has protected every earlier window and is now only a
+                // duplicate; identity-less copies would also become future
+                // attribution ambiguity if left behind.
+                let _ = fs::remove_file(archive_path);
+            }
             Ok(Some((backup, registration, control.generation())))
         } else if let Err(error) = rollback_cancelled_install(&backup) {
             // The override may still be active. Keep only its residual
@@ -5283,16 +5357,122 @@ pub(crate) mod linux {
                 &control_z,
                 meow_common::begin_system_dns_guard_install(BTreeSet::new()),
                 active,
-                sidecar,
+                sidecar.clone(),
             )
             .unwrap()
             .unwrap();
+            assert!(
+                fs::read(&target_x).unwrap().starts_with(MARKER.as_bytes()),
+                "the discovery-source assertion must happen while the guard owns X"
+            );
+            let fixed = meow_common::read_system_dns_backup_journal(&sidecar)
+                .unwrap()
+                .expect("archive takeover must republish the fixed discovery sidecar");
+            assert_eq!(fixed.payload, user_x);
+            assert_eq!(
+                fixed.target.as_deref(),
+                Some(
+                    super::canonical_target(&target_x)
+                        .as_os_str()
+                        .as_encoded_bytes()
+                ),
+                "the republished fixed sidecar must be bound to the guarded target"
+            );
             restore_owned(&backup_z, generation_z).unwrap();
             assert_eq!(
                 fs::read(&target_x).unwrap(),
                 user_x,
                 "X's displaced journal must survive the cancelled Y install"
             );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Republication is not allowed to make cancellation less safe than
+        /// the cold archive it consumed: if the takeover itself is cancelled
+        /// after publication, rollback may remove the fixed copy it wrote but
+        /// the pre-existing archive must remain enough for a later owner.
+        #[test]
+        fn cancelled_archive_takeover_preserves_the_cold_recovery_copy() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("cancelled-archive-takeover");
+            let target_x = root.join("resolv.conf.x");
+            let target_y = root.join("resolv.conf.y");
+            let user_x = b"nameserver 192.0.2.1\n";
+            let user_y = b"nameserver 203.0.113.10\n";
+            fs::write(&target_x, user_x).unwrap();
+            fs::write(&target_y, user_y).unwrap();
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+
+            let control_x = LinuxGuardInstallControl::new();
+            install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_x,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            fs::remove_file(&active).unwrap();
+            std::os::unix::fs::symlink(&target_y, &active).unwrap();
+            let control_y = LinuxGuardInstallControl::new();
+            cancel_after_fill_for_test(&active, control_y.clone());
+            assert!(
+                install_guard_at(
+                    "198.18.0.3".parse().unwrap(),
+                    &control_y,
+                    meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                    active.clone(),
+                    sidecar.clone(),
+                )
+                .unwrap()
+                .is_none(),
+                "the target-Y install is cancelled before ownership"
+            );
+
+            fs::remove_file(&active).unwrap();
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+            let control_z = LinuxGuardInstallControl::new();
+            cancel_after_fill_for_test(&active, control_z.clone());
+            assert!(
+                install_guard_at(
+                    "198.18.0.4".parse().unwrap(),
+                    &control_z,
+                    meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                    active.clone(),
+                    sidecar.clone(),
+                )
+                .unwrap()
+                .is_none(),
+                "the archive-taking install is cancelled before ownership"
+            );
+            let target_x_bytes = super::canonical_target(&target_x);
+            let target_x_bytes = target_x_bytes.as_os_str().as_encoded_bytes();
+            let fixed = meow_common::read_system_dns_backup_journal(&sidecar).unwrap();
+            assert!(
+                fixed.is_none_or(|journal| journal.target.as_deref() != Some(target_x_bytes)),
+                "rollback may remove only the fixed copy written by the cancelled takeover"
+            );
+            let archive = super::target_archive_path(&sidecar, target_x_bytes);
+            let archived = meow_common::read_system_dns_backup_journal(&archive)
+                .unwrap()
+                .expect("the consumed cold archive must survive takeover cancellation");
+            assert_eq!(archived.payload, user_x);
+
+            let control_final = LinuxGuardInstallControl::new();
+            let (backup_final, _registration_final, generation_final) = install_guard_at(
+                "198.18.0.5".parse().unwrap(),
+                &control_final,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup_final, generation_final).unwrap();
+            assert_eq!(fs::read(&target_x).unwrap(), user_x);
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
