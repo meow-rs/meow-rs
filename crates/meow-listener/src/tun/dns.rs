@@ -3185,10 +3185,35 @@ pub(crate) mod linux {
         // guard write it describes. Once a complete external configuration has
         // replaced the guard residue, that newer file—not the stale frame—is
         // the baseline.
+        //
+        // Two byte-level proofs tie the active file to that interrupted
+        // restore. The direct one is surviving guard-frame evidence anywhere
+        // in the tail. The indirect one is a complete copy of the journaled
+        // payload at offset zero with trailing bytes behind it: the legacy
+        // in-place restore always wrote the payload first and truncated
+        // second, so a crash in between necessarily leaves exactly this
+        // shape — including when the surviving tail fragment is too short to
+        // carry any complete guard marker. An external manager config that
+        // merely starts with the same bytes is not a realistic confusion:
+        // it would have to reproduce the entire pre-override configuration
+        // byte-for-byte and then append more, and even that collision only
+        // falls back to a baseline the user actually once ran. The converse
+        // misclassification — adopting the hybrid as a baseline — backs up
+        // guard-frame garbage and destroys the only clean copy, so the
+        // asymmetric risk favours the prefix rule. A crash inside the small
+        // payload write() itself can leave a strict prefix of the payload;
+        // that shape is indistinguishable from a genuinely short external
+        // configuration and stays unclaimed by design.
         let legacy_restoring = journal
             .as_ref()
-            .is_some_and(|journal| journal.state == JournalState::Restoring)
-            && has_guard_write_evidence(&current);
+            .is_some_and(|journal| {
+                journal.state == JournalState::Restoring
+                    && (has_guard_write_evidence(&current)
+                        || (!journal.payload.is_empty()
+                            && current.len() >= journal.payload.len()
+                            && current.starts_with(&journal.payload)))
+            });
+
         let (content, sidecar_written) = if legacy_restoring {
             // Pre-atomic meow builds could restore a bind-mounted target in
             // place. A crash in that window can leave a hybrid active file
@@ -4010,6 +4035,57 @@ pub(crate) mod linux {
             assert_eq!(
                 backup.content, user,
                 "the intact legacy journal is the only authoritative user baseline"
+            );
+            let journal = meow_common::read_system_dns_backup_journal(&sidecar)
+                .unwrap()
+                .expect("the upgrade must not overwrite the legacy recovery journal");
+            assert_eq!(journal.payload, user);
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert_eq!(fs::read(&active).unwrap(), user);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// The legacy in-place restore wrote the user payload first and
+        /// truncated second. When the payload is only a few bytes shorter
+        /// than the guard frame, a crash between those steps leaves a hybrid
+        /// whose tail fragment is too short to carry any complete guard
+        /// marker — the journal must still win over the byte shape.
+        #[test]
+        fn legacy_restoring_journal_beats_a_tail_only_hybrid() {
+            let (root, active, sidecar) = fixture("legacy-restoring-tail");
+            let guard = super::guard_content("198.18.0.2".parse().unwrap(), 1);
+            // Exactly eight bytes shorter than the guard frame: the surviving
+            // tail can hold neither the generation line nor the end marker,
+            // so byte-level evidence scanning alone sees nothing.
+            let target_len = guard.len() - 8;
+            let mut user = b"nameserver 192.0.2.1\n".to_vec();
+            let padding = target_len - user.len() - 2;
+            user.push(b'#');
+            user.extend(std::iter::repeat(b'x').take(padding));
+            user.push(b'\n');
+            assert_eq!(user.len(), target_len);
+            let mut hybrid = guard.clone();
+            hybrid[..user.len()].copy_from_slice(&user);
+            fs::write(&active, &hybrid).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    &user,
+                ),
+            )
+            .unwrap();
+
+            let backup = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                2,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                backup.content, user,
+                "the intact legacy journal outranks a hybrid whose tail carries no complete marker"
             );
             let journal = meow_common::read_system_dns_backup_journal(&sidecar)
                 .unwrap()
