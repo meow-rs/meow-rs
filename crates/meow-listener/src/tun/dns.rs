@@ -1981,6 +1981,7 @@ mod linux {
     use std::fs;
     use std::io::{self, Write};
     use std::net::IpAddr;
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use tracing::debug;
 
@@ -2121,13 +2122,40 @@ mod linux {
         file.write_all(bytes)
     }
 
-    /// Replace `path` atomically. The intermediate file is written and synced
-    /// in the same directory, so a write failure can only destroy the
-    /// temporary file — never the live resolv.conf. A symlinked resolv.conf
-    /// (the usual systemd-resolved layout) is kept intact by replacing its
-    /// canonical target rather than renaming over the symlink itself.
-    fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct FileIdentity {
+        dev: u64,
+        ino: u64,
+    }
+
+    impl FileIdentity {
+        fn of(path: &Path) -> io::Result<Self> {
+            let metadata = fs::metadata(path)?;
+            Ok(Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
+        }
+    }
+
+    struct WrittenFile {
+        identity: FileIdentity,
+    }
+
+    fn canonical_target(path: &Path) -> PathBuf {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    /// Replace `target` atomically. `logical_path` is retained only for the
+    /// fault-injection hooks; the filesystem operation itself must use the
+    /// already resolved target so a symlink switch cannot re-target an
+    /// in-flight transaction. A write failure can only destroy the temporary
+    /// file — never the live resolv.conf.
+    fn write_file_atomically_at(
+        target: &Path,
+        logical_path: &Path,
+        bytes: &[u8],
+    ) -> io::Result<WrittenFile> {
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::other("resolv.conf path has no parent directory"))?;
@@ -2142,17 +2170,17 @@ mod linux {
             TEMP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
 
-        let result = (|| {
+        let result: io::Result<()> = (|| {
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temp)?;
-            write_logical(&mut file, bytes, path)?;
-            if let Ok(metadata) = fs::metadata(&target) {
+            write_logical(&mut file, bytes, logical_path)?;
+            if let Ok(metadata) = fs::metadata(target) {
                 let _ = fs::set_permissions(&temp, metadata.permissions());
             }
             file.sync_all()?;
-            fs::rename(&temp, &target)?;
+            fs::rename(&temp, target)?;
             if let Ok(directory) = fs::File::open(parent) {
                 let _ = directory.sync_all();
             }
@@ -2161,14 +2189,25 @@ mod linux {
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
-        result
+        result?;
+        Ok(WrittenFile {
+            identity: FileIdentity::of(target)?,
+        })
+    }
+
+    fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<WrittenFile> {
+        let target = canonical_target(path);
+        write_file_atomically_at(&target, path, bytes)
     }
 
     pub(super) struct ResolvConfBackup {
         path: PathBuf,
+        target: PathBuf,
         sidecar: PathBuf,
         content: Vec<u8>,
         rollback_content: Vec<u8>,
+        installed_content: Vec<u8>,
+        installed_identity: FileIdentity,
         sidecar_written: bool,
     }
 
@@ -2177,7 +2216,8 @@ mod linux {
         path: PathBuf,
         sidecar: PathBuf,
     ) -> io::Result<ResolvConfBackup> {
-        let current = fs::read(&path)?;
+        let target = canonical_target(&path);
+        let current = fs::read(&target)?;
 
         let rollback_content = current.clone();
         let (content, sidecar_written) = if current.starts_with(MARKER.as_bytes()) {
@@ -2212,20 +2252,53 @@ mod linux {
             (current, true)
         };
 
-        let new_content = format!("{MARKER}\nnameserver {dns_addr}\n");
-        write_file_atomically(&path, new_content.as_bytes())?;
+        let new_content = format!("{MARKER}\nnameserver {dns_addr}\n").into_bytes();
+        let written = write_file_atomically_at(&target, &path, &new_content)?;
         Ok(ResolvConfBackup {
             path,
+            target,
             sidecar,
             content,
             rollback_content,
+            installed_content: new_content,
+            installed_identity: written.identity,
             sidecar_written,
         })
     }
 
+    /// A guard may roll back only the exact replacement it installed. The
+    /// inode changes on every atomic rename, so both the post-write identity
+    /// and the installed bytes must match; either can be broken by an
+    /// external network-manager update while the guard is active.
+    fn overwrite_still_owned(backup: &ResolvConfBackup) -> io::Result<bool> {
+        let identity = match FileIdentity::of(&backup.target) {
+            Ok(identity) => identity,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if identity != backup.installed_identity {
+            return Ok(false);
+        }
+        Ok(fs::read(&backup.target)? == backup.installed_content)
+    }
+
+    fn write_if_owned(backup: &ResolvConfBackup, bytes: &[u8]) -> io::Result<bool> {
+        if !overwrite_still_owned(backup)? {
+            debug!(
+                "tun dns-guard: {} is no longer the exact guard-owned resolver file; \
+                 leaving it and the backup sidecar untouched",
+                backup.target.display()
+            );
+            return Ok(false);
+        }
+        write_file_atomically_at(&backup.target, &backup.path, bytes)?;
+        Ok(true)
+    }
+
     fn restore_unlocked(backup: &ResolvConfBackup) -> io::Result<()> {
-        write_file_atomically(&backup.path, &backup.content)?;
-        let _ = fs::remove_file(&backup.sidecar);
+        if write_if_owned(backup, &backup.content)? {
+            let _ = fs::remove_file(&backup.sidecar);
+        }
         Ok(())
     }
 
@@ -2234,7 +2307,10 @@ mod linux {
     /// still-active predecessor's marked override, while the sidecar belongs
     /// to that predecessor and must survive the rollback.
     fn rollback_cancelled_install(backup: &ResolvConfBackup) -> io::Result<()> {
-        write_file_atomically(&backup.path, &backup.rollback_content)?;
+        let owned = overwrite_still_owned(backup)?;
+        if owned {
+            write_file_atomically_at(&backup.target, &backup.path, &backup.rollback_content)?;
+        }
         if backup.sidecar_written {
             let _ = fs::remove_file(&backup.sidecar);
         }
@@ -2328,6 +2404,8 @@ mod linux {
         use std::fs;
         use std::path::PathBuf;
 
+        static GENERATION_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
         fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
             let root =
                 std::env::temp_dir().join(format!("meow-resolvconf-{name}-{}", std::process::id()));
@@ -2385,11 +2463,62 @@ mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
+        /// Network managers can atomically repoint the resolv.conf symlink
+        /// while the guard is installed. Ownership stays with the canonical
+        /// file this guard actually overwrote: restoring must never write the
+        /// old target's backup into the new target.
+        #[test]
+        fn restore_binds_the_overwritten_target_identity() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            let (root, active, sidecar) = fixture("target-switch");
+            let target_a = root.join("resolv.conf.a");
+            let target_b = root.join("resolv.conf.b");
+            let original_a = b"nameserver 192.0.2.1\n";
+            let original_b = b"nameserver 192.0.2.2\n";
+            fs::write(&target_a, original_a).unwrap();
+            fs::write(&target_b, original_b).unwrap();
+            std::os::unix::fs::symlink(&target_a, &active).unwrap();
+
+            let control = LinuxGuardInstallControl::new();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, registration, generation) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(fs::read(&target_a).unwrap().starts_with(MARKER.as_bytes()));
+
+            fs::remove_file(&active).unwrap();
+            std::os::unix::fs::symlink(&target_b, &active).unwrap();
+            restore_owned(&backup, generation).unwrap();
+
+            assert_eq!(
+                fs::read(&target_b).unwrap(),
+                original_b,
+                "restore must not overwrite the post-switch resolver target"
+            );
+            assert_eq!(
+                fs::read(&target_a).unwrap(),
+                original_a,
+                "the file this guard actually overwrote should be rolled back"
+            );
+            assert!(!sidecar.exists());
+            drop(registration);
+            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// Cancellation racing a completed write rolls back the exact bytes
         /// that write replaced, not the predecessor's user backup; once a
         /// newer install owns the file, the older guard's restore is a no-op.
         #[test]
         fn cancelled_and_stale_generations_cannot_overwrite_the_active_owner() {
+            let _serial = GENERATION_TEST_LOCK.lock();
             ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
 
             let (root, active, sidecar) = fixture("cancelled-overlap");
