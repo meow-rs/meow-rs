@@ -61,6 +61,30 @@ pub(crate) async fn query_deadline_scope<F: Future>(timeout: Duration, fut: F) -
     .await
 }
 
+/// Run `fut` under a query timeout whose timer and task-local deadline are
+/// the same instant. Sharing the first computed instant means the race's
+/// deadline is never later than the cancellation timer; `Timeout` polls the
+/// inner future first, so a system race can return a retained upstream error
+/// reply instead of having the timer drop the exchange.
+pub(crate) async fn query_timeout_scope<F: Future>(
+    timeout: Duration,
+    fut: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    let own = tokio::time::Instant::now().checked_add(timeout);
+    let timer = match own {
+        Some(deadline) => tokio::time::timeout_at(deadline, fut),
+        None => tokio::time::timeout(timeout, fut),
+    };
+    let Some(own) = own else {
+        return timer.await;
+    };
+    query_deadline_at_scope(
+        active_query_deadline().map_or(own, |outer| outer.min(own)),
+        timer,
+    )
+    .await
+}
+
 /// Run `fut` under an already-computed query deadline. QUIC driver tasks use
 /// this to restore the deadline carried by the query that started a new
 /// connection generation; the long-lived task itself must not inherit it.
@@ -1309,12 +1333,9 @@ impl DnsClient {
         name: &Name,
         record_type: RecordType,
     ) -> Result<Message, ClientError> {
-        query_deadline_scope(
+        query_timeout_scope(
             self.timeout,
-            tokio::time::timeout(
-                self.timeout,
-                self.query_parsed(Query::query(name.clone(), record_type)),
-            ),
+            self.query_parsed(Query::query(name.clone(), record_type)),
         )
         .await
         .map_err(|_| ClientError::Timeout(self.timeout))?
@@ -2207,7 +2228,9 @@ impl DnsClient {
                 ));
             }
             let servers = crate::system::nameservers().await;
-            return exchange_system(&servers, wire, expected).await;
+            let deadline = active_query_deadline()
+                .or_else(|| tokio::time::Instant::now().checked_add(self.timeout));
+            return exchange_system(&servers, wire, expected, deadline, self.timeout).await;
         }
         if let Some(proxy) = self.proxy.as_ref() {
             if let Transport::Udp { addr } = &self.transport {
@@ -2824,6 +2847,8 @@ async fn exchange_system(
     servers: &[SocketAddr],
     wire: &[u8],
     expected: &ExpectedResponse,
+    deadline: Option<tokio::time::Instant>,
+    timeout: Duration,
 ) -> Result<Message, ClientError> {
     use futures::stream::{FuturesUnordered, StreamExt};
 
@@ -2837,27 +2862,49 @@ async fn exchange_system(
         .iter()
         .map(|&addr| udp_exchange(addr, wire, expected))
         .collect();
+    let expiry = match deadline {
+        Some(deadline) => futures::future::Either::Left(tokio::time::sleep_until(deadline)),
+        None => futures::future::Either::Right(std::future::pending::<()>()),
+    };
+    tokio::pin!(expiry);
     let mut last_error = None;
     let mut error_reply = None;
-    while let Some(result) = pending.next().await {
-        match result {
-            Ok(reply)
-                if matches!(
-                    reply.metadata.response_code,
-                    ResponseCode::ServFail | ResponseCode::Refused
-                ) =>
-            {
-                // A validated error reply is still a DNS answer. Keep the
-                // first one while the other servers race; a successful or
-                // name-authoritative reply still wins immediately, but if
-                // none arrives the listener must relay this reply's rcode
-                // and sections rather than synthesize a local failure.
-                if error_reply.is_none() {
-                    error_reply = Some(reply);
+    loop {
+        tokio::select! {
+            result = pending.next() => {
+                let Some(result) = result else {
+                    break;
+                };
+                match result {
+                    Ok(reply)
+                        if matches!(
+                            reply.metadata.response_code,
+                            ResponseCode::ServFail | ResponseCode::Refused
+                        ) =>
+                    {
+                        // A validated error reply is still a DNS answer. Keep
+                        // the first one while the other servers race; a
+                        // successful or name-authoritative reply still wins
+                        // immediately, but if none arrives the listener must
+                        // relay this reply's rcode and sections rather than
+                        // synthesize a local failure.
+                        if error_reply.is_none() {
+                            error_reply = Some(reply);
+                        }
+                    }
+                    Ok(reply) => return Ok(reply),
+                    Err(error) => last_error = Some(error),
                 }
             }
-            Ok(reply) => return Ok(reply),
-            Err(error) => last_error = Some(error),
+            _ = &mut expiry => {
+                // The caller's timeout would otherwise cancel the whole race
+                // here and discard `error_reply` while a blackholed sibling is
+                // still parked in `recv`.
+                if let Some(reply) = error_reply {
+                    return Ok(reply);
+                }
+                return Err(ClientError::Timeout(timeout));
+            }
         }
     }
     if let Some(reply) = error_reply {
@@ -3984,7 +4031,7 @@ mod tests {
         let wire = request.to_bytes().unwrap();
         let expected = ExpectedResponse { id, query };
 
-        let reply = exchange_system(&servers, &wire, &expected)
+        let reply = exchange_system(&servers, &wire, &expected, None, Duration::from_secs(5))
             .await
             .expect("an upstream error reply remains a valid DNS response");
         assert!(matches!(

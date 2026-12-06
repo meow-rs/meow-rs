@@ -246,7 +246,7 @@ async fn discover() -> ResolvConfScan {
 mod tests {
     use super::*;
     use crate::{DnsClient, Resolver};
-    use hickory_proto::op::{Message, MessageType};
+    use hickory_proto::op::{Message, MessageType, ResponseCode};
     use hickory_proto::rr::{
         rdata::{A, TXT},
         RData, Record, RecordType,
@@ -479,6 +479,46 @@ mod tests {
 
         assert_eq!(scan.servers, vec![SocketAddr::from(([192, 0, 2, 53], 53))]);
         assert!(!scan.fail_closed);
+    }
+
+    async fn error_response_server(code: ResponseCode) -> SocketAddr {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = udp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let mut reply = Message::from_vec(&buf[..len]).unwrap();
+            reply.metadata.message_type = MessageType::Response;
+            reply.metadata.response_code = code;
+            reply.add_additional(Record::from_rdata(
+                "marker.example".parse().unwrap(),
+                60,
+                RData::TXT(TXT::new(vec!["upstream-marker".to_string()])),
+            ));
+            udp.send_to(&reply.to_bytes().unwrap(), peer).await.unwrap();
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn blackholed_system_server_does_not_hide_retained_error_reply() {
+        let _lock = HOST_TEST.lock().await;
+        let _restore = RestoreHostServers;
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let refused = error_response_server(ResponseCode::Refused).await;
+        update_system_nameservers(Some(vec![blackhole.local_addr().unwrap(), refused]));
+        let client = DnsClient::system().with_timeout(Duration::from_millis(200));
+
+        let reply = client
+            .query("blackholed-system.test", RecordType::TXT)
+            .await
+            .expect("the validated REFUSED must survive the blackholed sibling");
+        assert_eq!(reply.metadata.response_code, ResponseCode::Refused);
+        assert_eq!(
+            reply.additionals.len(),
+            1,
+            "the retained error reply must keep the upstream sections"
+        );
     }
 
     async fn recording_server() -> (SocketAddr, tokio::sync::oneshot::Receiver<()>) {
