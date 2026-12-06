@@ -1276,6 +1276,73 @@ mod tests {
         tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
     }
 
+    /// A hosts alias whose terminal name does not resolve is authoritative:
+    /// the TUN flow dies instead of falling back to the overridden alias.
+    #[tokio::test]
+    async fn tun_named_udp_hosts_alias_nxdomain_fails_closed() {
+        use super::{run_udp, AtomicUsize, UdpIo};
+        use crate::udp_route::test_support::{
+            dns_nxdomain, route_fixture_with, EchoMode, HOST, PORT, TIMEOUT,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (tunnel, dns, mut writes) = route_fixture_with(
+            false,
+            EchoMode::Named,
+            "hosts:
+  lazy.example: missing.example
+",
+        )
+        .await;
+        let claimed = SocketAddr::from(([198, 18, 0, 10], PORT));
+        tunnel
+            .resolver()
+            .restore_reverse_cache([meow_dns::cache::ReverseSnapshotEntry {
+                ip: claimed.ip(),
+                domain: HOST.into(),
+                remaining: Duration::from_secs(60),
+            }]);
+        let client = "192.0.2.10:40000".parse().unwrap();
+        let (tx, incoming) = tokio::sync::mpsc::channel(1);
+        let (replies, mut rx) = tokio::sync::mpsc::channel(1);
+        let gauge = Arc::new(AtomicUsize::new(0));
+        let sniffer = Arc::new(crate::sniffer::SnifferRuntime::new(
+            meow_common::sniffer::SnifferConfig {
+                enable: true,
+                ..Default::default()
+            },
+        ));
+        let task = tokio::spawn(run_udp(
+            tunnel,
+            UdpIo::Direct { incoming, replies },
+            false,
+            TIMEOUT * 3,
+            "tun".into(),
+            net(),
+            gauge,
+            Some(sniffer),
+            None,
+        ));
+        tx.send((b"missing".to_vec(), client, claimed))
+            .await
+            .unwrap();
+        assert_eq!(dns_nxdomain(&dns).await, "missing.example");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), writes.recv())
+                .await
+                .is_err(),
+            "failed hosts override must not reach the outbound"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .is_err(),
+            "failed hosts override must not produce a TUN reply"
+        );
+        task.abort();
+    }
+
     #[tokio::test]
     async fn udp_port_53_obeys_reject_rule_without_hijack() {
         let tunnel = crate::test_rule_tunnel();
