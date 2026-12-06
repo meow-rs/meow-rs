@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,25 +51,60 @@ async fn discover() -> ServerList {
     let contents = tokio::fs::read_to_string("/etc/resolv.conf")
         .await
         .unwrap_or_default();
+    parse_resolv_conf(&contents).into()
+}
+
+fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
     let mut servers = Vec::new();
     for line in contents.lines() {
         let mut fields = line.split_whitespace();
         if fields.next() != Some("nameserver") {
             continue;
         }
-        if let Some(token) = fields.next() {
-            if let Ok(address) = token
-                .parse::<std::net::IpAddr>()
-                .map(|ip| SocketAddr::new(ip, 53))
-                .or_else(|_| format!("[{token}]:53").parse::<SocketAddr>())
-            {
-                if !servers.contains(&address) {
-                    servers.push(address);
-                }
+        if let Some(address) = fields.next().and_then(parse_nameserver) {
+            if !servers.contains(&address) {
+                servers.push(address);
             }
         }
     }
-    servers.into()
+    servers
+}
+
+/// Parse a `resolv.conf` nameserver address. An IPv6 zone can name an
+/// interface (`fe80::1%en0`) or give its index (`fe80::1%2`).
+fn parse_nameserver(token: &str) -> Option<SocketAddr> {
+    let (address, zone) = match token.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (token, None),
+    };
+    match (address.parse::<IpAddr>().ok()?, zone) {
+        (IpAddr::V4(ip), None) => Some(SocketAddr::new(ip.into(), 53)),
+        (IpAddr::V4(_), Some(_)) => None,
+        (IpAddr::V6(ip), zone) => {
+            let scope = match zone {
+                Some(zone) => zone_index(zone)?,
+                None => 0,
+            };
+            Some(SocketAddrV6::new(ip, 53, 0, scope).into())
+        }
+    }
+}
+
+fn zone_index(zone: &str) -> Option<u32> {
+    zone.parse().ok().or_else(|| interface_index(zone))
+}
+
+#[cfg(unix)]
+fn interface_index(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: `name` is a valid NUL-terminated string for the call.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
+#[cfg(not(unix))]
+fn interface_index(_name: &str) -> Option<u32> {
+    None
 }
 
 #[cfg(test)]
@@ -131,6 +166,35 @@ mod tests {
         fn drop(&mut self) {
             update_system_nameservers(None);
         }
+    }
+
+    #[test]
+    fn resolv_conf_keeps_scoped_ipv6_nameservers() {
+        let contents = "# comment\nnameserver 192.0.2.1\nnameserver fe80::2%7\n\
+                        nameserver 2001:db8::1\nnameserver 192.0.2.1\n\
+                        nameserver fe80::3%missing-interface0\nnameserver 192.0.2.2%7\n\
+                        search example.test\n";
+        let expected: Vec<SocketAddr> = vec![
+            "192.0.2.1:53".parse().unwrap(),
+            SocketAddrV6::new("fe80::2".parse().unwrap(), 53, 0, 7).into(),
+            "[2001:db8::1]:53".parse().unwrap(),
+        ];
+        assert_eq!(parse_resolv_conf(contents), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolv_conf_resolves_ipv6_interface_zones() {
+        let loopback = if cfg!(target_os = "linux") {
+            "lo"
+        } else {
+            "lo0"
+        };
+        let index = interface_index(loopback).unwrap();
+        assert_eq!(
+            parse_resolv_conf(&format!("nameserver fe80::1%{loopback}\n")),
+            [SocketAddrV6::new("fe80::1".parse().unwrap(), 53, 0, index).into()],
+        );
     }
 
     #[tokio::test]

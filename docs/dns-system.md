@@ -19,7 +19,8 @@ TCP under the same query deadline. DNS lookup policy, FakeIP behavior and
 caches still belong to the resolver that contains the upstream.
 
 On Linux, macOS, and BSD targets, discovery reads `/etc/resolv.conf` and
-keeps the resulting address list for five minutes. On other targets the host
+keeps the resulting address list for five minutes. Link-local IPv6 servers
+keep their zone, given as an interface name or index. On other targets the host
 supplies the list. Use an explicit server list when the OS resolver points
 at the tunnel's own DNS address. An unavailable list
 produces an upstream error and does not select a public resolver.
