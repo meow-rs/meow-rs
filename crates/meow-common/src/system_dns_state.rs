@@ -423,8 +423,11 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn registrations_are_owner_scoped_and_versioned() {
+        let _serial = TEST_SERIAL.lock();
         let before = system_dns_state_version();
         let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 44));
         let reg = register_system_dns_exclusions(Vec::new(), BTreeSet::from([ip]), Vec::new());
@@ -439,6 +442,7 @@ mod tests {
 
     #[test]
     fn guard_backup_updates_invalidate_the_version() {
+        let _serial = TEST_SERIAL.lock();
         let guard = register_system_dns_guard(BTreeSet::new());
         let before = system_dns_state_version();
         guard.set_backup(
@@ -455,6 +459,7 @@ mod tests {
 
     #[test]
     fn guard_platform_write_is_outside_the_publication_mutex() {
+        let _serial = TEST_SERIAL.lock();
         let install = begin_system_dns_guard_install(BTreeSet::new());
         let id = install.registration.registration.id;
         let rewriting = || {
@@ -483,6 +488,7 @@ mod tests {
 
     #[test]
     fn guard_completion_invalidation_bumps_the_version() {
+        let _serial = TEST_SERIAL.lock();
         let guard = register_system_dns_guard(BTreeSet::new());
         let before = system_dns_state_version();
         guard.invalidate();
@@ -491,6 +497,7 @@ mod tests {
 
     #[test]
     fn successful_restore_retires_residual_guard_exclusions() {
+        let _serial = TEST_SERIAL.lock();
         let ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
         let install = begin_system_dns_guard_install(BTreeSet::from([ip]));
         install.registration().set_injected(BTreeSet::from([ip]));
