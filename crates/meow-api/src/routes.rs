@@ -4316,6 +4316,22 @@ async fn get_chain_health(
 // YAML parse errors always return 400 even with force=true; NOT upstream
 // silent broken-config apply.
 
+/// Stop-and-revoke ordering for the reload reconcile: after the listener
+/// stop, no committed-guard generation survives, so every dns-guard install
+/// intent still queued behind the serialized Linux file mutation is stale.
+/// Revocation lets the in-flight mutation finish but bars the queued ones
+/// from ever entering — a no-guard configuration must not observe system
+/// DNS writes from a dead generation.
+async fn stop_tun_and_revoke_pending_guard_installs(state: &AppState) {
+    state.tunnel.stop_tun().await;
+    #[cfg(all(
+        feature = "listener-tun",
+        target_os = "linux",
+        not(target_env = "ohos")
+    ))]
+    meow_listener::tun::revoke_pending_dns_guard_installs();
+}
+
 /// Spawn a TUN listener from a raw config and wait for device readiness.
 /// Returns `Ok(Some(handle))` on success — the [`TunHandle`] carries the
 /// lwIP core's done signal so `stop_tun` can await real teardown
@@ -4337,22 +4353,6 @@ async fn get_chain_health(
 /// generation still owns (Codex review; the candidate is not published
 /// until the commit section runs).
 #[cfg(feature = "listener-tun")]
-/// Stop-and-revoke ordering for the reload reconcile: after the listener
-/// stop, no committed-guard generation survives, so every dns-guard install
-/// intent still queued behind the serialized Linux file mutation is stale.
-/// Revocation lets the in-flight mutation finish but bars the queued ones
-/// from ever entering — a no-guard configuration must not observe system
-/// DNS writes from a dead generation.
-async fn stop_tun_and_revoke_pending_guard_installs(state: &AppState) {
-    state.tunnel.stop_tun().await;
-    #[cfg(all(
-        feature = "listener-tun",
-        target_os = "linux",
-        not(target_env = "ohos")
-    ))]
-    meow_listener::tun::revoke_pending_dns_guard_installs();
-}
-
 async fn spawn_tun_from_raw(
     tunnel: &Tunnel,
     raw: &RawConfig,
