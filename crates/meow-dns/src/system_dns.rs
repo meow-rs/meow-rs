@@ -639,24 +639,39 @@ pub(crate) fn is_system_udp_sender(
     destination: SocketAddr,
     query_id: u16,
 ) -> bool {
+    is_system_udp_sender_for_listener(source, destination, query_id, false)
+}
+
+pub(crate) fn is_system_udp_sender_for_listener(
+    source: SocketAddr,
+    destination: SocketAddr,
+    query_id: u16,
+    wildcard_dual_stack: bool,
+) -> bool {
     SYSTEM_UDP_SENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
         && system_udp_senders()
             .get(&(meow_common::canonical_socket_addr(source), query_id))
             .is_some_and(|entries| {
                 let destination = meow_common::canonical_socket_addr(destination);
-                entries.iter().any(|entry| {
-                    if entry.destination == destination {
-                        return true;
-                    }
-                    // recv_from does not report the local packet destination.
-                    // A wildcard listener therefore cannot disambiguate local
-                    // addresses and conservatively falls back to port/family
-                    // equality; exact-bound listeners keep the exact endpoint
-                    // check above.
-                    destination.ip().is_unspecified()
-                        && entry.destination.port() == destination.port()
-                        && entry.destination.is_ipv4() == destination.is_ipv4()
-                })
+                if entries.iter().any(|entry| entry.destination == destination) {
+                    return true;
+                }
+                if !destination.ip().is_unspecified() {
+                    return false;
+                }
+                // recv_from does not report the local packet destination. A
+                // wildcard fallback is therefore only a disambiguation of
+                // last resort: it must understand that a dual-stack IPv6
+                // wildcard can receive IPv4 packets, and it must not pick
+                // one of several same-key endpoint collisions arbitrarily.
+                let mut matches = entries.iter().filter(|entry| {
+                    entry.destination.port() == destination.port()
+                        && (entry.destination.is_ipv4() == destination.is_ipv4()
+                            || (wildcard_dual_stack
+                                && destination.is_ipv6()
+                                && entry.destination.is_ipv4()))
+                });
+                matches.next().is_some() && matches.next().is_none()
             })
 }
 
@@ -1695,6 +1710,43 @@ mod tests {
             !is_system_udp_sender(local, second_destination, 0x6d33),
             "same source and transaction ID toward another endpoint must not match"
         );
+    }
+
+    /// A dual-stack IPv6 wildcard receives IPv4 datagrams even though its
+    /// own `local_addr` family is IPv6. Positive identity must not be lost
+    /// merely because the wildcard's family differs from the queued sender.
+    #[test]
+    fn dual_stack_wildcard_matches_ipv4_sender_destination() {
+        let local: SocketAddr = "127.0.0.1:23996".parse().unwrap();
+        let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let registration = register_system_udp_sender(local, destination, 0x6d35);
+        let wildcard: SocketAddr = "[::]:5353".parse().unwrap();
+        assert!(!is_system_udp_sender(local, wildcard, 0x6d35));
+        assert!(is_system_udp_sender_for_listener(
+            local, wildcard, 0x6d35, true
+        ));
+        drop(registration);
+    }
+
+    /// When source tuple reuse creates multiple endpoint candidates, the
+    /// wildcard listener must not guess. Dropping a legitimate packet is
+    /// safer than falsely condemning unrelated traffic for the other
+    /// endpoint.
+    #[test]
+    fn wildcard_identity_does_not_guess_between_endpoint_collisions() {
+        let local: SocketAddr = "127.0.0.1:23997".parse().unwrap();
+        let first: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let second: SocketAddr = "127.0.0.2:5353".parse().unwrap();
+        let first_registration = register_system_udp_sender(local, first, 0x6d36);
+        let second_registration = register_system_udp_sender(local, second, 0x6d36);
+        assert!(!is_system_udp_sender_for_listener(
+            local,
+            "0.0.0.0:5353".parse().unwrap(),
+            0x6d36,
+            false,
+        ));
+        drop(first_registration);
+        drop(second_registration);
     }
 
     /// Publishing a committed fake-IP pool is an externally visible state

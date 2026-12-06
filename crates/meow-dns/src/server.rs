@@ -244,10 +244,12 @@ impl DnsServer {
                     // Register before the socket is exposed to callers. Port
                     // zero has now materialised, so the exact bound endpoint
                     // (UDP/TCP share it in this pair) is what System filters.
+                    let listener = system_dns_listener(&socket, bound);
+                    let wildcard_dual_stack = listener.wildcard_dual_stack;
                     let system_dns_registration = meow_common::register_system_dns_exclusions(
                         Vec::new(),
                         Default::default(),
-                        vec![system_dns_listener(&socket, bound)],
+                        vec![listener],
                     );
                     info!("DNS server listening on {bound}");
                     return Ok(BoundDnsServer {
@@ -255,6 +257,7 @@ impl DnsServer {
                         socket: Arc::new(RegisteredUdpSocket::new(
                             Arc::into_inner(socket).expect("freshly bound socket is unique"),
                             system_dns_registration,
+                            wildcard_dual_stack,
                         )),
                         tcp: Some(tcp),
                         dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1272,13 +1275,19 @@ impl DnsServer {
 /// keep the port bound.
 pub struct RegisteredUdpSocket {
     socket: UdpSocket,
+    wildcard_dual_stack: bool,
     _system_dns_registration: meow_common::SystemDnsRegistration,
 }
 
 impl RegisteredUdpSocket {
-    fn new(socket: UdpSocket, registration: meow_common::SystemDnsRegistration) -> Self {
+    fn new(
+        socket: UdpSocket,
+        registration: meow_common::SystemDnsRegistration,
+        wildcard_dual_stack: bool,
+    ) -> Self {
         Self {
             socket,
+            wildcard_dual_stack,
             _system_dns_registration: registration,
         }
     }
@@ -1319,11 +1328,18 @@ impl BoundDnsServer {
             .local_addr()
             .map(|addr| vec![system_dns_listener(&socket, addr)])
             .unwrap_or_default();
+        let wildcard_dual_stack = listeners
+            .first()
+            .is_some_and(|listener| listener.wildcard_dual_stack);
         let registration =
             meow_common::register_system_dns_exclusions(Vec::new(), Default::default(), listeners);
         Self {
             resolver: new_resolver_slot(resolver),
-            socket: Arc::new(RegisteredUdpSocket::new(socket, registration)),
+            socket: Arc::new(RegisteredUdpSocket::new(
+                socket,
+                registration,
+                wildcard_dual_stack,
+            )),
             tcp: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
@@ -1336,11 +1352,18 @@ impl BoundDnsServer {
             .local_addr()
             .map(|addr| vec![system_dns_listener(&socket, addr)])
             .unwrap_or_default();
+        let wildcard_dual_stack = listeners
+            .first()
+            .is_some_and(|listener| listener.wildcard_dual_stack);
         let registration =
             meow_common::register_system_dns_exclusions(Vec::new(), Default::default(), listeners);
         Self {
             resolver,
-            socket: Arc::new(RegisteredUdpSocket::new(socket, registration)),
+            socket: Arc::new(RegisteredUdpSocket::new(
+                socket,
+                registration,
+                wildcard_dual_stack,
+            )),
             tcp: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
@@ -1453,10 +1476,11 @@ impl BoundDnsServer {
             if len >= 2
                 && buf[2] & 0x80 == 0
                 && local_destination.is_some_and(|destination| {
-                    crate::system_dns::is_system_udp_sender(
+                    crate::system_dns::is_system_udp_sender_for_listener(
                         src,
                         destination,
                         u16::from_be_bytes([buf[0], buf[1]]),
+                        socket.wildcard_dual_stack,
                     )
                 })
             {
