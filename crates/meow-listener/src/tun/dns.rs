@@ -1997,6 +1997,8 @@ mod linux {
         static CANCEL_WRITE_TARGET: std::cell::RefCell<
             Option<(PathBuf, LinuxGuardInstallControl, bool)>,
         > = const { std::cell::RefCell::new(None) };
+        static FAIL_RENAME_EBUSY_TARGET: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     static RESOLV_CONF_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -2083,6 +2085,12 @@ mod linux {
     }
 
     #[cfg(test)]
+    fn fail_next_rename_with_ebusy_for_test(path: &Path) {
+        FAIL_RENAME_EBUSY_TARGET
+            .with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
+    }
+
+    #[cfg(test)]
     fn cancel_next_write_to_for_test(path: &Path, control: LinuxGuardInstallControl) {
         CANCEL_WRITE_TARGET
             .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control, false)));
@@ -2095,6 +2103,25 @@ mod linux {
     ) {
         CANCEL_WRITE_TARGET
             .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control, true)));
+    }
+
+    fn rename_logical(temp: &Path, target: &Path, logical_path: &Path) -> io::Result<()> {
+        #[cfg(not(test))]
+        let _ = logical_path;
+        #[cfg(test)]
+        if FAIL_RENAME_EBUSY_TARGET.with(|injected| {
+            let matches = injected
+                .borrow()
+                .as_ref()
+                .is_some_and(|path| path == logical_path);
+            if matches {
+                let _ = injected.borrow_mut().take();
+            }
+            matches
+        }) {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        fs::rename(temp, target)
     }
 
     fn write_logical(file: &mut fs::File, bytes: &[u8], logical_path: &Path) -> io::Result<()> {
@@ -2167,11 +2194,29 @@ mod linux {
         fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
+    fn write_file_directly_at(
+        target: &Path,
+        logical_path: &Path,
+        bytes: &[u8],
+    ) -> io::Result<FileIdentity> {
+        let mut file = fs::OpenOptions::new().write(true).truncate(true).open(target)?;
+        write_logical(&mut file, bytes, logical_path)?;
+        file.sync_all()?;
+        let metadata = file.metadata()?;
+        Ok(FileIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+
     /// Replace `target` atomically. `logical_path` is retained only for the
     /// fault-injection hooks; the filesystem operation itself must use the
     /// already resolved target so a symlink switch cannot re-target an
     /// in-flight transaction. A write failure can only destroy the temporary
-    /// file — never the live resolv.conf.
+    /// file — never the live resolv.conf. Linux single-file bind mounts
+    /// reject that rename with `EBUSY`; they are the one shape where the
+    /// atomic mechanism is impossible, so the guard deliberately degrades to
+    /// a synced in-place write rather than pretending the override exists.
     fn write_file_atomically_at(
         target: &Path,
         logical_path: &Path,
@@ -2206,10 +2251,20 @@ mod linux {
                 dev: metadata.dev(),
                 ino: metadata.ino(),
             };
-            fs::rename(&temp, target)?;
-            if let Ok(directory) = fs::File::open(parent) {
-                let _ = directory.sync_all();
-            }
+            let identity = match rename_logical(&temp, target, logical_path) {
+                Ok(()) => {
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                    identity
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+                    drop(file);
+                    let _ = fs::remove_file(&temp);
+                    write_file_directly_at(target, logical_path, bytes)?
+                }
+                Err(error) => return Err(error),
+            };
             Ok(identity)
         })();
         if result.is_err() {
@@ -2428,8 +2483,9 @@ mod linux {
     mod tests {
         use super::{
             backup_and_set_at, cancel_next_write_and_fail_rollback_for_test,
-            cancel_next_write_to_for_test, fail_next_write_to_for_test, install_guard_at,
-            restore_owned, LinuxGuardInstallControl, ACTIVE_GUARD_GENERATION, MARKER,
+            cancel_next_write_to_for_test, fail_next_rename_with_ebusy_for_test,
+            fail_next_write_to_for_test, install_guard_at, restore_owned,
+            LinuxGuardInstallControl, ACTIVE_GUARD_GENERATION, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -2468,6 +2524,23 @@ mod linux {
                 original,
                 "a failed replacement must not truncate or partially rewrite the live file"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A single-file bind mount cannot be the destination of `rename`;
+        /// Linux reports `EBUSY`. That container layout still needs a working
+        /// guard rather than a startup that only pretends DNS redirection is
+        /// active.
+        #[test]
+        fn busy_rename_still_installs_the_guard_contents() {
+            let (root, active, sidecar) = fixture("busy-rename");
+            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+            fail_next_rename_with_ebusy_for_test(&active);
+
+            let backup = backup_and_set_at("198.18.0.2".parse().unwrap(), active.clone(), sidecar)
+                .unwrap();
+            assert!(fs::read(&active).unwrap().starts_with(MARKER.as_bytes()));
+            drop(backup);
             let _ = fs::remove_dir_all(root);
         }
 
