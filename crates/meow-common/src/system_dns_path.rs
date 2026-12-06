@@ -23,16 +23,20 @@ enum PathToken {
 }
 
 #[cfg(unix)]
-fn has_trailing_separator(path: &Path) -> bool {
+fn has_trailing_directory_requirement(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
-    bytes.len() > 1 && bytes.last() == Some(&b'/')
+    bytes.len() > 1 && (bytes.last() == Some(&b'/') || bytes.ends_with(b"/."))
 }
 
 #[cfg(not(unix))]
-fn has_trailing_separator(path: &Path) -> bool {
+fn has_trailing_directory_requirement(path: &Path) -> bool {
     let text = path.as_os_str().to_string_lossy();
-    text.len() > 1 && (text.ends_with('/') || text.ends_with('\\'))
+    text.len() > 1
+        && (text.ends_with('/')
+            || text.ends_with('\\')
+            || text.ends_with("/.")
+            || text.ends_with("\\."))
 }
 
 fn path_tokens(path: &Path) -> VecDeque<PathToken> {
@@ -48,7 +52,7 @@ fn path_tokens(path: &Path) -> VecDeque<PathToken> {
             Component::Prefix(prefix) => PathToken::Normal(prefix.as_os_str().to_os_string()),
         })
         .collect();
-    if has_trailing_separator(path) {
+    if has_trailing_directory_requirement(path) {
         tokens.push_back(PathToken::RequireDir);
     }
     tokens
@@ -179,7 +183,7 @@ pub fn canonicalize_or_resolve_dangling(path: &Path) -> PathBuf {
     // ENOTDIR. Resolve first only enough to preserve that edge; existing
     // paths otherwise keep the platform canonical form.
     let resolved = resolve_dangling_symlinks(path);
-    if has_trailing_separator(&resolved) {
+    if has_trailing_directory_requirement(&resolved) {
         return resolved;
     }
     if let Ok(canonical) = fs::canonicalize(path) {
@@ -232,6 +236,31 @@ mod tests {
         assert_ne!(
             resolved, target,
             "a trailing slash makes the file-as-final-component path ENOTDIR"
+        );
+        assert!(
+            resolved.as_os_str().to_string_lossy().ends_with('/'),
+            "the unresolved output must retain the trailing-directory requirement: {resolved:?}"
+        );
+        assert!(
+            std::fs::write(&resolved, b"nameserver 198.18.0.2\n").is_err(),
+            "the resolved form must fail like the kernel instead of rewriting the file"
+        );
+    }
+
+    #[test]
+    fn trailing_dot_directory_requirement_survives_dangling_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("resolved.conf");
+        std::fs::write(&target, b"nameserver 192.0.2.1\n").unwrap();
+        let mut destination = target.clone().into_os_string();
+        destination.push("/.");
+        let logical = dir.path().join("resolv.conf");
+        std::os::unix::fs::symlink(destination, &logical).unwrap();
+
+        let resolved = canonicalize_or_resolve_dangling(&logical);
+        assert_ne!(
+            resolved, target,
+            "a trailing /. makes the file-as-final-component path ENOTDIR"
         );
         assert!(
             resolved.as_os_str().to_string_lossy().ends_with('/'),
