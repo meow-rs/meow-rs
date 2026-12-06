@@ -1582,6 +1582,8 @@ async fn build_policy_resolvers_with_system(
     let url_strs = value.as_urls();
     let empty_resolved = HashMap::new();
     let mut resolvers = Vec::new();
+    let mut first_errno_cause: Option<anyhow::Error> = None;
+    let mut first_cause: Option<anyhow::Error> = None;
     for url_str in &url_strs {
         match NameServerEntry::parse(url_str) {
             Ok(entry) => {
@@ -1681,7 +1683,7 @@ async fn build_policy_resolvers_with_system(
                 };
                 let url =
                     if tagged_route || rule_routed || matches!(entry.url, NameServerUrl::System) {
-                        Some(entry.url)
+                        Ok(entry.url)
                     } else if crate::is_offline_validate() {
                         // Offline validation substitutes the unreachable
                         // placeholder synchronously. `-t` performs no real I/O,
@@ -1696,8 +1698,19 @@ async fn build_policy_resolvers_with_system(
                         resolve_policy_hostname_url(entry.url, key, url_str, bootstrap_clients)
                             .await
                     };
-                let Some(url) = url else {
-                    continue;
+                let url = match url {
+                    Ok(url) => url,
+                    Err(cause) => {
+                        warn!("nameserver-policy entry '{key}': skipping '{url_str}': {cause}");
+                        if error_is_errno_backed(&cause) {
+                            if first_errno_cause.is_none() {
+                                first_errno_cause = Some(cause);
+                            }
+                        } else if first_cause.is_none() {
+                            first_cause = Some(cause);
+                        }
+                        continue;
+                    }
                 };
                 let resolver = Resolver::build_single_resolver_with_proxy_and_system(
                     &url,
@@ -1722,11 +1735,20 @@ async fn build_policy_resolvers_with_system(
     }
 
     if resolvers.is_empty() {
-        return Err(anyhow::anyhow!(
+        // A policy that cannot build a single member fails the build; when
+        // the skips were resolution failures rather than static shape, the
+        // first cause — errno-backed preferred — stays in the chain so the
+        // operator sees the concrete reason (EMFILE, ECONNREFUSED) instead
+        // of a bare verdict.
+        let base = format!(
             "nameserver-policy entry '{key}' has no valid nameservers after skipping \
             unsupported entries (Class A per ADR-0002 — DNS leakage risk for \
             internal/corporate domains)"
-        ));
+        );
+        return Err(match first_errno_cause.or(first_cause) {
+            Some(cause) => cause.context(base),
+            None => anyhow::anyhow!(base),
+        });
     }
 
     Ok(resolvers)
@@ -1786,7 +1808,7 @@ fn offline_policy_url(
     key: &str,
     url_str: &str,
     bootstrap_clients: &[Arc<DnsClient>],
-) -> Option<NameServerUrl> {
+) -> Result<NameServerUrl, anyhow::Error> {
     let host = match &url {
         NameServerUrl::Udp {
             addr: HostOrIp::Host(host),
@@ -1808,18 +1830,15 @@ fn offline_policy_url(
             addr: HostOrIp::Host(host),
             ..
         } => host.clone(),
-        _ => return Some(url),
+        _ => return Ok(url),
     };
     if bootstrap_clients.is_empty() {
-        warn!(
-            "{}: URL '{}' uses hostname '{}' but no IP-literal \
-            nameserver/default-nameserver is available for policy bootstrap; skipping",
-            key, url_str, host
-        );
-        return None;
+        return Err(anyhow::anyhow!(
+            "{key}: URL '{url_str}' uses hostname '{host}' but no IP-literal              nameserver/default-nameserver is available for policy bootstrap"
+        ));
     }
     let placeholder = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
-    Some(match url {
+    Ok(match url {
         NameServerUrl::Udp { port, .. } => NameServerUrl::Udp {
             addr: HostOrIp::Ip(placeholder),
             port,
@@ -1860,7 +1879,7 @@ async fn resolve_policy_hostname_url(
     key: &str,
     url_str: &str,
     bootstrap_clients: &[Arc<DnsClient>],
-) -> Option<NameServerUrl> {
+) -> Result<NameServerUrl, anyhow::Error> {
     match url {
         NameServerUrl::Udp {
             addr: HostOrIp::Host(host),
@@ -1917,8 +1936,21 @@ async fn resolve_policy_hostname_url(
                 port,
                 sni,
             }),
-        other => Some(other),
+        other => Ok(other),
     }
+}
+
+/// True when the error chain carries a concrete OS errno — the signal
+/// that distinguishes a local cause worth surfacing at build failure
+/// (EMFILE, ECONNREFUSED of the bootstrap dial) from a context-free
+/// negative. Mirrors `ClientError::is_errno_backed` across the crate
+/// boundary, where the typed accessor is not visible.
+fn error_is_errno_backed(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.raw_os_error().is_some())
+    })
 }
 
 async fn resolve_policy_host(
@@ -1926,29 +1958,32 @@ async fn resolve_policy_host(
     url_str: &str,
     host: &str,
     bootstrap_clients: &[Arc<DnsClient>],
-) -> Option<IpAddr> {
+) -> Result<IpAddr, anyhow::Error> {
     // The no-bootstrap-clients skip is a *static* property of the config
     // (IP-literal, unproxied, non-rcode entries only — see
     // `build_policy_bootstrap_clients`), so it must run before the
     // offline gate: `-t` should reproduce the runtime skip → "no valid
     // nameservers" verdict, not green-light a config that cannot start.
     if bootstrap_clients.is_empty() {
-        warn!(
-            "{}: URL '{}' uses hostname '{}' but no IP-literal \
-            nameserver/default-nameserver is available for policy bootstrap; skipping",
-            key, url_str, host
-        );
-        return None;
+        return Err(anyhow::anyhow!(
+            "{key}: URL '{url_str}' uses hostname '{host}' but no IP-literal              nameserver/default-nameserver is available for policy bootstrap"
+        ));
     }
 
     // Offline validation never reaches this resolution path — the caller
     // substitutes the TEST-NET-1 placeholder synchronously in
     // `offline_policy_url` instead (offline `-t` performs no lookup).
+    // Every bootstrap failure is kept: when no root succeeds the caller
+    // needs the cause — preferring errno-backed ones, which name the
+    // concrete local failure (EMFILE, ECONNREFUSED) — so the ultimate
+    // build error can carry the chain instead of a bare verdict.
+    let mut first_errno_cause: Option<anyhow::Error> = None;
+    let mut first_cause: Option<anyhow::Error> = None;
     for client in bootstrap_clients {
         match client.lookup_ip(host).await {
             Ok((ips, _ttl)) => {
                 if let Some(ip) = ips.into_iter().next() {
-                    return Some(ip);
+                    return Ok(ip);
                 }
             }
             Err(e) => {
@@ -1956,14 +1991,20 @@ async fn resolve_policy_host(
                     "{}: bootstrap lookup for '{}' via '{}' failed: {}",
                     key, host, url_str, e
                 );
+                let err = anyhow::Error::new(e);
+                if error_is_errno_backed(&err) {
+                    if first_errno_cause.is_none() {
+                        first_errno_cause = Some(err);
+                    }
+                } else if first_cause.is_none() {
+                    first_cause = Some(err);
+                }
             }
         }
     }
-    warn!(
-        "{}: URL '{}' hostname '{}' resolved to no addresses; skipping",
-        key, url_str, host
-    );
-    None
+    Err(first_errno_cause.or(first_cause).unwrap_or_else(|| {
+        anyhow::anyhow!("{key}: URL '{url_str}' hostname '{host}' resolved to no addresses")
+    }))
 }
 
 /// Build a `FallbackFilter` from the raw config.
@@ -2606,6 +2647,51 @@ mod tests {
     /// Build a `RawNameserverPolicy` from `(key, value)` pairs in the given
     /// document order — key order IS the lookup priority, so list them the
     /// way a YAML document would declare them.
+    /// A policy whose only upstream needs bootstrap, with every bootstrap
+    /// root failing errno-backed, must surface that errno in the ultimate
+    /// build error chain — not a bare "no valid nameservers" verdict.
+    /// Driven with a TCP bootstrap client aimed at a closed loopback port:
+    /// ECONNREFUSED is immediate and deterministic on every platform.
+    #[tokio::test]
+    async fn policy_bootstrap_errno_survives_into_the_build_error() {
+        // Find a closed port by binding and dropping.
+        let closed = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap()
+        };
+        let bootstrap: Vec<Arc<DnsClient>> =
+            vec![Arc::new(DnsClient::tcp(closed).with_timeout(Duration::from_millis(500)))];
+        let value = crate::raw::RawNspValue::One("tls://dns.example".to_string());
+        let result = super::build_policy_resolvers_with_system(
+            "test.example",
+            &value,
+            &bootstrap,
+            &HashMap::new(),
+            false,
+            false,
+            &meow_dns::SystemDnsContext::production(),
+        )
+        .await;
+        let err = match result {
+            Ok(_) => panic!("every bootstrap root fails → the policy cannot build"),
+            Err(err) => err,
+        };
+        let chain: Vec<String> = err.chain().map(|c| c.to_string()).collect();
+        assert!(
+            chain.iter().any(|c| c.contains("no valid nameservers")),
+            "verdict missing: {chain:?}"
+        );
+        let has_io_errno = err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.raw_os_error().is_some())
+        });
+        assert!(
+            has_io_errno,
+            "the bootstrap errno must survive in the chain: {chain:?}"
+        );
+    }
+
     fn nsp_map(entries: &[(&str, crate::raw::RawNspValue)]) -> crate::raw::RawNameserverPolicy {
         entries
             .iter()
@@ -5059,7 +5145,10 @@ mod tests {
             &clients,
         )
         .await;
-        assert_eq!(resolved, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 90))));
+        assert_eq!(
+            resolved.ok(),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 90)))
+        );
         server.abort();
     }
 
