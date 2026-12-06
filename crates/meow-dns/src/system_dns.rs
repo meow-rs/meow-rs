@@ -475,9 +475,18 @@ fn filter_endpoints_with_local(
     let mut invalid = 0usize;
     for server in &read.servers {
         let ip = server.ip.to_canonical();
+        // Only link-local unicast has a meaningful interface zone on the
+        // wire; `::1%lo` and plain `::1` are the same endpoint to a datagram
+        // connect, so keying the dedup on the invalid scope would send one
+        // query per spelling. The listener-conflict side already compares
+        // this way; mirror it here.
+        let scope_id = match ip {
+            IpAddr::V6(v6) if is_ipv6_link_local(v6) => server.scope_id,
+            _ => 0,
+        };
         let scoped = SystemDnsServer {
             ip,
-            scope_id: if ip.is_ipv4() { 0 } else { server.scope_id },
+            scope_id,
             port: server.port,
         };
         if !valid_upstream(&scoped) {
@@ -1123,18 +1132,16 @@ mod tests {
         backend.release.store(true, Ordering::SeqCst);
         let _ = first.await.unwrap();
 
-        // Tests outside this module share the process-wide owner registry.
-        // Model one registering and dropping an unrelated exclusion between
-        // the first failure and the retry: it is a legitimate state-version
-        // change and may cost one extra backend sample.
-        let interference = meow_common::register_system_dns_exclusions(
-            Vec::new(),
-            BTreeSet::from([ip("203.0.113.98")]),
-            Vec::new(),
+        // Observe the query directly after the first owner change: if the
+        // pre-change failure were published into the new version, this call
+        // would serve the cached backoff instead of re-reading. A second
+        // artificial version change here would mask exactly that regression,
+        // so none is made — the lenient read count alone absorbs whatever
+        // parallel tests do to the shared registry.
+        assert!(
+            system.endpoints().await.is_ok(),
+            "the post-change query must re-read rather than serve the stale failure"
         );
-        drop(interference);
-
-        assert!(system.endpoints().await.is_ok());
         assert!(
             backend.inner.reads.load(Ordering::SeqCst) >= 2,
             "the owner change must invalidate the cached failure"
@@ -1332,6 +1339,21 @@ mod tests {
         };
         let err = filter_endpoints(&read, &state).unwrap_err();
         assert!(err.to_string().contains("belong to meow"), "{err}");
+    }
+
+    #[test]
+    fn invalid_loopback_scope_does_not_duplicate_ipv6_endpoints() {
+        // Linux connects to `::1` ignore the passed zone, so an active file
+        // listing both `::1` and `::1%lo` describes one endpoint, not two.
+        let state = SystemDnsStateSnapshot::default();
+        let mut zoned = SystemDnsServer::new(ip("::1"));
+        zoned.scope_id = 1;
+        let read = SystemDnsRead {
+            servers: vec![SystemDnsServer::new(ip("::1")), zoned],
+            lease_valid_for: None,
+        };
+        let endpoints = filter_endpoints(&read, &state).unwrap();
+        assert_eq!(endpoints.len(), 1, "{endpoints:?}");
     }
 
     #[test]
