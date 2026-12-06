@@ -421,9 +421,7 @@ mod tests {
         }
     }
 
-    /// A UDP flow's metadata: listeners always resolve `dst_ip` before
-    /// `dial_udp` (`None` here means a chained layer is delegating a
-    /// domain — see `domain_udp_target`).
+    /// A UDP flow's metadata with either a literal address or a name.
     fn udp_meta(host: &str, dst_ip: Option<&str>, port: u16) -> Metadata {
         Metadata {
             network: Network::Udp,

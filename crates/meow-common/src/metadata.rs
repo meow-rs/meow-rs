@@ -282,17 +282,12 @@ impl Metadata {
         self.special_route = InboundRouteOverride::new(proxy, rule).map(Arc::new);
     }
 
-    /// A *domain-carrying* UDP association request (`dialer-proxy` inner
-    /// hops, issue #657): `host` set, `dst_ip` absent.
+    /// A *domain-carrying* UDP association request: `host` set, `dst_ip`
+    /// absent. Used by lazy UDP flows and by `dialer-proxy` hops (#657).
     ///
-    /// Listener-facing UDP dispatch always resolves `dst_ip` before calling
-    /// `dial_udp`, so a host-only destination only ever arrives via the
-    /// dialer layer asking the front to bind an association to the *name* —
-    /// the front resolves it with its own (remote-server) view, matching
-    /// where the chained TCP leg landed. An adapter that cannot express a
-    /// domain target on the wire must answer `NotSupported` — never bind a
-    /// conn whose `write_packet` stamps the caller's `SocketAddr` arg,
-    /// since the caller holds no literal for a `Name` target.
+    /// The adapter binds the association to the name so its peer can
+    /// resolve it. An adapter that cannot carry a name must return
+    /// `NotSupported`: the caller has no literal address for writes.
     pub fn domain_udp_target(&self) -> Option<(&SmolStr, u16)> {
         (self.network == Network::Udp && self.dst_ip.is_none() && !self.host.is_empty())
             .then_some((&self.host, self.dst_port))
