@@ -116,12 +116,42 @@ pub fn system_dns_journal_payload_is_usable(payload: &[u8]) -> bool {
             .any(|w| w == PUBLIC_RECOVERY_MARKER.as_bytes())
 }
 
+/// Whether the bytes carry enough of the versioned frame's structure that
+/// they must not fall back to legacy raw parsing. The exact magic stem is
+/// sufficient; when the stem itself is damaged, the remaining exact meow
+/// frame keys still distinguish a corrupt journal from a pre-v1 raw backup.
+fn looks_like_versioned_journal_frame(bytes: &[u8]) -> bool {
+    if bytes.starts_with(BACKUP_MAGIC_STEM.as_bytes()) {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if !first.starts_with("# meow-rs resolv.conf ") {
+        return false;
+    }
+    let frame_keys = lines
+        .take(4)
+        .filter(|line| {
+            line.starts_with(STATE_LINE)
+                || line.starts_with(BYTES_LINE)
+                || line.starts_with(FNV_LINE)
+                || line.starts_with(BACKUP_BODY)
+        })
+        .count();
+    frame_keys >= 2
+}
+
 /// The one interpretation of sidecar bytes shared by the guard writer and
 /// system-DNS discovery: a valid versioned journal yields its payload; a
-/// corrupt versioned journal yields nothing; bytes without the magic are a
-/// legacy raw copy from a pre-v1 meow release.
+/// corrupt versioned journal yields nothing; bytes without any journal
+/// structure are a legacy raw copy from a pre-v1 meow release.
 pub fn parse_system_dns_backup_sidecar(bytes: &[u8]) -> Option<SystemDnsBackupJournal> {
-    if bytes.starts_with(BACKUP_MAGIC_STEM.as_bytes()) {
+    if looks_like_versioned_journal_frame(bytes) {
         return decode_system_dns_backup_journal(bytes)
             .filter(|journal| system_dns_journal_payload_is_usable(&journal.payload));
     }
@@ -189,6 +219,18 @@ mod tests {
             "the mutation must leave otherwise parseable resolver bytes in the payload"
         );
         assert_eq!(parse_system_dns_backup_sidecar(unknown.as_bytes()), None);
+    }
+
+    #[test]
+    fn damaged_magic_stem_with_frame_headers_is_corrupt_not_legacy_raw() {
+        let encoded = valid(SystemDnsJournalState::Guarded, b"nameserver 192.0.2.1\n");
+        let text = String::from_utf8(encoded).unwrap();
+        let damaged = text.replace("backup v1\n", "backuq v1\n");
+        assert!(
+            damaged.contains("nameserver 192.0.2.1"),
+            "the mutation must leave otherwise parseable resolver bytes in the payload"
+        );
+        assert_eq!(parse_system_dns_backup_sidecar(damaged.as_bytes()), None);
     }
 
     #[test]
