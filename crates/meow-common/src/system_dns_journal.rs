@@ -104,12 +104,22 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn parse_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).ok())
+    bytes
+        .chunks_exact(2)
+        .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
         .collect()
 }
 
@@ -290,6 +300,14 @@ mod tests {
         let journal = decode_system_dns_backup_journal(&encoded).unwrap();
         assert_eq!(journal.target.as_deref(), Some(target.as_slice()));
         assert_eq!(journal.payload, payload);
+    }
+
+    #[test]
+    fn multibyte_target_hex_damage_is_corrupt_without_panicking() {
+        let frame = format!(
+            "{BACKUP_MAGIC_V2}{STATE_LINE}guarded\n{BYTES_LINE}0\n{FNV_LINE}0000000000000000\n{TARGET_LINE}aéa\n{BACKUP_BODY}"
+        );
+        assert_eq!(decode_system_dns_backup_journal(frame.as_bytes()), None);
     }
 
     #[test]
