@@ -64,6 +64,18 @@ pub(super) struct DnsGuard {
     system_dns_registration: Option<meow_common::SystemDnsGuardRegistration>,
 }
 
+#[cfg(target_os = "macos")]
+fn service_identity_keys(entry: &macos::ServiceBackup) -> Vec<&str> {
+    // A validated UUID is the only durable identity for the service. The
+    // display name is a fallback for the unusual case where the preferences
+    // snapshot cannot establish one; publishing both would let a later,
+    // same-named but different-UUID service inherit this service's backup.
+    entry.service_id.as_deref().map_or_else(
+        || vec![entry.name.as_str()],
+        |service_id| vec![service_id],
+    )
+}
+
 impl DnsGuard {
     /// Save current DNS settings and set all interfaces to `addrs.dns`.
     /// Returns `None` on platforms without a supported backend, or when
@@ -103,11 +115,9 @@ impl DnsGuard {
             match macos::backup(&addrs.own) {
                 Ok(backup) => {
                     for entry in &backup {
-                        system_dns_registration
-                            .set_backup(Some(entry.name.clone()), entry.servers.clone());
-                        if let Some(service_id) = &entry.service_id {
+                        for key in service_identity_keys(entry) {
                             system_dns_registration
-                                .set_backup(Some(service_id.clone()), entry.servers.clone());
+                                .set_backup(Some(key.to_string()), entry.servers.clone());
                         }
                     }
                     let succeeded = macos::set_all(dns_addr, &backup);
@@ -115,9 +125,8 @@ impl DnsGuard {
                         if !succeeded.iter().any(|name| name == &entry.name) {
                             continue;
                         }
-                        system_dns_registration.set_covered_service(entry.name.clone(), true);
-                        if let Some(service_id) = &entry.service_id {
-                            system_dns_registration.set_covered_service(service_id.clone(), true);
+                        for key in service_identity_keys(entry) {
+                            system_dns_registration.set_covered_service(key.to_string(), true);
                         }
                     }
                     if succeeded.len() != backup.len() {
@@ -218,11 +227,9 @@ impl Drop for DnsGuard {
                 match macos::restore_one(&entry.name, &entry.servers) {
                     Ok(()) => {
                         if let Some(registration) = &self.system_dns_registration {
-                            registration.clear_backup(Some(&entry.name));
-                            registration.set_covered_service(entry.name.clone(), false);
-                            if let Some(service_id) = &entry.service_id {
-                                registration.clear_backup(Some(service_id));
-                                registration.set_covered_service(service_id.clone(), false);
+                            for key in service_identity_keys(entry) {
+                                registration.clear_backup(Some(&key.to_string()));
+                                registration.set_covered_service(key.to_string(), false);
                             }
                         }
                     }
@@ -257,6 +264,31 @@ impl Drop for DnsGuard {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod guard_identity_tests {
+    use super::*;
+
+    #[test]
+    fn uuid_keyed_service_does_not_publish_display_name_state() {
+        let entry = macos::ServiceBackup {
+            name: "Wi-Fi".to_string(),
+            service_id: Some("SERVICE-UUID".to_string()),
+            servers: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
+        };
+        assert_eq!(service_identity_keys(&entry), vec!["SERVICE-UUID"]);
+    }
+
+    #[test]
+    fn service_without_uuid_falls_back_to_unique_display_name() {
+        let entry = macos::ServiceBackup {
+            name: "Wi-Fi".to_string(),
+            service_id: None,
+            servers: Vec::new(),
+        };
+        assert_eq!(service_identity_keys(&entry), vec!["Wi-Fi"]);
     }
 }
 
