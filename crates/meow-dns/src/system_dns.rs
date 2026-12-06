@@ -40,7 +40,7 @@ impl SystemDnsServer {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn with_port(mut self, port: u16) -> Self {
         self.port = port;
         self
@@ -97,10 +97,7 @@ impl SystemDnsError {
 }
 
 pub(crate) trait SystemDnsBackend: Send + Sync {
-    fn discover(
-        &self,
-        state: &SystemDnsStateSnapshot,
-    ) -> Result<SystemDnsRead, SystemDnsError>;
+    fn discover(&self, state: &SystemDnsStateSnapshot) -> Result<SystemDnsRead, SystemDnsError>;
 }
 
 pub(crate) trait MonoClock: Send + Sync {
@@ -163,6 +160,70 @@ impl SystemDnsContext {
     pub(crate) fn source(&self) -> Arc<SystemDns> {
         Arc::clone(&self.inner)
     }
+}
+
+#[cfg(any(test, debug_assertions))]
+struct StaticSystemBackend {
+    servers: Arc<parking_lot::Mutex<Vec<SystemDnsServer>>>,
+}
+
+#[cfg(any(test, debug_assertions))]
+impl SystemDnsBackend for StaticSystemBackend {
+    fn discover(&self, _state: &SystemDnsStateSnapshot) -> Result<SystemDnsRead, SystemDnsError> {
+        Ok(SystemDnsRead {
+            servers: self.servers.lock().clone(),
+            lease_valid_for: None,
+        })
+    }
+}
+
+/// Debug/test control for cross-crate TUN integration tests. It is not part
+/// of the stable configuration API and is compiled only in debug/test builds.
+#[cfg(any(test, debug_assertions))]
+#[derive(Clone)]
+pub struct SystemDnsTestControl {
+    servers: Arc<parking_lot::Mutex<Vec<SystemDnsServer>>>,
+}
+
+#[cfg(any(test, debug_assertions))]
+impl SystemDnsTestControl {
+    pub fn set_servers(&self, servers: Vec<(IpAddr, u16)>) {
+        *self.servers.lock() = servers
+            .into_iter()
+            .map(|(ip, port)| SystemDnsServer::new(ip).with_port(port))
+            .collect();
+    }
+}
+
+/// Build an isolated System source whose discovery result is controlled by
+/// the returned handle. Debug/test-only cross-crate wiring; production uses
+/// platform discovery.
+#[cfg(any(test, debug_assertions))]
+pub fn system_dns_context_for_test(
+    servers: Vec<(IpAddr, u16)>,
+) -> (SystemDnsContext, SystemDnsTestControl) {
+    let control = SystemDnsTestControl {
+        servers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+    };
+    control.set_servers(servers);
+    let backend: Arc<dyn SystemDnsBackend> = Arc::new(StaticSystemBackend {
+        servers: Arc::clone(&control.servers),
+    });
+    let context = SystemDnsContext {
+        inner: Arc::new(SystemDns::with_scope(
+            backend,
+            Arc::new(RealClock),
+            SystemDnsScope::default(),
+        )),
+        process_registry: false,
+    };
+    (context, control)
+}
+
+/// Construct the dynamic System client for a test-controlled context.
+#[cfg(any(test, debug_assertions))]
+pub fn system_dns_test_client(context: &SystemDnsContext) -> crate::DnsClient {
+    crate::DnsClient::system(context.source())
 }
 
 #[derive(Clone)]
@@ -235,9 +296,7 @@ impl SystemDns {
             .map(|snapshot| snapshot.endpoints.clone())
     }
 
-    pub(crate) async fn snapshot(
-        self: &Arc<Self>,
-    ) -> Result<SystemDnsSnapshot, SystemDnsError> {
+    pub(crate) async fn snapshot(self: &Arc<Self>) -> Result<SystemDnsSnapshot, SystemDnsError> {
         loop {
             let mut receiver = {
                 let mut phase = self.phase.lock().await;
@@ -520,8 +579,7 @@ fn listener_conflicts(
                 // a datagram socket to ::1, so treating that spelling as a
                 // separate endpoint reopens the self-recursion this filter
                 // exists to prevent.
-                listener.scope_id() == candidate.scope_id()
-                    || !is_ipv6_link_local(*listener.ip())
+                listener.scope_id() == candidate.scope_id() || !is_ipv6_link_local(*listener.ip())
             }
             _ => true,
         };
@@ -657,10 +715,7 @@ struct UnsupportedBackend;
     all(target_os = "linux", not(target_env = "ohos"))
 )))]
 impl SystemDnsBackend for UnsupportedBackend {
-    fn discover(
-        &self,
-        _state: &SystemDnsStateSnapshot,
-    ) -> Result<SystemDnsRead, SystemDnsError> {
+    fn discover(&self, _state: &SystemDnsStateSnapshot) -> Result<SystemDnsRead, SystemDnsError> {
         Err(SystemDnsError::Empty(Arc::from(
             "system upstream is unsupported on this platform",
         )))
@@ -746,7 +801,9 @@ pub(crate) mod linux {
             let sidecar = dir.path().join("backup");
             fs::write(&active, "nameserver 192.0.2.1\n").unwrap();
             fs::write(&sidecar, "nameserver 192.0.2.2\n").unwrap();
-            let read = LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default()).unwrap();
+            let read = LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .unwrap();
             assert_eq!(
                 read.servers,
                 vec![SystemDnsServer::new("192.0.2.1".parse().unwrap())]
@@ -760,7 +817,9 @@ pub(crate) mod linux {
             let sidecar = dir.path().join("backup");
             fs::write(&active, format!("{GUARD_MARKER}\nnameserver 198.18.0.1\n")).unwrap();
             fs::write(&sidecar, "nameserver 127.0.0.53\nnameserver 192.0.2.2\n").unwrap();
-            let read = LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default()).unwrap();
+            let read = LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .unwrap();
             assert_eq!(
                 read.servers,
                 vec![SystemDnsServer::new("192.0.2.2".parse().unwrap())]
@@ -775,7 +834,9 @@ pub(crate) mod linux {
             let mut file = fs::File::create(&active).unwrap();
             writeln!(file, "{GUARD_MARKER}").unwrap();
             drop(file);
-            assert!(LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default()).is_err());
+            assert!(LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .is_err());
         }
     }
 }
@@ -1145,12 +1206,7 @@ mod tests {
 
     #[test]
     fn loopback_scope_does_not_make_a_distinct_ipv6_endpoint() {
-        let listener = SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            53,
-            0,
-            0,
-        ));
+        let listener = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 53, 0, 0));
         let mut state = SystemDnsStateSnapshot::default();
         state
             .listeners

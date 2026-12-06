@@ -1039,6 +1039,262 @@ mod tests {
         ));
     }
 
+    #[derive(Clone, Copy)]
+    enum CaptiveCase {
+        NoFilter,
+        ForwardOnly,
+        FilteredSystem,
+    }
+
+    async fn captive_resolver(
+        case: CaptiveCase,
+        system_dns: &meow_dns::SystemDnsContext,
+        main_addr: SocketAddr,
+    ) -> meow_dns::Resolver {
+        use meow_dns::fakeip::{MemoryStore, Pool, Skipper, SkipperMode};
+        use meow_dns::response_policy::{ResponseAction, ResponseRule};
+        use std::collections::HashMap;
+
+        let main = meow_dns::NameServerEntry::parse(&format!("udp://{main_addr}")).unwrap();
+        let policy = matches!(case, CaptiveCase::FilteredSystem).then(|| {
+            let mut policy = meow_dns::NameserverPolicy::new().with_exclusive(true);
+            policy.insert_exact(
+                "captive.apple.com".to_string(),
+                meow_dns::PolicyEntry {
+                    nameservers: vec![std::sync::Arc::new(meow_dns::system_dns_test_client(
+                        system_dns,
+                    ))],
+                },
+            );
+            policy
+        });
+        let mut resolver = meow_dns::Resolver::new_with_bootstrap_with_proxies_and_system(
+            vec![main],
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+            policy,
+            None,
+            &HashMap::new(),
+            false,
+            system_dns,
+        )
+        .await
+        .unwrap();
+        resolver.set_fakeip_v4(std::sync::Arc::new(
+            Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                std::sync::Arc::new(MemoryStore::new(64)),
+            )
+            .unwrap(),
+        ));
+        if matches!(case, CaptiveCase::FilteredSystem) {
+            resolver.set_fakeip_skipper(Skipper::new(
+                &["captive.apple.com".to_string()],
+                SkipperMode::BlackList,
+            ));
+        }
+        if matches!(case, CaptiveCase::ForwardOnly | CaptiveCase::FilteredSystem) {
+            resolver
+                .set_response_rules(vec![ResponseRule {
+                    matcher: std::sync::Arc::new(|name| name == "captive.apple.com"),
+                    query_types: vec![],
+                    action: ResponseAction::Forward,
+                }])
+                .unwrap();
+        }
+        resolver
+    }
+
+    fn captive_query(id: u16) -> Vec<u8> {
+        use hickory_proto::op::Query;
+        use hickory_proto::op::{Message, MessageType, OpCode};
+        use hickory_proto::rr::RecordType;
+        use hickory_proto::serialize::binary::BinEncodable;
+
+        let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        message.add_query(Query::query(
+            "captive.apple.com".parse().unwrap(),
+            RecordType::A,
+        ));
+        message.to_bytes().unwrap()
+    }
+
+    async fn drive_hijack(
+        resolver: meow_dns::Resolver,
+        id: u16,
+    ) -> (Vec<u8>, SocketAddr, SocketAddr) {
+        let (input_tx, incoming) = tokio::sync::mpsc::channel(4);
+        let (replies, mut reply_rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(super::run_udp(
+            meow_tunnel::Tunnel::new(std::sync::Arc::new(resolver)),
+            super::UdpIo::Direct { incoming, replies },
+            true,
+            std::time::Duration::from_secs(5),
+            "tun".to_string(),
+            net(),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            None,
+            None,
+        ));
+        let client: SocketAddr = "198.18.0.10:53000".parse().unwrap();
+        let original_dst: SocketAddr = "198.18.0.2:53".parse().unwrap();
+        input_tx
+            .send((captive_query(id), client, original_dst))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(3), reply_rx.recv())
+            .await
+            .expect("hijack reply timed out")
+            .expect("reply queue closed");
+        task.abort();
+        let _ = task.await;
+        reply
+    }
+
+    /// Drive the real TUN UDP hijack branch and reply queue with the three
+    /// captive configurations required by the system-DNS spec.
+    #[tokio::test]
+    async fn tun_hijack_captive_fakeip_forward_and_system_end_to_end() {
+        use hickory_proto::op::{Message, MessageType, OpCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record};
+        use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::Ordering;
+
+        let system_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let system_addr = system_socket.local_addr().unwrap();
+        let system_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let system_task = tokio::spawn({
+            let hits = std::sync::Arc::clone(&system_hits);
+            async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((len, peer)) = system_socket.recv_from(&mut buf).await {
+                    let Ok(request) = Message::from_bytes(&buf[..len]) else {
+                        continue;
+                    };
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut response =
+                        Message::new(request.id, MessageType::Response, OpCode::Query);
+                    response.metadata.recursion_desired = true;
+                    response.metadata.recursion_available = true;
+                    response.add_queries(request.queries.iter().cloned());
+                    response.add_answer(Record::from_rdata(
+                        request.queries[0].name.clone(),
+                        30,
+                        RData::A(A(Ipv4Addr::new(192, 0, 2, 154))),
+                    ));
+                    let _ = system_socket
+                        .send_to(&response.to_bytes().unwrap(), peer)
+                        .await;
+                }
+            }
+        });
+        let main_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let main_addr = main_socket.local_addr().unwrap();
+        let main_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let main_task = tokio::spawn({
+            let hits = std::sync::Arc::clone(&main_hits);
+            async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((len, _peer)) = main_socket.recv_from(&mut buf).await {
+                    let _ = len;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let (system_dns, control) =
+            meow_dns::system_dns_context_for_test(vec![(system_addr.ip(), system_addr.port())]);
+
+        for (case, id, expect_real) in [
+            (CaptiveCase::NoFilter, 0x7101, false),
+            (CaptiveCase::ForwardOnly, 0x7102, false),
+            (CaptiveCase::FilteredSystem, 0x7103, true),
+        ] {
+            let system_before = system_hits.load(Ordering::SeqCst);
+            let main_before = main_hits.load(Ordering::SeqCst);
+            let resolver = captive_resolver(case, &system_dns, main_addr).await;
+            let (payload, reply_src, reply_dst) = drive_hijack(resolver, id).await;
+            let response = Message::from_bytes(&payload).unwrap();
+            assert_eq!(response.metadata.id, id);
+            assert_eq!(reply_src, "198.18.0.2:53".parse().unwrap());
+            assert_eq!(reply_dst, "198.18.0.10:53000".parse().unwrap());
+            assert_eq!(
+                response.metadata.response_code,
+                hickory_proto::op::ResponseCode::NoError
+            );
+            let address = response
+                .answers
+                .iter()
+                .find_map(|record| match &record.data {
+                    RData::A(ip) => Some(ip.0),
+                    _ => None,
+                });
+            if expect_real {
+                assert_eq!(address, Some(Ipv4Addr::new(192, 0, 2, 154)));
+                assert_eq!(system_hits.load(Ordering::SeqCst), system_before + 1);
+            } else {
+                assert!(
+                    address.is_some_and(|ip| ip.octets()[0] == 198 && ip.octets()[1] == 18),
+                    "case must be locally synthesized fake-ip: {response:?}"
+                );
+                assert_eq!(system_hits.load(Ordering::SeqCst), system_before);
+            }
+            assert_eq!(main_hits.load(Ordering::SeqCst), main_before);
+        }
+
+        // An empty System source owns the exclusive policy failure through
+        // the same TUN reply path. Restoring the source plus an owner-state
+        // version change makes a later query reach the fixture.
+        control.set_servers(Vec::new());
+        let empty_invalidation = meow_common::register_system_dns_exclusions(
+            Vec::new(),
+            std::collections::BTreeSet::from([IpAddr::V4(Ipv4Addr::new(203, 0, 113, 249))]),
+            Vec::new(),
+        );
+        drop(empty_invalidation);
+        let system_before = system_hits.load(Ordering::SeqCst);
+        let resolver = captive_resolver(CaptiveCase::FilteredSystem, &system_dns, main_addr).await;
+        let (payload, reply_src, reply_dst) = drive_hijack(resolver, 0x7104).await;
+        let empty = Message::from_bytes(&payload).unwrap();
+        assert_eq!(empty.metadata.id, 0x7104);
+        assert_eq!(
+            empty.metadata.response_code,
+            hickory_proto::op::ResponseCode::ServFail
+        );
+        assert_eq!(reply_src, "198.18.0.2:53".parse().unwrap());
+        assert_eq!(reply_dst, "198.18.0.10:53000".parse().unwrap());
+        assert_eq!(system_hits.load(Ordering::SeqCst), system_before);
+
+        control.set_servers(vec![(system_addr.ip(), system_addr.port())]);
+        let invalidation = meow_common::register_system_dns_exclusions(
+            Vec::new(),
+            std::collections::BTreeSet::from([IpAddr::V4(Ipv4Addr::new(203, 0, 113, 250))]),
+            Vec::new(),
+        );
+        drop(invalidation);
+        let resolver = captive_resolver(CaptiveCase::FilteredSystem, &system_dns, main_addr).await;
+        let (payload, _, _) = drive_hijack(resolver, 0x7105).await;
+        let recovered = Message::from_bytes(&payload).unwrap();
+        assert_eq!(recovered.metadata.id, 0x7105);
+        assert_eq!(
+            recovered.metadata.response_code,
+            hickory_proto::op::ResponseCode::NoError
+        );
+        assert!(recovered.answers.iter().any(|record| matches!(
+            &record.data,
+            RData::A(ip) if ip.0 == Ipv4Addr::new(192, 0, 2, 154)
+        )));
+        assert_eq!(system_hits.load(Ordering::SeqCst), system_before + 1);
+        system_task.abort();
+        main_task.abort();
+    }
+
     /// The system stack runs two `run_udp` loops (direct + lwIP
     /// leftovers) on one gauge: each applies only its own table's deltas,
     /// so readers see the sum, and a loop that exits gives its share back.

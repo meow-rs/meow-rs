@@ -2743,6 +2743,7 @@ dependencies = [
  "core-foundation-sys",
  "futures",
  "hex",
+ "hickory-proto",
  "hmac",
  "ipnet",
  "libc",

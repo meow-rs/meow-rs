@@ -14,6 +14,9 @@ pub mod response_policy;
 pub mod server;
 mod system_dns;
 pub use system_dns::SystemDnsContext;
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub use system_dns::{system_dns_context_for_test, system_dns_test_client, SystemDnsTestControl};
 pub mod upstream;
 
 #[cfg(feature = "quic-dns")]
