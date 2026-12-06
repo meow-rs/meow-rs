@@ -113,9 +113,9 @@ pub use socket_protect::{
     DialerOpts, GlobalDialerOpts, IpVersion, RoutingMarkPin, DEFAULT_USER_AGENT,
 };
 pub use system_dns_state::{
-    register_system_dns_exclusions, register_system_dns_guard, system_dns_state_snapshot,
-    system_dns_state_version, SystemDnsGuardRegistration, SystemDnsListener, SystemDnsRegistration,
-    SystemDnsStateSnapshot,
+    lock_system_dns_publication, register_system_dns_exclusions, register_system_dns_guard,
+    system_dns_state_snapshot, system_dns_state_version, try_lock_system_dns_publication,
+    SystemDnsGuardRegistration, SystemDnsListener, SystemDnsRegistration, SystemDnsStateSnapshot,
 };
 pub use tcp_opts::{
     outbound_tcp_keepalive, set_outbound_tcp_keepalive, OutboundTcpKeepalive, TcpKeepaliveConfig,

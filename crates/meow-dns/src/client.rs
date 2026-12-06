@@ -2955,17 +2955,16 @@ async fn system_guarded_send(
     system_guarded_send_with(sock, wire, source, snapshot).await
 }
 
-/// Send the first datagram of a system-upstream exchange with the snapshot
-/// re-validated against the registry in the same synchronous stretch as the
-/// final `try_send`. Tokio's `send().await` retries internally after every
-/// writability wake without re-running caller logic, so a reload binding and
-/// registering this endpoint during the wait would let the datagram leave
-/// towards meow's own fresh listener. Here each wake loops back through the
-/// version check: only a send that is immediately — no yield in between —
-/// preceded by a passing check can carry a stale snapshot. The in-flight
-/// race that remains (ownership changes during the few instructions between
-/// check and syscall) is the one the spec explicitly tolerates, and the
-/// listener-side pre-registration drain covers what it can queue.
+/// Send the first datagram of a system-upstream exchange while holding the
+/// process-wide listener-publication mutex across snapshot validation and
+/// the final `try_send`. Listener construction binds and registers its UDP
+/// sockets under the same mutex, so one side must observe the other's
+/// completed state: either registration is already visible and this snapshot
+/// is rejected as stale, or this datagram is emitted before that socket is
+/// even bound. Tokio's `send().await` retries internally after every
+/// writability wake without re-running caller logic, so each wake still loops
+/// back through validation. The mutex itself is intentionally not held across
+/// `.await` — it exists only to close the synchronous validate/send window.
 async fn system_guarded_send_with<S: GuardedSendOps>(
     sock: &S,
     wire: &[u8],
@@ -2973,10 +2972,14 @@ async fn system_guarded_send_with<S: GuardedSendOps>(
     snapshot: &crate::system_dns::SystemDnsSnapshot,
 ) -> Result<(), ClientError> {
     loop {
-        if !source.snapshot_current(snapshot) {
-            return Err(stale_system_snapshot_error());
-        }
-        match sock.try_send(wire) {
+        let result = {
+            let _publication = meow_common::lock_system_dns_publication();
+            if !source.snapshot_current(snapshot) {
+                return Err(stale_system_snapshot_error());
+            }
+            sock.try_send(wire)
+        };
+        match result {
             Ok(_) => return Ok(()),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 sock.writable().await?;
@@ -5619,6 +5622,7 @@ mod tests {
     struct ControlledSend {
         attempts: std::sync::atomic::AtomicUsize,
         open: std::sync::atomic::AtomicBool,
+        sent_outside_publication: std::sync::atomic::AtomicBool,
         wake: tokio::sync::Notify,
     }
 
@@ -5626,6 +5630,10 @@ mod tests {
         fn try_send(&self, wire: &[u8]) -> std::io::Result<usize> {
             self.attempts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if meow_common::try_lock_system_dns_publication().is_some() {
+                self.sent_outside_publication
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             if self.open.load(std::sync::atomic::Ordering::SeqCst) {
                 Ok(wire.len())
             } else {
@@ -5636,6 +5644,45 @@ mod tests {
             self.wake.notified().await;
             Ok(())
         }
+    }
+
+    /// The send syscall must be unable to observe the publication mutex as
+    /// free: listener bind+registration takes the same mutex, so this proves
+    /// there is a common synchronization boundary between the final snapshot
+    /// validation and the `try_send` syscall rather than merely adjacent
+    /// operations. The trait seam observes the exact syscall site; no timing
+    /// race is required.
+    #[tokio::test]
+    async fn system_udp_first_send_holds_publication_mutex() {
+        let endpoint: std::net::SocketAddr = "127.0.0.1:15353".parse().unwrap();
+        let (source, _backend, _clock) =
+            system_test_source(vec![crate::system_dns::SystemDnsServer::new(
+                "127.0.0.1".parse().unwrap(),
+            )
+            .with_port(endpoint.port())]);
+        for _ in 0..50 {
+            let snapshot = source.snapshot().await.unwrap();
+            let fake = ControlledSend {
+                attempts: std::sync::atomic::AtomicUsize::new(0),
+                open: std::sync::atomic::AtomicBool::new(true),
+                sent_outside_publication: std::sync::atomic::AtomicBool::new(false),
+                wake: tokio::sync::Notify::new(),
+            };
+            match system_guarded_send_with(&fake, b"x", &source, &snapshot).await {
+                Err(ClientError::SystemUnavailable(_)) => continue,
+                Ok(()) => {
+                    assert!(
+                        !fake
+                            .sent_outside_publication
+                            .load(std::sync::atomic::Ordering::SeqCst),
+                        "send syscall ran without the listener-publication mutex"
+                    );
+                    return;
+                }
+                Err(err) => panic!("controlled send failed unexpectedly: {err:?}"),
+            }
+        }
+        panic!("registry interference never cleared long enough for the controlled send");
     }
 
     /// Interleaving 1 of the UDP first-packet windows: the exchange's send is
@@ -5664,6 +5711,7 @@ mod tests {
             let fake = std::sync::Arc::new(ControlledSend {
                 attempts: std::sync::atomic::AtomicUsize::new(0),
                 open: std::sync::atomic::AtomicBool::new(false),
+                sent_outside_publication: std::sync::atomic::AtomicBool::new(false),
                 wake: tokio::sync::Notify::new(),
             });
             let task = tokio::spawn({

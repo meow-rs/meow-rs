@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
 use ipnet::IpNet;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, MutexGuard, RwLock};
 
 /// One bound meow DNS endpoint. `wildcard_dual_stack` records whether a
 /// `[::]` UDP socket also accepts IPv4 packets; it is meaningless for
@@ -82,9 +82,37 @@ pub struct SystemDnsStateSnapshot {
     pub guard_active: bool,
 }
 
+static STATE: OnceLock<RwLock<State>> = OnceLock::new();
+static PUBLICATION: OnceLock<Mutex<()>> = OnceLock::new();
+
 fn state() -> &'static RwLock<State> {
-    static STATE: OnceLock<RwLock<State>> = OnceLock::new();
     STATE.get_or_init(|| RwLock::new(State::default()))
+}
+
+/// Serialization point shared by the two sides of the internal-listener
+/// publication handshake.
+///
+/// A system-upstream UDP datagram validates its endpoint snapshot and
+/// performs the actual send syscall while holding this mutex. Internal DNS
+/// listeners bind and register themselves under the same mutex. The two
+/// orderings are therefore exhaustive:
+///
+/// - listener first: registration is already visible at validation time and
+///   the snapshot is rejected as stale;
+/// - sender first: the datagram is emitted before the socket is even bound,
+///   so no pre-registration queue can form.
+///
+/// The guard is synchronous by contract: it may cover socket construction and
+/// registration, never `.await` or a server accept loop.
+pub fn lock_system_dns_publication() -> MutexGuard<'static, ()> {
+    PUBLICATION.get_or_init(|| Mutex::new(())).lock()
+}
+
+/// Non-blocking variant used by synchronization-boundary tests. Production
+/// callers should use [`lock_system_dns_publication`]; probing with this
+/// function does not establish ordering.
+pub fn try_lock_system_dns_publication() -> Option<MutexGuard<'static, ()>> {
+    PUBLICATION.get_or_init(|| Mutex::new(())).try_lock()
 }
 
 fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
