@@ -15,11 +15,29 @@ enum PathToken {
     Root,
     CurDir,
     ParentDir,
+    /// A trailing separator is a kernel requirement that the preceding
+    /// object be a directory. `Path::components()` normalizes that edge
+    /// away, so carry it explicitly through symlink expansion.
+    RequireDir,
     Normal(OsString),
 }
 
+#[cfg(unix)]
+fn has_trailing_separator(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    bytes.len() > 1 && bytes.last() == Some(&b'/')
+}
+
+#[cfg(not(unix))]
+fn has_trailing_separator(path: &Path) -> bool {
+    let text = path.as_os_str().to_string_lossy();
+    text.len() > 1 && (text.ends_with('/') || text.ends_with('\\'))
+}
+
 fn path_tokens(path: &Path) -> VecDeque<PathToken> {
-    path.components()
+    let mut tokens: VecDeque<_> = path
+        .components()
         .map(|component| match component {
             Component::RootDir => PathToken::Root,
             Component::CurDir => PathToken::CurDir,
@@ -29,7 +47,11 @@ fn path_tokens(path: &Path) -> VecDeque<PathToken> {
             // Unix callers; keeping the arm exhaustive costs nothing there.
             Component::Prefix(prefix) => PathToken::Normal(prefix.as_os_str().to_os_string()),
         })
-        .collect()
+        .collect();
+    if has_trailing_separator(path) {
+        tokens.push_back(PathToken::RequireDir);
+    }
+    tokens
 }
 
 fn join_parts(rooted: bool, parts: &[OsString]) -> PathBuf {
@@ -72,20 +94,35 @@ fn push_parent(rooted: bool, parts: &mut Vec<OsString>) {
 /// same 40-expansion bound used by the kernel's symlink traversal. The
 /// result is lexical, not a proof that any component exists.
 fn resolve_dangling_symlinks(path: &Path) -> PathBuf {
+    fn finish(rooted: bool, parts: &[OsString], require_dir: bool) -> PathBuf {
+        let mut out = join_parts(rooted, parts);
+        if require_dir {
+            out.push("");
+        }
+        out
+    }
+
     let mut queue = path_tokens(path);
     let mut rooted = false;
     let mut parts: Vec<OsString> = Vec::new();
     let mut expansions = 0usize;
+    let mut require_dir = false;
 
     while let Some(token) = queue.pop_front() {
         match token {
             PathToken::Root => {
+                require_dir = false;
                 rooted = true;
                 parts.clear();
             }
             PathToken::CurDir => {}
-            PathToken::ParentDir => push_parent(rooted, &mut parts),
+            PathToken::ParentDir => {
+                require_dir = false;
+                push_parent(rooted, &mut parts);
+            }
+            PathToken::RequireDir => require_dir = true,
             PathToken::Normal(name) => {
+                require_dir = false;
                 let candidate = join_parts(rooted, &parts).join(&name);
                 let destination = if expansions < 40 {
                     fs::read_link(&candidate).ok()
@@ -112,28 +149,43 @@ fn resolve_dangling_symlinks(path: &Path) -> PathBuf {
                         parts.push(name);
                         for remaining in queue {
                             match remaining {
-                                PathToken::Normal(part) => parts.push(part),
-                                PathToken::ParentDir => parts.push(OsString::from("..")),
+                                PathToken::Normal(part) => {
+                                    require_dir = false;
+                                    parts.push(part);
+                                }
+                                PathToken::ParentDir => {
+                                    require_dir = false;
+                                    parts.push(OsString::from(".."));
+                                }
+                                PathToken::RequireDir => require_dir = true,
                                 PathToken::CurDir | PathToken::Root => {}
                             }
                         }
-                        return join_parts(rooted, &parts);
+                        return finish(rooted, &parts, require_dir);
                     }
                 }
                 parts.push(name);
             }
         }
     }
-    join_parts(rooted, &parts)
+    finish(rooted, &parts, require_dir)
 }
 
 /// Canonicalize an existing path, with a dangling-final-symlink fallback
 /// that still resolves intermediate symlinks in kernel order.
 pub fn canonicalize_or_resolve_dangling(path: &Path) -> PathBuf {
+    // Some Unix realpath implementations drop a trailing slash carried by
+    // an intermediate symlink even though path traversal still answers
+    // ENOTDIR. Resolve first only enough to preserve that edge; existing
+    // paths otherwise keep the platform canonical form.
+    let resolved = resolve_dangling_symlinks(path);
+    if has_trailing_separator(&resolved) {
+        return resolved;
+    }
     if let Ok(canonical) = fs::canonicalize(path) {
         return canonical;
     }
-    resolve_dangling_symlinks(path)
+    resolved
 }
 
 #[cfg(all(test, unix))]
@@ -163,6 +215,31 @@ mod tests {
             std::fs::canonicalize(&resolved_dir)
                 .unwrap()
                 .join("resolv.conf")
+        );
+    }
+
+    #[test]
+    fn trailing_directory_requirement_survives_dangling_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("resolved.conf");
+        std::fs::write(&target, b"nameserver 192.0.2.1\n").unwrap();
+        let mut destination = target.clone().into_os_string();
+        destination.push("/");
+        let logical = dir.path().join("resolv.conf");
+        std::os::unix::fs::symlink(destination, &logical).unwrap();
+
+        let resolved = canonicalize_or_resolve_dangling(&logical);
+        assert_ne!(
+            resolved, target,
+            "a trailing slash makes the file-as-final-component path ENOTDIR"
+        );
+        assert!(
+            resolved.as_os_str().to_string_lossy().ends_with('/'),
+            "the unresolved output must retain the trailing-directory requirement: {resolved:?}"
+        );
+        assert!(
+            std::fs::write(&resolved, b"nameserver 198.18.0.2\n").is_err(),
+            "the resolved form must fail like the kernel instead of rewriting the file"
         );
     }
 
