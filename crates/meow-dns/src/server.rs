@@ -2077,6 +2077,7 @@ mod tests {
     use hickory_proto::op::OpCode;
     use hickory_proto::serialize::binary::{BinDecodable, BinEncodable, DecodeError};
     use meow_common::DnsMode;
+    use std::collections::BTreeSet;
     use std::net::Ipv4Addr;
 
     /// Build a minimal valid DNS query: header + single QNAME (`example.com`)
@@ -4915,7 +4916,7 @@ mod tests {
             addr,
             0xfeed,
         );
-        sender.note_first_datagram_sent();
+        sender.note_first_datagram_sent(&BTreeSet::new());
         client
             .send_to(&query_named(0xfeed, "local.test", 1), addr)
             .await

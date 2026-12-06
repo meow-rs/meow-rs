@@ -2922,7 +2922,7 @@ async fn udp_exchange_impl(
     if let Some((source, snapshot)) = &system_snapshot {
         system_guarded_send(sock.as_ref(), wire, source, snapshot).await?;
         if let Some(mut registration) = system_sender.take() {
-            registration.note_first_datagram_sent();
+            registration.note_first_datagram_sent(&snapshot.local_interface_ips);
             system_sender = Some(registration.retain_socket(Arc::clone(&sock)));
         }
     } else {
@@ -5912,8 +5912,14 @@ mod tests {
         let (source, _backend, _clock) =
             system_test_source(vec![server(port), server(silent_port)]);
 
+        // The semantic under test: the negative arrives (80ms) before the
+        // outer deadline (200ms), which itself expires long before the
+        // negative grace (300ms) — the accepted negative must survive the
+        // outer deadline rather than being discarded with the race. The
+        // 120ms margin keeps that ordering stable under full-suite
+        // scheduling pressure without weakening the ordering it tests.
         let response = DnsClient::system(source)
-            .with_timeout(Duration::from_millis(100))
+            .with_timeout(Duration::from_millis(200))
             .query("negative.example", RecordType::A)
             .await
             .unwrap();

@@ -778,9 +778,11 @@ sockets — are filtered out. Wildcard UDP listeners use conservative
 positive sender matching: because the server reads datagrams with the
 non-pktinfo `recv_from` API, an IPv4/IPv6 wildcard socket cannot recover the
 per-packet local destination and therefore treats a matching source tuple as
-potentially internal. This is deliberately fail-closed against self-reference
-loops; exact per-packet pktinfo classification is not part of the upstream
-compatibility surface.
+potentially internal. This is a best-effort disambiguation of last resort,
+not a fail-closed guarantee: when several in-flight sender tuples collide on
+the same key the match is ambiguous, the matcher answers "not mine", and the
+server still processes that packet. Exact per-packet pktinfo classification
+is not part of the upstream compatibility surface.
 
 For a macOS captive portal behind global TUN, select the portal probe for
 real-resolution and policy-route only that DNS query to `system`:

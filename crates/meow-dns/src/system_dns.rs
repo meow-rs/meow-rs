@@ -576,10 +576,12 @@ impl SystemUdpSenderRegistration {
     /// The first successful send is the point where a packet can already be
     /// queued inside an externally supplied listener socket. Before that
     /// point there is no drain race, so cancellation releases immediately.
-    pub(crate) fn note_first_datagram_sent(&mut self) {
-        let state = system_dns_state_snapshot();
+    /// Locality is judged against the immutable interface set captured by
+    /// the discovery snapshot being dialed: enumerating interfaces is a
+    /// blocking syscall and must never run on this async first-send path.
+    pub(crate) fn note_first_datagram_sent(&mut self, local_ips: &BTreeSet<IpAddr>) {
         self.defer_on_drop =
-            system_udp_destination_may_be_local(self.destination.ip(), &state.local_interface_ips);
+            system_udp_destination_may_be_local(self.destination.ip(), local_ips);
     }
 
     /// A response proves this exchange was consumed as a real upstream
@@ -663,10 +665,12 @@ pub(crate) fn is_system_udp_sender_for_listener(
                     return false;
                 }
                 // recv_from does not report the local packet destination. A
-                // wildcard fallback is therefore only a disambiguation of
-                // last resort: it must understand that a dual-stack IPv6
-                // wildcard can receive IPv4 packets, and it must not pick
-                // one of several same-key endpoint collisions arbitrarily.
+                // wildcard fallback is therefore only a best-effort
+                // disambiguation of last resort, not a fail-closed guard:
+                // it must understand that a dual-stack IPv6 wildcard can
+                // receive IPv4 packets, and when several entries collide on
+                // the same key the ambiguous match answers false here — the
+                // packet is processed rather than dropped.
                 let mut matches = entries.iter().filter(|entry| {
                     entry.destination.port() == destination.port()
                         && (entry.destination.is_ipv4() == destination.is_ipv4()
@@ -681,6 +685,11 @@ pub(crate) fn is_system_udp_sender_for_listener(
 #[derive(Clone)]
 pub(crate) struct SystemDnsSnapshot {
     pub(crate) endpoints: Arc<Vec<SocketAddr>>,
+    /// Interface addresses enumerated once inside the blocking discovery
+    /// that produced this snapshot. First-send tombstone classification
+    /// consumes this immutable view; neither the publication snapshot nor
+    /// the async send path may run `getifaddrs` synchronously.
+    pub(crate) local_interface_ips: Arc<BTreeSet<IpAddr>>,
     version: u64,
     fresh_until: Instant,
 }
@@ -901,10 +910,18 @@ fn discover_stable(
                 let ttl = read
                     .lease_valid_for
                     .map_or(SUCCESS_TTL, |lease| lease.min(SUCCESS_TTL));
-                filter_endpoints(&read, &after).map(|endpoints| SystemDnsSnapshot {
-                    endpoints: Arc::new(endpoints),
-                    version: after.version,
-                    fresh_until: started + ttl,
+                // Interface enumeration is a blocking syscall; this is the
+                // blocking discovery closure, the one place it may run. The
+                // same immutable set both filters self-references now and
+                // classifies first-send tombstones later.
+                let local_ips = local_interface_ips().unwrap_or_default();
+                filter_endpoints_with_local(&read, &after, &local_ips).map(|endpoints| {
+                    SystemDnsSnapshot {
+                        endpoints: Arc::new(endpoints),
+                        local_interface_ips: Arc::new(local_ips),
+                        version: after.version,
+                        fresh_until: started + ttl,
+                    }
                 })
             }
             Err(err) => Err(err),
@@ -920,6 +937,11 @@ fn discover_stable(
     }
 }
 
+/// Test convenience for filtering with the live interface set. Production
+/// discovery enumerates interfaces once inside its blocking closure and
+/// calls `filter_endpoints_with_local` directly, so this wrapper exists
+/// only for tests.
+#[cfg(test)]
 pub(crate) fn filter_endpoints(
     read: &SystemDnsRead,
     state: &SystemDnsStateSnapshot,
@@ -1247,13 +1269,21 @@ pub(crate) mod linux {
                 )));
             }
             let selected = if guard_active {
-                let sidecar = fs::read_to_string(&self.sidecar).map_err(SystemDnsError::io)?;
-                if sidecar.contains(GUARD_MARKER) || sidecar.contains(PUBLIC_RECOVERY_MARKER) {
+                let bytes = fs::read(&self.sidecar).map_err(SystemDnsError::io)?;
+                // The sidecar is interpreted exclusively through the shared
+                // versioned journal parser: exact magic/state/length/checksum
+                // for v1 frames, legacy raw bytes otherwise. A corrupt frame
+                // yields nothing — its bytes must never reach the dialer.
+                let Some(journal) = meow_common::parse_system_dns_backup_sidecar(&bytes) else {
                     return Err(SystemDnsError::Empty(Arc::from(
-                        "guard sidecar is missing or not a usable pre-override baseline",
+                        "guard sidecar is missing, corrupt, or not a usable pre-override baseline",
                     )));
-                }
-                sidecar
+                };
+                String::from_utf8(journal.payload).map_err(|_| {
+                    SystemDnsError::Empty(Arc::from(
+                        "guard sidecar baseline is not valid resolv.conf text",
+                    ))
+                })?
             } else {
                 active
             };
@@ -1530,7 +1560,7 @@ mod tests {
         let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
         let mut registration = register_system_udp_sender(local, destination, 0x6d31);
         assert!(is_system_udp_sender(local, destination, 0x6d31));
-        registration.note_first_datagram_sent();
+        registration.note_first_datagram_sent(&BTreeSet::new());
         drop(registration);
         assert!(
             is_system_udp_sender(local, destination, 0x6d31),
@@ -1593,7 +1623,7 @@ mod tests {
         for round in 0..rounds {
             let query_id = 0x7200u16.wrapping_add(round as u16);
             let mut registration = register_system_udp_sender(local, destination, query_id);
-            registration.note_first_datagram_sent();
+            registration.note_first_datagram_sent(&BTreeSet::new());
             drop(registration);
         }
         let retained = (0..rounds)
@@ -1643,7 +1673,7 @@ stderr:
             let registration = register_system_udp_sender(local, destination, query_id)
                 .retain_socket(Arc::clone(&socket));
             let mut registration = registration;
-            registration.note_first_datagram_sent();
+            registration.note_first_datagram_sent(&BTreeSet::new());
             drop(registration);
         }
         assert_eq!(
@@ -1692,7 +1722,7 @@ stderr:
         let local: SocketAddr = "127.0.0.1:23995".parse().unwrap();
         let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
         let mut registration = register_system_udp_sender(local, destination, 0x73ff);
-        registration.note_first_datagram_sent();
+        registration.note_first_datagram_sent(&BTreeSet::new());
         drop(registration);
         DEFERRED_SYSTEM_UDP_SENDER_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(!is_system_udp_sender(local, destination, 0x73ff));
@@ -1723,7 +1753,7 @@ stderr:
         let local = socket.local_addr().unwrap();
         let destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
         let mut registration = register_system_udp_sender(local, destination, 0x6d34);
-        registration.note_first_datagram_sent();
+        registration.note_first_datagram_sent(&BTreeSet::new());
         drop(registration);
         assert!(
             !is_system_udp_sender(local, destination, 0x6d34),
@@ -1764,7 +1794,7 @@ stderr:
         let local: SocketAddr = "127.0.0.1:23995".parse().unwrap();
         let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
         let mut registration = register_system_udp_sender(local, destination, 0x72ff);
-        registration.note_first_datagram_sent();
+        registration.note_first_datagram_sent(&BTreeSet::new());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(registration);
         }));
@@ -1787,7 +1817,7 @@ stderr:
         // drain grace instead of using the first failure's disconnected
         // channel forever.
         let mut recovered = register_system_udp_sender(local, destination, 0x72fe);
-        recovered.note_first_datagram_sent();
+        recovered.note_first_datagram_sent(&BTreeSet::new());
         drop(recovered);
         assert!(
             is_system_udp_sender(local, destination, 0x72fe),
@@ -1805,7 +1835,7 @@ stderr:
         let first_destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
         let second_destination: SocketAddr = "127.0.0.1:5354".parse().unwrap();
         let mut registration = register_system_udp_sender(local, first_destination, 0x6d33);
-        registration.note_first_datagram_sent();
+        registration.note_first_datagram_sent(&BTreeSet::new());
         drop(registration);
         assert!(is_system_udp_sender(local, first_destination, 0x6d33));
         assert!(
@@ -2140,7 +2170,25 @@ stderr:
 
     #[tokio::test]
     async fn owner_change_invalidates_failure_backoff() {
-        let _serial = SERIAL.lock().await;
+        // The backend's scripted reads are count-indexed and the registry is
+        // process-global: a parallel test's version mutation can discard the
+        // first read and shift the whole sequence. Only a filtered child
+        // process gives this assertion a private registry.
+        if std::env::var_os("MEOW_DNS_OWNER_CHANGE_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("system_dns::tests::owner_change_invalidates_failure_backoff")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("MEOW_DNS_OWNER_CHANGE_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated owner-change regression failed with {:?}",
+                output.status
+            );
+            return;
+        }
         let (system, backend, _) = fake_system(vec![Err("read failed"), Ok(vec![ip("192.0.2.4")])]);
         assert!(system.endpoints().await.is_err());
         let registration = meow_common::register_system_dns_exclusions(
@@ -2155,7 +2203,24 @@ stderr:
 
     #[tokio::test]
     async fn concurrent_waiters_share_one_read() {
-        let _serial = SERIAL.lock().await;
+        // Same process-global registry exposure as the owner-change test: a
+        // parallel test's version mutation mid-read forces a re-sample and
+        // the exact read count drifts. Isolate the registry in a child.
+        if std::env::var_os("MEOW_DNS_WAITERS_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("system_dns::tests::concurrent_waiters_share_one_read")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("MEOW_DNS_WAITERS_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated concurrent-waiters regression failed with {:?}",
+                output.status
+            );
+            return;
+        }
         let (system, backend, _) = fake_system(vec![Ok(vec![ip("192.0.2.5")])]);
         let (a, b) = tokio::join!(system.endpoints(), system.endpoints());
         assert!(a.is_ok());
