@@ -2999,26 +2999,54 @@ pub(crate) mod linux {
     struct ResolvConfTransferLock(fs::File);
 
     impl ResolvConfTransferLock {
-        fn acquire(logical_path: &Path) -> io::Result<Self> {
-            Self::acquire_impl(logical_path, None)
+        fn open(logical_path: &Path) -> io::Result<fs::File> {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(transfer_lock_path_for(logical_path))
         }
 
         fn acquire_bounded(logical_path: &Path) -> io::Result<Self> {
             Self::acquire_impl(logical_path, Some(RESTORE_LOCK_TIMEOUT))
         }
 
+        /// Installation waits behind peer processes with cancellation armed.
+        /// A blocking `LOCK_EX` would park the `spawn_blocking` thread after
+        /// the API startup timeout had already committed TUN teardown, while
+        /// the device Arc retained by that closure kept the route imported.
+        fn acquire_cancellable(
+            logical_path: &Path,
+            control: &LinuxGuardInstallControl,
+        ) -> io::Result<Option<Self>> {
+            let file = Self::open(logical_path)?;
+            loop {
+                if !control.pending() {
+                    return Ok(None);
+                }
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(Some(Self(file)));
+                }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+
         fn acquire_impl(
             logical_path: &Path,
             timeout: Option<std::time::Duration>,
         ) -> io::Result<Self> {
-            let path = transfer_lock_path_for(logical_path);
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&path)?;
+            let file = Self::open(logical_path)?;
             let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
             loop {
                 let flags = libc::LOCK_EX | if timeout.is_some() { libc::LOCK_NB } else { 0 };
@@ -4055,7 +4083,10 @@ pub(crate) mod linux {
         )>,
     > {
         let _file = RESOLV_CONF_FILE_LOCK.lock();
-        let _transfer_lock = ResolvConfTransferLock::acquire(&path)?;
+        let Some(_transfer_lock) = ResolvConfTransferLock::acquire_cancellable(&path, control)?
+        else {
+            return Ok(None);
+        };
         if !control.pending() {
             return Ok(None);
         }
@@ -5034,6 +5065,97 @@ pub(crate) mod linux {
             fs::write(root.join("lock-ready"), b"ready\n").unwrap();
             for _ in 0..500 {
                 if root.join("lock-release").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        /// Startup cancellation must also retire an install that has not yet
+        /// entered the file transaction. Otherwise the abandoned blocking
+        /// closure remains queued behind a peer while its retained device Arc
+        /// keeps routes aimed at a TUN device whose pumps never started.
+        #[test]
+        fn cancellation_retires_install_waiting_for_transfer_lock() {
+            if std::env::var_os("MEOW_DNS_GUARD_CANCEL_LOCK_CHILD").is_none() {
+                let _serial = GENERATION_TEST_LOCK.lock();
+                reset_generations();
+                let (root, active, sidecar) = fixture("transfer-lock-cancel-parent");
+                let user = b"nameserver 192.0.2.1\n";
+                fs::write(&active, user).unwrap();
+                let ready = root.join("cancel-lock-ready");
+                let release = root.join("cancel-lock-release");
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("tun::dns::linux::tests::cancellation_retires_install_waiting_for_transfer_lock")
+                    .arg("--exact")
+                    .arg("--test-threads=1")
+                    .env("MEOW_DNS_GUARD_CANCEL_LOCK_CHILD", "1")
+                    .env("MEOW_DNS_GUARD_CANCEL_LOCK_ROOT", &root)
+                    .spawn()
+                    .unwrap();
+                for _ in 0..200 {
+                    if ready.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(ready.exists(), "cancel-lock child did not become ready");
+
+                let control = LinuxGuardInstallControl::new();
+                let worker_control = control.clone();
+                let worker_active = active.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+                    let result = install_guard_at(
+                        "198.18.0.2".parse().unwrap(),
+                        &worker_control,
+                        installation,
+                        worker_active,
+                        sidecar,
+                    )
+                    .map(|installed| installed.is_some())
+                    .map_err(|error| error.to_string());
+                    let _ = tx.send(result);
+                });
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                control.cancel();
+
+                let prompt = rx.recv_timeout(std::time::Duration::from_millis(250)).ok();
+                fs::write(&release, b"release\n").unwrap();
+                let status = child.wait().unwrap();
+                assert!(status.success());
+                let result = prompt.unwrap_or_else(|| {
+                    panic!("cancellation remained queued behind the peer transfer lock")
+                });
+                assert_eq!(result, Ok(false));
+                worker.join().unwrap();
+                assert_eq!(fs::read(&active).unwrap(), user);
+                reset_generations();
+                let _ = fs::remove_dir_all(root);
+                return;
+            }
+
+            let root = PathBuf::from(
+                std::env::var_os("MEOW_DNS_GUARD_CANCEL_LOCK_ROOT")
+                    .expect("cancel-lock child root"),
+            );
+            let lock_path = root.join(".resolv.conf.meow-transfer-lock");
+            let lock_file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            use std::os::unix::io::AsRawFd;
+            assert_eq!(
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) },
+                0
+            );
+            fs::write(root.join("cancel-lock-ready"), b"ready\n").unwrap();
+            for _ in 0..500 {
+                if root.join("cancel-lock-release").exists() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
