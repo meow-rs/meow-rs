@@ -1046,31 +1046,37 @@ mod tests {
         FilteredSystem,
     }
 
+    /// Every case carries the same exclusive System policy so the matrix
+    /// discriminates on `forward`/filter alone: a regression letting the
+    /// policy match bypass fake-IP synthesis turns the first two cases red,
+    /// and the countable main/fallback canaries catch any leak into a tier
+    /// the exclusive match must never consult.
     async fn captive_resolver(
         case: CaptiveCase,
         system_dns: &meow_dns::SystemDnsContext,
         main_addr: SocketAddr,
+        fallback_addr: SocketAddr,
     ) -> meow_dns::Resolver {
         use meow_dns::fakeip::{MemoryStore, Pool, Skipper, SkipperMode};
         use meow_dns::response_policy::{ResponseAction, ResponseRule};
         use std::collections::HashMap;
 
         let main = meow_dns::NameServerEntry::parse(&format!("udp://{main_addr}")).unwrap();
-        let policy = matches!(case, CaptiveCase::FilteredSystem).then(|| {
-            let mut policy = meow_dns::NameserverPolicy::new().with_exclusive(true);
-            policy.insert_exact(
-                "captive.apple.com".to_string(),
-                meow_dns::PolicyEntry {
-                    nameservers: vec![std::sync::Arc::new(meow_dns::system_dns_test_client(
-                        system_dns,
-                    ))],
-                },
-            );
-            policy
-        });
+        let fallback =
+            meow_dns::NameServerEntry::parse(&format!("udp://{fallback_addr}")).unwrap();
+        let mut policy = meow_dns::NameserverPolicy::new().with_exclusive(true);
+        policy.insert_exact(
+            "captive.apple.com".to_string(),
+            meow_dns::PolicyEntry {
+                nameservers: vec![std::sync::Arc::new(meow_dns::system_dns_test_client(
+                    system_dns,
+                ))],
+            },
+        );
+        let policy = Some(policy);
         let mut resolver = meow_dns::Resolver::new_with_bootstrap_with_proxies_and_system(
             vec![main],
-            vec![],
+            vec![fallback],
             vec![],
             meow_common::DnsMode::FakeIp,
             meow_trie::DomainTrie::new(),
@@ -1097,7 +1103,7 @@ mod tests {
                 SkipperMode::BlackList,
             ));
         }
-        if matches!(case, CaptiveCase::ForwardOnly | CaptiveCase::FilteredSystem) {
+        if matches!(case, CaptiveCase::ForwardOnly) {
             resolver
                 .set_response_rules(vec![ResponseRule {
                     matcher: std::sync::Arc::new(|name| name == "captive.apple.com"),
@@ -1208,6 +1214,22 @@ mod tests {
                 }
             }
         });
+        // Countable fallback canary: no fallback-filter is installed and the
+        // exclusive policy owns captive.apple.com end-to-end, so this tier
+        // must never see a packet in any branch of the matrix.
+        let fallback_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_socket.local_addr().unwrap();
+        let fallback_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fallback_task = tokio::spawn({
+            let hits = std::sync::Arc::clone(&fallback_hits);
+            async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((len, _peer)) = fallback_socket.recv_from(&mut buf).await {
+                    let _ = len;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
         let (system_dns, control) =
             meow_dns::system_dns_context_for_test(vec![(system_addr.ip(), system_addr.port())]);
 
@@ -1218,7 +1240,8 @@ mod tests {
         ] {
             let system_before = system_hits.load(Ordering::SeqCst);
             let main_before = main_hits.load(Ordering::SeqCst);
-            let resolver = captive_resolver(case, &system_dns, main_addr).await;
+            let fallback_before = fallback_hits.load(Ordering::SeqCst);
+            let resolver = captive_resolver(case, &system_dns, main_addr, fallback_addr).await;
             let (payload, reply_src, reply_dst) = drive_hijack(resolver, id).await;
             let response = Message::from_bytes(&payload).unwrap();
             assert_eq!(response.metadata.id, id);
@@ -1246,6 +1269,11 @@ mod tests {
                 assert_eq!(system_hits.load(Ordering::SeqCst), system_before);
             }
             assert_eq!(main_hits.load(Ordering::SeqCst), main_before);
+            assert_eq!(
+                fallback_hits.load(Ordering::SeqCst),
+                fallback_before,
+                "the fallback tier must never see the captive query"
+            );
         }
 
         // An empty System source owns the exclusive policy failure through
@@ -1259,7 +1287,11 @@ mod tests {
         );
         drop(empty_invalidation);
         let system_before = system_hits.load(Ordering::SeqCst);
-        let resolver = captive_resolver(CaptiveCase::FilteredSystem, &system_dns, main_addr).await;
+        let main_before = main_hits.load(Ordering::SeqCst);
+        let fallback_before = fallback_hits.load(Ordering::SeqCst);
+        let resolver =
+            captive_resolver(CaptiveCase::FilteredSystem, &system_dns, main_addr, fallback_addr)
+                .await;
         let (payload, reply_src, reply_dst) = drive_hijack(resolver, 0x7104).await;
         let empty = Message::from_bytes(&payload).unwrap();
         assert_eq!(empty.metadata.id, 0x7104);
@@ -1270,6 +1302,16 @@ mod tests {
         assert_eq!(reply_src, "198.18.0.2:53".parse().unwrap());
         assert_eq!(reply_dst, "198.18.0.10:53000".parse().unwrap());
         assert_eq!(system_hits.load(Ordering::SeqCst), system_before);
+        assert_eq!(
+            main_hits.load(Ordering::SeqCst),
+            main_before,
+            "exclusive System failure must not fall through to main"
+        );
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            fallback_before,
+            "exclusive System failure must not fall through to fallback"
+        );
 
         control.set_servers(vec![(system_addr.ip(), system_addr.port())]);
         let invalidation = meow_common::register_system_dns_exclusions(
@@ -1278,7 +1320,11 @@ mod tests {
             Vec::new(),
         );
         drop(invalidation);
-        let resolver = captive_resolver(CaptiveCase::FilteredSystem, &system_dns, main_addr).await;
+        let main_before = main_hits.load(Ordering::SeqCst);
+        let fallback_before = fallback_hits.load(Ordering::SeqCst);
+        let resolver =
+            captive_resolver(CaptiveCase::FilteredSystem, &system_dns, main_addr, fallback_addr)
+                .await;
         let (payload, _, _) = drive_hijack(resolver, 0x7105).await;
         let recovered = Message::from_bytes(&payload).unwrap();
         assert_eq!(recovered.metadata.id, 0x7105);
@@ -1291,8 +1337,11 @@ mod tests {
             RData::A(ip) if ip.0 == Ipv4Addr::new(192, 0, 2, 154)
         )));
         assert_eq!(system_hits.load(Ordering::SeqCst), system_before + 1);
+        assert_eq!(main_hits.load(Ordering::SeqCst), main_before);
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), fallback_before);
         system_task.abort();
         main_task.abort();
+        fallback_task.abort();
     }
 
     /// The system stack runs two `run_udp` loops (direct + lwIP
