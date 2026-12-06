@@ -1721,6 +1721,11 @@ async fn run(
         meow_common::clear_host_resolver();
     }
 
+    // Startup publishes the initial DNS generation without passing through
+    // the API commit helper. It is still a commit: end candidate-only
+    // visibility into any prior pool before the tunnel can use it.
+    config.dns.resolver.activate_system_dns_scope();
+
     // Create the tunnel (core routing engine)
     // Share the DNS config's resolver slot so runtime `set_resolver` swaps
     // reach the map's DIRECT adapters built from this slot (issue #514).

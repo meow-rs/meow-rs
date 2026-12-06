@@ -27,11 +27,7 @@ pub(crate) const DEFAULT_FAKE_IP_RANGE_V4: &str = "198.18.0.1/16";
 /// not in the process registry (a config-built resolver publishes nothing),
 /// yet a System bootstrap dial landing inside them would hit the old pool's
 /// fake answers while the old config is still online.
-fn candidate_fake_nets(
-    dns: &crate::raw::RawDns,
-    mode: DnsMode,
-    prior: Option<&Resolver>,
-) -> Vec<ipnet::IpNet> {
+fn configured_fake_nets(dns: &crate::raw::RawDns, mode: DnsMode) -> Vec<ipnet::IpNet> {
     let mut nets = Vec::new();
     if mode == DnsMode::FakeIp {
         if let Ok(prefix) = dns
@@ -48,10 +44,29 @@ fn candidate_fake_nets(
             }
         }
     }
-    if let Some(prior) = prior {
-        nets.extend(prior.fake_ip_v4_net());
-        nets.extend(prior.fake_ip_v6_net());
-    }
+    nets
+}
+
+fn prior_fake_nets(prior: Option<&Resolver>) -> Vec<ipnet::IpNet> {
+    prior
+        .into_iter()
+        .flat_map(|prior| {
+            prior
+                .fake_ip_v4_net()
+                .into_iter()
+                .chain(prior.fake_ip_v6_net())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn candidate_fake_nets(
+    dns: &crate::raw::RawDns,
+    mode: DnsMode,
+    prior: Option<&Resolver>,
+) -> Vec<ipnet::IpNet> {
+    let mut nets = configured_fake_nets(dns, mode);
+    nets.extend(prior_fake_nets(prior));
     nets
 }
 
@@ -343,9 +358,13 @@ pub async fn parse_dns(
     // the candidate sees its own self-reference filters, while the online
     // resolver's process-wide owner registry is never mutated by a pending
     // (possibly rejected) reload.
-    let candidate_fake_nets = candidate_fake_nets(dns, mode, prior);
-    let system_dns =
-        meow_dns::SystemDnsContext::scoped(candidate_fake_nets, listen_addr.into_iter().collect());
+    let candidate_fake_nets = configured_fake_nets(dns, mode);
+    let prior_fake_nets = prior_fake_nets(prior);
+    let system_dns = meow_dns::SystemDnsContext::scoped_with_prior(
+        candidate_fake_nets,
+        prior_fake_nets,
+        listen_addr.into_iter().collect(),
+    );
 
     // Bootstrap roots stay outside the rule-routed set, as in mihomo: only
     // `default-nameserver` may bootstrap a policy/proxy-server hostname.

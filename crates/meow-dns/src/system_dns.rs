@@ -115,11 +115,21 @@ impl MonoClock for RealClock {
 /// process-wide owner registry, these exist before the candidate is accepted
 /// (fake-IP pools are installed only at the end of a successful build), so
 /// they travel with the System source instead of mutating the online view.
-#[derive(Clone, Debug, Default)]
+///
+/// `prior_fake_ip_nets` are needed only while the candidate is being built:
+/// they describe pools owned by the generation still online. Commit calls
+/// [`SystemDnsContext::activate`], which retires that half while retaining
+/// the candidate's own pools for the life of the new generation.
+#[derive(Debug, Default)]
 pub(crate) struct SystemDnsScope {
     fake_ip_nets: Vec<IpNet>,
+    prior_fake_ip_nets: Vec<IpNet>,
     listeners: Vec<SocketAddr>,
+    version: u64,
+    activated: bool,
 }
+
+type SharedSystemDnsScope = Arc<parking_lot::RwLock<SystemDnsScope>>;
 
 /// Opaque per-configuration System source handle. Clones share one discovery
 /// cache; separate configurations do not publish their pending fake-IP or
@@ -139,10 +149,25 @@ impl SystemDnsContext {
     }
 
     pub fn scoped(fake_ip_nets: Vec<IpNet>, listeners: Vec<SocketAddr>) -> Self {
-        let scope = SystemDnsScope {
+        Self::scoped_with_prior(fake_ip_nets, Vec::new(), listeners)
+    }
+
+    /// Candidate-generation variant. `prior_fake_ip_nets` are private only
+    /// until commit activation; keeping them immutable would exclude the old
+    /// pool for the whole life of a generation that may have disabled
+    /// fake-IP altogether.
+    pub fn scoped_with_prior(
+        fake_ip_nets: Vec<IpNet>,
+        prior_fake_ip_nets: Vec<IpNet>,
+        listeners: Vec<SocketAddr>,
+    ) -> Self {
+        let scope = Arc::new(parking_lot::RwLock::new(SystemDnsScope {
             fake_ip_nets,
+            prior_fake_ip_nets,
             listeners,
-        };
+            version: 0,
+            activated: false,
+        }));
         Self {
             inner: Arc::new(SystemDns::with_scope(
                 default_backend(),
@@ -151,6 +176,26 @@ impl SystemDnsContext {
             )),
             process_registry: false,
         }
+    }
+
+    /// Mark this candidate generation as committed. The candidate's own
+    /// fake-IP pools remain private self-reference exclusions; pools owned
+    /// by the generation it replaced retire with that generation.
+    pub fn activate(&self) {
+        if self.process_registry {
+            return;
+        }
+        let mut scope = self.inner.scope.write();
+        if scope.activated {
+            return;
+        }
+        scope.activated = true;
+        scope.prior_fake_ip_nets.clear();
+        // Even when the prior half is empty, activation is a generation
+        // ownership transition. Bump the scope-local version so any cached
+        // pending-candidate discovery is re-sampled rather than inherited
+        // wholesale by the committed generation.
+        scope.version = scope.version.wrapping_add(1);
     }
 
     pub(crate) fn registers_process_wide(&self) -> bool {
@@ -213,7 +258,7 @@ pub fn system_dns_context_for_test(
         inner: Arc::new(SystemDns::with_scope(
             backend,
             Arc::new(RealClock),
-            SystemDnsScope::default(),
+            Arc::new(parking_lot::RwLock::new(SystemDnsScope::default())),
         )),
         process_registry: false,
     };
@@ -251,18 +296,22 @@ pub(crate) struct SystemDns {
     backend: Arc<dyn SystemDnsBackend>,
     clock: Arc<dyn MonoClock>,
     phase: Mutex<Phase>,
-    scope: SystemDnsScope,
+    scope: SharedSystemDnsScope,
 }
 
 impl SystemDns {
     pub(crate) fn new(backend: Arc<dyn SystemDnsBackend>, clock: Arc<dyn MonoClock>) -> Self {
-        Self::with_scope(backend, clock, SystemDnsScope::default())
+        Self::with_scope(
+            backend,
+            clock,
+            Arc::new(parking_lot::RwLock::new(SystemDnsScope::default())),
+        )
     }
 
     fn with_scope(
         backend: Arc<dyn SystemDnsBackend>,
         clock: Arc<dyn MonoClock>,
-        scope: SystemDnsScope,
+        scope: SharedSystemDnsScope,
     ) -> Self {
         Self {
             backend,
@@ -388,11 +437,15 @@ async fn run_discovery(system: Arc<SystemDns>, sender: broadcast::Sender<Outcome
     let _ = sender.send(outcome);
 }
 
-fn scoped_state_snapshot(scope: &SystemDnsScope) -> SystemDnsStateSnapshot {
+fn scoped_state_snapshot(scope: &SharedSystemDnsScope) -> SystemDnsStateSnapshot {
+    let scope = scope.read();
     let mut snapshot = system_dns_state_snapshot();
     snapshot
         .fake_ip_nets
         .extend(scope.fake_ip_nets.iter().copied());
+    snapshot
+        .fake_ip_nets
+        .extend(scope.prior_fake_ip_nets.iter().copied());
     let bound_addrs: BTreeSet<SocketAddr> = snapshot
         .listeners
         .iter()
@@ -410,13 +463,17 @@ fn scoped_state_snapshot(scope: &SystemDnsScope) -> SystemDnsStateSnapshot {
     snapshot.fake_ip_nets.dedup();
     snapshot.listeners.sort_unstable();
     snapshot.listeners.dedup();
+    // Scope activation is private state, not a process-registry mutation.
+    // Fold its monotonically increasing version into the comparison domain
+    // so cached discoveries are invalidated exactly like owner changes.
+    snapshot.version = snapshot.version.wrapping_add(scope.version);
     snapshot
 }
 
 fn discover_stable(
     backend: &dyn SystemDnsBackend,
     clock: &dyn MonoClock,
-    scope: &SystemDnsScope,
+    scope: &SharedSystemDnsScope,
 ) -> DiscoveryOutcome {
     // Owner registration/removal can race a blocking read. This applies to
     // failures just as much as to server lists: re-read after a version
@@ -985,6 +1042,55 @@ mod tests {
         )
     }
 
+    /// Commit activation must retire only the prior generation's pool. The
+    /// candidate's own pool remains a self-reference exclusion for its whole
+    /// life; the old pool becomes ordinary address space as soon as the new
+    /// generation is online — critical when the new config disables fake-IP
+    /// and a DHCP server happens to fall inside that retired range.
+    #[tokio::test]
+    async fn activation_retires_prior_pool_but_keeps_candidate_pool() {
+        let servers = Arc::new(parking_lot::Mutex::new(vec![SystemDnsServer::new(ip(
+            "198.18.0.10",
+        ))]));
+        let backend: Arc<dyn SystemDnsBackend> = Arc::new(StaticSystemBackend {
+            servers: Arc::clone(&servers),
+        });
+        let scope = Arc::new(parking_lot::RwLock::new(SystemDnsScope {
+            fake_ip_nets: vec!["198.19.0.0/16".parse().unwrap()],
+            prior_fake_ip_nets: vec!["198.18.0.0/16".parse().unwrap()],
+            listeners: Vec::new(),
+            version: 0,
+            activated: false,
+        }));
+        let clock = Arc::new(TestClock::new());
+        let context = SystemDnsContext {
+            inner: Arc::new(SystemDns::with_scope(backend, clock.clone(), scope)),
+            process_registry: false,
+        };
+        assert!(
+            context.inner.endpoints().await.is_err(),
+            "prior pool is correctly private while the candidate is pending"
+        );
+        context.activate();
+        assert_eq!(
+            context.inner.endpoints().await.unwrap().as_slice(),
+            &["198.18.0.10:53".parse().unwrap()],
+            "commit must retire the prior generation's pool"
+        );
+        servers
+            .lock()
+            .iter_mut()
+            .for_each(|server| *server = SystemDnsServer::new(ip("198.19.0.10")));
+        // Force rediscovery rather than consuming the success cache: the own-pool
+        // exclusion is the invariant under test, not cache expiry.
+        clock.advance(Duration::from_secs(31));
+        context.inner.endpoints().await.ok();
+        assert!(
+            context.inner.endpoints().await.is_err(),
+            "candidate pool must remain excluded after activation"
+        );
+    }
+
     /// The Linux guard install window, driven end-to-end through the real
     /// process registry and real file fixtures: pre-registration is complete
     /// (the guard registration exists, injecting loopback) while the active
@@ -1239,10 +1345,11 @@ mod tests {
         let backend = Arc::new(ScopeProbe {
             saw_private_net: std::sync::atomic::AtomicBool::new(false),
         });
-        let scope = SystemDnsScope {
+        let scope = Arc::new(parking_lot::RwLock::new(SystemDnsScope {
             fake_ip_nets: vec!["198.18.0.0/30".parse().unwrap()],
             listeners: Vec::new(),
-        };
+            ..SystemDnsScope::default()
+        }));
         let clock = TestClock::new();
         let outcome = discover_stable(&*backend, &clock, &scope);
         assert!(outcome.result.is_ok());
@@ -1256,10 +1363,11 @@ mod tests {
     async fn scoped_candidate_listener_yields_to_real_socket_metadata() {
         let _serial = SERIAL.lock().await;
         let candidate: SocketAddr = "[::]:53".parse().unwrap();
-        let scope = SystemDnsScope {
+        let scope = Arc::new(parking_lot::RwLock::new(SystemDnsScope {
             fake_ip_nets: Vec::new(),
             listeners: vec![candidate],
-        };
+            ..SystemDnsScope::default()
+        }));
         assert!(scoped_state_snapshot(&scope)
             .listeners
             .iter()

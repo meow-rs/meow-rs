@@ -351,6 +351,11 @@ pub struct Resolver {
     fakeip_v4_registration: Option<meow_common::SystemDnsRegistration>,
     fakeip_v6_registration: Option<meow_common::SystemDnsRegistration>,
     register_fakeip_process_wide: bool,
+    /// System-source generation owner. Activating it is part of committing
+    /// the resolver: candidate-only visibility into the prior generation's
+    /// fake-IP pools ends there, while this generation's own pools remain
+    /// private self-reference exclusions.
+    system_dns: crate::SystemDnsContext,
 }
 
 impl Resolver {
@@ -917,6 +922,7 @@ impl Resolver {
             fakeip_v4_registration: None,
             fakeip_v6_registration: None,
             register_fakeip_process_wide: true,
+            system_dns: crate::SystemDnsContext::production(),
         }
     }
 
@@ -1262,7 +1268,15 @@ impl Resolver {
             fakeip_v4_registration: None,
             fakeip_v6_registration: None,
             register_fakeip_process_wide: system_dns.registers_process_wide(),
+            system_dns: system_dns.clone(),
         })
+    }
+
+    /// Mark this resolver's System scope as committed. Config commit paths
+    /// must call this when the generation becomes observable; a candidate
+    /// that is rejected never activates and drops with its private scope.
+    pub fn activate_system_dns_scope(&self) {
+        self.system_dns.activate();
     }
 
     pub fn ipv6_enabled(&self) -> bool {
