@@ -778,6 +778,27 @@ impl TunListener {
         #[cfg(not(target_os = "linux"))]
         let policy_routed = false;
 
+        // Publish the complete fake-IP capture geometry before any route can
+        // carry packets into the device. Device/gateway addresses alone are
+        // not enough: a system-upstream endpoint elsewhere in the routed
+        // prefix is already loop-prone during startup, even before resolver
+        // activation publishes the pool for ordinary lookups.
+        let mut tun_owned = std::collections::BTreeSet::new();
+        tun_owned.insert(std::net::IpAddr::V4(used_addr));
+        if let Some(v6) = used_addr6 {
+            tun_owned.insert(std::net::IpAddr::V6(v6));
+        }
+        if let Some(gateway) = fake_ip_gateway {
+            tun_owned.insert(std::net::IpAddr::V4(gateway));
+        }
+        let routed_fake_ip_nets = if cfg.auto_route {
+            fake_ip_nets.clone()
+        } else {
+            Vec::new()
+        };
+        let _tun_system_dns_registration =
+            meow_common::register_system_dns_exclusions(routed_fake_ip_nets, tun_owned, Vec::new());
+
         // auto-route: install the scope's routes in the main table (see
         // module docs).
         let route_nets: Vec<ipnet::IpNet> = match (cfg.auto_route, cfg.route_scope) {
@@ -860,21 +881,6 @@ impl TunListener {
         } else {
             None
         };
-
-        // Publish the addresses this device owns before the DNS override or
-        // any hijack exposure. The registration lives in this task for the
-        // TUN generation; explicit System discovery uses it to avoid dialing
-        // the device or fake-IP gateway as if they were upstream resolvers.
-        let mut tun_owned = std::collections::BTreeSet::new();
-        tun_owned.insert(std::net::IpAddr::V4(used_addr));
-        if let Some(v6) = used_addr6 {
-            tun_owned.insert(std::net::IpAddr::V6(v6));
-        }
-        if let Some(gateway) = fake_ip_gateway {
-            tun_owned.insert(std::net::IpAddr::V4(gateway));
-        }
-        let _tun_system_dns_registration =
-            meow_common::register_system_dns_exclusions(Vec::new(), tun_owned, Vec::new());
 
         // When dns-hijack is on and we're in fake-IP mode, point the OS
         // resolver at the loopback DNS server.  The backup + set calls into
