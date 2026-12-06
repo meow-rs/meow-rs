@@ -94,10 +94,20 @@ fn choose_macos_source(
         };
     }
 
-    // Duplicate display names make every name-keyed backup unattributable.
-    // While any guard state exists, the only remaining safe service-specific
-    // source is the DHCP lease queried by the primary service UUID.
-    if state.guard_active && !display_name_unique {
+    // Duplicate display names are conservative only when this display name
+    // carries state that would have to be attributed by name. A different
+    // service's UUID-keyed coverage says nothing about this primary UUID:
+    // its Setup/State planes are still service-confirmed and must be read
+    // before DHCP. Once the colliding name itself is covered or has a
+    // name-keyed backup, either same-named service could own that state, so
+    // only the UUID-keyed DHCP lease remains safe.
+    let name_keyed_state = service_name.is_some_and(|name| {
+        state.guard_covered_services.contains(name)
+            || state
+                .guard_backups
+                .contains_key(&Some(name.to_string()))
+    });
+    if state.guard_active && !display_name_unique && name_keyed_state {
         return MacosSourceChoice::Dhcp;
     }
 
@@ -487,6 +497,9 @@ mod tests {
             Some("Wi-Fi".to_string()),
             vec!["192.0.2.12".parse().unwrap()],
         );
+        state
+            .guard_covered_services
+            .insert("Wi-Fi".to_string());
         let choice = choose_macos_source(
             &state,
             "PRIMARY-ID",
@@ -496,6 +509,36 @@ mod tests {
             None,
         );
         assert_eq!(choice, MacosSourceChoice::Dhcp);
+    }
+
+    /// A same-named replacement has a fresh stable UUID. Until that UUID is
+    /// covered, its Setup-plane manual DNS is attributable directly by the
+    /// primary service ID: coverage of some other service must not send this
+    /// service into the name-conservative DHCP branch.
+    #[test]
+    fn duplicate_display_names_keep_uncovered_uuid_manual_dns() {
+        let mut state = meow_common::system_dns_state_snapshot();
+        state.guard_active = true;
+        state
+            .guard_covered_services
+            .insert("OLD-SERVICE-UUID".to_string());
+        state.guard_backups.insert(
+            Some("OLD-SERVICE-UUID".to_string()),
+            vec!["192.0.2.12".parse().unwrap()],
+        );
+        let choice = choose_macos_source(
+            &state,
+            "REPLACEMENT-UUID",
+            Some("Wi-Fi"),
+            false,
+            Some(vec![server("192.0.2.13")]),
+            None,
+        );
+        assert_eq!(
+            choice,
+            MacosSourceChoice::Static(vec![server("192.0.2.13")]),
+            "an uncovered primary UUID's manual DNS must not be discarded merely because another guard exists"
+        );
     }
 
     /// Duplicate display names make only name-keyed state ambiguous. They do
