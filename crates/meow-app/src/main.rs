@@ -3919,6 +3919,7 @@ mod tests {
 
         #[tokio::test]
         async fn publishes_when_committed_config_is_unchanged() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             let tunnel = test_tunnel();
             let raw = raw_with_tun("tun:\n  enable: true\n  mtu: 1500\n");
             let startup = startup_tun(&raw);
@@ -3932,6 +3933,7 @@ mod tests {
 
         #[tokio::test]
         async fn tears_down_when_committed_disabled_tun() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             let tunnel = test_tunnel();
             // The PUT committed `enable: false` while startup was pending.
             let raw = raw_with_tun("tun:\n  enable: false\n");
@@ -3957,6 +3959,7 @@ mod tests {
 
         #[tokio::test]
         async fn tears_down_when_committed_tun_changed() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             let tunnel = test_tunnel();
             // The PUT committed a different `tun:` section and installed
             // its own generation — the stale startup handle must die
@@ -3994,6 +3997,7 @@ mod tests {
 
         #[tokio::test]
         async fn tears_down_when_tun_section_removed() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             let tunnel = test_tunnel();
             // Committed config dropped the `tun:` key entirely.
             let raw = raw_with_tun("mixed-port: 7890\n");
@@ -4006,6 +4010,7 @@ mod tests {
 
         #[tokio::test]
         async fn startup_failure_rolls_back_committed_enable() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             let tunnel = test_tunnel();
             let raw = raw_with_tun("tun:\n  enable: true\n  mtu: 1500\n");
             rollback_tun_enable(&tunnel, &raw).await;
@@ -4014,6 +4019,7 @@ mod tests {
 
         #[tokio::test]
         async fn rollback_is_noop_without_tun_section() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             let tunnel = test_tunnel();
             let raw = raw_with_tun("mixed-port: 7890\n");
             rollback_tun_enable(&tunnel, &raw).await;
@@ -4025,6 +4031,7 @@ mod tests {
         /// failure must not flip its `enable` off under a live device.
         #[tokio::test]
         async fn rollback_skipped_while_sibling_listener_is_live() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             let tunnel = test_tunnel();
             let raw = raw_with_tun("tun:\n  enable: true\n  mtu: 9000\n");
             let (successor, _keep) = pending_handle();
@@ -4056,6 +4063,7 @@ mod tests {
         /// as a startup failure instead.
         #[tokio::test]
         async fn dead_ready_handle_rolls_back_instead_of_storing() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             let tunnel = test_tunnel();
             let raw = raw_with_tun("tun:\n  enable: true\n  mtu: 1500\n");
             let startup = startup_tun(&raw);
@@ -4083,6 +4091,7 @@ mod tests {
         /// enable.
         #[tokio::test]
         async fn dead_ready_handle_preserves_live_sibling() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             let tunnel = test_tunnel();
             let raw = raw_with_tun("tun:\n  enable: true\n  mtu: 1500\n");
             let startup = startup_tun(&raw);
