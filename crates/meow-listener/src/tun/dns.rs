@@ -483,16 +483,12 @@ mod guard_identity_tests {
         );
         assert_eq!(persisted, vec!["AFTER-COMMIT-UUID".to_string()]);
         let snapshot = meow_common::system_dns_state_snapshot();
-        assert!(
-            !snapshot
-                .guard_covered_services
-                .contains("BEFORE-COMMIT-UUID")
-        );
-        assert!(
-            snapshot
-                .guard_covered_services
-                .contains("AFTER-COMMIT-UUID")
-        );
+        assert!(!snapshot
+            .guard_covered_services
+            .contains("BEFORE-COMMIT-UUID"));
+        assert!(snapshot
+            .guard_covered_services
+            .contains("AFTER-COMMIT-UUID"));
     }
 
     /// Pin the exact P0 interleaving without changing the host's real DNS:
@@ -872,9 +868,9 @@ mod macos {
     use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
     use core_foundation_sys::base::{Boolean, CFGetTypeID, CFRelease, CFTypeRef};
     use core_foundation_sys::dictionary::{
-        CFDictionaryCreateMutable, CFDictionaryCreateMutableCopy, CFDictionaryGetValue,
-        CFDictionaryRemoveValue, CFDictionarySetValue, kCFTypeDictionaryKeyCallBacks,
-        kCFTypeDictionaryValueCallBacks,
+        kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreateMutable,
+        CFDictionaryCreateMutableCopy, CFDictionaryGetValue, CFDictionaryRemoveValue,
+        CFDictionarySetValue,
     };
     use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
     use system_configuration_sys::network_configuration::{
@@ -1361,8 +1357,8 @@ mod macos {
     mod write_api_tests {
         use super::*;
         use std::collections::{HashMap, HashSet};
-        use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
 
         struct FakeService {
             has_protocol: bool,
@@ -1912,15 +1908,13 @@ mod networksetup {
         fn check_exit_accepts_only_exit_zero() {
             assert!(check_exit("-setdnsservers", Some(0), "", "").is_ok());
             assert!(check_exit("-getdnsservers", Some(0), "9.9.9.9\n", "").is_ok());
-            assert!(
-                check_exit(
-                    "-getdnsservers",
-                    Some(0),
-                    "There aren't any DNS Servers set on Ethernet.\n",
-                    ""
-                )
-                .is_ok()
-            );
+            assert!(check_exit(
+                "-getdnsservers",
+                Some(0),
+                "There aren't any DNS Servers set on Ethernet.\n",
+                ""
+            )
+            .is_ok());
         }
 
         #[test]
@@ -2003,6 +1997,7 @@ pub(crate) mod linux {
     use std::fs;
     use std::io::{self, Write};
     use std::net::IpAddr;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     use std::path::{Path, PathBuf};
@@ -2627,10 +2622,14 @@ pub(crate) mod linux {
         write_file_atomically_at(&target, path, bytes)
     }
 
-    fn write_backup_journal(path: &Path, payload: &[u8]) -> io::Result<()> {
+    fn write_backup_journal(path: &Path, payload: &[u8], target: &Path) -> io::Result<()> {
         write_file_atomically(
             path,
-            &meow_common::encode_system_dns_backup_journal(JournalState::Guarded, payload),
+            &meow_common::encode_system_dns_backup_journal_for_target(
+                JournalState::Guarded,
+                target.as_os_str().as_bytes(),
+                payload,
+            ),
         )
     }
 
@@ -2639,7 +2638,6 @@ pub(crate) mod linux {
     /// the vacate-then-fill sequence below a no-overwrite algebra instead of
     /// a time-of-check/time-of-use race.
     fn rename_noreplace_at(from: &Path, to: &Path) -> io::Result<()> {
-        use std::os::unix::ffi::OsStrExt;
         let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
             .map_err(|_| io::Error::other("resolv.conf temporary path contains NUL"))?;
         let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
@@ -3517,7 +3515,7 @@ pub(crate) mod linux {
             // its residuals must not survive into this new install and filter
             // a legitimate baseline address that happens to reuse them.
             meow_common::retire_residual_system_dns_guard_exclusions_for_target(&target);
-            write_backup_journal(&sidecar, &current)?;
+            write_backup_journal(&sidecar, &current, &target)?;
             (current.clone(), true)
         };
 
@@ -3605,7 +3603,19 @@ pub(crate) mod linux {
             backup.generation,
         )?;
         if restored {
-            let _ = fs::remove_file(&backup.sidecar);
+            // The sidecar pathname is shared across every resolv.conf target
+            // the symlink may have pointed at over time. Consume it only when
+            // its v2 identity names this exact canonical target; identity-less
+            // legacy frames and mismatched frames are recovery data for someone
+            // else (or undecidable), so preservation beats cleanup.
+            let bound_to_target = read_backup_journal(&backup.sidecar).is_ok_and(|journal| {
+                journal.is_some_and(|journal| {
+                    journal.target.as_deref() == Some(backup.target.as_os_str().as_bytes())
+                })
+            });
+            if bound_to_target {
+                let _ = fs::remove_file(&backup.sidecar);
+            }
         }
         Ok(restored)
     }
@@ -3854,11 +3864,12 @@ pub(crate) mod linux {
     #[cfg(test)]
     mod tests {
         use super::{
-            GENERATION_END, GENERATION_LINE, LinuxGuardInstallControl, MARKER, backup_and_set_at,
-            cancel_after_fill_and_fail_rollback_for_test, cancel_after_fill_for_test,
-            cancel_after_write_begins_for_test, cancel_next_write_to_for_test,
-            fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
-            replace_file_if_current_at, restore_owned, write_backup_journal,
+            backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
+            cancel_after_fill_for_test, cancel_after_write_begins_for_test,
+            cancel_next_write_to_for_test, fail_next_rename_with_ebusy_for_test,
+            fail_next_write_to_for_test, install_guard_at, replace_file_if_current_at,
+            restore_owned, write_backup_journal, LinuxGuardInstallControl, GENERATION_END,
+            GENERATION_LINE, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -3966,12 +3977,10 @@ pub(crate) mod linux {
             let _backup =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
                     .unwrap();
-            assert!(
-                fs::symlink_metadata(&active)
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
+            assert!(fs::symlink_metadata(&active)
+                .unwrap()
+                .file_type()
+                .is_symlink());
             assert!(fs::read(&target).unwrap().starts_with(MARKER.as_bytes()));
             let _ = fs::remove_dir_all(root);
         }
@@ -4001,11 +4010,9 @@ pub(crate) mod linux {
 
             let _backup =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar).unwrap();
-            assert!(
-                fs::read(&real_target)
-                    .unwrap()
-                    .starts_with(MARKER.as_bytes())
-            );
+            assert!(fs::read(&real_target)
+                .unwrap()
+                .starts_with(MARKER.as_bytes()));
             assert!(
                 !super::witness_path_for(&real_target).exists(),
                 "recovery must consume the witness beside the kernel-resolved target"
@@ -4651,6 +4658,43 @@ pub(crate) mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
+        /// After the resolver symlink moves from target X to target Y, the
+        /// shared sidecar belongs to Y's newer baseline. A delayed restore of
+        /// X may repair that target, but must not consume the only backup of
+        /// the newer target merely because the sidecar path is shared.
+        #[test]
+        fn restoring_an_old_target_preserves_the_new_targets_sidecar() {
+            let (root, active, sidecar) = fixture("sidecar-target-identity");
+            let target_x = root.join("resolv.conf.x");
+            let target_y = root.join("resolv.conf.y");
+            let user_x = b"nameserver 192.0.2.1\n";
+            let user_y = b"nameserver 203.0.113.10\n";
+            fs::write(&target_x, user_x).unwrap();
+            fs::write(&target_y, user_y).unwrap();
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+
+            let backup_x = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                1,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
+            fs::remove_file(&active).unwrap();
+            std::os::unix::fs::symlink(&target_y, &active).unwrap();
+            let _backup_y =
+                backup_and_set_at("198.18.0.3".parse().unwrap(), 2, active, sidecar.clone())
+                    .unwrap();
+
+            assert!(super::restore_unlocked(&backup_x).unwrap());
+            assert_eq!(fs::read(&target_x).unwrap(), user_x);
+            let journal = meow_common::read_system_dns_backup_journal(&sidecar)
+                .unwrap()
+                .expect("the newer target's sidecar must survive the old restore");
+            assert_eq!(journal.payload, user_y);
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// systemd-resolved commonly makes /etc/resolv.conf a symlink. The
         /// replacement must atomically replace the canonical target while
         /// leaving that symlink itself intact.
@@ -5267,7 +5311,7 @@ options edns0
             reset_generations();
             let (root, active, sidecar) = fixture("torn-fragment");
             let user = b"nameserver 192.0.2.1\n";
-            write_backup_journal(&sidecar, user).unwrap();
+            write_backup_journal(&sidecar, user, &super::canonical_target(&active)).unwrap();
             fs::write(&active, &MARKER.as_bytes()[..24]).unwrap();
             let control = LinuxGuardInstallControl::new();
             let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
