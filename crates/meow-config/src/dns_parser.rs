@@ -2659,8 +2659,9 @@ mod tests {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap()
         };
-        let bootstrap: Vec<Arc<DnsClient>> =
-            vec![Arc::new(DnsClient::tcp(closed).with_timeout(Duration::from_millis(500)))];
+        let bootstrap: Vec<Arc<DnsClient>> = vec![Arc::new(
+            DnsClient::tcp(closed).with_timeout(Duration::from_millis(500)),
+        )];
         let value = crate::raw::RawNspValue::One("tls://dns.example".to_string());
         let result = super::build_policy_resolvers_with_system(
             "test.example",
@@ -2672,11 +2673,10 @@ mod tests {
             &meow_dns::SystemDnsContext::production(),
         )
         .await;
-        let err = match result {
-            Ok(_) => panic!("every bootstrap root fails → the policy cannot build"),
-            Err(err) => err,
+        let Err(err) = result else {
+            panic!("every bootstrap root fails → the policy cannot build")
         };
-        let chain: Vec<String> = err.chain().map(|c| c.to_string()).collect();
+        let chain: Vec<String> = err.chain().map(ToString::to_string).collect();
         assert!(
             chain.iter().any(|c| c.contains("no valid nameservers")),
             "verdict missing: {chain:?}"

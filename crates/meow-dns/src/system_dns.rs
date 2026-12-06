@@ -745,6 +745,7 @@ pub(crate) mod linux {
     }
 
     impl LinuxBackend {
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         pub(crate) fn default_paths() -> Self {
             Self {
                 active: PathBuf::from("/etc/resolv.conf"),

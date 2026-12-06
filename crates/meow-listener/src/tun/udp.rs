@@ -1062,8 +1062,7 @@ mod tests {
         use std::collections::HashMap;
 
         let main = meow_dns::NameServerEntry::parse(&format!("udp://{main_addr}")).unwrap();
-        let fallback =
-            meow_dns::NameServerEntry::parse(&format!("udp://{fallback_addr}")).unwrap();
+        let fallback = meow_dns::NameServerEntry::parse(&format!("udp://{fallback_addr}")).unwrap();
         let mut policy = meow_dns::NameserverPolicy::new().with_exclusive(true);
         policy.insert_exact(
             "captive.apple.com".to_string(),
@@ -1289,9 +1288,13 @@ mod tests {
         let system_before = system_hits.load(Ordering::SeqCst);
         let main_before = main_hits.load(Ordering::SeqCst);
         let fallback_before = fallback_hits.load(Ordering::SeqCst);
-        let resolver =
-            captive_resolver(CaptiveCase::FilteredSystem, &system_dns, main_addr, fallback_addr)
-                .await;
+        let resolver = captive_resolver(
+            CaptiveCase::FilteredSystem,
+            &system_dns,
+            main_addr,
+            fallback_addr,
+        )
+        .await;
         let (payload, reply_src, reply_dst) = drive_hijack(resolver, 0x7104).await;
         let empty = Message::from_bytes(&payload).unwrap();
         assert_eq!(empty.metadata.id, 0x7104);
@@ -1322,9 +1325,13 @@ mod tests {
         drop(invalidation);
         let main_before = main_hits.load(Ordering::SeqCst);
         let fallback_before = fallback_hits.load(Ordering::SeqCst);
-        let resolver =
-            captive_resolver(CaptiveCase::FilteredSystem, &system_dns, main_addr, fallback_addr)
-                .await;
+        let resolver = captive_resolver(
+            CaptiveCase::FilteredSystem,
+            &system_dns,
+            main_addr,
+            fallback_addr,
+        )
+        .await;
         let (payload, _, _) = drive_hijack(resolver, 0x7105).await;
         let recovered = Message::from_bytes(&payload).unwrap();
         assert_eq!(recovered.metadata.id, 0x7105);
