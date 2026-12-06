@@ -3848,6 +3848,76 @@ pub(crate) mod linux {
     /// exhaustion means the lock holder is stuck or deadlocked, not busy.
     const RESTORE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
     const RESTORE_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+    /// The exit wait covers the retry decision budget plus one worst-case
+    /// bounded lock acquisition. It is rare by construction — only a restore
+    /// that already timed out registers — and still finite: if a thread is
+    /// stuck inside a filesystem syscall past this point, no user-space exit
+    /// path can kill it, so the process gives up at the bound.
+    const RESTORE_RETRY_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(33);
+
+    static RESTORE_RETRY_ACTIVE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+    static RESTORE_RETRY_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+    struct RestoreRetryCompletion;
+
+    impl RestoreRetryCompletion {
+        fn start() -> Self {
+            let mut active = RESTORE_RETRY_ACTIVE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *active = active.saturating_add(1);
+            Self
+        }
+    }
+
+    impl Drop for RestoreRetryCompletion {
+        fn drop(&mut self) {
+            {
+                let mut active = RESTORE_RETRY_ACTIVE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *active = active.saturating_sub(1);
+            }
+            RESTORE_RETRY_CHANGED.notify_all();
+        }
+    }
+
+    extern "C" fn wait_for_restore_retries_at_exit() {
+        let deadline = std::time::Instant::now() + RESTORE_RETRY_EXIT_WAIT;
+        loop {
+            let active = RESTORE_RETRY_ACTIVE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *active == 0 {
+                return;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let waited = RESTORE_RETRY_CHANGED.wait_timeout(active, remaining);
+            let (_active, timeout) = waited.unwrap_or_else(std::sync::PoisonError::into_inner);
+            if timeout.timed_out() {
+                return;
+            }
+        }
+    }
+
+    fn register_restore_retry_exit_wait() {
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            // Rust threads are detached by default, so dropping the last
+            // JoinHandle is not lifecycle ownership. `atexit` is the process
+            // boundary that makes the handoff explicit without parking the
+            // original Tokio drop path.
+            if unsafe { libc::atexit(wait_for_restore_retries_at_exit) } != 0 {
+                tracing::error!(
+                    "tun dns-guard: could not register the restore-retry exit wait"
+                );
+            }
+        });
+    }
 
     /// A restore that merely times out behind a live peer's transfer lock
     /// must not be terminal: the peer releases within seconds in the normal
@@ -3869,10 +3939,13 @@ pub(crate) mod linux {
         generation: u64,
         registration: meow_common::SystemDnsGuardRegistration,
     ) -> io::Result<()> {
+        register_restore_retry_exit_wait();
+        let completion = RestoreRetryCompletion::start();
         let retry_registration = registration.clone();
         std::thread::Builder::new()
             .name("resolv-conf-restore-retry".into())
             .spawn(move || {
+                let _completion = completion;
                 let registration = retry_registration;
                 let deadline = std::time::Instant::now() + RESTORE_RETRY_BUDGET;
                 loop {
@@ -4393,6 +4466,68 @@ pub(crate) mod linux {
                     && !snapshot.guard_reserved_ips.contains(&reserved),
                 "retry success must retire the guard registration instead of leaking exclusions"
             );
+        }
+
+        /// Process exit is part of the retry contract. The drop path cannot
+        /// wait on a Tokio worker, but the process may not simply kill the
+        /// detached recovery thread while a short-lived lock holder is about
+        /// to release. The child exits immediately after handing off restore;
+        /// correct lifecycle handling must still let the retry finish first.
+        #[test]
+        fn contended_restore_retry_completes_before_process_exit() {
+            if std::env::var_os("MEOW_DNS_GUARD_EXIT_CHILD").is_none() {
+                let _serial = GENERATION_TEST_LOCK.lock();
+                reset_generations();
+                let (root, active, _sidecar) = fixture("retry-process-exit-parent");
+                let user = b"nameserver 192.0.2.1\n";
+                fs::write(&active, user).unwrap();
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("tun::dns::linux::tests::contended_restore_retry_completes_before_process_exit")
+                    .arg("--exact")
+                    .arg("--test-threads=1")
+                    .env("MEOW_DNS_GUARD_EXIT_CHILD", "1")
+                    .env("MEOW_DNS_GUARD_EXIT_ROOT", &root)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "retry-exit child failed: {status:?}");
+                assert_eq!(
+                    fs::read(&active).unwrap(),
+                    user,
+                    "process exit must not kill the pending restore retry"
+                );
+                let _ = fs::remove_dir_all(root);
+                return;
+            }
+
+            let root = PathBuf::from(
+                std::env::var_os("MEOW_DNS_GUARD_EXIT_ROOT").expect("retry-exit child root"),
+            );
+            let active = root.join("resolv.conf");
+            let sidecar = root.join("resolv.conf.meow-backup");
+            let control = LinuxGuardInstallControl::new();
+            let dns_addr: std::net::IpAddr = "198.18.0.2".parse().unwrap();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, registration, generation) = install_guard_at(
+                dns_addr,
+                &control,
+                installation,
+                active,
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            std::thread::spawn(|| {
+                let _file = super::RESOLV_CONF_FILE_LOCK.lock();
+                std::thread::sleep(std::time::Duration::from_millis(1_600));
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(super::super::DnsGuard {
+                backup: Some(backup),
+                guard_generation: generation,
+                system_dns_registration: Some(registration),
+            });
+            // Return while the lock holder is still inside its short hold.
+            // The detached retry is the only remaining recovery owner.
         }
 
         /// A restore that times out behind a live peer's transfer lock must
