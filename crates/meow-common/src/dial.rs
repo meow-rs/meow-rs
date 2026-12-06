@@ -91,19 +91,34 @@ where
     F: Future<Output = Result<T>>,
 {
     let deadline = dial_deadline().unwrap_or_else(|| Instant::now() + DIAL_TIMEOUT);
+    match with_dial_deadline(deadline, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(MeowError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "dial via {via} exceeded the {}s deadline",
+                DIAL_TIMEOUT.as_secs()
+            ),
+        ))),
+    }
+}
+
+/// Run a dial under an absolute deadline that nested dialers can read.
+///
+/// An enclosing dial's earlier deadline takes precedence. A caller can capture
+/// [`dial_deadline`] before spawning a task and pass it here inside that task.
+/// Expiry returns Tokio's [`Elapsed`](tokio::time::error::Elapsed) separately
+/// from the dial's output so callers can retain their own timeout diagnostics.
+pub async fn with_dial_deadline<F>(
+    deadline: Instant,
+    fut: F,
+) -> std::result::Result<F::Output, tokio::time::error::Elapsed>
+where
+    F: Future,
+{
+    let deadline = dial_deadline().map_or(deadline, |current| current.min(deadline));
     DIAL_DEADLINE
-        .scope(deadline, async {
-            match tokio::time::timeout_at(deadline, fut).await {
-                Ok(result) => result,
-                Err(_) => Err(MeowError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "dial via {via} exceeded the {}s deadline",
-                        DIAL_TIMEOUT.as_secs()
-                    ),
-                ))),
-            }
-        })
+        .scope(deadline, tokio::time::timeout_at(deadline, fut))
         .await
 }
 
@@ -126,6 +141,41 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, MeowError::Proxy(_)), "got {err:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_deadline_survives_a_spawn() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(2);
+        let task = tokio::spawn(with_dial_deadline(deadline, async move {
+            let observed = with_dial_timeout("nested", async { Ok(dial_deadline()) })
+                .await
+                .unwrap();
+            assert_eq!(observed, Some(deadline));
+            pending::<()>().await;
+        }));
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        assert_eq!(dial_deadline(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nested_explicit_scopes_cannot_extend_the_deadline() {
+        let outer = Instant::now() + Duration::from_secs(8);
+        let earlier = outer - Duration::from_secs(1);
+        let later = outer + Duration::from_secs(1);
+        with_dial_deadline(outer, async {
+            for (requested, expected) in [(earlier, earlier), (later, outer)] {
+                let observed = with_dial_deadline(requested, async { dial_deadline() })
+                    .await
+                    .unwrap();
+                assert_eq!(observed, Some(expected));
+                assert_eq!(dial_deadline(), Some(outer));
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(dial_deadline(), None);
     }
 
     /// A server that accepts and then never speaks must not park the caller.
