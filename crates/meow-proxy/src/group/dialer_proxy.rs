@@ -764,7 +764,9 @@ mod tests {
         let adapter = DialerProxyAdapter::new(MockProxy::new("direct-node"), target);
         assert!(adapter.support_udp(), "a transparent inner advertises UDP");
 
-        let m = udp_meta("example.com", Some("203.0.113.9"), 53);
+        // A pure literal flow: no host survives to classify, so the literal
+        // is the wire target regardless of the front's resolution class.
+        let m = udp_meta("", Some("203.0.113.9"), 53);
         let conn = adapter
             .dial_udp(&m)
             .await
