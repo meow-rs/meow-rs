@@ -120,6 +120,17 @@ pub fn system_dns_journal_payload_is_usable(payload: &[u8]) -> bool {
 /// they must not fall back to legacy raw parsing. The exact magic stem is
 /// sufficient; when the stem itself is damaged, the remaining exact meow
 /// frame keys still distinguish a corrupt journal from a pre-v1 raw backup.
+///
+/// The keys are counted anywhere in the file rather than only behind an
+/// intact first line: corruption of the magic word must not demote a
+/// structurally recognizable frame to raw bytes, and a shifted key position
+/// is still proof of the frame. Misclassifying a frame as raw requires one
+/// contiguous damaged region spanning the stem plus three frame keys (or
+/// all four keys) — over a hundred bytes across three complete structured
+/// lines. Single-site damage smaller than that, the only corruption model
+/// a crash-atomic sidecar can realistically suffer, is always classified
+/// correctly. Files damaged beyond it are undecidable in principle; the
+/// classification only has to stay deterministic there, and it does.
 fn looks_like_versioned_journal_frame(bytes: &[u8]) -> bool {
     if bytes.starts_with(BACKUP_MAGIC_STEM.as_bytes()) {
         return true;
@@ -127,15 +138,8 @@ fn looks_like_versioned_journal_frame(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    let mut lines = text.lines();
-    let Some(first) = lines.next() else {
-        return false;
-    };
-    if !first.starts_with("# meow-rs resolv.conf ") {
-        return false;
-    }
-    let frame_keys = lines
-        .take(4)
+    let frame_keys = text
+        .lines()
         .filter(|line| {
             line.starts_with(STATE_LINE)
                 || line.starts_with(BYTES_LINE)
@@ -226,6 +230,37 @@ mod tests {
         let encoded = valid(SystemDnsJournalState::Guarded, b"nameserver 192.0.2.1\n");
         let text = String::from_utf8(encoded).unwrap();
         let damaged = text.replace("backup v1\n", "backuq v1\n");
+        assert!(
+            damaged.contains("nameserver 192.0.2.1"),
+            "the mutation must leave otherwise parseable resolver bytes in the payload"
+        );
+        assert_eq!(parse_system_dns_backup_sidecar(damaged.as_bytes()), None);
+    }
+
+    #[test]
+    fn damaged_magic_word_with_frame_keys_is_corrupt_not_legacy_raw() {
+        let encoded = valid(SystemDnsJournalState::Guarded, b"nameserver 192.0.2.1\n");
+        let text = String::from_utf8(encoded).unwrap();
+        // Damage one character inside the `meow-rs` word itself: the first
+        // line no longer carries any intact magic prefix, while every frame
+        // key survives at its exact position.
+        let damaged = text.replacen("meow-rs", "meow-xs", 1);
+        assert!(damaged.starts_with("# meow-xs resolv.conf backup v1\n"));
+        assert!(
+            damaged.contains("nameserver 192.0.2.1"),
+            "the mutation must leave otherwise parseable resolver bytes in the payload"
+        );
+        assert_eq!(parse_system_dns_backup_sidecar(damaged.as_bytes()), None);
+    }
+
+    #[test]
+    fn newline_damage_shifting_frame_keys_is_corrupt_not_legacy_raw() {
+        let encoded = valid(SystemDnsJournalState::Guarded, b"nameserver 192.0.2.1\n");
+        let text = String::from_utf8(encoded).unwrap();
+        // A single damaged newline inside the magic line shifts every frame
+        // key off its nominal line. Even shifted, surviving keys prove the
+        // frame is a corrupt journal rather than a pre-v1 raw backup.
+        let damaged = text.replacen("backup v1\n", "backup v1", 1);
         assert!(
             damaged.contains("nameserver 192.0.2.1"),
             "the mutation must leave otherwise parseable resolver bytes in the payload"
