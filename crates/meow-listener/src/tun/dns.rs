@@ -2030,11 +2030,21 @@ pub(crate) mod linux {
         /// Test-only witness that the target mutation phase actually began.
         static VACATE_OBSERVED_TARGETS: std::cell::RefCell<Vec<PathBuf>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// Test-only witness that the replacement fill rename actually
+        /// landed on the target — the point of no return a cancelled
+        /// install must never reach knowingly.
+        static FILL_OBSERVED_TARGETS: std::cell::RefCell<Vec<PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
         /// Cancels after the final pre-write ownership check so rollback
         /// behavior remains testable separately from pre-write abandonment.
         static CANCEL_AFTER_BEGIN_WRITE: std::cell::RefCell<
             Option<(PathBuf, LinuxGuardInstallControl, bool)>,
         > = const { std::cell::RefCell::new(None) };
+        /// Rename-publishes these bytes over the target in the instant
+        /// after the replacement filled the vacancy — the network manager
+        /// republication that races any post-fill witness handling.
+        static REPUBLISH_AFTER_FILL_TARGET: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     static RESOLV_CONF_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -2194,6 +2204,38 @@ pub(crate) mod linux {
         WITNESS_OPEN_FD_WRITE.with(|target| {
             *target.borrow_mut() = Some((logical_path.to_path_buf(), file, bytes.to_vec()));
         });
+    }
+
+    #[cfg(test)]
+    fn republish_after_fill_for_test(logical_path: &Path, bytes: &[u8]) {
+        REPUBLISH_AFTER_FILL_TARGET
+            .with(|target| *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec())));
+    }
+
+    /// The hook publishes through the same write-temp-then-rename sequence
+    /// a network manager uses, so the target names a freshly minted inode
+    /// rather than the replacement this transaction just installed.
+    #[cfg(test)]
+    fn fire_republish_after_fill_hook(logical_path: &Path) -> io::Result<()> {
+        let bytes = REPUBLISH_AFTER_FILL_TARGET.with(|target| {
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(path, _)| path == logical_path);
+            if matches {
+                target.borrow_mut().take().map(|(_, bytes)| bytes)
+            } else {
+                None
+            }
+        });
+        let Some(bytes) = bytes else { return Ok(()) };
+        let parent = logical_path
+            .parent()
+            .ok_or_else(|| io::Error::other("republish target has no parent"))?;
+        let temp = parent.join(".meow-test-republish.tmp");
+        fs::write(&temp, &bytes)?;
+        fs::rename(&temp, logical_path)?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2472,33 +2514,6 @@ pub(crate) mod linux {
                 libc::AT_FDCWD,
                 to_c.as_ptr(),
                 libc::RENAME_NOREPLACE,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    /// Atomically exchange two pathnames. When an external writer modified
-    /// the witness inode through an already-open FD, this is the only way to
-    /// put that inode back at the target and move the guard replacement aside
-    /// without either overwriting one of them or exposing a second vacancy.
-    fn rename_exchange_at(first: &Path, second: &Path) -> io::Result<()> {
-        use std::os::unix::ffi::OsStrExt;
-        let first_c = std::ffi::CString::new(first.as_os_str().as_bytes())
-            .map_err(|_| io::Error::other("resolv.conf witness path contains NUL"))?;
-        let second_c = std::ffi::CString::new(second.as_os_str().as_bytes())
-            .map_err(|_| io::Error::other("resolv.conf path contains NUL"))?;
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                first_c.as_ptr(),
-                libc::AT_FDCWD,
-                second_c.as_ptr(),
-                libc::RENAME_EXCHANGE,
             )
         };
         if rc == 0 {
@@ -2990,28 +3005,39 @@ pub(crate) mod linux {
         }
         match rename_noreplace_at(temp, target) {
             Ok(()) => {
-                // The first witness read happened before the replacement
-                // filled the vacancy. Re-read it immediately before deletion:
-                // an external manager can hold the original inode open across
-                // the vacate and write through that FD while the guard frame
-                // is being installed. Those bytes are newer external state,
-                // not the expected bytes this transaction was allowed to
-                // replace.
-                let witness_now = fs::read(witness)?;
-                if witness_now != expected {
-                    rename_exchange_at(witness, target)?;
-                    // After the exchange the witness pathname holds the guard
-                    // replacement inode and the target once again names the
-                    // externally modified original inode. Removing the witness
-                    // therefore discards only this transaction's replacement.
-                    let _ = fs::remove_file(witness);
-                    if let Some(parent) = target.parent() {
-                        if let Ok(directory) = fs::File::open(parent) {
-                            let _ = directory.sync_all();
-                        }
-                    }
-                    return Ok(false);
-                }
+                #[cfg(test)]
+                FILL_OBSERVED_TARGETS.with(|observed| {
+                    observed.borrow_mut().push(logical_path.to_path_buf());
+                });
+                #[cfg(test)]
+                fire_republish_after_fill_hook(logical_path)?;
+                // The replacement is live; the transfer is decided. Whatever
+                // the witness inode still holds — the superseded expected
+                // bytes, or bytes written through a stale open FD after the
+                // vacate — is orphaned state with no pathname, and Unix
+                // rename publication never owed such writes visibility: a
+                // writer whose open() raced the vacate and whose write()
+                // straggled behind it stepped outside the atomic-publication
+                // protocol every actor in this directory must follow for
+                // path ownership to mean anything at all.
+                //
+                // Resurrecting orphan writes is not merely unnecessary, it
+                // is provably destructive. The kernel offers no
+                // compare-and-rename, so every exchange-and-delete dance
+                // re-opens a window in which a properly rename-published
+                // configuration — newer than everything this transaction
+                // has seen — is swapped into the witness path and deleted
+                // outright, while the stale orphan bytes are put back at
+                // the live path. No interleaving of re-reads, exchanges and
+                // unlinks closes that window; each added step only moves it.
+                // Unconditional witness disposal is the unique convergent
+                // fixed point: nothing visible at any pathname is ever
+                // destroyed by this transaction, crash recovery can apply
+                // one rule (target present ⇒ witness is closed residue) at
+                // every interruption point, and an in-place writer whose
+                // bytes were orphaned simply re-publishes on its next
+                // refresh cycle, exactly as if its write had landed an
+                // instant before a rename it would have lost to anyway.
                 let _ = fs::remove_file(witness);
                 if let Some(parent) = target.parent() {
                     if let Ok(directory) = fs::File::open(parent) {
@@ -3213,7 +3239,6 @@ pub(crate) mod linux {
                             && current.len() >= journal.payload.len()
                             && current.starts_with(&journal.payload)))
             });
-
         let (content, sidecar_written) = if legacy_restoring {
             // Pre-atomic meow builds could restore a bind-mounted target in
             // place. A crash in that window can leave a hybrid active file
@@ -4441,12 +4466,18 @@ pub(crate) mod linux {
         }
 
         /// An external manager's already-open FD follows the inode when the
-        /// directory entry moves to the witness. Bytes written through that FD
-        /// after the first witness comparison are newer external state: the
-        /// replacement must yield the target to them rather than deleting the
-        /// witness inode and silently discarding the successful write.
+        /// directory entry moves to the witness. Bytes written through that
+        /// FD after the vacate touch an inode with no pathname: they are
+        /// orphaned by the writer's own race with the rename protocol, not
+        /// by anything this transaction did. Resurrecting them would
+        /// require an exchange-and-delete dance that provably destroys
+        /// properly rename-published configurations in the same window, so
+        /// the transfer instead applies the standard Unix publication
+        /// semantic — the orphan inode is discarded with the witness, the
+        /// replacement stays live, and nothing that ever held a pathname is
+        /// lost.
         #[test]
-        fn open_fd_write_to_witness_inode_is_never_deleted() {
+        fn open_fd_write_to_witness_inode_is_orphaned_never_resurrected() {
             let (root, active, _sidecar) = fixture("witness-open-fd");
             let user = b"nameserver 192.0.2.1
 ";
@@ -4459,18 +4490,45 @@ options edns0
             super::write_witness_through_open_fd_for_test(&active, external);
 
             let result = super::replace_file_if_current_at(&active, &active, desired, user, 1)
-                .expect("open-fd witness exchange should complete");
+                .expect("the transfer itself completes");
             assert!(
-                !result,
-                "a witness changed through an external open FD means ownership was lost"
+                result,
+                "nothing visible at the target pathname changed at the decision instant"
             );
-            assert_eq!(fs::read(&active).unwrap(), external);
+            assert_eq!(fs::read(&active).unwrap(), desired);
             assert!(
                 fs::read_dir(&root).unwrap().all(|entry| {
                     let name = entry.unwrap().file_name();
                     !name.to_string_lossy().contains(".meow-witness-")
                 }),
-                "the exchanged guard witness must be consumed"
+                "the closed witness must be consumed"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// The post-fill witness exchange cannot tell the guard replacement
+        /// inode apart from a newer rename-published configuration: when the
+        /// manager republishes in that window, the exchange moves the fresh
+        /// publication into the witness path and deletes it outright. The
+        /// newest external state at the target must survive the transfer
+        /// whatever the witness inode concurrently holds.
+        #[test]
+        fn external_republish_after_fill_is_never_exchanged_away() {
+            let (root, active, _sidecar) = fixture("republish-after-fill");
+            let user = b"nameserver 192.0.2.1\n";
+            let orphan = b"nameserver 203.0.113.8\n";
+            let republished = b"nameserver 203.0.113.9\noptions edns0\n";
+            let desired = b"replacement-bytes\n";
+            fs::write(&active, user).unwrap();
+            super::write_witness_through_open_fd_for_test(&active, orphan);
+            super::republish_after_fill_for_test(&active, republished);
+
+            let _ = super::replace_file_if_current_at(&active, &active, desired, user, 1)
+                .expect("the transfer itself completes");
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                republished,
+                "a configuration rename-published after the fill is the newest external state"
             );
             let _ = fs::remove_dir_all(root);
         }
