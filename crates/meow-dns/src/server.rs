@@ -1445,6 +1445,23 @@ impl BoundDnsServer {
                 }
             };
 
+            // Positive System-sender identity closes the residual
+            // pre-registration window for sockets supplied already bound.
+            // Only the exact client-address/transaction-ID tuple is
+            // dropped; unrelated queued traffic still gets normal service.
+            if len >= 2
+                && buf[2] & 0x80 == 0
+                && crate::system_dns::is_system_udp_sender(
+                    src,
+                    u16::from_be_bytes([buf[0], buf[1]]),
+                )
+            {
+                debug!(
+                    "dns-server: dropped positively identified system-originated udp query from {src}"
+                );
+                continue;
+            }
+
             // Fast path: answer entirely from local state (hosts, fake-IP,
             // fresh cache) without spending an in-flight permit. The read
             // guard is scoped to the probe so no lock is held across .await.
@@ -4837,6 +4854,70 @@ mod tests {
         .unwrap();
         assert_eq!(&buf[0..2], &[0xbe, 0xef]);
         assert_eq!(&buf[len - 4..len], &[10, 9, 9, 9]);
+        serve.abort();
+    }
+
+    /// A packet queued before an externally supplied listener socket could
+    /// be registered is still unsafe when it is positively identified as
+    /// meow's own in-flight System query. The exact `(source socket, DNS id)`
+    /// tuple must be dropped; ordinary pre-registration traffic using a
+    /// different tuple remains answerable.
+    #[tokio::test]
+    async fn pre_service_system_query_is_dropped_by_sender_identity() {
+        let mut hosts = meow_trie::DomainTrie::new();
+        hosts.insert(
+            "local.test",
+            crate::resolver::HostEntry::Addresses(vec![std::net::IpAddr::V4(Ipv4Addr::new(
+                10, 9, 9, 9,
+            ))]),
+        );
+        let resolver = Arc::new(crate::resolver::Resolver::new(
+            Vec::new(),
+            Vec::new(),
+            DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        ));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender =
+            crate::system_dns::register_system_udp_sender(client.local_addr().unwrap(), 0xfeed);
+        client
+            .send_to(&query_named(0xfeed, "local.test", 1), addr)
+            .await
+            .unwrap();
+        let mut peek_buf = [0u8; 512];
+        socket.peek(&mut peek_buf).await.unwrap();
+
+        let bound = BoundDnsServer::from_socket(socket, resolver);
+        let serve = tokio::spawn(bound.run());
+        let mut buf = [0u8; 512];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                client.recv_from(&mut buf),
+            )
+            .await
+            .is_err(),
+            "a queued System-originated query must be dropped, never answered"
+        );
+
+        client
+            .send_to(&query_named(0xbeef, "local.test", 1), addr)
+            .await
+            .unwrap();
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("ordinary pre/post-registration traffic must still answer")
+        .unwrap();
+        assert_eq!(&buf[0..2], &[0xbe, 0xef]);
+        assert_eq!(&buf[len - 4..len], &[10, 9, 9, 9]);
+        drop(sender);
         serve.abort();
     }
 

@@ -287,6 +287,59 @@ pub fn system_dns_test_client(context: &SystemDnsContext) -> crate::DnsClient {
     crate::DnsClient::system(context.source())
 }
 
+type SystemUdpSenderKey = (SocketAddr, u16);
+
+static SYSTEM_UDP_SENDERS: OnceLock<dashmap::DashMap<SystemUdpSenderKey, usize>> = OnceLock::new();
+static SYSTEM_UDP_SENDER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn system_udp_senders() -> &'static dashmap::DashMap<SystemUdpSenderKey, usize> {
+    SYSTEM_UDP_SENDERS.get_or_init(dashmap::DashMap::new)
+}
+
+/// Positive identity of one in-flight System UDP query. Endpoint exclusions
+/// prevent new self-reference sends; this registration closes the residual
+/// race for a packet already queued before an externally supplied listener
+/// socket could be registered. The listener drops only packets matching both
+/// the client socket and DNS transaction ID, so unrelated pre-registration
+/// traffic remains valid.
+#[derive(Debug)]
+pub(crate) struct SystemUdpSenderRegistration {
+    key: SystemUdpSenderKey,
+}
+
+impl Drop for SystemUdpSenderRegistration {
+    fn drop(&mut self) {
+        if let Some(mut count) = system_udp_senders().get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                drop(count);
+                system_udp_senders().remove(&self.key);
+            }
+        }
+        SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn register_system_udp_sender(
+    local_addr: SocketAddr,
+    query_id: u16,
+) -> SystemUdpSenderRegistration {
+    let key = (meow_common::canonical_socket_addr(local_addr), query_id);
+    system_udp_senders()
+        .entry(key)
+        .and_modify(|count| *count += 1)
+        .or_insert(1);
+    SYSTEM_UDP_SENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SystemUdpSenderRegistration { key }
+}
+
+pub(crate) fn is_system_udp_sender(source: SocketAddr, query_id: u16) -> bool {
+    SYSTEM_UDP_SENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
+        && system_udp_senders()
+            .contains_key(&(meow_common::canonical_socket_addr(source), query_id))
+}
+
 #[derive(Clone)]
 pub(crate) struct SystemDnsSnapshot {
     pub(crate) endpoints: Arc<Vec<SocketAddr>>,

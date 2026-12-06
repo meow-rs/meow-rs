@@ -8,7 +8,7 @@
 use crate::cache::QueryFamilies;
 #[cfg(feature = "quic-dns")]
 use crate::quic::{QuicMode, QuicUpstream};
-use crate::system_dns::{SystemDns, SystemDnsError};
+use crate::system_dns::{register_system_udp_sender, SystemDns, SystemDnsError};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
@@ -2903,6 +2903,15 @@ async fn udp_exchange_impl(
         factory().bind_udp_for_peer(addr.ip()).await?
     };
     sock.connect(addr).await?;
+    // Register after connect selected the real local address but before the
+    // first datagram can be emitted. The guard lives for the whole exchange;
+    // it is dropped before the socket itself, so the tuple cannot be reused
+    // while it still identifies this System query.
+    let _system_sender = if system_snapshot.is_some() {
+        Some(register_system_udp_sender(sock.local_addr()?, expected.id))
+    } else {
+        None
+    };
     if let Some((source, snapshot)) = &system_snapshot {
         system_guarded_send(&sock, wire, source, snapshot).await?;
     } else {
