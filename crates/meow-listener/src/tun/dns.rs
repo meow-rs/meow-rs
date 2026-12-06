@@ -2339,6 +2339,14 @@ mod linux {
         if !control.pending() {
             return Ok(None);
         }
+        let active_generation = ACTIVE_GUARD_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        if active_generation > control.generation() {
+            debug!(
+                "tun dns-guard: pending generation {} is older than active owner {active_generation}; install skipped",
+                control.generation()
+            );
+            return Ok(None);
+        }
         let backup = backup_and_set_at(dns_addr, path, sidecar)?;
         if control.complete() {
             ACTIVE_GUARD_GENERATION
@@ -2585,6 +2593,54 @@ mod linux {
             drop(registration_b);
             ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
             let _ = fs::remove_dir_all(root);
+        }
+
+        /// A startup generation can remain `Pending` while its blocking file
+        /// worker is still queued behind the global resolv.conf lock. Once a
+        /// replacement generation has become the active owner, that late worker
+        /// must re-check ownership inside the lock instead of writing over the
+        /// replacement and stealing restore ownership.
+        #[test]
+        fn pending_older_generation_cannot_overwrite_new_active_owner() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            let (root, active, sidecar) = fixture("late-pending-generation");
+            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+
+            let control_old = LinuxGuardInstallControl::new();
+            let control_new = LinuxGuardInstallControl::new();
+            let install_new = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup_new, registration_new, generation_new) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_new,
+                install_new,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            let new_contents = fs::read(&active).unwrap();
+
+            let install_old = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let old_result = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_old,
+                install_old,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
+            let active_after_old = fs::read(&active).unwrap();
+            restore_owned(&backup_new, generation_new).unwrap();
+            drop(registration_new);
+            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            let _ = fs::remove_dir_all(root);
+
+            assert!(
+                old_result.is_none(),
+                "a pending older generation must yield to the active replacement inside the file lock"
+            );
+            assert_eq!(active_after_old, new_contents);
         }
     }
 }
