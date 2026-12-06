@@ -2516,17 +2516,19 @@ mod tests {
 
     #[tokio::test]
     async fn candidate_fakeip_range_is_not_published_to_the_process_wide_filter() {
+        // Use a range no other test installs. The process-wide registry is
+        // shared by the whole parallel test binary, so asserting absence of
+        // the default 198.18/16 prefix would race unrelated producer tests
+        // rather than measuring this candidate's publication behavior.
         let cfg = parse_test_dns(
-            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  nameserver: [1.1.1.1]\n",
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.19.240.1/24\n  nameserver: [1.1.1.1]\n",
         )
         .await
         .unwrap();
+        let candidate_net: ipnet::IpNet = "198.19.240.0/24".parse().unwrap();
         let snapshot = meow_common::system_dns_state_snapshot();
         assert!(
-            !snapshot
-                .fake_ip_nets
-                .iter()
-                .any(|net| net.network() == "198.18.0.0".parse::<std::net::Ipv4Addr>().unwrap()),
+            !snapshot.fake_ip_nets.contains(&candidate_net),
             "candidate prefixes must stay private to that resolver generation: {:?}",
             snapshot.fake_ip_nets
         );
