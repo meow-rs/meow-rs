@@ -673,30 +673,17 @@ impl Drop for SystemUdpSenderRegistration {
 
 fn destination_conflicts_with_live_listener(destination: SocketAddr) -> bool {
     let snapshot = system_dns_state_snapshot();
-    // Fast path: exact listener addresses are always decisive, and loopback
-    // is covered by `listener_conflicts` even with an empty interface set.
-    if snapshot
+    // Only decisive listener conflicts spend the protected reserve: exact
+    // listener addresses, plus loopback shapes that a wildcard listener
+    // provably covers. A non-loopback address merely covered by wildcard is
+    // ambiguous without interface enumeration. Its tombstone is still
+    // retained, but under the ordinary budget so a remote-loser flood cannot
+    // starve high-confidence local exchanges; enumerating interfaces here
+    // would synchronously block a Tokio worker in Drop.
+    snapshot
         .listeners
         .iter()
         .any(|listener| listener_conflicts(destination, *listener, &BTreeSet::new()))
-    {
-        return true;
-    }
-    // A non-loopback address covered by a wildcard listener is never
-    // decisively remote on this drop path: interface ownership can change
-    // after any enumeration while the already-sent packet is still draining.
-    // Classify that whole shape as listener-protected instead of running
-    // blocking getifaddrs enumeration on a Tokio worker. This intentionally
-    // spends protected budget for packets that happen to stay remote; the
-    // reserve exists for exactly this otherwise unprovable ownership case.
-    if destination.ip().is_loopback() {
-        return false;
-    }
-    snapshot.listeners.iter().any(|listener| {
-        listener.addr.ip().to_canonical().is_unspecified()
-            && listener.addr.port() == destination.port()
-            && wildcard_covers_candidate_family(*listener, destination.ip().to_canonical())
-    })
 }
 
 pub(crate) fn register_system_udp_sender(
@@ -1940,8 +1927,9 @@ stderr:
 
     /// Remote losers share a bounded ordinary budget instead of consuming
     /// the identities reserved for datagrams that can really be queued in a
-    /// live meow listener. Filling every total slot with remote losers must
-    /// still leave room for the loopback listener's already-sent exchange.
+    /// live meow listener. This remains true when a wildcard listener makes
+    /// those remote destinations ambiguous: ambiguity may retain a tombstone,
+    /// but must not spend the high-confidence protected reserve.
     #[test]
     fn remote_loser_flood_cannot_consume_listener_identity_reserve() {
         if std::env::var_os("MEOW_DNS_SENDER_RESERVE_CHILD").is_none() {
@@ -1973,6 +1961,14 @@ stderr:
             Default::default(),
             vec![meow_common::SystemDnsListener::new(listener_addr, false)],
         );
+        let _wildcard_owner = meow_common::register_system_dns_exclusions(
+            Vec::new(),
+            Default::default(),
+            vec![meow_common::SystemDnsListener::new(
+                "0.0.0.0:53".parse().unwrap(),
+                false,
+            )],
+        );
         let remote_local: SocketAddr = "127.0.0.1:24001".parse().unwrap();
         let remote_destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
         for index in 0..MAX_DEFERRED_SYSTEM_UDP_SENDERS {
@@ -1992,17 +1988,16 @@ stderr:
         );
     }
 
-    /// A packet queued toward any non-loopback address a wildcard listener
-    /// could cover must classify as listener-protected. Interface ownership
-    /// can change after every enumeration, so even a currently remote address
-    /// is not decisively remote for the drain window; unmatched ports remain
-    /// ordinary.
+    /// Wildcard ambiguity retains a tombstone but does not spend the
+    /// protected reserve. Loopback remains decisively protected; remote-only
+    /// non-loopback shapes and unmatched ports stay ordinary without doing
+    /// blocking interface enumeration in Drop.
     #[test]
-    fn wildcard_listener_protects_non_loopback_local_destinations() {
+    fn wildcard_listener_ambiguity_does_not_spend_protected_reserve() {
         if std::env::var_os("MEOW_DNS_WILDCARD_CLASSIFY_CHILD").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .arg(
-                    "system_dns::tests::wildcard_listener_protects_non_loopback_local_destinations",
+                    "system_dns::tests::wildcard_listener_ambiguity_does_not_spend_protected_reserve",
                 )
                 .arg("--exact")
                 .arg("--test-threads=1")
@@ -2025,14 +2020,13 @@ stderr:
             Default::default(),
             vec![listener],
         );
-        let local_destination: SocketAddr = "192.0.2.7:53".parse().unwrap();
         assert!(
-            super::destination_conflicts_with_live_listener(local_destination),
-            "a wildcard listener covers its local NIC addresses, not just loopback"
+            super::destination_conflicts_with_live_listener("127.0.0.1:53".parse().unwrap()),
+            "loopback is a decisive wildcard listener conflict"
         );
         assert!(
-            super::destination_conflicts_with_live_listener("192.0.2.8:53".parse().unwrap()),
-            "an address remote only in a stale snapshot can become local before drain"
+            !super::destination_conflicts_with_live_listener("192.0.2.8:53".parse().unwrap()),
+            "non-loopback wildcard ambiguity must not consume the protected reserve"
         );
         assert!(
             !super::destination_conflicts_with_live_listener("192.0.2.8:54".parse().unwrap()),
