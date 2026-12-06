@@ -728,7 +728,13 @@ mod tests {
         address
     }
 
-    #[tokio::test]
+    // Paused time makes the retention-before-expiry ordering deterministic:
+    // the runtime only auto-advances the clock from a park cycle whose
+    // zero-time I/O poll woke nothing, so the REFUSED datagram is always
+    // processed — and retained — in a select poll before the clock can reach
+    // the expiry. Real time cannot jump the deadline ahead of a stalled
+    // executor the way a loaded CI machine could with a wall-clock timeout.
+    #[tokio::test(start_paused = true)]
     async fn blackholed_system_server_does_not_hide_retained_error_reply() {
         let _lock = HOST_TEST.lock().await;
         let _restore = RestoreHostServers;
