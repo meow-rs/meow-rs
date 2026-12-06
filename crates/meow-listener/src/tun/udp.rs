@@ -1452,6 +1452,8 @@ mod tests {
         let system_before = system_hits.load(Ordering::SeqCst);
         let main_before = main_hits.load(Ordering::SeqCst);
         let fallback_before = fallback_hits.load(Ordering::SeqCst);
+        let proxy_dials_before = proxy_dials.load(Ordering::SeqCst);
+        let proxy_packets_before = proxy_packets.load(Ordering::SeqCst);
         let resolver = captive_resolver(
             CaptiveCase::FilteredSystem,
             &system_dns,
@@ -1481,6 +1483,16 @@ mod tests {
             fallback_before,
             "exclusive System failure must not fall through to fallback"
         );
+        assert_eq!(
+            proxy_dials.load(Ordering::SeqCst),
+            proxy_dials_before,
+            "exclusive System failure must not enter the proxied tiers"
+        );
+        assert_eq!(
+            proxy_packets.load(Ordering::SeqCst),
+            proxy_packets_before,
+            "exclusive System failure must not write a proxied packet"
+        );
 
         control.set_servers(vec![(system_addr.ip(), system_addr.port())]);
         let invalidation = meow_common::register_system_dns_exclusions(
@@ -1491,6 +1503,8 @@ mod tests {
         drop(invalidation);
         let main_before = main_hits.load(Ordering::SeqCst);
         let fallback_before = fallback_hits.load(Ordering::SeqCst);
+        let proxy_dials_before = proxy_dials.load(Ordering::SeqCst);
+        let proxy_packets_before = proxy_packets.load(Ordering::SeqCst);
         let resolver = captive_resolver(
             CaptiveCase::FilteredSystem,
             &system_dns,
@@ -1514,6 +1528,8 @@ mod tests {
         assert_eq!(system_hits.load(Ordering::SeqCst), system_before + 1);
         assert_eq!(main_hits.load(Ordering::SeqCst), main_before);
         assert_eq!(fallback_hits.load(Ordering::SeqCst), fallback_before);
+        assert_eq!(proxy_dials.load(Ordering::SeqCst), proxy_dials_before);
+        assert_eq!(proxy_packets.load(Ordering::SeqCst), proxy_packets_before);
         system_task.abort();
         main_task.abort();
         fallback_task.abort();
