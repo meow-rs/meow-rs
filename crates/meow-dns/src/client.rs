@@ -64,11 +64,16 @@ pub(crate) async fn query_deadline_scope<F: Future>(timeout: Duration, fut: F) -
 /// Run `fut` under an already-computed query deadline. QUIC driver tasks use
 /// this to restore the deadline carried by the query that started a new
 /// connection generation; the long-lived task itself must not inherit it.
-pub(crate) async fn query_deadline_at_scope<F: Future>(
+///
+/// This stays a plain future adapter rather than an `async fn`: the extra
+/// state-machine layer is pure overhead at every call site, and debug builds
+/// materialize that nesting as native stack while the config parser polls
+/// its startup future chain.
+pub(crate) fn query_deadline_at_scope<F: Future>(
     deadline: tokio::time::Instant,
     fut: F,
-) -> F::Output {
-    QUERY_DEADLINE.scope(deadline, fut).await
+) -> impl Future<Output = F::Output> {
+    QUERY_DEADLINE.scope(deadline, fut)
 }
 
 /// Maximum number of *idle* pooled `tcp://` streams per [`DnsClient`].
@@ -4374,27 +4379,31 @@ mod tests {
         let server_requests = Arc::clone(&requests);
         tokio::spawn(async move {
             // A and AAAA ride separate connections (no pooling here), so the
-            // server accepts twice. The point under test is that the *client*
-            // covers both queries — issued concurrently, each on its own
-            // socket — with one overall timeout, not that they share a
-            // socket.
+            // server accepts twice. Handle them independently: dial order is
+            // unspecified, and serially sleeping on a first AAAA connection
+            // would prevent the concurrent A dial from ever being accepted.
+            // The point under test is that the *client* covers both queries
+            // with one overall timeout, not that they share a socket.
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let request = read_lp(&mut stream).await.unwrap();
-                let request = Message::from_bytes(&request).unwrap();
-                server_requests.fetch_add(1, Ordering::SeqCst);
-                if request.queries[0].query_type == RecordType::A {
-                    // Empty NOERROR (no address records) after 250 ms, so the
-                    // prefer-IPv4 path falls back to AAAA.
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let response = response_for(&request, request.metadata.id);
-                    write_lp(&mut stream, &response.to_bytes().unwrap())
-                        .await
-                        .unwrap();
-                } else {
-                    // AAAA never answers within the client budget.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                let server_requests = Arc::clone(&server_requests);
+                tokio::spawn(async move {
+                    let request = read_lp(&mut stream).await.unwrap();
+                    let request = Message::from_bytes(&request).unwrap();
+                    server_requests.fetch_add(1, Ordering::SeqCst);
+                    if request.queries[0].query_type == RecordType::A {
+                        // Empty NOERROR (no address records) after 250 ms, so the
+                        // prefer-IPv4 path falls back to AAAA.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let response = response_for(&request, request.metadata.id);
+                        write_lp(&mut stream, &response.to_bytes().unwrap())
+                            .await
+                            .unwrap();
+                    } else {
+                        // AAAA never answers within the client budget.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                });
             }
         });
 
