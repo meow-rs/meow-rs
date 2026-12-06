@@ -2076,11 +2076,29 @@ pub(crate) mod linux {
             const { std::cell::RefCell::new(None) };
     }
 
+    #[cfg(test)]
+    static STALL_FILL_TARGET: std::sync::Mutex<Option<(PathBuf, FillStallGate)>> =
+        std::sync::Mutex::new(None);
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct FillStallState {
+        entered: bool,
+        release: bool,
+    }
+
+    #[cfg(test)]
+    type FillStallGate = std::sync::Arc<(std::sync::Mutex<FillStallState>, std::sync::Condvar)>;
+
+    #[cfg(test)]
+    fn new_fill_stall_gate() -> FillStallGate {
+        std::sync::Arc::new((
+            std::sync::Mutex::new(FillStallState::default()),
+            std::sync::Condvar::new(),
+        ))
+    }
+
     static RESOLV_CONF_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    /// Serializes cancellation with the final check-plus-fill decision. The
-    /// critical section intentionally contains only that check and one rename;
-    /// preparation, witness recovery, hooks, and post-fill syncing stay outside.
-    static INSTALL_FILL_PUBLICATION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     static NEXT_GUARD_GENERATION: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(1);
     static ACTIVE_GUARD_GENERATION: std::sync::atomic::AtomicU64 =
@@ -2124,6 +2142,15 @@ pub(crate) mod linux {
         /// after this point is still honored by post-write rollback; a cancel
         /// observed by `begin_write` prevents the first target mutation.
         Writing,
+        /// The publication edge has been decided, but the fill syscall has
+        /// not necessarily retired. Cancellation may record itself here, yet
+        /// cannot rescind the edge; rollback owns the response after the
+        /// syscall returns.
+        Filling,
+        /// Cancellation linearized after the publication edge but before
+        /// registry completion. The fill may still publish; completion must
+        /// fail so the installer rolls that publication back.
+        FillingCancelled,
         Cancelled,
         Completed,
     }
@@ -2152,16 +2179,22 @@ pub(crate) mod linux {
         }
 
         fn cancel(&self) {
-            // Take the publication edge before recording cancellation. Either
-            // cancellation wins and a later fill check observes it, or the fill
-            // rename has already retired and this cancellation linearizes after
-            // publication, where rollback owns the response. Because cancel()
-            // itself waits for that edge, callers cannot commit shutdown behind
-            // an unpublished check/rename interposition.
-            let _publication = INSTALL_FILL_PUBLICATION.lock();
+            // Cancellation never waits for filesystem I/O. Its linearization
+            // edge is this short state mutation: before `begin_fill` it
+            // prevents publication; after `begin_fill` publication already
+            // won the edge, so cancellation only prevents completion and
+            // leaves rollback to the installer when the fill syscall retires.
             let mut state = self.state.lock();
-            if matches!(*state, InstallState::Pending | InstallState::Writing) {
-                *state = InstallState::Cancelled;
+            match *state {
+                InstallState::Pending | InstallState::Writing => {
+                    *state = InstallState::Cancelled;
+                }
+                InstallState::Filling => {
+                    *state = InstallState::FillingCancelled;
+                }
+                InstallState::FillingCancelled
+                | InstallState::Cancelled
+                | InstallState::Completed => {}
             }
         }
 
@@ -2170,7 +2203,10 @@ pub(crate) mod linux {
         }
 
         fn cancelled(&self) -> bool {
-            *self.state.lock() == InstallState::Cancelled
+            matches!(
+                *self.state.lock(),
+                InstallState::Cancelled | InstallState::FillingCancelled
+            )
         }
 
         /// Final ownership check before the first target mutation. All sidecar
@@ -2187,9 +2223,22 @@ pub(crate) mod linux {
             }
         }
 
-        fn complete(&self) -> bool {
+        /// Decide the publication edge without performing its filesystem
+        /// syscall. Once this succeeds, a later cancellation cannot rescind
+        /// the fill; it can only defeat completion and invoke rollback.
+        fn begin_fill(&self) -> bool {
             let mut state = self.state.lock();
             if *state == InstallState::Writing {
+                *state = InstallState::Filling;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn complete(&self) -> bool {
+            let mut state = self.state.lock();
+            if *state == InstallState::Filling {
                 *state = InstallState::Completed;
                 true
             } else {
@@ -2310,6 +2359,39 @@ pub(crate) mod linux {
     ) {
         CANCEL_AFTER_FILL
             .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control, true)));
+    }
+
+    #[cfg(test)]
+    fn stall_next_fill_for_test(path: &Path, gate: FillStallGate) {
+        *STALL_FILL_TARGET
+            .lock()
+            .expect("fill stall target poisoned") = Some((path.to_path_buf(), gate));
+    }
+
+    #[cfg(test)]
+    fn maybe_stall_fill_for_test(logical_path: &Path) {
+        let Some((_, gate)) = ({
+            let mut target = STALL_FILL_TARGET
+                .lock()
+                .expect("fill stall target poisoned");
+            if target
+                .as_ref()
+                .is_some_and(|(path, _)| path == logical_path)
+            {
+                target.take()
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        let (lock, condvar) = &*gate;
+        let mut state = lock.lock().expect("fill stall gate poisoned");
+        state.entered = true;
+        condvar.notify_one();
+        while !state.release {
+            state = condvar.wait(state).expect("fill stall gate poisoned");
+        }
     }
 
     fn rename_logical(temp: &Path, target: &Path, logical_path: &Path) -> io::Result<()> {
@@ -3229,12 +3311,12 @@ pub(crate) mod linux {
             }
             return Ok(false);
         }
-        // The fill is the point of no return. Check cancellation and perform
-        // that single rename inside the publication critical section: a cancel
-        // either records itself before the check (and no guard is published) or
-        // blocks until the rename has retired (and rollback owns the response).
-        // The witness repair path remains outside the mutex so only the
-        // check-plus-rename edge can delay cancellation.
+        // The fill is the point of no return. `begin_fill` is the complete
+        // cancellation/publication linearization edge and only mutates the
+        // install state; the blocking rename itself stays outside every mutex.
+        // A cancel before that state edge prevents publication. A cancel after
+        // it returns immediately and is honored by completion failure plus
+        // rollback once this filesystem syscall retires.
         #[cfg(test)]
         if let Some(before_control) = CANCEL_BEFORE_FILL_TARGET.with(|target| {
             let matches = target
@@ -3249,15 +3331,8 @@ pub(crate) mod linux {
         }) {
             before_control.cancel();
         }
-        let (cancelled_before_fill, fill_result) = {
-            let _publication = INSTALL_FILL_PUBLICATION.lock();
-            if control.is_some_and(LinuxGuardInstallControl::cancelled) {
-                (true, None)
-            } else {
-                (false, Some(rename_noreplace_at(temp, target)))
-            }
-        };
-        if cancelled_before_fill {
+        let fill_permitted = control.map_or(true, LinuxGuardInstallControl::begin_fill);
+        if !fill_permitted {
             match rename_noreplace_at(witness, target) {
                 Ok(()) => {}
                 Err(error) if is_exist(&error) => {
@@ -3277,7 +3352,9 @@ pub(crate) mod linux {
                 "dns-guard install was cancelled before the fill",
             ));
         }
-        let fill_result = fill_result.expect("non-cancelled fill performs its rename");
+        #[cfg(test)]
+        maybe_stall_fill_for_test(logical_path);
+        let fill_result = rename_noreplace_at(temp, target);
         match fill_result {
             Ok(()) => {
                 #[cfg(test)]
@@ -4024,8 +4101,9 @@ pub(crate) mod linux {
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
             cancel_before_fill_for_test, cancel_next_write_to_for_test,
             fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
-            replace_file_if_current_at, restore_owned, write_backup_journal,
-            LinuxGuardInstallControl, GENERATION_END, GENERATION_LINE, MARKER,
+            new_fill_stall_gate, replace_file_if_current_at, restore_owned,
+            stall_next_fill_for_test, write_backup_journal, LinuxGuardInstallControl,
+            GENERATION_END, GENERATION_LINE, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -5176,6 +5254,78 @@ pub(crate) mod linux {
                     .with(|observed| observed.borrow().iter().any(|path| path == &active)),
                 "a cancelled install must never fill the live target with the guard frame"
             );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// The publication edge may be decided without waiting for the
+        /// filesystem syscall itself. Once that edge is inside a stalled
+        /// fill, cancellation must still complete promptly; the installer
+        /// owns rollback when the syscall eventually retires.
+        #[test]
+        fn cancellation_is_not_parked_behind_a_stalled_fill_syscall() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("cancel-stalled-fill");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            let cancel = control.cancel_on_drop();
+            let gate = new_fill_stall_gate();
+            stall_next_fill_for_test(&active, gate.clone());
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let install_control = control.clone();
+            let install_active = active.clone();
+            let installer = std::thread::spawn(move || {
+                install_guard_at(
+                    "198.18.0.2".parse().unwrap(),
+                    &install_control,
+                    installation,
+                    install_active,
+                    sidecar,
+                )
+            });
+
+            let (lock, condvar) = &*gate;
+            let mut stalled = lock.lock().unwrap();
+            let entered_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !stalled.entered {
+                let remaining =
+                    entered_deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "installer did not reach the fill edge"
+                );
+                let (state, timeout) = condvar.wait_timeout(stalled, remaining).unwrap();
+                stalled = state;
+                assert!(!timeout.timed_out() || stalled.entered);
+            }
+            drop(stalled);
+
+            let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+            let canceller = std::thread::spawn(move || {
+                drop(cancel);
+                let _ = cancelled_tx.send(());
+            });
+            let prompt = cancelled_rx
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_ok();
+
+            let mut stalled = lock.lock().unwrap();
+            stalled.release = true;
+            condvar.notify_one();
+            drop(stalled);
+            canceller.join().unwrap();
+            let install_result = installer.join().unwrap();
+            assert!(
+                install_result.is_ok(),
+                "the stalled fill must retire into owned rollback"
+            );
+            assert!(
+                prompt,
+                "cancellation remained parked behind the stalled fill syscall"
+            );
+            assert_eq!(fs::read(&active).unwrap(), user);
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
