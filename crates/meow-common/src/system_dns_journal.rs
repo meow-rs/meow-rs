@@ -26,10 +26,9 @@ const PUBLIC_RECOVERY_MARKER: &str = "the original /etc/resolv.conf was lost in 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemDnsJournalState {
     Guarded,
-    /// Legacy restore-in-progress frame. Current code never writes one:
-    /// every visible replacement is an atomic rename, so no torn restore
-    /// state exists to journal. The variant survives only so an upgrade can
-    /// still recover a payload written by an older meow process.
+    /// Restore-in-progress frame. Fresh target mutations use atomic renames,
+    /// but upgrade recovery preserves this state while republishing an older
+    /// interrupted restore until the replacement has committed.
     Restoring,
 }
 

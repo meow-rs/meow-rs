@@ -2743,15 +2743,24 @@ pub(crate) mod linux {
         write_file_atomically_at(&target, path, bytes)
     }
 
-    fn write_backup_journal(path: &Path, payload: &[u8], target: &Path) -> io::Result<()> {
+    fn write_backup_journal_state(
+        path: &Path,
+        state: JournalState,
+        payload: &[u8],
+        target: &Path,
+    ) -> io::Result<()> {
         write_file_atomically(
             path,
             &meow_common::encode_system_dns_backup_journal_for_target(
-                JournalState::Guarded,
+                state,
                 target.as_os_str().as_bytes(),
                 payload,
             ),
         )
+    }
+
+    fn write_backup_journal(path: &Path, payload: &[u8], target: &Path) -> io::Result<()> {
+        write_backup_journal_state(path, JournalState::Guarded, payload, target)
     }
 
     /// Cold recovery copy for a journal displaced from the shared sidecar.
@@ -2838,7 +2847,12 @@ pub(crate) mod linux {
             return Ok(false);
         }
         archive_foreign_backup_journal(sidecar, target, fixed)?;
-        write_backup_journal(sidecar, &candidate.journal.payload, target)?;
+        write_backup_journal_state(
+            sidecar,
+            candidate.journal.state,
+            &candidate.journal.payload,
+            target,
+        )?;
         Ok(true)
     }
 
@@ -3746,6 +3760,7 @@ pub(crate) mod linux {
         generation: u64,
         sidecar_written: bool,
         consumed_archive_path: Option<PathBuf>,
+        transition_restoring_on_complete: bool,
     }
 
     fn public_recovery_payload() -> Vec<u8> {
@@ -3837,19 +3852,22 @@ pub(crate) mod linux {
             } else {
                 candidate.archive_path.clone()
             };
+            let restoring = candidate.journal.state == JournalState::Restoring;
             let written = publish_archived_backup_journal(
                 &sidecar,
                 &target,
                 fixed_journal.as_ref(),
                 &candidate,
             )?;
-            Ok::<(Vec<u8>, bool, Option<PathBuf>), io::Error>((
+            Ok::<(Vec<u8>, bool, Option<PathBuf>, bool), io::Error>((
                 candidate.journal.payload,
                 written,
                 archive_path,
+                restoring,
             ))
         };
         let mut consumed_archive_path = None;
+        let mut transition_restoring_on_complete = false;
         let (content, sidecar_written) = if legacy_restoring {
             // Pre-atomic meow builds could restore a bind-mounted target in
             // place. A crash in that window can leave a hybrid active file
@@ -3863,8 +3881,9 @@ pub(crate) mod linux {
                 "tun dns-guard: recovered an interrupted legacy resolv.conf restore \
                  from the sidecar journal"
             );
-            let (payload, written, archive_path) = publish_candidate(candidate)?;
+            let (payload, written, archive_path, restoring) = publish_candidate(candidate)?;
             consumed_archive_path = archive_path;
+            transition_restoring_on_complete = restoring;
             (payload, written)
         } else if residue || complete_frame {
             // A marked, partial, or torn meow file is never a user baseline.
@@ -3876,8 +3895,9 @@ pub(crate) mod linux {
                         "tun dns-guard: /etc/resolv.conf was left over from an unclean \
                          shutdown; recovered the original from the sidecar journal"
                     );
-                    let (payload, written, archive_path) = publish_candidate(candidate)?;
+                    let (payload, written, archive_path, restoring) = publish_candidate(candidate)?;
                     consumed_archive_path = archive_path;
+                    transition_restoring_on_complete = restoring;
                     (payload, written)
                 }
                 None => {
@@ -3954,6 +3974,7 @@ pub(crate) mod linux {
             generation,
             sidecar_written,
             consumed_archive_path,
+            transition_restoring_on_complete,
         })
     }
 
@@ -4082,6 +4103,20 @@ pub(crate) mod linux {
             Err(error) => return Err(error),
         };
         if control.complete() {
+            if backup.transition_restoring_on_complete {
+                // Cancellation can no longer roll this install back. Only now
+                // may the interrupted-restore evidence become an ordinary
+                // guarded backup; before this point `restoring` is what lets a
+                // later installer distinguish a hybrid partial restore from a
+                // user configuration.
+                if let Err(error) =
+                    write_backup_journal(&backup.sidecar, &backup.content, &backup.target)
+                {
+                    super::warn!(
+                        "tun dns-guard: could not retire the restoring journal state after a committed install; keeping the conservative state for recovery: {error}"
+                    );
+                }
+            }
             ACTIVE_GUARD_GENERATION
                 .store(control.generation(), std::sync::atomic::Ordering::SeqCst);
             let registration = installation.complete();
@@ -5250,6 +5285,85 @@ pub(crate) mod linux {
             assert_eq!(journal.payload, user);
             assert!(super::restore_unlocked(&backup).unwrap());
             assert_eq!(fs::read(&active).unwrap(), user);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Republishing an archived interrupted restore may not erase the
+        /// `restoring` evidence before the hybrid active file has been
+        /// replaced. Once the new guard frame is committed, completion alone
+        /// performs the state transition to `guarded`.
+        #[test]
+        fn archived_restoring_state_survives_until_replacement_then_turns_guarded() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("restoring-transition-order");
+            let guard = super::guard_content("198.18.0.2".parse().unwrap(), 1);
+            let target_len = guard.len() - 8;
+            let mut user = b"nameserver 192.0.2.1\n".to_vec();
+            let padding = target_len - user.len() - 2;
+            user.push(b'#');
+            user.extend(std::iter::repeat_n(b'x', padding));
+            user.push(b'\n');
+            assert_eq!(user.len(), target_len);
+            let mut hybrid = guard;
+            hybrid[..user.len()].copy_from_slice(&user);
+            fs::write(&active, &hybrid).unwrap();
+            let target = super::canonical_target(&active);
+            let target_bytes = target.as_os_str().as_encoded_bytes();
+            let archive = super::target_archive_path(&sidecar, target_bytes);
+            fs::write(
+                &archive,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    target_bytes,
+                    &user,
+                ),
+            )
+            .unwrap();
+
+            fail_next_rename_with_ebusy_for_test(&active);
+            let error = match backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                2,
+                active.clone(),
+                sidecar.clone(),
+            ) {
+                Ok(_) => panic!("the injected replacement failure must abort the install"),
+                Err(error) => error,
+            };
+            assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
+            let republished = meow_common::read_system_dns_backup_journal(&sidecar)
+                .unwrap()
+                .expect("the archived journal must be republished before the target write");
+            assert_eq!(republished.payload, user);
+            assert_eq!(
+                republished.state,
+                meow_common::SystemDnsJournalState::Restoring,
+                "a crash before the replacement must still see restoring evidence"
+            );
+
+            let control = LinuxGuardInstallControl::new();
+            let (backup, _registration, generation) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            let committed = meow_common::read_system_dns_backup_journal(&sidecar)
+                .unwrap()
+                .expect("completion must retain the fixed recovery journal");
+            assert_eq!(committed.payload, user);
+            assert_eq!(
+                committed.state,
+                meow_common::SystemDnsJournalState::Guarded,
+                "only the committed guard frame may retire the restoring state"
+            );
+            restore_owned(&backup, generation).unwrap();
+            assert_eq!(fs::read(&active).unwrap(), user);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
