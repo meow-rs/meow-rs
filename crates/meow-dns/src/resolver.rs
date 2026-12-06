@@ -1299,6 +1299,21 @@ impl Resolver {
         ))
     }
 
+    /// [`Self::build_single_resolver_with_proxy_and_system`] with an explicit
+    /// per-query budget, for throwaway bootstrap clients whose caller budget
+    /// differs from the default upstream timeout.
+    pub fn build_single_resolver_with_proxy_system_and_timeout(
+        url: &NameServerUrl,
+        resolved: &HashMap<String, IpAddr>,
+        proxy: Option<Arc<dyn meow_common::Proxy>>,
+        system_dns: &crate::SystemDnsContext,
+        timeout: Duration,
+    ) -> Arc<DnsClient> {
+        Arc::new(
+            Self::build_resolver_client(url, resolved, proxy, system_dns).with_timeout(timeout),
+        )
+    }
+
     /// Like [`Resolver::build_single_resolver`] but also attaches an optional
     /// proxy adapter so queries route via `proxy.dial_tcp` (issue #67
     /// phase 2). Pass `None` to get the unrouted client.

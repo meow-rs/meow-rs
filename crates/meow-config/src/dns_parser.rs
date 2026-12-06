@@ -1513,11 +1513,12 @@ fn build_policy_bootstrap_clients_with_system(
         .filter(|entry| entry.url.needs_bootstrap().is_none())
         .filter(|entry| !matches!(entry.url, NameServerUrl::RCode { .. }))
         .map(|entry| {
-            Resolver::build_single_resolver_with_proxy_and_system(
+            Resolver::build_single_resolver_with_proxy_system_and_timeout(
                 &entry.url,
                 &empty_resolved,
                 None,
                 system_dns,
+                Duration::from_secs(3),
             )
         })
         .collect()
@@ -1921,23 +1922,16 @@ async fn resolve_policy_host(
     // substitutes the TEST-NET-1 placeholder synchronously in
     // `offline_policy_url` instead (offline `-t` performs no lookup).
     for client in bootstrap_clients {
-        match tokio::time::timeout(Duration::from_secs(3), client.lookup_ip(host)).await {
-            Ok(Ok((ips, _ttl))) => {
+        match client.lookup_ip(host).await {
+            Ok((ips, _ttl)) => {
                 if let Some(ip) = ips.into_iter().next() {
                     return Some(ip);
                 }
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 warn!(
                     "{}: bootstrap lookup for '{}' via '{}' failed: {}",
                     key, host, url_str, e
-                );
-            }
-            Err(_) => {
-                warn!(
-                    "{}: bootstrap lookup for '{}' timed out; \
-                    trying next bootstrap nameserver",
-                    key, host
                 );
             }
         }
@@ -4929,6 +4923,54 @@ mod tests {
             build_hosts_trie(Some(&hosts), true).is_err(),
             "strict must reject an empty hosts entry"
         );
+    }
+
+    #[tokio::test]
+    async fn policy_bootstrap_preserves_fast_a_answer_when_aaaa_is_silent() {
+        use hickory_proto::op::{Message, MessageType, OpCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::{RData, Record, RecordType};
+        use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+        use std::net::Ipv4Addr;
+
+        let stub = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stub_addr = stub.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = stub.recv_from(&mut buf).await {
+                let Ok(request) = Message::from_bytes(&buf[..len]) else {
+                    continue;
+                };
+                if request.queries[0].query_type != RecordType::A {
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let mut response =
+                    Message::new(request.id, MessageType::Response, OpCode::Query);
+                response.metadata.recursion_desired = true;
+                response.metadata.recursion_available = true;
+                response.add_queries(request.queries.iter().cloned());
+                response.add_answer(Record::from_rdata(
+                    request.queries[0].name.clone(),
+                    60,
+                    RData::A(A(Ipv4Addr::new(192, 0, 2, 90))),
+                ));
+                let _ = stub.send_to(&response.to_bytes().unwrap(), peer).await;
+            }
+        });
+
+        let entry = NameServerEntry::parse(&format!("udp://{stub_addr}")).unwrap();
+        let system_dns = meow_dns::SystemDnsContext::scoped(Vec::new(), Vec::new());
+        let clients = build_policy_bootstrap_clients_with_system(&[entry], &[], &system_dns);
+        let resolved = resolve_policy_host(
+            "example.com",
+            "udp://policy-host.test",
+            "policy-host.test",
+            &clients,
+        )
+        .await;
+        assert_eq!(resolved, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 90))));
+        server.abort();
     }
 
     #[tokio::test]
