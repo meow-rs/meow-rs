@@ -1064,7 +1064,7 @@ pub(crate) fn parse_resolv_conf(content: &str) -> Vec<SystemDnsServer> {
 pub(crate) fn default_backend() -> Arc<dyn SystemDnsBackend> {
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     {
-        return Arc::new(linux::LinuxBackend::default_paths());
+        Arc::new(linux::LinuxBackend::default_paths())
     }
     #[cfg(target_os = "macos")]
     {
