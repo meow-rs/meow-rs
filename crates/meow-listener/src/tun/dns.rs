@@ -483,12 +483,16 @@ mod guard_identity_tests {
         );
         assert_eq!(persisted, vec!["AFTER-COMMIT-UUID".to_string()]);
         let snapshot = meow_common::system_dns_state_snapshot();
-        assert!(!snapshot
-            .guard_covered_services
-            .contains("BEFORE-COMMIT-UUID"));
-        assert!(snapshot
-            .guard_covered_services
-            .contains("AFTER-COMMIT-UUID"));
+        assert!(
+            !snapshot
+                .guard_covered_services
+                .contains("BEFORE-COMMIT-UUID")
+        );
+        assert!(
+            snapshot
+                .guard_covered_services
+                .contains("AFTER-COMMIT-UUID")
+        );
     }
 
     /// Pin the exact P0 interleaving without changing the host's real DNS:
@@ -868,9 +872,9 @@ mod macos {
     use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
     use core_foundation_sys::base::{Boolean, CFGetTypeID, CFRelease, CFTypeRef};
     use core_foundation_sys::dictionary::{
-        kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreateMutable,
-        CFDictionaryCreateMutableCopy, CFDictionaryGetValue, CFDictionaryRemoveValue,
-        CFDictionarySetValue,
+        CFDictionaryCreateMutable, CFDictionaryCreateMutableCopy, CFDictionaryGetValue,
+        CFDictionaryRemoveValue, CFDictionarySetValue, kCFTypeDictionaryKeyCallBacks,
+        kCFTypeDictionaryValueCallBacks,
     };
     use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
     use system_configuration_sys::network_configuration::{
@@ -1357,8 +1361,8 @@ mod macos {
     mod write_api_tests {
         use super::*;
         use std::collections::{HashMap, HashSet};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct FakeService {
             has_protocol: bool,
@@ -1908,13 +1912,15 @@ mod networksetup {
         fn check_exit_accepts_only_exit_zero() {
             assert!(check_exit("-setdnsservers", Some(0), "", "").is_ok());
             assert!(check_exit("-getdnsservers", Some(0), "9.9.9.9\n", "").is_ok());
-            assert!(check_exit(
-                "-getdnsservers",
-                Some(0),
-                "There aren't any DNS Servers set on Ethernet.\n",
-                ""
-            )
-            .is_ok());
+            assert!(
+                check_exit(
+                    "-getdnsservers",
+                    Some(0),
+                    "There aren't any DNS Servers set on Ethernet.\n",
+                    ""
+                )
+                .is_ok()
+            );
         }
 
         #[test]
@@ -2431,6 +2437,125 @@ pub(crate) mod linux {
             || bytes
                 .windows(GENERATION_END.len())
                 .any(|window| window == GENERATION_END.as_bytes())
+    }
+
+    #[derive(Clone, Copy)]
+    enum GuardSegment<'a> {
+        Fixed(&'a [u8]),
+        Generation,
+        Owner,
+        Address,
+    }
+
+    /// A legacy in-place restore first overwrote the start of the guard file
+    /// with the user payload and only then truncated it. Before truncation the
+    /// file therefore has exactly a guard frame's length, while every visible
+    /// byte after the payload remains at that byte's guard-frame position.
+    /// Prefix equality alone does not prove that shape; validate the surviving
+    /// suffix against the frame grammar so an ordinary complete configuration
+    /// that merely reuses the payload as its first lines is not confiscated.
+    fn is_payload_overlay_on_guard_frame(current: &[u8], payload_len: usize) -> bool {
+        if payload_len == 0 || payload_len >= current.len() {
+            return false;
+        }
+
+        fn shaped_like_frame(current: &[u8], payload_len: usize, ownerful: bool) -> bool {
+            let marker_len = MARKER.len() + 1 + GENERATION_LINE.len();
+            let nameserver_len = "nameserver ".len();
+            let end_len = 1 + GENERATION_END.len();
+            let mut segments = vec![
+                GuardSegment::Fixed(MARKER.as_bytes()),
+                GuardSegment::Fixed(b"\n"),
+                GuardSegment::Fixed(GENERATION_LINE.as_bytes()),
+                GuardSegment::Generation,
+                GuardSegment::Fixed(b"\n"),
+            ];
+            if ownerful {
+                segments.extend([
+                    GuardSegment::Fixed(OWNER_LINE.as_bytes()),
+                    GuardSegment::Owner,
+                    GuardSegment::Fixed(b"\n"),
+                ]);
+            }
+            segments.extend([
+                GuardSegment::Fixed(b"nameserver "),
+                GuardSegment::Address,
+                GuardSegment::Fixed(b"\n"),
+                GuardSegment::Fixed(GENERATION_END.as_bytes()),
+            ]);
+            for generation_len in 1..=20usize {
+                for address_len in 2..=39usize {
+                    let fixed_len =
+                        marker_len + generation_len + 1 + nameserver_len + address_len + end_len;
+                    let owner_len = if ownerful {
+                        let owner_fixed = OWNER_LINE.len() + 1;
+                        let Some(owner_len) = current.len().checked_sub(fixed_len + owner_fixed)
+                        else {
+                            continue;
+                        };
+                        if !(3..=64).contains(&owner_len) {
+                            continue;
+                        }
+                        owner_len
+                    } else {
+                        if current.len() != fixed_len {
+                            continue;
+                        }
+                        0
+                    };
+
+                    let mut frame_position = 0usize;
+                    let mut valid = true;
+                    for segment in &segments {
+                        let len = match segment {
+                            GuardSegment::Fixed(bytes) => bytes.len(),
+                            GuardSegment::Generation => generation_len,
+                            GuardSegment::Owner => owner_len,
+                            GuardSegment::Address => address_len,
+                        };
+                        let end = frame_position + len;
+                        let overlap_start = payload_len.max(frame_position);
+                        let overlap_end = current.len().min(end);
+                        if overlap_start < overlap_end {
+                            valid = (overlap_start..overlap_end).all(|position| {
+                                let byte = current[position];
+                                match segment {
+                                    GuardSegment::Fixed(bytes) => {
+                                        byte == bytes[position - frame_position]
+                                    }
+                                    GuardSegment::Generation => byte.is_ascii_digit(),
+                                    GuardSegment::Owner => {
+                                        byte.is_ascii_digit()
+                                            || (b'a'..=b'f').contains(&byte)
+                                            || byte == b'-'
+                                    }
+                                    GuardSegment::Address => {
+                                        byte.is_ascii_digit()
+                                            || (b'a'..=b'f').contains(&byte)
+                                            || byte == b'.'
+                                            || byte == b':'
+                                    }
+                                }
+                            });
+                            if !valid {
+                                break;
+                            }
+                        }
+                        frame_position = end;
+                    }
+                    if frame_position != current.len() {
+                        continue;
+                    }
+                    if valid {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        shaped_like_frame(current, payload_len, false)
+            || shaped_like_frame(current, payload_len, true)
     }
 
     use meow_common::SystemDnsJournalState as JournalState;
@@ -3336,28 +3461,17 @@ pub(crate) mod linux {
         //
         // Two byte-level proofs tie the active file to that interrupted
         // restore. The direct one is surviving guard-frame evidence anywhere
-        // in the tail. The indirect one is a complete copy of the journaled
-        // payload at offset zero with trailing bytes behind it: the legacy
-        // in-place restore always wrote the payload first and truncated
-        // second, so a crash in between necessarily leaves exactly this
-        // shape — including when the surviving tail fragment is too short to
-        // carry any complete guard marker. An external manager config that
-        // merely starts with the same bytes is not a realistic confusion:
-        // it would have to reproduce the entire pre-override configuration
-        // byte-for-byte and then append more, and even that collision only
-        // falls back to a baseline the user actually once ran. The converse
-        // misclassification — adopting the hybrid as a baseline — backs up
-        // guard-frame garbage and destroys the only clean copy, so the
-        // asymmetric risk favours the prefix rule. A crash inside the small
-        // payload write() itself can leave a strict prefix of the payload;
-        // that shape is indistinguishable from a genuinely short external
-        // configuration and stays unclaimed by design.
+        // in the tail. The indirect one is a payload prefix whose trailing
+        // bytes still satisfy the guard-frame grammar at exactly the same
+        // offsets and total length; that is the shape left by the historical
+        // write-then-truncate restore even when the tail is only a few bytes.
+        // Prefix equality alone is not enough: a complete external config may
+        // legitimately reuse those first lines and append its own directives.
         let legacy_restoring = journal.as_ref().is_some_and(|journal| {
             journal.state == JournalState::Restoring
                 && (has_guard_write_evidence(&current)
-                    || (!journal.payload.is_empty()
-                        && current.len() >= journal.payload.len()
-                        && current.starts_with(&journal.payload)))
+                    || (current.starts_with(&journal.payload)
+                        && is_payload_overlay_on_guard_frame(&current, journal.payload.len())))
         });
         let (content, sidecar_written) = if legacy_restoring {
             // Pre-atomic meow builds could restore a bind-mounted target in
@@ -3740,11 +3854,11 @@ pub(crate) mod linux {
     #[cfg(test)]
     mod tests {
         use super::{
-            backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
-            cancel_after_fill_for_test, cancel_after_write_begins_for_test,
-            cancel_next_write_to_for_test, fail_next_rename_with_ebusy_for_test,
-            fail_next_write_to_for_test, install_guard_at, replace_file_if_current_at,
-            restore_owned, write_backup_journal, LinuxGuardInstallControl, MARKER,
+            GENERATION_END, GENERATION_LINE, LinuxGuardInstallControl, MARKER, backup_and_set_at,
+            cancel_after_fill_and_fail_rollback_for_test, cancel_after_fill_for_test,
+            cancel_after_write_begins_for_test, cancel_next_write_to_for_test,
+            fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
+            replace_file_if_current_at, restore_owned, write_backup_journal,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -3852,10 +3966,12 @@ pub(crate) mod linux {
             let _backup =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
                     .unwrap();
-            assert!(fs::symlink_metadata(&active)
-                .unwrap()
-                .file_type()
-                .is_symlink());
+            assert!(
+                fs::symlink_metadata(&active)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             assert!(fs::read(&target).unwrap().starts_with(MARKER.as_bytes()));
             let _ = fs::remove_dir_all(root);
         }
@@ -3885,9 +4001,11 @@ pub(crate) mod linux {
 
             let _backup =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar).unwrap();
-            assert!(fs::read(&real_target)
-                .unwrap()
-                .starts_with(MARKER.as_bytes()));
+            assert!(
+                fs::read(&real_target)
+                    .unwrap()
+                    .starts_with(MARKER.as_bytes())
+            );
             assert!(
                 !super::witness_path_for(&real_target).exists(),
                 "recovery must consume the witness beside the kernel-resolved target"
@@ -4345,6 +4463,36 @@ pub(crate) mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
+        /// Legacy ownerless frames predate the process-owner line but use
+        /// the same write-then-truncate restore shape. The structural check
+        /// must recognize that grammar as well as current ownerful frames.
+        #[test]
+        fn legacy_restoring_journal_beats_an_ownerless_hybrid_partial_restore() {
+            let (root, active, sidecar) = fixture("legacy-restoring-ownerless");
+            let user = b"nameserver 192.0.2.1\n";
+            let guard =
+                format!("{MARKER}\n{GENERATION_LINE}1\nnameserver 198.18.0.2\n{GENERATION_END}")
+                    .into_bytes();
+            assert!(guard.len() > user.len());
+            let mut hybrid = guard;
+            hybrid[..user.len()].copy_from_slice(user);
+            fs::write(&active, &hybrid).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    user,
+                ),
+            )
+            .unwrap();
+
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar)
+                    .unwrap();
+            assert_eq!(backup.content, user);
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// The legacy in-place restore wrote the user payload first and
         /// truncated second. When the payload is only a few bytes shorter
         /// than the guard frame, a crash between those steps leaves a hybrid
@@ -4433,6 +4581,73 @@ pub(crate) mod linux {
                 journal.is_none(),
                 "successful restore of the external baseline consumes the replacement sidecar"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A complete external configuration may legitimately reuse the old
+        /// payload as its prefix and then append further resolver directives.
+        /// That byte shape alone is not evidence of an interrupted in-place
+        /// restore; treating it as one would discard the appended directives
+        /// when the new guard later exits.
+        #[test]
+        fn legacy_restoring_journal_does_not_override_external_config_sharing_payload_prefix() {
+            let (root, active, sidecar) = fixture("legacy-restoring-prefix-external");
+            let stale_user = b"nameserver 192.0.2.1\n";
+            let external = b"nameserver 192.0.2.1\nnameserver 203.0.113.10\noptions ndots:1\n";
+            fs::write(&active, external).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    stale_user,
+                ),
+            )
+            .unwrap();
+
+            let backup = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                2,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                backup.content, external,
+                "a complete external configuration keeps its appended directives"
+            );
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert_eq!(fs::read(&active).unwrap(), external);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Matching the guard file's length is still not proof of the
+        /// interrupted write. Only bytes that also fit the frame grammar at
+        /// their surviving offsets may be attributed to that restore.
+        #[test]
+        fn legacy_restoring_prefix_external_wins_even_at_guard_frame_length() {
+            let (root, active, sidecar) = fixture("legacy-restoring-prefix-length");
+            let stale_user = b"nameserver 192.0.2.1\n";
+            let guard = super::guard_content("198.18.0.2".parse().unwrap(), 1);
+            let mut external = stale_user.to_vec();
+            external.extend_from_slice(b"nameserver 203.0.113.10\n# external padding ");
+            let padding = guard.len() - external.len() - 1;
+            external.extend(std::iter::repeat_n(b'x', padding));
+            external.push(b'\n');
+            assert_eq!(external.len(), guard.len());
+            fs::write(&active, &external).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    stale_user,
+                ),
+            )
+            .unwrap();
+
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar)
+                    .unwrap();
+            assert_eq!(backup.content, external);
             let _ = fs::remove_dir_all(root);
         }
 
