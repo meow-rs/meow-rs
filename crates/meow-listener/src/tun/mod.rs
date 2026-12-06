@@ -273,6 +273,17 @@ pub enum TunRouteScope {
 /// Outcome of TUN listener startup, sent through the readiness channel.
 /// Allows callers to distinguish immediate setup failure from a timeout
 /// without waiting for the full `TUN_STARTUP_TIMEOUT`.
+/// Revoke every Linux dns-guard install intent allocated so far. A config
+/// reload whose final document has no effective guard calls this after
+/// stopping TUN: the serialized file mutation lets any in-flight install
+/// finish first, and every still-queued pending generation then fails its
+/// ownership re-check instead of writing to system DNS after its generation
+/// died. No-op off Linux.
+pub fn revoke_pending_dns_guard_installs() {
+    #[cfg(target_os = "linux")]
+    dns::linux::revoke_pending_guard_installs();
+}
+
 pub enum TunReady {
     /// Device + stack + child tasks are fully initialized.
     Ready {
@@ -628,7 +639,20 @@ impl TunListener {
             // device-create failure into a bogus "offload unavailable"
             // warn-and-retry.
             let offload = cfg!(target_os = "linux") && cfg.stack == TunStack::System;
-            match tokio::task::spawn_blocking(move || -> io::Result<(tun_rs::AsyncDevice, u32)> {
+            // The registration moves INTO the blocking closure and travels
+            // back out with its result. A cancelled startup cannot detach it
+            // early: the builder keeps running to completion, and when the
+            // abandoned output is dropped the device teardown is ordered
+            // before the exclusion release — the device addresses are never
+            // exposed unregistered while the builder can still assign them.
+            let attempt_registration = system_dns_registration
+                .take()
+                .expect("each attempt registers its exclusions before building");
+            match tokio::task::spawn_blocking(move || -> (
+                io::Result<(tun_rs::AsyncDevice, u32)>,
+                meow_common::SystemDnsRegistration,
+            ) {
+                let outcome: io::Result<(tun_rs::AsyncDevice, u32)> = (|| {
                 let make = |offload: bool| {
                 let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
                 // The system stack takes TSO/GRO aggregates: one NAT
@@ -699,10 +723,13 @@ impl TunListener {
                     inet6,
                 )?;
                 Ok((device, if_index))
+                })();
+                (outcome, attempt_registration)
             })
             .await
             {
-                Ok(Ok((d, idx))) => {
+                Ok((Ok((d, idx)), registration)) => {
+                    system_dns_registration = Some(registration);
                     dev_name = d
                         .name()
                         .unwrap_or_else(|_| name.clone().unwrap_or_default());
@@ -712,7 +739,8 @@ impl TunListener {
                     if_index = Some(idx);
                     break;
                 }
-                Ok(Err(e)) => {
+                Ok((Err(e), registration)) => {
+                    system_dns_registration = Some(registration);
                     warn!("failed to create or configure TUN device '{display_name}': {e}");
                     last_err = Some(e.to_string());
                 }
