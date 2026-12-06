@@ -309,9 +309,7 @@ impl SystemDnsGuardInstall {
 /// Either a System UDP first send completes before this registration begins,
 /// or its endpoint exclusion sees `rewriting=true`/reserved addresses and a
 /// later completion invalidation forces a fresh sample.
-pub fn begin_system_dns_guard_install(
-    reserved_ips: BTreeSet<IpAddr>,
-) -> SystemDnsGuardInstall {
+pub fn begin_system_dns_guard_install(reserved_ips: BTreeSet<IpAddr>) -> SystemDnsGuardInstall {
     let _publication = lock_system_dns_publication();
     SystemDnsGuardInstall {
         registration: register_system_dns_guard(reserved_ips),

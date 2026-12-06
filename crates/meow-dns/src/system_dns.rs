@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
-use meow_common::{SystemDnsStateSnapshot, system_dns_state_snapshot};
-use tokio::sync::{Mutex, broadcast};
+use meow_common::{system_dns_state_snapshot, SystemDnsStateSnapshot};
+use tokio::sync::{broadcast, Mutex};
 
 pub(crate) const SYSTEM_DNS_PORT: u16 = 53;
 pub(crate) const SUCCESS_TTL: Duration = Duration::from_secs(30);
@@ -1175,11 +1175,9 @@ pub(crate) mod linux {
             let mut file = fs::File::create(&active).unwrap();
             writeln!(file, "{GUARD_MARKER}").unwrap();
             drop(file);
-            assert!(
-                LinuxBackend::fixture(active, sidecar)
-                    .discover(&SystemDnsStateSnapshot::default())
-                    .is_err()
-            );
+            assert!(LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .is_err());
         }
     }
 }
@@ -1312,7 +1310,8 @@ mod tests {
             let shard = system_udp_senders().get_mut(&key).unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
             let registrar = std::thread::spawn(move || {
-                tx.send(register_system_udp_sender(local, query_id)).unwrap();
+                tx.send(register_system_udp_sender(local, query_id))
+                    .unwrap();
             });
             let releaser = std::thread::spawn(move || drop(first));
             std::thread::sleep(Duration::from_millis(2));
@@ -1710,12 +1709,10 @@ mod tests {
             listeners: vec![candidate],
             ..SystemDnsScope::default()
         }));
-        assert!(
-            scoped_state_snapshot(&scope)
-                .listeners
-                .iter()
-                .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack)
-        );
+        assert!(scoped_state_snapshot(&scope)
+            .listeners
+            .iter()
+            .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack));
         let registration = meow_common::register_system_dns_exclusions(
             Vec::new(),
             BTreeSet::new(),
@@ -1729,12 +1726,10 @@ mod tests {
                 .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack),
             "candidate conservative metadata must not overshadow the bound socket: {snapshot:?}"
         );
-        assert!(
-            snapshot
-                .listeners
-                .iter()
-                .any(|listener| listener.addr == candidate && !listener.wildcard_dual_stack)
-        );
+        assert!(snapshot
+            .listeners
+            .iter()
+            .any(|listener| listener.addr == candidate && !listener.wildcard_dual_stack));
         drop(registration);
     }
 

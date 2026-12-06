@@ -103,9 +103,7 @@ fn choose_macos_source(
     // only the UUID-keyed DHCP lease remains safe.
     let name_keyed_state = service_name.is_some_and(|name| {
         state.guard_covered_services.contains(name)
-            || state
-                .guard_backups
-                .contains_key(&Some(name.to_string()))
+            || state.guard_backups.contains_key(&Some(name.to_string()))
     });
     if state.guard_active && !display_name_unique && name_keyed_state {
         return MacosSourceChoice::Dhcp;
@@ -497,9 +495,7 @@ mod tests {
             Some("Wi-Fi".to_string()),
             vec!["192.0.2.12".parse().unwrap()],
         );
-        state
-            .guard_covered_services
-            .insert("Wi-Fi".to_string());
+        state.guard_covered_services.insert("Wi-Fi".to_string());
         let choice = choose_macos_source(
             &state,
             "PRIMARY-ID",
