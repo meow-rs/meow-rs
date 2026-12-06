@@ -226,9 +226,18 @@ impl SystemDns {
         Arc::new(Self::new(backend, clock))
     }
 
+    #[cfg(test)]
     pub(crate) async fn endpoints(
         self: &Arc<Self>,
     ) -> Result<Arc<Vec<SocketAddr>>, SystemDnsError> {
+        self.snapshot()
+            .await
+            .map(|snapshot| snapshot.endpoints.clone())
+    }
+
+    pub(crate) async fn snapshot(
+        self: &Arc<Self>,
+    ) -> Result<SystemDnsSnapshot, SystemDnsError> {
         loop {
             let mut receiver = {
                 let mut phase = self.phase.lock().await;
@@ -236,11 +245,7 @@ impl SystemDns {
                     let now = self.clock.now();
                     let current_version = scoped_state_snapshot(&self.scope).version;
                     if now < outcome.valid_until && outcome.state_version == current_version {
-                        return outcome
-                            .result
-                            .as_ref()
-                            .map(|snap| Arc::clone(&snap.endpoints))
-                            .map_err(Clone::clone);
+                        return outcome.result.clone();
                     }
                 }
                 match &mut *phase {
@@ -258,13 +263,18 @@ impl SystemDns {
                     let now = self.clock.now();
                     let current_version = scoped_state_snapshot(&self.scope).version;
                     if outcome_usable(&outcome, now, current_version) {
-                        return outcome.result.map(|snap| snap.endpoints);
+                        return outcome.result;
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_))
                 | Err(broadcast::error::RecvError::Closed) => {}
             }
         }
+    }
+
+    pub(crate) fn snapshot_current(&self, snapshot: &SystemDnsSnapshot) -> bool {
+        self.clock.now() < snapshot.fresh_until
+            && snapshot.version == scoped_state_snapshot(&self.scope).version
     }
 }
 

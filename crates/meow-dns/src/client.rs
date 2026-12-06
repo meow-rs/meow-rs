@@ -2310,6 +2310,16 @@ fn system_discovery_error(err: SystemDnsError) -> ClientError {
     }
 }
 
+const STALE_SYSTEM_SNAPSHOT: &str = "system endpoint snapshot changed before send";
+
+fn stale_system_snapshot_error() -> ClientError {
+    ClientError::SystemUnavailable(STALE_SYSTEM_SNAPSHOT.into())
+}
+
+fn is_stale_system_snapshot_error(err: &ClientError) -> bool {
+    matches!(err, ClientError::SystemUnavailable(reason) if reason == STALE_SYSTEM_SNAPSHOT)
+}
+
 async fn system_exchange(
     source: &Arc<SystemDns>,
     wire: &[u8],
@@ -2317,11 +2327,21 @@ async fn system_exchange(
     timeout: Duration,
 ) -> Result<Message, ClientError> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let endpoints = tokio::time::timeout_at(deadline, source.endpoints())
-        .await
-        .map_err(|_| ClientError::Timeout(timeout))?
-        .map_err(system_discovery_error)?;
-    race_system_endpoints(&endpoints, wire, expected, deadline, timeout).await
+    loop {
+        let snapshot = tokio::time::timeout_at(deadline, source.snapshot())
+            .await
+            .map_err(|_| ClientError::Timeout(timeout))?
+            .map_err(system_discovery_error)?;
+        match race_system_endpoints(source, snapshot, wire, expected, deadline, timeout).await {
+            Err(err) if is_stale_system_snapshot_error(&err) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ClientError::Timeout(timeout));
+                }
+                tokio::task::yield_now().await;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Race one immutable system-endpoint snapshot. Address queries mirror the
@@ -2330,7 +2350,8 @@ async fn system_exchange(
 /// from a split-horizon peer. Generic record queries keep the pool's first
 /// valid message behaviour.
 async fn race_system_endpoints(
-    endpoints: &[SocketAddr],
+    source: &Arc<SystemDns>,
+    snapshot: crate::system_dns::SystemDnsSnapshot,
     wire: &[u8],
     expected: &ExpectedResponse,
     overall_deadline: tokio::time::Instant,
@@ -2342,13 +2363,15 @@ async fn race_system_endpoints(
 
     let address_query = matches!(expected.query.query_type, RecordType::A | RecordType::AAAA);
     let mut races = FuturesUnordered::new();
-    for endpoint in endpoints.iter().copied() {
+    for endpoint in snapshot.endpoints.iter().copied() {
         let wire = wire.to_vec();
         let expected = expected.clone();
-        races.push(
-            Box::pin(async move { udp_exchange(endpoint, &wire, &expected).await })
-                as Pin<Box<dyn Future<Output = Result<Message, ClientError>> + Send>>,
-        );
+        let source = Arc::clone(source);
+        let snapshot = snapshot.clone();
+        races.push(Box::pin(async move {
+            udp_exchange_system(endpoint, &wire, &expected, source, snapshot).await
+        })
+            as Pin<Box<dyn Future<Output = Result<Message, ClientError>> + Send>>);
     }
 
     let mut first_error: Option<ClientError> = None;
@@ -2838,6 +2861,25 @@ async fn udp_exchange(
     wire: &[u8],
     expected: &ExpectedResponse,
 ) -> Result<Message, ClientError> {
+    udp_exchange_impl(addr, wire, expected, None).await
+}
+
+async fn udp_exchange_system(
+    addr: SocketAddr,
+    wire: &[u8],
+    expected: &ExpectedResponse,
+    source: Arc<SystemDns>,
+    snapshot: crate::system_dns::SystemDnsSnapshot,
+) -> Result<Message, ClientError> {
+    udp_exchange_impl(addr, wire, expected, Some((source, snapshot))).await
+}
+
+async fn udp_exchange_impl(
+    addr: SocketAddr,
+    wire: &[u8],
+    expected: &ExpectedResponse,
+    system_snapshot: Option<(Arc<SystemDns>, crate::system_dns::SystemDnsSnapshot)>,
+) -> Result<Message, ClientError> {
     // A loopback upstream (e.g. the resolver's own `dns.listen` socket,
     // which some subscriptions name in `proxy-server-nameserver`) must be
     // dialed from a loopback-bound socket, not the wildcard the factory
@@ -2859,6 +2901,11 @@ async fn udp_exchange(
         factory().bind_udp_for_peer(addr.ip()).await?
     };
     sock.connect(addr).await?;
+    if let Some((source, snapshot)) = &system_snapshot {
+        if !source.snapshot_current(snapshot) {
+            return Err(stale_system_snapshot_error());
+        }
+    }
     sock.send(wire).await?;
     let mut buf = vec![0u8; 4096];
     loop {
@@ -5464,6 +5511,47 @@ mod tests {
         assert_eq!(response.metadata.response_code, ResponseCode::NoError);
         assert_eq!(answers.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_system_snapshot_is_not_sent_after_listener_registration() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = socket.local_addr().unwrap();
+        let answers = Arc::new(AtomicUsize::new(0));
+        let server_task = spawn_udp_system_fixture(socket, Arc::clone(&answers));
+        let (source, _backend, _clock) =
+            system_test_source(vec![crate::system_dns::SystemDnsServer::new(
+                "127.0.0.1".parse().unwrap(),
+            )
+            .with_port(endpoint.port())]);
+        let snapshot = source.snapshot().await.unwrap();
+
+        let registration = meow_common::register_system_dns_exclusions(
+            Vec::new(),
+            std::collections::BTreeSet::new(),
+            vec![meow_common::SystemDnsListener::conservative(endpoint)],
+        );
+        let expected = expected("stale.example", RecordType::A, 77);
+        let mut request = Message::new(77, MessageType::Query, OpCode::Query);
+        request.metadata.recursion_desired = true;
+        request.add_query(expected.query.clone());
+        let wire = request.to_bytes().unwrap();
+        let result = race_system_endpoints(
+            &source,
+            snapshot,
+            &wire,
+            &expected,
+            tokio::time::Instant::now() + Duration::from_millis(300),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ClientError::SystemUnavailable(_))),
+            "stale snapshot must not be sent: {result:?}"
+        );
+        assert_eq!(answers.load(Ordering::SeqCst), 0);
+        drop(registration);
+        server_task.abort();
     }
 
     #[test]
