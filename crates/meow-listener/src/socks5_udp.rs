@@ -7,8 +7,8 @@
 //! which point this future returns and every per-destination outbound conn +
 //! reply task is dropped).
 //!
-//! Routing mirrors `meow_tunnel::udp::handle_udp`: fake-IP rewrite → pre-resolve
-//! → rule match → `dial_udp`. A bounded per-association
+//! Routing applies FakeIP and static hosts mappings before the lazy rule
+//! scan and outbound dial. A bounded per-association
 //! NAT (`SessionKey -> session`, keying on address or hostname) dedups outbound
 //! conns; each session task performs its own dial then writes queued datagrams
 //! in order while a nested reply task pumps server→client traffic back.
@@ -549,6 +549,11 @@ async fn run_session(
         ) {
             return Err("unmapped fake-ip destination".into());
         }
+        // A static hosts address is authoritative even if no rule asks
+        // for an IP. Keep the original name available to the rule scan.
+        if metadata.domain_udp_target().is_some() {
+            metadata.dst_ip = inner.resolver().lookup_hosts_ip(&metadata.host);
+        }
         // Route by name until a reached IP rule or the selected outbound
         // needs a literal. Keep the route generation alive across the dial.
         let Some(ResolvedTarget {
@@ -624,6 +629,10 @@ async fn run_session(
         None if dst_addr.ip().is_unspecified() && metadata.domain_udp_target().is_some() => None,
         None => Some(dst_addr.ip().to_canonical()),
     };
+    let reply_host = metadata
+        .domain_udp_target()
+        .filter(|_| claimed.is_none())
+        .map(|(host, _)| host.clone());
     let mut reply_task = tokio::spawn({
         let conn = Arc::clone(&conn);
         let last_activity_ms = Arc::clone(&last_activity_ms);
@@ -631,13 +640,19 @@ async fn run_session(
             let mut rbuf = vec![0u8; 65535];
             while let Ok((m, src)) = conn.read_packet(&mut rbuf).await {
                 let mut out: SmallVec<[u8; 1500]> = SmallVec::new();
-                let from = match fake_ip {
-                    Some(fake) if reply_match_ip.is_none_or(|ip| src.ip().to_canonical() == ip) => {
-                        SocketAddr::new(fake, src.port())
+                match (fake_ip, &reply_host) {
+                    (Some(fake), _)
+                        if reply_match_ip.is_none_or(|ip| src.ip().to_canonical() == ip) =>
+                    {
+                        encode_udp_header(&mut out, &SocketAddr::new(fake, src.port()));
                     }
-                    _ => src,
-                };
-                encode_udp_header(&mut out, &from);
+                    (None, Some(host)) if src.ip().to_canonical().is_unspecified() => {
+                        // A bound protocol without per-packet source addresses
+                        // can report the name association's wildcard placeholder.
+                        encode_udp_domain_header(&mut out, host, src.port());
+                    }
+                    _ => encode_udp_header(&mut out, &src),
+                }
                 out.extend_from_slice(&rbuf[..m]);
                 if relay.send_to(&out, client).await.is_err() {
                     break;
@@ -811,6 +826,12 @@ fn encode_udp_header(out: &mut SmallVec<[u8; 1500]>, addr: &SocketAddr) {
         }
     }
     out.extend_from_slice(&addr.port().to_be_bytes());
+}
+
+fn encode_udp_domain_header(out: &mut SmallVec<[u8; 1500]>, host: &str, port: u16) {
+    out.extend_from_slice(&[0, 0, 0, ATYP_DOMAIN, host.len() as u8]);
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(&port.to_be_bytes());
 }
 
 #[cfg(test)]
@@ -1345,7 +1366,8 @@ mod tests {
     }
 
     use crate::udp_route::test_support::{
-        assert_no_dns_query, dns_answer, route_fixture, udp_reply, HOST, PORT, TIMEOUT,
+        assert_no_dns_query, dns_answer, route_fixture, route_fixture_with, udp_reply, EchoMode,
+        HOST, PORT, TIMEOUT,
     };
     use meow_proxy::dialer::UdpTarget;
     use meow_rules::{domain::DomainRule, final_rule::FinalRule, ipcidr::IpCidrRule};
@@ -1372,9 +1394,7 @@ mod tests {
             match target {
                 UdpTarget::Addr(addr) => encode_udp_header(&mut packet, addr),
                 UdpTarget::Name { host, port } => {
-                    packet.extend_from_slice(&[0, 0, 0, ATYP_DOMAIN, host.len() as u8]);
-                    packet.extend_from_slice(host.as_bytes());
-                    packet.extend_from_slice(&port.to_be_bytes());
+                    encode_udp_domain_header(&mut packet, host, *port);
                 }
             }
             packet.extend_from_slice(payload);
@@ -1604,6 +1624,59 @@ mod tests {
         assert_no_dns_query(&dns);
         eprintln!("round-robin writes across two sessions: {picked:?}");
         assert_eq!(picked, ["first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn review_domain_udp_honors_static_hosts_without_dns() {
+        let (tunnel, dns, mut writes) = route_fixture_with(
+            false,
+            EchoMode::Named,
+            "hosts:\n  lazy.example: pinned.example\n  pinned.example: ['2001:db8::1', '127.0.0.2']\n",
+        )
+        .await;
+        let mut assoc = Association::new(tunnel).await;
+        assoc.send(&UdpTarget::named(HOST, PORT), b"hosts");
+        let dst = SocketAddr::from(([127, 0, 0, 2], PORT));
+        let write = tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap();
+        assert_no_dns_query(&dns);
+        eprintln!("static alias write with zero DNS queries: {write:?}");
+        assert_eq!(write, Some(("first", UdpTarget::Addr(dst))));
+        assoc.reply(dst, b"hosts").await;
+    }
+
+    #[tokio::test]
+    async fn review_bound_domain_udp_reply_has_a_usable_source() {
+        let (tunnel, dns, mut writes) = route_fixture_with(false, EchoMode::Bound, "").await;
+        let mut assoc = Association::new(tunnel).await;
+        assoc.send(&UdpTarget::named(HOST, PORT), b"bound");
+        let ip = [203, 0, 113, 12];
+        let (queries, write) = tokio::time::timeout(TIMEOUT, async {
+            tokio::select! {
+                () = dns_answer(&dns, ip) => {
+                    (1, tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap())
+                }
+                write = writes.recv() => (0, write),
+            }
+        })
+        .await
+        .unwrap();
+        let (packet, relay) = udp_reply(&assoc.client).await;
+        assert_eq!(relay, assoc.relay.local_addr().unwrap());
+        let (source, host, port, offset) = parse_udp_request(&packet).unwrap();
+        eprintln!(
+            "bound UDP queries={queries}, write={write:?}, reply=({source:?}, {host:?}, {port})"
+        );
+        assert_eq!(port, PORT);
+        assert_eq!(&packet[offset..], b"bound");
+        if queries == 0 {
+            assert_eq!(write, Some(("first", UdpTarget::named(HOST, PORT))));
+            assert_eq!((source, host.as_str()), (None, HOST));
+        } else {
+            let dst = SocketAddr::from((ip, PORT));
+            assert_eq!(write, Some(("first", UdpTarget::Addr(dst))));
+            assert_eq!((source, host.as_str()), (Some(ip.into()), ""));
+        }
+        assert_no_dns_query(&dns);
     }
 
     #[tokio::test]

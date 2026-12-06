@@ -47,9 +47,17 @@ pub(crate) mod test_support {
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
     type Writes = mpsc::Receiver<(&'static str, UdpTarget)>;
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum EchoMode {
+        Literal,
+        Named,
+        #[cfg(feature = "listener-socks5")]
+        Bound,
+    }
+
     struct EchoProxy {
         name: &'static str,
-        name_capable: bool,
+        mode: EchoMode,
         health: ProxyHealth,
         writes: mpsc::Sender<(&'static str, UdpTarget)>,
     }
@@ -85,14 +93,18 @@ pub(crate) mod test_support {
             metadata: &Metadata,
         ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
             let name = match metadata.domain_udp_target() {
-                Some((host, port)) if self.name_capable => Some(UdpTarget::named(host, port)),
-                Some(_) => return Err(MeowError::NotSupported("literal-only outbound".into())),
+                Some(_) if matches!(self.mode, EchoMode::Literal) => {
+                    return Err(MeowError::NotSupported("literal-only outbound".into()));
+                }
+                Some((host, port)) => Some(UdpTarget::named(host, port)),
                 None => None,
             };
             let (tx, rx) = mpsc::channel(4);
             Ok(Box::new(EchoConn {
                 proxy: self.name,
                 name,
+                #[cfg(feature = "listener-socks5")]
+                mode: self.mode,
                 writes: self.writes.clone(),
                 tx,
                 rx: Mutex::new(rx),
@@ -103,6 +115,8 @@ pub(crate) mod test_support {
     struct EchoConn {
         proxy: &'static str,
         name: Option<UdpTarget>,
+        #[cfg(feature = "listener-socks5")]
+        mode: EchoMode,
         writes: mpsc::Sender<(&'static str, UdpTarget)>,
         tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
         rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
@@ -123,10 +137,16 @@ pub(crate) mod test_support {
                         addr.ip().is_unspecified(),
                         "name-bound write needs no local address"
                     );
-                    (
-                        name.clone(),
-                        SocketAddr::from(([203, 0, 113, 12], addr.port())),
-                    )
+                    // Native bound UDP (such as VMess CommandUDP) carries
+                    // no source on the wire and reports its bound address.
+                    let reply = SocketAddr::from(([203, 0, 113, 12], addr.port()));
+                    #[cfg(feature = "listener-socks5")]
+                    let reply = if matches!(self.mode, EchoMode::Bound) {
+                        *addr
+                    } else {
+                        reply
+                    };
+                    (name.clone(), reply)
                 }
                 None => (UdpTarget::Addr(*addr), *addr),
             };
@@ -148,9 +168,22 @@ pub(crate) mod test_support {
         ipv6: bool,
         name_capable: bool,
     ) -> (Tunnel, UdpSocket, Writes) {
+        let mode = if name_capable {
+            EchoMode::Named
+        } else {
+            EchoMode::Literal
+        };
+        route_fixture_with(ipv6, mode, "").await
+    }
+
+    pub(crate) async fn route_fixture_with(
+        ipv6: bool,
+        mode: EchoMode,
+        extra_yaml: &str,
+    ) -> (Tunnel, UdpSocket, Writes) {
         let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut raw = meow_config::parse_raw_yaml(&format!(
-            "ipv6: {ipv6}\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  use-system-hosts: false\n  nameserver: ['{}']\n  fake-ip-range: 198.18.0.1/16\n",
+            "ipv6: {ipv6}\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  use-system-hosts: false\n  nameserver: ['{}']\n  fake-ip-range: 198.18.0.1/16\n{extra_yaml}",
             dns.local_addr().unwrap()
         ))
         .unwrap();
@@ -166,7 +199,7 @@ pub(crate) mod test_support {
         for name in ["first", "second"] {
             let adapter = EchoProxy {
                 name,
-                name_capable,
+                mode,
                 health: ProxyHealth::new(),
                 writes: tx.clone(),
             };
