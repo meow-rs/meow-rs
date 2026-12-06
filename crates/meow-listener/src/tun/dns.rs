@@ -2759,19 +2759,89 @@ pub(crate) mod linux {
     /// the platform contract; these target-keyed copies exist solely so the
     /// guard writer never has to destroy another canonical target's baseline
     /// in order to prepare the current target's first overwrite.
-    fn target_archive_path(sidecar: &Path, target: &[u8]) -> PathBuf {
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(target);
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes);
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut encoded = String::with_capacity(digest.len() * 2);
         for byte in digest {
             encoded.push(HEX[(byte >> 4) as usize] as char);
             encoded.push(HEX[(byte & 0x0f) as usize] as char);
         }
-        let name = format!("{}.target-{}", target_file_name(sidecar), encoded);
+        encoded
+    }
+
+    fn target_archive_path(sidecar: &Path, target: &[u8]) -> PathBuf {
+        let name = format!(
+            "{}.target-{}",
+            target_file_name(sidecar),
+            sha256_hex(target)
+        );
         sidecar
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .join(name)
+    }
+
+    fn targetless_archive_bytes(journal: &BackupJournal) -> Vec<u8> {
+        meow_common::encode_system_dns_backup_journal(journal.state, &journal.payload)
+    }
+
+    fn targetless_archive_path(sidecar: &Path, journal: &BackupJournal) -> PathBuf {
+        let encoded = targetless_archive_bytes(journal);
+        let name = format!(
+            "{}.targetless-{}",
+            target_file_name(sidecar),
+            sha256_hex(&encoded)
+        );
+        sidecar
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join(name)
+    }
+
+    fn read_targetless_backup_archive(sidecar: &Path) -> io::Result<Option<BackupJournal>> {
+        let Some(parent) = sidecar.parent() else {
+            return Ok(None);
+        };
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let prefix = format!("{}.targetless-", target_file_name(sidecar));
+        let mut candidates = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(digest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                continue;
+            }
+            let Some(journal) = read_backup_journal(&entry.path())? else {
+                continue;
+            };
+            if journal.target.is_none()
+                && !candidates.iter().any(|candidate: &BackupJournal| {
+                    candidate.state == journal.state && candidate.payload == journal.payload
+                })
+            {
+                candidates.push(journal);
+            }
+        }
+        if candidates.len() == 1 {
+            Ok(candidates.pop())
+        } else {
+            // Two different identity-less baselines cannot be attributed to
+            // one target. Preserve both and fail closed rather than guessing.
+            Ok(None)
+        }
     }
 
     fn read_backup_journal_for_target(
@@ -2786,16 +2856,12 @@ pub(crate) mod linux {
             return Ok(fixed);
         }
         match read_backup_journal(&target_archive_path(sidecar, target_bytes))? {
-            Some(journal)
-                if meow_common::system_dns_backup_journal_matches_target(
-                    &journal,
-                    target_bytes,
-                ) =>
-            {
-                Ok(Some(journal))
+            Some(journal) if journal.target.as_deref() == Some(target_bytes) => {
+                return Ok(Some(journal));
             }
-            _ => Ok(None),
+            _ => {}
         }
+        read_targetless_backup_archive(sidecar)
     }
 
     fn archive_foreign_backup_journal(
@@ -2804,22 +2870,26 @@ pub(crate) mod linux {
         fixed: Option<&BackupJournal>,
     ) -> io::Result<()> {
         let Some(journal) = fixed else { return Ok(()) };
-        let Some(foreign_target) = journal.target.as_deref() else {
-            // v1 and legacy raw sidecars carry no target proof. Their upgrade
-            // compatibility is unchanged: they remain in the shared slot until
-            // the first same-path consumption, but cannot be archived by identity.
-            return Ok(());
-        };
-        if foreign_target == current_target.as_os_str().as_bytes() {
-            return Ok(());
+        if let Some(foreign_target) = journal.target.as_deref() {
+            if foreign_target == current_target.as_os_str().as_bytes() {
+                return Ok(());
+            }
+            return write_file_atomically(
+                &target_archive_path(sidecar, foreign_target),
+                &meow_common::encode_system_dns_backup_journal_for_target(
+                    journal.state,
+                    foreign_target,
+                    &journal.payload,
+                ),
+            );
         }
+        // v1 and legacy raw frames have no target to key on. Preserve their
+        // canonical bytes under a content identity before the shared fixed
+        // slot is repurposed; consumption later succeeds only when exactly
+        // one distinct identity-less baseline survives.
         write_file_atomically(
-            &target_archive_path(sidecar, foreign_target),
-            &meow_common::encode_system_dns_backup_journal_for_target(
-                journal.state,
-                foreign_target,
-                &journal.payload,
-            ),
+            &targetless_archive_path(sidecar, journal),
+            &targetless_archive_bytes(journal),
         )
     }
 
@@ -5225,6 +5295,104 @@ pub(crate) mod linux {
             );
             reset_generations();
             let _ = fs::remove_dir_all(root);
+        }
+
+        /// A v1 or raw legacy sidecar has no target field, but it is still
+        /// the only copy of X's pre-guard resolver file. Repurposing the
+        /// shared fixed slot for Y must first preserve that identity-less
+        /// frame; after the link returns to X, the single surviving legacy
+        /// archive is the recovery baseline rather than public DNS.
+        fn legacy_targetless_sidecar_survives_cancelled_target_switch(versioned: bool) {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let suffix = if versioned { "v1" } else { "raw" };
+            let (root, active, sidecar) = fixture(&format!("legacy-switch-{suffix}"));
+            let target_x = root.join("resolv.conf.x");
+            let target_y = root.join("resolv.conf.y");
+            let user_x = b"nameserver 192.0.2.1\n";
+            let user_y = b"nameserver 203.0.113.10\n";
+            fs::write(
+                &target_x,
+                super::guard_content("198.18.0.2".parse().unwrap(), 1),
+            )
+            .unwrap();
+            fs::write(&target_y, user_y).unwrap();
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+            if versioned {
+                fs::write(
+                    &sidecar,
+                    meow_common::encode_system_dns_backup_journal(
+                        meow_common::SystemDnsJournalState::Guarded,
+                        user_x,
+                    ),
+                )
+                .unwrap();
+            } else {
+                fs::write(&sidecar, user_x).unwrap();
+            }
+
+            fs::remove_file(&active).unwrap();
+            std::os::unix::fs::symlink(&target_y, &active).unwrap();
+            let control_y = LinuxGuardInstallControl::new();
+            cancel_after_fill_for_test(&active, control_y.clone());
+            assert!(
+                install_guard_at(
+                    "198.18.0.3".parse().unwrap(),
+                    &control_y,
+                    meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                    active.clone(),
+                    sidecar.clone(),
+                )
+                .unwrap()
+                .is_none(),
+                "the target-Y install is cancelled before ownership"
+            );
+            assert_eq!(fs::read(&target_y).unwrap(), user_y);
+            let targetless_archives = fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("resolv.conf.meow-backup.targetless-")
+                })
+                .count();
+            assert_eq!(
+                targetless_archives, 1,
+                "the identity-less legacy sidecar must be archived before Y repurposes the fixed slot"
+            );
+
+            fs::remove_file(&active).unwrap();
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+            let control_z = LinuxGuardInstallControl::new();
+            let (backup_z, _registration_z, generation_z) = install_guard_at(
+                "198.18.0.4".parse().unwrap(),
+                &control_z,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup_z, generation_z).unwrap();
+            assert_eq!(
+                fs::read(&target_x).unwrap(),
+                user_x,
+                "the archived legacy sidecar must restore X's original bytes"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        #[test]
+        fn legacy_v1_sidecar_survives_cancelled_target_switch() {
+            legacy_targetless_sidecar_survives_cancelled_target_switch(true);
+        }
+
+        #[test]
+        fn legacy_raw_sidecar_survives_cancelled_target_switch() {
+            legacy_targetless_sidecar_survives_cancelled_target_switch(false);
         }
 
         /// systemd-resolved commonly makes /etc/resolv.conf a symlink. The
