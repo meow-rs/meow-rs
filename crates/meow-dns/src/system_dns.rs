@@ -1353,8 +1353,18 @@ pub(crate) mod linux {
 
     #[cfg(test)]
     thread_local! {
+        static AFTER_TARGET_RESOLVE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
         static AFTER_ACTIVE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    fn run_after_target_resolve_hook() {
+        let hook = AFTER_TARGET_RESOLVE_HOOK.with(|hook| hook.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     #[cfg(test)]
@@ -1382,6 +1392,18 @@ pub(crate) mod linux {
             && fs::read(target).is_ok_and(|bytes| bytes.as_slice() == expected)
     }
 
+    /// A read failure is evidence only while the same canonical target still
+    /// fails in the same way. If the symlink moved away, or the file became
+    /// readable again, the failure belongs to a retired generation.
+    fn active_target_error_unchanged(
+        logical_path: &std::path::Path,
+        target: &std::path::Path,
+        kind: io::ErrorKind,
+    ) -> bool {
+        canonical_target(logical_path) == target
+            && fs::read(target).is_err_and(|error| error.kind() == kind)
+    }
+
     impl SystemDnsBackend for LinuxBackend {
         fn discover(
             &self,
@@ -1391,9 +1413,31 @@ pub(crate) mod linux {
             // symlink switch must not let one read supply the active bytes
             // while a later resolution supplies the sidecar's target identity.
             let target = canonical_target(&self.active);
-            let active = fs::read_to_string(&target).map_err(SystemDnsError::io)?;
+            #[cfg(test)]
+            run_after_target_resolve_hook();
+            let active_bytes = match fs::read(&target) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    if !active_target_error_unchanged(&self.active, &target, error.kind()) {
+                        return Err(SystemDnsError::Stale);
+                    }
+                    return Err(SystemDnsError::io(error));
+                }
+            };
             #[cfg(test)]
             run_after_active_read_hook();
+            let active = match String::from_utf8(active_bytes.clone()) {
+                Ok(active) => active,
+                Err(error) => {
+                    if !active_target_bytes_unchanged(&self.active, &target, &active_bytes) {
+                        return Err(SystemDnsError::Stale);
+                    }
+                    return Err(SystemDnsError::io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        error,
+                    )));
+                }
+            };
             // Two distinct signals: the file marker says the override has
             // landed on disk; the registry guard says the install has
             // begun. Between pre-registration and the rewrite the file is
@@ -1402,6 +1446,9 @@ pub(crate) mod linux {
             // keep receiving queries pointed at the overridden system view.
             let guard_active = active.contains(GUARD_MARKER);
             if !guard_active && active.contains(PUBLIC_RECOVERY_MARKER) {
+                if !active_target_bytes_unchanged(&self.active, &target, active.as_bytes()) {
+                    return Err(SystemDnsError::Stale);
+                }
                 return Err(SystemDnsError::Empty(Arc::from(
                     "active resolv.conf is meow's public-resolver recovery text",
                 )));
@@ -1592,6 +1639,74 @@ pub(crate) mod linux {
             assert!(
                 matches!(result, Err(SystemDnsError::Stale)),
                 "unmarked X bytes must not survive the switch to Y: {result:?}"
+            );
+        }
+
+        /// A failed read of the old canonical target is also generationed
+        /// evidence. If the symlink moved to Y before X was removed, the
+        /// ENOENT belongs to the old generation and must retry immediately.
+        #[cfg(unix)]
+        #[test]
+        fn removed_old_target_after_switch_is_stale_not_cached_io() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let target_x = dir.path().join("resolv.conf.x");
+            let target_y = dir.path().join("resolv.conf.y");
+            let sidecar = dir.path().join("backup");
+            fs::write(&target_x, "nameserver 192.0.2.1\n").unwrap();
+            fs::write(&target_y, "nameserver 203.0.113.10\n").unwrap();
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+
+            let hook_active = active.clone();
+            let hook_target_x = target_x.clone();
+            let hook_target_y = target_y;
+            AFTER_TARGET_RESOLVE_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::remove_file(&hook_active).unwrap();
+                    std::os::unix::fs::symlink(&hook_target_y, &hook_active).unwrap();
+                    fs::remove_file(&hook_target_x).unwrap();
+                }));
+            });
+            let result =
+                LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default());
+            assert!(
+                matches!(result, Err(SystemDnsError::Stale)),
+                "X's ENOENT must not become a cacheable failure after the switch to Y: {result:?}"
+            );
+        }
+
+        /// The public-recovery classifier is an early error return too: it
+        /// may only be cached when the marked bytes still belong to the active
+        /// canonical target generation.
+        #[cfg(unix)]
+        #[test]
+        fn public_recovery_target_switch_is_stale_not_cached_empty() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let target_x = dir.path().join("resolv.conf.x");
+            let target_y = dir.path().join("resolv.conf.y");
+            let sidecar = dir.path().join("backup");
+            fs::write(
+                &target_x,
+                format!("# meow recovery: {PUBLIC_RECOVERY_MARKER}\nnameserver 1.1.1.1\n"),
+            )
+            .unwrap();
+            fs::write(&target_y, "nameserver 203.0.113.10\n").unwrap();
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+
+            let hook_active = active.clone();
+            let hook_target_y = target_y;
+            AFTER_ACTIVE_READ_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::remove_file(&hook_active).unwrap();
+                    std::os::unix::fs::symlink(&hook_target_y, &hook_active).unwrap();
+                }));
+            });
+            let result =
+                LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default());
+            assert!(
+                matches!(result, Err(SystemDnsError::Stale)),
+                "the old target's recovery marker must not be cached after the switch: {result:?}"
             );
         }
 
