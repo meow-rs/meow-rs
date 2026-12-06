@@ -2135,6 +2135,24 @@ pub(crate) mod linux {
         }
     }
 
+    /// Wait for the process-local serialization edge without making startup
+    /// cancellation captive to it. The cross-process flock below already
+    /// polls for cancellation; this in-memory edge must obey the same rule or
+    /// an abandoned install would keep its device Arc alive behind a peer.
+    fn lock_resolv_conf_file_for_install(
+        control: &LinuxGuardInstallControl,
+    ) -> Option<parking_lot::MutexGuard<'static, ()>> {
+        loop {
+            if !control.pending() {
+                return None;
+            }
+            if let Some(guard) = RESOLV_CONF_FILE_LOCK.try_lock() {
+                return control.pending().then_some(guard);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum InstallState {
         Pending,
@@ -4072,7 +4090,9 @@ pub(crate) mod linux {
             u64,
         )>,
     > {
-        let _file = RESOLV_CONF_FILE_LOCK.lock();
+        let Some(_file) = lock_resolv_conf_file_for_install(control) else {
+            return Ok(None);
+        };
         let Some(_transfer_lock) = ResolvConfTransferLock::acquire_cancellable(&path, control)?
         else {
             return Ok(None);
@@ -5164,6 +5184,51 @@ pub(crate) mod linux {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+        }
+
+        /// The process-local mutex is only an in-memory serialization edge,
+        /// but a cancelled install must retire while another worker still
+        /// holds it. Otherwise the abandoned blocking closure keeps its
+        /// captive device Arc alive behind a purely local wait.
+        #[test]
+        fn cancellation_retires_install_waiting_for_process_lock() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("process-lock-cancel");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let file_guard = super::RESOLV_CONF_FILE_LOCK.lock();
+
+            let control = LinuxGuardInstallControl::new();
+            let worker_control = control.clone();
+            let worker_active = active.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+                let result = install_guard_at(
+                    "198.18.0.2".parse().unwrap(),
+                    &worker_control,
+                    installation,
+                    worker_active,
+                    sidecar,
+                )
+                .map(|installed| installed.is_some())
+                .map_err(|error| error.to_string());
+                let _ = tx.send(result);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            control.cancel();
+
+            let prompt = rx.recv_timeout(std::time::Duration::from_millis(250)).ok();
+            drop(file_guard);
+            worker.join().unwrap();
+            let result = prompt.unwrap_or_else(|| {
+                panic!("cancellation remained queued behind the process-local lock")
+            });
+            assert_eq!(result, Ok(false));
+            assert_eq!(fs::read(&active).unwrap(), user);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
         }
 
         /// Older meow builds could restore a bind-mounted file in place. If
