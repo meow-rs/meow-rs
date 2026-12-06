@@ -384,6 +384,23 @@ struct TunDevice {
     system_dns_registration: meow_common::SystemDnsRegistration,
 }
 
+/// Linux promised an OS-resolver redirect whenever fake-ip `dns-hijack` is
+/// active. A guard that failed — or one that was cancelled before becoming
+/// active — therefore cannot be just another optional startup decoration:
+/// readiness without it would be silent false success.
+#[cfg(target_os = "linux")]
+fn require_linux_dns_guard(
+    outcome: io::Result<Option<dns::DnsGuard>>,
+) -> io::Result<Option<dns::DnsGuard>> {
+    match outcome {
+        Ok(Some(guard)) => Ok(Some(guard)),
+        Ok(None) => Err(io::Error::other(
+            "linux dns-guard install did not become active",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
 pub struct TunListener {
     tunnel: Tunnel,
     cfg: TunListenerConfig,
@@ -970,6 +987,15 @@ impl TunListener {
                             "dns-guard spawn_blocking panicked: {join_err}"
                         )))
                     })?;
+                    #[cfg(target_os = "linux")]
+                    let g = match require_linux_dns_guard(g) {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            return Err(Box::new(io::Error::other(format!(
+                                "dns-guard setup failed: {error}"
+                            ))));
+                        }
+                    };
                     let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
                     let dns_active = g.is_some();
                     info!("dns-guard setup took {dns_ms:.0}ms (active: {dns_active})");
@@ -1870,6 +1896,23 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+
+    /// Linux cannot treat a missing OS-resolver redirect as an active guard:
+    /// both the file-algebra error and a cancelled/not-active install must
+    /// fail TUN startup rather than let readiness report a silent illusory
+    /// hijack.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_dns_guard_failure_is_a_startup_error() {
+        assert!(
+            super::require_linux_dns_guard(Err(io::Error::other("injected EBUSY"))).is_err(),
+            "replacement failure must propagate instead of degrading to None"
+        );
+        assert!(
+            super::require_linux_dns_guard(Ok(None)).is_err(),
+            "an install that never became active must not be reported as a ready guard"
+        );
+    }
 
     #[test]
     fn forwarded_fake_ip_routes_include_the_configured_ipv6_pool() {

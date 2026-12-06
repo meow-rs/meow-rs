@@ -58,6 +58,12 @@ the canonical, in-repo source a release is cut from.
 
 - **Breaking:** omitted `strict` now uses strict admission for operator-authored routing policy. Malformed or unknown `rules:` entries, unresolved `RULE-SET` references (including nested/logic uses), defective dead-domain or accidental match-all domain payloads, strict-checked `sub-rules:` defects, and malformed local `file:`/`inline:` rule-provider entries now fail config validation instead of being silently skipped. Set `strict: false` explicitly to retain the previous lenient rule behavior. This split does not broaden default strictness for proxies, DNS, provider definitions, remote HTTP payloads/caches, subscriptions, or subscription-contributed rules; `strict: true` keeps its existing broader opt-in meaning. `PUT /configs?force=true` may still degrade unrelated defects, but it no longer persists a candidate whose rules violate the policy that candidate declares, and rejected reloads leave the committed document and live routing untouched. Rule diagnostics now name the source, original one-based item number, quoted item, provider/file, and underlying reason. (#1062)
 
+- Linux TUN startup now fails closed when the `/etc/resolv.conf` dns-guard
+  cannot be installed (for example on a bind-mounted file that rejects the
+  atomic replacement with `EBUSY`). Previously the listener still reported
+  ready with `dns-hijack` enabled even though the promised OS-resolver
+  redirect was absent.
+
 ### Fixed
 
 - Accept quoted decimal outbound proxy ports in static nodes and providers, with separate diagnostics for missing, invalid, and out-of-range values.

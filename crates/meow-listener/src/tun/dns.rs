@@ -12,9 +12,11 @@
 //! installs the DNS server addresses on all active adapters, and
 //! restores the original configuration on drop.
 //!
-//! Individual failures are logged and skipped: a DNS configuration error
-//! does not abort the TUN listener startup, and a recovery failure is
-//! similarly non-fatal.
+//! On Linux a failed install is fatal to TUN startup: the configuration
+//! promised an OS-resolver redirect, and reporting readiness without it
+//! would be silent false success. Other platforms retain their historical
+//! per-service/per-adapter degradation. Recovery failures are non-fatal but
+//! preserve their self-reference exclusions.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -161,21 +163,27 @@ impl DnsGuard {
     /// local DNS server (`tun/local_dns.rs`).
     #[cfg(not(target_os = "linux"))]
     pub(super) fn setup(addrs: GuardAddrs) -> Option<Self> {
-        Self::setup_inner(addrs)
+        match Self::setup_inner(addrs) {
+            Ok(guard) => guard,
+            Err(error) => {
+                warn!("tun dns-guard: failed to configure DNS: {error}");
+                None
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn setup_with_control(
         addrs: GuardAddrs,
         control: &LinuxGuardInstallControl,
-    ) -> Option<Self> {
+    ) -> std::io::Result<Option<Self>> {
         Self::setup_inner(addrs, control)
     }
 
     fn setup_inner(
         addrs: GuardAddrs,
         #[cfg(target_os = "linux")] control: &LinuxGuardInstallControl,
-    ) -> Option<Self> {
+    ) -> std::io::Result<Option<Self>> {
         #[cfg(not(target_os = "linux"))]
         let system_dns_registration =
             meow_common::register_system_dns_guard(BTreeSet::from(addrs.own));
@@ -191,14 +199,14 @@ impl DnsGuard {
                     }
                     windows::clear_dns_cache();
                     debug!("tun dns-guard: DNS set to 127.0.0.1 / ::1 (loopback)");
-                    Some(Self {
+                    Ok(Some(Self {
                         backup,
                         system_dns_registration: Some(system_dns_registration),
-                    })
+                    }))
                 }
                 Err(e) => {
                     warn!("tun dns-guard: failed to back up DNS settings: {e}");
-                    None
+                    Ok(None)
                 }
             }
         }
@@ -222,14 +230,14 @@ impl DnsGuard {
                         .into_iter()
                         .filter(|entry| persisted.iter().any(|id| id == &entry.service_id))
                         .collect();
-                    Some(Self {
+                    Ok(Some(Self {
                         backup,
                         system_dns_registration: Some(system_dns_registration),
-                    })
+                    }))
                 }
                 Err(e) => {
                     warn!("tun dns-guard: failed to back up DNS settings: {e}");
-                    None
+                    Ok(None)
                 }
             }
         }
@@ -250,22 +258,23 @@ impl DnsGuard {
             match linux::install_guard(dns_addr, control, installation) {
                 Ok(Some((backup, system_dns_registration, guard_generation))) => {
                     debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
-                    Some(Self {
+                    Ok(Some(Self {
                         backup: Some(backup),
                         guard_generation,
                         system_dns_registration: Some(system_dns_registration),
-                    })
+                    }))
                 }
                 Ok(None) => {
                     debug!("tun dns-guard: cancelled Linux install did not become active");
-                    None
+                    Ok(None)
                 }
-                Err(e) => {
+                Err(error) => {
                     // Dropping the installation abandons its pre-registration
                     // unless install_guard already preserved it after a
-                    // failed rollback of a live override.
-                    warn!("tun dns-guard: failed to configure DNS: {e}");
-                    None
+                    // failed rollback of a live override. The error itself
+                    // must remain fatal to TUN startup: without the resolver
+                    // redirect, reporting Ready would be silent false success.
+                    Err(error)
                 }
             }
         }
@@ -273,7 +282,7 @@ impl DnsGuard {
         {
             let _ = (addrs.dns, addrs.own);
             debug!("tun dns-guard: no DNS backend for this platform; skipping");
-            None
+            Ok(None)
         }
     }
 }
