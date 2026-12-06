@@ -348,6 +348,33 @@ fn dns_pick_outside_payload_lease() -> bool {
         && DNS_UDP_SELECTION.try_with(|()| ()).is_err()
 }
 
+/// Scope a freshly allocated UDP front lease. A DNS-via-proxy association
+/// that has no lease of its own yet must mark the scope before the first
+/// dispatch: otherwise each dispatch would mistake the fresh lease for the
+/// payload association's and shadow it with another one-shot lease.
+async fn scope_fresh_udp_front_lease<T>(
+    state: RefCell<UdpFrontLeaseState>,
+    future: impl Future<Output = T>,
+) -> (T, RefCell<UdpFrontLeaseState>) {
+    if dns_pick_outside_payload_lease() {
+        let scoped = UDP_FRONT_LEASE.scope(state, DNS_UDP_SELECTION.scope((), future));
+        tokio::pin!(scoped);
+        let result = scoped.as_mut().await;
+        let state = scoped
+            .take_value()
+            .expect("UDP dial scope retains its lease");
+        (result, state)
+    } else {
+        let scoped = UDP_FRONT_LEASE.scope(state, future);
+        tokio::pin!(scoped);
+        let result = scoped.as_mut().await;
+        let state = scoped
+            .take_value()
+            .expect("UDP dial scope retains its lease");
+        (result, state)
+    }
+}
+
 #[derive(Default)]
 struct UdpFrontLeaseState {
     /// Convergence state only: the group object's allocation identity maps
@@ -370,14 +397,17 @@ struct UdpFrontLeaseState {
 pub struct UdpSelectionLease(RefCell<UdpFrontLeaseState>);
 
 impl UdpSelectionLease {
-    /// Run a dial with the picks from any earlier attempt on this lease.
+    /// Run a dial with the picks from any earlier attempt on this lease. An
+    /// active outer lease wins — nested protocol preparation belongs to that
+    /// association — unless this is DNS-via-proxy traffic, which receives an
+    /// independent lease rather than replaying the payload's member.
     pub async fn dial<T>(&mut self, future: impl Future<Output = T>) -> T {
-        let scoped = UDP_FRONT_LEASE.scope(std::mem::take(&mut self.0), future);
-        tokio::pin!(scoped);
-        let result = scoped.as_mut().await;
-        self.0 = scoped
-            .take_value()
-            .expect("UDP dial scope retains its lease");
+        if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() && !dns_pick_outside_payload_lease() {
+            return future.await;
+        }
+        let (result, state) =
+            scope_fresh_udp_front_lease(std::mem::take(&mut self.0), future).await;
+        self.0 = state;
         result
     }
 }
@@ -540,19 +570,16 @@ pub(crate) async fn inherit_or_scope_udp_front_lease<T>(f: impl Future<Output = 
         // inside another association's name→literal retry dial; otherwise a
         // consistent-hashing group would replay the payload member rather
         // than hashing the nameserver destination itself.
-        return UDP_FRONT_LEASE
-            .scope(
-                RefCell::new(UdpFrontLeaseState::default()),
-                DNS_UDP_SELECTION.scope((), f),
-            )
-            .await;
+        return scope_fresh_udp_front_lease(RefCell::new(UdpFrontLeaseState::default()), f)
+            .await
+            .0;
     }
     if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() {
         f.await
     } else {
-        UDP_FRONT_LEASE
-            .scope(RefCell::new(UdpFrontLeaseState::default()), f)
+        scope_fresh_udp_front_lease(RefCell::new(UdpFrontLeaseState::default()), f)
             .await
+            .0
     }
 }
 
@@ -579,16 +606,16 @@ pub(crate) fn replace_udp_front_lease_order_from(len: usize, exit: &Arc<dyn Prox
 /// movement remain available to later rounds.
 #[cfg(feature = "masque")]
 pub(crate) async fn with_udp_front_lease<T>(f: impl Future<Output = T>) -> (T, UdpFrontLeasePath) {
-    UDP_FRONT_LEASE
-        .scope(
-            std::cell::RefCell::new(UdpFrontLeaseState::default()),
-            async {
-                let output = f.await;
-                let events = UDP_FRONT_LEASE.with(|lease| lease.borrow().events.clone());
-                (output, UdpFrontLeasePath { events })
-            },
-        )
-        .await
+    let ((output, events), _) = scope_fresh_udp_front_lease(
+        std::cell::RefCell::new(UdpFrontLeaseState::default()),
+        async {
+            let output = f.await;
+            let events = UDP_FRONT_LEASE.with(|lease| lease.borrow().events.clone());
+            (output, events)
+        },
+    )
+    .await;
+    (output, UdpFrontLeasePath { events })
 }
 
 /// Replay `key`'s leased UDP pick when one exists, otherwise commit and

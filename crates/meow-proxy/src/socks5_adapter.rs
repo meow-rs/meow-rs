@@ -795,7 +795,11 @@ impl ProxyAdapter for Socks5Adapter {
                     MeowError::Io(e)
                 }
             };
-            let (conn, bound) = match self.dialer.dial_udp_conn(target.clone(), internal).await {
+            let mut selection_lease = crate::group::UdpSelectionLease::default();
+            let (conn, bound) = match selection_lease
+                .dial(self.dialer.dial_udp_conn(target.clone(), internal))
+                .await
+            {
                 Ok(conn) => (conn, target),
                 Err(e)
                     if e.kind() == std::io::ErrorKind::Unsupported
@@ -805,9 +809,8 @@ impl ProxyAdapter for Socks5Adapter {
                     // locally and redial the literal (pre-#657 behavior,
                     // still fail-closed through the same chain).
                     let addr = self.resolve_relay(&relay).await?;
-                    match self
-                        .dialer
-                        .dial_udp_conn(UdpTarget::Addr(addr), internal)
+                    match selection_lease
+                        .dial(self.dialer.dial_udp_conn(UdpTarget::Addr(addr), internal))
                         .await
                     {
                         Ok(conn) => (conn, UdpTarget::Addr(addr)),
@@ -2096,6 +2099,174 @@ mod tests {
         .unwrap();
         assert_eq!(&buf[..n], b"reply");
         assert_eq!(src, inner);
+    }
+
+    /// A direct DNS-via-proxy dial has no tunnel-owned outer lease. The
+    /// adapter's own name→literal fallback must still be one selection
+    /// lease: consistent hashing keys the empty single-label name and its
+    /// resolved loopback literal to different members in a seven-member
+    /// group, so a per-dispatch lease observably splits the retry.
+    #[tokio::test]
+    async fn dns_chained_udp_literal_fallback_replays_consistent_hash_member() {
+        use crate::dialer::{DialerTarget, NamedProxyDialer};
+        use crate::group::load_balance::{LbStrategy, LoadBalanceGroup};
+        use meow_common::{DelayHistory, Proxy};
+
+        struct IdlePacketConn;
+        #[async_trait]
+        impl ProxyPacketConn for IdlePacketConn {
+            async fn read_packet(&self, _buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
+                Ok(buf.len())
+            }
+            fn local_addr(&self) -> Result<SocketAddr> {
+                Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345))
+            }
+            fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct LeaseLeaf {
+            name: String,
+            server_addr: SocketAddr,
+            health: ProxyHealth,
+            seen: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl ProxyAdapter for LeaseLeaf {
+            fn name(&self) -> &str {
+                &self.name
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Trojan
+            }
+            fn addr(&self) -> &str {
+                "front.invalid:443"
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+                let stream = TcpStream::connect(self.server_addr)
+                    .await
+                    .map_err(MeowError::Io)?;
+                Ok(Box::new(stream))
+            }
+            async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+                if !metadata.host.is_empty() {
+                    self.seen
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(format!("name:{}", metadata.host));
+                    return Err(MeowError::NotSupported(
+                        "front cannot carry domain UDP targets".into(),
+                    ));
+                }
+                self.seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(format!(
+                        "addr:{}",
+                        metadata.dst_ip.expect("literal fallback carries dst_ip")
+                    ));
+                Ok(Box::new(IdlePacketConn))
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+        }
+
+        impl Proxy for LeaseLeaf {
+            fn alive(&self) -> bool {
+                self.health.alive()
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                self.health.alive()
+            }
+            fn last_delay(&self) -> u16 {
+                1
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                1
+            }
+            fn delay_history(&self) -> Vec<DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        // Wildcard BND makes the association target the adapter's server
+        // name (`localhost`). With seven members the consistent hashes of
+        // that single-label target's empty key and either loopback literal
+        // (`127.0.0.1` or `::1`) are distinct, independent of resolver
+        // family ordering.
+        let wildcard: SocketAddr = "0.0.0.0:5300".parse().unwrap();
+        let (srv, _server) = spawn_associate_server(wildcard, REPLY_SUCCESS).await;
+        let leaves: Vec<Arc<LeaseLeaf>> = (0..7)
+            .map(|index| {
+                Arc::new(LeaseLeaf {
+                    name: format!("M{index}"),
+                    server_addr: srv,
+                    health: ProxyHealth::new(),
+                    seen: std::sync::Mutex::new(Vec::new()),
+                })
+            })
+            .collect();
+        let members: Vec<Arc<dyn Proxy>> = leaves
+            .iter()
+            .map(|leaf| Arc::clone(leaf) as Arc<dyn Proxy>)
+            .collect();
+        let group: Arc<dyn Proxy> = Arc::new(LoadBalanceGroup::new(
+            "front",
+            members,
+            LbStrategy::ConsistentHashing,
+        ));
+        let registry = crate::dialer::ProxyRegistry::default();
+        registry.publish(Arc::new(std::collections::HashMap::from([(
+            SmolStr::from("front"),
+            group,
+        )])));
+        let dialer: Arc<dyn crate::dialer::TcpDialer> =
+            Arc::new(NamedProxyDialer::new(DialerTarget::new("front", &registry)));
+        let adapter = Socks5Adapter::new("s", "localhost", srv.port(), None, false, false, dialer)
+            .with_udp(true);
+        let meta = meta_with_ipv4(Ipv4Addr::new(8, 8, 8, 8), 53);
+        let conn = meow_common::socket_protect::dns_via_proxy_dial_scope(adapter.dial_udp(&meta))
+            .await
+            .expect("the literal fallback through the pinned member succeeds");
+        drop(conn);
+
+        let observations: Vec<Vec<String>> = leaves
+            .iter()
+            .map(|leaf| {
+                leaf.seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            })
+            .collect();
+        let both = observations
+            .iter()
+            .filter(|events| {
+                events.iter().any(|event| event.starts_with("name:"))
+                    && events.iter().any(|event| event.starts_with("addr:"))
+            })
+            .count();
+        assert_eq!(
+            both, 1,
+            "the literal retry must replay the member that refused Name: {observations:?}"
+        );
+        assert_eq!(
+            observations
+                .iter()
+                .filter(|events| !events.is_empty())
+                .count(),
+            1,
+            "no other consistent-hash member may participate in the retry: {observations:?}"
+        );
     }
 
     /// This adapter as a *front*: host-only metadata (the dialer layer's

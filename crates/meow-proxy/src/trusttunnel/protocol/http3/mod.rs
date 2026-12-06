@@ -131,7 +131,11 @@ impl QuicConnector {
         // whole lifetime — marking it internal would leave the front
         // permanently "unused" while user traffic flows (issue #555
         // boundary, the same rule hysteria2's association dial documents).
-        match dialer.dial_udp_conn(target.clone(), false).await {
+        let mut selection_lease = crate::group::UdpSelectionLease::default();
+        match selection_lease
+            .dial(dialer.dial_udp_conn(target.clone(), false))
+            .await
+        {
             Ok(conn) => {
                 let peer = match &target {
                     UdpTarget::Addr(addr) => *addr,
@@ -167,7 +171,10 @@ impl QuicConnector {
                 let mut last: Option<io::Error> = None;
                 let mut bound = None;
                 for peer in peers {
-                    match dialer.dial_udp_conn(UdpTarget::Addr(peer), false).await {
+                    match selection_lease
+                        .dial(dialer.dial_udp_conn(UdpTarget::Addr(peer), false))
+                        .await
+                    {
                         Ok(conn) => {
                             bound = Some((conn, peer));
                             break;
