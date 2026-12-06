@@ -2261,7 +2261,11 @@ pub(crate) mod linux {
         let mut parts: Vec<String> = Vec::new();
         for component in path.components() {
             match component {
-                std::path::Component::RootDir | std::path::Component::CurDir => {}
+                // Linux paths have no Windows prefix; the transfer module is
+                // compiled only for Linux, but keep the exhaustive arm clear.
+                std::path::Component::RootDir
+                | std::path::Component::CurDir
+                | std::path::Component::Prefix(_) => {}
                 std::path::Component::ParentDir => {
                     if parts.last().is_some_and(|part| part.as_str() != "..") {
                         parts.pop();
@@ -2270,11 +2274,8 @@ pub(crate) mod linux {
                     }
                 }
                 std::path::Component::Normal(part) => {
-                    parts.push(part.to_string_lossy().into_owned())
+                    parts.push(part.to_string_lossy().into_owned());
                 }
-                // Linux paths have no Windows prefix; the transfer module is
-                // compiled only for Linux, but keep the exhaustive arm clear.
-                std::path::Component::Prefix(_) => {}
             }
         }
         let mut normalized = if rooted {
