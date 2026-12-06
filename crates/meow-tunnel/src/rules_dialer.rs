@@ -129,13 +129,16 @@ impl RulesDialer {
 struct PeerPinnedPacketConn {
     inner: Box<dyn ProxyPacketConn>,
     peer: SocketAddr,
-    /// Whether an unspecified read source is single-target bookkeeping to
-    /// normalize to the pin (`true`) or wire garbage to drop (`false`).
+    /// Whether the conn is a remote-resolution transport (`true`) or a
+    /// wire-visible one — direct/compatible socket, WireGuard — (`false`).
     /// The dialer sets this from the SAME terminal probe that decided the
-    /// host-clearing: a retained-host dial means a remote-resolution
-    /// transport whose synthetic sources are bookkeeping; a cleared-host
-    /// dial means a wire-visible conn (direct/compatible/WireGuard), where
-    /// no legitimate datagram is ever unspecified.
+    /// host-clearing. On a remote-resolution transport the association is
+    /// single-target, the outer path is authenticated by the transport
+    /// itself, and the port is the only checkable wire identity: every
+    /// port-matching source — unspecified bookkeeping or the remote
+    /// resolver's divergent concrete answer for a name-bound association —
+    /// normalizes to the pin. On a wire-visible conn an unspecified source
+    /// is wire garbage and only the pin's own concrete replies pass.
     normalize_unspecified: bool,
 }
 
@@ -184,10 +187,32 @@ impl ProxyPacketConn for PeerPinnedPacketConn {
         loop {
             let (n, from) = self.inner.read_packet(buf).await?;
             let canonical = meow_common::canonical_socket_addr(from);
-            if canonical.ip().is_unspecified() {
-                if self.normalize_unspecified && canonical.port() == self.peer.port() {
+            if self.normalize_unspecified {
+                // Remote-resolution transport: the association is
+                // single-target by construction, so the port is the only
+                // checkable wire identity — and only as garbage
+                // discrimination. Unspecified sources are the transport's
+                // bookkeeping for "the association target". Divergent
+                // concrete sources are the remote resolver's legitimate
+                // answer once the host rides the wire as a name (the
+                // point of delegation is that the front's view may
+                // diverge from the bootstrap answer), and even for a
+                // literal target the outer path is authenticated by the
+                // transport itself — TLS, cipher, or the kernel-connected
+                // relay socket — so a concrete source proves nothing
+                // either way. Every accepted datagram normalizes to the
+                // pin: the consumer (quiche's connected path, the DNS
+                // client's peer check) must see the one endpoint it
+                // dialed. A mismatched port is garbage no single-target
+                // association can produce — dropped like before.
+                if canonical.port() == self.peer.port() {
                     return Ok((n, self.peer));
                 }
+                continue;
+            }
+            if canonical.ip().is_unspecified() {
+                // Wire-visible conn: no legitimate wire datagram is ever
+                // unspecified, so this is spoof garbage, not bookkeeping.
                 continue;
             }
             // Deliver the canonical form of the same endpoint, not the raw
@@ -230,58 +255,12 @@ impl ProxyPacketConn for PeerPinnedPacketConn {
     }
 }
 
-/// mihomo's `IsL3Protocol` for the adapter that would terminate this dial:
-/// a userspace-WireGuard or direct adapter has no use for a hostname — it
-/// can only dial an address — so the DNS dialer resolves before handing
-/// over and clears the host. The question is network-aware through the
-/// metadata (`ProxyAdapter::terminal_is_local_resolution`): leaf adapters
-/// answer from their type; a relay answers for its real terminal — the UDP
-/// exit an all-transparent chain collapses onto, or the TCP first hop that
-/// dials the final target verbatim when no non-transparent hop remains —
-/// neither of which any `unwrap_proxy` walk could see, because that API
-/// reports rematch leaves only. Other groups forward the question to the
-/// member they would select for this metadata (`touch = false`: a DNS
-/// housekeeping dial must not count as use); a chain is walked to its end.
-pub fn terminal_is_local(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bool {
-    // Group graphs are acyclic by config validation, but a dialer-proxy
-    // front resolves through the live registry — a provider-supplied member
-    // can route one back into itself (the shape `scoped_chain_dial` guards
-    // at dial time). The walk is iterative, so one budget covers the group
-    // unwraps and the front look-throughs together; every real chain is a
-    // handful of hops.
-    const MAX_WALK_STEPS: usize = 64;
-    let mut current = Arc::clone(adapter);
-    for _ in 0..MAX_WALK_STEPS {
-        // A transparent dialer-proxy wrapper borrows its inner's type tag —
-        // `Direct` would end the walk here with the wrong answer. Its flow
-        // terminates at the configured front, so classify through to it;
-        // the loop's ordinary unwrap logic walks the front's own groups.
-        if let Some(front) = current.transparent_dialer_front() {
-            current = front as Arc<dyn ProxyAdapter>;
-            continue;
-        }
-        if matches!(
-            current.adapter_type(),
-            AdapterType::Direct
-                | AdapterType::Compatible
-                | AdapterType::WireGuard
-                | AdapterType::Masque
-                | AdapterType::Relay
-        ) {
-            return current.terminal_is_local_resolution(metadata);
-        }
-        let Some(inner) = current.unwrap_proxy(metadata, false) else {
-            return false;
-        };
-        // `unwrap_proxy` returns the group itself when nothing is selected
-        // yet on some implementations — a self-step would spin forever.
-        if Arc::ptr_eq(&(Arc::clone(&inner) as Arc<dyn ProxyAdapter>), &current) {
-            return false;
-        }
-        current = inner;
-    }
-    false
-}
+/// mihomo's `IsL3Protocol` walk — the implementation lives in
+/// [`meow_common::terminal_is_local`] so `meow-proxy`'s relay probe can
+/// classify an entry dialer-proxy's front through the same group-aware
+/// logic without depending on this crate. Re-exported here for the
+/// tunnel and listener call sites the walk was born with.
+pub use meow_common::terminal_is_local;
 
 /// Fill `cell` with a dialer bound to `tunnel`.
 ///
@@ -1924,6 +1903,132 @@ mod tests {
         // the pin's own concrete reply.
         let (_, from) = pinned.read_packet(&mut buf).await.expect("read");
         assert_eq!(from, pin);
+    }
+
+    /// Name-bound shape (the wire contract once a retained host reaches a
+    /// remote-resolution front): the front resolves the name with its own
+    /// server view, so replies legitimately arrive from an address the
+    /// bootstrap resolution never produced — divergence is the POINT of
+    /// delegation (split-horizon egress), not spoof evidence. The pin
+    /// cannot hold on the concrete source: every remote proxy transport
+    /// authenticates its outer path (TLS, cipher, or the kernel-connected
+    /// relay socket), and the server-to-target last mile is unauthenticated
+    /// UDP either way, so the only checkable wire identity is the
+    /// association port. A port-matching divergent concrete source must be
+    /// accepted and normalized to the pin — the consumer (quiche's
+    /// connected path, the DNS client's peer check) sees one endpoint —
+    /// while a wrong-port datagram is garbage no single-target association
+    /// can produce and still drops.
+    #[tokio::test]
+    async fn pinned_packet_conn_normalizes_divergent_sources_on_remote_transports() {
+        let pin: SocketAddr = "192.0.2.53:853".parse().unwrap();
+        let (pinned, inner_reads) = scripted_pin(
+            &[
+                "203.0.113.9:853",  // the remote resolver's answer — legitimate
+                "[2001:db8::9]:853", // a different family, same association
+                "203.0.113.9:5353", // wrong port — garbage
+                "192.0.2.53:853",
+            ],
+            true,
+        );
+        let mut buf = [0u8; 8];
+        let (_, from) = pinned.read_packet(&mut buf).await.expect("read");
+        assert_eq!(
+            from, pin,
+            "a divergent remote-resolved source must normalize to the pin, not drop"
+        );
+        assert_eq!(
+            inner_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the divergent datagram is accepted on the first inner read — \
+             a drop would consume a second"
+        );
+        let (_, from) = pinned.read_packet(&mut buf).await.expect("read");
+        assert_eq!(
+            from, pin,
+            "a divergent v6 source with the association port must normalize too"
+        );
+        assert_eq!(
+            inner_reads.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the v6 datagram is accepted on its own first inner read"
+        );
+        // The wrong-port entry drops; the next accepted read is the pin's own.
+        let (_, from) = pinned.read_packet(&mut buf).await.expect("read");
+        assert_eq!(from, pin);
+        assert_eq!(
+            inner_reads.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "the wrong-port datagram is consumed — dropped, not normalized"
+        );
+    }
+
+    /// End-to-end wire shape through a transparent dialer-proxy: the
+    /// bootstrap fills `dst_ip` before the rule scan, classification
+    /// retains the host because the DPA's front resolves remotely, and the
+    /// retention IS the wire contract — the front must receive the NAME
+    /// (`host` set, `dst_ip` absent), not the bootstrap literal. Before
+    /// the fix the DPA built `UdpTarget::Addr` whenever `dst_ip` was
+    /// present, so the front never saw the domain the retention kept.
+    #[tokio::test]
+    async fn transparent_dialer_proxy_udp_front_receives_the_retained_name() {
+        use meow_proxy::dialer::{DialerTarget, ProxyRegistry};
+        let front_seen: SeenMetaCell = Arc::new(std::sync::Mutex::new(None));
+        let front = udp_typed("remote-front", AdapterType::Vless, Arc::clone(&front_seen));
+        let registry = ProxyRegistry::default();
+        let mut fronts: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        fronts.insert("remote-front".into(), front);
+        registry.publish(Arc::new(fronts));
+
+        let inner = udp_typed(
+            "inner-direct",
+            AdapterType::Direct,
+            Arc::new(std::sync::Mutex::new(None)),
+        );
+        let dpa: Arc<dyn Proxy> = Arc::new(meow_proxy::DialerProxyAdapter::new(
+            inner,
+            DialerTarget::new("remote-front", &registry),
+        ));
+        let mut proxies: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(smol_str::SmolStr::new("HIT"), dpa);
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            true,
+            false,
+        ));
+        let tunnel = crate::Tunnel::new(resolver);
+        tunnel.update_routing(
+            proxies,
+            rules(&["IP-CIDR,192.0.2.0/24,HIT"]),
+            Default::default(),
+            Default::default(),
+        );
+        let dialer = RulesDialer::new(
+            tunnel.weak_inner(),
+            Some(hosts_resolver(&[("dns.example.test", "192.0.2.53")])),
+        );
+        let mut meta = upstream_meta("192.0.2.53");
+        meta.host = "dns.example.test".into();
+        meta.dst_ip = None;
+        meta.network = Network::Udp;
+        let _ = dialer.dial_udp(&meta).await;
+
+        let (host, dst_ip) = front_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the DPA's front was dialed");
+        assert_eq!(
+            host, "dns.example.test",
+            "the retained host is the wire contract — the front must receive the name"
+        );
+        assert_eq!(
+            dst_ip, None,
+            "a name delegation carries no literal; got {dst_ip:?}"
+        );
     }
 
     /// Discriminating counter-check on the retained shape: normalization

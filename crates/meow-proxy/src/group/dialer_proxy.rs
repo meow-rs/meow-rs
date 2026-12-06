@@ -191,6 +191,25 @@ impl DialerProxyAdapter {
     pub(crate) fn inner(&self) -> &Arc<dyn Proxy> {
         &self.inner
     }
+
+    /// Whether the configured front resolves its UDP association target
+    /// remotely — the classification that decides if a retained hostname
+    /// is the wire contract. Uses the same group-aware walk the tunnel's
+    /// host-clearing probe applies, keyed on this flow's shape so a
+    /// destination-keyed front group reads the member the dial would
+    /// pick. An unresolvable or local-resolution front answers `false`:
+    /// the literal is the only honest target either way (the dial fails
+    /// closed for the former, the re-resolution the classification
+    /// exists to prevent for the latter).
+    fn front_resolves_remotely(&self, metadata: &Metadata) -> bool {
+        match self.dialer.resolve() {
+            Some(front) => !meow_common::terminal_is_local(
+                &(front as Arc<dyn meow_common::ProxyAdapter>),
+                metadata,
+            ),
+            None => false,
+        }
+    }
 }
 
 #[async_trait]
@@ -285,7 +304,30 @@ impl ProxyAdapter for DialerProxyAdapter {
             // `named` folds an IP-literal host back to `Addr`.
             Some((host, port)) => UdpTarget::named(host, port),
             None => match metadata.dst_ip {
-                Some(ip) => UdpTarget::Addr(SocketAddr::new(ip, metadata.dst_port)),
+                Some(ip) => {
+                    // Host present alongside `dst_ip`: the host survived a
+                    // host-clearing classification (respect-rules bootstrap,
+                    // hosts-override) or no scan ever ran (the eager UDP
+                    // path). Either way it is the flow's destination name —
+                    // EXCEPT a snooped `dnsMode: mapping` label, which only
+                    // annotates the client-chosen address (upstream drops it
+                    // in `Metadata.Pure`). A *retained* name is the wire
+                    // contract exactly when the front resolves remotely:
+                    // delegate it so the front's server view answers, the
+                    // same split-horizon correctness issue #657 gives the
+                    // injected path. A local-resolution front keeps the
+                    // literal: its divergent re-resolution is precisely
+                    // what the classification exists to prevent, and a
+                    // hosts-override answer must stay the dial target.
+                    let delegatable = !metadata.host.is_empty()
+                        && meow_common::metadata_ip_literal(&metadata.host).is_none()
+                        && metadata.dns_mode != meow_common::DnsMode::Mapping;
+                    if delegatable && self.front_resolves_remotely(metadata) {
+                        UdpTarget::named(&metadata.host, metadata.dst_port)
+                    } else {
+                        UdpTarget::Addr(SocketAddr::new(ip, metadata.dst_port))
+                    }
+                }
                 None => {
                     return Err(MeowError::Proxy(format!(
                         "dialer-proxy '{}': UDP flow carries no destination",
@@ -294,10 +336,38 @@ impl ProxyAdapter for DialerProxyAdapter {
                 }
             },
         };
-        let dispatch = NamedProxyDialer::new(self.dialer.clone())
-            .dial_udp_conn_dispatch(target, metadata.is_internal())
-            .await
-            .map_err(|e| MeowError::io_with("dialer-proxy udp", e))?;
+        let internal = metadata.is_internal();
+        let mut lease = super::UdpSelectionLease::default();
+        let dialer = NamedProxyDialer::new(self.dialer.clone());
+        let dispatch = lease
+            .dial(dialer.dial_udp_conn_dispatch(target.clone(), internal))
+            .await;
+        let dispatch = match dispatch {
+            Ok(dispatch) => dispatch,
+            Err(e) => {
+                // A remote-resolution front that cannot express a domain
+                // target (ss-kcptun, TrustTunnel, a UDP-less node) refuses
+                // with a capability error. When the metadata carries a
+                // literal, degrade to it — the pre-delegation wire shape —
+                // rather than fail a flow the bootstrap answer can carry.
+                // The lease replays the same member picks across both
+                // attempts. Without a literal there is nothing to degrade
+                // to: the refusal propagates so the tunnel's own
+                // name→literal retry can resolve one.
+                let fallback = match (&target, metadata.dst_ip) {
+                    (UdpTarget::Name { .. }, Some(ip))
+                        if e.kind() == std::io::ErrorKind::Unsupported =>
+                    {
+                        UdpTarget::Addr(SocketAddr::new(ip, metadata.dst_port))
+                    }
+                    _ => return Err(MeowError::io_with("dialer-proxy udp", e)),
+                };
+                lease
+                    .dial(dialer.dial_udp_conn_dispatch(fallback, internal))
+                    .await
+                    .map_err(|e| MeowError::io_with("dialer-proxy udp", e))?
+            }
+        };
         if let Some(carrier) = dispatch.carrier.clone() {
             super::mark_udp_transparent_delegation(carrier, dispatch.path.clone());
         }
@@ -565,9 +635,14 @@ mod tests {
 
     /// UDP front mock: records every `dial_udp` metadata and honours the
     /// `udp` flag — `false` produces `UdpNotSupported` like a UDP-incapable
-    /// front (HTTP, Reject).
+    /// front (HTTP, Reject). `name_incapable` models a remote-resolution
+    /// transport that cannot carry a domain target (ss-kcptun, TrustTunnel):
+    /// host-only metadata is refused with `NotSupported`, the capability
+    /// class the dialer's literal fallback keys on.
     struct UdpFront {
         udp: bool,
+        adapter_type: AdapterType,
+        name_incapable: bool,
         seen: Mutex<Vec<Metadata>>,
         health: ProxyHealth,
     }
@@ -576,8 +651,28 @@ mod tests {
         fn new(udp: bool) -> Arc<Self> {
             Arc::new(Self {
                 udp,
+                adapter_type: AdapterType::Socks5,
+                name_incapable: false,
                 seen: Mutex::new(Vec::new()),
                 health: ProxyHealth::new(),
+            })
+        }
+
+        /// A UDP-capable front tagged with a local-resolution type — the
+        /// direct-class terminal the hosts-override contract targets.
+        fn new_direct(udp: bool) -> Arc<Self> {
+            Arc::new(Self {
+                adapter_type: AdapterType::Direct,
+                ..Arc::try_unwrap(Self::new(udp)).ok().unwrap()
+            })
+        }
+
+        /// A UDP-capable socks5 front that refuses host-only (domain)
+        /// metadata with `NotSupported`, the capability-refusal class.
+        fn new_name_incapable() -> Arc<Self> {
+            Arc::new(Self {
+                name_incapable: true,
+                ..Arc::try_unwrap(Self::new(true)).ok().unwrap()
             })
         }
     }
@@ -588,7 +683,7 @@ mod tests {
             "fast"
         }
         fn adapter_type(&self) -> AdapterType {
-            AdapterType::Socks5
+            self.adapter_type
         }
         fn addr(&self) -> &str {
             "127.0.0.1:1080"
@@ -603,6 +698,9 @@ mod tests {
             self.seen.lock().unwrap().push(metadata.clone());
             if !self.udp {
                 return Err(MeowError::UdpNotSupported);
+            }
+            if self.name_incapable && metadata.domain_udp_target().is_some() {
+                return Err(MeowError::NotSupported("test mock: no domain UDP".into()));
             }
             Ok(Box::new(SinkPacketConn))
         }
@@ -718,6 +816,104 @@ mod tests {
         assert_eq!(seen[0].host.as_str(), "example.com");
         assert_eq!(seen[0].dst_ip, None, "a name target carries no literal");
         assert_eq!(seen[0].dst_port, 443);
+    }
+
+    /// The wire-shape contract of a *retained* host: when the metadata
+    /// carries host AND `dst_ip` — the respect-rules bootstrap shape,
+    /// where classification kept the host because the terminal resolves
+    /// remotely — a remote-resolution front must receive the NAME on the
+    /// wire (`host` set, `dst_ip` absent), not the bootstrap literal.
+    /// Before the fix `dst_ip`'s presence always built `UdpTarget::Addr`,
+    /// so the retention decision never reached the wire.
+    #[tokio::test]
+    async fn retained_host_with_remote_front_delegates_the_name() {
+        let udp_front = UdpFront::new(true);
+        let (target, _registry) = publish(&(Arc::clone(&udp_front) as Arc<dyn Proxy>));
+        let adapter = DialerProxyAdapter::new(MockProxy::new("direct-node"), target);
+
+        let m = udp_meta("example.com", Some("203.0.113.9"), 443);
+        let _ = adapter.dial_udp(&m).await.expect("conn");
+        let seen = udp_front.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].host.as_str(),
+            "example.com",
+            "a retained host IS the wire contract for a remote-resolution front"
+        );
+        assert_eq!(
+            seen[0].dst_ip, None,
+            "a name delegation carries no literal"
+        );
+    }
+
+    /// The local-front counterpart: the hosts-override contract retains
+    /// the host only when both keying shapes classify LOCAL, and the
+    /// static hosts result must be the dial target — the front receives
+    /// the literal, never a name it would re-resolve divergently.
+    #[tokio::test]
+    async fn retained_host_with_local_front_uses_the_literal() {
+        let udp_front = UdpFront::new_direct(true);
+        let (target, _registry) = publish(&(Arc::clone(&udp_front) as Arc<dyn Proxy>));
+        let adapter = DialerProxyAdapter::new(MockProxy::new("direct-node"), target);
+
+        let m = udp_meta("example.com", Some("203.0.113.9"), 53);
+        let _ = adapter.dial_udp(&m).await.expect("conn");
+        let seen = udp_front.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].dst_ip, Some("203.0.113.9".parse().unwrap()));
+        assert!(
+            seen[0].host.is_empty(),
+            "a local-resolution front must not re-resolve the host"
+        );
+    }
+
+    /// A snooped UDP host (`dnsMode: mapping`) is only a label for the
+    /// client-chosen address — never the dial target — so it is not
+    /// delegated even to a remote-resolution front.
+    #[tokio::test]
+    async fn snooped_udp_host_is_not_delegated() {
+        let udp_front = UdpFront::new(true);
+        let (target, _registry) = publish(&(Arc::clone(&udp_front) as Arc<dyn Proxy>));
+        let adapter = DialerProxyAdapter::new(MockProxy::new("direct-node"), target);
+
+        let mut m = udp_meta("example.com", Some("203.0.113.9"), 443);
+        m.dns_mode = meow_common::DnsMode::Mapping;
+        let _ = adapter.dial_udp(&m).await.expect("conn");
+        let seen = udp_front.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].dst_ip, Some("203.0.113.9".parse().unwrap()));
+        assert!(
+            seen[0].host.is_empty(),
+            "the client chose the address — the snooped label must not retarget it"
+        );
+    }
+
+    /// A remote-resolution front that cannot carry a domain target
+    /// refuses the name with a capability error; the dial must fall back
+    /// to the literal `dst_ip` the metadata carries — the pre-fix wire
+    /// shape — rather than fail a flow the bootstrap answer can carry.
+    /// Both attempts ride one selection lease, so a group front replays
+    /// the same member.
+    #[tokio::test]
+    async fn name_incapable_remote_front_falls_back_to_the_literal() {
+        let udp_front = UdpFront::new_name_incapable();
+        let (target, _registry) = publish(&(Arc::clone(&udp_front) as Arc<dyn Proxy>));
+        let adapter = DialerProxyAdapter::new(MockProxy::new("direct-node"), target);
+
+        let m = udp_meta("example.com", Some("203.0.113.9"), 443);
+        let conn = adapter
+            .dial_udp(&m)
+            .await
+            .expect("the literal fallback must carry the flow");
+        let dst: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        assert_eq!(conn.write_packet(b"x", &dst).await.unwrap(), 1);
+
+        let seen = udp_front.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "name attempt, then literal fallback");
+        assert_eq!(seen[0].host.as_str(), "example.com");
+        assert_eq!(seen[0].dst_ip, None, "the first attempt delegates the name");
+        assert!(seen[1].host.is_empty(), "the fallback is the literal");
+        assert_eq!(seen[1].dst_ip, Some("203.0.113.9".parse().unwrap()));
     }
 
     /// T-D1-3: a transparent inner over a UDP-incapable front still
