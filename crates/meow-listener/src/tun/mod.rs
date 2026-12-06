@@ -88,8 +88,8 @@ mod wintun;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -398,6 +398,11 @@ pub struct TunListener {
     /// the named `type: tun` entry's: a named entry's `dns-hijack` admits
     /// wildcard UDP targets only, so this stays `false` on that path.
     tcp_dns_hijack: bool,
+    /// Linux resolv.conf ownership generation allocated when this listener
+    /// generation is launched, not when its delayed filesystem worker happens
+    /// to reach the DNS stage.
+    #[cfg(target_os = "linux")]
+    linux_guard_control: dns::LinuxGuardInstallControl,
     /// Fake-IP geometry (gateway, routed ranges) setup reads instead of
     /// the tunnel's live slot. A reload that changes `dns.fake-ip-range*`
     /// builds the candidate resolver before it is published;
@@ -421,6 +426,8 @@ impl TunListener {
             sniffer: None,
             route_override: None,
             tcp_dns_hijack: false,
+            #[cfg(target_os = "linux")]
+            linux_guard_control: dns::LinuxGuardInstallControl::new(),
             setup_geometry: None,
         }
     }
@@ -520,6 +527,10 @@ impl TunListener {
         let geometry = self
             .setup_geometry
             .unwrap_or_else(|| FakeIpGeometry::extract(self.tunnel.resolver().as_ref()));
+        // Capture geometry is known before the device exists. Registering it
+        // before address/policy-route setup removes the startup self-query
+        // window; a failed attempt simply drops its conservative registration.
+        let fake_ip_nets = fake_ip_route_nets(&geometry, cfg.inet6_address.is_some());
 
         // Windows: sidecar wintun.dll next to the exe / in cwd, else extract
         // the official DLL embedded in this binary. Fail before the retry
@@ -556,6 +567,7 @@ impl TunListener {
         let mut used_addr6 = cfg.inet6_address.map(|net| net.addr());
         let mut last_err: Option<String>;
         let mut if_index: Option<u32> = None;
+        let mut system_dns_registration = None;
 
         for attempt in 0..MAX_TUN_RETRIES {
             let name = device_name_for_attempt(cfg.device.as_deref(), attempt);
@@ -574,6 +586,32 @@ impl TunListener {
             let name_for_closure = name.clone();
             #[cfg(target_os = "windows")]
             let wintun_file = wintun_file.clone();
+
+            // Publish this attempt's exact device addresses and capture
+            // ranges before the blocking builder can assign either address.
+            // On retry the new registration is installed before the old one
+            // drops, so there is no unregistered gap while an adapter is
+            // being torn down asynchronously.
+            let mut attempt_owned = std::collections::BTreeSet::from([std::net::IpAddr::V4(addr)]);
+            if let Some(v6) = inet6 {
+                attempt_owned.insert(std::net::IpAddr::V6(v6.addr()));
+            }
+            if let Some(gateway) = fake_ip_gateway {
+                attempt_owned.insert(std::net::IpAddr::V4(gateway));
+            }
+            let routed_fake_ip_nets = if cfg.auto_route {
+                fake_ip_nets.clone()
+            } else {
+                Vec::new()
+            };
+            system_dns_registration = Some({
+                let _publication = meow_common::lock_system_dns_publication();
+                meow_common::register_system_dns_exclusions(
+                    routed_fake_ip_nets,
+                    attempt_owned,
+                    Vec::new(),
+                )
+            });
 
             let display_name = name.as_deref().unwrap_or("<platform default>");
             info!(
@@ -782,28 +820,10 @@ impl TunListener {
         #[cfg(not(target_os = "linux"))]
         let policy_routed = false;
 
-        // Publish the complete fake-IP capture geometry before any route can
-        // carry packets into the device. Device/gateway addresses alone are
-        // not enough: a system-upstream endpoint elsewhere in the routed
-        // prefix is already loop-prone during startup, even before resolver
-        // activation publishes the pool for ordinary lookups.
-        let mut tun_owned = std::collections::BTreeSet::new();
-        tun_owned.insert(std::net::IpAddr::V4(used_addr));
-        if let Some(v6) = used_addr6 {
-            tun_owned.insert(std::net::IpAddr::V6(v6));
-        }
-        if let Some(gateway) = fake_ip_gateway {
-            tun_owned.insert(std::net::IpAddr::V4(gateway));
-        }
-        let routed_fake_ip_nets = if cfg.auto_route {
-            fake_ip_nets.clone()
-        } else {
-            Vec::new()
-        };
-        let tun_system_dns_registration = {
-            let _publication = meow_common::lock_system_dns_publication();
-            meow_common::register_system_dns_exclusions(routed_fake_ip_nets, tun_owned, Vec::new())
-        };
+        // The winning attempt's registration has been continuously owned by
+        // the retry loop since before its device address was assigned.
+        let tun_system_dns_registration = system_dns_registration
+            .expect("a successful TUN attempt always leaves its DNS exclusion registration");
 
         // auto-route: install the scope's routes in the main table (see
         // module docs).
@@ -901,7 +921,7 @@ impl TunListener {
                 Some(gateway) => {
                     let addrs = dns::GuardAddrs::new(gateway, used_addr);
                     #[cfg(target_os = "linux")]
-                    let install_control = dns::LinuxGuardInstallControl::new();
+                    let install_control = self.linux_guard_control.clone();
                     #[cfg(target_os = "linux")]
                     let cancel_control = install_control.cancel_on_drop();
                     let joined = tokio::task::spawn_blocking(move || {
@@ -1811,11 +1831,11 @@ impl<S: AsyncRead + AsyncWrite + Send + Sync + Unpin> ProxyConn for TunTcpConn<S
 
 #[cfg(test)]
 mod tests {
+    use super::{Arc, AtomicBool, Semaphore, timeout};
     use super::{
-        device_name_for_attempt, global_route_nets, global_route_nets_for, rotate_v4, rotate_v6,
-        sniff_first_payload, Ipv4Addr, Ipv6Net, TunTcpConn, TUN_SNIFF_WINDOW,
+        Ipv4Addr, Ipv6Net, TUN_SNIFF_WINDOW, TunTcpConn, device_name_for_attempt,
+        global_route_nets, global_route_nets_for, rotate_v4, rotate_v6, sniff_first_payload,
     };
-    use super::{timeout, Arc, AtomicBool, Semaphore};
     use crate::stream_sniff::sniff_first_payload_within;
     use std::io;
     use std::pin::Pin;
@@ -1892,6 +1912,39 @@ mod tests {
             Arc::strong_count(&resolver),
             1,
             "the listener must not retain the setup resolver"
+        );
+    }
+
+    /// Linux guard ownership is an intent-launch epoch. The sequence number
+    /// must be allocated when the listener object is created, before device,
+    /// route, or blocking filesystem work can reorder the two generations.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_guard_generation_is_allocated_with_listener_intent() {
+        fn listener() -> super::TunListener {
+            super::TunListener::new(
+                crate::test_rule_tunnel(),
+                super::TunListenerConfig {
+                    device: None,
+                    mtu: 1500,
+                    inet4_address: "172.19.0.1/30".parse().unwrap(),
+                    inet6_address: None,
+                    auto_route: true,
+                    route_scope: super::TunRouteScope::Global,
+                    outbound_interface: None,
+                    dns_hijack: false,
+                    udp_timeout: Duration::from_secs(60),
+                    max_connections: 0,
+                    stack: super::TunStack::Lwip,
+                },
+                "t".into(),
+            )
+        }
+        let first = listener();
+        let second = listener();
+        assert!(
+            first.linux_guard_control.generation() < second.linux_guard_control.generation(),
+            "listener construction order must fix guard generation order"
         );
     }
 
