@@ -176,6 +176,7 @@ pub fn system_dns_state_version() -> u64 {
 
 /// RAII ownership of one registration. Dropping it mutates the shared state
 /// and therefore invalidates every previously discovered system-DNS snapshot.
+#[derive(Debug)]
 pub struct SystemDnsRegistration {
     id: u64,
 }

@@ -127,6 +127,10 @@ pub(crate) struct SystemDnsScope {
     listeners: Vec<SocketAddr>,
     version: u64,
     activated: bool,
+    /// Process-wide owner installed only when the candidate commits. Keeping
+    /// it in the scope ties the exclusion to every retained System client of
+    /// exactly this generation, while a rejected candidate never publishes.
+    active_fake_ip_registration: Option<meow_common::SystemDnsRegistration>,
 }
 
 type SharedSystemDnsScope = Arc<parking_lot::RwLock<SystemDnsScope>>;
@@ -167,6 +171,7 @@ impl SystemDnsContext {
             listeners,
             version: 0,
             activated: false,
+            active_fake_ip_registration: None,
         }));
         Self {
             inner: Arc::new(SystemDns::with_scope(
@@ -188,6 +193,17 @@ impl SystemDnsContext {
         let mut scope = self.inner.scope.write();
         if scope.activated {
             return;
+        }
+        if !scope.fake_ip_nets.is_empty() && scope.active_fake_ip_registration.is_none() {
+            // Lock ordering follows scoped_state_snapshot (scope first,
+            // process registry second). Registration bumps the shared owner
+            // version, so retained prior-generation System clients rediscover
+            // instead of validating a first send against the pre-commit view.
+            scope.active_fake_ip_registration = Some(meow_common::register_system_dns_exclusions(
+                scope.fake_ip_nets.clone(),
+                Default::default(),
+                Vec::new(),
+            ));
         }
         scope.activated = true;
         scope.prior_fake_ip_nets.clear();
@@ -1043,6 +1059,30 @@ mod tests {
         )
     }
 
+    /// A request is allowed to retain its old resolver generation across a
+    /// reload. Committing the new generation must therefore publish its
+    /// active fake-IP range where that retained System source can observe
+    /// it; the candidate remains private until activation.
+    #[tokio::test]
+    async fn activation_publishes_fake_pool_to_retained_prior_resolvers() {
+        let _serial = SERIAL.lock().await;
+        let (prior, _backend, _clock) = fake_system(vec![Ok(vec![ip("198.19.0.10")])]);
+        assert!(
+            prior.endpoints().await.is_ok(),
+            "a pending candidate pool must not pollute the prior generation"
+        );
+
+        let candidate =
+            SystemDnsContext::scoped(vec!["198.19.0.0/16".parse().unwrap()], Vec::new());
+        candidate.activate();
+
+        assert!(
+            prior.endpoints().await.is_err(),
+            "a retained prior resolver must observe the newly active fake-IP pool"
+        );
+        drop(candidate);
+    }
+
     /// Commit activation must retire only the prior generation's pool. The
     /// candidate's own pool remains a self-reference exclusion for its whole
     /// life; the old pool becomes ordinary address space as soon as the new
@@ -1062,6 +1102,7 @@ mod tests {
             listeners: Vec::new(),
             version: 0,
             activated: false,
+            active_fake_ip_registration: None,
         }));
         let clock = Arc::new(TestClock::new());
         let clock_trait: Arc<dyn MonoClock> = Arc::<TestClock>::clone(&clock);
