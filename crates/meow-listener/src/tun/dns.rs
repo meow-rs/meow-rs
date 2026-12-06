@@ -467,12 +467,16 @@ mod guard_identity_tests {
         );
         assert_eq!(persisted, vec!["AFTER-COMMIT-UUID".to_string()]);
         let snapshot = meow_common::system_dns_state_snapshot();
-        assert!(!snapshot
-            .guard_covered_services
-            .contains("BEFORE-COMMIT-UUID"));
-        assert!(snapshot
-            .guard_covered_services
-            .contains("AFTER-COMMIT-UUID"));
+        assert!(
+            !snapshot
+                .guard_covered_services
+                .contains("BEFORE-COMMIT-UUID")
+        );
+        assert!(
+            snapshot
+                .guard_covered_services
+                .contains("AFTER-COMMIT-UUID")
+        );
     }
 
     /// Pin the exact P0 interleaving without changing the host's real DNS:
@@ -852,9 +856,9 @@ mod macos {
     use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
     use core_foundation_sys::base::{Boolean, CFGetTypeID, CFRelease, CFTypeRef};
     use core_foundation_sys::dictionary::{
-        kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreateMutable,
-        CFDictionaryCreateMutableCopy, CFDictionaryGetValue, CFDictionaryRemoveValue,
-        CFDictionarySetValue,
+        CFDictionaryCreateMutable, CFDictionaryCreateMutableCopy, CFDictionaryGetValue,
+        CFDictionaryRemoveValue, CFDictionarySetValue, kCFTypeDictionaryKeyCallBacks,
+        kCFTypeDictionaryValueCallBacks,
     };
     use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
     use system_configuration_sys::network_configuration::{
@@ -1120,8 +1124,8 @@ mod macos {
                                 Ok(_) => {}
                                 Err(_) => {
                                     return Err(io::Error::other(format!(
-                                    "SystemConfiguration DNS server '{text}' is not an IP address"
-                                )))
+                                        "SystemConfiguration DNS server '{text}' is not an IP address"
+                                    )));
                                 }
                             }
                         }
@@ -1341,8 +1345,8 @@ mod macos {
     mod write_api_tests {
         use super::*;
         use std::collections::{HashMap, HashSet};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct FakeService {
             has_protocol: bool,
@@ -1892,13 +1896,15 @@ mod networksetup {
         fn check_exit_accepts_only_exit_zero() {
             assert!(check_exit("-setdnsservers", Some(0), "", "").is_ok());
             assert!(check_exit("-getdnsservers", Some(0), "9.9.9.9\n", "").is_ok());
-            assert!(check_exit(
-                "-getdnsservers",
-                Some(0),
-                "There aren't any DNS Servers set on Ethernet.\n",
-                ""
-            )
-            .is_ok());
+            assert!(
+                check_exit(
+                    "-getdnsservers",
+                    Some(0),
+                    "There aren't any DNS Servers set on Ethernet.\n",
+                    ""
+                )
+                .is_ok()
+            );
         }
 
         #[test]
@@ -1979,9 +1985,8 @@ mod networksetup {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs;
-    use std::io::{self, Write};
+    use std::io::{self, Read, Seek, SeekFrom, Write};
     use std::net::IpAddr;
-    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use tracing::debug;
 
@@ -2005,6 +2010,11 @@ mod linux {
     static NEXT_GUARD_GENERATION: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(1);
     static ACTIVE_GUARD_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    /// Newest generation whose ownership episode has ended. Restoring never
+    /// rewinds ownership to zero: an older Pending worker must not enter just
+    /// because the replacement that superseded it has already stopped.
+    static RETIRED_GUARD_GENERATION: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2033,7 +2043,7 @@ mod linux {
             }
         }
 
-        fn generation(&self) -> u64 {
+        pub(crate) fn generation(&self) -> u64 {
             self.generation
         }
 
@@ -2169,61 +2179,184 @@ mod linux {
         file.write_all(bytes)
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct FileIdentity {
-        dev: u64,
-        ino: u64,
+    const GENERATION_LINE: &str = "# meow-rs-guard-generation: ";
+    const GENERATION_END: &str = "# meow-rs-guard-end\n";
+    const BACKUP_MAGIC: &str = "# meow-rs resolv.conf backup v1\n";
+    const BACKUP_BODY: &str = "# meow-rs-backup-body:\n";
+
+    fn guard_content(dns_addr: IpAddr, generation: u64) -> Vec<u8> {
+        format!("{MARKER}\n{GENERATION_LINE}{generation}\nnameserver {dns_addr}\n{GENERATION_END}")
+            .into_bytes()
     }
 
-    impl FileIdentity {
-        fn of(path: &Path) -> io::Result<Self> {
-            let metadata = fs::metadata(path)?;
-            Ok(Self {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-            })
+    /// Complete enough to carry meow's rewrite identity. The parser is
+    /// deliberately structural; ownership still compares the exact bytes.
+    fn has_complete_guard_frame(bytes: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return false;
+        };
+        let Some(rest) = text.strip_prefix(MARKER) else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix("\n") else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix(GENERATION_LINE) else {
+            return false;
+        };
+        let Some((generation, rest)) = rest.split_once('\n') else {
+            return false;
+        };
+        generation.parse::<u64>().is_ok()
+            && rest.starts_with("nameserver ")
+            && rest.ends_with(GENERATION_END)
+            && rest.matches('\n').count() == 2
+    }
+
+    /// A direct-write fragment always starts with some prefix of the fixed
+    /// marker. Require enough bytes to avoid condemning an unrelated comment;
+    /// shorter fragments are still covered by an open `guarded` journal.
+    fn has_guard_prefix(bytes: &[u8]) -> bool {
+        let marker = MARKER.as_bytes();
+        let len = bytes.len().min(marker.len());
+        len >= 16 && bytes[..len] == marker[..len]
+    }
+
+    fn active_is_guard_residue(bytes: &[u8]) -> bool {
+        bytes.starts_with(MARKER.as_bytes()) || has_guard_prefix(bytes)
+    }
+
+    fn integrity64(bytes: &[u8]) -> u64 {
+        // FNV-1a is an integrity checksum here, not a security boundary:
+        // both files are writable only by the same privileged actor. It makes
+        // truncated or torn journal payloads structurally unusable without
+        // adding a crypto dependency to the listener binary.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum JournalState {
+        Guarded,
+        Restoring,
+    }
+
+    impl JournalState {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Guarded => "guarded",
+                Self::Restoring => "restoring",
+            }
+        }
+
+        fn parse(text: &str) -> Option<Self> {
+            match text {
+                "guarded" => Some(Self::Guarded),
+                "restoring" => Some(Self::Restoring),
+                _ => None,
+            }
         }
     }
 
-    struct WrittenFile {
-        identity: FileIdentity,
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct BackupJournal {
+        state: JournalState,
+        payload: Vec<u8>,
+    }
+
+    fn encode_backup_journal(state: JournalState, payload: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "{BACKUP_MAGIC}# meow-rs-backup-state: {}\n# meow-rs-backup-bytes: {}\n# meow-rs-backup-fnv1a64: {:016x}\n{BACKUP_BODY}",
+            state.as_str(),
+            payload.len(),
+            integrity64(payload),
+        )
+        .into_bytes();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn decode_backup_journal(bytes: &[u8]) -> Option<BackupJournal> {
+        fn line<'a>(mut rest: &'a [u8], prefix: &str) -> Option<(&'a str, &'a [u8])> {
+            rest = rest.strip_prefix(prefix.as_bytes())?;
+            let end = rest.iter().position(|byte| *byte == b'\n')?;
+            let value = std::str::from_utf8(&rest[..end]).ok()?;
+            Some((value, &rest[end + 1..]))
+        }
+
+        let rest = bytes.strip_prefix(BACKUP_MAGIC.as_bytes())?;
+        let (state, rest) = line(rest, "# meow-rs-backup-state: ")?;
+        let state = JournalState::parse(state)?;
+        let (len, rest) = line(rest, "# meow-rs-backup-bytes: ")?;
+        let len = len.parse::<usize>().ok()?;
+        let (hash, rest) = line(rest, "# meow-rs-backup-fnv1a64: ")?;
+        let hash = u64::from_str_radix(hash, 16).ok()?;
+        let payload_bytes = rest.strip_prefix(BACKUP_BODY.as_bytes())?;
+        if payload_bytes.len() != len {
+            return None;
+        }
+        let payload = payload_bytes.to_vec();
+        (integrity64(&payload) == hash).then_some(BackupJournal { state, payload })
+    }
+
+    fn journal_payload_is_usable(payload: &[u8]) -> bool {
+        !payload
+            .windows(MARKER.len())
+            .any(|w| w == MARKER.as_bytes())
+            && !payload
+                .windows("the original /etc/resolv.conf was lost in an".len())
+                .any(|w| w == b"the original /etc/resolv.conf was lost in an")
+    }
+
+    /// Read a versioned journal. Pre-v1 sidecars were raw copies of the
+    /// user's resolv.conf; accept that shape so an upgrade can still recover
+    /// a guard left behind by an older meow process.
+    fn read_backup_journal(path: &Path) -> io::Result<Option<BackupJournal>> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if bytes.starts_with(BACKUP_MAGIC.as_bytes()) {
+            return Ok(
+                decode_backup_journal(&bytes).filter(|j| journal_payload_is_usable(&j.payload))
+            );
+        }
+        if journal_payload_is_usable(&bytes) {
+            Ok(Some(BackupJournal {
+                state: JournalState::Guarded,
+                payload: bytes,
+            }))
+        } else {
+            Ok(None)
+        }
     }
 
     fn canonical_target(path: &Path) -> PathBuf {
         fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
-    fn write_file_directly_at(
-        target: &Path,
-        logical_path: &Path,
-        bytes: &[u8],
-    ) -> io::Result<FileIdentity> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(target)?;
+    /// Write a whole file without the old truncate-first ordering. This is
+    /// still not crash-atomic — no in-place write can be — but an interrupted
+    /// write no longer passes through a guaranteed empty-file state, and the
+    /// exact length is installed only after the payload reaches storage.
+    fn write_file_directly_at(target: &Path, logical_path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).open(target)?;
         write_logical(&mut file, bytes, logical_path)?;
         file.sync_all()?;
-        let metadata = file.metadata()?;
-        Ok(FileIdentity {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        })
+        file.set_len(bytes.len() as u64)?;
+        file.sync_all()
     }
 
-    /// Replace `target` atomically. `logical_path` is retained only for the
-    /// fault-injection hooks; the filesystem operation itself must use the
-    /// already resolved target so a symlink switch cannot re-target an
-    /// in-flight transaction. A write failure can only destroy the temporary
-    /// file — never the live resolv.conf. Linux single-file bind mounts
-    /// reject that rename with `EBUSY`; they are the one shape where the
-    /// atomic mechanism is impossible, so the guard deliberately degrades to
-    /// a synced in-place write rather than pretending the override exists.
     fn write_file_atomically_at(
         target: &Path,
         logical_path: &Path,
         bytes: &[u8],
-    ) -> io::Result<WrittenFile> {
+    ) -> io::Result<()> {
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::other("resolv.conf path has no parent directory"))?;
@@ -2238,7 +2371,7 @@ mod linux {
             TEMP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
 
-        let result: io::Result<FileIdentity> = (|| {
+        let result: io::Result<()> = (|| {
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -2248,36 +2381,214 @@ mod linux {
                 let _ = fs::set_permissions(&temp, metadata.permissions());
             }
             file.sync_all()?;
-            let metadata = file.metadata()?;
-            let identity = FileIdentity {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-            };
-            let identity = match rename_logical(&temp, target, logical_path) {
+            drop(file);
+            match rename_logical(&temp, target, logical_path) {
                 Ok(()) => {
                     if let Ok(directory) = fs::File::open(parent) {
                         let _ = directory.sync_all();
                     }
-                    identity
+                    Ok(())
                 }
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
-                    drop(file);
                     let _ = fs::remove_file(&temp);
-                    write_file_directly_at(target, logical_path, bytes)?
+                    write_file_directly_at(target, logical_path, bytes)
                 }
-                Err(error) => return Err(error),
-            };
-            Ok(identity)
+                Err(error) => Err(error),
+            }
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
-        Ok(WrittenFile { identity: result? })
+        result
     }
 
-    fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<WrittenFile> {
+    fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let target = canonical_target(path);
         write_file_atomically_at(&target, path, bytes)
+    }
+
+    fn write_backup_journal(path: &Path, state: JournalState, payload: &[u8]) -> io::Result<()> {
+        write_file_atomically(path, &encode_backup_journal(state, payload))
+    }
+
+    fn rename_exchange(temp: &Path, target: &Path, logical_path: &Path) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let temp_c = std::ffi::CString::new(temp.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("temporary path contains NUL"))?;
+        let target_c = std::ffi::CString::new(target.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("resolv.conf path contains NUL"))?;
+        // Linux has no compare-and-rename. RENAME_EXCHANGE is the closest
+        // kernel serialization point: whichever target bytes lose the race
+        // move into the temporary name instead of being destroyed.
+        #[cfg(not(test))]
+        let _ = logical_path;
+        #[cfg(test)]
+        if FAIL_RENAME_EBUSY_TARGET.with(|injected| {
+            let matches = injected
+                .borrow()
+                .as_ref()
+                .is_some_and(|path| path == logical_path);
+            if matches {
+                let _ = injected.borrow_mut().take();
+            }
+            matches
+        }) {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                temp_c.as_ptr(),
+                libc::AT_FDCWD,
+                target_c.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Undo a compare-and-exchange whose atomic instant exposed an external
+    /// writer. Each exchange preserves the losing bytes in `temp`; the small
+    /// bounded chase installs the newest externally written bytes back at the
+    /// target once writers stop interleaving, rather than destroying them.
+    fn undo_compare_exchange(
+        temp: &Path,
+        target: &Path,
+        logical_path: &Path,
+        desired: &[u8],
+    ) -> io::Result<()> {
+        let mut candidate = fs::read(temp)?;
+        let mut previous: Option<Vec<u8>> = None;
+        for _ in 0..8 {
+            rename_exchange(temp, target, logical_path)?;
+            let observed = fs::read(temp)?;
+            if observed == desired || previous.as_ref() == Some(&observed) {
+                return Ok(());
+            }
+            previous = Some(candidate);
+            candidate = observed;
+        }
+        Err(io::Error::other(
+            "could not restore an externally replaced resolv.conf after repeated write races",
+        ))
+    }
+
+    /// Verify and rewrite one already open inode. An external atomic
+    /// replacement after the open does not receive these bytes: they land on
+    /// the old inode, and the visible-path verification below reports lost
+    /// ownership instead of overwriting the external winner.
+    fn write_direct_if_current_at(
+        target: &Path,
+        logical_path: &Path,
+        desired: &[u8],
+        expected: &[u8],
+    ) -> io::Result<bool> {
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(target)?;
+        let mut current = Vec::new();
+        file.read_to_end(&mut current)?;
+        if current != expected {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        if let Err(error) = write_logical(&mut file, desired, logical_path) {
+            // Best-effort immediate rollback: a write error can already have
+            // emitted a prefix. This cannot help a SIGKILL mid-write, which is
+            // what the sidecar journal covers, but it prevents ordinary short
+            // write/ENOSPC failures from needlessly leaving torn contents.
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.write_all(expected);
+            let _ = file.sync_all();
+            let _ = file.set_len(expected.len() as u64);
+            let _ = file.sync_all();
+            return Err(error);
+        }
+        file.sync_all()?;
+        file.set_len(desired.len() as u64)?;
+        file.sync_all()?;
+        drop(file);
+        match fs::read(target) {
+            Ok(visible) if visible == desired => Ok(true),
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Atomically replace `target` only when the bytes at the exchange instant
+    /// are `expected`. Returns `Ok(false)` when ownership was already lost;
+    /// the external winner is preserved rather than renamed over.
+    fn replace_file_if_current_at(
+        target: &Path,
+        logical_path: &Path,
+        desired: &[u8],
+        expected: &[u8],
+    ) -> io::Result<bool> {
+        let parent = target
+            .parent()
+            .ok_or_else(|| io::Error::other("resolv.conf path has no parent directory"))?;
+        let name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("resolv.conf");
+        static TEMP_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp = parent.join(format!(
+            ".{name}.meow-cas-{}-{}.tmp",
+            std::process::id(),
+            TEMP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let prepared: io::Result<()> = (|| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            write_logical(&mut file, desired, logical_path)?;
+            if let Ok(metadata) = fs::metadata(target) {
+                let _ = fs::set_permissions(&temp, metadata.permissions());
+            }
+            file.sync_all()
+        })();
+        if let Err(error) = prepared {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+
+        match rename_exchange(&temp, target, logical_path) {
+            Ok(()) => {
+                let overwritten = fs::read(&temp)?;
+                if overwritten == expected {
+                    let _ = fs::remove_file(&temp);
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                    Ok(true)
+                } else {
+                    undo_compare_exchange(&temp, target, logical_path, desired)?;
+                    let _ = fs::remove_file(&temp);
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                    Ok(false)
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EBUSY) | Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EPERM)
+                ) =>
+            {
+                let _ = fs::remove_file(&temp);
+                write_direct_if_current_at(target, logical_path, desired, expected)
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                Err(error)
+            }
+        }
     }
 
     pub(super) struct ResolvConfBackup {
@@ -2287,82 +2598,99 @@ mod linux {
         content: Vec<u8>,
         rollback_content: Vec<u8>,
         installed_content: Vec<u8>,
-        installed_identity: FileIdentity,
         sidecar_written: bool,
+    }
+
+    fn public_recovery_payload() -> Vec<u8> {
+        b"# meow-rs tun dns-guard: the original /etc/resolv.conf was lost in an\n\
+          # unclean shutdown; falling back to public resolvers.\n\
+          nameserver 1.1.1.1\nnameserver 8.8.8.8\n"
+            .to_vec()
     }
 
     fn backup_and_set_at(
         dns_addr: IpAddr,
+        generation: u64,
         path: PathBuf,
         sidecar: PathBuf,
     ) -> io::Result<ResolvConfBackup> {
         let target = canonical_target(&path);
         let current = fs::read(&target)?;
+        let journal = read_backup_journal(&sidecar)?;
+        let residue = active_is_guard_residue(&current);
+        let complete_frame = has_complete_guard_frame(&current);
 
-        let rollback_content = current.clone();
-        let (content, sidecar_written) = if current.starts_with(MARKER.as_bytes()) {
-            // resolv.conf is our own generated file — a previous run exited
-            // uncleanly. Recover the true original from the sidecar instead
-            // of backing up (and later "restoring") the broken state.
-            match fs::read(&sidecar) {
-                Ok(original) => {
+        let (content, sidecar_written) = if residue || complete_frame {
+            // A marked, partial, or torn meow file is never a user baseline.
+            // Recover the journaled payload; a missing/torn journal keeps the
+            // historical public-resolver fallback rather than backing up meow.
+            match journal {
+                Some(journal) => {
                     super::warn!(
                         "tun dns-guard: /etc/resolv.conf was left over from an unclean \
-                         shutdown; recovered the original from the sidecar backup"
+                         shutdown; recovered the original from the sidecar journal"
                     );
-                    (original, false)
+                    (journal.payload, false)
                 }
-                Err(e) => {
+                None => {
                     super::warn!(
                         "tun dns-guard: /etc/resolv.conf was left over from an unclean \
-                         shutdown and no sidecar backup exists ({e}); will restore public \
+                         shutdown and no usable sidecar journal exists; will restore public \
                          resolvers on exit — reconfigure your resolver manually if needed"
                     );
-                    (
-                        b"# meow-rs tun dns-guard: the original /etc/resolv.conf was lost in an\n\
-                          # unclean shutdown; falling back to public resolvers.\n\
-                          nameserver 1.1.1.1\nnameserver 8.8.8.8\n"
-                            .to_vec(),
-                        false,
-                    )
+                    (public_recovery_payload(), false)
                 }
             }
+        } else if journal.as_ref().is_some_and(|journal| {
+            journal.state == JournalState::Restoring && journal.payload != current
+        }) {
+            // A restore journal is open and the visible bytes are not the
+            // complete payload. They may be a truncated/mixed direct restore;
+            // they must never overwrite the intact baseline as a fresh backup.
+            let journal = journal.expect("checked above");
+            (journal.payload, false)
         } else {
-            write_file_atomically(&sidecar, &current)?;
-            (current, true)
+            // A clean unmarked file is either the normal user configuration
+            // or a network manager's external replacement. In both cases it,
+            // not a stale pre-meow journal, is the current baseline.
+            write_backup_journal(&sidecar, JournalState::Guarded, &current)?;
+            (current.clone(), true)
         };
 
-        let new_content = format!("{MARKER}\nnameserver {dns_addr}\n").into_bytes();
-        let written = write_file_atomically_at(&target, &path, &new_content)?;
+        let new_content = guard_content(dns_addr, generation);
+        if !replace_file_if_current_at(&target, &path, &new_content, &current)? {
+            return Err(io::Error::other(
+                "resolv.conf changed externally during dns-guard installation",
+            ));
+        }
         Ok(ResolvConfBackup {
             path,
             target,
             sidecar,
             content,
-            rollback_content,
+            rollback_content: current,
             installed_content: new_content,
-            installed_identity: written.identity,
             sidecar_written,
         })
     }
 
-    /// A guard may roll back only the exact replacement it installed. The
-    /// inode changes on every atomic rename, so both the post-write identity
-    /// and the installed bytes must match; either can be broken by an
-    /// external network-manager update while the guard is active.
+    /// A guard may roll back only the exact generationed replacement it
+    /// installed. The generation is embedded in the bytes because rename
+    /// semantics themselves mint a fresh inode: a cancelled successor's
+    /// rollback can be byte-identical to the predecessor override without
+    /// sharing any filesystem identity with it.
     fn overwrite_still_owned(backup: &ResolvConfBackup) -> io::Result<bool> {
-        let identity = match FileIdentity::of(&backup.target) {
-            Ok(identity) => identity,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if identity != backup.installed_identity {
-            return Ok(false);
+        match fs::read(&backup.target) {
+            Ok(bytes) => Ok(bytes == backup.installed_content),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
         }
-        Ok(fs::read(&backup.target)? == backup.installed_content)
     }
 
-    fn write_if_owned(backup: &ResolvConfBackup, bytes: &[u8]) -> io::Result<bool> {
+    /// Restore the user baseline. Returns whether this guard actually put its
+    /// baseline at the target; losing ownership to an external manager is a
+    /// successful no-op, not a restore failure.
+    fn restore_unlocked(backup: &ResolvConfBackup) -> io::Result<bool> {
         if !overwrite_still_owned(backup)? {
             debug!(
                 "tun dns-guard: {} is no longer the exact guard-owned resolver file; \
@@ -2371,15 +2699,23 @@ mod linux {
             );
             return Ok(false);
         }
-        write_file_atomically_at(&backup.target, &backup.path, bytes)?;
-        Ok(true)
-    }
-
-    fn restore_unlocked(backup: &ResolvConfBackup) -> io::Result<()> {
-        if write_if_owned(backup, &backup.content)? {
+        // Open the restore journal before entering the only non-atomic shape
+        // (a bind-mount direct write). Atomic-exchange paths usually remove it
+        // microseconds later; crash recovery uses it only if something worse
+        // happens in between.
+        write_backup_journal(&backup.sidecar, JournalState::Restoring, &backup.content)?;
+        let restored = replace_file_if_current_at(
+            &backup.target,
+            &backup.path,
+            &backup.content,
+            &backup.installed_content,
+        )?;
+        if restored {
             let _ = fs::remove_file(&backup.sidecar);
+        } else {
+            let _ = write_backup_journal(&backup.sidecar, JournalState::Guarded, &backup.content);
         }
-        Ok(())
+        Ok(restored)
     }
 
     /// Undo a cancelled install back to the exact bytes it overwrote. That
@@ -2387,9 +2723,13 @@ mod linux {
     /// still-active predecessor's marked override, while the sidecar belongs
     /// to that predecessor and must survive the rollback.
     fn rollback_cancelled_install(backup: &ResolvConfBackup) -> io::Result<()> {
-        let owned = overwrite_still_owned(backup)?;
-        if owned {
-            write_file_atomically_at(&backup.target, &backup.path, &backup.rollback_content)?;
+        if overwrite_still_owned(backup)? {
+            replace_file_if_current_at(
+                &backup.target,
+                &backup.path,
+                &backup.rollback_content,
+                &backup.installed_content,
+            )?;
         }
         if backup.sidecar_written {
             let _ = fs::remove_file(&backup.sidecar);
@@ -2420,14 +2760,15 @@ mod linux {
             return Ok(None);
         }
         let active_generation = ACTIVE_GUARD_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-        if active_generation > control.generation() {
+        let retired_generation = RETIRED_GUARD_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        if active_generation > control.generation() || control.generation() <= retired_generation {
             debug!(
-                "tun dns-guard: pending generation {} is older than active owner {active_generation}; install skipped",
+                "tun dns-guard: pending generation {} is stale (active {active_generation}, retired {retired_generation}); install skipped",
                 control.generation()
             );
             return Ok(None);
         }
-        let backup = backup_and_set_at(dns_addr, path, sidecar)?;
+        let backup = backup_and_set_at(dns_addr, control.generation(), path, sidecar)?;
         if control.complete() {
             ACTIVE_GUARD_GENERATION
                 .store(control.generation(), std::sync::atomic::Ordering::SeqCst);
@@ -2476,24 +2817,33 @@ mod linux {
             );
             return Ok(());
         }
-        restore_unlocked(backup)?;
+        let restored = restore_unlocked(backup)?;
         ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+        RETIRED_GUARD_GENERATION.fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
+        if restored {
+            meow_common::retire_residual_system_dns_guard_exclusions();
+        }
         Ok(())
     }
 
     #[cfg(test)]
     mod tests {
         use super::{
-            backup_and_set_at, cancel_next_write_and_fail_rollback_for_test,
-            cancel_next_write_to_for_test, fail_next_rename_with_ebusy_for_test,
-            fail_next_write_to_for_test, install_guard_at, restore_owned, LinuxGuardInstallControl,
-            ACTIVE_GUARD_GENERATION, MARKER,
+            LinuxGuardInstallControl, MARKER, backup_and_set_at,
+            cancel_next_write_and_fail_rollback_for_test, cancel_next_write_to_for_test,
+            fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
+            restore_owned, write_backup_journal,
         };
         use std::collections::BTreeSet;
         use std::fs;
         use std::path::PathBuf;
 
         static GENERATION_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+        fn reset_generations() {
+            super::ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            super::RETIRED_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
 
         fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
             let root =
@@ -2519,7 +2869,8 @@ mod linux {
             fail_next_write_to_for_test(&active);
 
             assert!(
-                backup_and_set_at("198.18.0.2".parse().unwrap(), active.clone(), sidecar).is_err()
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                    .is_err()
             );
             assert_eq!(
                 fs::read(&active).unwrap(),
@@ -2540,7 +2891,8 @@ mod linux {
             fail_next_rename_with_ebusy_for_test(&active);
 
             let backup =
-                backup_and_set_at("198.18.0.2".parse().unwrap(), active.clone(), sidecar).unwrap();
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                    .unwrap();
             assert!(fs::read(&active).unwrap().starts_with(MARKER.as_bytes()));
             drop(backup);
             let _ = fs::remove_dir_all(root);
@@ -2557,7 +2909,8 @@ mod linux {
             std::os::unix::fs::symlink(&target, &active).unwrap();
 
             let _backup =
-                backup_and_set_at("198.18.0.2".parse().unwrap(), active.clone(), sidecar).unwrap();
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                    .unwrap();
             assert!(
                 fs::symlink_metadata(&active)
                     .unwrap()
@@ -2576,7 +2929,7 @@ mod linux {
         #[test]
         fn restore_binds_the_overwritten_target_identity() {
             let _serial = GENERATION_TEST_LOCK.lock();
-            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            reset_generations();
             let (root, active, sidecar) = fixture("target-switch");
             let target_a = root.join("resolv.conf.a");
             let target_b = root.join("resolv.conf.b");
@@ -2615,7 +2968,7 @@ mod linux {
             );
             assert!(!sidecar.exists());
             drop(registration);
-            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
@@ -2625,7 +2978,7 @@ mod linux {
         #[test]
         fn cancelled_and_stale_generations_cannot_overwrite_the_active_owner() {
             let _serial = GENERATION_TEST_LOCK.lock();
-            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            reset_generations();
 
             let (root, active, sidecar) = fixture("cancelled-overlap");
             let predecessor = format!("{MARKER}\nnameserver 198.18.0.2\n");
@@ -2689,7 +3042,140 @@ mod linux {
             drop(registration_a);
             restore_owned(&backup_b, generation_b).unwrap();
             drop(registration_b);
-            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Rolling a cancelled successor back to the predecessor's bytes must
+        /// also hand restore ownership back to that predecessor. Pathname
+        /// replacement creates a fresh inode even when the bytes are exactly
+        /// the predecessor's override, so inode identity cannot be the owner
+        /// token.
+        #[test]
+        fn cancelled_successor_rollback_preserves_predecessor_restore_identity() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("cancelled-successor-predecessor");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+
+            let control_a = LinuxGuardInstallControl::new();
+            let install_a = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup_a, registration_a, generation_a) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_a,
+                install_a,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            let predecessor_bytes = fs::read(&active).unwrap();
+
+            let control_b = LinuxGuardInstallControl::new();
+            cancel_next_write_to_for_test(&active, control_b.clone());
+            let install_b = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            assert!(
+                install_guard_at(
+                    "198.18.0.3".parse().unwrap(),
+                    &control_b,
+                    install_b,
+                    active.clone(),
+                    sidecar.clone(),
+                )
+                .unwrap()
+                .is_none(),
+                "the successor must roll back after cancellation"
+            );
+            assert_eq!(fs::read(&active).unwrap(), predecessor_bytes);
+
+            restore_owned(&backup_a, generation_a).unwrap();
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                user,
+                "the predecessor must still own and restore the rolled-back override"
+            );
+            drop(registration_a);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// The compare-and-exchange replacement must never destroy an
+        /// external same-path replacement. Losing ownership is a no-op: the
+        /// network manager's file remains visible and the backup sidecar is
+        /// left for diagnosis/recovery instead of being renamed over.
+        #[test]
+        fn external_same_path_replacement_is_preserved_on_restore() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("external-replacement");
+            let user = b"nameserver 192.0.2.1\n";
+            let external = b"nameserver 203.0.113.1\n";
+            fs::write(&active, user).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, registration, generation) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            fs::write(&active, external).unwrap();
+            restore_owned(&backup, generation).unwrap();
+            assert_eq!(fs::read(&active).unwrap(), external);
+            assert!(sidecar.exists());
+            drop(registration);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// On the bind-mount fallback the replacement is a direct write. An
+        /// ordinary short-write failure must roll the open inode back to the
+        /// expected bytes and must not truncate the live resolver file.
+        #[test]
+        fn busy_direct_write_failure_rolls_back_to_the_live_baseline() {
+            let (root, active, sidecar) = fixture("busy-write-failure");
+            let user = b"nameserver 192.0.2.1\noptions ndots:1\n";
+            fs::write(&active, user).unwrap();
+            fail_next_rename_with_ebusy_for_test(&active);
+            fail_next_write_to_for_test(&active);
+            assert!(
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                    .is_err()
+            );
+            assert_eq!(fs::read(&active).unwrap(), user);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A torn direct-write fragment is not a user baseline. When an
+        /// intact journal exists, the next install must adopt that journal
+        /// and restore its payload rather than backing up the fragment.
+        #[test]
+        fn torn_guard_fragment_recovers_the_intact_backup_journal() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("torn-fragment");
+            let user = b"nameserver 192.0.2.1\n";
+            write_backup_journal(&sidecar, super::JournalState::Guarded, user).unwrap();
+            fs::write(&active, &MARKER.as_bytes()[..24]).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, registration, generation) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup, generation).unwrap();
+            assert_eq!(fs::read(&active).unwrap(), user);
+            drop(registration);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
@@ -2701,7 +3187,7 @@ mod linux {
         #[test]
         fn pending_older_generation_cannot_overwrite_new_active_owner() {
             let _serial = GENERATION_TEST_LOCK.lock();
-            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            reset_generations();
             let (root, active, sidecar) = fixture("late-pending-generation");
             fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
 
@@ -2731,7 +3217,7 @@ mod linux {
             let active_after_old = fs::read(&active).unwrap();
             restore_owned(&backup_new, generation_new).unwrap();
             drop(registration_new);
-            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
 
             assert!(
@@ -2739,6 +3225,49 @@ mod linux {
                 "a pending older generation must yield to the active replacement inside the file lock"
             );
             assert_eq!(active_after_old, new_contents);
+        }
+
+        /// Ending a newer owner's episode must not reopen the door to an
+        /// older Pending install. Active ownership is a high-water epoch,
+        /// not a boolean that rewinds to zero on restore.
+        #[test]
+        fn retired_newer_generation_blocks_older_pending_install() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("retired-generation");
+            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+
+            let control_old = LinuxGuardInstallControl::new();
+            let control_new = LinuxGuardInstallControl::new();
+            let install_new = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup_new, registration_new, generation_new) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_new,
+                install_new,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup_new, generation_new).unwrap();
+            drop(registration_new);
+
+            let install_old = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            assert!(
+                install_guard_at(
+                    "198.18.0.2".parse().unwrap(),
+                    &control_old,
+                    install_old,
+                    active.clone(),
+                    sidecar.clone(),
+                )
+                .unwrap()
+                .is_none(),
+                "an owner older than the retired high-water generation must stay pending"
+            );
+            assert_eq!(fs::read(&active).unwrap(), b"nameserver 192.0.2.1\n");
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
         }
 
         /// A rollback failure can leave meow's injected bytes on disk, so the
@@ -2766,7 +3295,7 @@ mod linux {
             }
 
             let _serial = GENERATION_TEST_LOCK.lock();
-            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            reset_generations();
             let (root, active, sidecar) = fixture("rollback-failure");
             fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
             let control = LinuxGuardInstallControl::new();
@@ -2791,7 +3320,7 @@ mod linux {
                 "the injected rollback failure must reach the installer"
             );
             let snapshot = meow_common::system_dns_state_snapshot();
-            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
 
             assert!(
