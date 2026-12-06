@@ -1464,7 +1464,7 @@ async fn build_policy_resolvers(
                     // Fail closed: an unproxied client here would silently
                     // dial a `respect-rules` upstream direct, which is the
                     // one thing the flag must never do.
-                    None if respect_rules => {
+                    None if respect_rules && entry.url != NameServerUrl::System => {
                         rule_routed = true;
                         Some(
                             proxy_registry
@@ -1543,9 +1543,14 @@ fn apply_respect_rules(entries: Vec<NameServerEntry>) -> Vec<NameServerEntry> {
     entries
         .into_iter()
         .map(|mut entry| {
-            // An explicit tag is the operator's own route decision; `rcode://`
-            // entries never dial at all.
-            if entry.proxy.is_none() && !matches!(entry.url, NameServerUrl::RCode { .. }) {
+            // Explicit tags choose their route. System upstreams use the
+            // system network, and `rcode://` entries never dial.
+            if entry.proxy.is_none()
+                && !matches!(
+                    entry.url,
+                    NameServerUrl::System | NameServerUrl::RCode { .. }
+                )
+            {
                 entry.proxy = Some(meow_dns::RESPECT_RULES_PROXY.to_string());
             }
             entry
@@ -2220,6 +2225,42 @@ mod tests {
     fn build_hosts_trie_none_is_empty() {
         let trie = build_hosts_trie(None, false).unwrap();
         assert!(trie.search("example.com").is_none());
+    }
+
+    #[tokio::test]
+    async fn system_nameserver_in_main_direct_and_policy() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  respect-rules: true\n  proxy-server-nameserver: [127.0.0.1]\n\
+             \x20 nameserver: [system]\n  direct-nameserver: ['system://']\n\
+             \x20 nameserver-policy: {'+.lan': 'dhcp://system'}\n",
+        )
+        .unwrap();
+        let config = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let resolver = config.resolver;
+        let direct = resolver.direct_resolver().unwrap();
+        let policy = resolver
+            .nameserver_policy()
+            .unwrap()
+            .lookup("service.lan")
+            .unwrap();
+        for upstream in [
+            &resolver.main_nameservers()[0],
+            &direct.main_nameservers()[0],
+            &policy.nameservers[0],
+        ] {
+            assert_eq!(upstream.upstream_label(), "system");
+            assert!(!upstream.is_proxied());
+        }
     }
 
     #[tokio::test]

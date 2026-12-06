@@ -1,0 +1,201 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::RwLock;
+
+type ServerList = Arc<[SocketAddr]>;
+
+static HOST: RwLock<Option<ServerList>> = RwLock::new(None);
+static PLATFORM: tokio::sync::Mutex<Option<(Instant, ServerList)>> =
+    tokio::sync::Mutex::const_new(None);
+
+/// Replace the recursive servers used by configured `system` clients.
+///
+/// `None` (the default) uses platform discovery. An explicit empty list
+/// disables discovery and makes `system` unavailable. Existing exchanges
+/// retain their server-list snapshot. Embedders that retain a resolver can
+/// clear its answer cache at the same network-change boundary, or publish a
+/// fresh resolver so exchanges from the old network cannot refill the cache.
+pub fn update_system_nameservers(servers: Option<Vec<SocketAddr>>) {
+    *HOST.write() = servers.map(Arc::from);
+}
+
+pub(crate) async fn nameservers() -> ServerList {
+    if let Some(servers) = HOST.read().clone() {
+        return servers;
+    }
+    let mut platform = PLATFORM.lock().await;
+    let now = Instant::now();
+    if let Some((read_at, servers)) = platform.as_ref() {
+        if now.duration_since(*read_at) < Duration::from_secs(300) {
+            return HOST.read().clone().unwrap_or_else(|| Arc::clone(servers));
+        }
+    }
+    let servers = discover().await;
+    *platform = Some((now, Arc::clone(&servers)));
+    HOST.read().clone().unwrap_or(servers)
+}
+
+async fn discover() -> ServerList {
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    )) {
+        return Arc::from([]);
+    }
+    let contents = tokio::fs::read_to_string("/etc/resolv.conf")
+        .await
+        .unwrap_or_default();
+    let mut servers = Vec::new();
+    for line in contents.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("nameserver") {
+            continue;
+        }
+        if let Some(token) = fields.next() {
+            if let Ok(address) = token
+                .parse::<std::net::IpAddr>()
+                .map(|ip| SocketAddr::new(ip, 53))
+                .or_else(|_| format!("[{token}]:53").parse::<SocketAddr>())
+            {
+                if !servers.contains(&address) {
+                    servers.push(address);
+                }
+            }
+        }
+    }
+    servers.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DnsClient, Resolver};
+    use hickory_proto::op::{Message, MessageType};
+    use hickory_proto::rr::{
+        rdata::{A, TXT},
+        RData, Record, RecordType,
+    };
+    use hickory_proto::serialize::binary::BinEncodable;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
+
+    fn answer(wire: &[u8], data: RData, truncated: bool) -> Vec<u8> {
+        let mut reply = Message::from_vec(wire).unwrap();
+        reply.metadata.message_type = MessageType::Response;
+        reply.metadata.truncation = truncated;
+        if !truncated {
+            reply.add_answer(Record::from_rdata(
+                reply.queries[0].name().clone(),
+                120,
+                data,
+            ));
+        }
+        reply.to_bytes().unwrap()
+    }
+
+    async fn local_server(data: RData, truncated: bool) -> SocketAddr {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(address).await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let reply = answer(&buf[..len], data.clone(), truncated);
+            udp.send_to(&reply, peer).await.unwrap();
+            if truncated {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let len = stream.read_u16().await.unwrap() as usize;
+                stream.read_exact(&mut buf[..len]).await.unwrap();
+                let reply = answer(&buf[..len], data, false);
+                stream
+                    .write_u16(u16::try_from(reply.len()).unwrap())
+                    .await
+                    .unwrap();
+                stream.write_all(&reply).await.unwrap();
+            }
+        });
+        address
+    }
+
+    static HOST_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct RestoreHostServers;
+
+    impl Drop for RestoreHostServers {
+        fn drop(&mut self) {
+            update_system_nameservers(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn host_update_changes_queries_and_tcp_recovers_truncated_txt() {
+        let _lock = HOST_TEST.lock().await;
+        let _restore = RestoreHostServers;
+        let configured = DnsClient::system();
+        for (text, truncated) in [("first", true), ("second", false)] {
+            let expected = text.repeat(40);
+            let address =
+                local_server(RData::TXT(TXT::new(vec![expected.clone(); 3])), truncated).await;
+            update_system_nameservers(Some(vec![address]));
+            let reply = configured
+                .query("system.test", RecordType::TXT)
+                .await
+                .unwrap();
+            let RData::TXT(data) = &reply.answers[0].data else {
+                panic!("missing TXT")
+            };
+            assert_eq!(data.txt_data.len(), 3);
+            for part in &*data.txt_data {
+                assert_eq!(&**part, expected.as_bytes());
+            }
+            assert!(reply.to_bytes().unwrap().len() > 512);
+            assert!(!reply.metadata.truncation);
+            assert_eq!(reply.answers[0].ttl, 120);
+        }
+
+        update_system_nameservers(Some(Vec::new()));
+        assert!(matches!(
+            configured.query("system.test", RecordType::A).await,
+            Err(crate::ClientError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[tokio::test]
+    async fn configured_system_upstream_precedes_os_hostname_fallback() {
+        let _lock = HOST_TEST.lock().await;
+        let _restore = RestoreHostServers;
+        let ip = std::net::Ipv4Addr::new(192, 0, 2, 17);
+        let address = local_server(RData::A(A(ip)), false).await;
+        update_system_nameservers(Some(vec![address]));
+        let resolver = Resolver::new_with_bootstrap(
+            vec![crate::NameServerUrl::parse("system").unwrap()],
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let resolve = || {
+            meow_common::socket_protect::dns_via_proxy_dial_scope(resolver.resolve_ips("localhost"))
+        };
+        assert_eq!(resolve().await.unwrap(), Some(vec![ip.into()]));
+        assert_eq!(resolver.resolve_ips_local("localhost"), None);
+
+        update_system_nameservers(Some(Vec::new()));
+        let fallback = resolve().await.unwrap().unwrap();
+        assert!(!fallback.is_empty());
+        assert!(fallback.iter().all(std::net::IpAddr::is_loopback));
+    }
+}

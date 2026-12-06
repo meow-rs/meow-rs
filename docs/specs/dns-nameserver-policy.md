@@ -53,7 +53,7 @@ Out of scope:
 
 - **`geosite:` and `rule-set:` patterns in nameserver-policy** — depend on
   M1.D-2 (geosite DB) and M1.D-5 (rule-provider). Deferred.
-- **`dhcp://` nameserver** — device-specific; deferred.
+- **`dhcp://<interface>` nameserver** — active interface-specific discovery is deferred. `dhcp://system` is an alias for `system`.
 - **Per-policy DoH/DoT client instances with different TLS configs** — all
   policy nameservers share the global TLS config from M1.E-1.
 - **`fallback-filter.geoip: true` when no MMDB installed** — treated as
@@ -144,7 +144,7 @@ therefore always the lowest-priority arms, so a merged
 `<<:` line's own position carries no ordering weight. Bare-key lookups
 are case-insensitive: the query is folded before the match.
 
-Nameserver URL format: identical to M1.E-1 (`udp://`, `tcp://`, `https://`, `tls://`).
+Nameserver URL format: identical to M1.E-1 (`udp://`, `tcp://`, `https://`, `tls://`). See [system nameservers](../dns-system.md) for `system`.
 
 Field reference — `fallback-filter`:
 
@@ -161,7 +161,7 @@ Field reference — `fallback-filter`:
 | # | Case | Class | Rationale |
 |---|------|:-----:|-----------|
 | 1 | `geosite:`/`rule-set:` patterns in nameserver-policy — upstream supports | — | **Implemented.** `geosite:` compiles into a matcher from the loaded geosite DB (issue #299 / #237). `rule-set:` compiles into a matcher from the loaded rule-providers: `Domain` behavior matches directly, `Classical` warns once and matches only its domain rules, `IpCidr` is a hard error, and a missing provider is a hard error (`not found rule-set: <name>`). The matcher snapshots the provider on each lookup, so background refreshes take effect automatically. Other unknown `:`-prefixed patterns still warn-once and skip. |
-| 2 | `dhcp://` nameserver — upstream supports | B | Warn-once at parse time; entry skipped. |
+| 2 | `dhcp://<interface>` nameserver — upstream supports | B | Discovery by interface is deferred. `dhcp://system` is supported. |
 | 3 | `fallback-filter.geoip: true` with no MMDB — upstream errors at startup | B | We treat as `geoip: false` with `warn!`. Single-resolver configs are valid without a GeoIP DB. NOT a startup error. |
 | 4 | nameserver-policy entry with no valid nameservers (all skipped) → upstream panics | A | Hard parse error: "nameserver-policy entry 'KEY' has no valid nameservers after skipping unsupported prefixes." A policy entry with zero valid nameservers silently routes the configured domain to global nameservers — a potential DNS leakage for internal/corporate domains. Fail loudly. |
 | 5 | fallback-filter `domain` pattern syntax | — | We match upstream: entries feed `DomainSetBuilder.Insert` there, `DomainTrie::insert` here — bare/`+.`/`*.`/`.` all follow the canonical matrix. Consistent with nameserver-policy patterns. |

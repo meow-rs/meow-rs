@@ -740,6 +740,7 @@ pub(crate) struct FamilySet {
 }
 
 enum Transport {
+    System,
     Udp {
         addr: SocketAddr,
     },
@@ -788,12 +789,23 @@ impl Transport {
             Self::Dot { addr, .. } | Self::Doh { addr, .. } => *addr,
             #[cfg(feature = "quic-dns")]
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
-            Self::RCode { .. } => unreachable!("rcode transport has no dial address"),
+            Self::System | Self::RCode { .. } => {
+                unreachable!("transport has no dial address")
+            }
         }
     }
 }
 
 impl DnsClient {
+    /// DNS over the recursive servers supplied by the platform or host.
+    pub(crate) fn system() -> Self {
+        // System exchanges share the UDP wire path, with no persistent
+        // connection of their own.
+        let mut client = Self::udp(SocketAddr::from(([0, 0, 0, 0], 0)));
+        client.transport = Transport::System;
+        client
+    }
+
     /// Plain DNS over UDP.
     pub fn udp(addr: SocketAddr) -> Self {
         Self {
@@ -1232,6 +1244,7 @@ impl DnsClient {
                     }
                     None => socket_label(*addr, 53),
                 },
+                Transport::System => "system".to_owned(),
                 Transport::RCode { code } => format!("rcode:{code:?}"),
                 #[cfg(feature = "encrypted")]
                 Transport::Dot { addr, sni, .. } => {
@@ -2187,6 +2200,10 @@ impl DnsClient {
         wire: &[u8],
         expected: &ExpectedResponse,
     ) -> Result<Message, ClientError> {
+        if matches!(self.transport, Transport::System) {
+            let servers = crate::system::nameservers().await;
+            return exchange_system(&servers, wire, expected).await;
+        }
         if let Some(proxy) = self.proxy.as_ref() {
             if let Transport::Udp { addr } = &self.transport {
                 // The UDP-associate path is only safe for a hostname upstream
@@ -2208,9 +2225,9 @@ impl DnsClient {
                     let response = self.proxy_tcp_exchange(proxy, wire).await?;
                     return decode_validated_response(&response, expected);
                 }
-                Transport::RCode { .. } => {
+                Transport::System | Transport::RCode { .. } => {
                     return Err(ClientError::Protocol(
-                        "rcode transport should not perform network exchange",
+                        "unexpected transport in proxied exchange",
                     ));
                 }
                 #[cfg(feature = "encrypted")]
@@ -2228,8 +2245,8 @@ impl DnsClient {
         match &self.transport {
             Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
             Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
-            Transport::RCode { .. } => Err(ClientError::Protocol(
-                "rcode transport should not perform network exchange",
+            Transport::System | Transport::RCode { .. } => Err(ClientError::Protocol(
+                "unexpected transport in single-server exchange",
             )),
             #[cfg(feature = "encrypted")]
             Transport::Dot { .. } | Transport::Doh { .. } => {
@@ -2789,6 +2806,39 @@ async fn udp_exchange(
         }
         return Ok(response);
     }
+}
+
+async fn exchange_system(
+    servers: &[SocketAddr],
+    wire: &[u8],
+    expected: &ExpectedResponse,
+) -> Result<Message, ClientError> {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    let mut pending: FuturesUnordered<_> = servers
+        .iter()
+        .map(|&addr| udp_exchange(addr, wire, expected))
+        .collect();
+    let mut last_error = ClientError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no system DNS servers available",
+    ));
+    while let Some(result) = pending.next().await {
+        match result {
+            Ok(reply)
+                if matches!(
+                    reply.metadata.response_code,
+                    ResponseCode::ServFail | ResponseCode::Refused
+                ) =>
+            {
+                last_error =
+                    ClientError::Protocol("system DNS upstream returned SERVFAIL or REFUSED");
+            }
+            Ok(reply) => return Ok(reply),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 async fn write_lp<W: AsyncWriteExt + Unpin>(w: &mut W, payload: &[u8]) -> io::Result<()> {

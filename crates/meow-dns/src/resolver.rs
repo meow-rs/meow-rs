@@ -1375,6 +1375,7 @@ impl Resolver {
                 };
                 (SocketAddr::new(ip, *port), proxy_target)
             }
+            NameServerUrl::System => return DnsClient::system(),
             NameServerUrl::RCode { code, .. } => {
                 let client = DnsClient::rcode(*code);
                 let client = match proxy {
@@ -1445,8 +1446,8 @@ impl Resolver {
                     )
                 }
             }
-            NameServerUrl::RCode { .. } => {
-                unreachable!("rcode nameservers return before socket client construction")
+            NameServerUrl::System | NameServerUrl::RCode { .. } => {
+                unreachable!("address-free nameservers return before socket client construction")
             }
         };
         let client = match label {

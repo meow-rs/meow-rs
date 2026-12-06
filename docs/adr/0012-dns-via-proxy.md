@@ -122,6 +122,11 @@ resolver before swapping the route table so no query observes a dead cell.
 - **`fakeip` routing through proxy** — fake-IP synthesis happens *before* the proxy is chosen, so the question is meaningless for fakeip mode.
 - **Per-rule-set DNS routing** (resolve domains in ruleset X via proxy Y). That's `nameserver-policy` territory and is already partially supported.
 
+Configured [system nameservers](../dns-system.md) always use the system
+network. A `#PROXY` fragment is rejected because it would suggest that the
+queries travel through an adapter. The rule-routing sentinel is skipped for
+system entries, matching mihomo’s system transport.
+
 ## Consequences
 
 - One new field per `NameServerUrl` variant, one new `Resolver` constructor parameter, one new optional field on `DnsClient`. The default code path (no `#PROXY`) is unchanged.
