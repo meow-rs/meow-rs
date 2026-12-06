@@ -294,6 +294,7 @@ pub(crate) mod test_support {
         (labels.join("."), pos + 1)
     }
 
+    #[cfg(feature = "listener-socks5")]
     pub(crate) async fn dns_answer(dns: &UdpSocket, ip: [u8; 4]) -> String {
         let (mut query, peer) = udp_reply(dns).await;
         // Keep only the header and question, since the query may carry

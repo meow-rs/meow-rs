@@ -1211,15 +1211,17 @@ mod tests {
 
     /// TUN uses the same hosts-override path as the socket listeners: a
     /// static hosts answer becomes the literal wire target without paying a
-    /// DNS query, even though the fake-IP flow originally carried a name.
+    /// DNS query. The flow enters through a fake-range address whose reverse
+    /// mapping restores the original name before the hosts pre-scan.
     #[tokio::test]
-    async fn tun_fake_ip_udp_honors_static_hosts_without_dns() {
+    async fn tun_named_udp_honors_static_hosts_without_dns() {
         use super::{run_udp, AtomicUsize, UdpIo};
         use crate::udp_route::test_support::{
             assert_no_dns_query, route_fixture_with, EchoMode, HOST, PORT, TIMEOUT,
         };
         use meow_proxy::dialer::UdpTarget;
         use std::sync::Arc;
+        use std::time::Duration;
 
         let (tunnel, dns, mut writes) = route_fixture_with(
             false,
@@ -1230,11 +1232,24 @@ mod tests {
 ",
         )
         .await;
-        let fake = SocketAddr::new(tunnel.resolver().lookup_ipv4(HOST).await.unwrap(), PORT);
+        let claimed = SocketAddr::from(([198, 18, 0, 10], PORT));
+        tunnel
+            .resolver()
+            .restore_reverse_cache([meow_dns::cache::ReverseSnapshotEntry {
+                ip: claimed.ip(),
+                domain: HOST.into(),
+                remaining: Duration::from_secs(60),
+            }]);
         let client = "192.0.2.10:40000".parse().unwrap();
         let (tx, incoming) = tokio::sync::mpsc::channel(1);
         let (replies, mut rx) = tokio::sync::mpsc::channel(1);
         let gauge = Arc::new(AtomicUsize::new(0));
+        let sniffer = Arc::new(crate::sniffer::SnifferRuntime::new(
+            meow_common::sniffer::SnifferConfig {
+                enable: true,
+                ..Default::default()
+            },
+        ));
         let task = tokio::spawn(run_udp(
             tunnel,
             UdpIo::Direct { incoming, replies },
@@ -1243,10 +1258,10 @@ mod tests {
             "tun".into(),
             net(),
             gauge,
-            None,
+            Some(sniffer),
             None,
         ));
-        tx.send((b"hosts".to_vec(), client, fake)).await.unwrap();
+        tx.send((b"hosts".to_vec(), client, claimed)).await.unwrap();
         let dst = SocketAddr::from(([127, 0, 0, 2], PORT));
         assert_eq!(
             tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
@@ -1254,7 +1269,7 @@ mod tests {
         );
         assert_eq!(
             tokio::time::timeout(TIMEOUT, rx.recv()).await.unwrap(),
-            Some((b"hosts".to_vec(), fake, client))
+            Some((b"hosts".to_vec(), claimed, client))
         );
         assert_no_dns_query(&dns);
         drop(tx);
@@ -1264,7 +1279,7 @@ mod tests {
     /// A hosts alias whose terminal name does not resolve is authoritative:
     /// the TUN flow dies instead of falling back to the overridden alias.
     #[tokio::test]
-    async fn tun_fake_ip_udp_hosts_alias_nxdomain_fails_closed() {
+    async fn tun_named_udp_hosts_alias_nxdomain_fails_closed() {
         use super::{run_udp, AtomicUsize, UdpIo};
         use crate::udp_route::test_support::{
             dns_nxdomain, route_fixture_with, EchoMode, HOST, PORT, TIMEOUT,
@@ -1280,11 +1295,24 @@ mod tests {
 ",
         )
         .await;
-        let fake = SocketAddr::new(tunnel.resolver().lookup_ipv4(HOST).await.unwrap(), PORT);
+        let claimed = SocketAddr::from(([198, 18, 0, 10], PORT));
+        tunnel
+            .resolver()
+            .restore_reverse_cache([meow_dns::cache::ReverseSnapshotEntry {
+                ip: claimed.ip(),
+                domain: HOST.into(),
+                remaining: Duration::from_secs(60),
+            }]);
         let client = "192.0.2.10:40000".parse().unwrap();
         let (tx, incoming) = tokio::sync::mpsc::channel(1);
         let (replies, mut rx) = tokio::sync::mpsc::channel(1);
         let gauge = Arc::new(AtomicUsize::new(0));
+        let sniffer = Arc::new(crate::sniffer::SnifferRuntime::new(
+            meow_common::sniffer::SnifferConfig {
+                enable: true,
+                ..Default::default()
+            },
+        ));
         let task = tokio::spawn(run_udp(
             tunnel,
             UdpIo::Direct { incoming, replies },
@@ -1293,10 +1321,12 @@ mod tests {
             "tun".into(),
             net(),
             gauge,
-            None,
+            Some(sniffer),
             None,
         ));
-        tx.send((b"missing".to_vec(), client, fake)).await.unwrap();
+        tx.send((b"missing".to_vec(), client, claimed))
+            .await
+            .unwrap();
         assert_eq!(dns_nxdomain(&dns).await, "missing.example");
         assert!(
             tokio::time::timeout(Duration::from_millis(200), writes.recv())
