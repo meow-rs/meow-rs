@@ -937,11 +937,12 @@ fn discover_stable(
     }
 }
 
-/// Test convenience for filtering with the live interface set. Production
-/// discovery enumerates interfaces once inside its blocking closure and
-/// calls `filter_endpoints_with_local` directly, so this wrapper exists
-/// only for tests.
-#[cfg(test)]
+/// Filtering with a freshly enumerated interface set. Stable discovery
+/// enumerates once inside its blocking closure and calls
+/// `filter_endpoints_with_local` directly so the same immutable set can ride
+/// the snapshot; this enumerating wrapper remains for the macOS source-choice
+/// probe (already inside the blocking discovery read) and for tests.
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn filter_endpoints(
     read: &SystemDnsRead,
     state: &SystemDnsStateSnapshot,

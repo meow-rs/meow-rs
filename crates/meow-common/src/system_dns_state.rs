@@ -473,9 +473,15 @@ mod tests {
         let ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
         let install = begin_system_dns_guard_install(BTreeSet::from([ip]));
         install.registration().set_injected(BTreeSet::from([ip]));
-        install.preserve_residual_exclusions();
+        let target = std::path::PathBuf::from("/etc/resolv.conf");
+        install.preserve_residual_exclusions(target.clone());
         assert!(system_dns_state_snapshot().excluded_ips.contains(&ip));
-        retire_residual_system_dns_guard_exclusions();
+        // A different canonical target must not release this file's residuals.
+        retire_residual_system_dns_guard_exclusions_for_target(std::path::Path::new(
+            "/run/systemd/resolve/stub-resolv.conf",
+        ));
+        assert!(system_dns_state_snapshot().excluded_ips.contains(&ip));
+        retire_residual_system_dns_guard_exclusions_for_target(&target);
         assert!(!system_dns_state_snapshot().excluded_ips.contains(&ip));
     }
 }
