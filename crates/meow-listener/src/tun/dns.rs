@@ -2805,60 +2805,6 @@ pub(crate) mod linux {
         archive_path: Option<PathBuf>,
     }
 
-    fn read_targetless_backup_archive(
-        sidecar: &Path,
-    ) -> io::Result<Option<BackupJournalCandidate>> {
-        let Some(parent) = sidecar.parent() else {
-            return Ok(None);
-        };
-        let entries = match fs::read_dir(parent) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let prefix = format!("{}.targetless-", target_file_name(sidecar));
-        let mut candidates = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let Some(digest) = name.strip_prefix(&prefix) else {
-                continue;
-            };
-            if digest.len() != 64
-                || !digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            {
-                continue;
-            }
-            let Some(journal) = read_backup_journal(&entry.path())? else {
-                continue;
-            };
-            if journal.target.is_none()
-                && !candidates
-                    .iter()
-                    .any(|(candidate, _): &(BackupJournal, PathBuf)| {
-                        candidate.state == journal.state && candidate.payload == journal.payload
-                    })
-            {
-                candidates.push((journal, entry.path()));
-            }
-        }
-        if candidates.len() == 1 {
-            let (journal, path) = candidates.pop().expect("one candidate was checked");
-            Ok(Some(BackupJournalCandidate {
-                journal,
-                fixed: false,
-                archive_path: Some(path),
-            }))
-        } else {
-            // Two different identity-less baselines cannot be attributed to
-            // one target. Preserve both and fail closed rather than guessing.
-            Ok(None)
-        }
-    }
-
     fn read_archived_backup_journal_for_target(
         sidecar: &Path,
         target: &Path,
@@ -2874,7 +2820,12 @@ pub(crate) mod linux {
                 }));
             }
         }
-        read_targetless_backup_archive(sidecar)
+        // Identity-less archives are preservation evidence, not attribution:
+        // once the fixed slot has been repurposed, even exactly one surviving
+        // targetless baseline says nothing about which resolver-file target
+        // owned it. They remain on disk for operator recovery but are never
+        // rebound automatically.
+        Ok(None)
     }
 
     fn publish_archived_backup_journal(
@@ -2912,8 +2863,9 @@ pub(crate) mod linux {
         }
         // v1 and legacy raw frames have no target to key on. Preserve their
         // canonical bytes under a content identity before the shared fixed
-        // slot is repurposed; consumption later succeeds only when exactly
-        // one distinct identity-less baseline survives.
+        // slot is repurposed; because that content identity cannot prove the
+        // owning target, the archive is evidence for manual recovery rather
+        // than an automatic baseline source.
         write_file_atomically(
             &targetless_archive_path(sidecar, journal),
             &targetless_archive_bytes(journal),
@@ -5616,12 +5568,106 @@ pub(crate) mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
-        /// A v1 or raw legacy sidecar has no target field, but it is still
-        /// the only copy of X's pre-guard resolver file. Repurposing the
-        /// shared fixed slot for Y must first preserve that identity-less
-        /// frame; after the link returns to X, the single surviving legacy
-        /// archive is the recovery baseline rather than public DNS.
-        fn legacy_targetless_sidecar_survives_cancelled_target_switch(versioned: bool) {
+        /// One identity-less archive proves that one baseline was preserved,
+        /// not which resolver-file target owned it. When both X and Y can
+        /// carry legacy guard residue, consuming X's archived bytes for Y is
+        /// worse than the loud public-resolver fallback.
+        #[test]
+        fn unique_targetless_archive_is_not_attributed_to_a_different_target() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("targetless-wrong-target");
+            let target_x = root.join("resolv.conf.x");
+            let target_y = root.join("resolv.conf.y");
+            let target_z = root.join("resolv.conf.z");
+            let user_x = b"nameserver 192.0.2.1\n";
+            let user_z = b"nameserver 203.0.113.10\n";
+            fs::write(
+                &target_x,
+                super::guard_content("198.18.0.2".parse().unwrap(), 101),
+            )
+            .unwrap();
+            fs::write(
+                &target_y,
+                super::guard_content("198.18.0.3".parse().unwrap(), 102),
+            )
+            .unwrap();
+            fs::write(&target_z, user_z).unwrap();
+            std::os::unix::fs::symlink(&target_z, &active).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    user_x,
+                ),
+            )
+            .unwrap();
+
+            let control_z = LinuxGuardInstallControl::new();
+            let (backup_z, _registration_z, generation_z) = install_guard_at(
+                "198.18.0.4".parse().unwrap(),
+                &control_z,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup_z, generation_z).unwrap();
+            assert_eq!(fs::read(&target_z).unwrap(), user_z);
+            let targetless_archives = fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("resolv.conf.meow-backup.targetless-")
+                })
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                targetless_archives.len(),
+                1,
+                "the displaced identity-less journal must remain preserved as evidence"
+            );
+
+            fs::remove_file(&active).unwrap();
+            std::os::unix::fs::symlink(&target_y, &active).unwrap();
+            let control_y = LinuxGuardInstallControl::new();
+            let (backup_y, _registration_y, generation_y) = install_guard_at(
+                "198.18.0.5".parse().unwrap(),
+                &control_y,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup_y, generation_y).unwrap();
+            let restored_y = fs::read(&target_y).unwrap();
+            assert_ne!(
+                restored_y, user_x,
+                "a sole identity-less archive still must not be bound to the wrong target"
+            );
+            assert_eq!(
+                restored_y,
+                super::public_recovery_payload(),
+                "without target-bound evidence the fallback stays loud and recoverable"
+            );
+            assert!(
+                targetless_archives[0].exists(),
+                "the original cold archive is evidence and must survive the failed attribution"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Repurposing the fixed slot must preserve a displaced v1/raw frame,
+        /// but preservation is not proof that it belonged to X. When the link
+        /// returns to X the frame stays as cold evidence while automatic
+        /// recovery fails closed instead of risking another target's bytes.
+        fn legacy_targetless_archive_fails_closed_after_target_switch(versioned: bool) {
             let _serial = GENERATION_TEST_LOCK.lock();
             reset_generations();
             let suffix = if versioned { "v1" } else { "raw" };
@@ -5676,9 +5722,11 @@ pub(crate) mod linux {
                         .to_string_lossy()
                         .starts_with("resolv.conf.meow-backup.targetless-")
                 })
-                .count();
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
             assert_eq!(
-                targetless_archives, 1,
+                targetless_archives.len(),
+                1,
                 "the identity-less legacy sidecar must be archived before Y repurposes the fixed slot"
             );
 
@@ -5695,23 +5743,28 @@ pub(crate) mod linux {
             .unwrap()
             .unwrap();
             restore_owned(&backup_z, generation_z).unwrap();
-            assert_eq!(
-                fs::read(&target_x).unwrap(),
-                user_x,
-                "the archived legacy sidecar must restore X's original bytes"
+            let restored_x = fs::read(&target_x).unwrap();
+            assert_ne!(
+                restored_x, user_x,
+                "the displaced archive has no target provenance and must not be consumed"
+            );
+            assert_eq!(restored_x, super::public_recovery_payload());
+            assert!(
+                targetless_archives[0].exists(),
+                "failing closed must still preserve the only cold copy"
             );
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
         #[test]
-        fn legacy_v1_sidecar_survives_cancelled_target_switch() {
-            legacy_targetless_sidecar_survives_cancelled_target_switch(true);
+        fn legacy_v1_targetless_archive_fails_closed_after_target_switch() {
+            legacy_targetless_archive_fails_closed_after_target_switch(true);
         }
 
         #[test]
-        fn legacy_raw_sidecar_survives_cancelled_target_switch() {
-            legacy_targetless_sidecar_survives_cancelled_target_switch(false);
+        fn legacy_raw_targetless_archive_fails_closed_after_target_switch() {
+            legacy_targetless_archive_fails_closed_after_target_switch(false);
         }
 
         /// systemd-resolved commonly makes /etc/resolv.conf a symlink. The
