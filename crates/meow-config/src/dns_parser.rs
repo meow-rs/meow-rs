@@ -2645,7 +2645,7 @@ mod tests {
         );
 
         let redir_raw: RawConfig = serde_saphyr::from_str(
-            "dns:\n  enable: true\n  enhanced-mode: redir-host\n  nameserver: [system]\n",
+            "dns:\n  enable: true\n  enhanced-mode: redir-host\n  nameserver: [1.1.1.1]\n",
         )
         .unwrap();
         let redir = parse_dns(
