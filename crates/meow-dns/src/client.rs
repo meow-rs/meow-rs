@@ -2911,15 +2911,20 @@ async fn udp_exchange_impl(
     // be reused underneath that tombstone. A consumed response releases it
     // immediately below.
     let mut system_sender = if system_snapshot.is_some() {
-        Some(
-            register_system_udp_sender(sock.local_addr()?, expected.id)
-                .retain_socket(Arc::clone(&sock)),
-        )
+        Some(register_system_udp_sender(
+            sock.local_addr()?,
+            addr,
+            expected.id,
+        ))
     } else {
         None
     };
     if let Some((source, snapshot)) = &system_snapshot {
         system_guarded_send(sock.as_ref(), wire, source, snapshot).await?;
+        if let Some(mut registration) = system_sender.take() {
+            registration.note_first_datagram_sent();
+            system_sender = Some(registration.retain_socket(Arc::clone(&sock)));
+        }
     } else {
         sock.send(wire).await?;
     }

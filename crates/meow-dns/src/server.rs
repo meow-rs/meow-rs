@@ -1423,6 +1423,7 @@ impl BoundDnsServer {
             tcp: _,
         } = self;
 
+        let local_destination = socket.local_addr().ok();
         let mut buf = vec![0u8; 4096];
         // A persistent recv failure must not spin the loop or flood the log;
         // a transient one must not be delayed meaningfully.
@@ -1451,10 +1452,13 @@ impl BoundDnsServer {
             // dropped; unrelated queued traffic still gets normal service.
             if len >= 2
                 && buf[2] & 0x80 == 0
-                && crate::system_dns::is_system_udp_sender(
-                    src,
-                    u16::from_be_bytes([buf[0], buf[1]]),
-                )
+                && local_destination.is_some_and(|destination| {
+                    crate::system_dns::is_system_udp_sender(
+                        src,
+                        destination,
+                        u16::from_be_bytes([buf[0], buf[1]]),
+                    )
+                })
             {
                 debug!(
                     "dns-server: dropped positively identified system-originated udp query from {src}"
@@ -4882,12 +4886,17 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let sender =
-            crate::system_dns::register_system_udp_sender(client.local_addr().unwrap(), 0xfeed);
+        let mut sender = crate::system_dns::register_system_udp_sender(
+            client.local_addr().unwrap(),
+            addr,
+            0xfeed,
+        );
+        sender.note_first_datagram_sent();
         client
             .send_to(&query_named(0xfeed, "local.test", 1), addr)
             .await
             .unwrap();
+        drop(sender);
         let mut peek_buf = [0u8; 512];
         socket.peek(&mut peek_buf).await.unwrap();
 
@@ -4917,7 +4926,23 @@ mod tests {
         .unwrap();
         assert_eq!(&buf[0..2], &[0xbe, 0xef]);
         assert_eq!(&buf[len - 4..len], &[10, 9, 9, 9]);
-        drop(sender);
+
+        // The tombstone is only a drain grace, not a permanent blacklist:
+        // once it expires the same tuple is ordinary client traffic again.
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        client
+            .send_to(&query_named(0xfeed, "local.test", 1), addr)
+            .await
+            .unwrap();
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("the same tuple must answer after the drain grace expires")
+        .unwrap();
+        assert_eq!(&buf[0..2], &[0xfe, 0xed]);
+        assert_eq!(&buf[len - 4..len], &[10, 9, 9, 9]);
         serve.abort();
     }
 
