@@ -340,9 +340,10 @@ struct SystemUdpSenderEntry {
 /// while the tombstone is authoritative.
 const SYSTEM_UDP_SENDER_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// Positive identification is a race close-out, not a reason to hold an
-/// unbounded number of file descriptors. Overflow releases the newest
-/// tombstone immediately.
-const MAX_DEFERRED_SYSTEM_UDP_SENDERS: usize = 64;
+/// unbounded number of file descriptors. Identity tombstones are cheap and
+/// have their own bound; the stricter socket bound only controls FD pressure.
+const MAX_DEFERRED_SYSTEM_UDP_SENDERS: usize = 1024;
+const MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS: usize = 64;
 
 static SYSTEM_UDP_SENDERS: OnceLock<
     dashmap::DashMap<SystemUdpSenderKey, Vec<SystemUdpSenderEntry>>,
@@ -355,6 +356,8 @@ static SYSTEM_UDP_SENDER_COUNT: std::sync::atomic::AtomicUsize =
 // accepted tombstones until their final release so the total number of
 // retained file descriptors stays bounded even under a sustained cancel race.
 static DEFERRED_SYSTEM_UDP_SENDER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 fn system_udp_senders() -> &'static dashmap::DashMap<SystemUdpSenderKey, Vec<SystemUdpSenderEntry>>
@@ -390,8 +393,18 @@ struct DeferredSystemUdpSender {
     socket: Option<Arc<tokio::net::UdpSocket>>,
 }
 
-static DEFERRED_SYSTEM_UDP_SENDERS: OnceLock<std::sync::mpsc::SyncSender<DeferredSystemUdpSender>> =
-    OnceLock::new();
+struct DeferredSystemUdpSenderSink {
+    generation: u64,
+    sender: std::sync::mpsc::SyncSender<DeferredSystemUdpSender>,
+}
+
+// Unlike a OnceLock, a failed reaper spawn stores nothing. Once the thread
+// pressure is relieved, the next cancelled exchange can establish a fresh
+// receiver instead of forever using the first failure's disconnected sender.
+static DEFERRED_SYSTEM_UDP_SENDER_SINK: std::sync::Mutex<(
+    u64,
+    Option<DeferredSystemUdpSenderSink>,
+)> = std::sync::Mutex::new((0, None));
 
 fn release_expired_system_udp_senders(pending: &mut Vec<DeferredSystemUdpSender>) {
     let now = Instant::now();
@@ -400,7 +413,11 @@ fn release_expired_system_udp_senders(pending: &mut Vec<DeferredSystemUdpSender>
         if pending[index].release_at <= now {
             let expired = pending.swap_remove(index);
             release_system_udp_sender(expired.key, expired.id);
-            drop(expired.socket);
+            if expired.socket.is_some() {
+                drop(expired.socket);
+                DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
             DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         } else {
             index += 1;
@@ -439,37 +456,97 @@ fn deferred_system_udp_sender_reaper(rx: std::sync::mpsc::Receiver<DeferredSyste
     }
 }
 
-fn deferred_system_udp_sender_sink() -> &'static std::sync::mpsc::SyncSender<DeferredSystemUdpSender>
-{
-    DEFERRED_SYSTEM_UDP_SENDERS.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_DEFERRED_SYSTEM_UDP_SENDERS);
-        if let Err(error) = std::thread::Builder::new()
-            .name("system-udp-sender-reaper".into())
-            .spawn(move || deferred_system_udp_sender_reaper(rx))
-        {
-            // Thread exhaustion must not abort the DNS path. The failed spawn
-            // drops the receiver, so future sends fail and each tombstone is
-            // reclaimed synchronously in the dropping exchange instead.
-            tracing::warn!(%error, "system UDP sender reaper unavailable; deferred closes disabled");
+fn deferred_system_udp_sender_sink(
+) -> Option<(u64, std::sync::mpsc::SyncSender<DeferredSystemUdpSender>)> {
+    let mut state = DEFERRED_SYSTEM_UDP_SENDER_SINK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(sink) = &state.1 {
+        return Some((sink.generation, sink.sender.clone()));
+    }
+    let generation = state.0.wrapping_add(1);
+    state.0 = generation;
+    let (tx, rx) = std::sync::mpsc::sync_channel(MAX_DEFERRED_SYSTEM_UDP_SENDERS);
+    match std::thread::Builder::new()
+        .name("system-udp-sender-reaper".into())
+        .spawn(move || deferred_system_udp_sender_reaper(rx))
+    {
+        Ok(_) => {
+            state.1 = Some(DeferredSystemUdpSenderSink {
+                generation,
+                sender: tx.clone(),
+            });
+            Some((generation, tx))
         }
-        tx
-    })
+        Err(error) => {
+            tracing::warn!(%error, "system UDP sender reaper unavailable; deferred closes disabled");
+            None
+        }
+    }
+}
+
+fn reset_deferred_system_udp_sender_sink(generation: u64) {
+    let mut state = DEFERRED_SYSTEM_UDP_SENDER_SINK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state
+        .1
+        .as_ref()
+        .is_some_and(|sink| sink.generation == generation)
+    {
+        state.1 = None;
+    }
 }
 
 fn try_defer_system_udp_sender(
-    deferred: DeferredSystemUdpSender,
+    mut deferred: DeferredSystemUdpSender,
 ) -> Result<(), DeferredSystemUdpSender> {
     let prior = DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDERS {
         DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         return Err(deferred);
     }
-    if let Err(error) = deferred_system_udp_sender_sink().try_send(deferred) {
+
+    let socket_reserved = if deferred.socket.is_some() {
+        let prior = DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS {
+            DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            // File descriptors are the scarce resource. Strip only the FD;
+            // the cheap identity tombstone still protects the already-sent
+            // packet for the remainder of its bounded drain grace.
+            drop(deferred.socket.take());
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+
+    let Some((generation, sink)) = deferred_system_udp_sender_sink() else {
         DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if socket_reserved {
+            DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Err(deferred);
+    };
+    if let Err(error) = sink.try_send(deferred) {
+        DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if socket_reserved {
+            DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let disconnected = matches!(error, std::sync::mpsc::TrySendError::Disconnected(_));
         let deferred = match error {
             std::sync::mpsc::TrySendError::Full(deferred)
             | std::sync::mpsc::TrySendError::Disconnected(deferred) => deferred,
         };
+        if disconnected {
+            reset_deferred_system_udp_sender_sink(generation);
+        }
         return Err(deferred);
     }
     Ok(())
@@ -485,6 +562,7 @@ fn try_defer_system_udp_sender(
 pub(crate) struct SystemUdpSenderRegistration {
     key: SystemUdpSenderKey,
     id: u64,
+    destination: SocketAddr,
     socket: Option<Arc<tokio::net::UdpSocket>>,
     defer_on_drop: bool,
 }
@@ -499,7 +577,7 @@ impl SystemUdpSenderRegistration {
     /// queued inside an externally supplied listener socket. Before that
     /// point there is no drain race, so cancellation releases immediately.
     pub(crate) fn note_first_datagram_sent(&mut self) {
-        self.defer_on_drop = true;
+        self.defer_on_drop = system_udp_destination_may_be_local(self.destination.ip());
     }
 
     /// A response proves this exchange was consumed as a real upstream
@@ -550,6 +628,7 @@ pub(crate) fn register_system_udp_sender(
     SystemUdpSenderRegistration {
         key,
         id,
+        destination: meow_common::canonical_socket_addr(destination),
         socket: None,
         defer_on_drop: false,
     }
@@ -972,6 +1051,15 @@ fn listener_conflicts(
         }
     };
     covered_family && (candidate_ip.is_loopback() || local_ips.contains(&candidate_ip))
+}
+
+fn system_udp_destination_may_be_local(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || local_interface_ips()
+            .map(|local_ips| local_ips.contains(&ip))
+            .unwrap_or(true)
 }
 
 fn local_interface_ips() -> io::Result<BTreeSet<IpAddr>> {
@@ -1425,7 +1513,7 @@ mod tests {
     fn sender_identity_survives_exchange_drop_for_the_drain_grace() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let local = socket.local_addr().unwrap();
-        let destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
         let mut registration = register_system_udp_sender(local, destination, 0x6d31);
         assert!(is_system_udp_sender(local, destination, 0x6d31));
         registration.note_first_datagram_sent();
@@ -1486,8 +1574,8 @@ mod tests {
         }
 
         let local: SocketAddr = "127.0.0.1:23994".parse().unwrap();
-        let destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
-        let rounds = MAX_DEFERRED_SYSTEM_UDP_SENDERS + 16;
+        let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let rounds = MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS + 16;
         for round in 0..rounds {
             let query_id = 0x7200u16.wrapping_add(round as u16);
             let mut registration = register_system_udp_sender(local, destination, query_id);
@@ -1499,9 +1587,26 @@ mod tests {
                 is_system_udp_sender(local, destination, 0x7200u16.wrapping_add(*round as u16))
             })
             .count();
+        assert_eq!(
+            retained, rounds,
+            "FD pressure may strip sockets, but every already-sent identity must remain visible for its grace"
+        );
+    }
+
+    /// A remote upstream cannot have a packet queued in this process's DNS
+    /// listener. Cancelling that exchange must not spend tombstone capacity
+    /// defending against an impossible drain race.
+    #[test]
+    fn remote_system_sender_releases_without_the_drain_grace() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = socket.local_addr().unwrap();
+        let destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let mut registration = register_system_udp_sender(local, destination, 0x6d34);
+        registration.note_first_datagram_sent();
+        drop(registration);
         assert!(
-            retained <= MAX_DEFERRED_SYSTEM_UDP_SENDERS,
-            "{retained} tombstones retained, above the {MAX_DEFERRED_SYSTEM_UDP_SENDERS} cap"
+            !is_system_udp_sender(local, destination, 0x6d34),
+            "a remote destination cannot be queued by a local listener tombstone"
         );
     }
 
@@ -1536,7 +1641,7 @@ mod tests {
         );
 
         let local: SocketAddr = "127.0.0.1:23995".parse().unwrap();
-        let destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
         let mut registration = register_system_udp_sender(local, destination, 0x72ff);
         registration.note_first_datagram_sent();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1555,6 +1660,18 @@ mod tests {
             "reaper thread exhaustion must fall back to synchronous reclamation"
         );
         assert!(!is_system_udp_sender(local, destination, 0x72ff));
+
+        // The initial failed spawn must not poison the sink. Once the PID
+        // pressure is gone, a later tombstone can again receive its bounded
+        // drain grace instead of using the first failure's disconnected
+        // channel forever.
+        let mut recovered = register_system_udp_sender(local, destination, 0x72fe);
+        recovered.note_first_datagram_sent();
+        drop(recovered);
+        assert!(
+            is_system_udp_sender(local, destination, 0x72fe),
+            "reaper recovery must restore deferred identity retention"
+        );
     }
 
     /// Address reuse alone must not condemn a legitimate query: the sender
@@ -1564,14 +1681,14 @@ mod tests {
     fn sender_identity_is_scoped_to_the_query_destination() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let local = socket.local_addr().unwrap();
-        let first_destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
-        let second_destination: SocketAddr = "192.0.2.54:53".parse().unwrap();
+        let first_destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let second_destination: SocketAddr = "127.0.0.1:5354".parse().unwrap();
         let mut registration = register_system_udp_sender(local, first_destination, 0x6d33);
         registration.note_first_datagram_sent();
         drop(registration);
         assert!(is_system_udp_sender(local, first_destination, 0x6d33));
         assert!(
-            is_system_udp_sender(local, "0.0.0.0:53".parse().unwrap(), 0x6d33),
+            is_system_udp_sender(local, "0.0.0.0:5353".parse().unwrap(), 0x6d33),
             "a wildcard listener cannot recover the packet destination and must remain conservative"
         );
         assert!(
