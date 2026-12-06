@@ -1947,9 +1947,13 @@ async fn resolve_policy_hostname_url(
 /// boundary, where the typed accessor is not visible.
 fn error_is_errno_backed(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.raw_os_error().is_some())
+        cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            // Keep parity with `ClientError::is_errno_backed`: Rust exposes
+            // allocation failure as an errno-less `OutOfMemory`, but it is
+            // the same local resource-pressure class as EMFILE and must not
+            // lose error selection to a context-free upstream negative.
+            e.raw_os_error().is_some() || e.kind() == std::io::ErrorKind::OutOfMemory
+        })
     })
 }
 
@@ -5099,6 +5103,18 @@ mod tests {
         assert!(
             build_hosts_trie(Some(&hosts), true).is_err(),
             "strict must reject an empty hosts entry"
+        );
+    }
+
+    #[test]
+    fn policy_error_priority_treats_out_of_memory_as_resource_pressure() {
+        let err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "allocation failure without an errno",
+        ));
+        assert!(
+            error_is_errno_backed(&err),
+            "OOM must keep the same local-resource priority as errno-backed errors"
         );
     }
 
