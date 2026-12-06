@@ -61,6 +61,30 @@ pub(crate) async fn query_deadline_scope<F: Future>(timeout: Duration, fut: F) -
     .await
 }
 
+/// Run `fut` under a query timeout whose timer and task-local deadline are
+/// the same instant. Sharing the first computed instant means the race's
+/// deadline is never later than the cancellation timer; `Timeout` polls the
+/// inner future first, so a system race can return a retained upstream error
+/// reply instead of having the timer drop the exchange.
+pub(crate) async fn query_timeout_scope<F: Future>(
+    timeout: Duration,
+    fut: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
+    let own = tokio::time::Instant::now().checked_add(timeout);
+    let timer = match own {
+        Some(deadline) => tokio::time::timeout_at(deadline, fut),
+        None => tokio::time::timeout(timeout, fut),
+    };
+    let Some(own) = own else {
+        return timer.await;
+    };
+    query_deadline_at_scope(
+        active_query_deadline().map_or(own, |outer| outer.min(own)),
+        timer,
+    )
+    .await
+}
+
 /// Run `fut` under an already-computed query deadline. QUIC driver tasks use
 /// this to restore the deadline carried by the query that started a new
 /// connection generation; the long-lived task itself must not inherit it.
@@ -278,9 +302,23 @@ pub enum ClientError {
     Tls(String),
     #[error("upstream returned rcode {0:?}")]
     Rcode(hickory_proto::op::ResponseCode),
+    /// A validated upstream response carrying an error rcode. Unlike a
+    /// transport failure, this is DNS wire evidence the server can relay:
+    /// its sections travel with the error instead of being replaced by a
+    /// locally synthesized empty SERVFAIL.
+    #[error("upstream returned rcode {:?}", .0.metadata.response_code)]
+    UpstreamErrorResponse(Arc<Message>),
 }
 
 impl ClientError {
+    /// The validated upstream error response, when this failure is one.
+    pub(crate) fn upstream_error_message(&self) -> Option<&Arc<Message>> {
+        match self {
+            Self::UpstreamErrorResponse(message) => Some(message),
+            _ => None,
+        }
+    }
+
     /// True when this failure carries a concrete OS errno (e.g. `EMFILE`
     /// opening the upstream socket). That errno is the signal
     /// `is_local_resource_error` uses to keep local resource exhaustion
@@ -314,17 +352,27 @@ impl ClientError {
 /// Multi-candidate error accumulator, mirroring
 /// `MeowError::prefer_errno`: an errno-backed failure outranks a
 /// context-only one, because it is the concrete local cause the caller's
-/// error classifier must see (#682).
+/// error classifier must see (#682). A validated upstream error response
+/// outranks timeouts and other context-only transport failures — it is DNS
+/// wire evidence the server can relay — but still yields to an errno.
 pub(crate) fn prefer_errno(
     prev: Option<ClientError>,
     next: Option<ClientError>,
 ) -> Option<ClientError> {
     let Some(next) = next else { return prev };
-    if prev.as_ref().is_some_and(ClientError::is_errno_backed) && !next.is_errno_backed() {
-        prev
-    } else {
-        Some(next)
+    let Some(prev_err) = prev else {
+        return Some(next);
+    };
+    if prev_err.is_errno_backed() && !next.is_errno_backed() {
+        return Some(prev_err);
     }
+    if prev_err.upstream_error_message().is_some()
+        && next.upstream_error_message().is_none()
+        && !next.is_errno_backed()
+    {
+        return Some(prev_err);
+    }
+    Some(next)
 }
 
 /// Optional proxy adapter for routing DNS queries through. When set, the
@@ -740,6 +788,7 @@ pub(crate) struct FamilySet {
 }
 
 enum Transport {
+    System,
     Udp {
         addr: SocketAddr,
     },
@@ -788,12 +837,23 @@ impl Transport {
             Self::Dot { addr, .. } | Self::Doh { addr, .. } => *addr,
             #[cfg(feature = "quic-dns")]
             Self::Doq { addr, .. } | Self::Doh3 { addr, .. } => *addr,
-            Self::RCode { .. } => unreachable!("rcode transport has no dial address"),
+            Self::System | Self::RCode { .. } => {
+                unreachable!("transport has no dial address")
+            }
         }
     }
 }
 
 impl DnsClient {
+    /// DNS over the recursive servers supplied by the platform or host.
+    pub(crate) fn system() -> Self {
+        // System exchanges share the UDP wire path, with no persistent
+        // connection of their own.
+        let mut client = Self::udp(SocketAddr::from(([0, 0, 0, 0], 0)));
+        client.transport = Transport::System;
+        client
+    }
+
     /// Plain DNS over UDP.
     pub fn udp(addr: SocketAddr) -> Self {
         Self {
@@ -1232,6 +1292,7 @@ impl DnsClient {
                     }
                     None => socket_label(*addr, 53),
                 },
+                Transport::System => "system".to_owned(),
                 Transport::RCode { code } => format!("rcode:{code:?}"),
                 #[cfg(feature = "encrypted")]
                 Transport::Dot { addr, sni, .. } => {
@@ -1296,12 +1357,9 @@ impl DnsClient {
         name: &Name,
         record_type: RecordType,
     ) -> Result<Message, ClientError> {
-        query_deadline_scope(
+        query_timeout_scope(
             self.timeout,
-            tokio::time::timeout(
-                self.timeout,
-                self.query_parsed(Query::query(name.clone(), record_type)),
-            ),
+            self.query_parsed(Query::query(name.clone(), record_type)),
         )
         .await
         .map_err(|_| ClientError::Timeout(self.timeout))?
@@ -1386,7 +1444,9 @@ impl DnsClient {
                 let ttl = negative_ttl(&message);
                 return Ok(FamilyLookupResult::NxDomain(ttl));
             }
-            code => return Err(ClientError::Rcode(code)),
+            _ => {
+                return Err(ClientError::UpstreamErrorResponse(Arc::new(message)));
+            }
         }
         let (ips, answer_ttl) = relevant_ip_answers(&message);
         let ttl = if ips.is_empty() {
@@ -1446,10 +1506,9 @@ impl DnsClient {
                 }
             }
             Ok(FamilyLookupResult::NxDomain(ttl)) => FamilyAnswer::NxDomain(ttl),
-            // A transport failure must propagate: folding it into
-            // `FamilyAnswer::Failed` erases the errno before the
-            // resolver's error bookkeeping sees it (#682). `Failed`
-            // remains for *response* verdicts (SERVFAIL rcode etc.).
+            // A failure must propagate: folding it into `FamilyAnswer::Failed`
+            // would erase either the transport errno (#682) or the validated
+            // upstream error message the DNS server can relay.
             Err(e) => return Err(e),
         };
         let (v4, v6) = if family == QueryFamilies::IPV4 {
@@ -2187,6 +2246,17 @@ impl DnsClient {
         wire: &[u8],
         expected: &ExpectedResponse,
     ) -> Result<Message, ClientError> {
+        if matches!(self.transport, Transport::System) {
+            if self.proxy.is_some() {
+                return Err(ClientError::Protocol(
+                    "system nameservers use the system network and cannot be proxied",
+                ));
+            }
+            let servers = crate::system::nameservers().await;
+            let deadline = active_query_deadline()
+                .or_else(|| tokio::time::Instant::now().checked_add(self.timeout));
+            return exchange_system(&servers, wire, expected, deadline, self.timeout).await;
+        }
         if let Some(proxy) = self.proxy.as_ref() {
             if let Transport::Udp { addr } = &self.transport {
                 // The UDP-associate path is only safe for a hostname upstream
@@ -2208,9 +2278,9 @@ impl DnsClient {
                     let response = self.proxy_tcp_exchange(proxy, wire).await?;
                     return decode_validated_response(&response, expected);
                 }
-                Transport::RCode { .. } => {
+                Transport::System | Transport::RCode { .. } => {
                     return Err(ClientError::Protocol(
-                        "rcode transport should not perform network exchange",
+                        "unexpected transport in proxied exchange",
                     ));
                 }
                 #[cfg(feature = "encrypted")]
@@ -2228,8 +2298,8 @@ impl DnsClient {
         match &self.transport {
             Transport::Udp { addr } => udp_exchange(*addr, wire, expected).await,
             Transport::Tcp { addr } => self.tcp_exchange_pooled(*addr, wire, expected).await,
-            Transport::RCode { .. } => Err(ClientError::Protocol(
-                "rcode transport should not perform network exchange",
+            Transport::System | Transport::RCode { .. } => Err(ClientError::Protocol(
+                "unexpected transport in single-server exchange",
             )),
             #[cfg(feature = "encrypted")]
             Transport::Dot { .. } | Transport::Doh { .. } => {
@@ -2389,10 +2459,27 @@ fn doh_label(addr: &SocketAddr, sni: &str, path: &str) -> String {
 }
 
 fn socket_label(addr: SocketAddr, default_port: u16) -> String {
-    if addr.port() == default_port {
-        addr.ip().to_string()
-    } else {
-        addr.to_string()
+    let default = addr.port() == default_port;
+    match addr {
+        SocketAddr::V4(addr) => {
+            if default {
+                addr.ip().to_string()
+            } else {
+                addr.to_string()
+            }
+        }
+        SocketAddr::V6(addr) => {
+            let ip = if addr.scope_id() == 0 {
+                addr.ip().to_string()
+            } else {
+                format!("{}%{}", addr.ip(), addr.scope_id())
+            };
+            if default {
+                ip
+            } else {
+                format!("[{ip}]:{}", addr.port())
+            }
+        }
     }
 }
 
@@ -2789,6 +2876,83 @@ async fn udp_exchange(
         }
         return Ok(response);
     }
+}
+
+fn no_system_dns_servers() -> ClientError {
+    ClientError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no system DNS servers available",
+    ))
+}
+
+async fn exchange_system(
+    servers: &[SocketAddr],
+    wire: &[u8],
+    expected: &ExpectedResponse,
+    deadline: Option<tokio::time::Instant>,
+    timeout: Duration,
+) -> Result<Message, ClientError> {
+    use futures::stream::{FuturesUnordered, StreamExt};
+
+    match servers {
+        [] => return Err(no_system_dns_servers()),
+        [addr] => return udp_exchange(*addr, wire, expected).await,
+        _ => {}
+    }
+
+    let mut pending: FuturesUnordered<_> = servers
+        .iter()
+        .map(|&addr| udp_exchange(addr, wire, expected))
+        .collect();
+    let expiry = match deadline {
+        Some(deadline) => futures::future::Either::Left(tokio::time::sleep_until(deadline)),
+        None => futures::future::Either::Right(std::future::pending::<()>()),
+    };
+    tokio::pin!(expiry);
+    let mut last_error = None;
+    let mut error_reply = None;
+    loop {
+        tokio::select! {
+            result = pending.next() => {
+                let Some(result) = result else {
+                    break;
+                };
+                match result {
+                    Ok(reply)
+                        if matches!(
+                            reply.metadata.response_code,
+                            ResponseCode::ServFail | ResponseCode::Refused
+                        ) =>
+                    {
+                        // A validated error reply is still a DNS answer. Keep
+                        // the first one while the other servers race; a
+                        // successful or name-authoritative reply still wins
+                        // immediately, but if none arrives the listener must
+                        // relay this reply's rcode and sections rather than
+                        // synthesize a local failure.
+                        if error_reply.is_none() {
+                            error_reply = Some(reply);
+                        }
+                    }
+                    Ok(reply) => return Ok(reply),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            _ = &mut expiry => {
+                // The caller's timeout would otherwise cancel the whole race
+                // here and discard `error_reply` while a blackholed sibling is
+                // still parked in `recv`.
+                if let Some(reply) = error_reply {
+                    return Ok(reply);
+                }
+                return Err(ClientError::Timeout(timeout));
+            }
+        }
+    }
+    if let Some(reply) = error_reply {
+        return Ok(reply);
+    }
+    Err(last_error.unwrap_or_else(no_system_dns_servers))
 }
 
 async fn write_lp<W: AsyncWriteExt + Unpin>(w: &mut W, payload: &[u8]) -> io::Result<()> {
@@ -3869,6 +4033,73 @@ mod tests {
         assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
         assert!(resp.answers.is_empty());
         assert_eq!(resp.queries.len(), 1);
+    }
+
+    #[test]
+    fn socket_label_preserves_ipv6_scope_ids() {
+        let ip: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+        let scoped = |port| SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, 4));
+        assert_eq!(socket_label(scoped(53), 53), "fe80::1%4");
+        assert_eq!(socket_label(scoped(5353), 53), "[fe80::1%4]:5353");
+
+        let unscoped = SocketAddr::V6(std::net::SocketAddrV6::new(ip, 53, 0, 0));
+        assert_eq!(socket_label(unscoped, 53), "fe80::1");
+        assert_eq!(
+            socket_label(SocketAddr::from(([192, 0, 2, 53], 53)), 53),
+            "192.0.2.53"
+        );
+    }
+
+    async fn spawn_error_response_server(code: ResponseCode) -> SocketAddr {
+        use hickory_proto::rr::rdata::TXT;
+
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let mut response = response_for(&request, request.metadata.id);
+            response.metadata.response_code = code;
+            response.add_additional(Record::from_rdata(
+                "marker.example".parse().unwrap(),
+                60,
+                RData::TXT(TXT::new(vec!["upstream-marker".to_string()])),
+            ));
+            server
+                .send_to(&response.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn system_race_returns_error_reply_when_no_better_reply_arrives() {
+        let servers = [
+            spawn_error_response_server(ResponseCode::Refused).await,
+            spawn_error_response_server(ResponseCode::ServFail).await,
+        ];
+        let id = 0x5154;
+        let query = Query::query("system-race.test".parse().unwrap(), RecordType::TXT);
+        let mut request = Message::new(id, MessageType::Query, OpCode::Query);
+        request.metadata.recursion_desired = true;
+        request.add_query(query.clone());
+        let wire = request.to_bytes().unwrap();
+        let expected = ExpectedResponse { id, query };
+
+        let reply = exchange_system(&servers, &wire, &expected, None, Duration::from_secs(5))
+            .await
+            .expect("an upstream error reply remains a valid DNS response");
+        assert!(matches!(
+            reply.metadata.response_code,
+            ResponseCode::Refused | ResponseCode::ServFail
+        ));
+        assert_eq!(
+            reply.additionals.len(),
+            1,
+            "the retained error reply must keep the upstream sections"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -5215,6 +5446,32 @@ mod tests {
             .is_errno_backed());
         assert!(prefer_errno(None, Some(plain())).is_some());
         assert!(prefer_errno(Some(errno()), None).unwrap().is_errno_backed());
+
+        let upstream = || {
+            let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+            message.metadata.response_code = ResponseCode::Refused;
+            ClientError::UpstreamErrorResponse(Arc::new(message))
+        };
+        for (prev, next) in [
+            (upstream(), ClientError::Timeout(Duration::from_secs(5))),
+            (ClientError::Timeout(Duration::from_secs(5)), upstream()),
+        ] {
+            assert!(
+                prefer_errno(Some(prev), Some(next))
+                    .unwrap()
+                    .upstream_error_message()
+                    .is_some(),
+                "a validated upstream error response outranks a timeout"
+            );
+        }
+        for (prev, next) in [(upstream(), errno()), (errno(), upstream())] {
+            assert!(
+                prefer_errno(Some(prev), Some(next))
+                    .unwrap()
+                    .is_errno_backed(),
+                "an errno-backed local failure still outranks the relayable reply"
+            );
+        }
     }
 
     /// #682 dual-stack merge precedence: a positive Answer on one family

@@ -10,6 +10,10 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- Accept `system` and `system://` DNS upstreams, including the legacy
+  `dhcp://system` spelling. Hosts can supply the OS network’s recursive server
+  list. System queries use normal DNS over UDP with TCP retry on truncation.
+
 - `dns.respect-rules` — mihomo's key, now honoured: every nameserver entry
   without an explicit `?proxy=`/`#PROXY` tag dials through the tunnel's rule
   engine, with the rules matched against the upstream DNS server itself

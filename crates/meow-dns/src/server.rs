@@ -408,6 +408,21 @@ impl DnsServer {
             }
             AddressLookupResult::NoData => Self::build_noerror_empty(id, data, flags, question_len),
             AddressLookupResult::NxDomain => Self::build_nxdomain(id, data, flags, question_len),
+            AddressLookupResult::UpstreamError(message) => {
+                // The hot address path normally never hickory-decodes the
+                // inbound packet. Relaying needs the question and EDNS for
+                // per-hop rewriting; this cold error path can afford that
+                // decode. If it fails, keep the pre-existing local SERVFAIL
+                // rather than guessing at the client's question echo.
+                match Message::from_vec(data) {
+                    Ok(req) => {
+                        Self::relay_upstream_response(message.as_ref().clone(), &req, resolver)
+                            .to_vec()
+                            .unwrap_or_else(|_| Self::build_servfail(id, data, flags, question_len))
+                    }
+                    Err(_) => Self::build_servfail(id, data, flags, question_len),
+                }
+            }
             AddressLookupResult::Failed => Self::build_servfail(id, data, flags, question_len),
         })
     }
@@ -591,13 +606,18 @@ impl DnsServer {
                             AddressLookupResult::NxDomain => LocalResponse::plain(
                                 Self::build_nxdomain(id, data, flags, question_len),
                             ),
-                            // Local probes never yield `Failed` today (they
-                            // produce `Upstream` instead); kept so a future
-                            // `Decided` variant can't silently change wire
-                            // semantics.
-                            AddressLookupResult::Failed => LocalResponse::plain(
-                                Self::build_servfail(id, data, flags, question_len),
-                            ),
+                            // Local probes never yield either failure shape
+                            // today (they produce `Upstream` instead); kept
+                            // so a future `Decided` variant can't silently
+                            // change wire semantics.
+                            AddressLookupResult::UpstreamError(_) | AddressLookupResult::Failed => {
+                                LocalResponse::plain(Self::build_servfail(
+                                    id,
+                                    data,
+                                    flags,
+                                    question_len,
+                                ))
+                            }
                         })
                     }
                     crate::resolver::LocalLookup::Upstream(_) => LocalAnswer::Upstream,
@@ -667,69 +687,8 @@ impl DnsServer {
             .forward_generic(domain, &query_name, record_type)
             .await;
 
-        let mut resp = match lookup {
-            Some(mut l) => {
-                l.metadata.id = id;
-                // `validate_response` already guarantees this — pinned
-                // anyway since the field drives what we emit.
-                l.metadata.message_type = MessageType::Response;
-                // RFC 1035: the opcode is copied from the request into the
-                // response — `validate_response` guarantees the upstream's
-                // is Query, so echo the client's to keep exotic opcodes
-                // consistent with the A/AAAA builders.
-                l.metadata.op_code = req.metadata.op_code;
-                // RD and CD are request bits — the response must echo the
-                // client's values, not whatever our own forward query sent.
-                l.metadata.recursion_desired = req.metadata.recursion_desired;
-                l.metadata.checking_disabled = req.metadata.checking_disabled;
-                // This server does recursion for the client regardless of
-                // what the upstream asserted about itself.
-                l.metadata.recursion_available = true;
-                // AD asserts "the data authenticated"; RFC 6840 §5.8 only
-                // lets it reach a client that asked for DNSSEC processing
-                // (AD or DO bit). Our upstream query never carries DO, so
-                // the upstream's bit is an unverifiable assertion besides.
-                l.metadata.authentic_data &= req.metadata.authentic_data
-                    || req.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
-                l.queries = req.queries.clone();
-                // Hop signatures cannot verify client-side. TSIG/SIG(0)
-                // records arrive inside `additionals` — hickory's
-                // `signature` slot only fills under its `__dnssec`
-                // feature — so strip them there too; a relayed TSIG would
-                // also illegally precede our synthesized OPT.
-                l.signature = None;
-                l.additionals
-                    .retain(|r| !matches!(r.record_type(), RecordType::TSIG | RecordType::SIG));
-                // Drop ipv4hint/ipv6hint from HTTPS/SVCB records whose
-                // owner is a faked name, so an HTTP/3 client cannot read a
-                // real origin IP out of the hint and bypass the fake-IP
-                // routing the tunnel depends on. The gate follows the
-                // RECORD's owner, not the qname: a faked CNAME target leaks
-                // the same way, and unrelated glue keeps its hints. The
-                // ipv6 hint additionally drops whenever the client cannot
-                // use IPv6 anyway.
-                let strip_ipv6_hint = !resolver.ipv6_enabled();
-                for rec in l
-                    .answers
-                    .iter_mut()
-                    .chain(&mut l.authorities)
-                    .chain(&mut l.additionals)
-                {
-                    // `strip_svc_ip_hints` rebuilds unconditionally —
-                    // gate on rdata so ordinary records pass through
-                    // untouched (this runs for every generic response
-                    // whenever ipv6 is off, which is the default).
-                    if !matches!(&rec.data, RData::HTTPS(_) | RData::SVCB(_)) {
-                        continue;
-                    }
-                    let strip_v4_hint = resolver.fake_ip_active_for(&record_owner_text(&rec.name));
-                    let strip_v6_hint = strip_v4_hint || strip_ipv6_hint;
-                    if strip_v6_hint {
-                        *rec = strip_svc_ip_hints(rec, strip_v4_hint, strip_v6_hint);
-                    }
-                }
-                l
-            }
+        let resp = match lookup {
+            Some(l) => Self::relay_upstream_response(l, &req, resolver),
             None => {
                 let mut resp = Message::new(id, MessageType::Response, req.metadata.op_code);
                 resp.metadata.recursion_desired = req.metadata.recursion_desired;
@@ -737,9 +696,83 @@ impl DnsServer {
                 resp.metadata.recursion_available = true;
                 resp.metadata.response_code = ResponseCode::ServFail;
                 resp.add_queries(req.queries.iter().cloned());
+                resp.edns = req.edns.as_ref().map(Self::response_edns);
                 resp
             }
         };
+
+        Ok(resp
+            .to_vec()
+            .unwrap_or_else(|_| Self::build_servfail(id, query, flags, question_len)))
+    }
+
+    /// Rewrite a validated upstream response for relay to this server's
+    /// client. The answer/authority/additional sections are upstream-owned
+    /// and pass through, while transaction identity, request bits, hop
+    /// signatures and EDNS are local to this hop.
+    fn relay_upstream_response(
+        mut response: Message,
+        req: &Message,
+        resolver: &Resolver,
+    ) -> Message {
+        response.metadata.id = req.metadata.id;
+        // `validate_response` already guarantees this — pinned anyway since
+        // the field drives what we emit.
+        response.metadata.message_type = MessageType::Response;
+        // RFC 1035: the opcode is copied from the request into the response
+        // — `validate_response` guarantees the upstream's is Query, so echo
+        // the client's to keep exotic opcodes consistent with the A/AAAA
+        // builders.
+        response.metadata.op_code = req.metadata.op_code;
+        // RD and CD are request bits — the response must echo the client's
+        // values, not whatever our own forward query sent.
+        response.metadata.recursion_desired = req.metadata.recursion_desired;
+        response.metadata.checking_disabled = req.metadata.checking_disabled;
+        // This server does recursion for the client regardless of what the
+        // upstream asserted about itself.
+        response.metadata.recursion_available = true;
+        // AD asserts "the data authenticated"; RFC 6840 §5.8 only lets it
+        // reach a client that asked for DNSSEC processing (AD or DO bit).
+        // Our upstream query never carries DO, so the upstream's bit is an
+        // unverifiable assertion besides.
+        response.metadata.authentic_data &=
+            req.metadata.authentic_data || req.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
+        response.queries = req.queries.clone();
+        // Hop signatures cannot verify client-side. TSIG/SIG(0) records
+        // arrive inside `additionals` — hickory's `signature` slot only
+        // fills under its `__dnssec` feature — so strip them there too; a
+        // relayed TSIG would also illegally precede our synthesized OPT.
+        response.signature = None;
+        response
+            .additionals
+            .retain(|r| !matches!(r.record_type(), RecordType::TSIG | RecordType::SIG));
+        // Drop ipv4hint/ipv6hint from HTTPS/SVCB records whose owner is a
+        // faked name, so an HTTP/3 client cannot read a real origin IP out
+        // of the hint and bypass the fake-IP routing the tunnel depends on.
+        // The gate follows the RECORD's owner, not the qname: a faked CNAME
+        // target leaks the same way, and unrelated glue keeps its hints.
+        // The ipv6 hint additionally drops whenever the client cannot use
+        // IPv6 anyway.
+        let strip_ipv6_hint = !resolver.ipv6_enabled();
+        for rec in response
+            .answers
+            .iter_mut()
+            .chain(&mut response.authorities)
+            .chain(&mut response.additionals)
+        {
+            // `strip_svc_ip_hints` rebuilds unconditionally — gate on rdata
+            // so ordinary records pass through untouched (this runs for
+            // every relayed response whenever ipv6 is off, which is the
+            // default).
+            if !matches!(&rec.data, RData::HTTPS(_) | RData::SVCB(_)) {
+                continue;
+            }
+            let strip_v4_hint = resolver.fake_ip_active_for(&record_owner_text(&rec.name));
+            let strip_v6_hint = strip_v4_hint || strip_ipv6_hint;
+            if strip_v6_hint {
+                *rec = strip_svc_ip_hints(rec, strip_v4_hint, strip_v6_hint);
+            }
+        }
 
         // EDNS is strictly per-hop: the upstream's OPT describes our hop to
         // it, not ours to the client. Replace it with a minimal response
@@ -747,19 +780,16 @@ impl DnsServer {
         // §6.1.1). Upstream options (EDE, COOKIE, …) are hop-bound and
         // dropped; extended-rcode high bits still reach the client —
         // `to_vec` writes `response_code.high()` into this OPT.
-        resp.edns = req.edns.as_ref().map(Self::response_edns);
+        response.edns = req.edns.as_ref().map(Self::response_edns);
 
         // Without a response OPT the extended rcode's high bits cannot be
         // expressed and the surviving low nibble lies — BADVERS(16)
         // masquerades as NOERROR, BADCOOKIE(23) as YXRRSet. Answer SERVFAIL
         // instead of an rcode the client cannot interpret.
-        if resp.edns.is_none() && resp.metadata.response_code.high() != 0 {
-            resp.metadata.response_code = ResponseCode::ServFail;
+        if response.edns.is_none() && response.metadata.response_code.high() != 0 {
+            response.metadata.response_code = ResponseCode::ServFail;
         }
-
-        Ok(resp
-            .to_vec()
-            .unwrap_or_else(|_| Self::build_servfail(id, query, flags, question_len)))
+        response
     }
 
     /// Decode once before a rule can synthesize a reply. Both address serve
@@ -2889,6 +2919,26 @@ mod tests {
         )
     }
 
+    async fn resolver_with_system_upstream_message(
+        build: impl FnOnce(&mut Message) + Send + 'static,
+    ) -> crate::resolver::Resolver {
+        let addr = spawn_dns_responder(build).await;
+        crate::system::update_system_nameservers(Some(vec![addr]));
+        crate::resolver::Resolver::new_with_bootstrap(
+            vec![crate::NameServerUrl::System],
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn handle_query_rejects_malformed_packets_table() {
         // Malformed inputs must be rejected outright — no response is emitted.
@@ -2958,6 +3008,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handle_query_address_without_upstream_returns_empty_servfail() {
+        for qtype in [1, 28] {
+            let response = DnsServer::handle_query(&sample_query(7, qtype), &empty_resolver())
+                .await
+                .unwrap();
+            let response = Message::from_vec(&response).unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+            assert!(response.answers.is_empty());
+            assert!(response.authorities.is_empty());
+            assert!(
+                response.additionals.is_empty(),
+                "a local lookup failure must not masquerade as an upstream reply"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn handle_query_generic_preserves_upstream_response_code() {
         use hickory_proto::rr::rdata::TXT;
         use hickory_proto::rr::{Name, RData};
@@ -2996,6 +3063,76 @@ mod tests {
                     response.additionals.len(),
                     1,
                     "upstream marker survived the relay for rcode {code}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_query_generic_preserves_system_upstream_error_response() {
+        use hickory_proto::rr::rdata::TXT;
+        use hickory_proto::rr::{Name, RData};
+
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+        for code in [ResponseCode::ServFail, ResponseCode::Refused] {
+            // The additional-section marker distinguishes a relayed upstream
+            // error response from the listener's local empty SERVFAIL.
+            let resolver = resolver_with_system_upstream_message(move |response| {
+                response.metadata.response_code = code;
+                response.add_additional(Record::from_rdata(
+                    Name::from_ascii("marker.example.").unwrap(),
+                    60,
+                    RData::TXT(TXT::new(vec!["upstream-marker".to_string()])),
+                ));
+            })
+            .await;
+            let query = sample_query(7, u16::from(RecordType::TXT));
+            let response = DnsServer::handle_query(&query, &resolver).await.unwrap();
+            let response = Message::from_vec(&response).unwrap();
+            assert_eq!(response.metadata.response_code, code);
+            assert_eq!(
+                response.additionals.len(),
+                1,
+                "system upstream sections must survive the relay for rcode {code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_query_address_preserves_system_upstream_error_response() {
+        use hickory_proto::rr::rdata::TXT;
+        use hickory_proto::rr::{Name, RData};
+
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+        for qtype in [RecordType::A, RecordType::AAAA] {
+            for code in [ResponseCode::ServFail, ResponseCode::Refused] {
+                // The additional-section marker distinguishes a relayed
+                // upstream error response from the listener's local empty
+                // SERVFAIL, which is what REFUSED otherwise collapses into.
+                let resolver = resolver_with_system_upstream_message(move |response| {
+                    response.metadata.response_code = code;
+                    response.add_additional(Record::from_rdata(
+                        Name::from_ascii("marker.example.").unwrap(),
+                        60,
+                        RData::TXT(TXT::new(vec!["upstream-marker".to_string()])),
+                    ));
+                })
+                .await;
+                let query = sample_query(7, u16::from(qtype));
+                let response = DnsServer::handle_query(&query, &resolver).await.unwrap();
+                let response = Message::from_vec(&response).unwrap();
+                assert_eq!(
+                    response.metadata.response_code, code,
+                    "query type {qtype}, upstream response {code}"
+                );
+                assert_eq!(response.metadata.id, 7);
+                assert_eq!(response.queries, Message::from_vec(&query).unwrap().queries);
+                assert_eq!(
+                    response.additionals.len(),
+                    1,
+                    "system upstream sections must survive the address relay for rcode {code}"
                 );
             }
         }

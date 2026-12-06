@@ -78,6 +78,10 @@ smol_str = { workspace = true }
 # we just fixed. Cost is negligible (one proc-macro crate, build-time only).
 async-trait = { workspace = true }
 
+# `if_nametoindex` for IPv6 zone names in system nameserver discovery.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 sysinfo = "0.32"

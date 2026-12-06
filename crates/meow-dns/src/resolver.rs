@@ -440,35 +440,13 @@ fn clamp_ttl(raw: Duration) -> Duration {
 /// nameservers when `default-nameserver` is absent but an encrypted upstream
 /// (DoH/DoT) carries a hostname that must be resolved first.
 ///
-/// Unix: parse `/etc/resolv.conf` `nameserver` lines (port 53, UDP). Other
-/// platforms — or a missing / unreadable resolv.conf yielding no addresses —
+/// Unix uses the shared backup-aware `/etc/resolv.conf` scan (port 53, UDP):
+/// while the Linux TUN dns-guard owns that file, its pre-hijack backup is the
+/// host configuration. Other platforms — or a scan yielding no addresses —
 /// fall back to well-known public resolvers so bootstrap still succeeds in an
-/// unconfigured environment. This mirrors mihomo's behaviour and the helper of
-/// the same name in `meow-config::ech_dns`; the logic is duplicated rather than
-/// shared because `meow-config` depends on `meow-dns`, not the reverse.
+/// unconfigured environment. This mirrors mihomo's behaviour.
 async fn system_nameservers() -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    #[cfg(unix)]
-    {
-        if let Ok(contents) = tokio::fs::read_to_string("/etc/resolv.conf").await {
-            for line in contents.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
-                }
-                let Some(rest) = line.strip_prefix("nameserver") else {
-                    continue;
-                };
-                let token = rest.split_whitespace().next().unwrap_or("");
-                // Strip an optional IPv6 zone identifier (`fe80::1%en0`):
-                // `IpAddr::from_str` rejects the `%zone` suffix.
-                let addr_str = token.split('%').next().unwrap_or(token);
-                if let Ok(ip) = addr_str.parse::<IpAddr>() {
-                    out.push(SocketAddr::new(ip, 53));
-                }
-            }
-        }
-    }
+    let mut out = crate::system::resolv_conf_nameservers().await;
     if out.is_empty() {
         // Fallback: well-known public resolvers.
         out.push(SocketAddr::from(([1, 1, 1, 1], 53)));
@@ -482,6 +460,10 @@ pub(crate) enum AddressLookupResult {
     Answer(IpAddr, Duration),
     NoData,
     NxDomain,
+    /// A validated upstream response carrying an error rcode. The DNS
+    /// server relays its rcode and sections; the positive/negative lookup
+    /// arms above still build their specialized address answers locally.
+    UpstreamError(Arc<Message>),
     Failed,
 }
 
@@ -1375,6 +1357,17 @@ impl Resolver {
                 };
                 (SocketAddr::new(ip, *port), proxy_target)
             }
+            NameServerUrl::System => {
+                let client = DnsClient::system();
+                // The structured parser rejects this combination. Keep a
+                // programmatically supplied adapter attached so the exchange
+                // fails explicitly instead of silently falling back to a
+                // direct system-network query.
+                return match proxy {
+                    Some(p) => client.with_proxy(p),
+                    None => client,
+                };
+            }
             NameServerUrl::RCode { code, .. } => {
                 let client = DnsClient::rcode(*code);
                 let client = match proxy {
@@ -1445,8 +1438,8 @@ impl Resolver {
                     )
                 }
             }
-            NameServerUrl::RCode { .. } => {
-                unreachable!("rcode nameservers return before socket client construction")
+            NameServerUrl::System | NameServerUrl::RCode { .. } => {
+                unreachable!("address-free nameservers return before socket client construction")
             }
         };
         let client = match label {
@@ -1617,7 +1610,7 @@ impl Resolver {
             match self.run_pipeline(lookup_host, want).await {
                 Ok(set) => set,
                 Err(e) => {
-                    lookup_err = Some(e);
+                    lookup_err = Some(e.to_io());
                     None
                 }
             }
@@ -1777,6 +1770,7 @@ impl Resolver {
             AddressLookupResult::Answer(ip, ttl) => Some((ip, ttl)),
             AddressLookupResult::NoData
             | AddressLookupResult::NxDomain
+            | AddressLookupResult::UpstreamError(_)
             | AddressLookupResult::Failed => None,
         }
     }
@@ -1841,6 +1835,7 @@ impl Resolver {
             AddressLookupResult::Answer(ip, ttl) => Some((ip, ttl)),
             AddressLookupResult::NoData
             | AddressLookupResult::NxDomain
+            | AddressLookupResult::UpstreamError(_)
             | AddressLookupResult::Failed => None,
         }
     }
@@ -1934,47 +1929,37 @@ impl Resolver {
         if family.is_empty() {
             return AddressLookupResult::Failed;
         }
-        if let Some(cached) = self.cache.get_lookup(host) {
-            let hit = if family == QueryFamilies::IPV4 {
-                &cached.v4
-            } else {
-                &cached.v6
-            };
-            match hit {
-                FamilyCacheHit::Answer(ips, ttl) => {
-                    return AddressLookupResult::Answer(ips[0], *ttl);
-                }
-                FamilyCacheHit::NoData => return AddressLookupResult::NoData,
-                FamilyCacheHit::NxDomain => return AddressLookupResult::NxDomain,
-                FamilyCacheHit::Miss => {}
-            }
+        if let Some(hit) = self.fresh_family_hit(host, family) {
+            return hit;
         }
 
-        let result = self.run_pipeline(host, family).await;
-        // `run_pipeline` gives `Ok(None)`/`Err` when no upstream produced a
-        // usable answer — including a missed single-flight broadcast (the
-        // publisher sent and closed before this subscriber subscribed). In
-        // the latter case the publisher has already merged the result into
-        // the cache — re-read it here so a missed broadcast doesn't surface
-        // as a transient `Failed` (which would make the DNS server return
-        // SERVFAIL). An `Err` carries the upstream `io` failure (errno
-        // intact), but a downstream DNS client only understands rcode —
-        // it decays to `Failed` → SERVFAIL like any other upstream loss.
-        let Ok(Some(set)) = result else {
-            if let Some(cached) = self.cache.get_lookup(host) {
-                let hit = if family == QueryFamilies::IPV4 {
-                    &cached.v4
-                } else {
-                    &cached.v6
-                };
-                return match hit {
-                    FamilyCacheHit::Answer(ips, ttl) => AddressLookupResult::Answer(ips[0], *ttl),
-                    FamilyCacheHit::NoData => AddressLookupResult::NoData,
-                    FamilyCacheHit::NxDomain => AddressLookupResult::NxDomain,
-                    FamilyCacheHit::Miss => AddressLookupResult::Failed,
-                };
+        let set = match self.run_pipeline(host, family).await {
+            Ok(Some(set)) => set,
+            Ok(None) => {
+                // A missed single-flight broadcast means the publisher sent
+                // and closed before this subscriber subscribed. It has
+                // already merged its result into the cache — re-read it here
+                // so the missed broadcast doesn't surface as a transient
+                // `Failed` (which would make the DNS server return SERVFAIL).
+                return self
+                    .fresh_family_hit(host, family)
+                    .unwrap_or(AddressLookupResult::Failed);
             }
-            return AddressLookupResult::Failed;
+            Err(error) => {
+                // The same cache re-read applies here: a concurrent lookup
+                // may have populated the entry while this pipeline ran. Only
+                // then inspect the failure itself: a validated upstream error
+                // response is wire evidence the server relays, while a local
+                // transport failure must still become the server's own empty
+                // SERVFAIL rather than a fabricated upstream reply.
+                if let Some(hit) = self.fresh_family_hit(host, family) {
+                    return hit;
+                }
+                if let Some(message) = error.upstream_error_message() {
+                    return AddressLookupResult::UpstreamError(Arc::clone(message));
+                }
+                return AddressLookupResult::Failed;
+            }
         };
         let answer = if family == QueryFamilies::IPV4 {
             &set.v4
@@ -2049,12 +2034,17 @@ impl Resolver {
     /// into the cache (per-family expiry) before broadcasting; subscribers
     /// receive the same `FamilySet` with the cache already populated.
     ///
-    /// The `Err` arm preserves the upstream `io::Error` — `raw_os_error`
+    /// The `Err` arm shares the upstream `ClientError` unchanged. Callers
+    /// that only expose `io::Error` re-express it there — `raw_os_error`
     /// included — so a local `EMFILE` while opening an upstream socket
-    /// reaches the caller as an errno-bearing failure rather than a
-    /// context-less "no answer" (#682). Subscribers reconstruct their own
-    /// owned error from the broadcast's shared `Arc<ClientError>`.
-    async fn run_pipeline(&self, host: &str, want: QueryFamilies) -> io::Result<Option<FamilySet>> {
+    /// reaches them as an errno-bearing failure rather than a context-less
+    /// "no answer" (#682); the DNS-server path instead inspects the original
+    /// error so a validated upstream error response can be relayed.
+    async fn run_pipeline(
+        &self,
+        host: &str,
+        want: QueryFamilies,
+    ) -> Result<Option<FamilySet>, Arc<ClientError>> {
         use dashmap::mapref::entry::Entry;
         // Both current callers filter `want` before calling. The
         // debug_assert keeps the invariant loud in dev; the release path
@@ -2077,7 +2067,7 @@ impl Resolver {
                 drop(entry);
                 conn_note!(Dns, "Waiting for a lookup of {host} already in flight");
                 match rx.recv().await {
-                    Ok(result) => return result.map_err(|e| e.to_io()),
+                    Ok(result) => return result,
                     // A capacity-1 channel can only close *empty* when the
                     // publisher died (cancel/panic) before `send` — nothing
                     // was merged, so `Ok(None)` here would fabricate
@@ -2098,7 +2088,7 @@ impl Resolver {
                     drop(existing);
                     conn_note!(Dns, "Waiting for a lookup of {host} already in flight");
                     match rx.recv().await {
-                        Ok(result) => return result.map_err(|e| e.to_io()),
+                        Ok(result) => return result,
                         // Same dead-publisher case as above (#682).
                         Err(_) => continue,
                     }
@@ -2123,7 +2113,7 @@ impl Resolver {
             }
             let result = collapse_outcome(set, err, want).map_err(Arc::new);
             let _ = tx.send(result.clone());
-            return result.map_err(|e| e.to_io());
+            return result;
         }
     }
 
@@ -3527,6 +3517,62 @@ mod tests {
         assert!(
             matches!(result, AddressLookupResult::Answer(ip, _) if ip == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
             "slow positive must win over fast NXDOMAIN, got {result:?}"
+        );
+    }
+
+    /// Unlike a definitive negative, an upstream error rcode remains an
+    /// upstream failure while the pool races: it must neither start the
+    /// negative-answer grace period nor veto a sibling's later success.
+    #[tokio::test(start_paused = true)]
+    async fn fast_upstream_error_does_not_suppress_slow_positive() {
+        let slow = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = slow.recv_from(&mut buf).await.unwrap();
+            tokio::time::sleep(NEGATIVE_GRACE_PERIOD + Duration::from_millis(50)).await;
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let query = request.queries[0].clone();
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_query(query.clone());
+            response.add_answer(Record::from_rdata(
+                query.name,
+                60,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 99))),
+            ));
+            slow.send_to(&response.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+
+        let clients = vec![
+            Arc::new(DnsClient::rcode(ResponseCode::Refused)),
+            Arc::new(DnsClient::udp(slow_addr)),
+        ];
+        let (set, error) = query_pool_set(
+            &clients,
+            "split-error.example",
+            QueryFamilies::IPV4,
+            true,
+            UpstreamRouting::All,
+        )
+        .await;
+        let set = set.expect("the slow positive sibling must win the race");
+        assert!(
+            set.has_positive(),
+            "upstream error rcode must not become a negative verdict: {set:?}"
+        );
+        assert_eq!(
+            set.positive_ips(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))]
+        );
+        assert!(
+            error
+                .as_ref()
+                .and_then(ClientError::upstream_error_message)
+                .is_some(),
+            "the validated error reply remains attached as a failure, not a verdict"
         );
     }
 

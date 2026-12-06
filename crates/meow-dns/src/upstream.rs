@@ -8,6 +8,8 @@ use hickory_proto::op::ResponseCode;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NameServerUrl {
+    /// The recursive servers supplied by the operating system or embedding host.
+    System,
     Udp {
         addr: HostOrIp,
         port: u16,
@@ -95,6 +97,7 @@ impl fmt::Display for HostOrIp {
 impl fmt::Display for NameServerUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            NameServerUrl::System => f.write_str("system"),
             NameServerUrl::Udp { addr, port } => write!(f, "udp://{addr}:{port}"),
             NameServerUrl::Tcp { addr, port } => write!(f, "tcp://{addr}:{port}"),
             NameServerUrl::Tls { addr, port, sni } => write!(f, "tls://{addr}:{port}#{sni}"),
@@ -376,6 +379,12 @@ impl NameServerEntry {
                     return Err(NameServerParseError::InvalidHost(s.to_string()));
                 }
                 let url = NameServerUrl::parse(&head.as_ref()[..idx])?;
+                if url == NameServerUrl::System {
+                    return Err(NameServerParseError::InvalidParams(
+                        "system nameservers use the system network and cannot be proxy-tagged"
+                            .into(),
+                    ));
+                }
                 return Ok(Self {
                     url,
                     proxy: Some(proxy.to_string()),
@@ -459,7 +468,7 @@ impl NameServerUrl {
             | NameServerUrl::Tls { addr, .. }
             | NameServerUrl::Https { addr, .. }
             | NameServerUrl::Quic { addr, .. } => addr,
-            NameServerUrl::RCode { .. } => return None,
+            NameServerUrl::System | NameServerUrl::RCode { .. } => return None,
         };
         match addr {
             HostOrIp::Host(h) => Some(h.as_str()),
@@ -471,13 +480,17 @@ impl NameServerUrl {
     pub fn is_plain(&self) -> bool {
         matches!(
             self,
-            NameServerUrl::Udp { .. } | NameServerUrl::Tcp { .. } | NameServerUrl::RCode { .. }
+            NameServerUrl::System
+                | NameServerUrl::Udp { .. }
+                | NameServerUrl::Tcp { .. }
+                | NameServerUrl::RCode { .. }
         )
     }
 
     /// Parse a nameserver string into a `NameServerUrl`.
     ///
     /// Accepted forms:
+    /// - `system` / `system://` / `dhcp://system` — system DNS
     /// - `8.8.8.8` / `8.8.8.8:53`  — plain UDP
     /// - `dns.google` / `dns.google:53`  — plain UDP with hostname
     /// - `udp://host[:port]`
@@ -497,6 +510,20 @@ impl NameServerUrl {
             Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
             None => (s, None),
         };
+
+        if matches!(s_no_frag, "system" | "system://" | "dhcp://system") {
+            return match fragment {
+                None => Ok(Self::System),
+                Some(_) => Err(NameServerParseError::InvalidParams(
+                    "system nameservers do not accept a fragment".into(),
+                )),
+            };
+        }
+        if s_no_frag.starts_with("system://") {
+            return Err(NameServerParseError::InvalidParams(
+                "system:// has no server address".into(),
+            ));
+        }
 
         // Dispatch on scheme
         if let Some(rest) = s_no_frag.strip_prefix("tls://") {
@@ -758,6 +785,23 @@ mod tests {
     }
 
     // A1
+    #[test]
+    fn system_nameserver_spellings() {
+        for spelling in ["system", "system://", "dhcp://system"] {
+            let entry = NameServerEntry::parse(spelling).unwrap();
+            assert_eq!(entry.url.to_string(), "system");
+            assert_eq!(entry.url.needs_bootstrap(), None);
+            assert_eq!(entry.proxy, None);
+        }
+        for invalid in ["system#proxy", "system://host", "dhcp://en0"] {
+            assert!(NameServerEntry::parse(invalid).is_err(), "{invalid}");
+        }
+        assert!(matches!(
+            NameServerEntry::parse("udp://system").unwrap().url,
+            NameServerUrl::Udp { .. }
+        ));
+    }
+
     #[test]
     fn parse_plain_bare_ip() {
         let url = NameServerUrl::parse("8.8.8.8").unwrap();

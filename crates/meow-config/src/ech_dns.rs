@@ -28,9 +28,7 @@ use hickory_proto::rr::{RData, RecordType};
 use meow_dns::DnsClient;
 use serde_json::Value;
 use std::collections::HashMap;
-#[cfg(unix)]
-use std::net::SocketAddrV6;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,76 +52,15 @@ const DOH_FALLBACK_IPS: &[IpAddr] = &[
 pub(crate) static ECH_LOOKUPS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Parse a resolv.conf-style nameserver token into a `SocketAddr` on port 53,
-/// honouring an optional IPv6 zone identifier (`fe80::1%en0`). Rust's
-/// `IpAddr::FromStr` rejects the `%zone` suffix outright, so we strip it and
-/// resolve it through `if_nametoindex(3)` to populate `SocketAddrV6::scope_id`.
-#[cfg(unix)]
-fn parse_nameserver_token(token: &str) -> Option<SocketAddr> {
-    // IPv6 addresses can carry a zone-id (`%en0`) — strip it before parsing
-    // and feed it into the resulting SocketAddrV6 as a numeric scope_id.
-    let (addr_str, zone) = match token.split_once('%') {
-        Some((addr, z)) => (addr, Some(z)),
-        None => (token, None),
-    };
-    let ip: IpAddr = addr_str.parse().ok()?;
-    match ip {
-        IpAddr::V4(v4) => Some(SocketAddr::new(IpAddr::V4(v4), 53)),
-        IpAddr::V6(v6) => {
-            let scope = zone.map_or(0, zone_to_scope_id);
-            Some(SocketAddr::V6(SocketAddrV6::new(v6, 53, 0, scope)))
-        }
-    }
-}
-
-/// Resolve a textual zone identifier (interface name like `en0`, or a
-/// numeric string like `4`) to a `scope_id`. Returns `0` on lookup failure,
-/// which behaves the same as no scope from the kernel's perspective.
-#[cfg(unix)]
-fn zone_to_scope_id(zone: &str) -> u32 {
-    if let Ok(n) = zone.parse::<u32>() {
-        return n;
-    }
-    let Ok(c_name) = std::ffi::CString::new(zone) else {
-        return 0;
-    };
-    // SAFETY: `if_nametoindex` reads the NUL-terminated string and returns
-    // an index (or 0 on error); no aliasing or lifetime requirements.
-    unsafe { libc::if_nametoindex(c_name.as_ptr()) }
-}
-
-/// `_ = Ipv6Addr` keeps the import live on non-unix builds without
-/// triggering `unused_imports`. The IPv6 path itself only runs after a
-/// successful parse.
-const _: fn() = || {
-    let _: Ipv6Addr = Ipv6Addr::UNSPECIFIED;
-};
-
 /// Read the platform's configured recursive resolvers.
 ///
-/// Unix: parse `/etc/resolv.conf` `nameserver` lines.  Other platforms (or a
-/// missing / unreadable resolv.conf) fall back to a short list of well-known
-/// public resolvers so ECH lookups still succeed in unconfigured environments.
+/// Unix uses meow-dns's backup-aware `/etc/resolv.conf` scan, so a TUN
+/// dns-guard hijack never turns ECH bootstrap into a meow self-query. Other
+/// platforms (or a scan yielding no addresses) fall back to a short list of
+/// well-known public resolvers so ECH lookups still succeed in unconfigured
+/// environments.
 async fn system_nameservers() -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    #[cfg(unix)]
-    {
-        if let Ok(contents) = tokio::fs::read_to_string("/etc/resolv.conf").await {
-            for line in contents.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
-                }
-                let Some(rest) = line.strip_prefix("nameserver") else {
-                    continue;
-                };
-                let token = rest.split_whitespace().next().unwrap_or("");
-                if let Some(addr) = parse_nameserver_token(token) {
-                    out.push(addr);
-                }
-            }
-        }
-    }
+    let mut out = meow_dns::resolv_conf_nameservers().await;
     if out.is_empty() {
         // Fallback: well-known public resolvers.
         out.push(SocketAddr::from(([1, 1, 1, 1], 53)));
@@ -371,6 +308,7 @@ pub fn check_ech_defects(proxies: &[HashMap<String, Value>], strict: bool) -> Re
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use meow_dns::parse_system_nameserver_token as parse_nameserver_token;
 
     /// Issue #974 review: a `type: dns` node owns no transport — every
     /// option key on it is ignored — so `ech-opts` there is neither a
@@ -440,21 +378,25 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_zone_id_does_not_get_rejected() {
-        // The previous code returned None here because `IpAddr::FromStr`
-        // rejects the `%en0` suffix. The fix is that we strip the zone and
-        // resolve it separately.
-        let got = parse_nameserver_token("fe80::1%en0");
-        assert!(got.is_some(), "fe80::1%en0 must parse, not silently drop");
+    fn ipv6_named_zone_id_does_not_get_rejected() {
+        let loopback = if cfg!(target_os = "linux") {
+            "lo"
+        } else {
+            "lo0"
+        };
+        let got = parse_nameserver_token(&format!("fe80::1%{loopback}"));
+        assert!(
+            got.is_some(),
+            "a resolvable interface zone must parse, not silently drop"
+        );
         match got.unwrap() {
             SocketAddr::V6(s) => {
                 assert_eq!(s.port(), 53);
-                // scope_id may be 0 if `en0` doesn't exist in this test
-                // environment — what matters is that the line was parsed
-                // rather than silently dropped.
+                assert_ne!(s.scope_id(), 0);
             }
             _ => panic!("expected v6"),
         }
+        assert!(parse_nameserver_token("fe80::1%missing-interface0").is_none());
     }
 
     #[test]

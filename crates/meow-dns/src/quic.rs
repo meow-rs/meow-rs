@@ -1181,6 +1181,9 @@ fn same_error(err: &ClientError) -> ClientError {
         ClientError::Timeout(d) => ClientError::Timeout(*d),
         ClientError::Protocol(m) => ClientError::Protocol(m),
         ClientError::Tls(m) => ClientError::Tls(m.clone()),
+        ClientError::UpstreamErrorResponse(message) => {
+            ClientError::UpstreamErrorResponse(Arc::clone(message))
+        }
         other => ClientError::Protocol(match other {
             ClientError::Rcode(_) => "upstream rcode",
             ClientError::Proto(_) => "dns proto error",
