@@ -1470,6 +1470,82 @@ mod macos {
         }
 
         #[test]
+        fn production_write_targets_the_uuid_and_releases_every_sc_object() {
+            let fake = FakeScApi::new(&["SERVICE-UUID", "OTHER-UUID"]);
+            let written = set_dns_for_service_with_api(
+                "SERVICE-UUID",
+                &[IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 1))],
+                &fake,
+            )
+            .expect("production-shaped write should succeed");
+            assert!(written);
+            assert_eq!(
+                fake.writes.lock().unwrap().as_slice(),
+                &[("SERVICE-UUID".to_string(), vec!["198.18.0.1".to_string()])],
+                "the DNS payload must be written only to the stable service UUID"
+            );
+            assert_eq!(
+                fake.events.lock().unwrap().as_slice(),
+                [
+                    "create",
+                    "lock",
+                    "copy-service",
+                    "copy-protocol",
+                    "get-configuration",
+                    "set-configuration",
+                    "commit",
+                    "apply",
+                    "unlock",
+                ]
+            );
+            assert!(
+                fake.objects.lock().unwrap().is_empty(),
+                "preferences, service and protocol ownership must all be released"
+            );
+            assert_eq!(fake.null_releases.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn production_apply_failure_after_commit_is_marked_persisted() {
+            let mut fake = FakeScApi::new(&["SERVICE-UUID"]);
+            fake.apply_result = 0;
+            let err = set_dns_for_service_with_api(
+                "SERVICE-UUID",
+                &[IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 1))],
+                &fake,
+            )
+            .expect_err("the scripted apply failure must surface");
+            assert!(
+                err.persisted(),
+                "commit already persisted this write before apply failed"
+            );
+            let events = fake.events.lock().unwrap();
+            assert!(events.contains(&"commit"));
+            assert!(events.contains(&"apply"));
+            drop(events);
+            assert!(fake.objects.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn production_missing_uuid_is_gone_without_a_write_or_commit() {
+            let fake = FakeScApi::new(&["REPLACEMENT-UUID"]);
+            let written = set_dns_for_service_with_api(
+                "OLD-UUID",
+                &[IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 1))],
+                &fake,
+            )
+            .expect("a missing service is a benign Gone result");
+            assert!(!written);
+            assert!(fake.writes.lock().unwrap().is_empty());
+            let events = fake.events.lock().unwrap();
+            assert!(!events.contains(&"set-configuration"));
+            assert!(!events.contains(&"commit"));
+            assert!(!events.contains(&"apply"));
+            drop(events);
+            assert!(fake.objects.lock().unwrap().is_empty());
+        }
+
+        #[test]
         fn null_preferences_session_is_an_error_without_owner_release() {
             let mut fake = FakeScApi::new(&["SERVICE-UUID"]);
             fake.create_null = true;
