@@ -3419,14 +3419,7 @@ pub(crate) mod linux {
                 .set_injected(BTreeSet::from([dns_addr]));
 
             assert!(
-                install_guard_at(
-                    dns_addr,
-                    &control,
-                    installation,
-                    active,
-                    sidecar,
-                )
-                .is_err(),
+                install_guard_at(dns_addr, &control, installation, active, sidecar,).is_err(),
                 "the injected rollback failure must reach the installer"
             );
             let snapshot = meow_common::system_dns_state_snapshot();
