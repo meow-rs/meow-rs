@@ -5389,14 +5389,13 @@ pub(crate) mod linux {
             .unwrap();
 
             fail_next_rename_with_ebusy_for_test(&active);
-            let error = match backup_and_set_at(
+            let Err(error) = backup_and_set_at(
                 "198.18.0.2".parse().unwrap(),
                 2,
                 active.clone(),
                 sidecar.clone(),
-            ) {
-                Ok(_) => panic!("the injected replacement failure must abort the install"),
-                Err(error) => error,
+            ) else {
+                panic!("the injected replacement failure must abort the install")
             };
             assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
             let republished = meow_common::read_system_dns_backup_journal(&sidecar)

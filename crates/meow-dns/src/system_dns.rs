@@ -1658,7 +1658,7 @@ pub(crate) mod linux {
             std::os::unix::fs::symlink(&target_x, &active).unwrap();
 
             let hook_active = active.clone();
-            let hook_target_x = target_x.clone();
+            let hook_target_x = target_x;
             let hook_target_y = target_y;
             AFTER_TARGET_RESOLVE_HOOK.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move || {
