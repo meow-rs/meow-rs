@@ -2446,14 +2446,25 @@ pub(crate) mod linux {
         }) {
             fs::write(target, bytes)?;
         }
-        let vacated = match fs::read(&witness) {
+        // The bytes held by the witness are only evidence when the vacated
+        // object is the regular file the guard sampled. If an external actor
+        // swapped the path to a symlink in the canonicalize/read race,
+        // following the witness would compare the symlink target's bytes and
+        // falsely claim ownership of a different path object.
+        let vacated = match fs::symlink_metadata(&witness).and_then(|metadata| {
+            if metadata.file_type().is_file() {
+                fs::read(&witness).map(Some)
+            } else {
+                Ok(None)
+            }
+        }) {
             Ok(bytes) => bytes,
             Err(error) => {
                 let _ = rename_noreplace_at(&witness, target);
                 return Err(error);
             }
         };
-        if vacated != expected {
+        if vacated.as_deref() != Some(expected) {
             // An external writer reached the file before the decision
             // instant. Restore exactly what the vacate captured; if the path
             // is occupied again already, that newer file is the winner.
@@ -2799,8 +2810,8 @@ pub(crate) mod linux {
         use super::{
             backup_and_set_at, cancel_next_write_and_fail_rollback_for_test,
             cancel_next_write_to_for_test, fail_next_rename_with_ebusy_for_test,
-            fail_next_write_to_for_test, install_guard_at, restore_owned, write_backup_journal,
-            LinuxGuardInstallControl, MARKER,
+            fail_next_write_to_for_test, install_guard_at, replace_file_if_current_at,
+            restore_owned, write_backup_journal, LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -2889,6 +2900,38 @@ pub(crate) mod linux {
                 "atomic replacement must not rename over the resolv.conf symlink"
             );
             assert!(fs::read(&active).unwrap().starts_with(MARKER.as_bytes()));
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A network manager can replace a plain resolv.conf by a symlink in
+        /// the canonicalize/read race. Even when the linked generated file
+        /// has exactly the sampled bytes, the object vacated into the witness
+        /// is the symlink — not the plain file the guard sampled — so the
+        /// conditional replacement must lose and put the link back untouched.
+        #[test]
+        fn replacement_never_turns_a_same_bytes_symlink_into_a_regular_file() {
+            let (root, active, _sidecar) = fixture("same-bytes-symlink");
+            let generated = root.join("generated-resolv.conf");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&generated, user).unwrap();
+            std::os::unix::fs::symlink(&generated, &active).unwrap();
+
+            let replaced =
+                replace_file_if_current_at(&active, &active, b"nameserver 198.18.0.2\n", user)
+                    .unwrap();
+            assert!(
+                !replaced,
+                "a same-bytes symlink is a different path object and must lose ownership"
+            );
+            assert!(
+                fs::symlink_metadata(&active)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the externally installed symlink must be preserved"
+            );
+            assert_eq!(fs::read_link(&active).unwrap(), generated);
+            assert_eq!(fs::read(&active).unwrap(), user);
             let _ = fs::remove_dir_all(root);
         }
 
