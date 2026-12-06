@@ -99,13 +99,29 @@ pub async fn parse_dns(
             }
             let hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
             let use_hosts = raw.dns.as_ref().and_then(|d| d.use_hosts).unwrap_or(true);
-            let resolver = Resolver::new(
+            let prior_fake_nets = prior_fake_nets(prior);
+            let system_dns = if let Some(prior) = prior {
+                meow_dns::SystemDnsContext::scoped_replacing(
+                    Vec::new(),
+                    prior_fake_nets,
+                    Vec::new(),
+                    prior.system_dns_context(),
+                )
+            } else {
+                meow_dns::SystemDnsContext::scoped_with_prior(
+                    Vec::new(),
+                    prior_fake_nets,
+                    Vec::new(),
+                )
+            };
+            let resolver = Resolver::new_with_system_dns(
                 vec!["8.8.8.8:53".parse().unwrap()],
                 vec![],
                 DnsMode::Normal,
                 hosts,
                 use_hosts,
                 crate::effective_ipv6(raw.ipv6),
+                &system_dns,
             );
             let resolver = Arc::new(resolver);
             return Ok(DnsConfig {
@@ -2589,6 +2605,69 @@ mod tests {
             "the committed replacement must own retirement even if the startup resolver object is retained"
         );
         drop(replacement);
+        drop(initial);
+    }
+
+    /// A disabled DNS generation is still a generation boundary. If the
+    /// fake-IP startup generation is replaced by `dns.enable: false`, that
+    /// disabled generation must itself accept and execute the ownership
+    /// transfer; otherwise the startup pool leaks past the later
+    /// disabled→redir-host reload because the direct predecessor no longer
+    /// knows the startup owner.
+    #[tokio::test]
+    async fn disabled_generation_retires_the_startup_fakeip_registration() {
+        let initial = parse_test_dns(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.27.240.0/24\n  nameserver: [1.1.1.1]\n",
+        )
+        .await
+        .unwrap();
+        initial.resolver.activate_system_dns_scope();
+        let startup_net: ipnet::IpNet = "198.27.240.0/24".parse().unwrap();
+
+        let disabled_raw: RawConfig = serde_saphyr::from_str("dns:\n  enable: false\n").unwrap();
+        let disabled = parse_dns(
+            &disabled_raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            Some(&initial.resolver),
+        )
+        .await
+        .unwrap();
+        disabled.resolver.activate_system_dns_scope();
+        assert!(
+            !meow_common::system_dns_state_snapshot()
+                .fake_ip_nets
+                .contains(&startup_net),
+            "committing the disabled generation must retire the startup fake-IP pool"
+        );
+
+        let redir_raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: redir-host\n  nameserver: [system]\n",
+        )
+        .unwrap();
+        let redir = parse_dns(
+            &redir_raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            Some(&disabled.resolver),
+        )
+        .await
+        .unwrap();
+        redir.resolver.activate_system_dns_scope();
+        assert!(
+            !meow_common::system_dns_state_snapshot()
+                .fake_ip_nets
+                .contains(&startup_net),
+            "the startup pool must stay retired after DNS is re-enabled"
+        );
+        drop(redir);
+        drop(disabled);
         drop(initial);
     }
 

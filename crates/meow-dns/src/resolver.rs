@@ -926,6 +926,26 @@ impl Resolver {
         }
     }
 
+    /// [`Self::new`] with an explicit generation owner. Config reload uses
+    /// this even for a disabled DNS section: the stub carries no System
+    /// upstreams, but committing it still retires the predecessor's fake-IP
+    /// registration.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn new_with_system_dns(
+        main_servers: Vec<SocketAddr>,
+        fallback_servers: Vec<SocketAddr>,
+        mode: DnsMode,
+        hosts: DomainTrie<HostEntry>,
+        use_hosts: bool,
+        ipv6: bool,
+        system_dns: &crate::SystemDnsContext,
+    ) -> Self {
+        let mut resolver = Self::new(main_servers, fallback_servers, mode, hosts, use_hosts, ipv6);
+        resolver.register_fakeip_process_wide = system_dns.registers_process_wide();
+        resolver.system_dns = system_dns.clone();
+        resolver
+    }
+
     /// Build one UDP `DnsClient` per address. Used by the simple `new()`
     /// constructor and tests.
     fn build_clients(servers: &[SocketAddr]) -> Vec<Arc<DnsClient>> {
