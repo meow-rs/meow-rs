@@ -93,6 +93,12 @@ pub struct SystemDnsStateSnapshot {
     /// service where the platform has one (`None` is the host-wide backup).
     pub guard_backups: BTreeMap<Option<String>, Vec<IpAddr>>,
     pub guard_covered_services: BTreeSet<String>,
+    /// Rollback-failure residuals keyed by their canonical resolver-file
+    /// target. Unlike ordinary exclusions these are conditional: platform
+    /// discovery applies them only while that file still carries meow's
+    /// override, so a later external configuration may legitimately reuse
+    /// the same address.
+    pub residual_guard_ips: BTreeMap<std::path::PathBuf, BTreeSet<IpAddr>>,
     pub guard_active: bool,
     pub guard_rewriting: bool,
 }
@@ -138,10 +144,18 @@ fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
     let mut guard_injected_ips = BTreeSet::new();
     let mut guard_backups: BTreeMap<Option<String>, Vec<IpAddr>> = BTreeMap::new();
     let mut guard_covered_services = BTreeSet::new();
+    let mut residual_guard_ips: BTreeMap<std::path::PathBuf, BTreeSet<IpAddr>> = BTreeMap::new();
     let mut guard_rewriting = false;
     for entry in state.entries.values() {
         fake_ip_nets.extend(entry.fake_ip_nets.iter().copied());
-        excluded_ips.extend(entry.excluded_ips.iter().copied());
+        if let Some(target) = &entry.residual_guard_target {
+            residual_guard_ips
+                .entry(target.clone())
+                .or_default()
+                .extend(entry.excluded_ips.iter().copied());
+        } else {
+            excluded_ips.extend(entry.excluded_ips.iter().copied());
+        }
         listeners.extend(entry.listeners.iter().copied());
         if let Some(guard) = &entry.guard {
             guard_reserved_ips.extend(guard.reserved_ips.iter().copied());
@@ -171,6 +185,7 @@ fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
         guard_injected_ips,
         guard_backups,
         guard_covered_services,
+        residual_guard_ips,
         guard_active: state.entries.values().any(|entry| entry.guard.is_some()),
         guard_rewriting,
     }
@@ -475,13 +490,24 @@ mod tests {
         install.registration().set_injected(BTreeSet::from([ip]));
         let target = std::path::PathBuf::from("/etc/resolv.conf");
         install.preserve_residual_exclusions(target.clone());
-        assert!(system_dns_state_snapshot().excluded_ips.contains(&ip));
+        let residual_ips = |snapshot: &SystemDnsStateSnapshot| {
+            snapshot
+                .residual_guard_ips
+                .get(&target)
+                .is_some_and(|ips| ips.contains(&ip))
+        };
+        let snapshot = system_dns_state_snapshot();
+        assert!(residual_ips(&snapshot));
+        assert!(
+            !snapshot.excluded_ips.contains(&ip),
+            "conditional residuals must not become permanent ordinary exclusions"
+        );
         // A different canonical target must not release this file's residuals.
         retire_residual_system_dns_guard_exclusions_for_target(std::path::Path::new(
             "/run/systemd/resolve/stub-resolv.conf",
         ));
-        assert!(system_dns_state_snapshot().excluded_ips.contains(&ip));
+        assert!(residual_ips(&system_dns_state_snapshot()));
         retire_residual_system_dns_guard_exclusions_for_target(&target);
-        assert!(!system_dns_state_snapshot().excluded_ips.contains(&ip));
+        assert!(!residual_ips(&system_dns_state_snapshot()));
     }
 }

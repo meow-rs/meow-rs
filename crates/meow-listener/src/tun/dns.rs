@@ -2252,6 +2252,42 @@ pub(crate) mod linux {
         meow_common::read_system_dns_backup_journal(path)
     }
 
+    /// Lexically remove `.` and `..` after manual symlink resolution. The
+    /// fallback path is used as a registry key as well as a filesystem path,
+    /// so it must spell the same canonical object as `fs::canonicalize` once
+    /// the target exists again (`/etc/../run/...` versus `/run/...`).
+    fn normalize_lexically(path: &Path) -> PathBuf {
+        let rooted = path.has_root();
+        let mut parts: Vec<String> = Vec::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::RootDir | std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if parts.last().is_some_and(|part| part.as_str() != "..") {
+                        parts.pop();
+                    } else if !rooted {
+                        parts.push("..".to_string());
+                    }
+                }
+                std::path::Component::Normal(part) => {
+                    parts.push(part.to_string_lossy().into_owned())
+                }
+                // Linux paths have no Windows prefix; the transfer module is
+                // compiled only for Linux, but keep the exhaustive arm clear.
+                std::path::Component::Prefix(_) => {}
+            }
+        }
+        let mut normalized = if rooted {
+            PathBuf::from("/")
+        } else {
+            PathBuf::new()
+        };
+        for part in parts {
+            normalized.push(part);
+        }
+        normalized
+    }
+
     /// Resolve symlinks even when the final target is absent. Crash recovery
     /// depends on the true target directory: `fs::canonicalize` fails for a
     /// dangling systemd-resolved link, and treating the link itself as the
@@ -2274,7 +2310,7 @@ pub(crate) mod linux {
                     .join(destination)
             };
         }
-        resolved
+        normalize_lexically(&resolved)
     }
 
     fn write_file_atomically_at(
@@ -2867,7 +2903,12 @@ pub(crate) mod linux {
         } else {
             // A clean unmarked file is either the normal user configuration
             // or a network manager's external replacement. In both cases it,
-            // not a stale pre-meow journal, is the current baseline.
+            // not a stale pre-meow journal, is the current baseline. It also
+            // proves any older rollback-failure override is no longer visible:
+            // even if the process that left it had no successful guard owner,
+            // its residuals must not survive into this new install and filter
+            // a legitimate baseline address that happens to reuse them.
+            meow_common::retire_residual_system_dns_guard_exclusions_for_target(&target);
             write_backup_journal(&sidecar, &current)?;
             (current.clone(), true)
         };
@@ -3037,6 +3078,22 @@ pub(crate) mod linux {
         )
     }
 
+    /// Whether rollback residuals for this target may leave the registry.
+    /// `restore_unlocked`'s boolean only says whether this guard's bytes are
+    /// gone; it does not distinguish an unmarked external winner from a newer
+    /// guard frame (including one left behind by a failed rollback). Only an
+    /// absent target or bytes that are not meow guard residue prove that the
+    /// injected override is no longer visible. A read error is conservative:
+    /// keeping the conditional exclusions is safer than declaring ownership
+    /// over a file whose contents cannot be inspected.
+    fn target_free_of_guard_residue(target: &Path) -> bool {
+        match fs::read(target) {
+            Ok(bytes) => !active_is_guard_residue(&bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
+
     /// Restore only while this generation is still the file owner. A guard
     /// whose blocking install finished after a newer generation became
     /// active must not roll back that newer generation's override or delete
@@ -3053,13 +3110,16 @@ pub(crate) mod linux {
         let restored = restore_unlocked(backup)?;
         ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
         RETIRED_GUARD_GENERATION.fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
-        // Every non-error outcome ends this file's meow ownership
-        // verifiably: a restored baseline, or an external winner whose
-        // presence means the injected override is gone. Either way this
-        // target's rollback residuals must stop filtering the address for
-        // future legitimate resolvers — and only this target's residuals.
+        // `Ok(false)` only proves that this generation's exact bytes are
+        // gone. The visible replacement may still be a successor's guard —
+        // possibly one a failed rollback left without any successful owner —
+        // in which case this path's residuals remain the only thing stopping
+        // the sidecar baseline from resolving through meow. Retire them only
+        // after observing a target that is absent or no longer meow residue.
         let _ = restored;
-        meow_common::retire_residual_system_dns_guard_exclusions_for_target(&backup.target);
+        if target_free_of_guard_residue(&backup.target) {
+            meow_common::retire_residual_system_dns_guard_exclusions_for_target(&backup.target);
+        }
         Ok(())
     }
 
@@ -3900,6 +3960,100 @@ pub(crate) mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
+        /// `Ok(false)` from the predecessor's restore only proves the
+        /// predecessor bytes are gone. When the visible replacement is a
+        /// successor guard left behind by a failed rollback, teardown of the
+        /// older owner must not wipe that successor's residual exclusions.
+        #[test]
+        fn predecessor_restore_keeps_residuals_while_successor_guard_is_visible() {
+            if std::env::var_os("MEOW_DNS_GUARD_REVERSE_RESIDUAL_CHILD").is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("tun::dns::linux::tests::predecessor_restore_keeps_residuals_while_successor_guard_is_visible")
+                    .arg("--exact")
+                    .arg("--test-threads=1")
+                    .env("MEOW_DNS_GUARD_REVERSE_RESIDUAL_CHILD", "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "isolated reverse-residual regression failed with {:?}\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("reverse-residual");
+            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+            let target = fs::canonicalize(&active).unwrap();
+
+            let control_predecessor = LinuxGuardInstallControl::new();
+            let predecessor_addr: std::net::IpAddr = "198.18.0.2".parse().unwrap();
+            let installation_predecessor =
+                meow_common::begin_system_dns_guard_install(BTreeSet::from([predecessor_addr]));
+            installation_predecessor
+                .registration()
+                .set_injected(BTreeSet::from([predecessor_addr]));
+            let (backup_predecessor, registration_predecessor, generation_predecessor) =
+                install_guard_at(
+                    predecessor_addr,
+                    &control_predecessor,
+                    installation_predecessor,
+                    active.clone(),
+                    sidecar.clone(),
+                )
+                .unwrap()
+                .unwrap();
+
+            let control_successor = LinuxGuardInstallControl::new();
+            cancel_next_write_and_fail_rollback_for_test(&active, control_successor.clone());
+            let successor_addr: std::net::IpAddr = "198.18.0.4".parse().unwrap();
+            let successor_reserved: std::net::IpAddr = "198.18.0.5".parse().unwrap();
+            let installation_successor =
+                meow_common::begin_system_dns_guard_install(BTreeSet::from([successor_reserved]));
+            installation_successor
+                .registration()
+                .set_injected(BTreeSet::from([successor_addr]));
+            assert!(
+                install_guard_at(
+                    successor_addr,
+                    &control_successor,
+                    installation_successor,
+                    active.clone(),
+                    sidecar,
+                )
+                .is_err(),
+                "the injected successor rollback failure must reach the installer"
+            );
+            assert!(
+                fs::read(&active).unwrap().starts_with(MARKER.as_bytes()),
+                "the failed successor rollback must leave its guard frame visible"
+            );
+
+            restore_owned(&backup_predecessor, generation_predecessor).unwrap();
+            let snapshot = meow_common::system_dns_state_snapshot();
+            drop(registration_predecessor);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+
+            let residuals = snapshot
+                .residual_guard_ips
+                .get(&target)
+                .expect("successor rollback residuals must survive predecessor teardown");
+            assert!(
+                residuals.contains(&successor_addr) && residuals.contains(&successor_reserved),
+                "the still-visible successor override must keep both residual addresses"
+            );
+            assert!(
+                !snapshot.excluded_ips.contains(&successor_addr)
+                    && !snapshot.excluded_ips.contains(&successor_reserved),
+                "surviving rollback residuals are conditional, not permanent exclusions"
+            );
+        }
+
         /// A rollback failure can leave meow's injected bytes on disk, so the
         /// residual self-reference exclusions must remain. The in-progress
         /// rewrite bit is a separate state: the cancelled install is finished
@@ -3928,6 +4082,7 @@ pub(crate) mod linux {
             reset_generations();
             let (root, active, sidecar) = fixture("rollback-failure");
             fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+            let target = fs::canonicalize(&active).unwrap();
             let control = LinuxGuardInstallControl::new();
             cancel_next_write_and_fail_rollback_for_test(&active, control.clone());
             let dns_addr: std::net::IpAddr = "198.18.0.2".parse().unwrap();
@@ -3950,10 +4105,18 @@ pub(crate) mod linux {
                 !snapshot.guard_rewriting,
                 "a finished cancelled install must not stay in the rewrite window forever"
             );
+            let residuals = snapshot
+                .residual_guard_ips
+                .get(&target)
+                .expect("the unrecoverable override must keep target-keyed residuals");
             assert!(
-                snapshot.excluded_ips.contains(&dns_addr)
-                    && snapshot.excluded_ips.contains(&reserved),
+                residuals.contains(&dns_addr) && residuals.contains(&reserved),
                 "the unrecoverable override must keep its residual self-reference exclusions"
+            );
+            assert!(
+                !snapshot.excluded_ips.contains(&dns_addr)
+                    && !snapshot.excluded_ips.contains(&reserved),
+                "rollback residuals must not become permanent ordinary exclusions"
             );
         }
     }
