@@ -2216,7 +2216,7 @@ pub(crate) mod linux {
     #[cfg(test)]
     fn republish_after_fill_for_test(logical_path: &Path, bytes: &[u8]) {
         REPUBLISH_AFTER_FILL_TARGET.with(|target| {
-            *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec()))
+            *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec()));
         });
     }
 
@@ -2352,8 +2352,7 @@ pub(crate) mod linux {
         OWNER.get_or_init(|| {
             let nonce = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
+                .map_or(0, |duration| duration.as_nanos());
             format!("{}-{nonce:x}", std::process::id())
         })
     }
@@ -3291,6 +3290,7 @@ pub(crate) mod linux {
             .to_vec()
     }
 
+    #[cfg(test)]
     fn backup_and_set_at(
         dns_addr: IpAddr,
         generation: u64,
@@ -3426,7 +3426,7 @@ pub(crate) mod linux {
                 // A pre-write cancellation is clean abandonment, not a failed
                 // restore: the target still carries exactly the sampled bytes,
                 // so a sidecar written by this install can be removed again.
-                if control.is_some_and(|control| control.cancelled())
+                if control.is_some_and(LinuxGuardInstallControl::cancelled)
                     && fs::read(&target).ok().as_deref() == Some(current.as_slice())
                     && sidecar_written
                 {
@@ -3884,8 +3884,7 @@ pub(crate) mod linux {
             fs::write(super::witness_path_for(&real_target), user).unwrap();
 
             let _backup =
-                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
-                    .unwrap();
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar).unwrap();
             assert!(fs::read(&real_target)
                 .unwrap()
                 .starts_with(MARKER.as_bytes()));
@@ -4048,8 +4047,7 @@ pub(crate) mod linux {
                 )
                 .unwrap();
                 let backup =
-                    backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
-                        .unwrap();
+                    backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar).unwrap();
                 super::ACTIVE_GUARD_GENERATION.store(1, std::sync::atomic::Ordering::SeqCst);
                 let ready = root.join("held-lock-ready");
                 let release = root.join("release-held-lock");
@@ -4175,10 +4173,7 @@ pub(crate) mod linux {
                 let _ = fs::write(&release, b"release\n");
                 let mut recovered = false;
                 for _ in 0..500 {
-                    if fs::read(&active)
-                        .map(|bytes| bytes == user)
-                        .unwrap_or(false)
-                    {
+                    if fs::read(&active).is_ok_and(|bytes| bytes == user) {
                         recovered = true;
                         break;
                     }
@@ -4366,10 +4361,10 @@ pub(crate) mod linux {
             let mut user = b"nameserver 192.0.2.1\n".to_vec();
             let padding = target_len - user.len() - 2;
             user.push(b'#');
-            user.extend(std::iter::repeat(b'x').take(padding));
+            user.extend(std::iter::repeat_n(b'x', padding));
             user.push(b'\n');
             assert_eq!(user.len(), target_len);
-            let mut hybrid = guard.clone();
+            let mut hybrid = guard;
             hybrid[..user.len()].copy_from_slice(&user);
             fs::write(&active, &hybrid).unwrap();
             fs::write(
@@ -4492,13 +4487,8 @@ pub(crate) mod linux {
             let orphan = link_dir.join(".resolv.conf.meow-backup.meow-12345-0.tmp");
             fs::write(&orphan, b"torn sidecar write").unwrap();
 
-            let backup = backup_and_set_at(
-                "198.18.0.2".parse().unwrap(),
-                1,
-                active.clone(),
-                sidecar.clone(),
-            )
-            .unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar).unwrap();
             assert!(
                 !orphan.exists(),
                 "the link-directory sidecar temporary must be reaped at install entry"
