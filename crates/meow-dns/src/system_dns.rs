@@ -522,15 +522,28 @@ fn reset_deferred_system_udp_sender_sink(generation: u64) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DEFERRED_TOTAL_BUDGET_TOUCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DEFERRED_TOTAL_SOCKET_BUDGET_TOUCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn reserve_deferred_system_udp_sender_socket_total() -> usize {
+    let prior =
+        DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    DEFERRED_TOTAL_SOCKET_BUDGET_TOUCHES.with(|touches| touches.set(touches.get() + 1));
+    prior
+}
+
 fn try_defer_system_udp_sender(
     mut deferred: DeferredSystemUdpSender,
 ) -> Result<(), DeferredSystemUdpSender> {
     let protected = deferred.listener_protected;
-    let prior = DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDERS {
-        DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        return Err(deferred);
-    }
+    // The ordinary class must prove its own sub-budget before touching the
+    // shared total. Rejecting it after a transient total increment can
+    // otherwise close the protected reserve window for a concurrent decisive
+    // local exchange even though the rejected sender never occupies a slot.
     let mut ordinary_identity_reserved = false;
     if !protected {
         let prior = ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_COUNT
@@ -538,37 +551,57 @@ fn try_defer_system_udp_sender(
         if prior >= MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDERS {
             ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_COUNT
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             return Err(deferred);
         }
         ordinary_identity_reserved = true;
     }
+    let prior = DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    DEFERRED_TOTAL_BUDGET_TOUCHES.with(|touches| touches.set(touches.get() + 1));
+    if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDERS {
+        DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if ordinary_identity_reserved {
+            ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_COUNT
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Err(deferred);
+    }
 
     let socket_reserved = if deferred.socket.is_some() {
-        let prior = DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let ordinary_prior = if protected {
-            0
+        if protected {
+            let prior = reserve_deferred_system_udp_sender_socket_total();
+            if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS {
+                DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                drop(deferred.socket.take());
+                false
+            } else {
+                true
+            }
         } else {
-            ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        };
-        if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS
-            || (!protected && ordinary_prior >= MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS)
-        {
-            DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
-                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            if !protected {
+            let ordinary_prior = ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if ordinary_prior >= MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS {
                 ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
                     .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                // File descriptors are the scarce resource. Strip only the FD;
+                // the cheap identity tombstone still protects the already-sent
+                // packet for the remainder of its bounded drain grace.
+                drop(deferred.socket.take());
+                false
+            } else {
+                let prior = reserve_deferred_system_udp_sender_socket_total();
+                if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS {
+                    DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    drop(deferred.socket.take());
+                    false
+                } else {
+                    true
+                }
             }
-            // File descriptors are the scarce resource. Strip only the FD;
-            // the cheap identity tombstone still protects the already-sent
-            // packet for the remainder of its bounded drain grace.
-            drop(deferred.socket.take());
-            false
-        } else {
-            true
         }
     } else {
         false
@@ -1958,6 +1991,142 @@ stderr:
                 "round {round}: FD stripping must not erase the conservative identity tombstone"
             );
         }
+    }
+
+    /// An ordinary sender whose own sub-budget is already full is rejected
+    /// before it touches the shared total budget. Otherwise even a fully
+    /// rolled-back transient increment can close the last protected slot for
+    /// a concurrent decisive listener exchange.
+    #[test]
+    fn ordinary_identity_overflow_never_touches_protected_total_budget() {
+        if std::env::var_os("MEOW_DNS_BUDGET_ORDER_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("system_dns::tests::ordinary_identity_overflow_never_touches_protected_total_budget")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("MEOW_DNS_BUDGET_ORDER_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated budget-order regression failed with {:?}
+stdout:
+{}
+stderr:
+{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let deferred = |protected: bool, id: u64| DeferredSystemUdpSender {
+            key: ("127.0.0.1:24100".parse().unwrap(), 0x7400),
+            id,
+            release_at: Instant::now() + SYSTEM_UDP_SENDER_DRAIN_GRACE,
+            socket: None,
+            listener_protected: protected,
+        };
+        DEFERRED_SYSTEM_UDP_SENDER_COUNT.store(
+            MAX_DEFERRED_SYSTEM_UDP_SENDERS - 1,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_COUNT.store(
+            MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDERS,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        DEFERRED_TOTAL_BUDGET_TOUCHES.with(|touches| touches.set(0));
+
+        let rejected = try_defer_system_udp_sender(deferred(false, 1)).unwrap_err();
+        assert!(!rejected.listener_protected);
+        assert_eq!(
+            DEFERRED_TOTAL_BUDGET_TOUCHES.with(std::cell::Cell::get),
+            0,
+            "an ordinary sub-budget rejection must not occupy the shared total even transiently"
+        );
+        assert_eq!(
+            DEFERRED_SYSTEM_UDP_SENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            MAX_DEFERRED_SYSTEM_UDP_SENDERS - 1
+        );
+        assert!(
+            try_defer_system_udp_sender(deferred(true, 2)).is_ok(),
+            "the final total slot remains available to a protected exchange"
+        );
+    }
+
+    /// The FD budget has the same class-ordering contract as identities:
+    /// ordinary FD overflow may strip that sender's socket, but must never
+    /// transiently occupy the shared total that reserves room for decisive
+    /// listener exchanges.
+    #[test]
+    fn ordinary_socket_overflow_never_touches_protected_total_budget() {
+        if std::env::var_os("MEOW_DNS_SOCKET_BUDGET_ORDER_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("system_dns::tests::ordinary_socket_overflow_never_touches_protected_total_budget")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("MEOW_DNS_SOCKET_BUDGET_ORDER_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated socket-budget-order regression failed with {:?}
+stdout:
+{}
+stderr:
+{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let socket = |port: u16| {
+            let std_socket = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+            std_socket.set_nonblocking(true).unwrap();
+            Arc::new(tokio::net::UdpSocket::from_std(std_socket).unwrap())
+        };
+        let deferred = |protected: bool, id: u64, port: u16| DeferredSystemUdpSender {
+            key: ("127.0.0.1:24101".parse().unwrap(), 0x7401),
+            id,
+            release_at: Instant::now() + SYSTEM_UDP_SENDER_DRAIN_GRACE,
+            socket: Some(socket(port)),
+            listener_protected: protected,
+        };
+        DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT.store(
+            MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS - 1,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT.store(
+            MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        DEFERRED_TOTAL_SOCKET_BUDGET_TOUCHES.with(|touches| touches.set(0));
+
+        assert!(
+            try_defer_system_udp_sender(deferred(false, 1, 24201)).is_ok(),
+            "FD overflow strips the socket but retains the cheap identity tombstone"
+        );
+        assert_eq!(
+            DEFERRED_TOTAL_SOCKET_BUDGET_TOUCHES.with(std::cell::Cell::get),
+            0,
+            "an ordinary FD sub-budget overflow must not occupy the shared FD total even transiently"
+        );
+        assert!(
+            try_defer_system_udp_sender(deferred(true, 2, 24202)).is_ok(),
+            "the final FD slot remains available to a protected exchange"
+        );
+        assert_eq!(
+            DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS
+        );
     }
 
     /// Once the process-wide identity tombstone budget is exhausted, a new
