@@ -91,6 +91,12 @@ fn install_macos_dns_overrides(
     // simply no longer finds the old UUID and the replacement is left
     // untouched.
     let mut succeeded = Vec::new();
+    // Restore ownership is narrower than backup capture: only a service
+    // whose write actually reached the persistent store may be restored.
+    // In particular a BeforeCommit failure leaves the service unowned, while
+    // an AfterCommit failure has already committed the override and must
+    // remain owned even though the write returned an error.
+    let mut persisted_ids = Vec::new();
     for entry in backup {
         let keys = service_identity_keys(entry);
         // Pre-mark coverage before the write: a System discovery racing the
@@ -101,10 +107,14 @@ fn install_macos_dns_overrides(
             system_dns_registration.set_covered_service((*key).to_string(), true);
         }
         match write(&entry.service_id, std::slice::from_ref(&dns_addr)) {
-            Ok(true) => succeeded.push(entry.name.clone()),
+            Ok(true) => {
+                succeeded.push(entry.name.clone());
+                persisted_ids.push(entry.service_id.clone());
+            }
             Ok(false) => {
                 for key in &keys {
                     system_dns_registration.set_covered_service((*key).to_string(), false);
+                    system_dns_registration.clear_backup(Some(key));
                 }
                 debug!(
                     "tun dns-guard: service '{}' no longer exists; leaving any \
@@ -113,9 +123,12 @@ fn install_macos_dns_overrides(
                 );
             }
             Err(e) => {
-                if !e.persisted() {
+                if e.persisted() {
+                    persisted_ids.push(entry.service_id.clone());
+                } else {
                     for key in &keys {
                         system_dns_registration.set_covered_service((*key).to_string(), false);
+                        system_dns_registration.clear_backup(Some(key));
                     }
                 }
                 warn!("tun dns-guard: failed to set DNS on '{}': {e}", entry.name);
@@ -133,7 +146,7 @@ fn install_macos_dns_overrides(
         "tun dns-guard: DNS set to {dns_addr} on {} network services",
         succeeded.len()
     );
-    succeeded
+    persisted_ids
 }
 
 impl DnsGuard {
@@ -176,12 +189,21 @@ impl DnsGuard {
             let dns_addr = addrs.dns;
             match macos::backup(&addrs.own) {
                 Ok(backup) => {
-                    install_macos_dns_overrides(
+                    let persisted = install_macos_dns_overrides(
                         dns_addr,
                         &backup,
                         &system_dns_registration,
                         macos::set_dns_for_service,
                     );
+                    // Teardown owns only services whose override actually
+                    // persisted. A backup captured for a BeforeCommit failure
+                    // is merely the pre-install snapshot: restoring it later
+                    // would overwrite DNS the user configured after the failed
+                    // install, on a service this guard never took over.
+                    let backup = backup
+                        .into_iter()
+                        .filter(|entry| persisted.iter().any(|id| id == &entry.service_id))
+                        .collect();
                     Some(Self {
                         backup,
                         system_dns_registration: Some(system_dns_registration),
@@ -392,6 +414,49 @@ mod guard_identity_tests {
                 .get(&Some("APPLY-FAIL-UUID".to_string())),
             Some(&entry.servers)
         );
+    }
+
+    /// Install-time ownership is tracked by persisted service UUID, not by
+    /// whether the whole write returned success. A failure before commit
+    /// never became guarded and must not be restored over later user DNS;
+    /// an apply failure after commit is already persisted and must remain
+    /// restorable.
+    #[test]
+    fn persisted_service_ids_include_after_commit_but_not_before_commit() {
+        let registration = meow_common::register_system_dns_guard(BTreeSet::new());
+        let before = macos::ServiceBackup {
+            service_id: "BEFORE-COMMIT-UUID".to_string(),
+            ..uuid_entry()
+        };
+        let after = macos::ServiceBackup {
+            service_id: "AFTER-COMMIT-UUID".to_string(),
+            ..uuid_entry()
+        };
+        let entries = vec![before, after];
+        let persisted = install_macos_dns_overrides(
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            &entries,
+            &registration,
+            |service_id, _servers| {
+                if service_id == "AFTER-COMMIT-UUID" {
+                    Err(macos::ServiceWriteError::after_commit(
+                        std::io::Error::other("apply failed after the commit"),
+                    ))
+                } else {
+                    Err(macos::ServiceWriteError::BeforeCommit(
+                        std::io::Error::other("commit failed before persistence"),
+                    ))
+                }
+            },
+        );
+        assert_eq!(persisted, vec!["AFTER-COMMIT-UUID".to_string()]);
+        let snapshot = meow_common::system_dns_state_snapshot();
+        assert!(!snapshot
+            .guard_covered_services
+            .contains("BEFORE-COMMIT-UUID"));
+        assert!(snapshot
+            .guard_covered_services
+            .contains("AFTER-COMMIT-UUID"));
     }
 
     /// Pin the exact P0 interleaving without changing the host's real DNS:
