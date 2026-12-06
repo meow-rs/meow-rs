@@ -405,7 +405,7 @@ struct DiscoveryOutcome {
 async fn run_discovery(system: Arc<SystemDns>, sender: broadcast::Sender<Outcome>) {
     let backend = Arc::clone(&system.backend);
     let clock = Arc::clone(&system.clock);
-    let scope = system.scope.clone();
+    let scope = Arc::clone(&system.scope);
     let outcome = tokio::task::spawn_blocking(move || discover_stable(&*backend, &*clock, &scope))
         .await
         .unwrap_or_else(|err| DiscoveryOutcome {
@@ -1064,8 +1064,9 @@ mod tests {
             activated: false,
         }));
         let clock = Arc::new(TestClock::new());
+        let clock_trait: Arc<dyn MonoClock> = Arc::<TestClock>::clone(&clock);
         let context = SystemDnsContext {
-            inner: Arc::new(SystemDns::with_scope(backend, clock.clone(), scope)),
+            inner: Arc::new(SystemDns::with_scope(backend, clock_trait, scope)),
             process_registry: false,
         };
         assert!(

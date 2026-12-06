@@ -346,7 +346,7 @@ mod guard_identity_tests {
     fn write_address_never_crosswrites_a_same_named_replacement() {
         let entry = uuid_entry();
         let at_backup = vec![("Wi-Fi".to_string(), "SERVICE-UUID".to_string())];
-        let at_write = vec![("Wi-Fi".to_string(), "REPLACEMENT-UUID".to_string())];
+        let at_write = [("Wi-Fi".to_string(), "REPLACEMENT-UUID".to_string())];
         let address = macos::write_address(&entry, Some(&at_backup))
             .expect("the backed-up service exists in the validation snapshot");
         let written_uuid = match address {

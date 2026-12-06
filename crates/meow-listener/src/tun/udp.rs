@@ -1049,9 +1049,11 @@ mod tests {
         packets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    type CountingLastQuery = std::sync::Arc<std::sync::Mutex<Option<(Vec<u8>, SocketAddr)>>>;
+
     struct CountingPacketConn {
         packets: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        last_query: std::sync::Arc<std::sync::Mutex<Option<(Vec<u8>, SocketAddr)>>>,
+        last_query: CountingLastQuery,
     }
 
     #[async_trait::async_trait]
