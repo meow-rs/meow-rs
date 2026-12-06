@@ -467,16 +467,12 @@ mod guard_identity_tests {
         );
         assert_eq!(persisted, vec!["AFTER-COMMIT-UUID".to_string()]);
         let snapshot = meow_common::system_dns_state_snapshot();
-        assert!(
-            !snapshot
-                .guard_covered_services
-                .contains("BEFORE-COMMIT-UUID")
-        );
-        assert!(
-            snapshot
-                .guard_covered_services
-                .contains("AFTER-COMMIT-UUID")
-        );
+        assert!(!snapshot
+            .guard_covered_services
+            .contains("BEFORE-COMMIT-UUID"));
+        assert!(snapshot
+            .guard_covered_services
+            .contains("AFTER-COMMIT-UUID"));
     }
 
     /// Pin the exact P0 interleaving without changing the host's real DNS:
@@ -856,9 +852,9 @@ mod macos {
     use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
     use core_foundation_sys::base::{Boolean, CFGetTypeID, CFRelease, CFTypeRef};
     use core_foundation_sys::dictionary::{
-        CFDictionaryCreateMutable, CFDictionaryCreateMutableCopy, CFDictionaryGetValue,
-        CFDictionaryRemoveValue, CFDictionarySetValue, kCFTypeDictionaryKeyCallBacks,
-        kCFTypeDictionaryValueCallBacks,
+        kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreateMutable,
+        CFDictionaryCreateMutableCopy, CFDictionaryGetValue, CFDictionaryRemoveValue,
+        CFDictionarySetValue,
     };
     use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
     use system_configuration_sys::network_configuration::{
@@ -1345,8 +1341,8 @@ mod macos {
     mod write_api_tests {
         use super::*;
         use std::collections::{HashMap, HashSet};
-        use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
 
         struct FakeService {
             has_protocol: bool,
@@ -1896,15 +1892,13 @@ mod networksetup {
         fn check_exit_accepts_only_exit_zero() {
             assert!(check_exit("-setdnsservers", Some(0), "", "").is_ok());
             assert!(check_exit("-getdnsservers", Some(0), "9.9.9.9\n", "").is_ok());
-            assert!(
-                check_exit(
-                    "-getdnsservers",
-                    Some(0),
-                    "There aren't any DNS Servers set on Ethernet.\n",
-                    ""
-                )
-                .is_ok()
-            );
+            assert!(check_exit(
+                "-getdnsservers",
+                Some(0),
+                "There aren't any DNS Servers set on Ethernet.\n",
+                ""
+            )
+            .is_ok());
         }
 
         #[test]
@@ -2829,10 +2823,10 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::{
-            LinuxGuardInstallControl, MARKER, backup_and_set_at,
-            cancel_next_write_and_fail_rollback_for_test, cancel_next_write_to_for_test,
-            fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
-            restore_owned, write_backup_journal,
+            backup_and_set_at, cancel_next_write_and_fail_rollback_for_test,
+            cancel_next_write_to_for_test, fail_next_rename_with_ebusy_for_test,
+            fail_next_write_to_for_test, install_guard_at, restore_owned, write_backup_journal,
+            LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;

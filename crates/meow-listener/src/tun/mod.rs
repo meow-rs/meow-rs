@@ -88,8 +88,8 @@ mod wintun;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -1831,11 +1831,11 @@ impl<S: AsyncRead + AsyncWrite + Send + Sync + Unpin> ProxyConn for TunTcpConn<S
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, Semaphore, timeout};
     use super::{
-        Ipv4Addr, Ipv6Net, TUN_SNIFF_WINDOW, TunTcpConn, device_name_for_attempt,
-        global_route_nets, global_route_nets_for, rotate_v4, rotate_v6, sniff_first_payload,
+        device_name_for_attempt, global_route_nets, global_route_nets_for, rotate_v4, rotate_v6,
+        sniff_first_payload, Ipv4Addr, Ipv6Net, TunTcpConn, TUN_SNIFF_WINDOW,
     };
+    use super::{timeout, Arc, AtomicBool, Semaphore};
     use crate::stream_sniff::sniff_first_payload_within;
     use std::io;
     use std::pin::Pin;
