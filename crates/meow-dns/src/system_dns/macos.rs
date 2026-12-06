@@ -82,9 +82,21 @@ fn choose_macos_source(
     manual: Option<Vec<SystemDnsServer>>,
     effective: Option<Vec<SystemDnsServer>>,
 ) -> MacosSourceChoice {
+    // The stable service UUID is not made ambiguous by a duplicate display
+    // name. Consume UUID-keyed coverage/backup first; only state that would
+    // have to be attributed by name falls under the conservative DHCP branch.
+    if state.guard_covered_services.contains(service_id) {
+        return match state.guard_backups.get(&Some(service_id.to_string())) {
+            Some(servers) if !servers.is_empty() => MacosSourceChoice::Backup(servers.clone()),
+            // An empty or absent backup under positive coverage means the
+            // service was automatic before the override.
+            _ => MacosSourceChoice::Dhcp,
+        };
+    }
+
     // Duplicate display names make every name-keyed backup unattributable.
-    // While any guard state exists, the only safe service-specific source is
-    // the DHCP lease queried by the primary service UUID.
+    // While any guard state exists, the only remaining safe service-specific
+    // source is the DHCP lease queried by the primary service UUID.
     if state.guard_active && !display_name_unique {
         return MacosSourceChoice::Dhcp;
     }
@@ -94,10 +106,9 @@ fn choose_macos_source(
     } else {
         None
     };
-    let covered = state.guard_covered_services.contains(service_id)
-        || name_key
-            .as_ref()
-            .is_some_and(|name| state.guard_covered_services.contains(name));
+    let covered = name_key
+        .as_ref()
+        .is_some_and(|name| state.guard_covered_services.contains(name));
     if covered {
         let backup = state
             .guard_backups
@@ -485,6 +496,36 @@ mod tests {
             None,
         );
         assert_eq!(choice, MacosSourceChoice::Dhcp);
+    }
+
+    /// Duplicate display names make only name-keyed state ambiguous. They do
+    /// not erase the primary service's stable UUID: when coverage and a
+    /// non-empty manual backup were both published for that UUID, the backup
+    /// is already service-confirmed and must win before the conservative
+    /// DHCP-only branch is considered.
+    #[test]
+    fn duplicate_display_names_still_use_uuid_confirmed_backup() {
+        let mut state = meow_common::system_dns_state_snapshot();
+        state.guard_active = true;
+        state
+            .guard_covered_services
+            .insert("PRIMARY-ID".to_string());
+        state.guard_backups.insert(
+            Some("PRIMARY-ID".to_string()),
+            vec!["192.0.2.14".parse().unwrap()],
+        );
+        let choice = choose_macos_source(
+            &state,
+            "PRIMARY-ID",
+            Some("Wi-Fi"),
+            false,
+            Some(vec![server("198.18.0.2")]),
+            None,
+        );
+        assert_eq!(
+            choice,
+            MacosSourceChoice::Backup(vec!["192.0.2.14".parse().unwrap()])
+        );
     }
 
     #[test]
