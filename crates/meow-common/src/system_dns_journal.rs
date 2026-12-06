@@ -12,6 +12,7 @@ use std::io;
 use std::path::Path;
 
 pub const BACKUP_MAGIC: &str = "# meow-rs resolv.conf backup v1\n";
+const BACKUP_MAGIC_STEM: &str = "# meow-rs resolv.conf backup v";
 const STATE_LINE: &str = "# meow-rs-backup-state: ";
 const BYTES_LINE: &str = "# meow-rs-backup-bytes: ";
 const FNV_LINE: &str = "# meow-rs-backup-fnv1a64: ";
@@ -120,7 +121,7 @@ pub fn system_dns_journal_payload_is_usable(payload: &[u8]) -> bool {
 /// corrupt versioned journal yields nothing; bytes without the magic are a
 /// legacy raw copy from a pre-v1 meow release.
 pub fn parse_system_dns_backup_sidecar(bytes: &[u8]) -> Option<SystemDnsBackupJournal> {
-    if bytes.starts_with(BACKUP_MAGIC.as_bytes()) {
+    if bytes.starts_with(BACKUP_MAGIC_STEM.as_bytes()) {
         return decode_system_dns_backup_journal(bytes)
             .filter(|journal| system_dns_journal_payload_is_usable(&journal.payload));
     }
@@ -176,6 +177,18 @@ mod tests {
         let mut unknown = BACKUP_MAGIC.as_bytes().to_vec();
         unknown.extend_from_slice(b"# meow-rs-backup-state: exploded\n# meow-rs-backup-bytes: 0\n# meow-rs-backup-fnv1a64: 0000000000000000\n# meow-rs-backup-body:\n");
         assert_eq!(decode_system_dns_backup_journal(&unknown), None);
+    }
+
+    #[test]
+    fn unknown_versioned_frame_is_corrupt_not_legacy_raw() {
+        let encoded = valid(SystemDnsJournalState::Guarded, b"nameserver 192.0.2.1\n");
+        let text = String::from_utf8(encoded).unwrap();
+        let unknown = text.replace("backup v1\n", "backup v2\n");
+        assert!(
+            unknown.contains("nameserver 192.0.2.1"),
+            "the mutation must leave otherwise parseable resolver bytes in the payload"
+        );
+        assert_eq!(parse_system_dns_backup_sidecar(unknown.as_bytes()), None);
     }
 
     #[test]
