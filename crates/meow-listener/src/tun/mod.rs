@@ -893,13 +893,28 @@ impl TunListener {
             let guard = match fake_ip_gateway {
                 Some(gateway) => {
                     let addrs = dns::GuardAddrs::new(gateway, used_addr);
-                    let g = tokio::task::spawn_blocking(move || dns::DnsGuard::setup(addrs))
-                        .await
-                        .map_err(|join_err| {
-                            Box::new(io::Error::other(format!(
-                                "dns-guard spawn_blocking panicked: {join_err}"
-                            )))
-                        })?;
+                    #[cfg(target_os = "linux")]
+                    let install_control = dns::LinuxGuardInstallControl::new();
+                    #[cfg(target_os = "linux")]
+                    let cancel_control = install_control.cancel_on_drop();
+                    let joined = tokio::task::spawn_blocking(move || {
+                        #[cfg(target_os = "linux")]
+                        {
+                            dns::DnsGuard::setup_with_control(addrs, install_control)
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            dns::DnsGuard::setup(addrs)
+                        }
+                    })
+                    .await;
+                    #[cfg(target_os = "linux")]
+                    cancel_control.disarm();
+                    let g = joined.map_err(|join_err| {
+                        Box::new(io::Error::other(format!(
+                            "dns-guard spawn_blocking panicked: {join_err}"
+                        )))
+                    })?;
                     let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
                     let dns_active = g.is_some();
                     info!("dns-guard setup took {dns_ms:.0}ms (active: {dns_active})");
