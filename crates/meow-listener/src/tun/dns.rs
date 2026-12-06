@@ -3297,14 +3297,31 @@ pub(crate) mod linux {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        let prefix = format!(".{}.meow-", target_file_name(&canonical));
+        let sidecar_name = target_file_name(&canonical);
+        let fixed_prefix = format!(".{sidecar_name}.meow-");
+        let target_archive_prefix = format!(".{sidecar_name}.target-");
+        let targetless_archive_prefix = format!(".{sidecar_name}.targetless-");
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
+            let archive_temporary = [&target_archive_prefix, &targetless_archive_prefix]
+                .into_iter()
+                .filter_map(|prefix| name.strip_prefix(prefix))
+                .any(|rest| {
+                    let Some((digest, suffix)) = rest.split_once(".meow-") else {
+                        return false;
+                    };
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                        && has_pid_counter_temp_suffix(suffix)
+                });
             let orphaned = name
-                .strip_prefix(&prefix)
-                .is_some_and(has_pid_counter_temp_suffix);
+                .strip_prefix(&fixed_prefix)
+                .is_some_and(has_pid_counter_temp_suffix)
+                || archive_temporary;
             if !orphaned {
                 continue;
             }
@@ -5746,13 +5763,26 @@ pub(crate) mod linux {
             std::os::unix::fs::symlink(&target, &active).unwrap();
             let sidecar = link_dir.join("resolv.conf.meow-backup");
             let orphan = link_dir.join(".resolv.conf.meow-backup.meow-12345-0.tmp");
+            let digest = "0".repeat(64);
+            let target_orphan = link_dir.join(format!(
+                ".resolv.conf.meow-backup.target-{digest}.meow-12345-0.tmp"
+            ));
+            let targetless_orphan = link_dir.join(format!(
+                ".resolv.conf.meow-backup.targetless-{digest}.meow-12345-0.tmp"
+            ));
             fs::write(&orphan, b"torn sidecar write").unwrap();
+            fs::write(&target_orphan, b"torn target archive write").unwrap();
+            fs::write(&targetless_orphan, b"torn targetless archive write").unwrap();
 
             let backup =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar).unwrap();
             assert!(
                 !orphan.exists(),
                 "the link-directory sidecar temporary must be reaped at install entry"
+            );
+            assert!(
+                !target_orphan.exists() && !targetless_orphan.exists(),
+                "archive temporaries must use the same crash cleanup contract"
             );
             assert!(super::restore_unlocked(&backup).unwrap());
             reset_generations();
