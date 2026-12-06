@@ -2252,6 +2252,19 @@ pub(crate) mod linux {
         bytes.starts_with(MARKER.as_bytes()) || has_guard_prefix(bytes)
     }
 
+    /// Any byte-level proof that meow's guard frame was written to this file.
+    /// A legacy interrupted write can be a hybrid whose leading bytes are user
+    /// configuration while the generation or end lines survive in the tail.
+    fn has_guard_write_evidence(bytes: &[u8]) -> bool {
+        active_is_guard_residue(bytes)
+            || bytes
+                .windows(GENERATION_LINE.len())
+                .any(|window| window == GENERATION_LINE.as_bytes())
+            || bytes
+                .windows(GENERATION_END.len())
+                .any(|window| window == GENERATION_END.as_bytes())
+    }
+
     use meow_common::SystemDnsJournalState as JournalState;
     type BackupJournal = meow_common::SystemDnsBackupJournal;
 
@@ -2816,9 +2829,14 @@ pub(crate) mod linux {
         let residue = active_is_guard_residue(&current);
         let complete_frame = has_complete_guard_frame(&current);
 
+        // A legacy restoring frame is authoritative only for the interrupted
+        // guard write it describes. Once a complete external configuration has
+        // replaced the guard residue, that newer file—not the stale frame—is
+        // the baseline.
         let legacy_restoring = journal
             .as_ref()
-            .is_some_and(|journal| journal.state == JournalState::Restoring);
+            .is_some_and(|journal| journal.state == JournalState::Restoring)
+            && has_guard_write_evidence(&current);
         let (content, sidecar_written) = if legacy_restoring {
             // Pre-atomic meow builds could restore a bind-mounted target in
             // place. A crash in that window can leave a hybrid active file
@@ -3410,6 +3428,46 @@ pub(crate) mod linux {
             assert_eq!(journal.payload, user);
             assert!(super::restore_unlocked(&backup).unwrap());
             assert_eq!(fs::read(&active).unwrap(), user);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A legacy `restoring` frame is evidence only while the active file
+        /// still carries guard-write residue. Once an external manager has
+        /// written a complete unmarked configuration, that newer file is the
+        /// baseline and the stale journal must not resurrect its predecessor.
+        #[test]
+        fn legacy_restoring_journal_does_not_override_external_unmarked_config() {
+            let (root, active, sidecar) = fixture("legacy-restoring-external");
+            let stale_user = b"nameserver 192.0.2.1\n";
+            let external = b"nameserver 203.0.113.10\noptions ndots:1\n";
+            fs::write(&active, external).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    stale_user,
+                ),
+            )
+            .unwrap();
+
+            let backup = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                2,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                backup.content, external,
+                "a complete external configuration supersedes the interrupted legacy restore"
+            );
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert_eq!(fs::read(&active).unwrap(), external);
+            let journal = meow_common::read_system_dns_backup_journal(&sidecar).unwrap();
+            assert!(
+                journal.is_none(),
+                "successful restore of the external baseline consumes the replacement sidecar"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
