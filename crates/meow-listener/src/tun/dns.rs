@@ -381,13 +381,28 @@ impl Drop for DnsGuard {
         #[cfg(target_os = "linux")]
         {
             if let Some(backup) = self.backup.take() {
-                if let Err(e) = linux::restore_owned(&backup, self.guard_generation) {
-                    warn!("tun dns-guard: failed to restore /etc/resolv.conf: {e}");
-                    if let Some(registration) = self.system_dns_registration.take() {
-                        std::mem::forget(registration);
+                if let Some(registration) = self.system_dns_registration.take() {
+                    match linux::restore_owned_with_registration(
+                        &backup,
+                        self.guard_generation,
+                        &registration,
+                    ) {
+                        Ok(()) => debug!("tun dns-guard: /etc/resolv.conf restored"),
+                        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                            // The retry now shares registration ownership. Dropping
+                            // this handle is correct whether the retry succeeds or
+                            // terminal failure deliberately forgets its own clone.
+                            warn!(
+                                "tun dns-guard: /etc/resolv.conf restore is contended; retry owns recovery: {error}"
+                            );
+                        }
+                        Err(error) => {
+                            warn!("tun dns-guard: failed to restore /etc/resolv.conf: {error}");
+                            std::mem::forget(registration);
+                        }
                     }
-                } else {
-                    debug!("tun dns-guard: /etc/resolv.conf restored");
+                } else if let Err(error) = linux::restore_owned(&backup, self.guard_generation) {
+                    warn!("tun dns-guard: failed to restore /etc/resolv.conf: {error}");
                 }
             }
         }
@@ -3802,9 +3817,25 @@ pub(crate) mod linux {
     /// active must not roll back that newer generation's override or delete
     /// its shared sidecar.
     pub(super) fn restore_owned(backup: &ResolvConfBackup, generation: u64) -> io::Result<()> {
+        // File-semantics tests use an empty registration. Production passes
+        // its real handle to `restore_owned_with_registration` so retry
+        // ownership controls the live exclusions.
+        let registration = meow_common::register_system_dns_guard(std::collections::BTreeSet::new());
+        restore_owned_with_registration(backup, generation, &registration)
+    }
+
+    pub(super) fn restore_owned_with_registration(
+        backup: &ResolvConfBackup,
+        generation: u64,
+        registration: &meow_common::SystemDnsGuardRegistration,
+    ) -> io::Result<()> {
         match restore_owned_once(backup, generation) {
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                spawn_contended_restore_retry(backup.clone(), generation);
+                let _ = spawn_contended_restore_retry(
+                    backup.clone(),
+                    generation,
+                    registration.clone(),
+                );
                 Err(error)
             }
             result => result,
@@ -3830,13 +3861,19 @@ pub(crate) mod linux {
     /// success restores the baseline; exhaustion means a peer has held the
     /// flock for half a minute, far beyond any legitimate critical section,
     /// and the loud error names the intact sidecar so an operator can
-    /// recover by hand. The forgotten registration keeps its conservative
-    /// exclusions regardless, and the journaled sidecar remains the
-    /// crash-recovery backstop for the next install.
-    fn spawn_contended_restore_retry(backup: ResolvConfBackup, generation: u64) {
+    /// recover by hand. Only that terminal failure forgets the retry's
+    /// registration clone; success drops it and retires the guard exclusions.
+    /// The journaled sidecar remains the crash-recovery backstop either way.
+    fn spawn_contended_restore_retry(
+        backup: ResolvConfBackup,
+        generation: u64,
+        registration: meow_common::SystemDnsGuardRegistration,
+    ) -> io::Result<()> {
+        let retry_registration = registration.clone();
         std::thread::Builder::new()
             .name("resolv-conf-restore-retry".into())
             .spawn(move || {
+                let registration = retry_registration;
                 let deadline = std::time::Instant::now() + RESTORE_RETRY_BUDGET;
                 loop {
                     std::thread::sleep(RESTORE_RETRY_INTERVAL);
@@ -3860,19 +3897,21 @@ pub(crate) mod linux {
                                 backup.target.display(),
                                 backup.sidecar.display()
                             );
+                            std::mem::forget(registration);
                             return;
                         }
                     }
                 }
             })
+            .map(|_| ())
             .map_err(|error| {
                 tracing::error!(
                     "tun dns-guard: could not spawn the restore retry thread: {error}; \
                      the system resolver may still point at the removed TUN address"
                 );
+                std::mem::forget(registration);
                 error
             })
-            .ok();
     }
 
     fn restore_owned_once(backup: &ResolvConfBackup, generation: u64) -> io::Result<()> {
@@ -4292,6 +4331,68 @@ pub(crate) mod linux {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+        }
+
+        /// A contended first restore hands ownership of the recovery to the
+        /// retry path, not to a forgotten registration. When that retry does
+        /// restore the file, the guard's reserved and injected addresses must
+        /// leave the System exclusion registry with it.
+        #[test]
+        fn contended_restore_retry_releases_guard_registration_after_success() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("retry-registration-release");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            let dns_addr: std::net::IpAddr = "198.18.0.2".parse().unwrap();
+            let reserved: std::net::IpAddr = "198.18.0.1".parse().unwrap();
+            let installation =
+                meow_common::begin_system_dns_guard_install(BTreeSet::from([reserved]));
+            installation
+                .registration()
+                .set_injected(BTreeSet::from([dns_addr]));
+            let (backup, registration, generation) = install_guard_at(
+                dns_addr,
+                &control,
+                installation,
+                active.clone(),
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+
+            let holder = std::thread::spawn(|| {
+                let _file = super::RESOLV_CONF_FILE_LOCK.lock();
+                std::thread::sleep(std::time::Duration::from_millis(1_350));
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(super::super::DnsGuard {
+                backup: Some(backup),
+                guard_generation: generation,
+                system_dns_registration: Some(registration),
+            });
+            holder.join().unwrap();
+
+            let mut recovered = false;
+            for _ in 0..300 {
+                if fs::read(&active).is_ok_and(|bytes| bytes == user) {
+                    recovered = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(recovered, "the retry must restore the baseline");
+            // Let the retry thread finish its registry drop after the file write.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let snapshot = meow_common::system_dns_state_snapshot();
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+            assert!(
+                !snapshot.guard_injected_ips.contains(&dns_addr)
+                    && !snapshot.guard_reserved_ips.contains(&reserved),
+                "retry success must retire the guard registration instead of leaking exclusions"
+            );
         }
 
         /// A restore that times out behind a live peer's transfer lock must

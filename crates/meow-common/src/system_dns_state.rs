@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ipnet::IpNet;
 use parking_lot::{Mutex, MutexGuard, RwLock};
@@ -240,9 +240,13 @@ pub fn register_system_dns_exclusions(
     })
 }
 
-/// RAII owner for one active DNS-override guard.
+/// Shared-owner handle for one active DNS-override guard. Linux restore can
+/// hand a clone to its bounded retry thread: the registry entry then retires
+/// only when every recovery owner has finished, rather than being forgotten
+/// merely because the synchronous drop path timed out.
+#[derive(Clone)]
 pub struct SystemDnsGuardRegistration {
-    registration: SystemDnsRegistration,
+    registration: Arc<SystemDnsRegistration>,
 }
 
 impl SystemDnsGuardRegistration {
@@ -409,7 +413,9 @@ pub fn register_system_dns_guard(reserved_ips: BTreeSet<IpAddr>) -> SystemDnsGua
         }),
         ..Entry::default()
     });
-    SystemDnsGuardRegistration { registration }
+    SystemDnsGuardRegistration {
+        registration: Arc::new(registration),
+    }
 }
 
 #[cfg(test)]
