@@ -101,8 +101,7 @@ fn resolve_dangling_symlinks(path: &Path) -> PathBuf {
                 }
                 if !queue.is_empty() {
                     let traversable = fs::symlink_metadata(&candidate)
-                        .map(|metadata| metadata.file_type().is_dir())
-                        .unwrap_or(false);
+                        .is_ok_and(|metadata| metadata.file_type().is_dir());
                     if !traversable {
                         // Dead point: the kernel cannot enter this component,
                         // so nothing after it — including `..` — is ever
