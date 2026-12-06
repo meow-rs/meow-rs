@@ -2074,7 +2074,29 @@ pub(crate) mod linux {
         /// republication that races any post-fill witness handling.
         static REPUBLISH_AFTER_FILL_TARGET: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>> =
             const { std::cell::RefCell::new(None) };
+        /// Cancels the install control exactly when the restoring-to-guarded
+        /// journal transition write is performed — the cancellation that
+        /// races the last blocking write of the install transaction.
+        static CANCEL_ON_TRANSITION_WRITE: std::cell::RefCell<
+            Option<LinuxGuardInstallControl>,
+        > = const { std::cell::RefCell::new(None) };
     }
+
+    #[cfg(test)]
+    fn cancel_on_transition_write_for_test(control: LinuxGuardInstallControl) {
+        CANCEL_ON_TRANSITION_WRITE.with(|target| *target.borrow_mut() = Some(control));
+    }
+
+    #[cfg(test)]
+    fn fire_transition_write_hook() {
+        let control = CANCEL_ON_TRANSITION_WRITE.with(|target| target.borrow_mut().take());
+        if let Some(control) = control {
+            control.cancel();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn fire_transition_write_hook() {}
 
     #[cfg(test)]
     static STALL_FILL_TARGET: std::sync::Mutex<Option<(PathBuf, FillStallGate)>> =
@@ -4128,7 +4150,30 @@ pub(crate) mod linux {
     /// is not necessarily the user backup: the overwritten bytes can be a
     /// still-active predecessor's marked override, while the sidecar belongs
     /// to that predecessor and must survive the rollback.
-    fn rollback_cancelled_install(backup: &ResolvConfBackup) -> io::Result<()> {
+    fn rollback_cancelled_install(
+        backup: &ResolvConfBackup,
+        transition_written: bool,
+    ) -> io::Result<()> {
+        if transition_written {
+            // The restoring-to-guarded transition already landed, so the
+            // journal now claims the interrupted restore finished. Before the
+            // target bytes are put back, the evidence must return to
+            // `restoring`: a crash in between would otherwise leave a hybrid
+            // file whose journal denies the interrupted restore it actually
+            // carries, and no later installer could recover its payload. The
+            // target binding written here is sound — this very install proved
+            // the payload belongs to this target when it consumed the frame.
+            if let Err(error) = write_backup_journal_state(
+                &backup.sidecar,
+                JournalState::Restoring,
+                &backup.content,
+                &backup.target,
+            ) {
+                super::warn!(
+                    "tun dns-guard: could not restore the conservative restoring journal state during rollback; recovery evidence may be degraded: {error}"
+                );
+            }
+        }
         if overwrite_still_owned(backup)? {
             replace_file_if_current_at(
                 &backup.target,
@@ -4197,21 +4242,29 @@ pub(crate) mod linux {
             }
             Err(error) => return Err(error),
         };
-        if control.complete() {
-            if backup.transition_restoring_on_complete {
-                // Cancellation can no longer roll this install back. Only now
-                // may the interrupted-restore evidence become an ordinary
-                // guarded backup; before this point `restoring` is what lets a
-                // later installer distinguish a hybrid partial restore from a
-                // user configuration.
-                if let Err(error) =
-                    write_backup_journal(&backup.sidecar, &backup.content, &backup.target)
-                {
+        // The restoring-to-guarded transition is the install's last blocking
+        // filesystem write, and it must happen while cancellation can still
+        // roll everything back: the packet pump does not start until this
+        // transaction returns, so a blocking fsync after completion would
+        // strand the overridden resolver with no pump and no way to cancel.
+        // Writing it before the commit point is safe because a cancellation
+        // landing during or after the write fails completion, and the
+        // rollback then restores the conservative `restoring` evidence before
+        // it touches the target bytes. After `complete()` only in-memory
+        // publishing may run.
+        let mut transition_written = false;
+        if backup.transition_restoring_on_complete && !control.cancelled() {
+            fire_transition_write_hook();
+            match write_backup_journal(&backup.sidecar, &backup.content, &backup.target) {
+                Ok(()) => transition_written = true,
+                Err(error) => {
                     super::warn!(
-                        "tun dns-guard: could not retire the restoring journal state after a committed install; keeping the conservative state for recovery: {error}"
+                        "tun dns-guard: could not retire the restoring journal state; keeping the conservative state for recovery: {error}"
                     );
                 }
             }
+        }
+        if control.complete() {
             ACTIVE_GUARD_GENERATION
                 .store(control.generation(), std::sync::atomic::Ordering::SeqCst);
             let registration = installation.complete();
@@ -4224,7 +4277,7 @@ pub(crate) mod linux {
                 let _ = fs::remove_file(archive_path);
             }
             Ok(Some((backup, registration, control.generation())))
-        } else if let Err(error) = rollback_cancelled_install(&backup) {
+        } else if let Err(error) = rollback_cancelled_install(&backup, transition_written) {
             // The override may still be active. Keep only its residual
             // address exclusions; the cancelled install itself is complete
             // and must not remain in the rewrite window forever.
@@ -4494,10 +4547,11 @@ pub(crate) mod linux {
             backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
             cancel_before_fill_for_test, cancel_next_write_to_for_test,
-            fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
-            new_fill_stall_gate, replace_file_if_current_at, restore_owned,
-            stall_next_fill_for_test, write_backup_journal, LinuxGuardInstallControl,
-            GENERATION_END, GENERATION_LINE, MARKER,
+            cancel_on_transition_write_for_test, fail_next_rename_with_ebusy_for_test,
+            fail_next_write_to_for_test, install_guard_at, new_fill_stall_gate,
+            replace_file_if_current_at, restore_owned, stall_next_fill_for_test,
+            write_backup_journal, LinuxGuardInstallControl, GENERATION_END, GENERATION_LINE,
+            MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -5502,6 +5556,64 @@ pub(crate) mod linux {
             );
             restore_owned(&backup, generation).unwrap();
             assert_eq!(fs::read(&active).unwrap(), user);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// The restoring-to-guarded transition write is the install's last
+        /// blocking filesystem operation, and the packet pump does not exist
+        /// yet while it runs. A cancellation racing that write must still
+        /// roll the install back: once completion is committed, cancellation
+        /// can never take effect again, so every blocking write must happen
+        /// before the commit point — otherwise a stalled fsync strands the
+        /// overridden resolver without a pump.
+        #[test]
+        fn cancellation_racing_the_transition_write_rolls_the_install_back() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("transition-write-cancel");
+            let user = b"nameserver 192.0.2.1\n";
+            let guard = super::guard_content("198.18.0.2".parse().unwrap(), 1);
+            assert!(guard.len() > user.len());
+            let mut hybrid = guard;
+            hybrid[..user.len()].copy_from_slice(user);
+            fs::write(&active, &hybrid).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    user,
+                ),
+            )
+            .unwrap();
+
+            let control = LinuxGuardInstallControl::new();
+            cancel_on_transition_write_for_test(control.clone());
+            let outcome = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
+            assert!(
+                outcome.is_none(),
+                "a cancellation racing the transition write must still roll the install back"
+            );
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                hybrid,
+                "the rollback restores the pre-install bytes"
+            );
+            let journal = meow_common::read_system_dns_backup_journal(&sidecar)
+                .unwrap()
+                .expect("the interrupted-restore evidence must survive the rollback");
+            assert_eq!(
+                journal.state,
+                meow_common::SystemDnsJournalState::Restoring,
+                "a rolled-back install must never leave the journal claiming the restore finished"
+            );
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
