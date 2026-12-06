@@ -266,12 +266,13 @@ impl Drop for DnsGuard {
             let service_map = macos::enumerate_services();
             let mut failed = 0usize;
             for entry in &self.backup {
-                let clear_registration = |registration: &meow_common::SystemDnsGuardRegistration| {
-                    for key in service_identity_keys(entry) {
-                        registration.clear_backup(Some(key));
-                        registration.set_covered_service(key.to_string(), false);
-                    }
-                };
+                let clear_registration =
+                    |registration: &meow_common::SystemDnsGuardRegistration| {
+                        for key in service_identity_keys(entry) {
+                            registration.clear_backup(Some(key));
+                            registration.set_covered_service(key.to_string(), false);
+                        }
+                    };
                 match macos::write_target(entry, service_map.as_deref()) {
                     Ok(name) => match macos::set_dns_for(&name, &entry.servers) {
                         Ok(()) => {

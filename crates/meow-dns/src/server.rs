@@ -189,14 +189,7 @@ fn system_dns_listener(socket: &UdpSocket, addr: SocketAddr) -> meow_common::Sys
 fn raw_recv_discard(socket: &UdpSocket) -> bool {
     use std::os::fd::AsRawFd;
     let mut buf = [0u8; 2048];
-    let n = unsafe {
-        libc::recv(
-            socket.as_raw_fd(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            0,
-        )
-    };
+    let n = unsafe { libc::recv(socket.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
     n >= 0
 }
 

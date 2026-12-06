@@ -1013,9 +1013,9 @@ mod tests {
         assert_eq!(system.endpoints().await.unwrap().len(), 1);
 
         // The install begins: pre-registration publishes the guard.
-        let guard = meow_common::register_system_dns_guard(
-            std::collections::BTreeSet::from([ip("198.18.0.1")]),
-        );
+        let guard = meow_common::register_system_dns_guard(std::collections::BTreeSet::from([ip(
+            "198.18.0.1",
+        )]));
         guard.set_injected(std::collections::BTreeSet::from([ip("127.0.0.1")]));
 
         // Inside the window the file is unmarked, yet the fresh snapshot

@@ -5669,9 +5669,7 @@ mod tests {
             let task = tokio::spawn({
                 let fake = std::sync::Arc::clone(&fake);
                 let source = Arc::clone(&source);
-                async move {
-                    system_guarded_send_with(fake.as_ref(), b"x", &source, &snapshot).await
-                }
+                async move { system_guarded_send_with(fake.as_ref(), b"x", &source, &snapshot).await }
             });
 
             // The task must reach its writability park: one passing check,
