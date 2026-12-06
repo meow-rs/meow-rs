@@ -670,7 +670,7 @@ fn zone_index(zone: &str) -> Option<u32> {
     zone.parse::<u32>().ok().filter(|index| *index != 0)
 }
 
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
 pub(crate) fn parse_resolv_conf(content: &str) -> Vec<SystemDnsServer> {
     content
         .lines()
@@ -720,7 +720,7 @@ impl SystemDnsBackend for UnsupportedBackend {
     }
 }
 
-#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
 pub(crate) mod linux {
     use super::*;
     use std::fs;
@@ -752,9 +752,15 @@ pub(crate) mod linux {
     impl SystemDnsBackend for LinuxBackend {
         fn discover(
             &self,
-            _state: &SystemDnsStateSnapshot,
+            state: &SystemDnsStateSnapshot,
         ) -> Result<SystemDnsRead, SystemDnsError> {
             let active = fs::read_to_string(&self.active).map_err(SystemDnsError::io)?;
+            // Two distinct signals: the file marker says the override has
+            // landed on disk; the registry guard says the install has
+            // begun. Between pre-registration and the rewrite the file is
+            // unmarked, but a cached snapshot outlives the rewrite until the
+            // completion invalidate — a loopback stub admitted here would
+            // keep receiving queries pointed at the overridden system view.
             let guard_active = active.contains(GUARD_MARKER);
             if !guard_active && active.contains(PUBLIC_RECOVERY_MARKER) {
                 return Err(SystemDnsError::Empty(Arc::from(
@@ -773,11 +779,13 @@ pub(crate) mod linux {
                 active
             };
             let mut servers = parse_resolv_conf(&selected);
-            if guard_active {
+            if guard_active || state.guard_active {
                 // During a guard override a loopback stub can recursively
                 // consume the same overridden system view meow is trying to
-                // escape. A stub in an unmanaged active file is independent
-                // and remains legal when it does not conflict with meow.
+                // escape — and once the registry shows the guard installing,
+                // the file's view is forfeit even before the rewrite lands.
+                // A stub in an unmanaged active file is independent and
+                // remains legal when it does not conflict with meow.
                 servers.retain(|server| !server.ip.to_canonical().is_loopback());
             }
             Ok(SystemDnsRead {
@@ -822,6 +830,48 @@ pub(crate) mod linux {
                 read.servers,
                 vec![SystemDnsServer::new("192.0.2.2".parse().unwrap())]
             );
+        }
+
+        /// The install window, driven at its exact state: the guard is
+        /// registered in the process registry (pre-registration complete)
+        /// but the file rewrite has not landed, so the active file is still
+        /// the unmanaged original pointing at a loopback stub. Discovery —
+        /// and therefore any snapshot cacheable into the new version — must
+        /// already exclude the stub: after the rewrite lands and before the
+        /// completion invalidate, a reused snapshot would otherwise keep
+        /// sending at the stub, which now forwards through the overridden
+        /// system view back into meow.
+        #[test]
+        fn registry_guard_filters_stub_before_file_rewrite() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            fs::write(&active, "nameserver 127.0.0.53\nnameserver 192.0.2.1\n").unwrap();
+            let read = LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot {
+                    guard_active: true,
+                    ..SystemDnsStateSnapshot::default()
+                })
+                .unwrap();
+            assert_eq!(
+                read.servers,
+                vec![SystemDnsServer::new("192.0.2.1".parse().unwrap())],
+                "the window snapshot must carry no loopback stub"
+            );
+        }
+
+        /// Counterpoint: with no guard anywhere, an unmanaged loopback stub
+        /// stays a legal independent upstream.
+        #[test]
+        fn unmanaged_stub_is_legal_without_a_guard() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            fs::write(&active, "nameserver 127.0.0.53\n").unwrap();
+            let read = LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .unwrap();
+            assert_eq!(read.servers.len(), 1);
         }
 
         #[test]
@@ -923,6 +973,71 @@ mod tests {
             backend,
             clock,
         )
+    }
+
+    /// The Linux guard install window, driven end-to-end through the real
+    /// process registry and real file fixtures: pre-registration is complete
+    /// (the guard registration exists, injecting loopback) while the active
+    /// resolv.conf is still the unmanaged original pointing at a loopback
+    /// stub. Snapshots taken inside the window must already exclude the
+    /// stub, because they can be reused after the rewrite lands and before
+    /// the completion invalidate — a window in which the stub forwards
+    /// through the overridden system view back into meow.
+    #[tokio::test]
+    async fn linux_install_window_snapshots_carry_no_stub() {
+        let _serial = SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("resolv.conf");
+        let sidecar = dir.path().join("backup");
+        // Unmanaged original: a loopback stub plus — for the pre-window
+        // baseline — nothing else, mirroring a stock systemd-resolved host.
+        std::fs::write(&active, "nameserver 127.0.0.53\n").unwrap();
+
+        let backend: Arc<dyn SystemDnsBackend> = Arc::new(linux::LinuxBackend::fixture(
+            active.clone(),
+            sidecar.clone(),
+        ));
+        let clock: Arc<dyn MonoClock> = Arc::new(TestClock::new());
+        let system = SystemDns::for_test(backend, clock);
+
+        // Pre-window: the unmanaged stub is a legal independent upstream.
+        assert_eq!(system.endpoints().await.unwrap().len(), 1);
+
+        // The install begins: pre-registration publishes the guard.
+        let guard = meow_common::register_system_dns_guard(
+            std::collections::BTreeSet::from([ip("198.18.0.1")]),
+        );
+        guard.set_injected(std::collections::BTreeSet::from([ip("127.0.0.1")]));
+
+        // Inside the window the file is unmarked, yet the fresh snapshot
+        // must carry no stub — the registry already proves the system view
+        // is forfeit. Everything filtered out is reported unavailable,
+        // never recursive.
+        assert!(
+            system.endpoints().await.is_err(),
+            "window snapshot must not admit the loopback stub"
+        );
+
+        // The rewrite lands: sidecar holds the pre-override baseline and the
+        // active file carries the marker. Before the completion invalidate
+        // the previous (empty) snapshot may still be reused — it is safe
+        // precisely because it admits nothing.
+        std::fs::write(&sidecar, "nameserver 127.0.0.53\nnameserver 192.0.2.9\n").unwrap();
+        std::fs::write(
+            &active,
+            format!("{}\nnameserver 127.0.0.1\n", linux::GUARD_MARKER),
+        )
+        .unwrap();
+        assert!(system.endpoints().await.is_err());
+
+        // Completion invalidates; the sidecar baseline becomes visible and
+        // the stub is still filtered from it.
+        guard.invalidate();
+        assert_eq!(
+            system.endpoints().await.unwrap().as_slice(),
+            &["192.0.2.9:53".parse().unwrap()]
+        );
+        drop(guard);
     }
 
     #[tokio::test]
