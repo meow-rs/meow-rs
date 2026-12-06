@@ -180,6 +180,68 @@ fn system_dns_listener(socket: &UdpSocket, addr: SocketAddr) -> meow_common::Sys
     meow_common::SystemDnsListener::new(addr, udp_v6_wildcard_is_dual_stack(socket, addr))
 }
 
+/// Consume and discard one queued datagram without disturbing tokio's
+/// readiness tracking: the socket is already non-blocking, and the drain
+/// runs before the serve loop's first `recv_from`, so a stale readiness
+/// bit cannot outlive the queue it described. Returns false once the queue
+/// is empty (or unreadable).
+#[cfg(unix)]
+fn raw_recv_discard(socket: &UdpSocket) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut buf = [0u8; 2048];
+    let n = unsafe {
+        libc::recv(
+            socket.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            0,
+        )
+    };
+    n >= 0
+}
+
+#[cfg(windows)]
+fn raw_recv_discard(socket: &UdpSocket) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    let mut buf = [0u8; 2048];
+    // SAFETY: the socket is live for the duration of the call, and recv on
+    // a datagram socket consumes exactly one datagram regardless of the
+    // buffer size. The socket is non-blocking, so an empty queue surfaces
+    // as WSAEWOULDBLOCK instead of parking the constructor.
+    let n = unsafe {
+        windows_sys::Win32::Networking::WinSock::recv(
+            socket.as_raw_socket() as _,
+            buf.as_mut_ptr().cast(),
+            buf.len() as _,
+            0,
+        )
+    };
+    n >= 0
+}
+
+/// Drop every datagram already queued on a freshly registered listen
+/// socket. The kernel queues packets from the moment `bind(2)` succeeds,
+/// but the System-DNS registry only learns the endpoint afterwards — a
+/// system-upstream query sent inside that window is addressed to what the
+/// snapshot still believed was the OS resolver, and answering it loops
+/// meow's own query back into meow. Registration happens first, so
+/// anything still in the queue predates the protection and must never be
+/// answered. The drain is bounded: datagrams arriving past the registration
+/// are legitimate traffic, and a flood must not pin the constructor.
+fn drain_pre_registration_queue(socket: &UdpSocket) {
+    const DRAIN_CAP: u32 = 8192;
+    let mut dropped = 0u32;
+    while dropped < DRAIN_CAP && raw_recv_discard(socket) {
+        dropped += 1;
+    }
+    if dropped > 0 {
+        debug!(
+            "dropped {dropped} pre-registration datagram(s) queued before the \
+             system-DNS exclusion covered this listener"
+        );
+    }
+}
+
 impl DnsServer {
     pub fn new(resolver: Arc<Resolver>, listen_addr: SocketAddr) -> Self {
         Self {
@@ -235,6 +297,7 @@ impl DnsServer {
                         Default::default(),
                         vec![system_dns_listener(&socket, bound)],
                     );
+                    drain_pre_registration_queue(&socket);
                     info!("DNS server listening on {bound}");
                     return Ok(BoundDnsServer {
                         resolver: Arc::clone(&self.resolver),
@@ -1307,6 +1370,7 @@ impl BoundDnsServer {
             .unwrap_or_default();
         let registration =
             meow_common::register_system_dns_exclusions(Vec::new(), Default::default(), listeners);
+        drain_pre_registration_queue(&socket);
         Self {
             resolver: new_resolver_slot(resolver),
             socket: Arc::new(RegisteredUdpSocket::new(socket, registration)),
@@ -1324,6 +1388,7 @@ impl BoundDnsServer {
             .unwrap_or_default();
         let registration =
             meow_common::register_system_dns_exclusions(Vec::new(), Default::default(), listeners);
+        drain_pre_registration_queue(&socket);
         Self {
             resolver,
             socket: Arc::new(RegisteredUdpSocket::new(socket, registration)),
@@ -4749,6 +4814,83 @@ mod tests {
             0,
             "the first MAX_IN_FLIGHT queries all got permits"
         );
+        serve.abort();
+    }
+
+    /// Interleaving 2 of the UDP first-packet windows: a datagram queued in
+    /// the kernel after `bind(2)` but before the System-DNS registry learned
+    /// the listener is exactly what a system-upstream query aimed at the
+    /// pre-repoint resolver looks like. Answering it loops meow into itself,
+    /// so construction must drain it unanswered — while queries arriving
+    /// once the serve loop runs are answered normally.
+    #[tokio::test]
+    async fn pre_registration_queue_is_drained_unanswered() {
+        let mut hosts = meow_trie::DomainTrie::new();
+        hosts.insert(
+            "local.test",
+            crate::resolver::HostEntry::Addresses(vec![std::net::IpAddr::V4(Ipv4Addr::new(
+                10, 9, 9, 9,
+            ))]),
+        );
+        let resolver = Arc::new(crate::resolver::Resolver::new(
+            Vec::new(),
+            Vec::new(),
+            DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        ));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // The pre-registration window: the query is queued in the kernel
+        // before the registry can possibly know the listener. Loopback
+        // delivery is asynchronous (the interface input thread lands the
+        // datagram after `send_to` returns), so wait until it is actually
+        // queued — `peek` observes without consuming, leaving the packet in
+        // place for the drain.
+        client
+            .send_to(&query_named(0xfeed, "local.test", 1), addr)
+            .await
+            .unwrap();
+        let mut peek_buf = [0u8; 512];
+        socket.peek(&mut peek_buf).await.unwrap();
+
+        // Construction registers the exclusion and drains the queue.
+        let bound = BoundDnsServer::from_socket(socket, resolver);
+        let serve = tokio::spawn(bound.run());
+
+        // The queued query must never be answered. Negative assertions need
+        // a bounded wait; half a second is generous for an inline hosts
+        // answer on loopback.
+        let mut buf = [0u8; 512];
+        let early = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.recv_from(&mut buf),
+        )
+        .await;
+        assert!(
+            early.is_err(),
+            "pre-registration query must go unanswered, got {:?}",
+            early.map(|r| r.map(|(len, _)| buf[..len].to_vec()))
+        );
+
+        // Post-exposure traffic is served normally — the drain did not eat
+        // the socket or its readiness.
+        client
+            .send_to(&query_named(0xfeed, "local.test", 1), addr)
+            .await
+            .unwrap();
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buf),
+        )
+        .await
+        .expect("post-registration query must be answered")
+        .unwrap();
+        assert_eq!(&buf[0..2], &[0xfe, 0xed]);
+        assert_eq!(&buf[len - 4..len], &[10, 9, 9, 9]);
         serve.abort();
     }
 

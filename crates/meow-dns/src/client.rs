@@ -2904,11 +2904,10 @@ async fn udp_exchange_impl(
     };
     sock.connect(addr).await?;
     if let Some((source, snapshot)) = &system_snapshot {
-        if !source.snapshot_current(snapshot) {
-            return Err(stale_system_snapshot_error());
-        }
+        system_guarded_send(&sock, wire, source, snapshot).await?;
+    } else {
+        sock.send(wire).await?;
     }
-    sock.send(wire).await?;
     let mut buf = vec![0u8; 4096];
     loop {
         let n = sock.recv(&mut buf).await?;
@@ -2926,6 +2925,64 @@ async fn udp_exchange_impl(
             return tcp_message_exchange(&mut stream, wire, expected).await;
         }
         return Ok(response);
+    }
+}
+
+/// The socket operations [`system_guarded_send`] needs, lifted into a trait
+/// so tests can drive the writability interleaving deterministically — a
+/// real UDP socket on loopback never back-pressures, so the park/wake edge
+/// is not reproducible organically.
+trait GuardedSendOps {
+    fn try_send(&self, wire: &[u8]) -> io::Result<usize>;
+    async fn writable(&self) -> io::Result<()>;
+}
+
+impl GuardedSendOps for UdpSocket {
+    fn try_send(&self, wire: &[u8]) -> io::Result<usize> {
+        UdpSocket::try_send(self, wire)
+    }
+    async fn writable(&self) -> io::Result<()> {
+        UdpSocket::writable(self).await
+    }
+}
+
+async fn system_guarded_send(
+    sock: &UdpSocket,
+    wire: &[u8],
+    source: &Arc<SystemDns>,
+    snapshot: &crate::system_dns::SystemDnsSnapshot,
+) -> Result<(), ClientError> {
+    system_guarded_send_with(sock, wire, source, snapshot).await
+}
+
+/// Send the first datagram of a system-upstream exchange with the snapshot
+/// re-validated against the registry in the same synchronous stretch as the
+/// final `try_send`. Tokio's `send().await` retries internally after every
+/// writability wake without re-running caller logic, so a reload binding and
+/// registering this endpoint during the wait would let the datagram leave
+/// towards meow's own fresh listener. Here each wake loops back through the
+/// version check: only a send that is immediately — no yield in between —
+/// preceded by a passing check can carry a stale snapshot. The in-flight
+/// race that remains (ownership changes during the few instructions between
+/// check and syscall) is the one the spec explicitly tolerates, and the
+/// listener-side pre-registration drain covers what it can queue.
+async fn system_guarded_send_with<S: GuardedSendOps>(
+    sock: &S,
+    wire: &[u8],
+    source: &Arc<SystemDns>,
+    snapshot: &crate::system_dns::SystemDnsSnapshot,
+) -> Result<(), ClientError> {
+    loop {
+        if !source.snapshot_current(snapshot) {
+            return Err(stale_system_snapshot_error());
+        }
+        match sock.try_send(wire) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                sock.writable().await?;
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
 }
 
@@ -5554,6 +5611,121 @@ mod tests {
         assert_eq!(answers.load(Ordering::SeqCst), 0);
         drop(registration);
         server_task.abort();
+    }
+
+    /// Controlled socket stand-in for `system_guarded_send_with`: `try_send`
+    /// reports WouldBlock until the gate opens, and every attempt is counted
+    /// so the test can prove no send is attempted after a stale wake.
+    struct ControlledSend {
+        attempts: std::sync::atomic::AtomicUsize,
+        open: std::sync::atomic::AtomicBool,
+        wake: tokio::sync::Notify,
+    }
+
+    impl super::GuardedSendOps for ControlledSend {
+        fn try_send(&self, wire: &[u8]) -> std::io::Result<usize> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(wire.len())
+            } else {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+        }
+        async fn writable(&self) -> std::io::Result<()> {
+            self.wake.notified().await;
+            Ok(())
+        }
+    }
+
+    /// Interleaving 1 of the UDP first-packet windows: the exchange's send is
+    /// parked on socket writability while a reload registers the destination
+    /// as meow's own listener. The wake must loop back through the snapshot
+    /// re-validation instead of sending. A loopback UDP socket never
+    /// back-pressures organically, so the park/wake edge is driven through a
+    /// controlled `GuardedSendOps` — the logic under test is exactly the
+    /// check/try/wake loop, with the interleaving pinned by atomics.
+    #[tokio::test]
+    async fn stale_system_snapshot_is_not_sent_after_a_writability_wake() {
+        let endpoint: std::net::SocketAddr = "127.0.0.1:15353".parse().unwrap();
+        let (source, _backend, _clock) =
+            system_test_source(vec![crate::system_dns::SystemDnsServer::new(
+                "127.0.0.1".parse().unwrap(),
+            )
+            .with_port(endpoint.port())]);
+
+        // The registry version is process-global: a parallel test registering
+        // its own exclusions can invalidate our snapshot before the parked
+        // task's first poll. That interference is indistinguishable here from
+        // the interleaving itself, so retry past it — it can only strike
+        // before this test's own registration, and each round re-samples.
+        for _ in 0..50 {
+            let snapshot = source.snapshot().await.unwrap();
+            let fake = std::sync::Arc::new(ControlledSend {
+                attempts: std::sync::atomic::AtomicUsize::new(0),
+                open: std::sync::atomic::AtomicBool::new(false),
+                wake: tokio::sync::Notify::new(),
+            });
+            let task = tokio::spawn({
+                let fake = std::sync::Arc::clone(&fake);
+                let source = Arc::clone(&source);
+                async move {
+                    system_guarded_send_with(fake.as_ref(), b"x", &source, &snapshot).await
+                }
+            });
+
+            // The task must reach its writability park: one passing check,
+            // one WouldBlock attempt, then the wait. A finish before the
+            // first attempt is the stale check firing on foreign interference
+            // — the only early exit, since the fake never lets a send through
+            // — so re-sample and retry rather than timing out on thin air.
+            let parked = tokio::time::timeout(Duration::from_secs(2), async {
+                while fake.attempts.load(std::sync::atomic::Ordering::SeqCst) == 0
+                    && !task.is_finished()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok()
+                && fake.attempts.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            if !parked {
+                continue;
+            }
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished(), "send must be parked on writability");
+
+            // The reload interleaving: the destination endpoint becomes
+            // meow's own registered listener before the socket turns
+            // writable.
+            let registration = meow_common::register_system_dns_exclusions(
+                Vec::new(),
+                std::collections::BTreeSet::new(),
+                vec![meow_common::SystemDnsListener::conservative(endpoint)],
+            );
+
+            // The wake: with the snapshot now stale the loop must fail out
+            // of the version check — it may not even *attempt* the socket
+            // again.
+            fake.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            fake.wake.notify_one();
+            let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("send task must finish after the wake")
+                .unwrap();
+            assert!(
+                matches!(outcome, Err(ClientError::SystemUnavailable(_))),
+                "wake after re-registration must fail stale: {outcome:?}"
+            );
+            assert_eq!(
+                fake.attempts.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "no send may be attempted after the snapshot went stale"
+            );
+            drop(registration);
+            return;
+        }
+        panic!("registry interference never cleared long enough to park the send");
     }
 
     #[test]

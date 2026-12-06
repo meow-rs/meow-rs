@@ -82,6 +82,11 @@ async-trait = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# Winsock `recv` for the pre-registration queue drain on listener sockets
+# (the unix side uses `libc`, which is already a dependency).
+windows-sys = { version = "0.60", features = ["Win32_Networking_WinSock"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-foundation-sys = "0.8"
