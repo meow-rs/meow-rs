@@ -2215,8 +2215,9 @@ pub(crate) mod linux {
 
     #[cfg(test)]
     fn republish_after_fill_for_test(logical_path: &Path, bytes: &[u8]) {
-        REPUBLISH_AFTER_FILL_TARGET
-            .with(|target| *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec())));
+        REPUBLISH_AFTER_FILL_TARGET.with(|target| {
+            *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec()))
+        });
     }
 
     /// The hook publishes through the same write-temp-then-rename sequence
@@ -3351,15 +3352,13 @@ pub(crate) mod linux {
         // payload write() itself can leave a strict prefix of the payload;
         // that shape is indistinguishable from a genuinely short external
         // configuration and stays unclaimed by design.
-        let legacy_restoring = journal
-            .as_ref()
-            .is_some_and(|journal| {
-                journal.state == JournalState::Restoring
-                    && (has_guard_write_evidence(&current)
-                        || (!journal.payload.is_empty()
-                            && current.len() >= journal.payload.len()
-                            && current.starts_with(&journal.payload)))
-            });
+        let legacy_restoring = journal.as_ref().is_some_and(|journal| {
+            journal.state == JournalState::Restoring
+                && (has_guard_write_evidence(&current)
+                    || (!journal.payload.is_empty()
+                        && current.len() >= journal.payload.len()
+                        && current.starts_with(&journal.payload)))
+        });
         let (content, sidecar_written) = if legacy_restoring {
             // Pre-atomic meow builds could restore a bind-mounted target in
             // place. A crash in that window can leave a hybrid active file
@@ -3742,10 +3741,10 @@ pub(crate) mod linux {
     mod tests {
         use super::{
             backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
-            cancel_after_fill_for_test, cancel_after_write_begins_for_test, cancel_next_write_to_for_test,
-            fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
-            replace_file_if_current_at, restore_owned, write_backup_journal,
-            LinuxGuardInstallControl, MARKER,
+            cancel_after_fill_for_test, cancel_after_write_begins_for_test,
+            cancel_next_write_to_for_test, fail_next_rename_with_ebusy_for_test,
+            fail_next_write_to_for_test, install_guard_at, replace_file_if_current_at,
+            restore_owned, write_backup_journal, LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -4176,7 +4175,10 @@ pub(crate) mod linux {
                 let _ = fs::write(&release, b"release\n");
                 let mut recovered = false;
                 for _ in 0..500 {
-                    if fs::read(&active).map(|bytes| bytes == user).unwrap_or(false) {
+                    if fs::read(&active)
+                        .map(|bytes| bytes == user)
+                        .unwrap_or(false)
+                    {
                         recovered = true;
                         break;
                     }
@@ -5254,10 +5256,7 @@ options edns0
                 .unwrap();
 
             let control_successor = LinuxGuardInstallControl::new();
-            cancel_after_fill_and_fail_rollback_for_test(
-                &active,
-                control_successor.clone(),
-            );
+            cancel_after_fill_and_fail_rollback_for_test(&active, control_successor.clone());
             let successor_addr: std::net::IpAddr = "198.18.0.4".parse().unwrap();
             let successor_reserved: std::net::IpAddr = "198.18.0.5".parse().unwrap();
             let installation_successor =

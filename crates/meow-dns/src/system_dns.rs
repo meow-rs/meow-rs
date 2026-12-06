@@ -1999,7 +1999,9 @@ stderr:
     fn wildcard_listener_protects_non_loopback_local_destinations() {
         if std::env::var_os("MEOW_DNS_WILDCARD_CLASSIFY_CHILD").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .arg("system_dns::tests::wildcard_listener_protects_non_loopback_local_destinations")
+                .arg(
+                    "system_dns::tests::wildcard_listener_protects_non_loopback_local_destinations",
+                )
                 .arg("--exact")
                 .arg("--test-threads=1")
                 .env("MEOW_DNS_WILDCARD_CLASSIFY_CHILD", "1")
@@ -2015,10 +2017,7 @@ stderr:
             return;
         }
 
-        let listener = meow_common::SystemDnsListener::new(
-            "0.0.0.0:53".parse().unwrap(),
-            false,
-        );
+        let listener = meow_common::SystemDnsListener::new("0.0.0.0:53".parse().unwrap(), false);
         let _owner = meow_common::register_system_dns_exclusions(
             Vec::new(),
             Default::default(),
@@ -2031,9 +2030,7 @@ stderr:
             "a wildcard listener covers its local NIC addresses, not just loopback"
         );
         assert!(
-            !super::destination_conflicts_with_live_listener(
-                "192.0.2.8:53".parse().unwrap()
-            ),
+            !super::destination_conflicts_with_live_listener("192.0.2.8:53".parse().unwrap()),
             "a remote address must never classify as listener-protected"
         );
     }
