@@ -303,6 +303,35 @@ impl SystemDnsGuardInstall {
         self.registration.invalidate();
         self.registration
     }
+
+    /// Preserve only the address exclusions after an install that wrote the
+    /// override but could not roll it back. The replacement registration is
+    /// published before the in-progress guard is dropped, and it carries no
+    /// `rewriting` bit: a finished rollback failure must not make every later
+    /// loopback-stub sample look like an active rewrite.
+    pub fn preserve_residual_exclusions(self) {
+        let _publication = lock_system_dns_publication();
+        let residual_ips = {
+            let state = state().read();
+            state
+                .entries
+                .get(&self.registration.registration.id)
+                .and_then(|entry| entry.guard.as_ref())
+                .map(|guard| {
+                    guard
+                        .reserved_ips
+                        .union(&guard.injected_ips)
+                        .copied()
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default()
+        };
+        if residual_ips.is_empty() {
+            return;
+        }
+        let residual = register_system_dns_exclusions(Vec::new(), residual_ips, Vec::new());
+        std::mem::forget(residual);
+    }
 }
 
 /// Pre-register a guard installation under the System publication mutex.

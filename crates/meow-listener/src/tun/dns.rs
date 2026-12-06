@@ -1995,7 +1995,7 @@ mod linux {
         static FAIL_WRITE_TARGET: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
         static CANCEL_WRITE_TARGET: std::cell::RefCell<
-            Option<(PathBuf, LinuxGuardInstallControl)>,
+            Option<(PathBuf, LinuxGuardInstallControl, bool)>,
         > = const { std::cell::RefCell::new(None) };
     }
 
@@ -2085,7 +2085,16 @@ mod linux {
     #[cfg(test)]
     fn cancel_next_write_to_for_test(path: &Path, control: LinuxGuardInstallControl) {
         CANCEL_WRITE_TARGET
-            .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control)));
+            .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control, false)));
+    }
+
+    #[cfg(test)]
+    fn cancel_next_write_and_fail_rollback_for_test(
+        path: &Path,
+        control: LinuxGuardInstallControl,
+    ) {
+        CANCEL_WRITE_TARGET
+            .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control, true)));
     }
 
     fn write_logical(file: &mut fs::File, bytes: &[u8], logical_path: &Path) -> io::Result<()> {
@@ -2108,17 +2117,29 @@ mod linux {
             ));
         }
         #[cfg(test)]
+        let mut fail_rollback_after_write = false;
+        #[cfg(test)]
         CANCEL_WRITE_TARGET.with(|target| {
             let matches = target
                 .borrow()
                 .as_ref()
-                .is_some_and(|(cancel_path, _)| cancel_path == logical_path);
+                .is_some_and(|(cancel_path, _, _)| cancel_path == logical_path);
             if matches {
-                if let Some((_, control)) = target.borrow_mut().take() {
+                if let Some((_, control, fail_rollback)) = target.borrow_mut().take() {
                     control.cancel();
+                    fail_rollback_after_write = fail_rollback;
                 }
             }
         });
+        #[cfg(test)]
+        if fail_rollback_after_write {
+            let result = file.write_all(bytes);
+            if result.is_ok() {
+                FAIL_WRITE_TARGET
+                    .with(|target| *target.borrow_mut() = Some(logical_path.to_path_buf()));
+            }
+            return result;
+        }
         file.write_all(bytes)
     }
 
@@ -2170,7 +2191,7 @@ mod linux {
             TEMP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
 
-        let result: io::Result<()> = (|| {
+        let result: io::Result<FileIdentity> = (|| {
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -2180,19 +2201,21 @@ mod linux {
                 let _ = fs::set_permissions(&temp, metadata.permissions());
             }
             file.sync_all()?;
+            let metadata = file.metadata()?;
+            let identity = FileIdentity {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            };
             fs::rename(&temp, target)?;
             if let Ok(directory) = fs::File::open(parent) {
                 let _ = directory.sync_all();
             }
-            Ok(())
+            Ok(identity)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
-        result?;
-        Ok(WrittenFile {
-            identity: FileIdentity::of(target)?,
-        })
+        Ok(WrittenFile { identity: result? })
     }
 
     fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<WrittenFile> {
@@ -2354,10 +2377,10 @@ mod linux {
             let registration = installation.complete();
             Ok(Some((backup, registration, control.generation())))
         } else if let Err(error) = rollback_cancelled_install(&backup) {
-            // The override is still active and its rollback failed. Keep the
-            // residual exclusions alive rather than letting discovery treat
-            // meow's injected address as an ordinary upstream.
-            std::mem::forget(installation);
+            // The override may still be active. Keep only its residual
+            // address exclusions; the cancelled install itself is complete
+            // and must not remain in the rewrite window forever.
+            installation.preserve_residual_exclusions();
             Err(error)
         } else {
             Ok(None)
@@ -2404,9 +2427,9 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::{
-            backup_and_set_at, cancel_next_write_to_for_test, fail_next_write_to_for_test,
-            install_guard_at, restore_owned, LinuxGuardInstallControl, ACTIVE_GUARD_GENERATION,
-            MARKER,
+            backup_and_set_at, cancel_next_write_and_fail_rollback_for_test,
+            cancel_next_write_to_for_test, fail_next_write_to_for_test, install_guard_at,
+            restore_owned, LinuxGuardInstallControl, ACTIVE_GUARD_GENERATION, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -2641,6 +2664,70 @@ mod linux {
                 "a pending older generation must yield to the active replacement inside the file lock"
             );
             assert_eq!(active_after_old, new_contents);
+        }
+
+        /// A rollback failure can leave meow's injected bytes on disk, so the
+        /// residual self-reference exclusions must remain. The in-progress
+        /// rewrite bit is a separate state: the cancelled install is finished
+        /// even when that residual cannot be removed.
+        #[test]
+        fn rollback_failure_retains_addresses_without_rewrite_state() {
+            if std::env::var_os("MEOW_DNS_GUARD_ROLLBACK_CHILD").is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("tun::dns::linux::tests::rollback_failure_retains_addresses_without_rewrite_state")
+                    .arg("--exact")
+                    .arg("--test-threads=1")
+                    .env("MEOW_DNS_GUARD_ROLLBACK_CHILD", "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "isolated rollback regression failed with {:?}\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+
+            let _serial = GENERATION_TEST_LOCK.lock();
+            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            let (root, active, sidecar) = fixture("rollback-failure");
+            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+            let control = LinuxGuardInstallControl::new();
+            cancel_next_write_and_fail_rollback_for_test(&active, control.clone());
+            let dns_addr: std::net::IpAddr = "198.18.0.2".parse().unwrap();
+            let reserved: std::net::IpAddr = "198.18.0.1".parse().unwrap();
+            let installation =
+                meow_common::begin_system_dns_guard_install(BTreeSet::from([reserved]));
+            installation
+                .registration()
+                .set_injected(BTreeSet::from([dns_addr]));
+
+            assert!(
+                install_guard_at(
+                    dns_addr,
+                    &control,
+                    installation,
+                    active.clone(),
+                    sidecar.clone(),
+                )
+                .is_err(),
+                "the injected rollback failure must reach the installer"
+            );
+            let snapshot = meow_common::system_dns_state_snapshot();
+            ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
+            let _ = fs::remove_dir_all(root);
+
+            assert!(
+                !snapshot.guard_rewriting,
+                "a finished cancelled install must not stay in the rewrite window forever"
+            );
+            assert!(
+                snapshot.excluded_ips.contains(&dns_addr)
+                    && snapshot.excluded_ips.contains(&reserved),
+                "the unrecoverable override must keep its residual self-reference exclusions"
+            );
         }
     }
 }
