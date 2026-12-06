@@ -40,7 +40,7 @@ impl SystemDnsServer {
         }
     }
 
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_port(mut self, port: u16) -> Self {
         self.port = port;
         self
@@ -162,12 +162,12 @@ impl SystemDnsContext {
     }
 }
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, feature = "test-support"))]
 struct StaticSystemBackend {
     servers: Arc<parking_lot::Mutex<Vec<SystemDnsServer>>>,
 }
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, feature = "test-support"))]
 impl SystemDnsBackend for StaticSystemBackend {
     fn discover(&self, _state: &SystemDnsStateSnapshot) -> Result<SystemDnsRead, SystemDnsError> {
         Ok(SystemDnsRead {
@@ -179,13 +179,13 @@ impl SystemDnsBackend for StaticSystemBackend {
 
 /// Debug/test control for cross-crate TUN integration tests. It is not part
 /// of the stable configuration API and is compiled only in debug/test builds.
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub struct SystemDnsTestControl {
     servers: Arc<parking_lot::Mutex<Vec<SystemDnsServer>>>,
 }
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, feature = "test-support"))]
 impl SystemDnsTestControl {
     pub fn set_servers(&self, servers: Vec<(IpAddr, u16)>) {
         *self.servers.lock() = servers
@@ -198,7 +198,7 @@ impl SystemDnsTestControl {
 /// Build an isolated System source whose discovery result is controlled by
 /// the returned handle. Debug/test-only cross-crate wiring; production uses
 /// platform discovery.
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, feature = "test-support"))]
 pub fn system_dns_context_for_test(
     servers: Vec<(IpAddr, u16)>,
 ) -> (SystemDnsContext, SystemDnsTestControl) {
@@ -221,7 +221,7 @@ pub fn system_dns_context_for_test(
 }
 
 /// Construct the dynamic System client for a test-controlled context.
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, feature = "test-support"))]
 pub fn system_dns_test_client(context: &SystemDnsContext) -> crate::DnsClient {
     crate::DnsClient::system(context.source())
 }

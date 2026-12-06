@@ -156,7 +156,11 @@ anyhow = { workspace = true }
 meow-config = { workspace = true }
 meow-rules = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-meow-dns = { workspace = true }
+# `test-support` is the shared gate for the System-DNS fixtures the TUN
+# tests consume: the listener's `cfg(test)` code builds against meow-dns
+# as a plain dependency, so neither `test` nor `debug_assertions` (off in
+# the workspace release profile) can carry the supply side.
+meow-dns = { workspace = true, features = ["test-support"] }
 meow-trie = { workspace = true }
 ipnet = { workspace = true }
 # Test-only replay-filter build: feature unification makes listener

@@ -34,6 +34,14 @@ quic-dns = ["encrypted", "dep:quiche", "dep:boring", "dep:webpki-root-certs"]
 # `dns-server` historically gated hickory-server; the in-tree server now uses
 # only `hickory-proto`, so the feature is a no-op kept for API stability.
 dns-server = []
+# Export the System-DNS test fixtures (`system_dns_context_for_test`,
+# `system_dns_test_client`, `SystemDnsTestControl`) to other crates. Inside
+# meow-dns they are always compiled under `cfg(test)`; this feature exists
+# because downstream crates consume them under *their* `cfg(test)` while
+# meow-dns itself builds as a plain dependency — where `test` is never set
+# and a `debug_assertions` gate silently vanishes under the workspace
+# release profile. Supply and demand must share this one gate.
+test-support = []
 
 [dependencies]
 meow-common = { workspace = true }
