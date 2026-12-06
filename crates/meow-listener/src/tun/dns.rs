@@ -2092,10 +2092,14 @@ mod linux {
         let _ = logical_path;
         #[cfg(test)]
         if FAIL_WRITE_TARGET.with(|target| {
-            target
-                .borrow_mut()
-                .take()
-                .is_some_and(|injected| injected == logical_path)
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|injected| injected == logical_path);
+            if matches {
+                let _ = target.borrow_mut().take();
+            }
+            matches
         }) {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
