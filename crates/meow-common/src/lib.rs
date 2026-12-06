@@ -114,7 +114,8 @@ pub use socket_protect::{
 };
 pub use system_dns_state::{
     begin_system_dns_guard_install, lock_system_dns_publication, register_system_dns_exclusions,
-    register_system_dns_guard, system_dns_state_snapshot, system_dns_state_version,
+    register_system_dns_guard, retire_residual_system_dns_guard_exclusions,
+    system_dns_state_snapshot, system_dns_state_version,
     try_lock_system_dns_publication, SystemDnsGuardInstall, SystemDnsGuardRegistration,
     SystemDnsListener, SystemDnsRegistration, SystemDnsStateSnapshot,
 };

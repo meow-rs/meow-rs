@@ -53,6 +53,10 @@ struct Entry {
     excluded_ips: BTreeSet<IpAddr>,
     listeners: Vec<SystemDnsListener>,
     guard: Option<GuardEntry>,
+    /// Addresses retained only because a resolver-file rollback failed.
+    /// They have no RAII owner: their lifetime ends when any guard proves
+    /// the file has been restored to an unmarked baseline.
+    residual_guard_exclusions: bool,
 }
 
 #[derive(Debug, Default)]
@@ -76,6 +80,10 @@ pub struct SystemDnsStateSnapshot {
     pub version: u64,
     pub fake_ip_nets: Vec<IpNet>,
     pub excluded_ips: BTreeSet<IpAddr>,
+    /// Local interface addresses captured in the same publication snapshot.
+    /// UDP tombstone classification consumes this immutable view instead of
+    /// enumerating interfaces synchronously on an async first datagram.
+    pub local_interface_ips: BTreeSet<IpAddr>,
     pub listeners: Vec<SystemDnsListener>,
     pub guard_reserved_ips: BTreeSet<IpAddr>,
     pub guard_injected_ips: BTreeSet<IpAddr>,
@@ -120,6 +128,27 @@ pub fn try_lock_system_dns_publication() -> Option<MutexGuard<'static, ()>> {
     PUBLICATION.get_or_init(|| Mutex::new(())).try_lock()
 }
 
+fn local_interface_ips() -> BTreeSet<IpAddr> {
+    let mut out = BTreeSet::from([
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    ]);
+    if let Ok(interfaces) = getifaddrs::getifaddrs() {
+        for interface in interfaces {
+            use getifaddrs::Address;
+            let ip = match interface.address {
+                Address::V4(addr) => Some(IpAddr::V4(addr.address)),
+                Address::V6(addr) => Some(IpAddr::V6(addr.address)),
+                _ => None,
+            };
+            if let Some(ip) = ip {
+                out.insert(ip.to_canonical());
+            }
+        }
+    }
+    out
+}
+
 fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
     let mut fake_ip_nets = Vec::new();
     let mut excluded_ips = BTreeSet::new();
@@ -156,6 +185,7 @@ fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
         version: state.version,
         fake_ip_nets,
         excluded_ips,
+        local_interface_ips: local_interface_ips(),
         listeners,
         guard_reserved_ips,
         guard_injected_ips,
@@ -211,6 +241,7 @@ pub fn register_system_dns_exclusions(
         excluded_ips,
         listeners,
         guard: None,
+        residual_guard_exclusions: false,
     })
 }
 
@@ -329,8 +360,31 @@ impl SystemDnsGuardInstall {
         if residual_ips.is_empty() {
             return;
         }
-        let residual = register_system_dns_exclusions(Vec::new(), residual_ips, Vec::new());
+        let residual = insert_entry(Entry {
+            excluded_ips: residual_ips,
+            residual_guard_exclusions: true,
+            ..Entry::default()
+        });
         std::mem::forget(residual);
+    }
+}
+
+/// Retire rollback-failure residuals after a guard has verifiably restored
+/// the resolver file to its unmarked baseline. The exclusion addresses are
+/// dangerous only while meow's injected file may still be visible; once that
+/// file is gone they must not keep filtering a legitimate system resolver
+/// that later reuses the same address.
+pub fn retire_residual_system_dns_guard_exclusions() {
+    // The file restore has already happened under the platform guard's file
+    // lock; this is only a registry mutation, so it must not lengthen the
+    // synchronous first-packet publication critical section.
+    let mut state = state().write();
+    let before = state.entries.len();
+    state
+        .entries
+        .retain(|_, entry| !entry.residual_guard_exclusions);
+    if state.entries.len() != before {
+        state.version = state.version.wrapping_add(1);
     }
 }
 
@@ -430,5 +484,16 @@ mod tests {
         let before = system_dns_state_version();
         guard.invalidate();
         assert_ne!(system_dns_state_version(), before);
+    }
+
+    #[test]
+    fn successful_restore_retires_residual_guard_exclusions() {
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
+        let install = begin_system_dns_guard_install(BTreeSet::from([ip]));
+        install.registration().set_injected(BTreeSet::from([ip]));
+        install.preserve_residual_exclusions();
+        assert!(system_dns_state_snapshot().excluded_ips.contains(&ip));
+        retire_residual_system_dns_guard_exclusions();
+        assert!(!system_dns_state_snapshot().excluded_ips.contains(&ip));
     }
 }
