@@ -1,6 +1,6 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
-use meow_common::{AdapterType, MeowError, Metadata, ProxyAdapter, ProxyPacketConn};
+use meow_common::{AdapterType, Metadata, ProxyAdapter, ProxyPacketConn};
 use meow_tunnel::TunnelInner;
 
 /// Dial the committed route as a name when possible. If the outbound needs
@@ -11,19 +11,7 @@ pub(crate) async fn dial(
     metadata: &mut Metadata,
     claimed: Option<SocketAddr>,
 ) -> meow_common::Result<(Box<dyn ProxyPacketConn>, SocketAddr)> {
-    let conn = match inner.dial_udp(proxy, metadata).await {
-        Err(MeowError::NotSupported(_)) if metadata.domain_udp_target().is_some() => {
-            metadata.dst_ip = inner.resolver().resolve_ip_real(&metadata.host).await;
-            if metadata.dst_ip.is_none() {
-                return Err(MeowError::Dns(format!(
-                    "failed to resolve {}",
-                    metadata.host
-                )));
-            }
-            inner.dial_udp(proxy, metadata).await?
-        }
-        result => result?,
-    };
+    let conn = inner.dial_udp_with_literal_retry(proxy, metadata).await?;
 
     // The DNS outbound echoes the claimed destination as the reply source.
     // A name-bound conn ignores the wildcard write address.
@@ -41,7 +29,7 @@ pub(crate) async fn dial(
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use meow_common::{ProxyConn, ProxyHealth};
+    use meow_common::{MeowError, ProxyConn, ProxyHealth};
     use meow_config::proxy_parser::WrappedProxy;
     use meow_proxy::dialer::UdpTarget;
     use meow_rules::domain::DomainRule;

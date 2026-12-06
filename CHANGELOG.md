@@ -68,7 +68,9 @@ the canonical, in-repo source a release is cut from.
   upstreams before falling back to system DNS during a DNS-via-proxy dial.
 - SOCKS5 and TUN UDP now route by hostname without a local DNS lookup when
   a rule matches by name and the outbound can carry it. Reached IP rules
-  still resolve, and DIRECT resolves at dial time. Name-bound SOCKS5
+  still resolve, and DIRECT resolves at dial time. Outbounds that require a
+  literal retry on the same group member, including through `dialer-proxy`.
+  Name-bound SOCKS5
   associations restore the admitted FakeIP in replies.
 
 - Accept quoted decimal outbound proxy ports in static nodes and providers, with separate diagnostics for missing, invalid, and out-of-range values.

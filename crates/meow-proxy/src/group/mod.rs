@@ -349,6 +349,25 @@ struct UdpFrontLeaseState {
     frames: Vec<UdpDialFrame>,
 }
 
+/// Keeps the group members picked by one UDP association across dial attempts.
+/// Scope each attempt separately so work between attempts (such as resolving
+/// the destination through a proxied nameserver) can make its own picks.
+#[derive(Default)]
+pub struct UdpSelectionLease(RefCell<UdpFrontLeaseState>);
+
+impl UdpSelectionLease {
+    /// Run a dial with the picks from any earlier attempt on this lease.
+    pub async fn dial<T>(&mut self, future: impl Future<Output = T>) -> T {
+        let scoped = UDP_FRONT_LEASE.scope(std::mem::take(&mut self.0), future);
+        tokio::pin!(scoped);
+        let result = scoped.as_mut().await;
+        self.0 = scoped
+            .take_value()
+            .expect("UDP dial scope retains its lease");
+        result
+    }
+}
+
 struct UdpDialFrame {
     root: Arc<dyn Proxy>,
     /// Index in `events` at which this frame's root was appended.

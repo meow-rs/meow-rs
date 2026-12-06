@@ -1518,6 +1518,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_wrapped_udp_refusal_retries_with_a_literal() {
+        use meow_config::proxy_parser::WrappedProxy;
+        use meow_proxy::dialer::{DialerTarget, ProxyRegistry};
+        use meow_proxy::group::dialer_proxy::DialerProxyAdapter;
+
+        let (tunnel, dns, mut writes) = route_fixture(false, false).await;
+        let registry = ProxyRegistry::default();
+        let chain = DialerProxyAdapter::new(
+            tunnel.proxy("DIRECT").unwrap(),
+            DialerTarget::new("first", &registry),
+        );
+        let proxies = HashMap::from([
+            (
+                "DIRECT".into(),
+                Arc::new(WrappedProxy::new(Box::new(chain))) as _,
+            ),
+            ("first".into(), tunnel.proxy("first").unwrap()),
+        ]);
+        registry.publish(Arc::new(proxies.clone()));
+        tunnel.update_proxies(proxies, registry);
+        tunnel.update_rules(vec![Box::new(DomainRule::new(HOST, "DIRECT"))]);
+
+        let meta = Metadata {
+            network: Network::Udp,
+            host: HOST.into(),
+            dst_port: PORT,
+            ..Metadata::default()
+        };
+        let proxy = tunnel.proxy("DIRECT").unwrap();
+        let err = match tunnel.inner().dial_udp(proxy.as_ref(), &meta).await {
+            Ok(_) => panic!("name-only dial should be refused"),
+            Err(meow_common::MeowError::Io(err)) => err,
+            Err(err) => panic!("expected a wrapped refusal, got {err}"),
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        eprintln!("direct + dialer-proxy name refusal: {:?}", err.kind());
+
+        let mut assoc = Association::new(tunnel).await;
+        assoc.send(&UdpTarget::named(HOST, PORT), b"chained");
+        let ip = [203, 0, 113, 12];
+        tokio::time::timeout(TIMEOUT, dns_answer(&dns, ip))
+            .await
+            .expect("the SOCKS5 session did not query DNS after the wrapped refusal");
+        let dst = SocketAddr::from((ip, PORT));
+        let write = tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap();
+        eprintln!("chained UDP write after one A query: {write:?}");
+        assert_eq!(write, Some(("first", UdpTarget::Addr(dst))));
+        assoc.reply(dst, b"chained").await;
+        assert_no_dns_query(&dns);
+    }
+
+    #[tokio::test]
+    async fn review_literal_retry_keeps_round_robin_member() {
+        use meow_proxy::group::load_balance::{LbStrategy, LoadBalanceGroup};
+
+        let (tunnel, dns, mut writes) = route_fixture(false, false).await;
+        let members = ["first", "second"]
+            .map(|name| tunnel.proxy(name).unwrap())
+            .to_vec();
+        let group = LoadBalanceGroup::new("balance", members, LbStrategy::RoundRobin);
+        tunnel.update_proxies(
+            HashMap::from([("balance".into(), Arc::new(group) as _)]),
+            Default::default(),
+        );
+        tunnel.update_rules(vec![Box::new(DomainRule::new(HOST, "balance"))]);
+
+        let mut assoc = Association::new(tunnel).await;
+        let ip = [203, 0, 113, 12];
+        let mut picked = Vec::new();
+        for port in PORT..PORT + 2 {
+            assoc.send(&UdpTarget::named(HOST, port), b"balance");
+            if port == PORT {
+                dns_answer(&dns, ip).await;
+            }
+            let (member, target) = tokio::time::timeout(TIMEOUT, writes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let dst = SocketAddr::from((ip, port));
+            assert_eq!(target, UdpTarget::Addr(dst));
+            assoc.reply(dst, b"balance").await;
+            picked.push(member);
+        }
+        assert_no_dns_query(&dns);
+        eprintln!("round-robin writes across two sessions: {picked:?}");
+        assert_eq!(picked, ["first", "second"]);
+    }
+
+    #[tokio::test]
     async fn fake_ip_aliases_keep_separate_sessions_and_reply_sources() {
         let (tunnel, dns, mut writes) = route_fixture(true, true).await;
         let resolver = tunnel.resolver();
