@@ -180,6 +180,13 @@ impl DnsGuard {
         Self::setup_inner(addrs, control)
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "the cross-platform setup keeps one signature; only the Linux backend can fail"
+        )
+    )]
     fn setup_inner(
         addrs: GuardAddrs,
         #[cfg(target_os = "linux")] control: &LinuxGuardInstallControl,
