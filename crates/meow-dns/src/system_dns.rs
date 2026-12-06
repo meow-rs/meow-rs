@@ -924,8 +924,22 @@ mod tests {
         backend.release.store(true, Ordering::SeqCst);
         let _ = first.await.unwrap();
 
+        // Tests outside this module share the process-wide owner registry.
+        // Model one registering and dropping an unrelated exclusion between
+        // the first failure and the retry: it is a legitimate state-version
+        // change and may cost one extra backend sample.
+        let interference = meow_common::register_system_dns_exclusions(
+            Vec::new(),
+            BTreeSet::from([ip("203.0.113.98")]),
+            Vec::new(),
+        );
+        drop(interference);
+
         assert!(system.endpoints().await.is_ok());
-        assert_eq!(backend.inner.reads.load(Ordering::SeqCst), 2);
+        assert!(
+            backend.inner.reads.load(Ordering::SeqCst) >= 2,
+            "the owner change must invalidate the cached failure"
+        );
         drop(registration);
     }
 
