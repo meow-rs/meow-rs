@@ -58,6 +58,16 @@ fn push_parent(rooted: bool, parts: &mut Vec<OsString>) {
 /// resolved, matching kernel path traversal for paths such as
 /// `link/../resolved/resolv.conf` where `link` is itself a symlink.
 ///
+/// Kernel traversal dies at the first missing intermediate component: for
+/// `/run/missing/../resolved/resolv.conf` it never evaluates the `..`, so
+/// the reachable `/run/resolved/resolv.conf` is *not* the kernel's target.
+/// Once a component proves absent (or a non-directory) with tokens still
+/// queued, resolution therefore stops collapsing and the remainder is
+/// appended literally — the result stays as unreachable as the input, and
+/// operations on it fail loudly instead of rewriting a file the system
+/// resolver path can never reach. Only the final component may be absent:
+/// that is the dangling-target case this helper exists for.
+///
 /// Unresolvable or looping links are left in their lexical form after the
 /// same 40-expansion bound used by the kernel's symlink traversal. The
 /// result is lexical, not a proof that any component exists.
@@ -87,9 +97,31 @@ fn resolve_dangling_symlinks(path: &Path) -> PathBuf {
                     let mut expanded = path_tokens(&destination);
                     expanded.extend(queue);
                     queue = expanded;
-                } else {
-                    parts.push(name);
+                    continue;
                 }
+                if !queue.is_empty() {
+                    let traversable = fs::symlink_metadata(&candidate)
+                        .map(|metadata| metadata.file_type().is_dir())
+                        .unwrap_or(false);
+                    if !traversable {
+                        // Dead point: the kernel cannot enter this component,
+                        // so nothing after it — including `..` — is ever
+                        // evaluated. Append the rest literally; even a root
+                        // token from a queued absolute symlink expansion must
+                        // not reset the prefix, or the output could become a
+                        // reachable path the input never resolves to.
+                        parts.push(name);
+                        for remaining in queue {
+                            match remaining {
+                                PathToken::Normal(part) => parts.push(part),
+                                PathToken::ParentDir => parts.push(OsString::from("..")),
+                                PathToken::CurDir | PathToken::Root => {}
+                            }
+                        }
+                        return join_parts(rooted, &parts);
+                    }
+                }
+                parts.push(name);
             }
         }
     }
@@ -132,6 +164,39 @@ mod tests {
             std::fs::canonicalize(&resolved_dir)
                 .unwrap()
                 .join("resolv.conf")
+        );
+    }
+
+    #[test]
+    fn missing_intermediate_directory_stays_kernel_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let resolved_dir = run.join("resolved");
+        std::fs::create_dir_all(&resolved_dir).unwrap();
+        std::fs::write(resolved_dir.join("resolv.conf"), b"nameserver 192.0.2.1\n").unwrap();
+        // `missing` does not exist: the kernel answers ENOENT at that
+        // component and never evaluates the `..` after it. Collapsing the
+        // parent component lexically would produce the reachable but
+        // kernel-unreachable `run/resolved/resolv.conf`.
+        let logical = run
+            .join("missing")
+            .join("..")
+            .join("resolved")
+            .join("resolv.conf");
+        let dangling = dir.path().join("resolv.conf");
+        std::os::unix::fs::symlink(&logical, &dangling).unwrap();
+
+        let resolved = canonicalize_or_resolve_dangling(&dangling);
+        let falsely_reachable = std::fs::canonicalize(&resolved_dir)
+            .unwrap()
+            .join("resolv.conf");
+        assert_ne!(
+            resolved, falsely_reachable,
+            "a kernel-unreachable resolver path must not be rewritten as its lexical collapse"
+        );
+        assert!(
+            resolved.to_string_lossy().contains("missing"),
+            "the unresolved output must retain the dead component so operations fail like the kernel: {resolved:?}"
         );
     }
 }
