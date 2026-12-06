@@ -46,12 +46,20 @@ pub(crate) async fn dial(
     // original name and let the remote resolver discard the local override.
     // The trigger must be this flow's hosts pre-scan: an ordinary resolver or
     // sniffed answer plus a stale same-name hosts table must not strip the
-    // name. Classification probes the post-clearing shape because clearing a
-    // name also removes the terminal adapter's need to resolve.
+    // name. Classification probes BOTH keying shapes: destination-keyed
+    // groups (consistent-hashing) select on `host` while one is present and
+    // on `dst_ip` otherwise, so the two shapes can land on opposite members.
+    // Retention is sound only when both classify local — the retained-host
+    // dial then keys to the pre-probed local member, which uses `dst_ip`
+    // as-is. Any other combination clears the host: the ip-keyed dial then
+    // matches the post-clearing probe by construction, and no host-first
+    // encoder ever sees a name that would override the hosts answer.
     if hosts_override && metadata.dst_ip.is_some() {
         let mut probe = metadata.clone();
         probe.host = Default::default();
-        if !meow_tunnel::rules_dialer::terminal_is_local(proxy, &probe) {
+        let post_local = meow_tunnel::rules_dialer::terminal_is_local(proxy, &probe);
+        let pre_local = meow_tunnel::rules_dialer::terminal_is_local(proxy, metadata);
+        if !(pre_local && post_local) {
             metadata.host = Default::default();
         }
     }
@@ -104,8 +112,28 @@ pub(crate) mod test_support {
     struct EchoProxy {
         name: &'static str,
         mode: EchoMode,
+        adapter_type: AdapterType,
         health: ProxyHealth,
         writes: mpsc::Sender<(&'static str, UdpTarget)>,
+    }
+
+    /// A host-first echo member whose type tag is selectable, so consistent-
+    /// hashing terminal probes can classify it local or remote. The type tag
+    /// steers only the probe: the wire encoding stays host-first either way,
+    /// the shape a VMess/VLESS member would present when the hashing lands
+    /// on it.
+    pub(crate) fn echo_member(
+        name: &'static str,
+        adapter_type: AdapterType,
+        writes: mpsc::Sender<(&'static str, UdpTarget)>,
+    ) -> Arc<WrappedProxy> {
+        Arc::new(WrappedProxy::new(Box::new(EchoProxy {
+            name,
+            mode: EchoMode::Named,
+            adapter_type,
+            health: ProxyHealth::new(),
+            writes,
+        })))
     }
 
     #[async_trait::async_trait]
@@ -115,7 +143,7 @@ pub(crate) mod test_support {
         }
 
         fn adapter_type(&self) -> AdapterType {
-            AdapterType::Socks5
+            self.adapter_type
         }
 
         fn addr(&self) -> &str {
@@ -259,6 +287,7 @@ pub(crate) mod test_support {
             let adapter = EchoProxy {
                 name,
                 mode,
+                adapter_type: AdapterType::Socks5,
                 health: ProxyHealth::new(),
                 writes: tx.clone(),
             };
@@ -336,8 +365,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{route_fixture, HOST, PORT};
-    use meow_common::{Metadata, Network, Proxy};
+    use super::test_support::{echo_member, route_fixture, HOST, PORT};
+    use meow_common::{AdapterType, Metadata, Network, Proxy, ProxyAdapter};
     use meow_config::proxy_parser::WrappedProxy;
     use meow_proxy::direct::DirectAdapter;
     use meow_proxy::group::load_balance::{LbStrategy, LoadBalanceGroup};
@@ -414,6 +443,95 @@ mod tests {
             metadata.host.as_str(),
             HOST,
             "a group ending in a local-resolution terminal must retain the name"
+        );
+    }
+
+    /// Peek the member a consistent-hashing group selects for one metadata
+    /// shape — the key `get_key` derives is the whole question here.
+    fn ch_pick(group: &LoadBalanceGroup, host: &str, ip: Option<std::net::IpAddr>) -> String {
+        let meta = Metadata {
+            network: Network::Udp,
+            host: host.into(),
+            dst_ip: ip,
+            dst_port: PORT,
+            ..Default::default()
+        };
+        group
+            .unwrap_proxy(&meta, false)
+            .map(|pick| pick.name().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Consistent-hashing keys on `host` while one is present and on
+    /// `dst_ip` otherwise, so the pre-clearing and post-clearing shapes of
+    /// one flow can select OPPOSITE members. Arrange `[remote, direct]`
+    /// with host→remote and override-IP→direct: a probe of the cleared
+    /// shape alone answers local (the direct member), and retaining the
+    /// host on that verdict keys the real dial to the REMOTE member — a
+    /// host-first wire encoder then sends the original name and the hosts
+    /// override never reaches the wire. Retention is only sound when BOTH
+    /// shapes classify local; here the pre-clearing shape is remote, so
+    /// the name must be cleared and the dial must select the direct member
+    /// with the override address as its target.
+    #[tokio::test]
+    async fn udp_host_clearing_is_consistent_across_keyed_member_shapes() {
+        use meow_proxy::dialer::UdpTarget;
+        use tokio::sync::mpsc;
+
+        let (tx, mut writes) = mpsc::channel(8);
+        let remote = echo_member("remote", AdapterType::Socks5, tx.clone());
+        let direct = echo_member("direct", AdapterType::Direct, tx.clone());
+        let group = LoadBalanceGroup::new(
+            "lb",
+            vec![remote as _, direct as _],
+            LbStrategy::ConsistentHashing,
+        );
+
+        // The arrangement is deterministic under the fixed FNV/jump-hash
+        // mapping but key-dependent; scan a few candidates for a host keyed
+        // to the remote member and an override IP keyed to the direct one.
+        let host = (0..64u8)
+            .map(|i| format!("lazy{i}.example{i}.net"))
+            .find(|host| ch_pick(&group, host, None) == "remote")
+            .expect("some host key must hash to the remote member");
+        let ip = (0..=255u8)
+            .map(|i| std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, i)))
+            .find(|ip| ch_pick(&group, "", Some(*ip)) == "direct")
+            .expect("some ip key must hash to the direct member");
+        assert_eq!(
+            ch_pick(&group, &host, Some(ip)),
+            "remote",
+            "the retained-host shape must key to the remote member"
+        );
+
+        let (tunnel, _dns, _fixture_writes) = route_fixture(false, true).await;
+        let adapter: Arc<dyn ProxyAdapter> = Arc::new(group);
+        let mut metadata = Metadata {
+            network: Network::Udp,
+            host: host.as_str().into(),
+            dst_port: PORT,
+            dst_ip: Some(ip),
+            ..Default::default()
+        };
+        let (conn, dst_addr) = super::dial(tunnel.inner(), &adapter, &mut metadata, None, true)
+            .await
+            .unwrap();
+        assert!(
+            metadata.host.is_empty(),
+            "a remote pre-clearing shape must force clearing even when the \
+             post-clearing shape is local, got '{}'",
+            metadata.host
+        );
+        conn.write_packet(b"x", &dst_addr).await.unwrap();
+        let (member, target) = tokio::time::timeout(super::test_support::TIMEOUT, writes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(member, "direct", "the ip-keyed dial must select the direct member");
+        assert_eq!(
+            target,
+            UdpTarget::Addr(std::net::SocketAddr::new(ip, PORT)),
+            "the hosts override address is the wire target, not the original name"
         );
     }
 }
