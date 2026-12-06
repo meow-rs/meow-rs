@@ -4755,8 +4755,7 @@ pub(crate) mod linux {
             .unwrap();
 
             let backup =
-                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar)
-                    .unwrap();
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).unwrap();
             assert_eq!(backup.content, user);
             let _ = fs::remove_dir_all(root);
         }
@@ -4872,13 +4871,9 @@ pub(crate) mod linux {
             )
             .unwrap();
 
-            let backup = backup_and_set_at(
-                "198.18.0.2".parse().unwrap(),
-                2,
-                active.clone(),
-                sidecar.clone(),
-            )
-            .unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar)
+                    .unwrap();
             assert_eq!(
                 backup.content, external,
                 "a complete external configuration keeps its appended directives"
@@ -4913,8 +4908,7 @@ pub(crate) mod linux {
             .unwrap();
 
             let backup =
-                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar)
-                    .unwrap();
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).unwrap();
             assert_eq!(backup.content, external);
             let _ = fs::remove_dir_all(root);
         }
