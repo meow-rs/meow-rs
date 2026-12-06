@@ -3921,6 +3921,58 @@ mod tests {
         assert_eq!(resp.queries.len(), 1);
     }
 
+    async fn spawn_error_response_server(code: ResponseCode) -> SocketAddr {
+        use hickory_proto::rr::rdata::TXT;
+
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            let mut response = response_for(&request, request.metadata.id);
+            response.metadata.response_code = code;
+            response.add_additional(Record::from_rdata(
+                "marker.example".parse().unwrap(),
+                60,
+                RData::TXT(TXT::new(vec!["upstream-marker".to_string()])),
+            ));
+            server
+                .send_to(&response.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn system_race_returns_error_reply_when_no_better_reply_arrives() {
+        let servers = [
+            spawn_error_response_server(ResponseCode::Refused).await,
+            spawn_error_response_server(ResponseCode::ServFail).await,
+        ];
+        let id = 0x5154;
+        let query = Query::query("system-race.test".parse().unwrap(), RecordType::TXT);
+        let mut request = Message::new(id, MessageType::Query, OpCode::Query);
+        request.metadata.recursion_desired = true;
+        request.add_query(query.clone());
+        let wire = request.to_bytes().unwrap();
+        let expected = ExpectedResponse { id, query };
+
+        let reply = exchange_system(&servers, &wire, &expected)
+            .await
+            .expect("an upstream error reply remains a valid DNS response");
+        assert!(matches!(
+            reply.metadata.response_code,
+            ResponseCode::Refused | ResponseCode::ServFail
+        ));
+        assert_eq!(
+            reply.additionals.len(),
+            1,
+            "the retained error reply must keep the upstream sections"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn nested_query_deadline_scopes_keep_the_earliest_deadline() {
         let start = tokio::time::Instant::now();

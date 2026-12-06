@@ -10,6 +10,19 @@ static HOST: RwLock<Option<ServerList>> = RwLock::new(None);
 static PLATFORM: tokio::sync::Mutex<Option<(Instant, ServerList)>> =
     tokio::sync::Mutex::const_new(None);
 
+#[cfg(test)]
+pub(crate) static HOST_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(crate) struct RestoreHostServers;
+
+#[cfg(test)]
+impl Drop for RestoreHostServers {
+    fn drop(&mut self) {
+        update_system_nameservers(None);
+    }
+}
+
 /// Replace the recursive servers used by configured `system` clients.
 ///
 /// `None` (the default) uses platform discovery. An explicit empty list
@@ -158,14 +171,121 @@ mod tests {
         address
     }
 
-    static HOST_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    async fn recording_server() -> (SocketAddr, tokio::sync::oneshot::Receiver<()>) {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = udp.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let reply = answer(
+                &buf[..len],
+                RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 53))),
+                false,
+            );
+            udp.send_to(&reply, peer).await.unwrap();
+            let _ = seen_tx.send(());
+        });
+        (address, seen_rx)
+    }
 
-    struct RestoreHostServers;
+    /// Refuses every dial while recording whether either proxy entry point was
+    /// reached. A system upstream has no meaningful proxy dial target, so the
+    /// correct failure happens before both the adapter and the network.
+    struct DenyingProxy {
+        seen: std::sync::Mutex<Vec<meow_common::Metadata>>,
+        health: meow_common::ProxyHealth,
+    }
 
-    impl Drop for RestoreHostServers {
-        fn drop(&mut self) {
-            update_system_nameservers(None);
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for DenyingProxy {
+        fn name(&self) -> &str {
+            "deny"
         }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Direct
+        }
+        fn addr(&self) -> &str {
+            ""
+        }
+        fn support_udp(&self) -> bool {
+            false
+        }
+        async fn dial_tcp(
+            &self,
+            metadata: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            self.seen.lock().unwrap().push(metadata.clone());
+            Err(meow_common::MeowError::NotSupported(
+                "denying proxy refuses connections".into(),
+            ))
+        }
+        async fn dial_udp(
+            &self,
+            metadata: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            self.seen.lock().unwrap().push(metadata.clone());
+            Err(meow_common::MeowError::NotSupported(
+                "denying proxy refuses connections".into(),
+            ))
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+    }
+
+    impl meow_common::Proxy for DenyingProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _url: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _url: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn proxied_system_client_fails_before_proxy_or_network_io() {
+        let _lock = HOST_TEST.lock().await;
+        let _restore = RestoreHostServers;
+        let (address, server_seen) = recording_server().await;
+        update_system_nameservers(Some(vec![address]));
+        let proxy = Arc::new(DenyingProxy {
+            seen: std::sync::Mutex::new(Vec::new()),
+            health: meow_common::ProxyHealth::new(),
+        });
+        let client = Resolver::build_single_resolver_with_proxy(
+            &crate::NameServerUrl::System,
+            &std::collections::HashMap::new(),
+            Some(proxy.clone()),
+        );
+
+        let err = client
+            .query("proxied-system.test", RecordType::A)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::ClientError::Protocol(message) if message.contains("system")),
+            "expected an explicit system-proxy rejection, got {err:?}"
+        );
+        assert!(
+            proxy.seen.lock().unwrap().is_empty(),
+            "the invalid combination must not reach the proxy adapter"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), server_seen)
+                .await
+                .is_err(),
+            "the invalid combination must not fall back to a direct system query"
+        );
     }
 
     #[test]

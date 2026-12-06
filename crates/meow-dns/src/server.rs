@@ -2889,6 +2889,26 @@ mod tests {
         )
     }
 
+    async fn resolver_with_system_upstream_message(
+        build: impl FnOnce(&mut Message) + Send + 'static,
+    ) -> crate::resolver::Resolver {
+        let addr = spawn_dns_responder(build).await;
+        crate::system::update_system_nameservers(Some(vec![addr]));
+        crate::resolver::Resolver::new_with_bootstrap(
+            vec![crate::NameServerUrl::System],
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn handle_query_rejects_malformed_packets_table() {
         // Malformed inputs must be rejected outright — no response is emitted.
@@ -2998,6 +3018,37 @@ mod tests {
                     "upstream marker survived the relay for rcode {code}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_query_generic_preserves_system_upstream_error_response() {
+        use hickory_proto::rr::rdata::TXT;
+        use hickory_proto::rr::{Name, RData};
+
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+        for code in [ResponseCode::ServFail, ResponseCode::Refused] {
+            // The additional-section marker distinguishes a relayed upstream
+            // error response from the listener's local empty SERVFAIL.
+            let resolver = resolver_with_system_upstream_message(move |response| {
+                response.metadata.response_code = code;
+                response.add_additional(Record::from_rdata(
+                    Name::from_ascii("marker.example.").unwrap(),
+                    60,
+                    RData::TXT(TXT::new(vec!["upstream-marker".to_string()])),
+                ));
+            })
+            .await;
+            let query = sample_query(7, u16::from(RecordType::TXT));
+            let response = DnsServer::handle_query(&query, &resolver).await.unwrap();
+            let response = Message::from_vec(&response).unwrap();
+            assert_eq!(response.metadata.response_code, code);
+            assert_eq!(
+                response.additionals.len(),
+                1,
+                "system upstream sections must survive the relay for rcode {code}"
+            );
         }
     }
 
