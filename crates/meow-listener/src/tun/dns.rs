@@ -2259,66 +2259,12 @@ pub(crate) mod linux {
         meow_common::read_system_dns_backup_journal(path)
     }
 
-    /// Lexically remove `.` and `..` after manual symlink resolution. The
-    /// fallback path is used as a registry key as well as a filesystem path,
-    /// so it must spell the same canonical object as `fs::canonicalize` once
-    /// the target exists again (`/etc/../run/...` versus `/run/...`).
-    fn normalize_lexically(path: &Path) -> PathBuf {
-        let rooted = path.has_root();
-        let mut parts: Vec<String> = Vec::new();
-        for component in path.components() {
-            match component {
-                // Linux paths have no Windows prefix; the transfer module is
-                // compiled only for Linux, but keep the exhaustive arm clear.
-                std::path::Component::RootDir
-                | std::path::Component::CurDir
-                | std::path::Component::Prefix(_) => {}
-                std::path::Component::ParentDir => {
-                    if parts.last().is_some_and(|part| part.as_str() != "..") {
-                        parts.pop();
-                    } else if !rooted {
-                        parts.push("..".to_string());
-                    }
-                }
-                std::path::Component::Normal(part) => {
-                    parts.push(part.to_string_lossy().into_owned());
-                }
-            }
-        }
-        let mut normalized = if rooted {
-            PathBuf::from("/")
-        } else {
-            PathBuf::new()
-        };
-        for part in parts {
-            normalized.push(part);
-        }
-        normalized
-    }
-
     /// Resolve symlinks even when the final target is absent. Crash recovery
-    /// depends on the true target directory: `fs::canonicalize` fails for a
-    /// dangling systemd-resolved link, and treating the link itself as the
-    /// target would search for the witness in the wrong directory.
+    /// depends on the kernel-resolved target directory; in particular `..`
+    /// must apply after resolving an intermediate symlink, not lexically
+    /// against that link's name.
     fn canonical_target(path: &Path) -> PathBuf {
-        if let Ok(canonical) = fs::canonicalize(path) {
-            return canonical;
-        }
-        let mut resolved = path.to_path_buf();
-        for _ in 0..40 {
-            let Ok(destination) = fs::read_link(&resolved) else {
-                break;
-            };
-            resolved = if destination.is_absolute() {
-                destination
-            } else {
-                resolved
-                    .parent()
-                    .unwrap_or_else(|| Path::new("/"))
-                    .join(destination)
-            };
-        }
-        normalize_lexically(&resolved)
+        meow_common::canonicalize_or_resolve_dangling(path)
     }
 
     fn write_file_atomically_at(
@@ -3257,6 +3203,42 @@ pub(crate) mod linux {
                 .file_type()
                 .is_symlink());
             assert!(fs::read(&target).unwrap().starts_with(MARKER.as_bytes()));
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// `..` is evaluated after the kernel resolves the preceding symlink,
+        /// not lexically against the link name. A dangling resolver path using
+        /// that form must still recover the witness beside the real target.
+        #[test]
+        fn production_entry_resolves_intermediate_symlink_before_parent_components() {
+            let (root, active, sidecar) = fixture("entry-intermediate-symlink-parent");
+            let run = root.join("run");
+            let link_target = root.join("state").join("net");
+            let real_dir = root.join("state").join("resolved");
+            fs::create_dir_all(&run).unwrap();
+            fs::create_dir_all(&link_target).unwrap();
+            fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&link_target, run.join("link")).unwrap();
+            let logical_target = run
+                .join("link")
+                .join("..")
+                .join("resolved")
+                .join("resolv.conf");
+            std::os::unix::fs::symlink(&logical_target, &active).unwrap();
+            let real_target = real_dir.join("resolv.conf");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(super::witness_path_for(&real_target), user).unwrap();
+
+            let _backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                    .unwrap();
+            assert!(fs::read(&real_target)
+                .unwrap()
+                .starts_with(MARKER.as_bytes()));
+            assert!(
+                !super::witness_path_for(&real_target).exists(),
+                "recovery must consume the witness beside the kernel-resolved target"
+            );
             let _ = fs::remove_dir_all(root);
         }
 

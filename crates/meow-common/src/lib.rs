@@ -48,6 +48,8 @@ pub mod rule;
 pub mod sniffer;
 pub mod socket_protect;
 pub mod system_dns_journal;
+#[cfg(any(unix, test))]
+pub mod system_dns_path;
 pub mod system_dns_state;
 pub mod tcp_opts;
 pub mod traffic;
@@ -118,6 +120,8 @@ pub use system_dns_journal::{
     parse_system_dns_backup_sidecar, read_system_dns_backup_journal,
     system_dns_journal_payload_is_usable, SystemDnsBackupJournal, SystemDnsJournalState,
 };
+#[cfg(any(unix, test))]
+pub use system_dns_path::canonicalize_or_resolve_dangling;
 pub use system_dns_state::{
     begin_system_dns_guard_install, lock_system_dns_publication, register_system_dns_exclusions,
     register_system_dns_guard, retire_residual_system_dns_guard_exclusions_for_target,

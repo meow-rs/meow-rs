@@ -1240,59 +1240,10 @@ pub(crate) mod linux {
 
     /// Match the listener guard's canonical target spelling even when the
     /// resolver file transiently disappears or a final symlink is dangling.
-    /// `/etc/resolv.conf` commonly uses relative links containing `..`; the
-    /// residual registry key must not depend on which side of that race
-    /// resolved the path.
-    fn normalize_lexically(path: &std::path::Path) -> PathBuf {
-        let rooted = path.has_root();
-        let mut parts: Vec<String> = Vec::new();
-        for component in path.components() {
-            match component {
-                std::path::Component::RootDir
-                | std::path::Component::CurDir
-                | std::path::Component::Prefix(_) => {}
-                std::path::Component::ParentDir => {
-                    if parts.last().is_some_and(|part| part.as_str() != "..") {
-                        parts.pop();
-                    } else if !rooted {
-                        parts.push("..".to_string());
-                    }
-                }
-                std::path::Component::Normal(part) => {
-                    parts.push(part.to_string_lossy().into_owned());
-                }
-            }
-        }
-        let mut normalized = if rooted {
-            PathBuf::from("/")
-        } else {
-            PathBuf::new()
-        };
-        for part in parts {
-            normalized.push(part);
-        }
-        normalized
-    }
-
+    /// The shared resolver applies `..` only after intermediate symlink
+    /// expansion, so conditional residual keys use the kernel's target.
     fn canonical_target(path: &std::path::Path) -> PathBuf {
-        if let Ok(canonical) = fs::canonicalize(path) {
-            return canonical;
-        }
-        let mut resolved = path.to_path_buf();
-        for _ in 0..40 {
-            let Ok(destination) = fs::read_link(&resolved) else {
-                break;
-            };
-            resolved = if destination.is_absolute() {
-                destination
-            } else {
-                resolved
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("/"))
-                    .join(destination)
-            };
-        }
-        normalize_lexically(&resolved)
+        meow_common::canonicalize_or_resolve_dangling(path)
     }
 
     impl SystemDnsBackend for LinuxBackend {
