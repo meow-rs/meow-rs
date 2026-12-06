@@ -2616,7 +2616,24 @@ pub(crate) mod linux {
         let residue = active_is_guard_residue(&current);
         let complete_frame = has_complete_guard_frame(&current);
 
-        let (content, sidecar_written) = if residue || complete_frame {
+        let legacy_restoring = journal
+            .as_ref()
+            .is_some_and(|journal| journal.state == JournalState::Restoring);
+        let (content, sidecar_written) = if legacy_restoring {
+            // Pre-atomic meow builds could restore a bind-mounted target in
+            // place. A crash in that window can leave a hybrid active file
+            // whose prefix is user configuration and whose tail is still the
+            // guard. The `restoring` frame was written precisely for that
+            // upgrade case: it is authoritative even when the active file no
+            // longer starts with the guard marker. Never overwrite it with
+            // the hybrid bytes before the file mutation has a chance to fail.
+            let journal = journal.expect("legacy restoring state implies a journal");
+            super::warn!(
+                "tun dns-guard: recovered an interrupted legacy resolv.conf restore \
+                 from the sidecar journal"
+            );
+            (journal.payload, false)
+        } else if residue || complete_frame {
             // A marked, partial, or torn meow file is never a user baseline.
             // Recover the journaled payload; a missing/torn journal keeps the
             // historical public-resolver fallback rather than backing up meow.
@@ -2950,6 +2967,48 @@ pub(crate) mod linux {
                 .file_type()
                 .is_symlink());
             assert!(fs::read(&target).unwrap().starts_with(MARKER.as_bytes()));
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Older meow builds could restore a bind-mounted file in place. If
+        /// that process died after copying a short user configuration but
+        /// before truncating the longer guard file, the upgrade must trust
+        /// the intact legacy `restoring` journal over the hybrid active file.
+        #[test]
+        fn legacy_restoring_journal_beats_a_hybrid_partial_restore() {
+            let (root, active, sidecar) = fixture("legacy-restoring");
+            let user = b"nameserver 192.0.2.1\n";
+            let guard = super::guard_content("198.18.0.2".parse().unwrap(), 1);
+            assert!(guard.len() > user.len());
+            let mut hybrid = guard;
+            hybrid[..user.len()].copy_from_slice(user);
+            fs::write(&active, &hybrid).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    user,
+                ),
+            )
+            .unwrap();
+
+            let backup = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                2,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                backup.content, user,
+                "the intact legacy journal is the only authoritative user baseline"
+            );
+            let journal = meow_common::read_system_dns_backup_journal(&sidecar)
+                .unwrap()
+                .expect("the upgrade must not overwrite the legacy recovery journal");
+            assert_eq!(journal.payload, user);
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert_eq!(fs::read(&active).unwrap(), user);
             let _ = fs::remove_dir_all(root);
         }
 
