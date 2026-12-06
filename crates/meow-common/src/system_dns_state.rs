@@ -278,6 +278,23 @@ impl SystemDnsGuardRegistration {
     }
 }
 
+/// Run one guard installation as a single publication unit and return its
+/// registration with the installer result. The callback is the platform
+/// override write itself, not merely a post-write notification.
+///
+/// The synchronization contract is the same as listener publication: either
+/// a System UDP first send completes before registration begins, or the
+/// sender observes a version that already includes the completed install.
+pub fn system_dns_guard_install<T>(
+    reserved_ips: BTreeSet<IpAddr>,
+    install: impl FnOnce(&SystemDnsGuardRegistration) -> T,
+) -> (SystemDnsGuardRegistration, T) {
+    let _publication = lock_system_dns_publication();
+    let registration = register_system_dns_guard(reserved_ips);
+    let outcome = install(&registration);
+    (registration, outcome)
+}
+
 pub fn register_system_dns_guard(reserved_ips: BTreeSet<IpAddr>) -> SystemDnsGuardRegistration {
     let registration = insert_entry(Entry {
         guard: Some(GuardEntry {
@@ -326,6 +343,18 @@ mod tests {
         assert_eq!(
             snap.guard_backups.get(&Some("Wi-Fi".to_string())),
             Some(&vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))])
+        );
+    }
+
+    #[test]
+    fn guard_install_callback_shares_the_publication_mutex() {
+        let callback_observes_free_mutex = system_dns_guard_install(BTreeSet::new(), |_| {
+            try_lock_system_dns_publication().is_some()
+        })
+        .1;
+        assert!(
+            !callback_observes_free_mutex,
+            "guard pre-registration and its platform write must be inside the              same publication boundary as System first-packet validation/send"
         );
     }
 

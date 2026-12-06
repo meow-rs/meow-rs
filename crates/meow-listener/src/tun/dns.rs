@@ -145,8 +145,10 @@ impl DnsGuard {
     /// to `127.0.0.1` (IPv4) and `::1` (IPv6) so queries reach the
     /// local DNS server (`tun/local_dns.rs`).
     pub(super) fn setup(addrs: GuardAddrs) -> Option<Self> {
+        #[cfg(not(target_os = "linux"))]
         let system_dns_registration =
             meow_common::register_system_dns_guard(BTreeSet::from(addrs.own));
+        #[cfg(not(target_os = "linux"))]
         system_dns_registration.set_injected(BTreeSet::from([addrs.dns]));
         #[cfg(target_os = "windows")]
         {
@@ -194,19 +196,29 @@ impl DnsGuard {
         #[cfg(target_os = "linux")]
         {
             let dns_addr = addrs.dns;
-            match linux::backup_and_set(dns_addr) {
+            // Registration, the resolv.conf rewrite and the completion
+            // invalidation are one publication critical section. A System
+            // first send validates and emits under the same mutex, so it
+            // either leaves before the install begins or validates only after
+            // the file write can no longer be straddled.
+            let (system_dns_registration, install_result) =
+                meow_common::system_dns_guard_install(BTreeSet::from(addrs.own), |registration| {
+                    registration.set_injected(BTreeSet::from([dns_addr]));
+                    let result = linux::backup_and_set(dns_addr);
+                    if result.is_ok() {
+                        // The resolver-file write is externally visible but
+                        // not itself versioned. Pre-registration invalidated
+                        // pre-install snapshots; this completion bump
+                        // invalidates samples taken while the write was in
+                        // progress. Once the marked file exists, the narrow
+                        // rewrite-window bit must end.
+                        registration.set_rewriting(false);
+                        registration.invalidate();
+                    }
+                    result
+                });
+            match install_result {
                 Ok(backup) => {
-                    // The resolver-file write is externally visible but not
-                    // itself versioned. Publishing the guard before the write
-                    // invalidated pre-install snapshots; this completion bump
-                    // invalidates any sample taken while the write was in
-                    // progress, so no post-write query can reuse that stub.
-                    // Once the marked file exists, the narrow rewrite-window
-                    // bit must end: residual guard ownership after a later
-                    // loss of file control is not a reason to suppress an
-                    // independently managed loopback stub.
-                    system_dns_registration.set_rewriting(false);
-                    system_dns_registration.invalidate();
                     debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
                     Some(Self {
                         backup: Some(backup),
