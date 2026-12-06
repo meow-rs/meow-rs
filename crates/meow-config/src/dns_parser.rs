@@ -1,7 +1,7 @@
 use crate::raw::{RawConfig, RawHosts};
-use anyhow::Context as _;
 use crate::rule_provider::RuleProvider;
 use crate::DnsConfig;
+use anyhow::Context as _;
 use meow_common::DnsMode;
 use meow_dns::fakeip::{FileStore, MemoryStore, Pool, Skipper, SkipperMode, Store};
 use meow_dns::resolver::{
@@ -4967,8 +4967,7 @@ mod tests {
                     continue;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                let mut response =
-                    Message::new(request.id, MessageType::Response, OpCode::Query);
+                let mut response = Message::new(request.id, MessageType::Response, OpCode::Query);
                 response.metadata.recursion_desired = true;
                 response.metadata.recursion_available = true;
                 response.add_queries(request.queries.iter().cloned());

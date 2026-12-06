@@ -2371,7 +2371,9 @@ async fn race_system_endpoints(
         races.push(Box::pin(async move {
             udp_exchange_system(endpoint, &wire, &expected, source, snapshot).await
         })
-            as Pin<Box<dyn Future<Output = Result<Message, ClientError>> + Send>>);
+            as Pin<
+                Box<dyn Future<Output = Result<Message, ClientError>> + Send>,
+            >);
     }
 
     let mut first_error: Option<ClientError> = None;

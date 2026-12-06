@@ -70,10 +70,10 @@ fn service_identity_keys(entry: &macos::ServiceBackup) -> Vec<&str> {
     // display name is a fallback for the unusual case where the preferences
     // snapshot cannot establish one; publishing both would let a later,
     // same-named but different-UUID service inherit this service's backup.
-    entry.service_id.as_deref().map_or_else(
-        || vec![entry.name.as_str()],
-        |service_id| vec![service_id],
-    )
+    entry
+        .service_id
+        .as_deref()
+        .map_or_else(|| vec![entry.name.as_str()], |service_id| vec![service_id])
 }
 
 impl DnsGuard {
@@ -234,7 +234,7 @@ impl Drop for DnsGuard {
                     Ok(()) => {
                         if let Some(registration) = &self.system_dns_registration {
                             for key in service_identity_keys(entry) {
-                                registration.clear_backup(Some(&key.to_string()));
+                                registration.clear_backup(Some(key));
                                 registration.set_covered_service(key.to_string(), false);
                             }
                         }

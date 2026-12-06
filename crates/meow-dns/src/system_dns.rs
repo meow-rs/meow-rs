@@ -291,9 +291,7 @@ impl SystemDns {
     pub(crate) async fn endpoints(
         self: &Arc<Self>,
     ) -> Result<Arc<Vec<SocketAddr>>, SystemDnsError> {
-        self.snapshot()
-            .await
-            .map(|snapshot| snapshot.endpoints.clone())
+        self.snapshot().await.map(|snapshot| snapshot.endpoints)
     }
 
     pub(crate) async fn snapshot(self: &Arc<Self>) -> Result<SystemDnsSnapshot, SystemDnsError> {
