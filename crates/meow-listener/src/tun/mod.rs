@@ -900,7 +900,7 @@ impl TunListener {
                     let joined = tokio::task::spawn_blocking(move || {
                         #[cfg(target_os = "linux")]
                         {
-                            dns::DnsGuard::setup_with_control(addrs, install_control)
+                            dns::DnsGuard::setup_with_control(addrs, &install_control)
                         }
                         #[cfg(not(target_os = "linux"))]
                         {

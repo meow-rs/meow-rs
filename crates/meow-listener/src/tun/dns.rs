@@ -167,14 +167,14 @@ impl DnsGuard {
     #[cfg(target_os = "linux")]
     pub(super) fn setup_with_control(
         addrs: GuardAddrs,
-        control: LinuxGuardInstallControl,
+        control: &LinuxGuardInstallControl,
     ) -> Option<Self> {
         Self::setup_inner(addrs, control)
     }
 
     fn setup_inner(
         addrs: GuardAddrs,
-        #[cfg(target_os = "linux")] control: LinuxGuardInstallControl,
+        #[cfg(target_os = "linux")] control: &LinuxGuardInstallControl,
     ) -> Option<Self> {
         #[cfg(not(target_os = "linux"))]
         let system_dns_registration =
@@ -2248,7 +2248,7 @@ mod linux {
     /// cancelled by the API startup timeout.
     fn install_guard_at(
         dns_addr: IpAddr,
-        control: LinuxGuardInstallControl,
+        control: &LinuxGuardInstallControl,
         installation: meow_common::SystemDnsGuardInstall,
         path: PathBuf,
         sidecar: PathBuf,
@@ -2282,7 +2282,7 @@ mod linux {
 
     pub(super) fn install_guard(
         dns_addr: IpAddr,
-        control: LinuxGuardInstallControl,
+        control: &LinuxGuardInstallControl,
         installation: meow_common::SystemDnsGuardInstall,
     ) -> io::Result<
         Option<(
@@ -2403,7 +2403,7 @@ mod linux {
             assert!(
                 install_guard_at(
                     "198.18.0.3".parse().unwrap(),
-                    control,
+                    &control,
                     installation,
                     active.clone(),
                     sidecar.clone(),
@@ -2424,7 +2424,7 @@ mod linux {
             fs::write(&active, user).unwrap();
             let (backup_a, registration_a, generation_a) = install_guard_at(
                 "198.18.0.2".parse().unwrap(),
-                control_a,
+                &control_a,
                 install_a,
                 active.clone(),
                 sidecar.clone(),
@@ -2435,7 +2435,7 @@ mod linux {
             let control_b = LinuxGuardInstallControl::new();
             let (backup_b, registration_b, generation_b) = install_guard_at(
                 "198.18.0.3".parse().unwrap(),
-                control_b,
+                &control_b,
                 install_b,
                 active.clone(),
                 sidecar.clone(),
