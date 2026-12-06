@@ -2820,7 +2820,7 @@ fn apply_listener_mark<F>(_name: &str, _sock: &F, _mark: Option<u32>) -> bool {
 /// during our bring-up — that mutation owns the outcome, and clobbering
 /// its `enable` would re-create the very divergence this fix removes
 /// (a live device the committed config claims is off).
-#[cfg(feature = "listener-tun")]
+#[cfg(all(test, feature = "listener-tun"))]
 async fn rollback_tun_enable(tunnel: &Tunnel, raw_config: &RwLock<meow_config::raw::RawConfig>) {
     let _mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
     rollback_committed_enable(tunnel, raw_config);
@@ -2853,7 +2853,7 @@ fn rollback_committed_enable(tunnel: &Tunnel, raw_config: &RwLock<meow_config::r
 /// that is sufficient: a same-config PUT restart (e.g. fake-IP change)
 /// serializes through this lane and the listener's single-core gate, so
 /// a survivor here can't silently embed different resolver-era inputs.
-#[cfg(feature = "listener-tun")]
+#[cfg(all(test, feature = "listener-tun"))]
 async fn publish_tun_if_committed(
     tunnel: &Tunnel,
     raw_config: &RwLock<meow_config::raw::RawConfig>,
