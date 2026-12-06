@@ -360,11 +360,21 @@ pub async fn parse_dns(
     // (possibly rejected) reload.
     let candidate_fake_nets = configured_fake_nets(dns, mode);
     let prior_fake_nets = prior_fake_nets(prior);
-    let system_dns = meow_dns::SystemDnsContext::scoped_with_prior(
-        candidate_fake_nets,
-        prior_fake_nets,
-        listen_addr.into_iter().collect(),
-    );
+    let listeners = listen_addr.into_iter().collect();
+    let system_dns = if let Some(prior) = prior {
+        meow_dns::SystemDnsContext::scoped_replacing(
+            candidate_fake_nets,
+            prior_fake_nets,
+            listeners,
+            prior.system_dns_context(),
+        )
+    } else {
+        meow_dns::SystemDnsContext::scoped_with_prior(
+            candidate_fake_nets,
+            prior_fake_nets,
+            listeners,
+        )
+    };
 
     // Bootstrap roots stay outside the rule-routed set, as in mihomo: only
     // `default-nameserver` may bootstrap a policy/proxy-server hostname.
@@ -2533,6 +2543,53 @@ mod tests {
             snapshot.fake_ip_nets
         );
         drop(cfg);
+    }
+
+    /// Reload ownership is an explicit generation transfer, not an accident
+    /// of whether application startup happens to retain the original
+    /// `Config`. Even while the startup resolver object remains alive,
+    /// activating a replacement that no longer uses fake-IP must retire the
+    /// startup pool from the process-wide System self-reference filter.
+    #[tokio::test]
+    async fn committed_replacement_retires_the_startup_fakeip_registration() {
+        let initial = parse_test_dns(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.25.240.0/24\n  nameserver: [1.1.1.1]\n",
+        )
+        .await
+        .unwrap();
+        initial.resolver.activate_system_dns_scope();
+        let startup_net: ipnet::IpNet = "198.25.240.0/24".parse().unwrap();
+        assert!(
+            meow_common::system_dns_state_snapshot()
+                .fake_ip_nets
+                .contains(&startup_net),
+            "test setup must activate the startup generation"
+        );
+
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: redir-host\n  nameserver: [1.1.1.1]\n",
+        )
+        .unwrap();
+        let replacement = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            Some(&initial.resolver),
+        )
+        .await
+        .unwrap();
+        replacement.resolver.activate_system_dns_scope();
+        assert!(
+            !meow_common::system_dns_state_snapshot()
+                .fake_ip_nets
+                .contains(&startup_net),
+            "the committed replacement must own retirement even if the startup resolver object is retained"
+        );
+        drop(replacement);
+        drop(initial);
     }
 
     #[cfg(any(

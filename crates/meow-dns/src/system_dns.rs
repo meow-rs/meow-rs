@@ -142,6 +142,11 @@ type SharedSystemDnsScope = Arc<parking_lot::RwLock<SystemDnsScope>>;
 pub struct SystemDnsContext {
     inner: Arc<SystemDns>,
     process_registry: bool,
+    /// Online generation this candidate replaces. Activation, not object
+    /// lifetime, transfers ownership of the predecessor's process-wide
+    /// fake-IP registration; startup code may retain the old resolver object
+    /// without retaining its filtering authority.
+    predecessor_scope: Option<std::sync::Weak<parking_lot::RwLock<SystemDnsScope>>>,
 }
 
 impl SystemDnsContext {
@@ -149,6 +154,7 @@ impl SystemDnsContext {
         Self {
             inner: SystemDns::production(),
             process_registry: true,
+            predecessor_scope: None,
         }
     }
 
@@ -180,25 +186,47 @@ impl SystemDnsContext {
                 scope,
             )),
             process_registry: false,
+            predecessor_scope: None,
         }
     }
 
-    /// Mark this candidate generation as committed. The candidate's own
-    /// fake-IP pools remain private self-reference exclusions; pools owned
-    /// by the generation it replaced retire with that generation.
+    /// Build the candidate that will replace `predecessor`. The predecessor
+    /// link is deliberately weak: it is an ownership-transfer edge for one
+    /// commit, not a reason to keep the old resolver generation alive.
+    pub fn scoped_replacing(
+        fake_ip_nets: Vec<IpNet>,
+        prior_fake_ip_nets: Vec<IpNet>,
+        listeners: Vec<SocketAddr>,
+        predecessor: &SystemDnsContext,
+    ) -> Self {
+        let mut candidate = Self::scoped_with_prior(fake_ip_nets, prior_fake_ip_nets, listeners);
+        if !predecessor.process_registry {
+            candidate.predecessor_scope = Some(Arc::downgrade(&predecessor.inner.scope));
+        }
+        candidate
+    }
+
+    /// Mark this candidate generation as committed. Publication of the new
+    /// pool and retirement of the predecessor's process-wide owner are one
+    /// ownership transfer under the System first-send publication mutex.
     pub fn activate(&self) {
         if self.process_registry {
             return;
         }
+        let _publication = meow_common::lock_system_dns_publication();
+        let predecessor = self
+            .predecessor_scope
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .filter(|scope| !Arc::ptr_eq(scope, &self.inner.scope));
         let mut scope = self.inner.scope.write();
         if scope.activated {
             return;
         }
         if !scope.fake_ip_nets.is_empty() && scope.active_fake_ip_registration.is_none() {
-            // Lock ordering follows scoped_state_snapshot (scope first,
-            // process registry second). Registration bumps the shared owner
-            // version, so retained prior-generation System clients rediscover
-            // instead of validating a first send against the pre-commit view.
+            // Publish the successor first: overlapping ranges never lose
+            // self-reference coverage during the transfer. Lock order is
+            // publication → scope → process registry, matching discovery.
             scope.active_fake_ip_registration = Some(meow_common::register_system_dns_exclusions(
                 scope.fake_ip_nets.clone(),
                 Default::default(),
@@ -212,6 +240,15 @@ impl SystemDnsContext {
         // pending-candidate discovery is re-sampled rather than inherited
         // wholesale by the committed generation.
         scope.version = scope.version.wrapping_add(1);
+
+        if let Some(predecessor) = predecessor {
+            let mut prior = predecessor.write();
+            // Dropping this registration is what removes the old pool from
+            // the process-wide filter. It happens at commit even when the
+            // application still retains the startup resolver object.
+            drop(prior.active_fake_ip_registration.take());
+            prior.version = prior.version.wrapping_add(1);
+        }
     }
 
     pub(crate) fn registers_process_wide(&self) -> bool {
@@ -277,6 +314,7 @@ pub fn system_dns_context_for_test(
             Arc::new(parking_lot::RwLock::new(SystemDnsScope::default())),
         )),
         process_registry: false,
+        predecessor_scope: None,
     };
     (context, control)
 }
@@ -1136,6 +1174,38 @@ mod tests {
         drop(candidate);
     }
 
+    /// Publishing a committed fake-IP pool is an externally visible state
+    /// transition and must use the same mutex as System first-packet
+    /// validation/send. Otherwise a request that has already validated can
+    /// be resumed after activation and send into the newly self-referential
+    /// endpoint.
+    #[test]
+    fn activation_shares_the_system_publication_boundary() {
+        let publication = meow_common::lock_system_dns_publication();
+        let context = SystemDnsContext::scoped(
+            vec!["198.23.0.0/16".parse().unwrap()],
+            Vec::new(),
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let thread_barrier = Arc::clone(&barrier);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            thread_barrier.wait();
+            context.activate();
+            done_tx.send(()).unwrap();
+        });
+        barrier.wait();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "activation must not publish while the first-send publication mutex is held"
+        );
+        drop(publication);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("activation must complete once the publication mutex is released");
+        worker.join().unwrap();
+    }
+
     /// Commit activation must retire only the prior generation's pool. The
     /// candidate's own pool remains a self-reference exclusion for its whole
     /// life; the old pool becomes ordinary address space as soon as the new
@@ -1162,6 +1232,7 @@ mod tests {
         let context = SystemDnsContext {
             inner: Arc::new(SystemDns::with_scope(backend, clock_trait, scope)),
             process_registry: false,
+            predecessor_scope: None,
         };
         assert!(
             context.inner.endpoints().await.is_err(),

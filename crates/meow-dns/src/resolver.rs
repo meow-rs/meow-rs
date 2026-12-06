@@ -1279,6 +1279,13 @@ impl Resolver {
         self.system_dns.activate();
     }
 
+    /// The per-generation System source. Config construction uses this only
+    /// to link the replacement candidate to the generation it replaces so
+    /// commit can transfer fake-IP ownership explicitly.
+    pub fn system_dns_context(&self) -> &crate::SystemDnsContext {
+        &self.system_dns
+    }
+
     pub fn ipv6_enabled(&self) -> bool {
         self.ipv6
     }
