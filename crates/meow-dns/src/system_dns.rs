@@ -1767,7 +1767,7 @@ mod tests {
 
         let local: SocketAddr = "127.0.0.1:23994".parse().unwrap();
         let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
-        let rounds = MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS + 16;
+        let rounds = MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS + 16;
         for round in 0..rounds {
             let query_id = 0x7200u16.wrapping_add(round as u16);
             let mut registration = register_system_udp_sender(local, destination, query_id);
@@ -1826,8 +1826,8 @@ stderr:
         }
         assert_eq!(
             DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-            MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS,
-            "the scarce-FD cap must strip later sockets"
+            MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS,
+            "the ordinary scarce-FD cap must strip later sockets"
         );
         for round in 0..rounds {
             assert!(
