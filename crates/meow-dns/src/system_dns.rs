@@ -1368,6 +1368,15 @@ pub(crate) mod linux {
                         "guard sidecar is missing, corrupt, or not a usable pre-override baseline",
                     )));
                 };
+                let target = canonical_target(&self.active);
+                if !meow_common::system_dns_backup_journal_matches_target(
+                    &journal,
+                    target.as_os_str().as_encoded_bytes(),
+                ) {
+                    return Err(SystemDnsError::Empty(Arc::from(
+                        "guard sidecar baseline belongs to another resolv.conf target",
+                    )));
+                }
                 String::from_utf8(journal.payload).map_err(|_| {
                     SystemDnsError::Empty(Arc::from(
                         "guard sidecar baseline is not valid resolv.conf text",
@@ -1553,6 +1562,24 @@ pub(crate) mod linux {
             meow_common::retire_residual_system_dns_guard_exclusions_for_target(&target);
             let endpoints = outcome.unwrap();
             assert_eq!(endpoints, vec![std::net::SocketAddr::new(legitimate, 53)]);
+        }
+
+        #[test]
+        fn v2_sidecar_for_another_target_is_not_a_discovery_baseline() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let other = dir.path().join("other-resolv.conf");
+            let sidecar = dir.path().join("backup");
+            fs::write(&active, format!("{GUARD_MARKER}\nnameserver 198.18.0.1\n")).unwrap();
+            let foreign = meow_common::encode_system_dns_backup_journal_for_target(
+                meow_common::SystemDnsJournalState::Guarded,
+                other.as_os_str().as_encoded_bytes(),
+                b"nameserver 192.0.2.9\n",
+            );
+            fs::write(&sidecar, foreign).unwrap();
+            assert!(LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .is_err());
         }
 
         #[test]

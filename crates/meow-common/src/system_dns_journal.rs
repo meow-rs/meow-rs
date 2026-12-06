@@ -245,6 +245,20 @@ fn is_plausible_legacy_raw_sidecar(bytes: &[u8]) -> bool {
         .all(|byte| matches!(byte, b'\n' | b'\r' | b'\t') || !byte.is_ascii_control())
 }
 
+/// Target binding shared by every consumer of a decoded journal. v2 frames
+/// are usable only for the canonical target bytes they name; targetless v1
+/// and legacy raw frames remain upgrade-compatible because they carry no
+/// identity to compare.
+pub fn system_dns_backup_journal_matches_target(
+    journal: &SystemDnsBackupJournal,
+    target: &[u8],
+) -> bool {
+    match journal.target.as_deref() {
+        Some(expected) => expected == target,
+        None => true,
+    }
+}
+
 /// The one interpretation of sidecar bytes shared by the guard writer and
 /// system-DNS discovery: a valid versioned journal yields its payload; a
 /// corrupt versioned journal yields nothing; bytes without any journal

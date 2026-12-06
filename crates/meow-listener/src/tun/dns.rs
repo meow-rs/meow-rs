@@ -3502,7 +3502,12 @@ pub(crate) mod linux {
         reconcile_transfer_orphans_at(&target)?;
         reconcile_sidecar_temporaries_at(&sidecar)?;
         let current = fs::read(&target)?;
-        let journal = read_backup_journal(&sidecar)?;
+        let journal = read_backup_journal(&sidecar)?.filter(|journal| {
+            meow_common::system_dns_backup_journal_matches_target(
+                journal,
+                target.as_os_str().as_bytes(),
+            )
+        });
         let residue = active_is_guard_residue(&current);
         let complete_frame = has_complete_guard_frame(&current);
 
@@ -3563,7 +3568,11 @@ pub(crate) mod linux {
         } else {
             // A clean unmarked file is either the normal user configuration
             // or a network manager's external replacement. In both cases it,
-            // not a stale pre-meow journal, is the current baseline. It also
+            // not a stale pre-meow journal, is the current baseline. The
+            // platform contract has one shared sidecar pathname, so making it
+            // describe this active target can evict another target's old
+            // journal; v2 target binding is what prevents that displaced or
+            // foreign payload from ever being consumed backwards. It also
             // proves any older rollback-failure override is no longer visible:
             // even if the process that left it had no successful guard owner,
             // its residuals must not survive into this new install and filter
@@ -5547,6 +5556,45 @@ options edns0
             super::reconcile_witness_at(&active, &witness).unwrap();
             assert_eq!(fs::read(&active).unwrap(), newer);
             assert!(!witness.exists());
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A v2 journal that names another canonical target is recovery data
+        /// for that target, not a usable baseline merely because the shared
+        /// sidecar pathname happens to contain it.
+        #[test]
+        fn v2_sidecar_for_another_target_never_becomes_the_restore_baseline() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("foreign-v2-sidecar");
+            let other = root.join("other-resolv.conf");
+            let user = b"nameserver 192.0.2.1\n";
+            write_backup_journal(&sidecar, user, &super::canonical_target(&other)).unwrap();
+            fs::write(&active, &MARKER.as_bytes()[..24]).unwrap();
+
+            let control = LinuxGuardInstallControl::new();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, registration, generation) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup, generation).unwrap();
+            let restored = fs::read(&active).unwrap();
+            assert_ne!(
+                restored, user,
+                "a foreign target payload must never be consumed for this target"
+            );
+            assert!(
+                restored.windows(b"1.1.1.1".len()).any(|w| w == b"1.1.1.1"),
+                "with no target-bound baseline the loud public recovery payload remains"
+            );
+            drop(registration);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
