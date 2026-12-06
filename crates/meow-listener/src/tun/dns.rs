@@ -3044,14 +3044,21 @@ pub(crate) mod linux {
         }
     }
 
-    /// Revoke every guard install intent allocated so far without touching
-    /// an install already inside the serialized file mutation: the file lock
-    /// means an in-flight installer finishes first, and every still-queued
-    /// pending generation then fails its ownership re-check. A configuration
-    /// reload whose final document has no Linux guard uses this so a stale
-    /// queued intent cannot write to system DNS after its generation died.
+    /// Revoke every guard install intent allocated so far. An installer that
+    /// already passed its ownership re-check inside the serialized file
+    /// mutation is part of that transaction and finishes/rolls back there;
+    /// every still-queued pending generation fails the same re-check. A
+    /// configuration reload whose final document has no Linux guard uses this
+    /// so a stale queued intent cannot write to system DNS after its
+    /// generation died.
     pub(crate) fn revoke_pending_guard_installs() {
-        let _file = RESOLV_CONF_FILE_LOCK.lock();
+        // Deliberately no file-lock acquisition: this runs on a Tokio
+        // config-mutation worker and must never synchronously wait behind
+        // resolv.conf filesystem I/O. The atomic high-water mark is
+        // sufficient because every installer re-checks ownership after it
+        // enters the serialized file transaction. One that checked first is
+        // already inside that transaction and finishes/rolls back there;
+        // every still-queued generation observes the new high-water mark.
         let allocated = NEXT_GUARD_GENERATION
             .load(std::sync::atomic::Ordering::SeqCst)
             .saturating_sub(1);
@@ -3958,6 +3965,40 @@ pub(crate) mod linux {
             assert_eq!(fs::read(&active).unwrap(), b"nameserver 192.0.2.1\n");
             reset_generations();
             let _ = fs::remove_dir_all(root);
+        }
+
+        /// Revocation is only an atomic high-water update. It runs on a
+        /// Tokio config-mutation worker, so it must never synchronously wait
+        /// for the serialized resolv.conf file transaction behind arbitrary
+        /// filesystem I/O.
+        #[test]
+        fn revocation_does_not_wait_for_the_file_transaction_lock() {
+            if std::env::var_os("MEOW_DNS_GUARD_REVOKE_CHILD").is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("tun::dns::linux::tests::revocation_does_not_wait_for_the_file_transaction_lock")
+                    .arg("--exact")
+                    .arg("--test-threads=1")
+                    .env("MEOW_DNS_GUARD_REVOKE_CHILD", "1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "isolated revoke regression failed with {:?}\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+
+            let _file = super::RESOLV_CONF_FILE_LOCK.lock();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                super::revoke_pending_guard_installs();
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .expect("revocation must not wait for the resolv.conf file transaction lock");
         }
 
         /// `Ok(false)` from the predecessor's restore only proves the

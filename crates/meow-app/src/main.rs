@@ -2607,86 +2607,72 @@ async fn run(
     if config.tun.enable {
         #[cfg(feature = "listener-tun")]
         {
-            // Snapshot the TunConfig this generation is built from — the
-            // Ready arm re-validates against the *committed* config.
-            let startup_tun = config.tun.clone();
-            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            let mut listener = TunListener::new(
-                tunnel.clone(),
-                tun_config_to_listener_config(&config.tun),
-                "meow-tun".to_string(),
-            )
-            .with_readiness_signal(ready_tx)
-            .with_sniffer(Arc::clone(&sniffer_runtime))
-            .with_tcp_dns_hijack(config.tun.dns_hijack);
-            // The global-route binding installed before the config build
-            // moves into the listener, which clears it with its routes —
-            // or right away if startup fails (issue #695).
-            if let Some(binding) = early_binding.take() {
-                listener = listener.with_outbound_binding(binding);
-            }
+            let startup_tunnel = tunnel.clone();
+            run_startup_tun_generation(
+                &tunnel,
+                &raw_config,
+                early_binding.take(),
+                move |startup_tun, sniffer_cfg, binding| async move {
+                    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                    let mut listener = TunListener::new(
+                        startup_tunnel,
+                        tun_config_to_listener_config(&startup_tun),
+                        "meow-tun".to_string(),
+                    )
+                    .with_readiness_signal(ready_tx)
+                    .with_sniffer(Arc::new(SnifferRuntime::new(sniffer_cfg)))
+                    .with_tcp_dns_hijack(startup_tun.dns_hijack);
+                    // The global-route binding installed before the config
+                    // build moves into the listener, which clears it with
+                    // its routes — or right away if startup fails (#695).
+                    if let Some(binding) = binding {
+                        listener = listener.with_outbound_binding(binding);
+                    }
 
-            let handle = tokio::spawn(async move {
-                if let Err(e) = listener.run().await {
-                    error!("TUN listener error: {}", e);
-                }
-            });
+                    let handle = tokio::spawn(async move {
+                        if let Err(e) = listener.run().await {
+                            error!("TUN listener error: {}", e);
+                        }
+                    });
 
-            // Await device readiness before treating TUN as "running".
-            // If device creation fails (permission denied, etc.) the
-            // notifier sends `TunReady::Failed` immediately — no timeout
-            // wait.  Only a genuinely stuck setup hits the timeout.
-            match tokio::time::timeout(meow_api::TUN_STARTUP_TIMEOUT, ready_rx).await {
-                Ok(Ok(meow_listener::TunReady::Ready {
-                    core_done,
-                    udp_flows,
-                })) => {
-                    publish_tun_if_committed(
-                        &tunnel,
-                        &raw_config,
-                        &startup_tun,
-                        meow_tunnel::TunHandle {
+                    // Await device readiness before treating TUN as
+                    // "running". Immediate failures arrive through the
+                    // notifier; only a genuinely stuck setup hits the
+                    // timeout. Unlike the reload path's spawn helper this
+                    // wait deliberately runs inside the config-mutation lane
+                    // (see `run_startup_tun_generation`).
+                    match tokio::time::timeout(meow_api::TUN_STARTUP_TIMEOUT, ready_rx).await {
+                        Ok(Ok(meow_listener::TunReady::Ready {
+                            core_done,
+                            udp_flows,
+                        })) => Ok(meow_tunnel::TunHandle {
                             task: handle,
                             owner: meow_tunnel::TunOwner::TopLevel,
                             core_done: Some(core_done),
                             udp_flows,
-                        },
-                    )
-                    .await;
-                }
-                Ok(Ok(meow_listener::TunReady::Failed(msg))) => {
-                    if msg.contains("wintun.dll") {
-                        error!("TUN listener failed to start: {msg}");
-                    } else {
-                        error!(
-                            "TUN listener failed to start: {msg} — \
-                             check permissions / admin / CAP_NET_ADMIN"
-                        );
+                        }),
+                        Ok(Ok(meow_listener::TunReady::Failed(msg))) => {
+                            handle.abort();
+                            let _ = handle.await;
+                            Err(msg)
+                        }
+                        Ok(Err(_)) => {
+                            handle.abort();
+                            let _ = handle.await;
+                            Err("the listener exited".into())
+                        }
+                        Err(_) => {
+                            handle.abort();
+                            let _ = handle.await;
+                            Err(format!(
+                                "timed out after {} s",
+                                meow_api::TUN_STARTUP_TIMEOUT.as_secs()
+                            ))
+                        }
                     }
-                    meow_api::routes::tun_failed(format!(
-                        "TUN failed to start and was turned off: {msg}"
-                    ));
-                    handle.abort();
-                    rollback_tun_enable(&tunnel, &raw_config).await;
-                }
-                Ok(Err(_)) => {
-                    error!("TUN listener readiness signal dropped unexpectedly");
-                    meow_api::routes::tun_failed(
-                        "TUN failed to start and was turned off: the listener exited".into(),
-                    );
-                    handle.abort();
-                    rollback_tun_enable(&tunnel, &raw_config).await;
-                }
-                Err(_) => {
-                    let timeout = meow_api::TUN_STARTUP_TIMEOUT.as_secs();
-                    error!("TUN listener startup timed out after {timeout} s");
-                    meow_api::routes::tun_failed(format!(
-                        "TUN failed to start and was turned off: timed out after {timeout} s"
-                    ));
-                    handle.abort();
-                    rollback_tun_enable(&tunnel, &raw_config).await;
-                }
-            }
+                },
+            )
+            .await;
         }
         #[cfg(not(feature = "listener-tun"))]
         {
@@ -2875,6 +2861,24 @@ async fn publish_tun_if_committed(
     tun_handle: meow_tunnel::TunHandle,
 ) {
     let _mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
+    publish_tun_if_committed_locked(tunnel, raw_config, startup_tun, tun_handle).await;
+}
+
+/// Lane-held core of [`publish_tun_if_committed`]. Initial startup already
+/// holds the lane across listener construction and readiness; re-entering it
+/// here would deadlock, while every test/API-era caller can still use the
+/// locking wrapper above.
+#[cfg(feature = "listener-tun")]
+async fn publish_tun_if_committed_locked(
+    tunnel: &Tunnel,
+    raw_config: &RwLock<meow_config::raw::RawConfig>,
+    startup_tun: &meow_config::TunConfig,
+    tun_handle: meow_tunnel::TunHandle,
+) {
+    debug_assert!(
+        meow_api::routes::CONFIG_MUTATION.try_lock().is_err(),
+        "caller must hold the CONFIG_MUTATION lane"
+    );
     let still_current = {
         let committed = raw_config.read();
         committed.tun.as_ref().is_some_and(|t| t.enable)
@@ -2905,6 +2909,111 @@ async fn publish_tun_if_committed(
         return;
     }
     tunnel.set_tun_handle(tun_handle).await;
+}
+
+/// Resolve the top-level TUN generation from the committed document at the
+/// instant startup enters the config-mutation lane — never from the boot-time
+/// clone that merely caused this startup path to be reached.
+#[cfg(feature = "listener-tun")]
+fn committed_startup_tun_inputs(
+    raw: &meow_config::raw::RawConfig,
+) -> Result<Option<(meow_config::TunConfig, meow_common::SnifferConfig)>, String> {
+    if !raw.tun.as_ref().is_some_and(|tun| tun.enable) {
+        return Ok(None);
+    }
+    let tun =
+        meow_config::parse_tun_config(raw.tun.as_ref(), raw.max_connections, raw.fake_ip_range())
+            .map_err(|error| format!("tun config parse error: {error}"))?;
+    let sniffer = meow_config::sniffer_config_from_raw(raw)
+        .map_err(|error| format!("sniffer config parse error: {error}"))?;
+    Ok(Some((tun, sniffer)))
+}
+
+/// Run one initial top-level TUN generation as a single config-mutation
+/// transaction. The lane covers all three ordering-sensitive points:
+///
+/// 1. the committed-config decision (a mutation that already disabled TUN
+///    means no stale boot generation is built);
+/// 2. `TunListener::new` inside `spawn`, where the Linux dns-guard
+///    generation is allocated;
+/// 3. readiness plus publish/rollback.
+///
+/// A mutation therefore cannot commit in the old empty-handle window: it
+/// either won the lane first (and step 1 sees its final document or its
+/// already-installed handle) or waits until this generation is stored, at
+/// which point its normal `stop_tun` owns teardown. Holding the lane can
+/// delay config API mutations by the TUN readiness wait; that is deliberate
+/// because the alternative is an unowned system-DNS write.
+///
+/// `early_binding` is consumed exactly once here: either the spawned
+/// listener adopts it, or it is dropped before this function returns. It
+/// must never survive as a hidden older owner that can reappear after the
+/// committed configuration's own listener/binding goes away.
+#[cfg(feature = "listener-tun")]
+async fn run_startup_tun_generation<F, Fut>(
+    tunnel: &Tunnel,
+    raw_config: &RwLock<meow_config::raw::RawConfig>,
+    early_binding: EarlyOutboundBinding,
+    spawn: F,
+) where
+    F: FnOnce(meow_config::TunConfig, meow_common::SnifferConfig, EarlyOutboundBinding) -> Fut,
+    Fut: std::future::Future<Output = Result<meow_tunnel::TunHandle, String>>,
+{
+    let _mutation = meow_api::routes::CONFIG_MUTATION.lock().await;
+
+    if matches!(tunnel.tun_owner(), Some(meow_tunnel::TunOwner::TopLevel)) {
+        // A mutation that won the lane before startup and changed the TUN
+        // shape already spawned and published its own generation. Startup
+        // has no independent device to build; keeping the boot binding
+        // underneath that generation would resurrect it when the winner's
+        // binding is dropped.
+        drop(early_binding);
+        info!("top-level TUN startup satisfied by the committed mutation's listener");
+        return;
+    }
+
+    let inputs = {
+        let committed = raw_config.read();
+        committed_startup_tun_inputs(&committed)
+    };
+    let (startup_tun, sniffer) = match inputs {
+        Ok(Some(inputs)) => inputs,
+        Ok(None) => {
+            drop(early_binding);
+            info!("top-level TUN startup skipped: committed config no longer enables it");
+            return;
+        }
+        Err(message) => {
+            drop(early_binding);
+            error!("TUN startup configuration is invalid: {message}");
+            meow_api::routes::tun_failed(format!(
+                "TUN failed to start and was turned off: {message}"
+            ));
+            rollback_committed_enable(tunnel, raw_config);
+            return;
+        }
+    };
+
+    let result = spawn(startup_tun.clone(), sniffer, early_binding).await;
+    match result {
+        Ok(handle) => {
+            publish_tun_if_committed_locked(tunnel, raw_config, &startup_tun, handle).await;
+        }
+        Err(message) => {
+            if message.contains("wintun.dll") {
+                error!("TUN listener failed to start: {message}");
+            } else {
+                error!(
+                    "TUN listener failed to start: {message} — \
+                     check permissions / admin / CAP_NET_ADMIN"
+                );
+            }
+            meow_api::routes::tun_failed(format!(
+                "TUN failed to start and was turned off: {message}"
+            ));
+            rollback_committed_enable(tunnel, raw_config);
+        }
+    }
 }
 
 /// Spawn a named `listeners: type: tun` device and publish it as the
@@ -3677,14 +3786,14 @@ mod tests {
     /// `tun.enable`.
     #[cfg(feature = "listener-tun")]
     mod tun_startup {
-        use crate::{publish_tun_if_committed, rollback_tun_enable};
+        use crate::{publish_tun_if_committed, rollback_tun_enable, run_startup_tun_generation};
         use meow_common::DnsMode;
         use meow_config::raw::RawConfig;
         use meow_dns::Resolver;
         use meow_trie::DomainTrie;
         use meow_tunnel::{TunHandle, Tunnel};
         use parking_lot::RwLock;
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
         fn test_tunnel() -> Tunnel {
@@ -3726,6 +3835,81 @@ mod tests {
                 udp_flows: Arc::new(AtomicUsize::new(0)),
             };
             (handle, rx)
+        }
+
+        /// r11: the startup generation must be inside the config-mutation
+        /// lane from its committed-config decision through readiness and
+        /// publish. Otherwise a PUT committed in the empty-handle window can
+        /// revoke only older guard generations, while this listener's later
+        /// generation still writes system DNS.
+        #[tokio::test]
+        async fn startup_generation_holds_config_mutation_lane_until_publish() {
+            assert!(
+                meow_api::routes::CONFIG_MUTATION.try_lock().is_ok(),
+                "test requires the mutation lane to start free"
+            );
+            let tunnel = test_tunnel();
+            let raw = raw_with_tun("tun:\n  enable: true\n  mtu: 1500\n");
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let task_tunnel = tunnel.clone();
+            let task_raw = Arc::clone(&raw);
+            let startup = tokio::spawn(async move {
+                run_startup_tun_generation(
+                    &task_tunnel,
+                    &task_raw,
+                    None,
+                    move |_tun, _sniffer, binding| async move {
+                        assert!(binding.is_none());
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.await;
+                        let (handle, _drop_rx) = pending_handle();
+                        Ok::<_, String>(handle)
+                    },
+                )
+                .await;
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+                .await
+                .expect("startup generation did not reach its readiness wait")
+                .expect("startup entry signal");
+            assert!(
+                meow_api::routes::CONFIG_MUTATION.try_lock().is_err(),
+                "the config-mutation lane must stay held across TUN readiness"
+            );
+            let _ = release_tx.send(());
+            tokio::time::timeout(std::time::Duration::from_secs(5), startup)
+                .await
+                .expect("startup generation did not finish")
+                .expect("startup task panicked");
+            assert!(tunnel.has_tun(), "the fake ready handle should publish");
+
+            tunnel.stop_tun().await;
+        }
+
+        /// If a mutation already won the lane and committed `enable: false`,
+        /// the boot-time `enable: true` startup path must not build a stale
+        /// generation once it finally enters the lane.
+        #[tokio::test]
+        async fn startup_generation_uses_committed_config_not_boot_intent() {
+            let tunnel = test_tunnel();
+            let raw = raw_with_tun("tun:\n  enable: false\n");
+            let spawned = Arc::new(AtomicUsize::new(0));
+            let spawned_in_closure = Arc::clone(&spawned);
+
+            run_startup_tun_generation(&tunnel, &raw, None, move |_tun, _sniffer, _binding| {
+                let spawned_in_closure = Arc::clone(&spawned_in_closure);
+                async move {
+                    spawned_in_closure.fetch_add(1, Ordering::Relaxed);
+                    let (handle, _drop_rx) = pending_handle();
+                    Ok::<_, String>(handle)
+                }
+            })
+            .await;
+
+            assert_eq!(spawned.load(Ordering::Relaxed), 0);
+            assert!(!tunnel.has_tun());
         }
 
         #[tokio::test]
