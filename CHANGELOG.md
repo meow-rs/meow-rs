@@ -60,6 +60,9 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- Resolve cold proxy server hostnames through applicable unproxied DNS
+  upstreams before falling back to system DNS during a DNS-via-proxy dial.
+
 - Accept quoted decimal outbound proxy ports in static nodes and providers, with separate diagnostics for missing, invalid, and out-of-range values.
 
 - Use the requested destination port when the vendored `meow-anytls`

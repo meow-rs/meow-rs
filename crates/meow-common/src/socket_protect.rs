@@ -79,14 +79,46 @@ pub trait HostResolver: Send + Sync {
     /// static mappings, warm cache — without any lookup that could itself
     /// need an outbound dial.
     ///
-    /// Consulted instead of [`Self::resolve_all`] when the hook is re-entered
-    /// — a nameserver that dials a proxy to answer a query, for the very
-    /// hostname that proxy is reached at. `None` means "nothing known", and the
-    /// caller falls through to the system resolver. The default answers
-    /// nothing, which is always safe.
+    /// This is the synchronous seed for [`Self::resolve_all_bootstrap`].
+    /// `None` means "nothing known". The default answers nothing, which is
+    /// always safe.
     fn resolve_all_local(&self, host: &str) -> Option<Vec<IpAddr>> {
         let _ = host;
         None
+    }
+
+    /// Resolve `host` through sources that cannot re-enter this hook —
+    /// statically known answers and, for implementations backed by a DNS
+    /// resolver, its unproxied bootstrap upstreams. Implementations must not
+    /// call [`Self::resolve_all`] here: this method is consulted precisely
+    /// when an unrestricted lookup could wait on itself.
+    ///
+    /// `None` means the bootstrap-safe sources know nothing usable, and the
+    /// caller falls through to the system resolver. The default uses only
+    /// [`Self::resolve_all_local`], preserving the pre-bootstrap behavior for
+    /// hooks that have no safe upstream view.
+    async fn resolve_all_bootstrap(&self, host: &str) -> Option<Vec<IpAddr>> {
+        self.resolve_all_local(host)
+    }
+
+    /// [`Self::resolve_all_bootstrap`] constrained by the dialing node's
+    /// `ip-version`. Exact-family modes make a wrong-family-only upstream
+    /// answer a bootstrap miss, so the caller still falls through to the
+    /// system resolver; prefer modes admit both families by design.
+    async fn resolve_all_bootstrap_for(
+        &self,
+        host: &str,
+        ip_version: IpVersion,
+    ) -> Option<Vec<IpAddr>> {
+        self.resolve_all_bootstrap(host).await.map(|ips| {
+            ips.into_iter()
+                .filter(|ip| match ip_version {
+                    IpVersion::Ipv4 => ip.to_canonical().is_ipv4(),
+                    IpVersion::Ipv6 => ip.to_canonical().is_ipv6(),
+                    IpVersion::Dual | IpVersion::Ipv4Prefer | IpVersion::Ipv6Prefer => true,
+                })
+                .collect()
+        })
     }
 }
 
@@ -174,13 +206,9 @@ tokio::task_local! {
 /// `Resolver::resolve_ips` directly (e.g. `DirectAdapter`'s injected
 /// resolver) is not inside a hook call, so the fence above cannot see the
 /// re-entry. The DNS exchange therefore marks the whole `proxy.dial_tcp`
-/// with this task-local; `Resolver::resolve_ips` checks it at entry and,
-/// instead of running the upstream pipeline — whose single-flight
-/// `inflight` entry the outer lookup may already hold — answers from
-/// `resolve_ips_local` (`hosts:` + cache) and falls back to the system
-/// resolver on a miss. `#DIRECT` + domain upstream stays a degraded
-/// configuration (the proxy resolves locally anyway); IP-literal
-/// upstreams are unaffected.
+/// with this task-local. `Resolver::resolve_ips` checks hosts and cache
+/// first, then queries unproxied nameservers without joining the outer
+/// query's single-flight entry. The system resolver is the last resort.
 pub fn in_dns_via_proxy_dial() -> bool {
     IN_DNS_VIA_PROXY_DIAL.try_with(|()| ()).is_ok()
 }
@@ -215,6 +243,104 @@ pub fn in_proxy_server_resolution() -> bool {
 /// fence-exempt proxy-server lookup is allowed to take.
 pub async fn proxy_server_resolution_scope<F: std::future::Future>(fut: F) -> F::Output {
     IN_PROXY_SERVER_RESOLUTION.scope((), fut).await
+}
+
+tokio::task_local! {
+    /// The requesting dial's family constraint, carried as resolution
+    /// metadata while a host-resolver hook runs. This is deliberately not
+    /// part of the DNS plumbing [`DialerOpts`] scope: node socket options
+    /// must not steer shared resolver traffic, but an exact `ip-version`
+    /// still decides whether a bootstrap answer is usable by the dial that
+    /// requested the lookup.
+    static RESOLUTION_FAMILY: IpVersion;
+}
+
+/// The family constraint carried by the enclosing host-resolution operation,
+/// if one is active.
+pub fn resolution_family() -> Option<IpVersion> {
+    RESOLUTION_FAMILY.try_with(|family| *family).ok()
+}
+
+/// Run `fut` with `family` visible as resolution metadata.
+pub async fn resolution_family_scope<F: std::future::Future>(
+    family: IpVersion,
+    fut: F,
+) -> F::Output {
+    RESOLUTION_FAMILY.scope(family, fut).await
+}
+
+/// The family constraint a bootstrap lookup should use. An exact constraint
+/// in the nearest dial scope wins — a chained proxy hop may have its own
+/// requirement — while the hook metadata fills the exact family that
+/// [`DialerOpts::global_only`] cannot represent for the requesting dial.
+pub fn requested_ip_version() -> IpVersion {
+    let scoped = dialer_opts().ip_version;
+    if matches!(scoped, IpVersion::Ipv4 | IpVersion::Ipv6) {
+        scoped
+    } else {
+        resolution_family().unwrap_or(scoped)
+    }
+}
+
+/// Family used to filter a completed resolution. Re-entered hook lookups
+/// still run inside the plumbing `global_only` scope, so they must use the
+/// same carried metadata as their bootstrap probe; a primary hook result is
+/// filtered only after that scope has ended and therefore uses the caller's
+/// own dial scope.
+fn result_filter_ip_version() -> IpVersion {
+    if in_host_resolver() {
+        requested_ip_version()
+    } else {
+        dialer_opts().ip_version
+    }
+}
+
+/// Snapshot of the resolver re-entry fences that a spawned driver task cannot
+/// inherit. The DNS-via-proxy marker is deliberately absent: the driver
+/// installs that itself around the adapter dial it performs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResolutionFence {
+    /// Already inside a host-resolver hook call.
+    pub in_host_resolver: bool,
+    /// The one proxy-server pipeline exemption has already been used.
+    pub in_proxy_server_resolution: bool,
+}
+
+impl ResolutionFence {
+    /// Conservative union across queries sharing one connection generation:
+    /// if any live query arrived under a fence, establishment must honor it.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            in_host_resolver: self.in_host_resolver || other.in_host_resolver,
+            in_proxy_server_resolution: self.in_proxy_server_resolution
+                || other.in_proxy_server_resolution,
+        }
+    }
+}
+
+/// Capture the current resolver re-entry fence state.
+pub fn resolution_fence() -> ResolutionFence {
+    ResolutionFence {
+        in_host_resolver: in_host_resolver(),
+        in_proxy_server_resolution: in_proxy_server_resolution(),
+    }
+}
+
+/// Run `fut` with a previously captured [`ResolutionFence`] restored.
+pub async fn resolution_fence_scope<F: std::future::Future>(
+    fence: ResolutionFence,
+    fut: F,
+) -> F::Output {
+    match (fence.in_host_resolver, fence.in_proxy_server_resolution) {
+        (true, true) => {
+            IN_HOST_RESOLVER
+                .scope((), IN_PROXY_SERVER_RESOLUTION.scope((), fut))
+                .await
+        }
+        (true, false) => IN_HOST_RESOLVER.scope((), fut).await,
+        (false, true) => IN_PROXY_SERVER_RESOLUTION.scope((), fut).await,
+        (false, false) => fut.await,
+    }
 }
 
 // ─── Per-node dialer options (issue #974) ──────────────────────────────────
@@ -1179,6 +1305,23 @@ fn apply_interface_binding(
     }
 }
 
+/// Run a re-entrant bootstrap lookup under the same DNS-plumbing socket
+/// scope as [`resolve_via_hook`]. The caller is already inside
+/// [`IN_HOST_RESOLVER`]; repeating that scope is unnecessary, but upstream
+/// sockets still need the node's dialer options and carrier cell stripped.
+async fn resolve_bootstrap_via_hook(
+    r: &dyn HostResolver,
+    host: &str,
+    ip_version: IpVersion,
+) -> Option<Vec<IpAddr>> {
+    dialer_opts_scope(
+        DialerOpts::global_only(),
+        BRUTAL_CARRIER.scope(None, r.resolve_all_bootstrap_for(host, ip_version)),
+    )
+    .await
+    .filter(|ips| !ips.is_empty())
+}
+
 /// Single resolution chokepoint shared by [`connect_tcp_host`],
 /// [`resolve_host`] and [`resolve_host_all`]. Resolution order:
 ///
@@ -1207,13 +1350,16 @@ async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     }
 
     // Every resolution path — hook, hook re-entry, system — converges here
-    // so the scope's `ip-version` filter applies once to them all
-    // (spec-delta for issue #974: the hook path must not escape it).
+    // so the applicable `ip-version` filter applies once to them all. For
+    // re-entry that family is resolution metadata rather than the plumbing
+    // `global_only` scope (spec-delta for issue #974: the hook path must
+    // not escape it).
     let addrs = match host_resolver() {
         Some(r) if in_host_resolver() => {
-            // Re-entered: answer from what the hook already knows, and only
-            // fall through to the system resolver when it knows nothing.
-            match r.resolve_all_local(host).filter(|ips| !ips.is_empty()) {
+            // Re-entered: use only the hook's bootstrap-safe view, never the
+            // unrestricted resolver pipeline that may already be waiting on
+            // this dial. The system resolver remains the final fallback.
+            match resolve_bootstrap_via_hook(r.as_ref(), host, requested_ip_version()).await {
                 Some(ips) => ips
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, port))
@@ -1234,7 +1380,7 @@ async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 
     // The `ip-version` constraint is per-name, not per-port — the wrap
     // names the host only.
-    apply_ip_version_filter(addrs, dialer_opts().ip_version)
+    apply_ip_version_filter(addrs, result_filter_ip_version())
         .map_err(|e| io::Error::new(e.kind(), format!("resolve {host}: {e}")))
 }
 
@@ -1324,10 +1470,10 @@ async fn resolve_addrs_system(host: &str, port: u16) -> io::Result<Vec<SocketAdd
 /// `IN_HOST_RESOLVER` scope `resolve_via_hook` applies to the global
 /// hook: an *unscoped* `resolve_all` would let a `#PROXY`-tagged nameserver
 /// inside the hook re-enter this very dial and deadlock on the resolver's
-/// single-flight map (see `in_host_resolver`). A re-entrant call answers
-/// from `resolve_all_local` — what the hook already holds — then falls back
-/// to the system resolver, matching `resolve_addrs`'s re-entry arm. Literal
-/// hosts short-circuit before any hook, also as `resolve_addrs` does.
+/// single-flight map (see `in_host_resolver`). A re-entrant call uses the
+/// hook's bootstrap-safe view, then falls back to the system resolver,
+/// matching `resolve_addrs`'s re-entry arm. Literal hosts short-circuit
+/// before any hook, also as `resolve_addrs` does.
 pub async fn resolve_host_all_via(
     r: &dyn HostResolver,
     host: &str,
@@ -1337,7 +1483,7 @@ pub async fn resolve_host_all_via(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let addrs = if in_host_resolver() {
-        match r.resolve_all_local(host).filter(|ips| !ips.is_empty()) {
+        match resolve_bootstrap_via_hook(r, host, requested_ip_version()).await {
             Some(ips) => ips
                 .into_iter()
                 .map(|ip| SocketAddr::new(ip, port))
@@ -1357,9 +1503,10 @@ pub async fn resolve_host_all_via(
         resolve_via_hook(r, host, port).await?
     };
     // The injected-resolver path resolves the same node-level names
-    // `resolve_addrs` does (the WireGuard endpoint), so the dial scope's
-    // `ip-version` filters it identically (issue #974).
-    apply_ip_version_filter(addrs, dialer_opts().ip_version)
+    // `resolve_addrs` does (the WireGuard endpoint). Primary lookups use the
+    // dial scope's `ip-version`; re-entered lookups use the carried family
+    // metadata because the plumbing scope is deliberately `global_only`.
+    apply_ip_version_filter(addrs, result_filter_ip_version())
         .map_err(|e| io::Error::new(e.kind(), format!("resolve {host}: {e}")))
 }
 
@@ -1373,10 +1520,11 @@ pub async fn resolve_host_all_via(
 /// node `interface-name`/`routing-mark` must not steer them (a node bound
 /// to an interface the DNS upstream is unreachable over would break its
 /// own resolution; mihomo resolves through the central resolver without
-/// node fields, issue #974). The node's `ip-version` is unaffected: it
-/// filters this call's *result* in `resolve_addrs`, on this side of the
-/// scope — and a `#PROXY` upstream's `WrappedProxy` still installs the
-/// carrying node's own scope over this one.
+/// node fields, issue #974). The node's `ip-version` is not a socket
+/// option, so it travels separately as resolution metadata: bootstrap
+/// re-entry uses it to decide whether an answer is usable, while the
+/// result itself is still filtered in `resolve_addrs` on this side of
+/// the scope.
 async fn resolve_via_hook(
     r: &dyn HostResolver,
     host: &str,
@@ -1387,9 +1535,13 @@ async fn resolve_via_hook(
     // brutal-mux node opens *its own* session (and carrier cell), while a
     // non-mux upstream's sockets are DNS plumbing — never the dialing
     // node's egress, exactly like the `global_only` dialer opts.
+    let requested_family = dialer_opts().ip_version;
     let ips = dialer_opts_scope(
         DialerOpts::global_only(),
-        BRUTAL_CARRIER.scope(None, IN_HOST_RESOLVER.scope((), r.resolve_all(host))),
+        resolution_family_scope(
+            requested_family,
+            BRUTAL_CARRIER.scope(None, IN_HOST_RESOLVER.scope((), r.resolve_all(host))),
+        ),
     )
     .await?;
     if ips.is_empty() {
@@ -2626,6 +2778,140 @@ mod tests {
             "the nested hop must take the hook's local answer, not the OS resolver"
         );
 
+        clear_host_resolver();
+    }
+
+    /// A re-entered production hook may have an unproxied bootstrap upstream
+    /// even when its synchronous local view is empty. The nested dial must
+    /// use that bootstrap-only view — not the system resolver immediately,
+    /// and never the unrestricted hook pipeline that could wait on itself.
+    struct BootstrapAnswerResolver {
+        resolve_calls: AtomicUsize,
+        bootstrap_calls: AtomicUsize,
+        inner: parking_lot::Mutex<Option<io::Result<Vec<SocketAddr>>>>,
+    }
+    #[async_trait]
+    impl HostResolver for BootstrapAnswerResolver {
+        async fn resolve(&self, host: &str) -> io::Result<IpAddr> {
+            self.resolve_all(host).await.map(|ips| ips[0])
+        }
+
+        async fn resolve_all(&self, _host: &str) -> io::Result<Vec<IpAddr>> {
+            self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+            *self.inner.lock() = Some(resolve_host_all("node.example", 8388).await);
+            Ok(vec![IpAddr::from([203, 0, 113, 7])])
+        }
+
+        async fn resolve_all_bootstrap(&self, _host: &str) -> Option<Vec<IpAddr>> {
+            self.bootstrap_calls.fetch_add(1, Ordering::SeqCst);
+            Some(vec![IpAddr::from([192, 0, 2, 55])])
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_dial_uses_the_hooks_bootstrap_answer() {
+        let _g = LOCK.lock().await;
+        clear_host_resolver();
+        let r = Arc::new(BootstrapAnswerResolver {
+            resolve_calls: AtomicUsize::new(0),
+            bootstrap_calls: AtomicUsize::new(0),
+            inner: parking_lot::Mutex::new(None),
+        });
+        set_host_resolver(Arc::clone(&r) as Arc<dyn HostResolver>);
+
+        resolve_host_all("proxy.example", 443).await.unwrap();
+
+        assert_eq!(
+            r.resolve_calls.load(Ordering::SeqCst),
+            1,
+            "the nested hop must not re-enter the unrestricted hook"
+        );
+        assert_eq!(r.bootstrap_calls.load(Ordering::SeqCst), 1);
+        let inner = r.inner.lock().take().unwrap().unwrap();
+        assert_eq!(
+            inner,
+            vec![SocketAddr::from(([192, 0, 2, 55], 8388))],
+            "the nested hop must use the bootstrap-only answer"
+        );
+
+        clear_host_resolver();
+    }
+
+    /// The first-order hook call strips node socket options for DNS plumbing,
+    /// but the family constraint is resolution metadata and must still reach
+    /// the nested bootstrap lookup. This models the self-referential
+    /// `#PROXY` nameserver path before any adapter re-installs its own scope.
+    struct BootstrapFamilyProbe {
+        versions: parking_lot::Mutex<Vec<IpVersion>>,
+    }
+    #[async_trait]
+    impl HostResolver for BootstrapFamilyProbe {
+        async fn resolve(&self, host: &str) -> io::Result<IpAddr> {
+            self.resolve_all(host).await.map(|ips| ips[0])
+        }
+
+        async fn resolve_all(&self, _host: &str) -> io::Result<Vec<IpAddr>> {
+            // Re-enter while the primary hook scope is active. The host is
+            // localhost only so the system fallback remains hermetic; the
+            // assertion below is on the family passed to bootstrap.
+            let _ = resolve_host_all("localhost", 8388).await;
+            Ok(vec![IpAddr::from([203, 0, 113, 7])])
+        }
+
+        async fn resolve_all_bootstrap(&self, _host: &str) -> Option<Vec<IpAddr>> {
+            Some(vec![IpAddr::V6(Ipv6Addr::LOCALHOST)])
+        }
+
+        async fn resolve_all_bootstrap_for(
+            &self,
+            host: &str,
+            ip_version: IpVersion,
+        ) -> Option<Vec<IpAddr>> {
+            self.versions.lock().push(ip_version);
+            // Mirror the trait default's exact-family filtering while
+            // recording the argument: exact ipv4 turns this AAAA-only answer
+            // into a bootstrap miss.
+            match ip_version {
+                IpVersion::Ipv4 | IpVersion::Ipv6 => {
+                    self.resolve_all_bootstrap(host).await.map(|ips| {
+                        ips.into_iter()
+                            .filter(|ip| {
+                                if ip_version == IpVersion::Ipv4 {
+                                    ip.to_canonical().is_ipv4()
+                                } else {
+                                    ip.to_canonical().is_ipv6()
+                                }
+                            })
+                            .collect()
+                    })
+                }
+                _ => self.resolve_all_bootstrap(host).await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn primary_hook_carries_the_nodes_family_into_nested_bootstrap() {
+        let _g = LOCK.lock().await;
+        clear_host_resolver();
+        let r = Arc::new(BootstrapFamilyProbe {
+            versions: parking_lot::Mutex::new(Vec::new()),
+        });
+        set_host_resolver(Arc::clone(&r) as Arc<dyn HostResolver>);
+        let node = DialerOpts {
+            ip_version: IpVersion::Ipv4,
+            ..Default::default()
+        };
+
+        dialer_opts_scope(node, resolve_host_all("proxy.example", 443))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            r.versions.lock().as_slice(),
+            &[IpVersion::Ipv4],
+            "global_only may strip socket options, not the resolution family"
+        );
         clear_host_resolver();
     }
 

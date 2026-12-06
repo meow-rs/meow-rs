@@ -31,6 +31,51 @@ use meow_transport::tls::{TlsConfig, TlsLayer};
 /// Default per-query timeout (matches the hickory-resolver value previously
 /// used in `Resolver::build_*`).
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+tokio::task_local! {
+    /// The earliest active DNS query deadline enclosing this task.
+    static QUERY_DEADLINE: tokio::time::Instant;
+}
+
+/// The deadline of the DNS query this task is answering, if one is active.
+/// Nested lookups take the earliest enclosing deadline rather than extending
+/// the caller's budget.
+pub(crate) fn active_query_deadline() -> Option<tokio::time::Instant> {
+    QUERY_DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
+/// Run `fut` with this query's deadline visible to nested bootstrap lookups.
+/// The timeout future itself still enforces the budget; the task-local only
+/// propagates it across adapter boundaries the timeout cannot name.
+pub(crate) async fn query_deadline_scope<F: Future>(timeout: Duration, fut: F) -> F::Output {
+    // tokio::time::timeout treats an overflowing deadline as "no timer".
+    // Not installing a new scope preserves the same meaning here — and keeps
+    // any earlier enclosing deadline visible instead of extending it.
+    let Some(own) = tokio::time::Instant::now().checked_add(timeout) else {
+        return fut.await;
+    };
+    query_deadline_at_scope(
+        active_query_deadline().map_or(own, |outer| outer.min(own)),
+        fut,
+    )
+    .await
+}
+
+/// Run `fut` under an already-computed query deadline. QUIC driver tasks use
+/// this to restore the deadline carried by the query that started a new
+/// connection generation; the long-lived task itself must not inherit it.
+///
+/// This stays a plain future adapter rather than an `async fn`: the extra
+/// state-machine layer is pure overhead at every call site, and debug builds
+/// materialize that nesting as native stack while the config parser polls
+/// its startup future chain.
+pub(crate) fn query_deadline_at_scope<F: Future>(
+    deadline: tokio::time::Instant,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    QUERY_DEADLINE.scope(deadline, fut)
+}
+
 /// Maximum number of *idle* pooled `tcp://` streams per [`DnsClient`].
 ///
 /// This bounds only the keep-alive pool: a stream is pushed on return
@@ -1251,9 +1296,12 @@ impl DnsClient {
         name: &Name,
         record_type: RecordType,
     ) -> Result<Message, ClientError> {
-        tokio::time::timeout(
+        query_deadline_scope(
             self.timeout,
-            self.query_parsed(Query::query(name.clone(), record_type)),
+            tokio::time::timeout(
+                self.timeout,
+                self.query_parsed(Query::query(name.clone(), record_type)),
+            ),
         )
         .await
         .map_err(|_| ClientError::Timeout(self.timeout))?
@@ -1302,12 +1350,17 @@ impl DnsClient {
         name: &str,
         ipv6_enabled: bool,
     ) -> Result<IpLookupResult, ClientError> {
-        tokio::time::timeout(
-            self.timeout,
-            self.lookup_ip_with_ipv6_inner(name, ipv6_enabled),
-        )
+        query_deadline_scope(self.timeout, async {
+            // The scope above has folded any enclosing tier/query deadline
+            // into the task-local. The family collector must finish at that
+            // earliest deadline itself: an outer tier boundary can then
+            // harvest a completed positive family instead of dropping the
+            // whole joined lookup while the other family is silent.
+            let deadline = active_query_deadline();
+            self.lookup_ip_with_ipv6_inner(name, ipv6_enabled, self.timeout, deadline)
+                .await
+        })
         .await
-        .map_err(|_| ClientError::Timeout(self.timeout))?
     }
 
     pub(crate) async fn lookup_family(
@@ -1411,6 +1464,8 @@ impl DnsClient {
         &self,
         name: &str,
         ipv6_enabled: bool,
+        timeout: Duration,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<IpLookupResult, ClientError> {
         // Query A and AAAA in parallel when IPv6 is enabled so callers
         // (notably `resolve_ips` → `DirectAdapter::dial_tcp`) receive *both*
@@ -1424,9 +1479,15 @@ impl DnsClient {
         // written to the shared cache.
         if !ipv6_enabled {
             // IPv4-only path: a single A query, no AAAA.
-            let answer = match self.query_inner(name, RecordType::A).await {
-                Ok(message) => classify_family_message(&message),
-                Err(error) => return Err(error),
+            let query = self.query_inner(name, RecordType::A);
+            let answer = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, query).await,
+                None => tokio::time::timeout(timeout, query).await,
+            };
+            let answer = match answer {
+                Ok(Ok(message)) => classify_family_message(&message),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(ClientError::Timeout(timeout)),
             };
             let (ips, ttl) = match &answer {
                 FamilyAnswer::Answer { ips, ttl } => (ips.clone(), *ttl),
@@ -1443,11 +1504,33 @@ impl DnsClient {
             });
         }
 
-        // Dual-stack path: race A and AAAA concurrently.
-        let (v4_result, v6_result) = tokio::join!(
-            self.query_inner(name, RecordType::A),
-            self.query_inner(name, RecordType::AAAA)
-        );
+        // Dual-stack path: race A and AAAA concurrently. Keep any positive
+        // family answer that arrived before the shared deadline even when the
+        // other family never answers; cancelling the whole joined future
+        // would discard that usable partial answer.
+        let v4_query = self.query_inner(name, RecordType::A);
+        let v6_query = self.query_inner(name, RecordType::AAAA);
+        tokio::pin!(v4_query);
+        tokio::pin!(v6_query);
+        let timer = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, std::future::pending::<()>()),
+            None => tokio::time::timeout(timeout, std::future::pending::<()>()),
+        };
+        tokio::pin!(timer);
+        let mut v4_result = None;
+        let mut v6_result = None;
+        loop {
+            if v4_result.is_some() && v6_result.is_some() {
+                break;
+            }
+            tokio::select! {
+                result = &mut v4_query, if v4_result.is_none() => v4_result = Some(result),
+                result = &mut v6_query, if v6_result.is_none() => v6_result = Some(result),
+                _ = &mut timer => break,
+            }
+        }
+        let v4_result = v4_result.unwrap_or(Err(ClientError::Timeout(timeout)));
+        let v6_result = v6_result.unwrap_or(Err(ClientError::Timeout(timeout)));
         merge_family_results(v4_result, v6_result)
     }
 
@@ -1539,10 +1622,8 @@ impl DnsClient {
     /// [`meow_common::socket_protect::IN_DNS_VIA_PROXY_DIAL`]: a
     /// resolver-injected adapter (`DirectAdapter` with `resolve_ips`) that
     /// resolves its own dial target inside this dial re-enters
-    /// `Resolver::resolve_ips`, and the fence makes that re-entry answer
-    /// locally/system-side instead of re-running the upstream pipeline
-    /// that issued this query in the first place (self-deadlock
-    /// otherwise — see socket_protect.rs).
+    /// `Resolver::resolve_ips`. The fence lets that lookup use hosts,
+    /// cache and unproxied nameservers without waiting on the outer query.
     async fn proxy_dial(
         &self,
         proxy: &DnsProxy,
@@ -2191,7 +2272,8 @@ impl DnsClient {
             // fallback enough time to answer, or `prefer-h3` would turn a
             // dead UDP path into a dead resolver.
             let budget = self.timeout / 2;
-            let failure = match tokio::time::timeout(budget, upstream.exchange(wire)).await {
+            let exchange = query_deadline_scope(budget, upstream.exchange(wire));
+            let failure = match tokio::time::timeout(budget, exchange).await {
                 Ok(Ok(response)) => {
                     upstream.park_h3(false);
                     return decode_validated_response(&response, expected);
@@ -3789,6 +3871,48 @@ mod tests {
         assert_eq!(resp.queries.len(), 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn nested_query_deadline_scopes_keep_the_earliest_deadline() {
+        let start = tokio::time::Instant::now();
+        query_deadline_scope(Duration::from_secs(10), async {
+            assert_eq!(
+                active_query_deadline(),
+                Some(start + Duration::from_secs(10))
+            );
+            query_deadline_scope(Duration::from_secs(5), async {
+                assert_eq!(
+                    active_query_deadline(),
+                    Some(start + Duration::from_secs(5))
+                );
+                // An overflowing nested timeout installs no new deadline; the
+                // enclosing one remains visible instead of being extended.
+                query_deadline_scope(Duration::MAX, async {
+                    assert_eq!(
+                        active_query_deadline(),
+                        Some(start + Duration::from_secs(5))
+                    );
+                })
+                .await;
+            })
+            .await;
+            query_deadline_scope(Duration::from_secs(20), async {
+                assert_eq!(
+                    active_query_deadline(),
+                    Some(start + Duration::from_secs(10))
+                );
+            })
+            .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn huge_query_timeout_does_not_panic_installing_the_deadline() {
+        let client = DnsClient::rcode(ResponseCode::NoError).with_timeout(Duration::MAX);
+        let response = client.query("example.test", RecordType::A).await.unwrap();
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    }
+
     #[test]
     fn response_validation_rejects_mismatched_metadata_and_question() {
         let expected = expected("victim.example", RecordType::A, 0x1234);
@@ -4255,28 +4379,31 @@ mod tests {
         let server_requests = Arc::clone(&requests);
         tokio::spawn(async move {
             // A and AAAA ride separate connections (no pooling here), so the
-            // server accepts twice. The point under test is that the *client*
-            // covers both queries — issued concurrently, each on its own
-            // socket — with one overall timeout, not that they share a
-            // socket.
-            for expected in [RecordType::A, RecordType::AAAA] {
+            // server accepts twice. Handle them independently: dial order is
+            // unspecified, and serially sleeping on a first AAAA connection
+            // would prevent the concurrent A dial from ever being accepted.
+            // The point under test is that the *client* covers both queries
+            // with one overall timeout, not that they share a socket.
+            for _ in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let request = read_lp(&mut stream).await.unwrap();
-                let request = Message::from_bytes(&request).unwrap();
-                assert_eq!(request.queries[0].query_type, expected);
-                server_requests.fetch_add(1, Ordering::SeqCst);
-                if expected == RecordType::A {
-                    // Empty NOERROR (no address records) after 250 ms, so the
-                    // prefer-IPv4 path falls back to AAAA.
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let response = response_for(&request, request.metadata.id);
-                    write_lp(&mut stream, &response.to_bytes().unwrap())
-                        .await
-                        .unwrap();
-                } else {
-                    // AAAA never answers within the client budget.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                let server_requests = Arc::clone(&server_requests);
+                tokio::spawn(async move {
+                    let request = read_lp(&mut stream).await.unwrap();
+                    let request = Message::from_bytes(&request).unwrap();
+                    server_requests.fetch_add(1, Ordering::SeqCst);
+                    if request.queries[0].query_type == RecordType::A {
+                        // Empty NOERROR (no address records) after 250 ms, so the
+                        // prefer-IPv4 path falls back to AAAA.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let response = response_for(&request, request.metadata.id);
+                        write_lp(&mut stream, &response.to_bytes().unwrap())
+                            .await
+                            .unwrap();
+                    } else {
+                        // AAAA never answers within the client budget.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                });
             }
         });
 
@@ -5164,6 +5291,35 @@ mod tests {
         )
         .unwrap();
         assert!(r.ips.is_empty());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn dual_lookup_keeps_a_positive_family_when_the_other_times_out() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                if request.queries[0].query_type != RecordType::A {
+                    continue; // AAAA stays silent.
+                }
+                let mut response = response_for(&request, request.metadata.id);
+                response.add_answer(a_record("example.test", 60, [192, 0, 2, 7]));
+                server
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let result = DnsClient::udp(addr)
+            .with_timeout(Duration::from_millis(500))
+            .lookup_ip_with_ipv6("example.test", true)
+            .await
+            .expect("the completed A answer must survive the silent AAAA leg");
+        assert_eq!(result.ips, vec![IpAddr::from([192, 0, 2, 7])]);
+        assert!(result.v6.is_none(), "the timed-out family stays unknown");
     }
 }
 

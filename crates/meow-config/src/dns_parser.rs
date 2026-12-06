@@ -378,9 +378,9 @@ pub async fn parse_dns(
                 "dns.proxy-server-nameserver '{nameserver}' references proxy '{proxy}', but \
                  '{proxy}' is itself reached by hostname — resolving that hostname is what \
                  this nameserver exists to do, so the lookup re-enters the resolver, is \
-                 fenced to hosts: + cache, and falls through to the system resolver on a \
-                 miss. Pin the node's server in hosts:, give it an IP-literal server:, or \
-                 drop the proxy tag."
+                 fenced to unproxied bootstrap upstreams, and falls through to the system \
+                 resolver on a miss. Pin the node's server in hosts:, give it an IP-literal \
+                 server:, or drop the proxy tag."
             );
         }
         let proxy_policy = if let Some(map) = &effective_proxy_policy {
@@ -787,8 +787,8 @@ fn same_store(existing: Option<&std::path::Path>, wanted: Option<&std::path::Pat
 /// `meow_common::resolve_addrs` short-circuits literals, so the hook is never
 /// re-entered and the nameserver is genuinely reached through the proxy. It is
 /// circular when the node is reached by hostname: resolving *that* hostname
-/// routes back into this resolver, trips the re-entrancy fence, and degrades to
-/// `resolve_ips_local` (hosts: + warm cache) with a silent system-resolver
+/// routes back into this resolver, trips the re-entrancy fence, and uses only
+/// the bootstrap-safe unproxied tier pass before a silent system-resolver
 /// fallback on a miss. Groups report an empty `addr()` because the member is
 /// only chosen at dial time, so they count as circular too.
 ///

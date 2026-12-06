@@ -60,7 +60,15 @@ DNS-over-proxy creates one hard loop hazard:
 
 1. **Proxy-server hostnames must never resolve through a `#PROXY` client.** When the resolver dials a proxy adapter, it must use a *bootstrap* resolver that has no `#PROXY` entries. This is the same bootstrap path that already resolves `dns.google` for an encrypted upstream today (`resolver.rs:354–382`).
 
-   *Implemented as a runtime fence rather than a retained bootstrap pool.* Since proxy-server hostnames now resolve through the `meow_common::HostResolver` hook (i.e. through this resolver) on every platform, the cycle is detected where it forms: `resolve_addrs` marks its task while the hook runs, and a dial made under that mark — which is exactly a `#PROXY` upstream dialing its own proxy — is answered by `Resolver::resolve_ips_local` (`hosts:` trie + DNS cache, never an upstream query), falling through to the system resolver when nothing is known. This holds the invariant without keeping the throwaway bootstrap clients alive past construction, and without which the resolver's single-flight `inflight` entry would make the inner lookup wait on the outer one.
+   *Implemented as a runtime fence.* A DNS-via-proxy exchange marks the
+   adapter dial. Within that scope, `Resolver::resolve_ips` checks the
+   `hosts:` trie and DNS cache, then runs the applicable policy, main
+   and fallback tiers with only unproxied clients. The tier lookup
+   skips single-flight and cache writes, so it can resolve a hostname
+   already being queried by the outer exchange. The system resolver is
+   used if these tiers yield no usable address. The host-resolver hook
+   still uses the dedicated `proxy-server-nameserver` resolver when
+   configured.
 2. **Direct cycle detection**: if proxy `A` declares `dns: <anything>#A`, reject the config at load.
 3. **Indirect cycles** (A→B→A) are detected by walking the proxy `dns:` graph at config load. A cycle is a Class A error.
 

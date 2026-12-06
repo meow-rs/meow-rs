@@ -1,5 +1,8 @@
 use crate::cache::{DnsCache, DnsCacheSnapshotEntry, FamilyCacheHit, FamilyNeg, QueryFamilies};
-use crate::client::{prefer_errno, ClientError, DnsClient, FamilyAnswer, FamilySet};
+use crate::client::{
+    active_query_deadline, prefer_errno, ClientError, DnsClient, FamilyAnswer, FamilySet,
+    DEFAULT_QUERY_TIMEOUT,
+};
 use crate::fakeip::{Pool, Skipper};
 use crate::response_policy::{ResponseAction, ResponseRule};
 use crate::upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerUrl};
@@ -576,6 +579,64 @@ impl FamilySet {
 /// negative is returned.
 const NEGATIVE_GRACE_PERIOD: Duration = Duration::from_millis(300);
 
+/// Bootstrap is only the first of three operations that must fit in the
+/// caller's query or dial timeout: the bootstrap tiers, the system-resolver
+/// fallback, and the exchange waiting for this dial. Give the tiers at most
+/// one third of the earliest remaining deadline so an unresponsive bootstrap
+/// server cannot eat the enclosing budget. With no enclosing deadline, use
+/// the default query timeout as the budget.
+fn bootstrap_tier_budget() -> Duration {
+    let now = tokio::time::Instant::now();
+    let deadline = [active_query_deadline(), meow_common::dial::dial_deadline()]
+        .into_iter()
+        .flatten()
+        .min();
+    match deadline {
+        // An installed but expired enclosing deadline must not be mistaken
+        // for no deadline at all: expiry means there is no bootstrap budget.
+        Some(deadline) => deadline
+            .checked_duration_since(now)
+            .map_or(Duration::ZERO, |remaining| remaining / 3),
+        None => DEFAULT_QUERY_TIMEOUT / 3,
+    }
+}
+
+/// Equal per-tier shares keep every applicable bootstrap tier reachable inside
+/// the aggregate cap: a silent earlier tier may spend only its own share
+/// before the pipeline advances.
+fn bootstrap_per_tier_budget(budget: Duration, tiers: u32) -> Duration {
+    budget / tiers.max(1)
+}
+
+/// Exact node `ip-version` modes make a wrong-family-only bootstrap answer a
+/// miss. Prefer modes intentionally admit either family because the fallback
+/// family remains a valid dial candidate.
+fn filter_bootstrap_ip_version(
+    ips: Vec<IpAddr>,
+    ip_version: meow_common::IpVersion,
+) -> Option<Vec<IpAddr>> {
+    let filtered = match ip_version {
+        meow_common::IpVersion::Ipv4 => ips
+            .into_iter()
+            .filter(|ip| ip.to_canonical().is_ipv4())
+            .collect(),
+        meow_common::IpVersion::Ipv6 => ips
+            .into_iter()
+            .filter(|ip| ip.to_canonical().is_ipv6())
+            .collect(),
+        meow_common::IpVersion::Dual
+        | meow_common::IpVersion::Ipv4Prefer
+        | meow_common::IpVersion::Ipv6Prefer => ips,
+    };
+    (!filtered.is_empty()).then_some(filtered)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpstreamRouting {
+    All,
+    UnproxiedOnly,
+}
+
 /// Query a pool of clients in parallel for the requested family set `want`,
 /// returning `(set, error)`: the first positive resolution or, after a short
 /// grace period, the first definitive negative (review issue C: a fast
@@ -593,6 +654,7 @@ async fn query_pool_set(
     host: &str,
     want: QueryFamilies,
     ipv6_enabled: bool,
+    routing: UpstreamRouting,
 ) -> (Option<FamilySet>, Option<ClientError>) {
     if clients.is_empty() {
         return (None, None);
@@ -600,6 +662,9 @@ async fn query_pool_set(
     let started = tokio::time::Instant::now();
     let mut pending = FuturesUnordered::new();
     for client in clients {
+        if routing == UpstreamRouting::UnproxiedOnly && client.proxy().is_some() {
+            continue;
+        }
         pending.push(async move {
             let result = client.lookup_set(host, want, ipv6_enabled).await;
             (client, result)
@@ -689,6 +754,46 @@ async fn query_pool_set(
         }
     }
     (negative, upstream_err)
+}
+
+/// [`query_pool_set`] with an optional tier share. A timeout is just another
+/// upstream failure for tier traversal: bootstrap must advance to the next
+/// unproxied tier instead of letting a silent tier consume the aggregate cap.
+async fn query_pool_maybe_bounded(
+    clients: &[Arc<DnsClient>],
+    host: &str,
+    want: QueryFamilies,
+    ipv6_enabled: bool,
+    routing: UpstreamRouting,
+    tier_budget: Option<Duration>,
+) -> (Option<FamilySet>, Option<ClientError>) {
+    let query = query_pool_set(clients, host, want, ipv6_enabled, routing);
+    let Some(budget) = tier_budget else {
+        return query.await;
+    };
+    let own_deadline = tokio::time::Instant::now().checked_add(budget);
+    let deadline = match (active_query_deadline(), own_deadline) {
+        (Some(outer), Some(own)) => Some(outer.min(own)),
+        (Some(outer), None) => Some(outer),
+        (None, own) => own,
+    };
+    let Some(deadline) = deadline else {
+        return query.await;
+    };
+
+    // Use one exact deadline for the collector scope and the backstop, and
+    // poll the query first when both are ready. A dual-family client can then
+    // return the positive family it completed at that deadline; the timer
+    // remains only the cancellation backstop for a client that cannot finish.
+    let scoped = crate::client::query_deadline_at_scope(deadline, query);
+    tokio::pin!(scoped);
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
+    tokio::select! {
+        biased;
+        outcome = &mut scoped => outcome,
+        _ = &mut timer => (None, Some(ClientError::Timeout(budget))),
+    }
 }
 
 /// At most four addresses, then a count of the rest, for connection notes.
@@ -1118,8 +1223,14 @@ impl Resolver {
             // infrastructure connectivity.
             let mut map = HashMap::new();
             for host in &hostnames_needing_bootstrap {
-                let (set, err) =
-                    query_pool_set(&bootstrap_clients, host, QueryFamilies::BOTH, true).await;
+                let (set, err) = query_pool_set(
+                    &bootstrap_clients,
+                    host,
+                    QueryFamilies::BOTH,
+                    true,
+                    UpstreamRouting::All,
+                )
+                .await;
                 let first = set.and_then(|set| set.positive_ips().into_iter().next());
                 match first {
                     Some(ip) => {
@@ -1349,6 +1460,71 @@ impl Resolver {
         }
     }
 
+    /// Resolve `host` through bootstrap-safe sources only: `hosts:` and the
+    /// shared cache first, then the applicable policy/main/fallback tiers
+    /// with every proxied client removed. The tier pass bypasses
+    /// single-flight and never writes the shared cache — the caller may be
+    /// the outer lookup for this same name — and it runs under the global
+    /// DNS socket scope because upstream connections are shared resolver
+    /// plumbing, not the dialing node's egress. `None` means the bootstrap
+    /// sources produced no usable positive answer; whether to try the system
+    /// resolver is the caller's decision.
+    pub(crate) async fn resolve_ips_bootstrap_only(
+        &self,
+        host: &str,
+        ip_version: meow_common::IpVersion,
+    ) -> Option<Vec<IpAddr>> {
+        if let Some(ips) = self.resolve_ips_local(host) {
+            return filter_bootstrap_ip_version(ips, ip_version);
+        }
+        let lookup_host = match self
+            .use_hosts
+            .then(|| self.lookup_hosts_entry(host))
+            .flatten()
+        {
+            Some(HostsLookup::Alias(alias)) => alias,
+            _ => host,
+        };
+        let want = match ip_version {
+            meow_common::IpVersion::Ipv6 => QueryFamilies::IPV6,
+            meow_common::IpVersion::Dual
+            | meow_common::IpVersion::Ipv4Prefer
+            | meow_common::IpVersion::Ipv6Prefer
+                if self.ipv6 =>
+            {
+                QueryFamilies::BOTH
+            }
+            _ => QueryFamilies::IPV4,
+        };
+        let budget = bootstrap_tier_budget();
+        if budget.is_zero() {
+            return None;
+        }
+        // The outer query may already hold this name's single-flight
+        // entry. Run the tiers directly so this lookup neither waits on
+        // that entry nor publishes its bootstrap answer to the shared cache.
+        let bootstrap = meow_common::dialer_opts_scope(
+            meow_common::DialerOpts::global_only(),
+            meow_common::brutal_carrier_scope(
+                None,
+                self.pipeline_inner_tier_bounded(
+                    lookup_host,
+                    want,
+                    UpstreamRouting::UnproxiedOnly,
+                    Some(bootstrap_per_tier_budget(
+                        budget,
+                        self.bootstrap_tier_count(lookup_host),
+                    )),
+                ),
+            ),
+        );
+        let Ok((set, _)) = tokio::time::timeout(budget, bootstrap).await else {
+            return None;
+        };
+        set.and_then(|set| self.filter_enabled_ips(&set.positive_ips()))
+            .and_then(|ips| filter_bootstrap_ip_version(ips, ip_version))
+    }
+
     /// Resolve `host` to every enabled address.
     ///
     /// `Ok(Some(ips))` — at least one dialable address; `Ok(None)` — the
@@ -1360,17 +1536,14 @@ impl Resolver {
     /// `is_local_resource_error` intact instead of decaying into a
     /// "host unresolvable" member-health failure (#682).
     pub async fn resolve_ips(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
-        // A DNS-via-proxy exchange dialing through a resolver-injected
-        // adapter (e.g. `#DIRECT` whose `DirectAdapter` resolves its dial
-        // target through this very resolver) re-enters here *inside* the
-        // outer lookup — which may already hold this name's single-flight
-        // `inflight` entry. Running the upstream pipeline would deadlock
-        // the query that issued the dial. Answer from what the resolver
-        // already knows (`hosts:` + cache) and otherwise fall back to the
-        // system resolver: a proxied nameserver's domain is resolved
-        // remotely anyway, so this path only serves adapter dial targets.
         if meow_common::socket_protect::in_dns_via_proxy_dial() {
-            if let Some(ips) = self.resolve_ips_local(host) {
+            if let Some(ips) = self
+                .resolve_ips_bootstrap_only(
+                    host,
+                    meow_common::socket_protect::requested_ip_version(),
+                )
+                .await
+            {
                 return Ok(Some(ips));
             }
             let mut ips: Vec<IpAddr> = tokio::net::lookup_host((host, 0u16))
@@ -1547,16 +1720,11 @@ impl Resolver {
     /// Resolve a **proxy server** hostname (`meow_common::HostResolver` hook
     /// path) with one level of fence exemption.
     ///
-    /// A DNS-via-proxy exchange marks its whole adapter dial with
-    /// `in_dns_via_proxy_dial`. The adapter then resolves its own server
-    /// hostname through this resolver, which would fall back to the system
-    /// resolver and bypass `dns.proxy-server-nameserver` — the opposite of
-    /// what that key exists for, and on a VPN-captured device it re-opens the
-    /// bootstrap loop. Running the real pipeline is safe here: the lookup key
-    /// is the proxy's server name, not the in-flight query's name, so the
-    /// single-flight entry that issued the dial is not the one this lookup
-    /// waits on. [`meow_common::socket_protect::in_proxy_server_resolution`]
-    /// bounds it to a single level.
+    /// The dedicated `dns.proxy-server-nameserver` resolver has its own
+    /// single-flight entries and preserves its configured upstream routing,
+    /// cache and error behavior inside a DNS-via-proxy dial.
+    /// [`meow_common::socket_protect::in_proxy_server_resolution`] bounds
+    /// the exemption to one level.
     pub async fn resolve_ips_for_proxy_server(
         &self,
         host: &str,
@@ -1946,7 +2114,7 @@ impl Resolver {
                 key: guard_key,
                 _armed: (),
             };
-            let (set, err) = self.pipeline_inner(host, want).await;
+            let (set, err) = self.pipeline_inner(host, want, UpstreamRouting::All).await;
             // Only the publisher writes to the cache — including a partial
             // set observed alongside a failure, which a subscriber's cache
             // re-read can still pick up.
@@ -1970,6 +2138,32 @@ impl Resolver {
         self.policy
             .as_ref()
             .and_then(|p| p.lookup(host).map(|entry| (entry, p.exclusive)))
+    }
+
+    /// Number of serial bootstrap tiers that may run for `host`. Only tiers
+    /// with at least one unproxied upstream consume time under
+    /// `UpstreamRouting::UnproxiedOnly`; a tier made wholly of `#PROXY`
+    /// clients is skipped by the pool filter and must not dilute the shares
+    /// of tiers that can actually answer.
+    fn bootstrap_tier_count(&self, host: &str) -> u32 {
+        fn eligible(clients: &[Arc<DnsClient>]) -> bool {
+            clients.iter().any(|client| client.proxy().is_none())
+        }
+
+        let matched = self.policy_match(host);
+        if matches!(matched, Some((_, true)))
+            || self
+                .fallback_filter
+                .as_ref()
+                .is_some_and(|ff| ff.domain_gated(host))
+        {
+            return 1;
+        }
+        let policy =
+            u32::from(matches!(matched, Some((entry, false)) if eligible(&entry.nameservers)));
+        let main = u32::from(eligible(&self.main));
+        let fallback = u32::from(self.fallback.as_deref().is_some_and(eligible));
+        (policy + main + fallback).max(1)
     }
 
     /// A `debug!`/`conn_note!` pair for an exclusive match on a pool-less
@@ -2000,6 +2194,18 @@ impl Resolver {
         &self,
         host: &str,
         want: QueryFamilies,
+        routing: UpstreamRouting,
+    ) -> (Option<FamilySet>, Option<ClientError>) {
+        self.pipeline_inner_tier_bounded(host, want, routing, None)
+            .await
+    }
+
+    async fn pipeline_inner_tier_bounded(
+        &self,
+        host: &str,
+        want: QueryFamilies,
+        routing: UpstreamRouting,
+        tier_budget: Option<Duration>,
     ) -> (Option<FamilySet>, Option<ClientError>) {
         debug!(host, ?want, "DNS lookup");
 
@@ -2012,14 +2218,24 @@ impl Resolver {
             if entry.nameservers.is_empty() {
                 Self::note_empty_exclusive_pool(host);
             }
-            return query_pool_set(&entry.nameservers, host, want, self.ipv6).await;
+            return query_pool_maybe_bounded(
+                &entry.nameservers,
+                host,
+                want,
+                self.ipv6,
+                routing,
+                tier_budget,
+            )
+            .await;
         }
 
         // Domain-gate: skip primary entirely, go straight to fallback.
         if let Some(ff) = &self.fallback_filter {
             if ff.domain_gated(host) {
                 conn_note!(Dns, "fallback-filter sends {host} to the fallback servers");
-                return self.query_fallback_set(host, want).await;
+                return self
+                    .query_fallback_set(host, want, routing, tier_budget)
+                    .await;
             }
         }
 
@@ -2033,7 +2249,15 @@ impl Resolver {
         // Nameserver-policy lookup.
         if let Some((entry, _)) = matched {
             conn_note!(Dns, "nameserver-policy matched {host}");
-            let (set, err) = query_pool_set(&entry.nameservers, host, want, self.ipv6).await;
+            let (set, err) = query_pool_maybe_bounded(
+                &entry.nameservers,
+                host,
+                want,
+                self.ipv6,
+                routing,
+                tier_budget,
+            )
+            .await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2047,7 +2271,9 @@ impl Resolver {
                             "fallback-filter rejects {}; asking the fallback servers",
                             IpList(&set.positive_ips())
                         );
-                        let (set, err) = self.query_fallback_set(host, want).await;
+                        let (set, err) = self
+                            .query_fallback_set(host, want, routing, tier_budget)
+                            .await;
                         return (set, prefer_errno(err, upstream_err));
                     }
                     return (Some(set), upstream_err);
@@ -2061,7 +2287,9 @@ impl Resolver {
 
         // Global nameservers (parallel, first-positive / first-definitive-negative).
         {
-            let (set, err) = query_pool_set(&self.main, host, want, self.ipv6).await;
+            let (set, err) =
+                query_pool_maybe_bounded(&self.main, host, want, self.ipv6, routing, tier_budget)
+                    .await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2075,7 +2303,9 @@ impl Resolver {
                             "fallback-filter rejects {}; asking the fallback servers",
                             IpList(&set.positive_ips())
                         );
-                        let (set, err) = self.query_fallback_set(host, want).await;
+                        let (set, err) = self
+                            .query_fallback_set(host, want, routing, tier_budget)
+                            .await;
                         return (set, prefer_errno(err, upstream_err));
                     }
                     return (Some(set), upstream_err);
@@ -2087,7 +2317,9 @@ impl Resolver {
         }
 
         {
-            let (set, err) = self.query_fallback_set(host, want).await;
+            let (set, err) = self
+                .query_fallback_set(host, want, routing, tier_budget)
+                .await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2105,9 +2337,13 @@ impl Resolver {
         &self,
         host: &str,
         want: QueryFamilies,
+        routing: UpstreamRouting,
+        tier_budget: Option<Duration>,
     ) -> (Option<FamilySet>, Option<ClientError>) {
         match self.fallback.as_deref() {
-            Some(clients) => query_pool_set(clients, host, want, self.ipv6).await,
+            Some(clients) => {
+                query_pool_maybe_bounded(clients, host, want, self.ipv6, routing, tier_budget).await
+            }
             None => (None, None),
         }
     }
@@ -2523,7 +2759,9 @@ mod tests {
     use hickory_proto::rr::rdata::{A, AAAA, SOA};
     use hickory_proto::rr::{RData, Record};
     use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+    use std::future::Future;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn one_shot_a_upstream(
@@ -2550,6 +2788,97 @@ mod tests {
                 .unwrap();
         });
         addr
+    }
+
+    /// Persistent `tcp://` upstream answering every query with one A record,
+    /// counting accepted connections and queries.
+    async fn answering_tcp_a_upstream(
+        answer: Ipv4Addr,
+        accepted: Arc<AtomicUsize>,
+        queries: Arc<AtomicUsize>,
+    ) -> SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let queries = Arc::clone(&queries);
+                tokio::spawn(async move {
+                    loop {
+                        let mut len = [0u8; 2];
+                        if stream.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let mut request = vec![0u8; u16::from_be_bytes(len) as usize];
+                        if stream.read_exact(&mut request).await.is_err() {
+                            return;
+                        }
+                        queries.fetch_add(1, Ordering::SeqCst);
+                        let request = Message::from_bytes(&request).unwrap();
+                        let query = request.queries[0].clone();
+                        let mut response =
+                            Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                        response.add_query(query.clone());
+                        response.add_answer(Record::from_rdata(
+                            query.name,
+                            60,
+                            RData::A(A(answer)),
+                        ));
+                        let wire = response.to_bytes().unwrap();
+                        let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
+                        framed.extend_from_slice(&wire);
+                        if stream.write_all(&framed).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    tokio::task_local! {
+        static CAPTURE_DIALER_OPTS: ();
+    }
+
+    #[derive(Default)]
+    struct DialerOptsCaptureFactory {
+        seen: parking_lot::Mutex<Vec<meow_common::DialerOpts>>,
+    }
+
+    impl DialerOptsCaptureFactory {
+        fn capture(&self) {
+            if CAPTURE_DIALER_OPTS.try_with(|()| ()).is_ok() {
+                self.seen.lock().push(meow_common::dialer_opts());
+            }
+        }
+    }
+
+    impl crate::SocketFactory for DialerOptsCaptureFactory {
+        fn bind_udp(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = io::Result<tokio::net::UdpSocket>> + Send + '_>> {
+            self.capture();
+            Box::pin(meow_common::bind_udp(SocketAddr::from(([0u8; 4], 0))))
+        }
+
+        fn bind_udp_for_peer(
+            &self,
+            peer: IpAddr,
+        ) -> Pin<Box<dyn Future<Output = io::Result<tokio::net::UdpSocket>> + Send + '_>> {
+            self.capture();
+            Box::pin(meow_common::bind_udp_for_peer(peer))
+        }
+
+        fn connect_tcp(
+            &self,
+            addr: SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = io::Result<tokio::net::TcpStream>> + Send + '_>> {
+            self.capture();
+            Box::pin(async move { meow_common::connect_tcp(addr).await })
+        }
     }
 
     /// Persistent `tcp://` upstream answering every query with an empty
@@ -4503,6 +4832,61 @@ mod tests {
         (resolver, dials)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_tier_budget_ignores_a_fully_proxied_fallback_tier() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            // Later than the incorrectly halved 833 ms tier share, but well
+            // inside the single eligible tier's 1.66 s share of a 5 s query.
+            tokio::time::sleep(Duration::from_millis(950)).await;
+            let query = request.queries[0].clone();
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_query(query.clone());
+            response.add_answer(Record::from_rdata(
+                query.name,
+                60,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 13))),
+            ));
+            socket
+                .send_to(&response.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+
+        let mut resolver = Resolver::new(
+            vec![addr],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            false,
+        );
+        resolver.fallback = Some(vec![Arc::new(
+            DnsClient::udp("203.0.113.53:53".parse().unwrap()).with_proxy(Arc::new(ErrnoProxy {
+                health: meow_common::ProxyHealth::new(),
+                gate: None,
+                dials: Arc::new(AtomicUsize::new(0)),
+            })),
+        )]);
+
+        let answer = crate::client::query_deadline_scope(Duration::from_secs(5), async {
+            resolver
+                .resolve_ips_bootstrap_only("slow-main.test", meow_common::IpVersion::Dual)
+                .await
+        })
+        .await;
+        assert_eq!(
+            answer,
+            Some(vec![IpAddr::from([192, 0, 2, 13])]),
+            "a fallback tier with no unproxied upstream must not halve the main tier's budget"
+        );
+    }
+
     /// An `exclusive` policy confines a matched query to the entry's pool
     /// on both pipelines — the fallback-filter domain gate, the global
     /// main pool and the fallback pool are all skipped (the empty entry
@@ -4523,7 +4907,9 @@ mod tests {
                 },
             );
             resolver.policy = Some(policy);
-            resolver.pipeline_inner(host, QueryFamilies::IPV4).await;
+            resolver
+                .pipeline_inner(host, QueryFamilies::IPV4, UpstreamRouting::All)
+                .await;
             assert_eq!(main_dials.swap(0, Ordering::SeqCst) == 0, exclusive);
             resolver.forward_generic(host, &name, RecordType::TXT).await;
             assert_eq!(main_dials.swap(0, Ordering::SeqCst) == 0, exclusive);
@@ -4539,7 +4925,9 @@ mod tests {
                 domain,
                 geoip_reader: None,
             });
-            resolver.pipeline_inner(host, QueryFamilies::IPV4).await;
+            resolver
+                .pipeline_inner(host, QueryFamilies::IPV4, UpstreamRouting::All)
+                .await;
             assert_eq!(fallback_dials.swap(0, Ordering::SeqCst) == 0, exclusive);
             // The domain gate skips the main pool entirely — either
             // because the query went straight to the fallback (shared)
@@ -4551,7 +4939,11 @@ mod tests {
             assert_eq!(main_dials.swap(0, Ordering::SeqCst), 0);
 
             resolver
-                .pipeline_inner("unmatched.example", QueryFamilies::IPV4)
+                .pipeline_inner(
+                    "unmatched.example",
+                    QueryFamilies::IPV4,
+                    UpstreamRouting::All,
+                )
                 .await;
             assert!(main_dials.load(Ordering::SeqCst) > 0);
         }
@@ -4590,7 +4982,9 @@ mod tests {
                 domain: DomainTrie::new(),
                 geoip_reader: None,
             });
-            let (set, err) = resolver.pipeline_inner(host, QueryFamilies::IPV4).await;
+            let (set, err) = resolver
+                .pipeline_inner(host, QueryFamilies::IPV4, UpstreamRouting::All)
+                .await;
             let ips = set
                 .unwrap_or_else(|| panic!("a tier must answer the query: {err:?}"))
                 .positive_ips();
@@ -4876,13 +5270,8 @@ mod tests {
         .expect("skip_bootstrap build must succeed for proxied hostname");
     }
 
-    /// The DNS-via-proxy fence: inside `proxy.dial_tcp` a resolver
-    /// re-entry must never run the upstream pipeline — the `hosts:` +
-    /// cache path answers instead, and a miss falls back to the system
-    /// resolver (bounded, never deadlocked). The `dials` counter is the
-    /// teeth of the assertion: a disabled fence (`if false && …`) runs
-    /// the pipeline, the EMFILE-proxied main client dials, and the count
-    /// goes nonzero — timeout-pass alone never noticed.
+    /// The DNS-via-proxy fence keeps hosts answers authoritative and skips
+    /// the proxied client when a miss falls through to the system resolver.
     #[tokio::test]
     async fn resolve_ips_inside_dns_via_proxy_dial_answers_locally() {
         let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
@@ -4925,8 +5314,349 @@ mod tests {
         assert_eq!(
             dials.load(Ordering::SeqCst),
             0,
-            "fenced lookups must never reach proxy.dial_tcp — the \
-             pipeline ran (fence bypassed) if this is nonzero"
+            "fenced lookups must never reach proxy.dial_tcp"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_proxy_bootstrap_uses_unproxied_nameserver() {
+        use meow_common::HostResolver;
+        use tokio::sync::mpsc;
+
+        struct HostnameProxy {
+            resolver: std::sync::Weak<Resolver>,
+            bootstrap: mpsc::Sender<io::Result<Vec<IpAddr>>>,
+            health: meow_common::ProxyHealth,
+            dials: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl meow_common::ProxyAdapter for HostnameProxy {
+            fn name(&self) -> &str {
+                "test-proxy"
+            }
+            fn adapter_type(&self) -> meow_common::AdapterType {
+                meow_common::AdapterType::Socks5
+            }
+            fn addr(&self) -> &str {
+                "localhost"
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(
+                &self,
+                _metadata: &meow_common::Metadata,
+            ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+                assert_eq!(
+                    self.dials.fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "recursive proxy dial"
+                );
+                let hook = crate::ResolverHostHook::new(self.resolver.upgrade().unwrap());
+                self.bootstrap
+                    .send(hook.resolve_all(self.addr()).await)
+                    .await
+                    .unwrap();
+                // Keep the outer query in flight while the test checks the
+                // bootstrap result and the shared cache.
+                std::future::pending().await
+            }
+            async fn dial_udp(
+                &self,
+                _metadata: &meow_common::Metadata,
+            ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+                unreachable!("the fixture uses a TCP nameserver")
+            }
+            fn health(&self) -> &meow_common::ProxyHealth {
+                &self.health
+            }
+        }
+
+        impl meow_common::Proxy for HostnameProxy {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        // Unlike the system's loopback answer for localhost, the mock DNS
+        // answer is a documentation address. No dial uses that address.
+        let expected = Ipv4Addr::new(192, 0, 2, 17);
+        let direct = one_shot_a_upstream(ResponseCode::NoError, Some(expected)).await;
+        let (bootstrap, mut result) = mpsc::channel(1);
+        let resolver = Arc::new_cyclic(|resolver| {
+            let proxy = Arc::new(HostnameProxy {
+                resolver: std::sync::Weak::clone(resolver),
+                bootstrap,
+                health: meow_common::ProxyHealth::new(),
+                dials: AtomicUsize::new(0),
+            });
+            let mut dns = Resolver::new(
+                vec![],
+                vec![direct],
+                DnsMode::Normal,
+                DomainTrie::new(),
+                true,
+                false,
+            );
+            dns.main
+                .push(Arc::new(DnsClient::tcp(direct).with_proxy(proxy)));
+            dns
+        });
+
+        // The outer A lookup and the proxy-server lookup have the same
+        // name, so joining the outer query's flight would deadlock the dial.
+        let ips = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                ips = result.recv() => ips.unwrap().unwrap(),
+                outer = resolver.resolve_ips("localhost") => panic!("outer lookup finished: {outer:?}"),
+            }
+        })
+        .await
+        .expect("bootstrap lookup must complete while the outer query is in flight");
+        assert_eq!(ips, vec![IpAddr::V4(expected)]);
+        assert!(resolver.cache.get_lookup("localhost").is_none());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_socket_uses_global_only_scope_before_pool_reuse() {
+        let factory = Arc::new(DialerOptsCaptureFactory::default());
+        if crate::set_socket_factory(Arc::clone(&factory) as Arc<dyn crate::SocketFactory>).is_err()
+        {
+            panic!("test socket factory already installed");
+        }
+
+        let answer = Ipv4Addr::new(192, 0, 2, 99);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let upstream =
+            answering_tcp_a_upstream(answer, Arc::clone(&accepted), Arc::clone(&queries)).await;
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            false,
+        );
+        resolver.main = vec![Arc::new(DnsClient::tcp(upstream))];
+
+        let node = meow_common::DialerOpts {
+            routing_mark: Some(77),
+            interface_name: Some(Arc::from("node0")),
+            tfo: true,
+            ..Default::default()
+        };
+        let host = "bootstrap-scope.test";
+        let bootstrap =
+            meow_common::socket_protect::dns_via_proxy_dial_scope(resolver.resolve_ips(host));
+        let got = CAPTURE_DIALER_OPTS
+            .scope((), meow_common::dialer_opts_scope(node, bootstrap))
+            .await
+            .unwrap();
+        assert_eq!(got, Some(vec![IpAddr::V4(answer)]));
+        assert_eq!(queries.load(Ordering::SeqCst), 1);
+
+        // The bootstrap answer is intentionally uncached, so the ordinary
+        // lookup queries again — over the pooled connection created above.
+        let got = resolver.resolve_ips(host).await.unwrap();
+        assert_eq!(got, Some(vec![IpAddr::V4(answer)]));
+        assert_eq!(queries.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "the second lookup must reuse the pooled bootstrap connection"
+        );
+
+        let seen = factory.seen.lock();
+        let opts = seen.first().expect("the upstream socket was created");
+        assert_eq!(opts.routing_mark, None);
+        assert!(opts.interface_name.is_none());
+        assert!(!opts.tfo);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn public_query_wrapper_bounds_automatic_proxy_bootstrap() {
+        use meow_common::HostResolver;
+        use tokio::sync::mpsc;
+
+        struct HostnameProxy {
+            resolver: std::sync::Weak<Resolver>,
+            elapsed: mpsc::Sender<Duration>,
+            health: meow_common::ProxyHealth,
+        }
+        #[async_trait::async_trait]
+        impl meow_common::ProxyAdapter for HostnameProxy {
+            fn name(&self) -> &str {
+                "test-proxy"
+            }
+            fn adapter_type(&self) -> meow_common::AdapterType {
+                meow_common::AdapterType::Socks5
+            }
+            fn addr(&self) -> &str {
+                "localhost"
+            }
+            fn support_udp(&self) -> bool {
+                false
+            }
+            async fn dial_tcp(
+                &self,
+                _: &meow_common::Metadata,
+            ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+                let started = tokio::time::Instant::now();
+                let hook = crate::ResolverHostHook::new(self.resolver.upgrade().unwrap());
+                let _ = hook.resolve_all(self.addr()).await;
+                self.elapsed.send(started.elapsed()).await.unwrap();
+                std::future::pending().await
+            }
+            async fn dial_udp(
+                &self,
+                _: &meow_common::Metadata,
+            ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+                unreachable!()
+            }
+            fn health(&self) -> &meow_common::ProxyHealth {
+                &self.health
+            }
+        }
+        impl meow_common::Proxy for HostnameProxy {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        async fn measure(ipv6: bool) -> Duration {
+            let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let blackhole_addr = blackhole.local_addr().unwrap();
+            let (elapsed, mut rx) = mpsc::channel(1);
+            let resolver = Arc::new_cyclic(|resolver| {
+                let proxy = Arc::new(HostnameProxy {
+                    resolver: std::sync::Weak::clone(resolver),
+                    elapsed,
+                    health: meow_common::ProxyHealth::new(),
+                });
+                let mut dns = Resolver::new(
+                    vec![],
+                    vec![],
+                    DnsMode::Normal,
+                    DomainTrie::new(),
+                    true,
+                    ipv6,
+                );
+                dns.main = vec![
+                    Arc::new(
+                        DnsClient::tcp(blackhole_addr)
+                            .with_timeout(Duration::from_millis(900))
+                            .with_proxy(proxy),
+                    ),
+                    Arc::new(
+                        DnsClient::udp(blackhole_addr).with_timeout(Duration::from_millis(900)),
+                    ),
+                ];
+                dns
+            });
+
+            tokio::select! {
+                elapsed = rx.recv() => elapsed.unwrap(),
+                outer = resolver.resolve_ips("localhost") => panic!("outer lookup finished before bootstrap reported: {outer:?}"),
+            }
+        }
+
+        // The A-only path installs the deadline through `query_name`; the
+        // dual-family path installs it through `lookup_ip_with_ipv6`.
+        assert_eq!(measure(false).await, Duration::from_millis(300));
+        assert_eq!(measure(true).await, Duration::from_millis(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_budget_uses_the_earlier_dial_deadline() {
+        meow_common::dial::with_dial_timeout("dial", async {
+            tokio::time::advance(Duration::from_secs(4)).await;
+            crate::client::query_deadline_scope(Duration::from_secs(5), async {
+                assert_eq!(bootstrap_tier_budget(), Duration::from_secs(1) / 3);
+            })
+            .await;
+            Ok::<(), meow_common::MeowError>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_query_deadline_leaves_no_bootstrap_budget() {
+        crate::client::query_deadline_scope(Duration::from_secs(1), async {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert_eq!(bootstrap_tier_budget(), Duration::ZERO);
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_budget_leaves_room_for_system_fallback() {
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            true,
+        );
+        resolver.main = vec![Arc::new(
+            DnsClient::udp(blackhole_addr).with_timeout(DEFAULT_QUERY_TIMEOUT),
+        )];
+
+        let outer = Duration::from_millis(900);
+        let started = tokio::time::Instant::now();
+        let got = crate::client::query_deadline_scope(
+            outer,
+            meow_common::socket_protect::dns_via_proxy_dial_scope(
+                resolver.resolve_ips("localhost"),
+            ),
+        )
+        .await
+        .expect("system fallback must resolve localhost")
+        .expect("localhost must have an enabled address");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= outer / 3,
+            "the silent upstream must consume its bootstrap budget: {elapsed:?}"
+        );
+        assert!(
+            elapsed < outer,
+            "bootstrap must stop before the enclosing query deadline: {elapsed:?}"
+        );
+        assert!(got.iter().all(IpAddr::is_loopback), "{got:?}");
+        let mut buf = [0u8; 512];
+        assert!(
+            blackhole.try_recv_from(&mut buf).is_ok(),
+            "the bootstrap tier must actually have queried the silent upstream"
         );
     }
 
@@ -4935,7 +5665,7 @@ mod tests {
     /// inside a DNS-via-proxy dial: falling back to system DNS there bypasses
     /// the key and, on a VPN-captured device, re-opens the bootstrap loop.
     /// The exempt entry point runs the real pipeline (and therefore dials the
-    /// upstream); the plain one still answers locally.
+    /// upstream); the plain one skips the proxied upstream.
     #[tokio::test]
     async fn proxy_server_lookup_bypasses_the_dns_via_proxy_fence() {
         let mut resolver = Resolver::new(
@@ -4956,8 +5686,7 @@ mod tests {
         )];
 
         let scoped = meow_common::socket_protect::dns_via_proxy_dial_scope(async {
-            // Plain resolve: fenced, answers from hosts/cache/system — never
-            // touches the proxy client.
+            // The fenced path skips the proxy client.
             let _ = tokio::time::timeout(
                 Duration::from_secs(15),
                 resolver.resolve_ips("proxy-node.invalid"),
@@ -5030,11 +5759,72 @@ mod tests {
              of the system answer (v6 leaked if this differs)"
         );
     }
+
+    /// The primary hook strips node socket options before invoking the
+    /// resolver. Its exact family still travels as resolution metadata, so a
+    /// bootstrap upstream's wrong-family-only positive is a miss and the
+    /// fenced lookup falls through to the system resolver instead of dialing
+    /// the node on an unusable address.
+    #[tokio::test]
+    async fn fenced_bootstrap_uses_hook_family_metadata_when_dial_opts_are_global() {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = upstream.recv_from(&mut buf).await {
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                let query = request.queries[0].clone();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_query(query.clone());
+                if query.query_type == RecordType::AAAA {
+                    response.add_answer(Record::from_rdata(
+                        query.name,
+                        60,
+                        RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                    ));
+                }
+                upstream
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let resolver = Resolver::new(
+            vec![upstream_addr],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            true,
+        );
+
+        let scoped = meow_common::socket_protect::resolution_family_scope(
+            meow_common::IpVersion::Ipv4,
+            meow_common::socket_protect::dns_via_proxy_dial_scope(
+                resolver.resolve_ips("localhost"),
+            ),
+        );
+        let got = tokio::time::timeout(Duration::from_secs(15), scoped)
+            .await
+            .expect("fenced localhost lookup must not stall")
+            .expect("localhost lookup must not error")
+            .expect("system fallback must answer localhost");
+        assert!(
+            got.iter().any(IpAddr::is_ipv4),
+            "the ipv4 metadata must make the AAAA-only bootstrap positive a miss; got {got:?}"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "encrypted"))]
 mod bootstrap_transport_tests {
     use super::*;
+    use hickory_proto::op::{MessageType, OpCode};
+    use hickory_proto::rr::rdata::{A, AAAA};
+    use hickory_proto::rr::{RData, Record};
+    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+    use std::net::Ipv6Addr;
     use tokio::io::AsyncReadExt;
 
     async fn assert_tls_bootstrap(scheme: &str, suffix: &str) {
@@ -5079,5 +5869,150 @@ mod bootstrap_transport_tests {
     #[tokio::test]
     async fn doh_bootstrap_preserves_transport_and_port() {
         assert_tls_bootstrap("https", "/dns-query#bootstrap.test").await;
+    }
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_exact_ipv4_treats_an_aaaa_only_answer_as_a_miss() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                let query = request.queries[0].clone();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_query(query.clone());
+                if query.query_type == RecordType::AAAA {
+                    response.add_answer(Record::from_rdata(
+                        query.name,
+                        60,
+                        RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                    ));
+                }
+                socket
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let resolver = Resolver::new(
+            vec![addr],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            true,
+        );
+
+        assert_eq!(
+            resolver
+                .resolve_ips_bootstrap_only("v6only.test", meow_common::IpVersion::Ipv4)
+                .await,
+            None,
+            "a wrong-family-only positive must be a bootstrap miss for a hard ipv4 node"
+        );
+        assert_eq!(
+            resolver
+                .resolve_ips_bootstrap_only("v6only.test", meow_common::IpVersion::Dual)
+                .await,
+            Some(vec![IpAddr::V6(Ipv6Addr::LOCALHOST)])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_silent_main_tier_still_reaches_the_fallback_tier() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let fallback = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, peer) = fallback.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                let query = request.queries[0].clone();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_query(query.clone());
+                if query.query_type == RecordType::A {
+                    response.add_answer(Record::from_rdata(
+                        query.name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(192, 0, 2, 9))),
+                    ));
+                }
+                fallback
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let resolver = Resolver::new(
+            vec![silent_addr],
+            vec![fallback_addr],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            true,
+        );
+
+        let answer = crate::client::query_deadline_scope(Duration::from_millis(900), async {
+            resolver
+                .resolve_ips_bootstrap_only("fallback.test", meow_common::IpVersion::Dual)
+                .await
+        })
+        .await;
+        assert_eq!(answer, Some(vec![IpAddr::from([192, 0, 2, 9])]));
+        drop(silent);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_tier_deadline_returns_a_completed_family_answer() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                if request.queries[0].query_type != RecordType::A {
+                    continue; // AAAA stays silent past the tier deadline.
+                }
+                let query = request.queries[0].clone();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_query(query.clone());
+                response.add_answer(Record::from_rdata(
+                    query.name,
+                    60,
+                    RData::A(A(Ipv4Addr::new(192, 0, 2, 11))),
+                ));
+                socket
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let resolver = Resolver::new(
+            vec![addr],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            true,
+        );
+
+        let answer = crate::client::query_deadline_scope(Duration::from_millis(900), async {
+            resolver
+                .resolve_ips_bootstrap_only("partial.test", meow_common::IpVersion::Dual)
+                .await
+        })
+        .await;
+        assert_eq!(
+            answer,
+            Some(vec![IpAddr::from([192, 0, 2, 11])]),
+            "the tier boundary must harvest the completed A answer instead of \
+             dropping the whole dual-family lookup when AAAA is silent"
+        );
     }
 }

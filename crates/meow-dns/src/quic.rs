@@ -90,11 +90,85 @@ enum Cmd {
     Query {
         wire: Vec<u8>,
         reply: ReplySender,
+        // Task-locals do not cross the driver task's spawn. Carry the
+        // earliest query/dial deadline with the command so only the
+        // connection generation this query starts restores it for bootstrap
+        // resolution.
+        establishment_deadline: Option<tokio::time::Instant>,
+        // The resolver re-entry fences are task-locals too. Carry them with
+        // the command so a spawned driver does not re-enter the lookup whose
+        // proxy dial it is establishing.
+        resolver_fence: meow_common::socket_protect::ResolutionFence,
+        // Family constraints are resolution metadata rather than socket
+        // options. They are task-local too, so carry the explicit hook scope
+        // across the same spawn; adapters can still apply their own node
+        // dialer options inside the dial itself.
+        resolution_family: Option<meow_common::IpVersion>,
     },
     /// Close the live connection; the next query re-dials.
-    Reset {
-        ack: oneshot::Sender<()>,
-    },
+    Reset { ack: oneshot::Sender<()> },
+}
+
+impl Cmd {
+    fn query(wire: Vec<u8>, reply: ReplySender) -> Self {
+        Self::Query {
+            wire,
+            reply,
+            establishment_deadline: current_establishment_deadline(),
+            resolver_fence: meow_common::socket_protect::resolution_fence(),
+            resolution_family: meow_common::socket_protect::resolution_family(),
+        }
+    }
+
+    fn establishment_deadline(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Cmd::Query {
+                establishment_deadline,
+                ..
+            } => *establishment_deadline,
+            Cmd::Reset { .. } => None,
+        }
+    }
+
+    fn resolver_fence(&self) -> Option<meow_common::socket_protect::ResolutionFence> {
+        match self {
+            Cmd::Query { resolver_fence, .. } => Some(*resolver_fence),
+            Cmd::Reset { .. } => None,
+        }
+    }
+
+    fn resolution_family(&self) -> Option<meow_common::IpVersion> {
+        match self {
+            Cmd::Query {
+                resolution_family, ..
+            } => *resolution_family,
+            Cmd::Reset { .. } => None,
+        }
+    }
+
+    fn is_closed_query(&self) -> bool {
+        match self {
+            Cmd::Query { reply, .. } => reply.is_closed(),
+            Cmd::Reset { .. } => false,
+        }
+    }
+}
+
+fn current_establishment_deadline() -> Option<tokio::time::Instant> {
+    [
+        crate::client::active_query_deadline(),
+        meow_common::dial::dial_deadline(),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+}
+
+/// Drop queued queries whose caller has already gone away. Reset paths keep
+/// the backlog for a redial, so a cancelled query must not survive there and
+/// head a later generation with its stale deadline.
+fn prune_closed_commands(backlog: &mut VecDeque<Cmd>) {
+    backlog.retain(|cmd| !cmd.is_closed_query());
 }
 
 /// The channel a dispatched query answers on.
@@ -329,13 +403,7 @@ impl QuicUpstream {
         for attempt in 0..2 {
             let tx = self.driver().await?;
             let (reply, rx) = oneshot::channel();
-            if tx
-                .send(Cmd::Query {
-                    wire: wire.to_vec(),
-                    reply,
-                })
-                .is_err()
-            {
+            if tx.send(Cmd::query(wire.to_vec(), reply)).is_err() {
                 self.drop_driver().await;
                 if attempt == 1 {
                     return Err(last.unwrap_or_else(driver_gone));
@@ -453,13 +521,19 @@ impl DriverTask {
         // generation was dying wait here, so a redial serves them instead of
         // dropping them on the floor.
         let mut backlog: VecDeque<Cmd> = VecDeque::new();
-        loop {
-            let first = match backlog.pop_front() {
-                Some(cmd) => cmd,
-                None => match rx.recv().await {
+        'generation: loop {
+            let first = loop {
+                prune_closed_commands(&mut backlog);
+                let cmd = match backlog.pop_front() {
                     Some(cmd) => cmd,
-                    None => break,
-                },
+                    None => match rx.recv().await {
+                        Some(cmd) => cmd,
+                        None => break 'generation,
+                    },
+                };
+                if !cmd.is_closed_query() {
+                    break cmd;
+                }
             };
             if let Cmd::Reset { ack } = first {
                 let _ = ack.send(());
@@ -510,7 +584,29 @@ impl DriverTask {
         backlog: &mut VecDeque<Cmd>,
         pending: &mut HashMap<u64, Pending>,
     ) -> Result<(), ClientError> {
-        let io = self.open_socket().await?;
+        prune_closed_commands(backlog);
+        let establishment_deadline = std::iter::once(&first)
+            .chain(backlog.iter())
+            .filter_map(Cmd::establishment_deadline)
+            .min();
+        let resolver_fence = std::iter::once(&first)
+            .chain(backlog.iter())
+            .filter_map(Cmd::resolver_fence)
+            .fold(
+                meow_common::socket_protect::ResolutionFence::default(),
+                meow_common::socket_protect::ResolutionFence::union,
+            );
+        // Unlike deadlines, family constraints cannot be unioned: an ipv4
+        // and an ipv6 requirement admit disjoint bootstrap answers. Use the
+        // first live query's captured context — the query that owns this
+        // connection generation — rather than inventing a combined one.
+        let resolution_family = std::iter::once(&first)
+            .chain(backlog.iter())
+            .find(|cmd| matches!(cmd, Cmd::Query { .. }) && !cmd.is_closed_query())
+            .and_then(Cmd::resolution_family);
+        let io = self
+            .open_socket_for_generation(establishment_deadline, resolver_fence, resolution_family)
+            .await?;
         let local = io.local_addr();
         let mut config = build_config(&self.mode, &self.extra_roots)?;
         let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
@@ -552,9 +648,10 @@ impl DriverTask {
                         conn.close(false, 0, b"reset").ok();
                         let _ = flush(&mut conn, &io, &mut out).await;
                         fail_all(std::mem::take(pending), &closed_error());
+                        prune_closed_commands(backlog);
                         return Ok(());
                     }
-                    Cmd::Query { wire, reply } => {
+                    Cmd::Query { wire, reply, .. } => {
                         if reply.is_closed() {
                             continue;
                         }
@@ -643,6 +740,7 @@ impl DriverTask {
                         conn.close(false, 0, b"reset").ok();
                         let _ = flush(&mut conn, &io, &mut out).await;
                         fail_all(std::mem::take(pending), &closed_error());
+                        prune_closed_commands(backlog);
                         return Ok(());
                     }
                     Some(cmd) => backlog.push_back(cmd),
@@ -672,6 +770,36 @@ impl DriverTask {
                 _ = sleep_opt(timeout) => conn.on_timeout(),
             }
         }
+    }
+
+    /// Open the socket for a new connection generation. Only this bounded
+    /// establishment step runs under the earliest deadline carried by the
+    /// live queries waiting on the generation; the long-lived driver task
+    /// itself never inherits a query task-local.
+    async fn open_socket_for_generation(
+        &self,
+        establishment_deadline: Option<tokio::time::Instant>,
+        resolver_fence: meow_common::socket_protect::ResolutionFence,
+        resolution_family: Option<meow_common::IpVersion>,
+    ) -> Result<Io, ClientError> {
+        let open_socket = self.open_socket();
+        let open_socket = async move {
+            match establishment_deadline {
+                Some(deadline) => {
+                    crate::client::query_deadline_at_scope(deadline, open_socket).await
+                }
+                None => open_socket.await,
+            }
+        };
+        let open_socket = async move {
+            match resolution_family {
+                Some(family) => {
+                    meow_common::socket_protect::resolution_family_scope(family, open_socket).await
+                }
+                None => open_socket.await,
+            }
+        };
+        meow_common::socket_protect::resolution_fence_scope(resolver_fence, open_socket).await
     }
 
     /// Open the datagram socket: direct (socket family and outbound-interface
@@ -1138,4 +1266,342 @@ fn quic_error(e: quiche::Error) -> ClientError {
 
 fn h3_error(e: h3::Error) -> ClientError {
     ClientError::Io(io::Error::other(format!("DoH3: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::RecordType;
+
+    #[test]
+    fn generation_command_carries_its_establishment_deadline() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let (reply, _rx) = oneshot::channel();
+        let cmd = Cmd::Query {
+            wire: Vec::new(),
+            reply,
+            establishment_deadline: Some(deadline),
+            resolver_fence: Default::default(),
+            resolution_family: None,
+        };
+        assert_eq!(cmd.establishment_deadline(), Some(deadline));
+    }
+
+    struct DeadlineCaptureProxy {
+        health: meow_common::ProxyHealth,
+        seen: SyncMutex<Vec<Option<tokio::time::Instant>>>,
+        fences: SyncMutex<Vec<meow_common::socket_protect::ResolutionFence>>,
+        families: SyncMutex<Vec<Option<meow_common::IpVersion>>>,
+        pending_conn: bool,
+        dialed: Option<mpsc::UnboundedSender<()>>,
+    }
+
+    struct PendingPacketConn {
+        local: SocketAddr,
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyPacketConn for PendingPacketConn {
+        async fn read_packet(&self, _: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+
+        async fn write_packet(&self, buf: &[u8], _: &SocketAddr) -> meow_common::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+            Ok(self.local)
+        }
+
+        fn close(&self) -> meow_common::Result<()> {
+            Ok(())
+        }
+
+        fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
+            Some(requested)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meow_common::ProxyAdapter for DeadlineCaptureProxy {
+        fn name(&self) -> &str {
+            "deadline-capture"
+        }
+        fn addr(&self) -> &str {
+            "upstream.example"
+        }
+        fn adapter_type(&self) -> meow_common::AdapterType {
+            meow_common::AdapterType::Socks5
+        }
+        fn health(&self) -> &meow_common::ProxyHealth {
+            &self.health
+        }
+        fn support_udp(&self) -> bool {
+            true
+        }
+        async fn dial_tcp(
+            &self,
+            _: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
+            unreachable!("QUIC uses UDP")
+        }
+        async fn dial_udp(
+            &self,
+            _: &meow_common::Metadata,
+        ) -> meow_common::Result<Box<dyn meow_common::ProxyPacketConn>> {
+            self.seen
+                .lock()
+                .push(crate::client::active_query_deadline());
+            self.fences
+                .lock()
+                .push(meow_common::socket_protect::resolution_fence());
+            self.families
+                .lock()
+                .push(meow_common::socket_protect::resolution_family());
+            if let Some(dialed) = &self.dialed {
+                let _ = dialed.send(());
+            }
+            if self.pending_conn {
+                return Ok(Box::new(PendingPacketConn {
+                    local: "127.0.0.1:53000".parse().unwrap(),
+                }));
+            }
+            Err(meow_common::MeowError::Proxy("stop after capture".into()))
+        }
+    }
+
+    impl meow_common::Proxy for DeadlineCaptureProxy {
+        fn alive(&self) -> bool {
+            true
+        }
+        fn alive_for_url(&self, _: &str) -> bool {
+            true
+        }
+        fn last_delay(&self) -> u16 {
+            0
+        }
+        fn last_delay_for_url(&self, _: &str) -> u16 {
+            0
+        }
+        fn delay_history(&self) -> Vec<meow_common::DelayHistory> {
+            Vec::new()
+        }
+    }
+
+    fn capture_task(proxy: DnsProxy) -> DriverTask {
+        DriverTask {
+            mode: QuicMode::Doq,
+            server: "127.0.0.1:853".parse().unwrap(),
+            sni: Arc::from("upstream.example"),
+            extra_roots: Vec::new(),
+            proxy: Some(proxy),
+            proxy_target: Some((Arc::from("upstream.example"), 853)),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[tokio::test]
+    async fn generation_open_socket_restores_the_command_deadline_in_the_proxy_dial() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: false,
+            dialed: None,
+        });
+        let task = capture_task(Arc::clone(&proxy) as DnsProxy);
+
+        let Err(err) = task
+            .open_socket_for_generation(Some(deadline), Default::default(), None)
+            .await
+        else {
+            panic!("the capture proxy intentionally fails its UDP dial");
+        };
+        assert!(err.to_string().contains("stop after capture"), "{err}");
+        assert_eq!(*proxy.seen.lock(), vec![Some(deadline)]);
+        assert_eq!(crate::client::active_query_deadline(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxied_generation_uses_the_earlier_dial_deadline() {
+        meow_common::dial::with_dial_timeout("quic-test", async {
+            tokio::time::advance(Duration::from_secs(4)).await;
+            crate::client::query_deadline_scope(Duration::from_secs(5), async {
+                let dial_deadline = meow_common::dial::dial_deadline().unwrap();
+                let proxy = Arc::new(DeadlineCaptureProxy {
+                    health: meow_common::ProxyHealth::new(),
+                    seen: SyncMutex::new(Vec::new()),
+                    fences: SyncMutex::new(Vec::new()),
+                    families: SyncMutex::new(Vec::new()),
+                    pending_conn: false,
+                    dialed: None,
+                });
+                let task = capture_task(Arc::clone(&proxy) as DnsProxy);
+                let (reply, _rx) = oneshot::channel();
+                let cmd = Cmd::query(Vec::new(), reply);
+
+                assert_eq!(cmd.establishment_deadline(), Some(dial_deadline));
+                let Err(err) = task
+                    .open_socket_for_generation(
+                        cmd.establishment_deadline(),
+                        cmd.resolver_fence().unwrap(),
+                        cmd.resolution_family(),
+                    )
+                    .await
+                else {
+                    panic!("the capture proxy intentionally fails its UDP dial");
+                };
+                assert!(err.to_string().contains("stop after capture"), "{err}");
+                assert_eq!(*proxy.seen.lock(), vec![Some(dial_deadline)]);
+            })
+            .await;
+            Ok::<(), meow_common::MeowError>(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_redial_drops_a_cancelled_head_and_uses_the_live_deadline() {
+        let start = tokio::time::Instant::now();
+        let (dial_tx, mut dial_rx) = mpsc::unbounded_channel();
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: true,
+            dialed: Some(dial_tx),
+        });
+        let task = capture_task(Arc::clone(&proxy) as DnsProxy);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let driver = tokio::spawn(task.run(rx));
+
+        let a_deadline = start + Duration::from_millis(100);
+        let (reply_a, rx_a) = oneshot::channel();
+        tx.send(Cmd::Query {
+            wire: Vec::new(),
+            reply: reply_a,
+            establishment_deadline: Some(a_deadline),
+            resolver_fence: Default::default(),
+            resolution_family: None,
+        })
+        .unwrap();
+        dial_rx.recv().await.unwrap();
+
+        let b_deadline = start + Duration::from_millis(900);
+        let (reply_b, rx_b) = oneshot::channel();
+        tx.send(Cmd::Query {
+            wire: Vec::new(),
+            reply: reply_b,
+            establishment_deadline: Some(b_deadline),
+            resolver_fence: Default::default(),
+            resolution_family: None,
+        })
+        .unwrap();
+        drop(rx_a);
+        tokio::time::advance(Duration::from_millis(200)).await;
+
+        let (ack, ack_rx) = oneshot::channel();
+        tx.send(Cmd::Reset { ack }).unwrap();
+        ack_rx.await.unwrap();
+        dial_rx.recv().await.unwrap();
+
+        assert_eq!(*proxy.seen.lock(), vec![Some(a_deadline), Some(b_deadline)]);
+
+        // Let the driver retire cleanly: dropping the live receiver makes the
+        // next reset prune B instead of starting another generation for it.
+        drop(rx_b);
+        let (ack, ack_rx) = oneshot::channel();
+        tx.send(Cmd::Reset { ack }).unwrap();
+        ack_rx.await.unwrap();
+        drop(tx);
+        driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_deadline_scope_does_not_outlive_generation_setup() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        crate::client::query_deadline_at_scope(deadline, async {
+            assert_eq!(crate::client::active_query_deadline(), Some(deadline));
+        })
+        .await;
+        assert_eq!(crate::client::active_query_deadline(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forced_h3_scopes_the_half_attempt_budget_into_the_driver() {
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: false,
+            dialed: None,
+        });
+        let start = tokio::time::Instant::now();
+        let client = crate::client::DnsClient::doh3_force(
+            "127.0.0.1:443".parse().unwrap(),
+            "upstream.example",
+            "/dns-query",
+        )
+        .with_timeout(Duration::from_secs(5))
+        .with_proxy(Arc::clone(&proxy) as DnsProxy);
+
+        let _ = client.query("example.test", RecordType::A).await;
+        assert_eq!(
+            proxy.seen.lock().first().copied().flatten(),
+            Some(start + Duration::from_millis(2500)),
+            "the driver dial must see the half-budget h3 deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn generation_command_restores_the_resolver_fence_in_the_proxy_dial() {
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: false,
+            dialed: None,
+        });
+        let task = capture_task(Arc::clone(&proxy) as DnsProxy);
+        let fence = meow_common::socket_protect::ResolutionFence {
+            in_host_resolver: true,
+            in_proxy_server_resolution: true,
+        };
+        meow_common::socket_protect::resolution_fence_scope(
+            fence,
+            meow_common::socket_protect::resolution_family_scope(
+                meow_common::IpVersion::Ipv6,
+                async {
+                    let (reply, _rx) = oneshot::channel();
+                    let cmd = Cmd::query(Vec::new(), reply);
+                    assert_eq!(cmd.resolver_fence(), Some(fence));
+                    assert_eq!(cmd.resolution_family(), Some(meow_common::IpVersion::Ipv6));
+                    let Err(err) = task
+                        .open_socket_for_generation(
+                            None,
+                            cmd.resolver_fence().unwrap(),
+                            cmd.resolution_family(),
+                        )
+                        .await
+                    else {
+                        panic!("the capture proxy intentionally fails its UDP dial");
+                    };
+                    assert!(err.to_string().contains("stop after capture"), "{err}");
+                },
+            ),
+        )
+        .await;
+        assert_eq!(*proxy.fences.lock(), vec![fence]);
+        assert_eq!(
+            *proxy.families.lock(),
+            vec![Some(meow_common::IpVersion::Ipv6)]
+        );
+    }
 }
