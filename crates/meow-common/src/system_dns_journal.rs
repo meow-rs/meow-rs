@@ -246,16 +246,21 @@ fn is_plausible_legacy_raw_sidecar(bytes: &[u8]) -> bool {
 }
 
 /// Target binding shared by every consumer of a decoded journal. v2 frames
-/// are usable only for the canonical target bytes they name; targetless v1
-/// and legacy raw frames remain upgrade-compatible because they carry no
-/// identity to compare.
+/// are usable only for the canonical target bytes they name. Targetless v1
+/// and legacy raw frames carry no identity to compare, so they never match:
+/// the shared sidecar pathname cannot prove which resolver-file target an
+/// identity-less baseline was copied from, and attributing it anyway can
+/// restore one target's configuration into another. They remain on disk as
+/// operator recovery evidence; the only automatic use still open to them is
+/// byte-proven data in the active file itself, which is the caller's — not
+/// this function's — decision.
 pub fn system_dns_backup_journal_matches_target(
     journal: &SystemDnsBackupJournal,
     target: &[u8],
 ) -> bool {
     match journal.target.as_deref() {
         Some(expected) => expected == target,
-        None => true,
+        None => false,
     }
 }
 

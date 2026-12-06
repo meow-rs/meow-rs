@@ -2847,6 +2847,7 @@ pub(crate) mod linux {
             .join(name)
     }
 
+    #[derive(Clone)]
     struct BackupJournalCandidate {
         journal: BackupJournal,
         fixed: bool,
@@ -3887,22 +3888,44 @@ pub(crate) mod linux {
         // replaced the guard residue, that newer file—not the stale frame—is
         // the baseline.
         //
-        // Two byte-level proofs tie the active file to that interrupted
-        // restore. The direct one is surviving guard-frame evidence anywhere
-        // in the tail. The indirect one is a payload prefix whose trailing
-        // bytes still satisfy the guard-frame grammar at exactly the same
-        // offsets and total length; that is the shape left by the historical
-        // write-then-truncate restore even when the tail is only a few bytes.
-        // Prefix equality alone is not enough: a complete external config may
-        // legitimately reuse those first lines and append its own directives.
-        let legacy_restoring = journal.as_ref().is_some_and(|candidate| {
-            candidate.journal.state == JournalState::Restoring
-                && (has_guard_write_evidence(&current)
-                    || (current.starts_with(&candidate.journal.payload)
-                        && is_payload_overlay_on_guard_frame(
-                            &current,
-                            candidate.journal.payload.len(),
-                        )))
+        // Two kinds of evidence tie the active file to that interrupted
+        // restore. The stronger one needs no journal identity at all: the
+        // payload bytes of a targetless restoring frame are physically present
+        // as the hybrid's prefix while the trailing bytes still satisfy the
+        // guard-frame grammar at exactly the same offsets and total length
+        // (the shape left by the historical write-then-truncate restore).
+        // Those bytes exist in *this* file, so consuming them restores bytes
+        // this file once held; the proof stands on its own and is evaluated
+        // before any identity-bearing candidate. Prefix equality alone is
+        // never enough: a complete external config may legitimately reuse
+        // those first lines and append its own directives.
+        let byte_bound_legacy = fixed_journal.as_ref().and_then(|fixed| {
+            (fixed.target.is_none()
+                && fixed.state == JournalState::Restoring
+                && current.starts_with(&fixed.payload)
+                && is_payload_overlay_on_guard_frame(&current, fixed.payload.len()))
+            .then(|| BackupJournalCandidate {
+                journal: fixed.clone(),
+                fixed: true,
+                archive_path: None,
+            })
+        });
+        // The weaker path is attribution: a target-bound v2 frame whose
+        // payload matches this target may also rely on surviving guard-write
+        // evidence anywhere in the tail, because the identity binding already
+        // proves which target the bytes belong to. Targetless v1/raw frames
+        // never reach this path: nothing can prove which target they describe.
+        let legacy_candidate = byte_bound_legacy.or_else(|| {
+            journal.as_ref().and_then(|candidate| {
+                (candidate.journal.state == JournalState::Restoring
+                    && (has_guard_write_evidence(&current)
+                        || (current.starts_with(&candidate.journal.payload)
+                            && is_payload_overlay_on_guard_frame(
+                                &current,
+                                candidate.journal.payload.len(),
+                            ))))
+                .then(|| candidate.clone())
+            })
         });
         let publish_candidate = |candidate: BackupJournalCandidate| {
             let archive_path = if candidate.fixed {
@@ -3926,7 +3949,7 @@ pub(crate) mod linux {
         };
         let mut consumed_archive_path = None;
         let mut transition_restoring_on_complete = false;
-        let (content, sidecar_written) = if legacy_restoring {
+        let (content, sidecar_written) = if let Some(candidate) = legacy_candidate {
             // Pre-atomic meow builds could restore a bind-mounted target in
             // place. A crash in that window can leave a hybrid active file
             // whose prefix is user configuration and whose tail is still the
@@ -3934,7 +3957,6 @@ pub(crate) mod linux {
             // upgrade case: it is authoritative even when the active file no
             // longer starts with the guard marker. Never overwrite it with
             // the hybrid bytes before the file mutation has a chance to fail.
-            let candidate = journal.expect("legacy restoring state implies a journal");
             super::warn!(
                 "tun dns-guard: recovered an interrupted legacy resolv.conf restore \
                  from the sidecar journal"
@@ -3967,6 +3989,19 @@ pub(crate) mod linux {
                     (public_recovery_payload(), false)
                 }
             }
+        } else if has_guard_write_evidence(&current) {
+            // The file neither is guard residue nor carries a complete frame,
+            // yet meow guard-write lines survive in it: a hybrid left by an
+            // interrupted legacy restore whose journal could not be trusted
+            // (identity-less or missing). Adopting these bytes as the
+            // baseline would restore meow's own frame fragments on exit, so
+            // fail closed on the loud public payload instead.
+            super::warn!(
+                "tun dns-guard: /etc/resolv.conf carries fragments of a meow guard frame \
+                 but no journal can prove the interrupted restore; will restore public \
+                 resolvers on exit — reconfigure your resolver manually if needed"
+            );
+            (public_recovery_payload(), false)
         } else {
             // A clean unmarked file is either the normal user configuration
             // or a network manager's external replacement. In both cases it,
@@ -6298,6 +6333,147 @@ pub(crate) mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
+        /// The shared fixed slot cannot know which target a targetless legacy
+        /// journal belongs to. When a v2 archive positively identifies the
+        /// current target's own baseline, that identity-bearing evidence must
+        /// outrank the identity-less fixed frame instead of being skipped.
+        #[test]
+        fn target_bound_archive_outranks_a_targetless_fixed_journal() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("v2-archive-beats-targetless-fixed");
+            let target_x = root.join("resolv.conf.x");
+            let target_y = root.join("resolv.conf.y");
+            let user_x = b"nameserver 192.0.2.1\n";
+            let user_y = b"nameserver 203.0.113.10\n";
+            fs::write(&target_x, user_x).unwrap();
+            fs::write(
+                &target_y,
+                super::guard_content("198.18.0.2".parse().unwrap(), 7),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&target_y, &active).unwrap();
+            // The fixed slot still carries the identity-less pre-v1 backup a
+            // crashed legacy install left for some other target.
+            fs::write(&sidecar, user_x).unwrap();
+            let target_y_bytes = super::canonical_target(&target_y)
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            let archive = super::target_archive_path(&sidecar, &target_y_bytes);
+            fs::write(
+                &archive,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    &target_y_bytes,
+                    user_y,
+                ),
+            )
+            .unwrap();
+
+            let control = LinuxGuardInstallControl::new();
+            let (backup, _registration, generation) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup, generation).unwrap();
+            assert_eq!(
+                fs::read(&target_y).unwrap(),
+                user_y,
+                "the target-bound archive must outrank the identity-less fixed journal"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Without any target-bound evidence an identity-less fixed journal
+        /// must fail closed: the payload may belong to a different target the
+        /// symlink used to point at, so recovery falls back to the loud
+        /// public payload while the undecidable bytes stay preserved.
+        #[test]
+        fn targetless_fixed_journal_fails_closed_without_target_bound_evidence() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("targetless-fixed-fails-closed");
+            let target_y = root.join("resolv.conf.y");
+            let user_x = b"nameserver 192.0.2.1\n";
+            fs::write(
+                &target_y,
+                super::guard_content("198.18.0.2".parse().unwrap(), 7),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&target_y, &active).unwrap();
+            fs::write(&sidecar, user_x).unwrap();
+
+            let control = LinuxGuardInstallControl::new();
+            let (backup, _registration, generation) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup, generation).unwrap();
+            let restored = fs::read(&target_y).unwrap();
+            assert_ne!(
+                restored, user_x,
+                "an identity-less payload must never be attributed to this target"
+            );
+            assert_eq!(restored, super::public_recovery_payload());
+            assert_eq!(
+                fs::read(&sidecar).unwrap(),
+                user_x,
+                "the undecidable journal stays on disk as operator evidence"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// The byte-binding proof is exact: a hybrid whose prefix is some
+        /// other configuration than the journaled payload never demonstrates
+        /// the interrupted restore of those bytes. Even a matching legacy
+        /// `restoring` state must not confiscate the file.
+        #[test]
+        fn targetless_restoring_journal_needs_the_exact_payload_prefix_binding() {
+            let (root, active, sidecar) = fixture("targetless-prefix-mismatch");
+            let user_x = b"nameserver 192.0.2.1\n";
+            let user_y = b"nameserver 203.0.113.10\n";
+            let guard = super::guard_content("198.18.0.2".parse().unwrap(), 1);
+            assert!(guard.len() > user_y.len());
+            let mut hybrid = guard;
+            hybrid[..user_y.len()].copy_from_slice(user_y);
+            fs::write(&active, &hybrid).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    user_x,
+                ),
+            )
+            .unwrap();
+
+            let backup = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                2,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
+            assert_ne!(
+                backup.content, user_x,
+                "a payload that does not byte-bind to the hybrid must not be confiscated"
+            );
+            assert_eq!(backup.content, super::public_recovery_payload());
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// A network manager can replace a plain resolv.conf by a symlink in
         /// the canonicalize/read race. Even when the linked generated file
         /// has exactly the sampled bytes, the object vacated into the witness
@@ -6948,11 +7124,14 @@ options edns0
             let _ = fs::remove_dir_all(root);
         }
 
-        /// Legacy raw sidecars are byte copies, not UTF-8 documents. A local
-        /// encoded comment must survive the upgrade recovery path unchanged;
-        /// endpoint discovery applies its own stricter text decoding.
+        /// Legacy raw sidecars are byte copies without any target identity,
+        /// so they are never attributed to the active target automatically —
+        /// attributing them could restore one target's bytes into another.
+        /// Byte preservation now means the frame survives byte-exact on disk
+        /// as operator recovery evidence while the target fails closed on the
+        /// loud public payload.
         #[test]
-        fn legacy_raw_sidecar_restores_local_encoded_bytes() {
+        fn legacy_raw_sidecar_bytes_are_preserved_but_never_attributed() {
             let _serial = GENERATION_TEST_LOCK.lock();
             reset_generations();
             let (root, active, sidecar) = fixture("legacy-local-encoded-raw");
@@ -6967,12 +7146,17 @@ options edns0
                 &control,
                 installation,
                 active.clone(),
-                sidecar,
+                sidecar.clone(),
             )
             .unwrap()
             .unwrap();
             restore_owned(&backup, generation).unwrap();
-            assert_eq!(fs::read(&active).unwrap(), user);
+            assert_eq!(fs::read(&active).unwrap(), super::public_recovery_payload());
+            assert_eq!(
+                fs::read(&sidecar).unwrap(),
+                user,
+                "the identity-less frame must survive byte-exact as operator evidence"
+            );
             drop(registration);
             reset_generations();
             let _ = fs::remove_dir_all(root);

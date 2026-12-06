@@ -1472,6 +1472,17 @@ pub(crate) mod linux {
                         "guard sidecar is missing, corrupt, or not a usable pre-override baseline",
                     )));
                 };
+                if journal.target.is_none() {
+                    // Identity-less v1/raw frames cannot prove which resolver
+                    // file target their bytes were copied from; the shared
+                    // sidecar pathname is evidence of nothing. Treating them
+                    // as this target's baseline can dial one target's
+                    // resolvers through another's configuration, so they are
+                    // never consumed — only operator recovery may use them.
+                    return Err(SystemDnsError::Empty(Arc::from(
+                        "guard sidecar baseline carries no target identity and cannot be attributed",
+                    )));
+                }
                 if !meow_common::system_dns_backup_journal_matches_target(
                     &journal,
                     target.as_os_str().as_encoded_bytes(),
@@ -1551,7 +1562,17 @@ pub(crate) mod linux {
             let active = dir.path().join("resolv.conf");
             let sidecar = dir.path().join("backup");
             fs::write(&active, format!("{GUARD_MARKER}\nnameserver 198.18.0.1\n")).unwrap();
-            fs::write(&sidecar, "nameserver 127.0.0.53\nnameserver 192.0.2.2\n").unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    meow_common::canonicalize_or_resolve_dangling(&active)
+                        .as_os_str()
+                        .as_encoded_bytes(),
+                    b"nameserver 127.0.0.53\nnameserver 192.0.2.2\n",
+                ),
+            )
+            .unwrap();
             let read = LinuxBackend::fixture(active, sidecar)
                 .discover(&SystemDnsStateSnapshot::default())
                 .unwrap();
@@ -1559,6 +1580,21 @@ pub(crate) mod linux {
                 read.servers,
                 vec![SystemDnsServer::new("192.0.2.2".parse().unwrap())]
             );
+        }
+
+        /// Identity-less raw bytes can no longer prove they belong to the
+        /// guard-marked target, so they are never a discovery baseline —
+        /// only operator recovery may still read them.
+        #[test]
+        fn raw_sidecar_without_target_identity_is_never_discovery_text() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            fs::write(&active, format!("{GUARD_MARKER}\nnameserver 198.18.0.1\n")).unwrap();
+            fs::write(&sidecar, "nameserver 127.0.0.53\nnameserver 192.0.2.2\n").unwrap();
+            assert!(LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .is_err());
         }
 
         /// A symlink switch between the active-file read and target/sidecar
@@ -1798,12 +1834,16 @@ pub(crate) mod linux {
             let residual: IpAddr = "192.0.2.249".parse().unwrap();
             let legitimate: IpAddr = "192.0.2.250".parse().unwrap();
             fs::write(&active, format!("{GUARD_MARKER}\nnameserver 198.18.0.2\n")).unwrap();
+            let target = fs::canonicalize(&active).unwrap();
             fs::write(
                 &sidecar,
-                format!("nameserver {residual}\nnameserver {legitimate}\n"),
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    target.as_os_str().as_encoded_bytes(),
+                    format!("nameserver {residual}\nnameserver {legitimate}\n").as_bytes(),
+                ),
             )
             .unwrap();
-            let target = fs::canonicalize(&active).unwrap();
             let installation =
                 meow_common::begin_system_dns_guard_install(std::collections::BTreeSet::new());
             installation
@@ -1839,8 +1879,11 @@ pub(crate) mod linux {
                 .is_err());
         }
 
+        /// Non-UTF-8 bytes were never dialable resolv.conf text; under strict
+        /// target binding they are additionally identity-less, so discovery
+        /// rejects them before payload validation is even reached.
         #[test]
-        fn local_encoded_raw_sidecar_is_restore_bytes_but_not_discovery_text() {
+        fn local_encoded_raw_sidecar_is_never_discovery_text() {
             let dir = tempfile::tempdir().unwrap();
             let active = dir.path().join("resolv.conf");
             let sidecar = dir.path().join("backup");
@@ -2740,11 +2783,21 @@ stderr:
             "window snapshot must not admit the loopback stub"
         );
 
-        // The rewrite lands: sidecar holds the pre-override baseline and the
-        // active file carries the marker. Before the completion invalidate
-        // the previous (empty) snapshot may still be reused — it is safe
-        // precisely because it admits nothing.
-        std::fs::write(&sidecar, "nameserver 127.0.0.53\nnameserver 192.0.2.9\n").unwrap();
+        // The rewrite lands: sidecar holds the pre-override baseline as a
+        // target-bound journal and the active file carries the marker. Before
+        // the completion invalidate the previous (empty) snapshot may still
+        // be reused — it is safe precisely because it admits nothing.
+        std::fs::write(
+            &sidecar,
+            meow_common::encode_system_dns_backup_journal_for_target(
+                meow_common::SystemDnsJournalState::Guarded,
+                meow_common::canonicalize_or_resolve_dangling(&active)
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                b"nameserver 127.0.0.53\nnameserver 192.0.2.9\n",
+            ),
+        )
+        .unwrap();
         std::fs::write(
             &active,
             format!("{}\nnameserver 127.0.0.1\n", linux::GUARD_MARKER),
