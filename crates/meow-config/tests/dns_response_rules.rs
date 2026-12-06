@@ -549,3 +549,95 @@ async fn plain_domain_keys_share_one_domain_arm() {
     assert_eq!(response.metadata.response_code, ResponseCode::NoError);
     assert_eq!(upstream.hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn classical_provider_keeps_response_rule_order_across_dns_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = dir.path().join("domains.yaml");
+    std::fs::write(
+        &provider,
+        r"payload: ['DOMAIN-REGEX,^api[0-9]{1,3}\.example$']",
+    )
+    .unwrap();
+    let raw = parse_raw_yaml(
+        r#"
+strict: true
+rule-providers:
+  domains: {type: file, behavior: classical, path: domains.yaml}
+rules: ['AND,((RULE-SET,domains),(NETWORK,tcp)),REJECT', 'MATCH,DIRECT']
+dns:
+  enable: true
+  use-system-hosts: false
+  nameserver: [rcode://name_error]
+  response-rules:
+    - {match: 'api12.example', action: refused}
+    - {match: 'rule-set:domains', action: nodata}
+    - {match: '*', action: refused}
+"#,
+    )
+    .unwrap();
+    let config = meow_config::build_config(raw, Some(dir.path()))
+        .await
+        .unwrap();
+
+    // A DNS-only rebuild must use the supplied provider generation even
+    // when the on-disk payload has changed since the config was loaded.
+    std::fs::write(provider, "payload: ['DOMAIN,other.example']").unwrap();
+    let rebuilt = meow_config::parse_dns_from_raw(
+        &config.raw,
+        Some(dir.path()),
+        &config.proxies,
+        Some(&config.rule_providers),
+        None,
+        Some(&config.dns.resolver),
+        Some(&config.dialer_registry),
+    )
+    .await
+    .unwrap();
+
+    for (stage, resolver) in [
+        ("startup", &config.dns.resolver),
+        ("rebuild", &rebuilt.resolver),
+    ] {
+        for (host, expected) in [
+            ("api12.example", ResponseCode::Refused),
+            ("api123.example", ResponseCode::NoError),
+            ("api1234.example", ResponseCode::Refused),
+        ] {
+            let reply = answer(resolver, host, RecordType::A).await;
+            assert_eq!(reply.metadata.response_code, expected, "{stage} {host}");
+            assert!(reply.answers.is_empty(), "{stage} {host}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn forwarded_queries_keep_exclusive_policy_refusal() {
+    let default = Upstream::start().await;
+    let config = meow_config::load_config_from_str(&format!(
+        r#"
+strict: true
+dns:
+  enable: true
+  use-system-hosts: false
+  nameserver: ['{}']
+  nameserver-policy: {{policy.example: rcode://refused}}
+  nameserver-policy-exclusive: true
+  response-rules:
+    - {{match: 'policy.example', action: forward}}
+"#,
+        default.address,
+    ))
+    .await
+    .unwrap();
+
+    for (kind, expected) in [
+        (RecordType::A, ResponseCode::ServFail),
+        (RecordType::TXT, ResponseCode::Refused),
+    ] {
+        let reply = answer(&config.dns.resolver, "policy.example", kind).await;
+        assert_eq!(reply.metadata.response_code, expected, "{kind}");
+        assert!(reply.answers.is_empty(), "{kind}");
+    }
+    assert_eq!(default.hits.load(Ordering::SeqCst), 0);
+}
