@@ -460,7 +460,7 @@ fn deferred_system_udp_sender_sink(
 ) -> Option<(u64, std::sync::mpsc::SyncSender<DeferredSystemUdpSender>)> {
     let mut state = DEFERRED_SYSTEM_UDP_SENDER_SINK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(sink) = &state.1 {
         return Some((sink.generation, sink.sender.clone()));
     }
@@ -488,7 +488,7 @@ fn deferred_system_udp_sender_sink(
 fn reset_deferred_system_udp_sender_sink(generation: u64) {
     let mut state = DEFERRED_SYSTEM_UDP_SENDER_SINK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if state
         .1
         .as_ref()
@@ -634,6 +634,7 @@ pub(crate) fn register_system_udp_sender(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn is_system_udp_sender(
     source: SocketAddr,
     destination: SocketAddr,
@@ -1072,9 +1073,7 @@ fn system_udp_destination_may_be_local(ip: IpAddr) -> bool {
     let ip = ip.to_canonical();
     ip.is_loopback()
         || ip.is_unspecified()
-        || local_interface_ips()
-            .map(|local_ips| local_ips.contains(&ip))
-            .unwrap_or(true)
+        || local_interface_ips().map_or(true, |local_ips| local_ips.contains(&ip))
 }
 
 fn local_interface_ips() -> io::Result<BTreeSet<IpAddr>> {
