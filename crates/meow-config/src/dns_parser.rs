@@ -21,6 +21,40 @@ use tracing::warn;
 /// `enhanced-mode: fake-ip` is set but `fake-ip-range` is omitted.
 pub(crate) const DEFAULT_FAKE_IP_RANGE_V4: &str = "198.18.0.1/16";
 
+/// The fake-IP prefixes a not-yet-committed resolver generation must treat
+/// as self-references in System discovery: its own configured pools plus —
+/// critically — the prior generation's still-live pools. The prior pools are
+/// not in the process registry (a config-built resolver publishes nothing),
+/// yet a System bootstrap dial landing inside them would hit the old pool's
+/// fake answers while the old config is still online.
+fn candidate_fake_nets(
+    dns: &crate::raw::RawDns,
+    mode: DnsMode,
+    prior: Option<&Resolver>,
+) -> Vec<ipnet::IpNet> {
+    let mut nets = Vec::new();
+    if mode == DnsMode::FakeIp {
+        if let Ok(prefix) = dns
+            .fake_ip_range
+            .as_deref()
+            .unwrap_or(DEFAULT_FAKE_IP_RANGE_V4)
+            .parse::<ipnet::IpNet>()
+        {
+            nets.push(prefix);
+        }
+        if let Some(range6) = dns.fake_ip_range6.as_deref() {
+            if let Ok(prefix) = range6.parse::<ipnet::Ipv6Net>() {
+                nets.push(ipnet::IpNet::V6(prefix));
+            }
+        }
+    }
+    if let Some(prior) = prior {
+        nets.extend(prior.fake_ip_v4_net());
+        nets.extend(prior.fake_ip_v6_net());
+    }
+    nets
+}
+
 /// `prior` is the resolver generation being replaced (config reload); its
 /// fake-IP pool is carried over when the configured range and store
 /// identity (in-memory vs the same backing file) are unchanged, so clients
@@ -309,22 +343,7 @@ pub async fn parse_dns(
     // the candidate sees its own self-reference filters, while the online
     // resolver's process-wide owner registry is never mutated by a pending
     // (possibly rejected) reload.
-    let mut candidate_fake_nets = Vec::new();
-    if mode == DnsMode::FakeIp {
-        if let Ok(prefix) = dns
-            .fake_ip_range
-            .as_deref()
-            .unwrap_or(DEFAULT_FAKE_IP_RANGE_V4)
-            .parse::<ipnet::IpNet>()
-        {
-            candidate_fake_nets.push(prefix);
-        }
-        if let Some(range6) = dns.fake_ip_range6.as_deref() {
-            if let Ok(prefix) = range6.parse::<ipnet::Ipv6Net>() {
-                candidate_fake_nets.push(ipnet::IpNet::V6(prefix));
-            }
-        }
-    }
+    let candidate_fake_nets = candidate_fake_nets(dns, mode, prior);
     let system_dns =
         meow_dns::SystemDnsContext::scoped(candidate_fake_nets, listen_addr.into_iter().collect());
 
@@ -4634,6 +4653,56 @@ mod tests {
 
     // Same dead-node observability for `dns.fake-ip-filter`: lenient warns,
     // strict hard-errors — both through the `parse_dns` fake-IP path.
+
+    /// reload 候选必须把上一代仍在活动的 fake-IP 池前缀并入 System scope:
+    /// prior generation pools are not in the process registry, so only the
+    /// candidate scope keeps a System bootstrap dial out of the old pool.
+    #[test]
+    fn candidate_fake_nets_cover_the_prior_generation_pools() {
+        let dns: crate::raw::RawDns = serde_json::from_str("{}").unwrap();
+        let mut prior = meow_dns::resolver::Resolver::new(
+            Vec::new(),
+            Vec::new(),
+            DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            true,
+            true,
+        );
+        prior.set_fakeip_v4(std::sync::Arc::new(
+            meow_dns::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                std::sync::Arc::new(meow_dns::fakeip::MemoryStore::new(16)),
+            )
+            .unwrap(),
+        ));
+        prior.set_fakeip_v6(std::sync::Arc::new(
+            meow_dns::fakeip::Pool::new(
+                "fd00::/8".parse().unwrap(),
+                std::sync::Arc::new(meow_dns::fakeip::MemoryStore::new(16)),
+            )
+            .unwrap(),
+        ));
+
+        // Even with fake-ip switched off in the new config, the candidate
+        // scope must still exclude the old generation's live pools.
+        let nets = super::candidate_fake_nets(&dns, DnsMode::Normal, Some(&prior));
+        assert!(
+            nets.contains(&"198.18.0.0/16".parse().unwrap()),
+            "prior v4 pool missing from candidate scope: {nets:?}"
+        );
+        assert!(
+            nets.iter().any(|net| net.to_string().starts_with("fd00::")),
+            "prior v6 pool missing from candidate scope: {nets:?}"
+        );
+
+        // And its own configured ranges join them when fake-ip stays on.
+        let nets = super::candidate_fake_nets(&dns, DnsMode::FakeIp, Some(&prior));
+        assert!(
+            nets.iter().any(|net| net.to_string() == "198.18.0.0/16"),
+            "{nets:?}"
+        );
+    }
+
     #[tokio::test]
     async fn install_fakeip_empty_label_pattern_warns_lenient_errors_strict() {
         let lenient_yaml = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - 1.1.1.1\n  fake-ip-filter:\n    - a..b\n    - fine.example\n";
