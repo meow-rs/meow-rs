@@ -99,6 +99,11 @@ enum Cmd {
         // the command so a spawned driver does not re-enter the lookup whose
         // proxy dial it is establishing.
         resolver_fence: meow_common::socket_protect::ResolutionFence,
+        // Family constraints are resolution metadata rather than socket
+        // options. They are task-local too, so carry the explicit hook scope
+        // across the same spawn; adapters can still apply their own node
+        // dialer options inside the dial itself.
+        resolution_family: Option<meow_common::IpVersion>,
     },
     /// Close the live connection; the next query re-dials.
     Reset { ack: oneshot::Sender<()> },
@@ -111,6 +116,7 @@ impl Cmd {
             reply,
             establishment_deadline: current_establishment_deadline(),
             resolver_fence: meow_common::socket_protect::resolution_fence(),
+            resolution_family: meow_common::socket_protect::resolution_family(),
         }
     }
 
@@ -127,6 +133,15 @@ impl Cmd {
     fn resolver_fence(&self) -> Option<meow_common::socket_protect::ResolutionFence> {
         match self {
             Cmd::Query { resolver_fence, .. } => Some(*resolver_fence),
+            Cmd::Reset { .. } => None,
+        }
+    }
+
+    fn resolution_family(&self) -> Option<meow_common::IpVersion> {
+        match self {
+            Cmd::Query {
+                resolution_family, ..
+            } => *resolution_family,
             Cmd::Reset { .. } => None,
         }
     }
@@ -581,8 +596,16 @@ impl DriverTask {
                 meow_common::socket_protect::ResolutionFence::default(),
                 meow_common::socket_protect::ResolutionFence::union,
             );
+        // Unlike deadlines, family constraints cannot be unioned: an ipv4
+        // and an ipv6 requirement admit disjoint bootstrap answers. Use the
+        // first live query's captured context — the query that owns this
+        // connection generation — rather than inventing a combined one.
+        let resolution_family = std::iter::once(&first)
+            .chain(backlog.iter())
+            .find(|cmd| matches!(cmd, Cmd::Query { .. }) && !cmd.is_closed_query())
+            .and_then(Cmd::resolution_family);
         let io = self
-            .open_socket_for_generation(establishment_deadline, resolver_fence)
+            .open_socket_for_generation(establishment_deadline, resolver_fence, resolution_family)
             .await?;
         let local = io.local_addr();
         let mut config = build_config(&self.mode, &self.extra_roots)?;
@@ -757,12 +780,21 @@ impl DriverTask {
         &self,
         establishment_deadline: Option<tokio::time::Instant>,
         resolver_fence: meow_common::socket_protect::ResolutionFence,
+        resolution_family: Option<meow_common::IpVersion>,
     ) -> Result<Io, ClientError> {
         let open_socket = self.open_socket();
         let open_socket = async move {
             match establishment_deadline {
                 Some(deadline) => {
                     crate::client::query_deadline_at_scope(deadline, open_socket).await
+                }
+                None => open_socket.await,
+            }
+        };
+        let open_socket = async move {
+            match resolution_family {
+                Some(family) => {
+                    meow_common::socket_protect::resolution_family_scope(family, open_socket).await
                 }
                 None => open_socket.await,
             }
@@ -1250,6 +1282,7 @@ mod tests {
             reply,
             establishment_deadline: Some(deadline),
             resolver_fence: Default::default(),
+            resolution_family: None,
         };
         assert_eq!(cmd.establishment_deadline(), Some(deadline));
     }
@@ -1258,6 +1291,7 @@ mod tests {
         health: meow_common::ProxyHealth,
         seen: SyncMutex<Vec<Option<tokio::time::Instant>>>,
         fences: SyncMutex<Vec<meow_common::socket_protect::ResolutionFence>>,
+        families: SyncMutex<Vec<Option<meow_common::IpVersion>>>,
         pending_conn: bool,
         dialed: Option<mpsc::UnboundedSender<()>>,
     }
@@ -1322,6 +1356,9 @@ mod tests {
             self.fences
                 .lock()
                 .push(meow_common::socket_protect::resolution_fence());
+            self.families
+                .lock()
+                .push(meow_common::socket_protect::resolution_family());
             if let Some(dialed) = &self.dialed {
                 let _ = dialed.send(());
             }
@@ -1371,13 +1408,14 @@ mod tests {
             health: meow_common::ProxyHealth::new(),
             seen: SyncMutex::new(Vec::new()),
             fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
             pending_conn: false,
             dialed: None,
         });
         let task = capture_task(Arc::clone(&proxy) as DnsProxy);
 
         let Err(err) = task
-            .open_socket_for_generation(Some(deadline), Default::default())
+            .open_socket_for_generation(Some(deadline), Default::default(), None)
             .await
         else {
             panic!("the capture proxy intentionally fails its UDP dial");
@@ -1397,6 +1435,7 @@ mod tests {
                     health: meow_common::ProxyHealth::new(),
                     seen: SyncMutex::new(Vec::new()),
                     fences: SyncMutex::new(Vec::new()),
+                    families: SyncMutex::new(Vec::new()),
                     pending_conn: false,
                     dialed: None,
                 });
@@ -1409,6 +1448,7 @@ mod tests {
                     .open_socket_for_generation(
                         cmd.establishment_deadline(),
                         cmd.resolver_fence().unwrap(),
+                        cmd.resolution_family(),
                     )
                     .await
                 else {
@@ -1432,6 +1472,7 @@ mod tests {
             health: meow_common::ProxyHealth::new(),
             seen: SyncMutex::new(Vec::new()),
             fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
             pending_conn: true,
             dialed: Some(dial_tx),
         });
@@ -1446,6 +1487,7 @@ mod tests {
             reply: reply_a,
             establishment_deadline: Some(a_deadline),
             resolver_fence: Default::default(),
+            resolution_family: None,
         })
         .unwrap();
         dial_rx.recv().await.unwrap();
@@ -1457,6 +1499,7 @@ mod tests {
             reply: reply_b,
             establishment_deadline: Some(b_deadline),
             resolver_fence: Default::default(),
+            resolution_family: None,
         })
         .unwrap();
         drop(rx_a);
@@ -1495,6 +1538,7 @@ mod tests {
             health: meow_common::ProxyHealth::new(),
             seen: SyncMutex::new(Vec::new()),
             fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
             pending_conn: false,
             dialed: None,
         });
@@ -1521,6 +1565,7 @@ mod tests {
             health: meow_common::ProxyHealth::new(),
             seen: SyncMutex::new(Vec::new()),
             fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
             pending_conn: false,
             dialed: None,
         });
@@ -1529,19 +1574,34 @@ mod tests {
             in_host_resolver: true,
             in_proxy_server_resolution: true,
         };
-        meow_common::socket_protect::resolution_fence_scope(fence, async {
-            let (reply, _rx) = oneshot::channel();
-            let cmd = Cmd::query(Vec::new(), reply);
-            assert_eq!(cmd.resolver_fence(), Some(fence));
-            let Err(err) = task
-                .open_socket_for_generation(None, cmd.resolver_fence().unwrap())
-                .await
-            else {
-                panic!("the capture proxy intentionally fails its UDP dial");
-            };
-            assert!(err.to_string().contains("stop after capture"), "{err}");
-        })
+        meow_common::socket_protect::resolution_fence_scope(
+            fence,
+            meow_common::socket_protect::resolution_family_scope(
+                meow_common::IpVersion::Ipv6,
+                async {
+                    let (reply, _rx) = oneshot::channel();
+                    let cmd = Cmd::query(Vec::new(), reply);
+                    assert_eq!(cmd.resolver_fence(), Some(fence));
+                    assert_eq!(cmd.resolution_family(), Some(meow_common::IpVersion::Ipv6));
+                    let Err(err) = task
+                        .open_socket_for_generation(
+                            None,
+                            cmd.resolver_fence().unwrap(),
+                            cmd.resolution_family(),
+                        )
+                        .await
+                    else {
+                        panic!("the capture proxy intentionally fails its UDP dial");
+                    };
+                    assert!(err.to_string().contains("stop after capture"), "{err}");
+                },
+            ),
+        )
         .await;
         assert_eq!(*proxy.fences.lock(), vec![fence]);
+        assert_eq!(
+            *proxy.families.lock(),
+            vec![Some(meow_common::IpVersion::Ipv6)]
+        );
     }
 }

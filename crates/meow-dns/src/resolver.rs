@@ -768,12 +768,31 @@ async fn query_pool_maybe_bounded(
     tier_budget: Option<Duration>,
 ) -> (Option<FamilySet>, Option<ClientError>) {
     let query = query_pool_set(clients, host, want, ipv6_enabled, routing);
-    match tier_budget {
-        Some(budget) => match tokio::time::timeout(budget, query).await {
-            Ok(outcome) => outcome,
-            Err(_) => (None, Some(ClientError::Timeout(budget))),
-        },
-        None => query.await,
+    let Some(budget) = tier_budget else {
+        return query.await;
+    };
+    let own_deadline = tokio::time::Instant::now().checked_add(budget);
+    let deadline = match (active_query_deadline(), own_deadline) {
+        (Some(outer), Some(own)) => Some(outer.min(own)),
+        (Some(outer), None) => Some(outer),
+        (None, own) => own,
+    };
+    let Some(deadline) = deadline else {
+        return query.await;
+    };
+
+    // Use one exact deadline for the collector scope and the backstop, and
+    // poll the query first when both are ready. A dual-family client can then
+    // return the positive family it completed at that deadline; the timer
+    // remains only the cancellation backstop for a client that cannot finish.
+    let scoped = crate::client::query_deadline_at_scope(deadline, query);
+    tokio::pin!(scoped);
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
+    tokio::select! {
+        biased;
+        outcome = &mut scoped => outcome,
+        _ = &mut timer => (None, Some(ClientError::Timeout(budget))),
     }
 }
 
@@ -1519,7 +1538,10 @@ impl Resolver {
     pub async fn resolve_ips(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         if meow_common::socket_protect::in_dns_via_proxy_dial() {
             if let Some(ips) = self
-                .resolve_ips_bootstrap_only(host, meow_common::dialer_opts().ip_version)
+                .resolve_ips_bootstrap_only(
+                    host,
+                    meow_common::socket_protect::requested_ip_version(),
+                )
                 .await
             {
                 return Ok(Some(ips));
@@ -2118,10 +2140,16 @@ impl Resolver {
             .and_then(|p| p.lookup(host).map(|entry| (entry, p.exclusive)))
     }
 
-    /// Number of serial bootstrap tiers that may run for `host`. The count is
-    /// structural rather than traffic-dependent, so a silent tier cannot make
-    /// a later configured tier unreachable inside the aggregate cap.
+    /// Number of serial bootstrap tiers that may run for `host`. Only tiers
+    /// with at least one unproxied upstream consume time under
+    /// `UpstreamRouting::UnproxiedOnly`; a tier made wholly of `#PROXY`
+    /// clients is skipped by the pool filter and must not dilute the shares
+    /// of tiers that can actually answer.
     fn bootstrap_tier_count(&self, host: &str) -> u32 {
+        fn eligible(clients: &[Arc<DnsClient>]) -> bool {
+            clients.iter().any(|client| client.proxy().is_none())
+        }
+
         let matched = self.policy_match(host);
         if matches!(matched, Some((_, true)))
             || self
@@ -2131,7 +2159,11 @@ impl Resolver {
         {
             return 1;
         }
-        1 + u32::from(matched.is_some()) + u32::from(self.fallback.is_some())
+        let policy =
+            u32::from(matches!(matched, Some((entry, false)) if eligible(&entry.nameservers)));
+        let main = u32::from(eligible(&self.main));
+        let fallback = u32::from(self.fallback.as_deref().is_some_and(eligible));
+        (policy + main + fallback).max(1)
     }
 
     /// A `debug!`/`conn_note!` pair for an exclusive match on a pool-less
@@ -4800,6 +4832,61 @@ mod tests {
         (resolver, dials)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_tier_budget_ignores_a_fully_proxied_fallback_tier() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+            let request = Message::from_bytes(&buf[..len]).unwrap();
+            // Later than the incorrectly halved 833 ms tier share, but well
+            // inside the single eligible tier's 1.66 s share of a 5 s query.
+            tokio::time::sleep(Duration::from_millis(950)).await;
+            let query = request.queries[0].clone();
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_query(query.clone());
+            response.add_answer(Record::from_rdata(
+                query.name,
+                60,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 13))),
+            ));
+            socket
+                .send_to(&response.to_bytes().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+
+        let mut resolver = Resolver::new(
+            vec![addr],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            false,
+        );
+        resolver.fallback = Some(vec![Arc::new(
+            DnsClient::udp("203.0.113.53:53".parse().unwrap()).with_proxy(Arc::new(ErrnoProxy {
+                health: meow_common::ProxyHealth::new(),
+                gate: None,
+                dials: Arc::new(AtomicUsize::new(0)),
+            })),
+        )]);
+
+        let answer = crate::client::query_deadline_scope(Duration::from_secs(5), async {
+            resolver
+                .resolve_ips_bootstrap_only("slow-main.test", meow_common::IpVersion::Dual)
+                .await
+        })
+        .await;
+        assert_eq!(
+            answer,
+            Some(vec![IpAddr::from([192, 0, 2, 13])]),
+            "a fallback tier with no unproxied upstream must not halve the main tier's budget"
+        );
+    }
+
     /// An `exclusive` policy confines a matched query to the entry's pool
     /// on both pipelines — the fallback-filter domain gate, the global
     /// main pool and the fallback pool are all skipped (the empty entry
@@ -5672,6 +5759,62 @@ mod tests {
              of the system answer (v6 leaked if this differs)"
         );
     }
+
+    /// The primary hook strips node socket options before invoking the
+    /// resolver. Its exact family still travels as resolution metadata, so a
+    /// bootstrap upstream's wrong-family-only positive is a miss and the
+    /// fenced lookup falls through to the system resolver instead of dialing
+    /// the node on an unusable address.
+    #[tokio::test]
+    async fn fenced_bootstrap_uses_hook_family_metadata_when_dial_opts_are_global() {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = upstream.recv_from(&mut buf).await {
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                let query = request.queries[0].clone();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_query(query.clone());
+                if query.query_type == RecordType::AAAA {
+                    response.add_answer(Record::from_rdata(
+                        query.name,
+                        60,
+                        RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                    ));
+                }
+                upstream
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let resolver = Resolver::new(
+            vec![upstream_addr],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            true,
+        );
+
+        let scoped = meow_common::socket_protect::resolution_family_scope(
+            meow_common::IpVersion::Ipv4,
+            meow_common::socket_protect::dns_via_proxy_dial_scope(
+                resolver.resolve_ips("localhost"),
+            ),
+        );
+        let got = tokio::time::timeout(Duration::from_secs(15), scoped)
+            .await
+            .expect("fenced localhost lookup must not stall")
+            .expect("localhost lookup must not error")
+            .expect("system fallback must answer localhost");
+        assert!(
+            got.iter().any(IpAddr::is_ipv4),
+            "the ipv4 metadata must make the AAAA-only bootstrap positive a miss; got {got:?}"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "encrypted"))]
@@ -5821,5 +5964,55 @@ mod bootstrap_transport_tests {
         .await;
         assert_eq!(answer, Some(vec![IpAddr::from([192, 0, 2, 9])]));
         drop(silent);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_tier_deadline_returns_a_completed_family_answer() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                if request.queries[0].query_type != RecordType::A {
+                    continue; // AAAA stays silent past the tier deadline.
+                }
+                let query = request.queries[0].clone();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_query(query.clone());
+                response.add_answer(Record::from_rdata(
+                    query.name,
+                    60,
+                    RData::A(A(Ipv4Addr::new(192, 0, 2, 11))),
+                ));
+                socket
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let resolver = Resolver::new(
+            vec![addr],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            true,
+        );
+
+        let answer = crate::client::query_deadline_scope(Duration::from_millis(900), async {
+            resolver
+                .resolve_ips_bootstrap_only("partial.test", meow_common::IpVersion::Dual)
+                .await
+        })
+        .await;
+        assert_eq!(
+            answer,
+            Some(vec![IpAddr::from([192, 0, 2, 11])]),
+            "the tier boundary must harvest the completed A answer instead of \
+             dropping the whole dual-family lookup when AAAA is silent"
+        );
     }
 }

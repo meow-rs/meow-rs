@@ -1345,10 +1345,16 @@ impl DnsClient {
         name: &str,
         ipv6_enabled: bool,
     ) -> Result<IpLookupResult, ClientError> {
-        query_deadline_scope(
-            self.timeout,
-            self.lookup_ip_with_ipv6_inner(name, ipv6_enabled, self.timeout),
-        )
+        query_deadline_scope(self.timeout, async {
+            // The scope above has folded any enclosing tier/query deadline
+            // into the task-local. The family collector must finish at that
+            // earliest deadline itself: an outer tier boundary can then
+            // harvest a completed positive family instead of dropping the
+            // whole joined lookup while the other family is silent.
+            let deadline = active_query_deadline();
+            self.lookup_ip_with_ipv6_inner(name, ipv6_enabled, self.timeout, deadline)
+                .await
+        })
         .await
     }
 
@@ -1454,6 +1460,7 @@ impl DnsClient {
         name: &str,
         ipv6_enabled: bool,
         timeout: Duration,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<IpLookupResult, ClientError> {
         // Query A and AAAA in parallel when IPv6 is enabled so callers
         // (notably `resolve_ips` → `DirectAdapter::dial_tcp`) receive *both*
@@ -1467,12 +1474,16 @@ impl DnsClient {
         // written to the shared cache.
         if !ipv6_enabled {
             // IPv4-only path: a single A query, no AAAA.
-            let answer =
-                match tokio::time::timeout(timeout, self.query_inner(name, RecordType::A)).await {
-                    Ok(Ok(message)) => classify_family_message(&message),
-                    Ok(Err(error)) => return Err(error),
-                    Err(_) => return Err(ClientError::Timeout(timeout)),
-                };
+            let query = self.query_inner(name, RecordType::A);
+            let answer = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, query).await,
+                None => tokio::time::timeout(timeout, query).await,
+            };
+            let answer = match answer {
+                Ok(Ok(message)) => classify_family_message(&message),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(ClientError::Timeout(timeout)),
+            };
             let (ips, ttl) = match &answer {
                 FamilyAnswer::Answer { ips, ttl } => (ips.clone(), *ttl),
                 FamilyAnswer::NoData(ttl) | FamilyAnswer::NxDomain(ttl) => (Vec::new(), *ttl),
@@ -1496,7 +1507,10 @@ impl DnsClient {
         let v6_query = self.query_inner(name, RecordType::AAAA);
         tokio::pin!(v4_query);
         tokio::pin!(v6_query);
-        let timer = tokio::time::timeout(timeout, std::future::pending::<()>());
+        let timer = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, std::future::pending::<()>()),
+            None => tokio::time::timeout(timeout, std::future::pending::<()>()),
+        };
         tokio::pin!(timer);
         let mut v4_result = None;
         let mut v6_result = None;
@@ -4364,13 +4378,12 @@ mod tests {
             // covers both queries — issued concurrently, each on its own
             // socket — with one overall timeout, not that they share a
             // socket.
-            for expected in [RecordType::A, RecordType::AAAA] {
+            for _ in 0..2 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request = read_lp(&mut stream).await.unwrap();
                 let request = Message::from_bytes(&request).unwrap();
-                assert_eq!(request.queries[0].query_type, expected);
                 server_requests.fetch_add(1, Ordering::SeqCst);
-                if expected == RecordType::A {
+                if request.queries[0].query_type == RecordType::A {
                     // Empty NOERROR (no address records) after 250 ms, so the
                     // prefer-IPv4 path falls back to AAAA.
                     tokio::time::sleep(Duration::from_millis(250)).await;
