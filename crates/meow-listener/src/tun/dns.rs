@@ -2823,6 +2823,43 @@ pub(crate) mod linux {
         Ok(())
     }
 
+    /// The atomic sidecar writer creates its temporaries next to the
+    /// sidecar — named after the *link* in the systemd-resolved layout, in
+    /// the link's directory — which the target-derived orphan scan never
+    /// reaches. A process dying after the temp sync but before the rename
+    /// leaves that litter behind; sweep it with the same pid-counter shape
+    /// rule. When both live in one directory the target scan already covers
+    /// these names and the duplicate pass is a harmless no-op.
+    fn reconcile_sidecar_temporaries_at(sidecar: &Path) -> io::Result<()> {
+        let canonical = canonical_target(sidecar);
+        let Some(parent) = canonical.parent() else {
+            return Ok(());
+        };
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let prefix = format!(".{}.meow-", target_file_name(&canonical));
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let orphaned = name
+                .strip_prefix(&prefix)
+                .is_some_and(has_pid_counter_temp_suffix);
+            if !orphaned {
+                continue;
+            }
+            match fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Replace `target` with the prepared `temp` only while the exact bytes
     /// visible at the decision instant are `expected`. Linux has no
     /// compare-and-rename, so the sequence is vacate-then-fill:
@@ -3284,6 +3321,7 @@ pub(crate) mod linux {
         // and must run before the first read: in exactly that state the read
         // would fail with ENOENT and strand the only copy in the witness.
         reconcile_transfer_orphans_at(&target)?;
+        reconcile_sidecar_temporaries_at(&sidecar)?;
         let current = fs::read(&target)?;
         let journal = read_backup_journal(&sidecar)?;
         let residue = active_is_guard_residue(&current);
@@ -4264,6 +4302,49 @@ pub(crate) mod linux {
                 "atomic replacement must not rename over the resolv.conf symlink"
             );
             assert!(fs::read(&active).unwrap().starts_with(MARKER.as_bytes()));
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// In the systemd-resolved symlink layout the sidecar writer creates
+        /// its temporaries in the *link* directory (where the sidecar lives,
+        /// named after the link) while the canonical target sits in another
+        /// directory entirely. A process dying after the temp sync but before
+        /// the rename leaves that litter behind; install entry must sweep it
+        /// even though no target-derived artifact ever exists there.
+        #[test]
+        fn install_sweeps_sidecar_temporaries_in_the_link_directory() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let root = std::env::temp_dir().join(format!(
+                "meow-resolvconf-sidecar-sweep-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let link_dir = root.join("linkdir");
+            let target_dir = root.join("targetdir");
+            fs::create_dir_all(&link_dir).unwrap();
+            fs::create_dir_all(&target_dir).unwrap();
+            let target = target_dir.join("stub-resolv.conf");
+            fs::write(&target, b"nameserver 192.0.2.1\n").unwrap();
+            let active = link_dir.join("resolv.conf");
+            std::os::unix::fs::symlink(&target, &active).unwrap();
+            let sidecar = link_dir.join("resolv.conf.meow-backup");
+            let orphan = link_dir.join(".resolv.conf.meow-backup.meow-12345-0.tmp");
+            fs::write(&orphan, b"torn sidecar write").unwrap();
+
+            let backup = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                1,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
+            assert!(
+                !orphan.exists(),
+                "the link-directory sidecar temporary must be reaped at install entry"
+            );
+            assert!(super::restore_unlocked(&backup).unwrap());
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
