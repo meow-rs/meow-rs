@@ -3125,10 +3125,10 @@ pub fn install_resolver_everywhere(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
     );
-    // The candidate is now being committed. Retire the prior generation's
-    // fake-IP prefixes from its private System scope before any consumer can
-    // observe this resolver as the online generation; its own pools remain
-    // excluded for as long as the generation itself lives.
+    // The candidate is now being committed. Activation is the ownership
+    // transfer for System self-reference state: publish this generation's
+    // fake-IP pool and retire the predecessor's process-wide registration
+    // before any consumer can observe this resolver as the online generation.
     dns.resolver.activate_system_dns_scope();
     tunnel.set_resolver(Arc::clone(&dns.resolver), dns.enabled);
 
