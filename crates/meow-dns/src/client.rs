@@ -2434,10 +2434,27 @@ fn doh_label(addr: &SocketAddr, sni: &str, path: &str) -> String {
 }
 
 fn socket_label(addr: SocketAddr, default_port: u16) -> String {
-    if addr.port() == default_port {
-        addr.ip().to_string()
-    } else {
-        addr.to_string()
+    let default = addr.port() == default_port;
+    match addr {
+        SocketAddr::V4(addr) => {
+            if default {
+                addr.ip().to_string()
+            } else {
+                addr.to_string()
+            }
+        }
+        SocketAddr::V6(addr) => {
+            let ip = if addr.scope_id() == 0 {
+                addr.ip().to_string()
+            } else {
+                format!("{}%{}", addr.ip(), addr.scope_id())
+            };
+            if default {
+                ip
+            } else {
+                format!("[{ip}]:{}", addr.port())
+            }
+        }
     }
 }
 
@@ -3991,6 +4008,21 @@ mod tests {
         assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
         assert!(resp.answers.is_empty());
         assert_eq!(resp.queries.len(), 1);
+    }
+
+    #[test]
+    fn socket_label_preserves_ipv6_scope_ids() {
+        let ip: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+        let scoped = |port| SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, 4));
+        assert_eq!(socket_label(scoped(53), 53), "fe80::1%4");
+        assert_eq!(socket_label(scoped(5353), 53), "[fe80::1%4]:5353");
+
+        let unscoped = SocketAddr::V6(std::net::SocketAddrV6::new(ip, 53, 0, 0));
+        assert_eq!(socket_label(unscoped, 53), "fe80::1");
+        assert_eq!(
+            socket_label(SocketAddr::from(([192, 0, 2, 53], 53)), 53),
+            "192.0.2.53"
+        );
     }
 
     async fn spawn_error_response_server(code: ResponseCode) -> SocketAddr {
