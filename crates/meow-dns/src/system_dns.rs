@@ -917,6 +917,7 @@ pub(crate) mod linux {
             let read = LinuxBackend::fixture(active, sidecar)
                 .discover(&SystemDnsStateSnapshot {
                     guard_active: true,
+                    guard_rewriting: true,
                     ..SystemDnsStateSnapshot::default()
                 })
                 .unwrap();
