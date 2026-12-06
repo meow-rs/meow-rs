@@ -2798,12 +2798,13 @@ pub(crate) mod linux {
     }
 
     fn target_archive_path(sidecar: &Path, target: &[u8]) -> PathBuf {
+        let canonical_sidecar = canonical_target(sidecar);
         let name = format!(
             "{}.target-{}",
-            target_file_name(sidecar),
+            target_file_name(&canonical_sidecar),
             sha256_hex(target)
         );
-        sidecar
+        canonical_sidecar
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .join(name)
@@ -2814,13 +2815,14 @@ pub(crate) mod linux {
     }
 
     fn targetless_archive_path(sidecar: &Path, journal: &BackupJournal) -> PathBuf {
+        let canonical_sidecar = canonical_target(sidecar);
         let encoded = targetless_archive_bytes(journal);
         let name = format!(
             "{}.targetless-{}",
-            target_file_name(sidecar),
+            target_file_name(&canonical_sidecar),
             sha256_hex(&encoded)
         );
-        sidecar
+        canonical_sidecar
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .join(name)
@@ -6015,6 +6017,72 @@ pub(crate) mod linux {
             assert!(
                 !target_orphan.exists() && !targetless_orphan.exists(),
                 "archive temporaries must use the same crash cleanup contract"
+            );
+            assert!(super::restore_unlocked(&backup).unwrap());
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// When the fixed sidecar itself is a symlink, target-keyed archives
+        /// and their torn write temporaries must live beside the canonical
+        /// sidecar. That is the only directory and filename prefix the crash
+        /// sweeper can safely scan.
+        #[test]
+        fn symlinked_sidecar_archives_follow_the_canonical_sweep_directory() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let root = std::env::temp_dir().join(format!(
+                "meow-resolvconf-sidecar-symlink-archive-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let link_dir = root.join("linkdir");
+            let canonical_dir = root.join("canonicaldir");
+            fs::create_dir_all(&link_dir).unwrap();
+            fs::create_dir_all(&canonical_dir).unwrap();
+            let active = root.join("resolv.conf");
+            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+            let logical_sidecar = link_dir.join("resolv.conf.meow-backup");
+            let canonical_sidecar = canonical_dir.join("canonical-backup");
+            let foreign_target = root.join("foreign-resolv.conf");
+            let foreign_target_bytes = foreign_target.as_os_str().as_encoded_bytes();
+            fs::write(
+                &canonical_sidecar,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    foreign_target_bytes,
+                    b"nameserver 203.0.113.10\n",
+                ),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&canonical_sidecar, &logical_sidecar).unwrap();
+
+            let backup = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                1,
+                active,
+                logical_sidecar.clone(),
+            )
+            .unwrap();
+            let archive = super::target_archive_path(&logical_sidecar, foreign_target_bytes);
+            assert_eq!(
+                archive.parent(),
+                Some(canonical_dir.as_path()),
+                "archive writes must use the same canonical directory as the sweeper"
+            );
+            assert!(archive.exists());
+            assert!(!link_dir.join(archive.file_name().unwrap()).exists());
+
+            let archive_name = archive.file_name().unwrap().to_string_lossy();
+            let orphan = archive
+                .parent()
+                .unwrap()
+                .join(format!(".{archive_name}.meow-12345-0.tmp"));
+            fs::write(&orphan, b"torn archive write").unwrap();
+            super::reconcile_sidecar_temporaries_at(&logical_sidecar).unwrap();
+            assert!(
+                !orphan.exists(),
+                "a torn archive write beside the canonical sidecar must be swept"
             );
             assert!(super::restore_unlocked(&backup).unwrap());
             reset_generations();
