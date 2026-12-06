@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
-use meow_common::{system_dns_state_snapshot, SystemDnsStateSnapshot};
-use tokio::sync::{broadcast, Mutex};
+use meow_common::{SystemDnsStateSnapshot, system_dns_state_snapshot};
+use tokio::sync::{Mutex, broadcast};
 
 pub(crate) const SYSTEM_DNS_PORT: u16 = 53;
 pub(crate) const SUCCESS_TTL: Duration = Duration::from_secs(30);
@@ -456,8 +456,8 @@ fn deferred_system_udp_sender_reaper(rx: std::sync::mpsc::Receiver<DeferredSyste
     }
 }
 
-fn deferred_system_udp_sender_sink(
-) -> Option<(u64, std::sync::mpsc::SyncSender<DeferredSystemUdpSender>)> {
+fn deferred_system_udp_sender_sink()
+-> Option<(u64, std::sync::mpsc::SyncSender<DeferredSystemUdpSender>)> {
     let mut state = DEFERRED_SYSTEM_UDP_SENDER_SINK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -577,7 +577,9 @@ impl SystemUdpSenderRegistration {
     /// queued inside an externally supplied listener socket. Before that
     /// point there is no drain race, so cancellation releases immediately.
     pub(crate) fn note_first_datagram_sent(&mut self) {
-        self.defer_on_drop = system_udp_destination_may_be_local(self.destination.ip());
+        let state = system_dns_state_snapshot();
+        self.defer_on_drop =
+            system_udp_destination_may_be_local(self.destination.ip(), &state.local_interface_ips);
     }
 
     /// A response proves this exchange was consumed as a real upstream
@@ -1069,11 +1071,9 @@ fn listener_conflicts(
     covered_family && (candidate_ip.is_loopback() || local_ips.contains(&candidate_ip))
 }
 
-fn system_udp_destination_may_be_local(ip: IpAddr) -> bool {
+fn system_udp_destination_may_be_local(ip: IpAddr, local_ips: &BTreeSet<IpAddr>) -> bool {
     let ip = ip.to_canonical();
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || local_interface_ips().map_or(true, |local_ips| local_ips.contains(&ip))
+    ip.is_loopback() || ip.is_unspecified() || local_ips.contains(&ip)
 }
 
 fn local_interface_ips() -> io::Result<BTreeSet<IpAddr>> {
@@ -1362,9 +1362,11 @@ pub(crate) mod linux {
             let mut file = fs::File::create(&active).unwrap();
             writeln!(file, "{GUARD_MARKER}").unwrap();
             drop(file);
-            assert!(LinuxBackend::fixture(active, sidecar)
-                .discover(&SystemDnsStateSnapshot::default())
-                .is_err());
+            assert!(
+                LinuxBackend::fixture(active, sidecar)
+                    .discover(&SystemDnsStateSnapshot::default())
+                    .is_err()
+            );
         }
     }
 }
@@ -1605,6 +1607,113 @@ mod tests {
             retained, rounds,
             "FD pressure may strip sockets, but every already-sent identity must remain visible for its grace"
         );
+    }
+
+    /// The FD cap may strip the 65th retained socket, but stripping must not
+    /// strip the identity tombstone itself: port reuse plus the same upstream
+    /// endpoint and transaction ID remains conservatively positive.
+    #[tokio::test(flavor = "current_thread")]
+    async fn socket_cap_strips_fds_without_losing_identity() {
+        if std::env::var_os("MEOW_DNS_SENDER_SOCKET_CAP_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("system_dns::tests::socket_cap_strips_fds_without_losing_identity")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("MEOW_DNS_SENDER_SOCKET_CAP_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated socket-cap regression failed with {:?}
+stdout:
+{}
+stderr:
+{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let local = socket.local_addr().unwrap();
+        let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let rounds = MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS + 16;
+        for round in 0..rounds {
+            let query_id = 0x7300u16.wrapping_add(round as u16);
+            let registration = register_system_udp_sender(local, destination, query_id)
+                .retain_socket(Arc::clone(&socket));
+            let mut registration = registration;
+            registration.note_first_datagram_sent();
+            drop(registration);
+        }
+        assert_eq!(
+            DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS,
+            "the scarce-FD cap must strip later sockets"
+        );
+        for round in 0..rounds {
+            assert!(
+                is_system_udp_sender(local, destination, 0x7300u16.wrapping_add(round as u16),),
+                "round {round}: FD stripping must not erase the conservative identity tombstone"
+            );
+        }
+    }
+
+    /// Once the process-wide identity tombstone budget is exhausted, a new
+    /// already-sent packet must fail closed by losing positive identity
+    /// immediately rather than evicting or corrupting older tombstones.
+    #[test]
+    fn identity_cap_rejects_new_sender_identity_immediately() {
+        if std::env::var_os("MEOW_DNS_SENDER_IDENTITY_CAP_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("system_dns::tests::identity_cap_rejects_new_sender_identity_immediately")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("MEOW_DNS_SENDER_IDENTITY_CAP_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated identity-cap regression failed with {:?}
+stdout:
+{}
+stderr:
+{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        DEFERRED_SYSTEM_UDP_SENDER_COUNT.store(
+            MAX_DEFERRED_SYSTEM_UDP_SENDERS,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let local: SocketAddr = "127.0.0.1:23995".parse().unwrap();
+        let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let mut registration = register_system_udp_sender(local, destination, 0x73ff);
+        registration.note_first_datagram_sent();
+        drop(registration);
+        DEFERRED_SYSTEM_UDP_SENDER_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(!is_system_udp_sender(local, destination, 0x73ff));
+    }
+
+    /// First-send tombstone classification consumes the immutable local
+    /// interface set carried by the system-DNS publication snapshot. The
+    /// async datagram path itself does not enumerate interfaces.
+    #[test]
+    fn tombstone_locality_is_classified_from_the_snapshot_set() {
+        let local: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        let remote: std::net::IpAddr = "192.0.2.53".parse().unwrap();
+        let local_ips = BTreeSet::from([local.to_canonical()]);
+        assert!(system_udp_destination_may_be_local(local, &local_ips));
+        assert!(!system_udp_destination_may_be_local(remote, &local_ips));
+        assert!(system_udp_destination_may_be_local(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            &BTreeSet::new(),
+        ));
     }
 
     /// A remote upstream cannot have a packet queued in this process's DNS
@@ -2106,10 +2215,12 @@ mod tests {
             listeners: vec![candidate],
             ..SystemDnsScope::default()
         }));
-        assert!(scoped_state_snapshot(&scope)
-            .listeners
-            .iter()
-            .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack));
+        assert!(
+            scoped_state_snapshot(&scope)
+                .listeners
+                .iter()
+                .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack)
+        );
         let registration = meow_common::register_system_dns_exclusions(
             Vec::new(),
             BTreeSet::new(),
@@ -2123,10 +2234,12 @@ mod tests {
                 .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack),
             "candidate conservative metadata must not overshadow the bound socket: {snapshot:?}"
         );
-        assert!(snapshot
-            .listeners
-            .iter()
-            .any(|listener| listener.addr == candidate && !listener.wildcard_dual_stack));
+        assert!(
+            snapshot
+                .listeners
+                .iter()
+                .any(|listener| listener.addr == candidate && !listener.wildcard_dual_stack)
+        );
         drop(registration);
     }
 
