@@ -420,6 +420,50 @@ static DEFERRED_SYSTEM_UDP_SENDER_SINK: std::sync::Mutex<(
     Option<DeferredSystemUdpSenderSink>,
 )> = std::sync::Mutex::new((0, None));
 
+// Test-only override for the interface address set, so wildcard-listener
+// coverage can be exercised deterministically without depending on the
+// host's actual NIC inventory.
+#[cfg(test)]
+thread_local! {
+    static TEST_INTERFACE_IPS: std::cell::RefCell<Option<BTreeSet<IpAddr>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_interface_ips(ips: BTreeSet<IpAddr>) {
+    TEST_INTERFACE_IPS.with(|overridden| *overridden.borrow_mut() = Some(ips));
+}
+
+/// The drop-path interface set. Interface enumeration is deliberately not
+/// repeated for every sender drop: exact listener addresses and loopback
+/// are decisive without it, and the non-loopback wildcard case it serves
+/// is rare — but when that case does occur, an empty set misclassifies a
+/// listener-bound packet as ordinary and lets the 768-deep ordinary budget
+/// evict its identity even while protected headroom sits idle. A
+/// one-second cache keeps the common path free of getifaddrs while the
+/// rare lookup stays correct; enumeration failure keeps the previous set
+/// and still refreshes the timestamp so a broken interface inventory is
+/// not re-queried on every drop.
+fn cached_local_interface_ips() -> BTreeSet<IpAddr> {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_INTERFACE_IPS.with(|overridden| overridden.borrow().clone()) {
+        return overridden;
+    }
+    static CACHE: parking_lot::Mutex<(Option<Instant>, BTreeSet<IpAddr>)> =
+        parking_lot::Mutex::new((None, BTreeSet::new()));
+    let mut guard = CACHE.lock();
+    let fresh_enough = guard
+        .0
+        .is_some_and(|since| since.elapsed() < std::time::Duration::from_secs(1));
+    if !fresh_enough {
+        if let Ok(fresh) = local_interface_ips() {
+            guard.1 = fresh;
+        }
+        guard.0 = Some(Instant::now());
+    }
+    guard.1.clone()
+}
+
 fn release_expired_system_udp_senders(pending: &mut Vec<DeferredSystemUdpSender>) {
     let now = Instant::now();
     let mut index = 0;
@@ -671,16 +715,33 @@ impl Drop for SystemUdpSenderRegistration {
 
 fn destination_conflicts_with_live_listener(destination: SocketAddr) -> bool {
     let snapshot = system_dns_state_snapshot();
-    // Interface enumeration is deliberately not repeated on this drop path.
-    // Exact listener addresses are always decisive; loopback is covered by
-    // `listener_conflicts` even with an empty interface set. Non-loopback
-    // wildcard coverage that requires interface enumeration remains part of
-    // the ordinary conservative budget rather than blocking drop on
-    // getifaddrs.
-    snapshot
+    // Fast path: exact listener addresses are always decisive, and loopback
+    // is covered by `listener_conflicts` even with an empty interface set.
+    if snapshot
         .listeners
         .iter()
         .any(|listener| listener_conflicts(destination, *listener, &BTreeSet::new()))
+    {
+        return true;
+    }
+    // The interface set is decisive only for a non-loopback candidate a
+    // wildcard listener could cover; anything else is a definitive miss and
+    // never pays for enumeration. The cached set itself is nearly free —
+    // see `cached_local_interface_ips` — so the rarity gate exists mostly
+    // to keep the first-ever lookup off unrelated drop paths.
+    if destination.ip().is_loopback() {
+        return false;
+    }
+    if !snapshot.listeners.iter().any(|listener| {
+        listener.addr.ip().is_unspecified() && listener.addr.port() == destination.port()
+    }) {
+        return false;
+    }
+    let local_ips = cached_local_interface_ips();
+    snapshot
+        .listeners
+        .iter()
+        .any(|listener| listener_conflicts(destination, *listener, &local_ips))
 }
 
 pub(crate) fn register_system_udp_sender(
@@ -1927,6 +1988,53 @@ stderr:
         assert!(
             is_system_udp_sender(local, listener_addr, 0x7311),
             "ordinary remote losers must not consume the listener-protected identity reserve"
+        );
+    }
+
+    /// A packet queued to a pre-bound wildcard listener socket with an
+    /// actual destination on a local NIC address must classify as
+    /// listener-protected: otherwise the 768-deep ordinary budget can evict
+    /// its identity while the protected reserve sits idle.
+    #[test]
+    fn wildcard_listener_protects_non_loopback_local_destinations() {
+        if std::env::var_os("MEOW_DNS_WILDCARD_CLASSIFY_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("system_dns::tests::wildcard_listener_protects_non_loopback_local_destinations")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("MEOW_DNS_WILDCARD_CLASSIFY_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated wildcard-classification regression failed with {:?}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let listener = meow_common::SystemDnsListener::new(
+            "0.0.0.0:53".parse().unwrap(),
+            false,
+        );
+        let _owner = meow_common::register_system_dns_exclusions(
+            Vec::new(),
+            Default::default(),
+            vec![listener],
+        );
+        super::set_test_interface_ips(BTreeSet::from(["192.0.2.7".parse().unwrap()]));
+        let local_destination: SocketAddr = "192.0.2.7:53".parse().unwrap();
+        assert!(
+            super::destination_conflicts_with_live_listener(local_destination),
+            "a wildcard listener covers its local NIC addresses, not just loopback"
+        );
+        assert!(
+            !super::destination_conflicts_with_live_listener(
+                "192.0.2.8:53".parse().unwrap()
+            ),
+            "a remote address must never classify as listener-protected"
         );
     }
 
