@@ -44,8 +44,11 @@ unsafe extern "C" {
 pub(crate) struct MacosBackend;
 
 impl SystemDnsBackend for MacosBackend {
-    fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
-        unsafe { discover_macos() }
+    fn discover(
+        &self,
+        state: &meow_common::SystemDnsStateSnapshot,
+    ) -> Result<SystemDnsRead, SystemDnsError> {
+        unsafe { discover_macos(state) }
     }
 }
 
@@ -121,7 +124,9 @@ fn choose_macos_source(
     MacosSourceChoice::Dhcp
 }
 
-unsafe fn discover_macos() -> Result<SystemDnsRead, SystemDnsError> {
+unsafe fn discover_macos(
+    state: &meow_common::SystemDnsStateSnapshot,
+) -> Result<SystemDnsRead, SystemDnsError> {
     let store = create_store()?;
     let _store_owner = OwnedStore(store);
     let service_id = unsafe { primary_service_id(store) }.ok_or_else(|| {
@@ -136,7 +141,6 @@ unsafe fn discover_macos() -> Result<SystemDnsRead, SystemDnsError> {
     let display_name_unique = service_name
         .as_ref()
         .is_some_and(|selected| mapping.iter().filter(|(_, name)| name == selected).count() == 1);
-    let state = meow_common::system_dns_state_snapshot();
     // Prefer the stable service UUID published by DnsGuard. A display-name
     // backup is only unambiguous when that display name is unique in the
     // same SystemConfiguration snapshot; otherwise this service is treated
@@ -144,7 +148,7 @@ unsafe fn discover_macos() -> Result<SystemDnsRead, SystemDnsError> {
     let manual = unsafe { service_dns_servers(store, &service_id, "Setup") };
     let effective = unsafe { service_dns_servers(store, &service_id, "State") };
     let choice = choose_macos_source(
-        &state,
+        state,
         &service_id,
         service_name.as_deref(),
         display_name_unique,
@@ -501,7 +505,7 @@ mod tests {
     /// FFI boundary must complete without panicking or crashing.
     #[test]
     fn real_backend_discovery_is_read_only_and_bounded() {
-        let result = MacosBackend.discover();
+        let result = MacosBackend.discover(&meow_common::SystemDnsStateSnapshot::default());
         if let Ok(read) = &result {
             assert!(!read.servers.is_empty());
         }

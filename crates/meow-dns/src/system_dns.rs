@@ -97,7 +97,10 @@ impl SystemDnsError {
 }
 
 pub(crate) trait SystemDnsBackend: Send + Sync {
-    fn discover(&self) -> Result<SystemDnsRead, SystemDnsError>;
+    fn discover(
+        &self,
+        state: &SystemDnsStateSnapshot,
+    ) -> Result<SystemDnsRead, SystemDnsError>;
 }
 
 pub(crate) trait MonoClock: Send + Sync {
@@ -356,7 +359,7 @@ fn discover_stable(
     for _ in 0..3 {
         let before = scoped_state_snapshot(scope);
         let started = clock.now();
-        let read = backend.discover();
+        let read = backend.discover(&before);
         let after = scoped_state_snapshot(scope);
         last_version = after.version;
         if before.version != after.version {
@@ -644,7 +647,10 @@ struct UnsupportedBackend;
     all(target_os = "linux", not(target_env = "ohos"))
 )))]
 impl SystemDnsBackend for UnsupportedBackend {
-    fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
+    fn discover(
+        &self,
+        _state: &SystemDnsStateSnapshot,
+    ) -> Result<SystemDnsRead, SystemDnsError> {
         Err(SystemDnsError::Empty(Arc::from(
             "system upstream is unsupported on this platform",
         )))
@@ -681,7 +687,10 @@ pub(crate) mod linux {
     }
 
     impl SystemDnsBackend for LinuxBackend {
-        fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
+        fn discover(
+            &self,
+            _state: &SystemDnsStateSnapshot,
+        ) -> Result<SystemDnsRead, SystemDnsError> {
             let active = fs::read_to_string(&self.active).map_err(SystemDnsError::io)?;
             let guard_active = active.contains(GUARD_MARKER);
             if !guard_active && active.contains(PUBLIC_RECOVERY_MARKER) {
@@ -727,7 +736,7 @@ pub(crate) mod linux {
             let sidecar = dir.path().join("backup");
             fs::write(&active, "nameserver 192.0.2.1\n").unwrap();
             fs::write(&sidecar, "nameserver 192.0.2.2\n").unwrap();
-            let read = LinuxBackend::fixture(active, sidecar).discover().unwrap();
+            let read = LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default()).unwrap();
             assert_eq!(
                 read.servers,
                 vec![SystemDnsServer::new("192.0.2.1".parse().unwrap())]
@@ -741,7 +750,7 @@ pub(crate) mod linux {
             let sidecar = dir.path().join("backup");
             fs::write(&active, format!("{GUARD_MARKER}\nnameserver 198.18.0.1\n")).unwrap();
             fs::write(&sidecar, "nameserver 127.0.0.53\nnameserver 192.0.2.2\n").unwrap();
-            let read = LinuxBackend::fixture(active, sidecar).discover().unwrap();
+            let read = LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default()).unwrap();
             assert_eq!(
                 read.servers,
                 vec![SystemDnsServer::new("192.0.2.2".parse().unwrap())]
@@ -756,7 +765,7 @@ pub(crate) mod linux {
             let mut file = fs::File::create(&active).unwrap();
             writeln!(file, "{GUARD_MARKER}").unwrap();
             drop(file);
-            assert!(LinuxBackend::fixture(active, sidecar).discover().is_err());
+            assert!(LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default()).is_err());
         }
     }
 }
@@ -809,7 +818,10 @@ mod tests {
     }
 
     impl SystemDnsBackend for FakeBackend {
-        fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
+        fn discover(
+            &self,
+            _state: &SystemDnsStateSnapshot,
+        ) -> Result<SystemDnsRead, SystemDnsError> {
             let read = self.reads.fetch_add(1, Ordering::SeqCst);
             let generations = self.generations.lock().unwrap();
             let index = read.min(generations.len().saturating_sub(1));
@@ -886,12 +898,15 @@ mod tests {
     }
 
     impl SystemDnsBackend for ReleaseBackend {
-        fn discover(&self) -> Result<SystemDnsRead, SystemDnsError> {
+        fn discover(
+            &self,
+            _state: &SystemDnsStateSnapshot,
+        ) -> Result<SystemDnsRead, SystemDnsError> {
             self.started.store(true, Ordering::SeqCst);
             while !self.release.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            self.inner.discover()
+            self.inner.discover(_state)
         }
     }
 
@@ -966,6 +981,46 @@ mod tests {
         assert!(a.is_ok());
         assert!(b.is_ok());
         assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn discovery_backend_receives_scoped_private_state() {
+        struct ScopeProbe {
+            saw_private_net: std::sync::atomic::AtomicBool,
+        }
+        impl SystemDnsBackend for ScopeProbe {
+            fn discover(
+                &self,
+                state: &SystemDnsStateSnapshot,
+            ) -> Result<SystemDnsRead, SystemDnsError> {
+                self.saw_private_net.store(
+                    state
+                        .fake_ip_nets
+                        .iter()
+                        .any(|net| net.to_string() == "198.18.0.0/30"),
+                    Ordering::SeqCst,
+                );
+                Ok(SystemDnsRead {
+                    servers: vec![SystemDnsServer::new(ip("192.0.2.20"))],
+                    lease_valid_for: None,
+                })
+            }
+        }
+
+        let backend = Arc::new(ScopeProbe {
+            saw_private_net: std::sync::atomic::AtomicBool::new(false),
+        });
+        let scope = SystemDnsScope {
+            fake_ip_nets: vec!["198.18.0.0/30".parse().unwrap()],
+            listeners: Vec::new(),
+        };
+        let clock = TestClock::new();
+        let outcome = discover_stable(&*backend, &clock, &scope);
+        assert!(outcome.result.is_ok());
+        assert!(
+            backend.saw_private_net.load(Ordering::SeqCst),
+            "backend source selection ran without the generation-private fake-IP range"
+        );
     }
 
     #[tokio::test]

@@ -5384,6 +5384,7 @@ mod tests {
     impl crate::system_dns::SystemDnsBackend for SystemTestBackend {
         fn discover(
             &self,
+            _state: &meow_common::SystemDnsStateSnapshot,
         ) -> Result<crate::system_dns::SystemDnsRead, crate::system_dns::SystemDnsError> {
             Ok(crate::system_dns::SystemDnsRead {
                 servers: self.servers.lock().clone(),
