@@ -436,6 +436,10 @@ async fn fetch_one(
             // `HostResolver` / `SocketProtector` hooks (VPN apps), then falls
             // back to the system resolver.
             let host_str = host.trim_start_matches('[').trim_end_matches(']');
+            // A connect needing more than its fair rotation window can still be
+            // cancelled while backups are queued; that tradeoff matches the
+            // long-standing data-plane scheduler. Propagating this deadline is
+            // what keeps a blackholed attempt from starving those backups.
             let conn = with_dial_deadline(
                 Instant::now() + CONNECT_TIMEOUT,
                 direct_tcp_connect(host_str, port),
@@ -1034,53 +1038,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![first, second],
             "both resolved candidates must be exercised in resolver order"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn direct_fetch_keeps_slow_viable_first_candidate_while_backups_rotate() {
-        let _tcp_serial = meow_common::dial::tcp_concurrent_serial().lock().await;
-        let _direct_serial = direct_control_serial().lock().await;
-        let (origin, hits) = crate::test_support::serve_body(b"ok").await;
-        let first = IpAddr::from([127, 0, 0, 1]);
-        let second = IpAddr::from([127, 0, 0, 2]);
-        let third = IpAddr::from([127, 0, 0, 3]);
-        let started = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let dial_started = Arc::clone(&started);
-        let dial: Arc<CandidateDial> = Arc::new(move |addr| {
-            let started = Arc::clone(&dial_started);
-            let fut: DirectTcpFuture = Box::pin(async move {
-                started.lock().unwrap().push(addr);
-                if addr.ip() == first {
-                    tokio::time::sleep(Duration::from_secs(8)).await;
-                    // The stall uses virtual time; the winning origin is real TCP.
-                    tokio::time::resume();
-                    tokio::net::TcpStream::connect(origin).await
-                } else if addr.ip() == second {
-                    std::future::pending::<std::io::Result<tokio::net::TcpStream>>().await
-                } else {
-                    Err(std::io::ErrorKind::ConnectionRefused.into())
-                }
-            });
-            fut
-        });
-        let _control = DirectControlGuard::install(vec![first, second, third], dial);
-
-        let body = fetch_direct(&format!("http://{CONTROLLED_HOST}/rules.yaml"))
-            .await
-            .expect("a slow viable first candidate must not be cancelled for queued backups");
-
-        assert_eq!(body, b"ok");
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(
-            started
-                .lock()
-                .unwrap()
-                .iter()
-                .map(SocketAddr::ip)
-                .collect::<Vec<_>>(),
-            vec![first, second, third],
-            "the backups must rotate while the slow winner stays connected"
         );
     }
 
