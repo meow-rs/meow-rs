@@ -137,7 +137,7 @@ pub fn canonicalize_or_resolve_dangling(path: &Path) -> PathBuf {
     resolve_dangling_symlinks(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::canonicalize_or_resolve_dangling;
 
