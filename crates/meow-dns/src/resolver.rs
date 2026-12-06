@@ -2005,6 +2005,14 @@ impl Resolver {
         (self.ipv6 || ip.is_ipv4()) && !self.in_fake_ip_range(ip)
     }
 
+    /// Whether `host` has an explicit static `hosts:` entry (an address list
+    /// or the first hop of an alias chain). This is presence information only;
+    /// resolving the entry may still require the ordinary lookup pipeline when
+    /// an alias terminates at a name outside the hosts table.
+    pub fn has_hosts_entry(&self, host: &str) -> bool {
+        self.use_hosts && self.hosts.search(host).is_some()
+    }
+
     /// Return the first dialable static `hosts:` address, including through
     /// aliases to another hosts entry. Does not consult the cache or upstreams.
     pub fn lookup_hosts_ip(&self, host: &str) -> Option<IpAddr> {

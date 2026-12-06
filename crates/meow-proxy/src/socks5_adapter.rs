@@ -562,10 +562,17 @@ async fn read_relay_addr<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// Inline frame capacity: the datagram shape that stayed inline for an
+/// IPv4/Literal target (1500 B including its 10-byte header) plus the largest
+/// ATYP_DOMAIN header RFC 1928 can carry (262 B). Keeping name-bound QUIC
+/// datagrams inline avoids a heap spill per packet.
+const UDP_FRAME_INLINE_CAP: usize = 1762;
+type UdpFrame = SmallVec<[u8; UDP_FRAME_INLINE_CAP]>;
+
 /// Encode a SOCKS5 UDP request header for `addr` into `out` (RFC 1928 §7):
 /// `RSV(2)=0 FRAG(1)=0 ATYP DST.ADDR DST.PORT`. The DATA is appended by the
 /// caller.
-fn encode_udp_header(out: &mut SmallVec<[u8; 1500]>, addr: &SocketAddr) {
+fn encode_udp_header(out: &mut UdpFrame, addr: &SocketAddr) {
     out.extend_from_slice(&[0, 0, 0]); // RSV(2) + FRAG(1)
     match addr.ip() {
         IpAddr::V4(v4) => {
@@ -584,7 +591,7 @@ fn encode_udp_header(out: &mut SmallVec<[u8; 1500]>, addr: &SocketAddr) {
 /// when this adapter fronts a chained UDP request (issue #657). The
 /// server resolves `host` with its own view; `host.len()` was validated
 /// against `MAX_DOMAIN_LEN` at dial time.
-fn encode_udp_header_domain(out: &mut SmallVec<[u8; 1500]>, host: &str, port: u16) {
+fn encode_udp_header_domain(out: &mut UdpFrame, host: &str, port: u16) {
     out.extend_from_slice(&[0, 0, 0]); // RSV(2) + FRAG(1)
     out.push(ATYP_DOMAIN);
     out.push(u8::try_from(host.len()).expect("domain length validated at dial"));
@@ -627,7 +634,32 @@ fn decode_udp_datagram(buf: &mut [u8], n: usize) -> Result<(usize, SocketAddr)> 
                 22,
             )
         }
-        // Domain-form source in a reply is degenerate (servers echo the IP).
+        ATYP_DOMAIN => {
+            let len = usize::from(*buf.get(4).ok_or_else(|| {
+                MeowError::Proxy("socks5: missing UDP reply domain length".into())
+            })?);
+            let header_len = 5usize + len + 2;
+            if len == 0 {
+                return Err(MeowError::Proxy("socks5: empty domain in UDP reply".into()));
+            }
+            if n < header_len {
+                return Err(MeowError::Proxy(
+                    "socks5: truncated domain UDP header".into(),
+                ));
+            }
+            // `ProxyPacketConn` cannot carry a hostname source. Report the
+            // established no-source-information shape instead of resolving
+            // the name per datagram: a name-bound association's peer is
+            // already the only legitimate origin, and consumers know to
+            // treat an unspecified IP as bookkeeping rather than wire truth.
+            (
+                SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    u16::from_be_bytes([buf[5 + len], buf[5 + len + 1]]),
+                ),
+                header_len,
+            )
+        }
         other => {
             return Err(MeowError::Proxy(format!(
                 "socks5: unsupported UDP reply atyp {other:#04x}"
@@ -940,7 +972,7 @@ impl ProxyPacketConn for Socks5UdpConn {
     }
 
     async fn write_packet(&self, data: &[u8], addr: &SocketAddr) -> Result<usize> {
-        let mut pkt: SmallVec<[u8; 1500]> = SmallVec::new();
+        let mut pkt: UdpFrame = SmallVec::new();
         if let Some((host, port)) = &self.write_target {
             encode_udp_header_domain(&mut pkt, host, *port);
         } else {
@@ -1491,7 +1523,7 @@ mod tests {
     }
 
     fn encode_socks5_datagram(src: SocketAddr, payload: &[u8]) -> Vec<u8> {
-        let mut pkt: SmallVec<[u8; 1500]> = SmallVec::new();
+        let mut pkt: UdpFrame = SmallVec::new();
         encode_udp_header(&mut pkt, &src);
         pkt.extend_from_slice(payload);
         pkt.to_vec()
@@ -2039,14 +2071,14 @@ mod tests {
         // A datagram arriving from the *front's* resolution of
         // relay.internal — a different IP than any local answer, same port.
         let inner: SocketAddr = "8.8.8.8:53".parse().unwrap();
-        let mut frame: SmallVec<[u8; 1500]> = SmallVec::new();
+        let mut frame: UdpFrame = SmallVec::new();
         encode_udp_header(&mut frame, &inner);
         frame.extend_from_slice(b"reply");
         tx.send((frame.to_vec(), "198.51.100.99:5300".parse().unwrap()))
             .await
             .unwrap();
         // A foreign source on the wrong port must be dropped.
-        let mut junk: SmallVec<[u8; 1500]> = SmallVec::new();
+        let mut junk: UdpFrame = SmallVec::new();
         encode_udp_header(&mut junk, &inner);
         junk.extend_from_slice(b"junk");
         tx.send((junk.to_vec(), "198.51.100.99:9999".parse().unwrap()))
@@ -2443,7 +2475,7 @@ mod tests {
             "1.2.3.4:443".parse::<SocketAddr>().unwrap(),
             "[2001:db8::1]:443".parse::<SocketAddr>().unwrap(),
         ] {
-            let mut pkt: SmallVec<[u8; 1500]> = SmallVec::new();
+            let mut pkt: UdpFrame = SmallVec::new();
             encode_udp_header(&mut pkt, &target);
             pkt.extend_from_slice(b"payload");
             // Datagram is RSV(2)=0 FRAG(1)=0 then atyp/addr/port/data.
@@ -2538,6 +2570,85 @@ mod tests {
             .expect("read_packet");
         assert_eq!(&buf[..n], b"quic-hello");
         assert_eq!(src, target, "decoded source must be the datagram target");
+    }
+
+    /// Adapter-level two-hop equivalent of the listener chain: a name-bound
+    /// request goes to the relay, the relay echoes the same RFC 1928
+    /// domain-form datagram back, and the outbound must deliver it without
+    /// resolving the wire name per packet.
+    #[tokio::test]
+    async fn socks5_udp_domain_reply_round_trip() {
+        use tokio::net::UdpSocket;
+        use tokio::time::{timeout, Duration};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut hdr = [0u8; 2];
+            s.read_exact(&mut hdr).await.unwrap();
+            let mut methods = vec![0u8; hdr[1] as usize];
+            s.read_exact(&mut methods).await.unwrap();
+            s.write_all(&[VERSION, METHOD_NO_AUTH]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[1], CMD_UDP_ASSOCIATE);
+            let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let rport = relay.local_addr().unwrap().port();
+            s.write_all(&[
+                VERSION,
+                REPLY_SUCCESS,
+                RESERVED,
+                ATYP_IPV4,
+                127,
+                0,
+                0,
+                1,
+                (rport >> 8) as u8,
+                (rport & 0xFF) as u8,
+            ])
+            .await
+            .unwrap();
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, peer) = relay.recv_from(&mut buf).await.unwrap();
+                relay.send_to(&buf[..n], peer).await.unwrap();
+            }
+        });
+
+        let adapter = make_adapter("127.0.0.1", ctrl_addr.port(), None).with_udp(true);
+        let host = "backend.invalid";
+        let port = 853;
+        let conn = adapter
+            .dial_udp(&meta_with_host(host, port))
+            .await
+            .expect("dial_udp");
+        let write_addr = SocketAddr::from(([0, 0, 0, 0], port));
+        conn.write_packet(b"quic-hello", &write_addr)
+            .await
+            .expect("write_packet");
+        let mut buf = [0u8; 256];
+        let (n, src) = timeout(Duration::from_secs(2), conn.read_packet(&mut buf))
+            .await
+            .expect("domain-form reply was dropped")
+            .expect("read_packet");
+        assert_eq!(&buf[..n], b"quic-hello");
+        assert!(
+            src.ip().is_unspecified(),
+            "domain source must not be resolved: {src}"
+        );
+        assert_eq!(src.port(), port);
+    }
+
+    #[test]
+    fn domain_udp_frames_stay_inline() {
+        let host = "a".repeat(64);
+        let payload = vec![0xab; 1450];
+        let mut pkt: UdpFrame = SmallVec::new();
+        encode_udp_header_domain(&mut pkt, &host, 443);
+        pkt.extend_from_slice(&payload);
+        assert_eq!(pkt.len(), payload.len() + host.len() + 7);
+        assert!(!pkt.spilled(), "maximum QUIC-shaped domain frame spilled");
     }
 
     // ─── socks5_connect_over_relay ────────────────────────────────────────────

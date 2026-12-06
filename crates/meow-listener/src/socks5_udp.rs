@@ -49,6 +49,12 @@ const SESSION_QUEUE: usize = 64;
 /// least-recently-active session is evicted (same LRU-idle policy the
 /// sweeper applies on a timer).
 const MAX_SESSIONS: usize = 1024;
+/// Inline reply-frame capacity: the datagram shape that stayed inline for an
+/// IPv4/Literal source (1500 B including its 10-byte header) plus the largest
+/// ATYP_DOMAIN header RFC 1928 can carry (262 B). Name-bound replies must not
+/// become a heap allocation per datagram merely because their source is a name.
+const UDP_FRAME_INLINE_CAP: usize = 1762;
+type UdpFrame = SmallVec<[u8; UDP_FRAME_INLINE_CAP]>;
 
 /// NAT key for a per-destination session. Literal-IP destinations key by
 /// socket address (zero allocation on the per-datagram path); domain-form
@@ -549,11 +555,9 @@ async fn run_session(
         ) {
             return Err("unmapped fake-ip destination".into());
         }
-        // A static hosts address is authoritative even if no rule asks
+        // A static hosts override is authoritative even if no rule asks
         // for an IP. Keep the original name available to the rule scan.
-        if metadata.domain_udp_target().is_some() {
-            metadata.dst_ip = inner.resolver().lookup_hosts_ip(&metadata.host);
-        }
+        crate::udp_route::resolve_hosts_override(&inner, &mut metadata).await;
         // Route by name until a reached IP rule or the selected outbound
         // needs a literal. Keep the route generation alive across the dial.
         let Some(ResolvedTarget {
@@ -639,17 +643,29 @@ async fn run_session(
         async move {
             let mut rbuf = vec![0u8; 65535];
             while let Ok((m, src)) = conn.read_packet(&mut rbuf).await {
-                let mut out: SmallVec<[u8; 1500]> = SmallVec::new();
+                let mut out: UdpFrame = SmallVec::new();
+                let src_ip = src.ip().to_canonical();
                 match (fake_ip, &reply_host) {
-                    (Some(fake), _)
-                        if reply_match_ip.is_none_or(|ip| src.ip().to_canonical() == ip) =>
-                    {
+                    // With local evidence of the dialed peer, restore the
+                    // fake-IP source only for that peer. Without evidence a
+                    // concrete wire source is more truthful than the fake
+                    // address: it may be an alternate STUN address, and the
+                    // lazy name binding cannot prove it is the resolved peer.
+                    (Some(fake), _) if reply_match_ip.is_some_and(|ip| src_ip == ip) => {
                         encode_udp_header(&mut out, &SocketAddr::new(fake, src.port()));
                     }
-                    (None, Some(host)) if src.ip().to_canonical().is_unspecified() => {
-                        // A bound protocol without per-packet source addresses
-                        // can report the name association's wildcard placeholder.
+                    // A bound protocol without per-packet source addresses
+                    // can report the name association's wildcard placeholder.
+                    // That absence of wire truth is what the domain form
+                    // restores; a concrete source is preserved instead.
+                    (_, Some(host)) if src_ip.is_unspecified() => {
                         encode_udp_domain_header(&mut out, host, src.port());
+                    }
+                    // A fake-IP client cannot use a wildcard source, but a
+                    // bound conn's unspecified source is known to mean the
+                    // single association target rather than a foreign sender.
+                    (Some(fake), _) if src_ip.is_unspecified() => {
+                        encode_udp_header(&mut out, &SocketAddr::new(fake, src.port()));
                     }
                     _ => encode_udp_header(&mut out, &src),
                 }
@@ -813,7 +829,7 @@ fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, String, u16, usize),
 
 /// Encode a SOCKS5 UDP reply header for `addr` (RFC 1928 §7):
 /// `RSV(2)=0 FRAG(1)=0 ATYP SRC.ADDR SRC.PORT`. DATA is appended by the caller.
-fn encode_udp_header(out: &mut SmallVec<[u8; 1500]>, addr: &SocketAddr) {
+fn encode_udp_header<const N: usize>(out: &mut SmallVec<[u8; N]>, addr: &SocketAddr) {
     out.extend_from_slice(&[0, 0, 0]); // RSV(2) + FRAG(1)
     match addr.ip() {
         IpAddr::V4(v4) => {
@@ -828,7 +844,7 @@ fn encode_udp_header(out: &mut SmallVec<[u8; 1500]>, addr: &SocketAddr) {
     out.extend_from_slice(&addr.port().to_be_bytes());
 }
 
-fn encode_udp_domain_header(out: &mut SmallVec<[u8; 1500]>, host: &str, port: u16) {
+fn encode_udp_domain_header(out: &mut UdpFrame, host: &str, port: u16) {
     out.extend_from_slice(&[0, 0, 0, ATYP_DOMAIN, host.len() as u8]);
     out.extend_from_slice(host.as_bytes());
     out.extend_from_slice(&port.to_be_bytes());
@@ -1285,7 +1301,7 @@ mod tests {
             ));
             let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             for port in [53, 5353] {
-                let mut packet = SmallVec::new();
+                let mut packet: SmallVec<[u8; 1500]> = SmallVec::new();
                 encode_udp_header(&mut packet, &SocketAddr::from(([127, 0, 0, 1], port)));
                 packet.extend_from_slice(b"not a DNS query");
                 client.send_to(&packet, relay).await.unwrap();
@@ -1434,7 +1450,10 @@ mod tests {
             let (requested, reply) = if fake_ip {
                 let alias =
                     SocketAddr::new(tunnel.resolver().lookup_ipv4(HOST).await.unwrap(), PORT);
-                (UdpTarget::Addr(alias), alias)
+                // The conn reports a concrete real sender and the lazy
+                // name binding has no resolved-peer evidence, so even the
+                // fake-IP flow preserves that wire source.
+                (UdpTarget::Addr(alias), real)
             } else {
                 (target.clone(), real)
             };
@@ -1644,6 +1663,35 @@ mod tests {
         assoc.reply(dst, b"hosts").await;
     }
 
+    /// A hosts alias that leaves the static table uses the ordinary resolver
+    /// for its terminal name, as the eager UDP path did. The original alias
+    /// remains the rule-match identity while the resolved terminal address
+    /// becomes the outbound wire target.
+    #[tokio::test]
+    async fn review_domain_udp_hosts_alias_resolves_terminal_name() {
+        let (tunnel, dns, mut writes) = route_fixture_with(
+            false,
+            EchoMode::Named,
+            "hosts:\n  lazy.example: backend.example\n",
+        )
+        .await;
+        tunnel.update_rules(vec![
+            Box::new(DomainRule::new(HOST, "first")),
+            Box::new(DomainRule::new("backend.example", "first")),
+        ]);
+        let mut assoc = Association::new(tunnel).await;
+        assoc.send(&UdpTarget::named(HOST, PORT), b"alias");
+        let ip = [203, 0, 113, 44];
+        dns_answer(&dns, ip).await;
+        let dst = SocketAddr::from((ip, PORT));
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("first", UdpTarget::Addr(dst)))
+        );
+        assoc.reply(dst, b"alias").await;
+        assert_no_dns_query(&dns);
+    }
+
     #[tokio::test]
     async fn review_bound_domain_udp_reply_has_a_usable_source() {
         let (tunnel, dns, mut writes) = route_fixture_with(false, EchoMode::Bound, "").await;
@@ -1684,8 +1732,10 @@ mod tests {
         let (tunnel, dns, mut writes) = route_fixture(true, true).await;
         let resolver = tunnel.resolver();
         // A and AAAA for the same name are separate fake destinations.
-        // The test outbound resolves both name-bound associations to the
-        // same real address.
+        // The test outbound reports a concrete real sender for both
+        // name-bound associations. Without local evidence that this is the
+        // resolved peer, that wire source is more truthful than either fake
+        // address and must pass through unchanged.
         let v4 = SocketAddr::new(resolver.lookup_ipv4(HOST).await.unwrap(), PORT);
         let v6 = SocketAddr::new(resolver.lookup_ipv6(HOST).await.unwrap(), PORT);
         let mut assoc = Association::new(tunnel).await;
@@ -1695,7 +1745,9 @@ mod tests {
                 tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
                 Some(("first", UdpTarget::named(HOST, PORT)))
             );
-            assoc.reply(addr, payload).await;
+            assoc
+                .reply(SocketAddr::from(([203, 0, 113, 12], addr.port())), payload)
+                .await;
         }
         assert_eq!(assoc.nat.len(), 2);
         assert!(assoc
@@ -1711,6 +1763,24 @@ mod tests {
             2,
             "unmapped FakeIP must not create a session"
         );
+        assert_no_dns_query(&dns);
+    }
+
+    /// The no-source-information case is different from a concrete foreign
+    /// source: a bound conn that reports only the wildcard write address is
+    /// known to mean the single association peer, so FakeIP restoration still
+    /// applies.
+    #[tokio::test]
+    async fn fake_ip_unsourced_bound_reply_keeps_fake_source() {
+        let (tunnel, dns, mut writes) = route_fixture_with(false, EchoMode::Bound, "").await;
+        let fake = SocketAddr::new(tunnel.resolver().lookup_ipv4(HOST).await.unwrap(), PORT);
+        let mut assoc = Association::new(tunnel).await;
+        assoc.send(&UdpTarget::Addr(fake), b"unsourced");
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("first", UdpTarget::named(HOST, PORT)))
+        );
+        assoc.reply(fake, b"unsourced").await;
         assert_no_dns_query(&dns);
     }
 
@@ -2489,6 +2559,17 @@ mod tests {
             2,
             "fake-IP and domain-form requests share a session"
         );
+    }
+
+    #[test]
+    fn domain_reply_frames_stay_inline() {
+        let host = "a".repeat(64);
+        let payload = vec![0xab; 1450];
+        let mut out: UdpFrame = SmallVec::new();
+        encode_udp_domain_header(&mut out, &host, PORT);
+        out.extend_from_slice(&payload);
+        assert_eq!(out.len(), payload.len() + host.len() + 7);
+        assert!(!out.spilled(), "maximum QUIC-shaped domain reply spilled");
     }
 
     #[test]

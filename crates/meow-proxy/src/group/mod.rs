@@ -332,6 +332,20 @@ tokio::task_local! {
     /// same-scope retry replays that instance instead of advancing the
     /// group's strategy again.
     static UDP_FRONT_LEASE: std::cell::RefCell<UdpFrontLeaseState>;
+
+    /// Marks a lease created specifically for one DNS-via-proxy dial. The
+    /// marker lets nested frames inherit that independent lease while the
+    /// first DNS dial inside a payload association is kept out of the
+    /// payload's lease.
+    static DNS_UDP_SELECTION: ();
+}
+
+/// True inside a DNS-via-proxy dial that has not yet entered its own
+/// independent UDP selection lease. Such a dial must neither replay nor
+/// contaminate the payload association's picks.
+fn dns_pick_outside_payload_lease() -> bool {
+    meow_common::socket_protect::in_dns_via_proxy_dial()
+        && DNS_UDP_SELECTION.try_with(|()| ()).is_err()
 }
 
 #[derive(Default)]
@@ -520,6 +534,19 @@ pub(crate) fn mark_udp_transparent_delegation(carrier: Arc<dyn Proxy>, path: Vec
 /// The scope is what turns group selection into dispatch evidence; without
 /// it callers would have to re-read mutable round-robin state afterwards.
 pub(crate) async fn inherit_or_scope_udp_front_lease<T>(f: impl Future<Output = T>) -> T {
+    if dns_pick_outside_payload_lease() {
+        // DNS-via-proxy is independent housekeeping traffic. Give its own
+        // chained-UDP preparation a fresh lease even when the query happens
+        // inside another association's name→literal retry dial; otherwise a
+        // consistent-hashing group would replay the payload member rather
+        // than hashing the nameserver destination itself.
+        return UDP_FRONT_LEASE
+            .scope(
+                RefCell::new(UdpFrontLeaseState::default()),
+                DNS_UDP_SELECTION.scope((), f),
+            )
+            .await;
+    }
     if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() {
         f.await
     } else {
@@ -573,6 +600,13 @@ pub(crate) fn udp_pick_with_lease(
     key: usize,
     pick: impl FnOnce() -> Option<Arc<dyn Proxy>>,
 ) -> Option<Arc<dyn Proxy>> {
+    if dns_pick_outside_payload_lease() {
+        // The DNS exchange's group selection is keyed by the nameserver and
+        // is not part of the payload association being dialed around it.
+        // Before the independent DNS lease exists, bypass the outer lease
+        // entirely: neither replay its member nor write this pick into it.
+        return pick();
+    }
     let existing = UDP_FRONT_LEASE
         .try_with(|lease| lease.borrow().picks.get(&key).cloned())
         .ok()

@@ -1103,6 +1103,59 @@ mod tests {
         assert_eq!(c_ref.dials(), 0, "C (dead) must not be tried");
     }
 
+    /// DNS-via-proxy housekeeping traffic gets its own destination-keyed
+    /// selection. It must neither reuse nor overwrite the payload
+    /// association's pinned consistent-hashing member while that
+    /// association's name→literal retry lease is active.
+    #[tokio::test]
+    async fn dns_udp_pick_uses_an_independent_consistent_hash() {
+        let a = MockProxy::new_udp("A");
+        let b = MockProxy::new_udp("B");
+        let a_ref = Arc::clone(&a);
+        let b_ref = Arc::clone(&b);
+        let group = make_ch(vec![
+            Arc::clone(&a) as Arc<dyn Proxy>,
+            Arc::clone(&b) as Arc<dyn Proxy>,
+        ]);
+        let metas: Vec<Metadata> = (0..64u8)
+            .map(|i| {
+                let mut meta = meta_dst_host(&format!("site{i}.example{i}.net"));
+                meta.network = Network::Udp;
+                meta
+            })
+            .collect();
+        let payload = metas[0].clone();
+        let payload_member = group.select_udp(&payload).unwrap().name().to_string();
+        let dns = metas[1..]
+            .iter()
+            .find(|meta| group.select_udp(meta).unwrap().name() != payload_member)
+            .expect("64 destination keys must not all hash to one member")
+            .clone();
+
+        let mut lease = crate::group::UdpSelectionLease::default();
+        lease
+            .dial(async {
+                let _ = group.dial_udp(&payload).await;
+                meow_common::socket_protect::dns_via_proxy_dial_scope(async {
+                    let _ =
+                        crate::group::inherit_or_scope_udp_front_lease(group.dial_udp(&dns)).await;
+                })
+                .await;
+            })
+            .await;
+
+        let (payload_dials, dns_dials) = if payload_member == "A" {
+            (a_ref.dials(), b_ref.dials())
+        } else {
+            (b_ref.dials(), a_ref.dials())
+        };
+        assert_eq!(
+            (payload_dials, dns_dials),
+            (1, 1),
+            "payload member {payload_member}: DNS must hash independently"
+        );
+    }
+
     #[tokio::test]
     async fn dial_udp_all_udp_proxies_dead_returns_error() {
         // UDP member dead + TCP-only member alive → NotSupported: an

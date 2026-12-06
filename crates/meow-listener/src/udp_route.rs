@@ -3,6 +3,18 @@ use std::net::{Ipv4Addr, SocketAddr};
 use meow_common::{AdapterType, Metadata, ProxyAdapter, ProxyPacketConn};
 use meow_tunnel::TunnelInner;
 
+/// Resolve an explicit `hosts:` override for a name-carrying flow before the
+/// rule scan. Only hosts entries pay here: fixed entries answer locally, while
+/// an alias that leaves the hosts table uses the ordinary resolver pipeline —
+/// the same resolution the eager UDP path used to perform. The original name
+/// stays in metadata throughout rule matching.
+pub(crate) async fn resolve_hosts_override(inner: &TunnelInner, metadata: &mut Metadata) {
+    if metadata.domain_udp_target().is_none() || !inner.resolver().has_hosts_entry(&metadata.host) {
+        return;
+    }
+    metadata.dst_ip = inner.resolver().resolve_ip_real(&metadata.host).await;
+}
+
 /// Dial the committed route as a name when possible. If the outbound needs
 /// a literal, resolve it and retry the dial without scanning the rules again.
 pub(crate) async fn dial(
@@ -11,6 +23,15 @@ pub(crate) async fn dial(
     metadata: &mut Metadata,
     claimed: Option<SocketAddr>,
 ) -> meow_common::Result<(Box<dyn ProxyPacketConn>, SocketAddr)> {
+    // A static hosts result is the dial target, not merely rule-scan evidence.
+    // Host-first wire encoders (VMess/VLESS) would otherwise keep sending the
+    // original name and let the remote resolver discard the local override.
+    if metadata.dst_ip.is_some()
+        && inner.resolver().has_hosts_entry(&metadata.host)
+        && !proxy.terminal_is_local_resolution(metadata)
+    {
+        metadata.host = Default::default();
+    }
     let conn = inner.dial_udp_with_literal_retry(proxy, metadata).await?;
 
     // The DNS outbound echoes the claimed destination as the reply source.
@@ -40,6 +61,7 @@ pub(crate) mod test_support {
     use std::time::Duration;
     use tokio::net::UdpSocket;
     use tokio::sync::{mpsc, Mutex};
+    #[cfg(feature = "listener-socks5")]
     use tokio::time::timeout;
 
     pub(crate) const HOST: &str = "lazy.example";
@@ -228,8 +250,14 @@ pub(crate) mod test_support {
     pub(crate) async fn dns_answer(dns: &UdpSocket, ip: [u8; 4]) {
         let (mut query, peer) = udp_reply(dns).await;
         // Keep only the header and question, since the query may carry
-        // an EDNS OPT record. The answer below is a single A record.
-        let name_end = 12 + HOST.len() + 2;
+        // an EDNS OPT record. The answer below is a single A record. Parse
+        // the uncompressed question name rather than assuming the fixture's
+        // primary host: hosts aliases can legitimately resolve another name.
+        let mut zero = 12;
+        while query[zero] != 0 {
+            zero += usize::from(query[zero]) + 1;
+        }
+        let name_end = zero + 1;
         assert_eq!(&query[name_end..name_end + 4], &[0, 1, 0, 1]);
         query.truncate(name_end + 4);
         query[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);

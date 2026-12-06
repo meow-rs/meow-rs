@@ -678,6 +678,9 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         drop_held(&held);
         return Err("unmapped fake-ip destination".into());
     }
+    // A static hosts override is authoritative even if no rule asks for an
+    // IP; the name itself stays available to the rule scan.
+    crate::udp_route::resolve_hosts_override(inner, &mut metadata).await;
     // Like TCP, resolve the name only if the rule scan needs an IP.
     let target = tokio::select! {
         biased;
