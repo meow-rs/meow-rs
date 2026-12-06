@@ -2902,18 +2902,24 @@ async fn udp_exchange_impl(
     } else {
         factory().bind_udp_for_peer(addr.ip()).await?
     };
+    let sock = Arc::new(sock);
     sock.connect(addr).await?;
     // Register after connect selected the real local address but before the
-    // first datagram can be emitted. The guard lives for the whole exchange;
-    // it is dropped before the socket itself, so the tuple cannot be reused
-    // while it still identifies this System query.
-    let _system_sender = if system_snapshot.is_some() {
-        Some(register_system_udp_sender(sock.local_addr()?, expected.id))
+    // first datagram can be emitted. Cancellation or loss of the endpoint
+    // race retains this identity briefly together with the socket, so an
+    // already queued datagram can still be identified and the tuple cannot
+    // be reused underneath that tombstone. A consumed response releases it
+    // immediately below.
+    let mut system_sender = if system_snapshot.is_some() {
+        Some(
+            register_system_udp_sender(sock.local_addr()?, expected.id)
+                .retain_socket(Arc::clone(&sock)),
+        )
     } else {
         None
     };
     if let Some((source, snapshot)) = &system_snapshot {
-        system_guarded_send(&sock, wire, source, snapshot).await?;
+        system_guarded_send(sock.as_ref(), wire, source, snapshot).await?;
     } else {
         sock.send(wire).await?;
     }
@@ -2926,6 +2932,9 @@ async fn udp_exchange_impl(
             // query's original overall timeout.
             continue;
         };
+        if let Some(sender) = system_sender.take() {
+            sender.complete_now();
+        }
         if response.metadata.truncation {
             // RFC 7766 §0: retry a truncated UDP answer over TCP with a
             // one-off connection (the truncation fallback is intentionally

@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
-use meow_common::{system_dns_state_snapshot, SystemDnsStateSnapshot};
-use tokio::sync::{broadcast, Mutex};
+use meow_common::{SystemDnsStateSnapshot, system_dns_state_snapshot};
+use tokio::sync::{Mutex, broadcast};
 
 pub(crate) const SYSTEM_DNS_PORT: u16 = 53;
 pub(crate) const SUCCESS_TTL: Duration = Duration::from_secs(30);
@@ -327,35 +327,149 @@ pub fn system_dns_test_client(context: &SystemDnsContext) -> crate::DnsClient {
 
 type SystemUdpSenderKey = (SocketAddr, u16);
 
-static SYSTEM_UDP_SENDERS: OnceLock<dashmap::DashMap<SystemUdpSenderKey, usize>> = OnceLock::new();
+/// Bounded time granted to the listener to drain a datagram that was already
+/// queued when its exchange future ended. Successful exchanges release this
+/// identity immediately; cancelled/losing exchanges keep both the identity
+/// and (for production callers) the socket, so the tuple cannot be reused
+/// while the tombstone is authoritative.
+const SYSTEM_UDP_SENDER_DRAIN_GRACE: Duration = Duration::from_secs(1);
+
+static SYSTEM_UDP_SENDERS: OnceLock<dashmap::DashMap<SystemUdpSenderKey, Vec<u64>>> =
+    OnceLock::new();
+static SYSTEM_UDP_SENDER_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static SYSTEM_UDP_SENDER_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-fn system_udp_senders() -> &'static dashmap::DashMap<SystemUdpSenderKey, usize> {
+fn system_udp_senders() -> &'static dashmap::DashMap<SystemUdpSenderKey, Vec<u64>> {
     SYSTEM_UDP_SENDERS.get_or_init(dashmap::DashMap::new)
 }
 
-/// Positive identity of one in-flight System UDP query. Endpoint exclusions
-/// prevent new self-reference sends; this registration closes the residual
-/// race for a packet already queued before an externally supplied listener
-/// socket could be registered. The listener drops only packets matching both
-/// the client socket and DNS transaction ID, so unrelated pre-registration
-/// traffic remains valid.
+/// Remove exactly one registration ID. The decrement and the empty-key
+/// removal intentionally happen in one DashMap entry operation: an embedded
+/// socket factory that permits address reuse can register the same tuple at
+/// the zero crossing, and splitting these operations could delete that new
+/// registration.
+fn release_system_udp_sender(key: SystemUdpSenderKey, id: u64) {
+    match system_udp_senders().entry(key) {
+        dashmap::Entry::Occupied(mut entry) => {
+            let ids = entry.get_mut();
+            if let Some(position) = ids.iter().position(|candidate| *candidate == id) {
+                ids.swap_remove(position);
+                SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if ids.is_empty() {
+                entry.remove();
+            }
+        }
+        dashmap::Entry::Vacant(_) => {}
+    }
+}
+
+struct DeferredSystemUdpSender {
+    key: SystemUdpSenderKey,
+    id: u64,
+    release_at: Instant,
+    socket: Option<Arc<tokio::net::UdpSocket>>,
+}
+
+static DEFERRED_SYSTEM_UDP_SENDERS: OnceLock<std::sync::mpsc::Sender<DeferredSystemUdpSender>> =
+    OnceLock::new();
+
+fn release_expired_system_udp_senders(pending: &mut Vec<DeferredSystemUdpSender>) {
+    let now = Instant::now();
+    let mut index = 0;
+    while index < pending.len() {
+        if pending[index].release_at <= now {
+            let expired = pending.swap_remove(index);
+            release_system_udp_sender(expired.key, expired.id);
+            drop(expired.socket);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn deferred_system_udp_sender_reaper(rx: std::sync::mpsc::Receiver<DeferredSystemUdpSender>) {
+    let mut pending = Vec::new();
+    loop {
+        if pending.is_empty() {
+            match rx.recv() {
+                Ok(deferred) => pending.push(deferred),
+                Err(_) => return,
+            }
+            continue;
+        }
+        release_expired_system_udp_senders(&mut pending);
+        if pending.is_empty() {
+            continue;
+        }
+        let now = Instant::now();
+        let wait = pending
+            .iter()
+            .map(|deferred| deferred.release_at.saturating_duration_since(now))
+            .min()
+            .unwrap_or(Duration::ZERO);
+        match rx.recv_timeout(wait) {
+            Ok(deferred) => pending.push(deferred),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn deferred_system_udp_sender_sink() -> &'static std::sync::mpsc::Sender<DeferredSystemUdpSender> {
+    DEFERRED_SYSTEM_UDP_SENDERS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("system-udp-sender-reaper".into())
+            .spawn(move || deferred_system_udp_sender_reaper(rx))
+            .expect("failed to start the system UDP sender reaper");
+        tx
+    })
+}
+
+/// Positive identity of one System UDP query. Endpoint exclusions prevent new
+/// self-reference sends; this registration closes the residual race for a
+/// packet already queued before an externally supplied listener socket could
+/// be registered. Dropping the exchange leaves a bounded drain tombstone;
+/// production callers attach the socket so its tuple cannot be reused while
+/// that tombstone is visible.
 #[derive(Debug)]
 pub(crate) struct SystemUdpSenderRegistration {
     key: SystemUdpSenderKey,
+    id: u64,
+    socket: Option<Arc<tokio::net::UdpSocket>>,
+    defer_on_drop: bool,
+}
+
+impl SystemUdpSenderRegistration {
+    pub(crate) fn retain_socket(mut self, socket: Arc<tokio::net::UdpSocket>) -> Self {
+        self.socket = Some(socket);
+        self
+    }
+
+    /// A response proves this exchange was consumed as a real upstream
+    /// exchange rather than being cancelled before the listener drained.
+    /// There is no queued-packet window left, so release immediately.
+    pub(crate) fn complete_now(mut self) {
+        self.defer_on_drop = false;
+    }
 }
 
 impl Drop for SystemUdpSenderRegistration {
     fn drop(&mut self) {
-        if let Some(mut count) = system_udp_senders().get_mut(&self.key) {
-            *count -= 1;
-            if *count == 0 {
-                drop(count);
-                system_udp_senders().remove(&self.key);
+        if self.defer_on_drop {
+            let deferred = DeferredSystemUdpSender {
+                key: self.key,
+                id: self.id,
+                release_at: Instant::now() + SYSTEM_UDP_SENDER_DRAIN_GRACE,
+                socket: self.socket.take(),
+            };
+            if deferred_system_udp_sender_sink().send(deferred).is_ok() {
+                return;
             }
         }
-        SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        release_system_udp_sender(self.key, self.id);
     }
 }
 
@@ -364,18 +478,22 @@ pub(crate) fn register_system_udp_sender(
     query_id: u16,
 ) -> SystemUdpSenderRegistration {
     let key = (meow_common::canonical_socket_addr(local_addr), query_id);
-    system_udp_senders()
-        .entry(key)
-        .and_modify(|count| *count += 1)
-        .or_insert(1);
+    let id = SYSTEM_UDP_SENDER_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    system_udp_senders().entry(key).or_default().push(id);
     SYSTEM_UDP_SENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    SystemUdpSenderRegistration { key }
+    SystemUdpSenderRegistration {
+        key,
+        id,
+        socket: None,
+        defer_on_drop: true,
+    }
 }
 
 pub(crate) fn is_system_udp_sender(source: SocketAddr, query_id: u16) -> bool {
     SYSTEM_UDP_SENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
         && system_udp_senders()
-            .contains_key(&(meow_common::canonical_socket_addr(source), query_id))
+            .get(&(meow_common::canonical_socket_addr(source), query_id))
+            .is_some_and(|ids| !ids.is_empty())
 }
 
 #[derive(Clone)]
@@ -1057,9 +1175,11 @@ pub(crate) mod linux {
             let mut file = fs::File::create(&active).unwrap();
             writeln!(file, "{GUARD_MARKER}").unwrap();
             drop(file);
-            assert!(LinuxBackend::fixture(active, sidecar)
-                .discover(&SystemDnsStateSnapshot::default())
-                .is_err());
+            assert!(
+                LinuxBackend::fixture(active, sidecar)
+                    .discover(&SystemDnsStateSnapshot::default())
+                    .is_err()
+            );
         }
     }
 }
@@ -1174,6 +1294,64 @@ mod tests {
         drop(candidate);
     }
 
+    /// An address-reusing socket factory may register the same tuple exactly
+    /// while another owner releases the final old reference. Registration IDs
+    /// make release/remove a single entry operation; this contended loop is a
+    /// regression probe for the zero-crossing removal eating the new owner.
+    #[test]
+    fn same_tuple_registration_survives_a_contended_zero_crossing() {
+        let local: SocketAddr = "127.0.0.1:23993".parse().unwrap();
+        for round in 0..64u16 {
+            let query_id = 0x5100u16.wrapping_add(round);
+            let key = (local, query_id);
+            let first = register_system_udp_sender(local, query_id);
+            // Hold the DashMap shard while both contenders start. The old
+            // implementation released this shard between decrement-to-zero
+            // and key removal, so a queued same-key registration could be
+            // inserted and then deleted by the stale remover.
+            let shard = system_udp_senders().get_mut(&key).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let registrar = std::thread::spawn(move || {
+                tx.send(register_system_udp_sender(local, query_id)).unwrap();
+            });
+            let releaser = std::thread::spawn(move || drop(first));
+            std::thread::sleep(Duration::from_millis(2));
+            drop(shard);
+            releaser.join().unwrap();
+            let second = rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("same-tuple registration must complete");
+            registrar.join().unwrap();
+            assert!(
+                is_system_udp_sender(local, query_id),
+                "round {round}: the replacement registration was removed by the old owner's release"
+            );
+            drop(second);
+        }
+    }
+
+    /// A datagram may already be sitting in an externally supplied listener
+    /// socket when the exchange future is cancelled or loses the endpoint
+    /// race. Dropping the exchange must therefore leave a bounded tombstone
+    /// long enough for that queued datagram to be positively identified.
+    #[test]
+    fn sender_identity_survives_exchange_drop_for_the_drain_grace() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = socket.local_addr().unwrap();
+        let registration = register_system_udp_sender(local, 0x6d31);
+        assert!(is_system_udp_sender(local, 0x6d31));
+        drop(registration);
+        assert!(
+            is_system_udp_sender(local, 0x6d31),
+            "identity must remain briefly after exchange drop so an already queued datagram can be drained"
+        );
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(
+            !is_system_udp_sender(local, 0x6d31),
+            "the drain tombstone is bounded and must expire"
+        );
+    }
+
     /// Publishing a committed fake-IP pool is an externally visible state
     /// transition and must use the same mutex as System first-packet
     /// validation/send. Otherwise a request that has already validated can
@@ -1182,10 +1360,7 @@ mod tests {
     #[test]
     fn activation_shares_the_system_publication_boundary() {
         let publication = meow_common::lock_system_dns_publication();
-        let context = SystemDnsContext::scoped(
-            vec!["198.23.0.0/16".parse().unwrap()],
-            Vec::new(),
-        );
+        let context = SystemDnsContext::scoped(vec!["198.23.0.0/16".parse().unwrap()], Vec::new());
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let thread_barrier = Arc::clone(&barrier);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1535,10 +1710,12 @@ mod tests {
             listeners: vec![candidate],
             ..SystemDnsScope::default()
         }));
-        assert!(scoped_state_snapshot(&scope)
-            .listeners
-            .iter()
-            .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack));
+        assert!(
+            scoped_state_snapshot(&scope)
+                .listeners
+                .iter()
+                .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack)
+        );
         let registration = meow_common::register_system_dns_exclusions(
             Vec::new(),
             BTreeSet::new(),
@@ -1552,10 +1729,12 @@ mod tests {
                 .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack),
             "candidate conservative metadata must not overshadow the bound socket: {snapshot:?}"
         );
-        assert!(snapshot
-            .listeners
-            .iter()
-            .any(|listener| listener.addr == candidate && !listener.wildcard_dual_stack));
+        assert!(
+            snapshot
+                .listeners
+                .iter()
+                .any(|listener| listener.addr == candidate && !listener.wildcard_dual_stack)
+        );
         drop(registration);
     }
 
