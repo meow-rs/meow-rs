@@ -2100,8 +2100,9 @@ pub(crate) mod linux {
 
     #[cfg(test)]
     fn write_into_next_vacancy_for_test(logical_path: &Path, bytes: &[u8]) {
-        VACATE_WRITE_TARGET
-            .with(|target| *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec())));
+        VACATE_WRITE_TARGET.with(|target| {
+            *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec()))
+        });
     }
 
     #[cfg(test)]
@@ -3050,7 +3051,7 @@ pub(crate) mod linux {
                     &control_b,
                     install_b,
                     active.clone(),
-                    sidecar.clone(),
+                    sidecar,
                 )
                 .unwrap()
                 .is_none(),
@@ -3124,7 +3125,7 @@ pub(crate) mod linux {
                 &control,
                 installation,
                 active.clone(),
-                sidecar.clone(),
+                sidecar,
             );
             assert!(
                 result.is_err() || result.unwrap().is_none(),
@@ -3169,7 +3170,7 @@ pub(crate) mod linux {
                 &control,
                 installation,
                 active.clone(),
-                sidecar.clone(),
+                sidecar,
             )
             .unwrap()
             .unwrap();
@@ -3240,7 +3241,7 @@ pub(crate) mod linux {
                 &control,
                 installation,
                 active.clone(),
-                sidecar.clone(),
+                sidecar,
             )
             .unwrap()
             .unwrap();
@@ -3277,7 +3278,7 @@ pub(crate) mod linux {
                 &control,
                 installation,
                 active.clone(),
-                sidecar.clone(),
+                sidecar,
             )
             .unwrap()
             .unwrap();
@@ -3320,7 +3321,7 @@ pub(crate) mod linux {
                 &control_old,
                 install_old,
                 active.clone(),
-                sidecar.clone(),
+                sidecar,
             )
             .unwrap();
             let active_after_old = fs::read(&active).unwrap();
@@ -3368,7 +3369,7 @@ pub(crate) mod linux {
                     &control_old,
                     install_old,
                     active.clone(),
-                    sidecar.clone(),
+                    sidecar,
                 )
                 .unwrap()
                 .is_none(),
@@ -3422,8 +3423,8 @@ pub(crate) mod linux {
                     dns_addr,
                     &control,
                     installation,
-                    active.clone(),
-                    sidecar.clone(),
+                    active,
+                    sidecar,
                 )
                 .is_err(),
                 "the injected rollback failure must reach the installer"
