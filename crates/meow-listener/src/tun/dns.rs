@@ -218,29 +218,25 @@ impl DnsGuard {
         #[cfg(target_os = "linux")]
         {
             let dns_addr = addrs.dns;
-            // Registration, the resolv.conf rewrite and the completion
-            // invalidation are one publication critical section. A System
-            // first send validates and emits under the same mutex, so it
-            // either leaves before the install begins or validates only after
-            // the file write can no longer be straddled.
-            let (system_dns_registration, install_result) =
-                meow_common::system_dns_guard_install(BTreeSet::from(addrs.own), |registration| {
-                    registration.set_injected(BTreeSet::from([dns_addr]));
-                    let result = linux::backup_and_set(dns_addr);
-                    if result.is_ok() {
-                        // The resolver-file write is externally visible but
-                        // not itself versioned. Pre-registration invalidated
-                        // pre-install snapshots; this completion bump
-                        // invalidates samples taken while the write was in
-                        // progress. Once the marked file exists, the narrow
-                        // rewrite-window bit must end.
-                        registration.set_rewriting(false);
-                        registration.invalidate();
-                    }
-                    result
-                });
-            match install_result {
+            // Pre-registration is the only part that shares the System
+            // first-send publication boundary. The bounded registry mutation
+            // reserves meow's addresses and sets `rewriting` before the file
+            // operation starts; the unbounded resolv.conf read/write itself
+            // stays outside the mutex so a slow filesystem cannot park Tokio
+            // workers waiting to validate a first packet.
+            let installation =
+                meow_common::begin_system_dns_guard_install(BTreeSet::from(addrs.own));
+            installation
+                .registration()
+                .set_injected(BTreeSet::from([dns_addr]));
+            match linux::backup_and_set(dns_addr) {
                 Ok(backup) => {
+                    // The resolver-file write is externally visible but not
+                    // itself versioned. Complete with a second short
+                    // publication transition: samples that observed the
+                    // rewrite window are invalidated, and the narrow
+                    // rewriting bit ends only after the marked file exists.
+                    let system_dns_registration = installation.complete();
                     debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
                     Some(Self {
                         backup: Some(backup),
@@ -248,6 +244,7 @@ impl DnsGuard {
                     })
                 }
                 Err(e) => {
+                    // Dropping the installation abandons its pre-registration.
                     warn!("tun dns-guard: failed to configure DNS: {e}");
                     None
                 }

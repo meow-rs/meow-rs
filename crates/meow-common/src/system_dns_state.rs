@@ -278,21 +278,44 @@ impl SystemDnsGuardRegistration {
     }
 }
 
-/// Run one guard installation as a single publication unit and return its
-/// registration with the installer result. The callback is the platform
-/// override write itself, not merely a post-write notification.
-///
-/// The synchronization contract is the same as listener publication: either
-/// a System UDP first send completes before registration begins, or the
-/// sender observes a version that already includes the completed install.
-pub fn system_dns_guard_install<T>(
+/// One in-progress guard installation. Construction performs the short
+/// externally visible pre-registration under the System publication mutex.
+/// The platform override write itself is intentionally outside that mutex:
+/// it may perform unbounded file or framework I/O and must not block System
+/// first-packet validation. `rewriting` covers the intervening discovery
+/// window, and [`SystemDnsGuardInstall::complete`] performs the completion
+/// state transition under the same publication boundary.
+pub struct SystemDnsGuardInstall {
+    registration: SystemDnsGuardRegistration,
+}
+
+impl SystemDnsGuardInstall {
+    pub fn registration(&self) -> &SystemDnsGuardRegistration {
+        &self.registration
+    }
+
+    /// Mark the install complete and hand the long-lived registration to the
+    /// platform guard. Clearing `rewriting` and invalidating snapshots are a
+    /// single publication-side state transition; no I/O is performed here.
+    pub fn complete(self) -> SystemDnsGuardRegistration {
+        let _publication = lock_system_dns_publication();
+        self.registration.set_rewriting(false);
+        self.registration.invalidate();
+        self.registration
+    }
+}
+
+/// Pre-register a guard installation under the System publication mutex.
+/// Either a System UDP first send completes before this registration begins,
+/// or its endpoint exclusion sees `rewriting=true`/reserved addresses and a
+/// later completion invalidation forces a fresh sample.
+pub fn begin_system_dns_guard_install(
     reserved_ips: BTreeSet<IpAddr>,
-    install: impl FnOnce(&SystemDnsGuardRegistration) -> T,
-) -> (SystemDnsGuardRegistration, T) {
+) -> SystemDnsGuardInstall {
     let _publication = lock_system_dns_publication();
-    let registration = register_system_dns_guard(reserved_ips);
-    let outcome = install(&registration);
-    (registration, outcome)
+    SystemDnsGuardInstall {
+        registration: register_system_dns_guard(reserved_ips),
+    }
 }
 
 pub fn register_system_dns_guard(reserved_ips: BTreeSet<IpAddr>) -> SystemDnsGuardRegistration {
@@ -347,15 +370,31 @@ mod tests {
     }
 
     #[test]
-    fn guard_install_callback_shares_the_publication_mutex() {
-        let callback_observes_free_mutex = system_dns_guard_install(BTreeSet::new(), |_| {
-            try_lock_system_dns_publication().is_some()
-        })
-        .1;
-        assert!(
-            !callback_observes_free_mutex,
-            "guard pre-registration and its platform write must be inside the              same publication boundary as System first-packet validation/send"
+    fn guard_platform_write_is_outside_the_publication_mutex() {
+        let install = begin_system_dns_guard_install(BTreeSet::new());
+        let id = install.registration.registration.id;
+        let rewriting = || {
+            state()
+                .read()
+                .entries
+                .get(&id)
+                .and_then(|entry| entry.guard.as_ref())
+                .map(|guard| guard.rewriting)
+        };
+        assert_eq!(
+            rewriting(),
+            Some(true),
+            "pre-registration must cover the platform write window"
         );
+        assert!(
+            try_lock_system_dns_publication().is_some(),
+            "unbounded platform I/O happens after begin returns and must not occupy the System first-packet publication mutex"
+        );
+        let before = system_dns_state_version();
+        let registration = install.complete();
+        assert_eq!(rewriting(), Some(false));
+        assert_ne!(system_dns_state_version(), before);
+        drop(registration);
     }
 
     #[test]
