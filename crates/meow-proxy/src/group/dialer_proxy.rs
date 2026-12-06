@@ -323,6 +323,20 @@ impl ProxyAdapter for DialerProxyAdapter {
         crate::dialer::front_hop_carrier(&self.dialer.resolve()?, metadata)
     }
 
+    /// A transparent inner contributes nothing but a raw egress, so the
+    /// flow terminates at the configured front — the borrowed `Direct` type
+    /// tag must not answer the terminal-classification question. Report the
+    /// raw front resolution; the walking caller classifies it (group fronts
+    /// included) with the metadata shape under test. Non-transparent
+    /// inners terminate the flow at their own handshake, so they keep the
+    /// default `None` and the borrowed leaf answer stands.
+    fn transparent_dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        if !self.transparent {
+            return None;
+        }
+        self.dialer.resolve()
+    }
+
     /// This wrapper exists only because a `dialer-proxy:` was configured —
     /// the declared chain holds even while the front's pick sends nothing
     /// and `dialer_hop` returns `None`.

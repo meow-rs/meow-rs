@@ -246,6 +246,24 @@ pub trait ProxyAdapter: Send + Sync {
                 | AdapterType::Masque
         )
     }
+    /// For a *transparent* `dialer-proxy` wrapper — one whose inner is a
+    /// direct-class leaf owning no server transport, so the flow's whole
+    /// path is the configured front's association (UDP) or the front's
+    /// verbatim dial of the final target (an all-transparent TCP collapse)
+    /// — the front proxy as the registry resolves it this generation.
+    /// `None` for every other adapter: a non-transparent wrapper terminates
+    /// the flow at its own inner, a self-dialing outbound has no front, and
+    /// an unresolvable front fails the dial before the answer matters.
+    ///
+    /// The answer is the *raw* resolution, not a pick: the caller walks the
+    /// front's groups with the same metadata it is classifying, so a
+    /// destination-keyed front group selects for the shape under test.
+    /// `DialerProxyAdapter` is always the outermost entry when it is used,
+    /// so no wrapper needs to forward this (the `dialer_hop` contract); any
+    /// future wrapper that can sit above one must.
+    fn transparent_dialer_front(&self) -> Option<Arc<dyn Proxy>> {
+        None
+    }
     /// For an outbound that reaches its server through a `dialer-proxy`,
     /// the member that carries that hop on the next dial for `metadata`:
     /// the front's pick, peeked as [`Self::unwrap_proxy`] peeks, or the

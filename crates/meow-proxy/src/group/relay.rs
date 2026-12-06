@@ -601,9 +601,17 @@ impl ProxyAdapter for RelayGroup {
                 let Some(exit) = udp_exit(&hops) else {
                     return false;
                 };
+                // MASQUE belongs to the local-resolution class exactly as
+                // the leaf trait default classifies it: its tunnel prefers
+                // `dst_ip`, parses IP-literal hosts directly and resolves
+                // real domains in-process — nothing is ever delegated to an
+                // upstream resolver view.
                 matches!(
                     exit.adapter_type(),
-                    AdapterType::Direct | AdapterType::Compatible | AdapterType::WireGuard
+                    AdapterType::Direct
+                        | AdapterType::Compatible
+                        | AdapterType::WireGuard
+                        | AdapterType::Masque
                 )
             }
             _ => {
@@ -2163,6 +2171,34 @@ mod tests {
         assert!(
             plain.terminal_is_local_resolution(&meta),
             "a bare all-direct chain remains the local-terminal control"
+        );
+    }
+
+    /// MASQUE resolves its UDP targets locally — `dst_ip` wins, domains are
+    /// resolved in-process, nothing is ever delegated to an upstream
+    /// resolver view — the same local-resolution class as WireGuard in the
+    /// leaf default. A chain collapsing onto a MASQUE exit must classify
+    /// the same way, or a leaf and the relay around it would disagree.
+    #[test]
+    fn relay_udp_exit_masque_is_a_local_terminal() {
+        let masque_leaf = {
+            let proxy = MockProxy::new("masque", "10.0.0.9", 8443, 9);
+            let inner = Arc::try_unwrap(proxy).ok().unwrap();
+            Arc::new(MockProxy {
+                adapter_type: AdapterType::Masque,
+                ..inner
+            }) as Arc<dyn Proxy>
+        };
+        let group = RelayGroup::new("masque-chain", vec![masque_leaf, MockProxy::direct()]);
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            host: "target.example".into(),
+            dst_ip: Some("192.0.2.53".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(
+            group.terminal_is_local_resolution(&meta),
+            "a relay whose UDP exit is MASQUE must classify local-resolution"
         );
     }
 
