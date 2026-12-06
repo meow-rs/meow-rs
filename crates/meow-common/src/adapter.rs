@@ -511,6 +511,83 @@ where
     seen.len()
 }
 
+/// mihomo's `IsL3Protocol` for the adapter that would terminate this dial:
+/// a userspace-WireGuard or direct adapter has no use for a hostname — it
+/// can only dial an address — so a caller holding a pre-resolved `dst_ip`
+/// must not let the terminal re-resolve the host through a divergent view.
+/// The question is network-aware through the metadata
+/// ([`ProxyAdapter::terminal_is_local_resolution`]): leaf adapters answer
+/// from their type; a relay answers for its real terminal — the UDP exit
+/// an all-transparent chain collapses onto, or the TCP first hop that
+/// dials the final target verbatim when no non-transparent hop remains —
+/// neither of which any `unwrap_proxy` walk could see, because that API
+/// reports rematch leaves only. Other groups forward the question to the
+/// member they would select for this metadata (`touch = false`: a
+/// housekeeping probe must not count as use); a chain is walked to its
+/// end, looking through transparent `dialer-proxy` wrappers to the
+/// configured front the flow actually terminates at.
+///
+/// Group graphs are acyclic by config validation, but a dialer-proxy
+/// front resolves through the live registry — a provider-supplied member
+/// can route one back into itself (the shape `scoped_chain_dial` guards
+/// at dial time). Two bounds apply: the iterative walk covers group
+/// unwraps and front look-throughs in one budget, and a thread-local
+/// nesting budget covers re-entry — `RelayGroup`'s terminal probe
+/// classifies an entry dialer-proxy's front through this same walk, so a
+/// front cycling back into that relay would otherwise recurse without
+/// bound. Exhausting either answers `false` (conservative retention): the
+/// dial itself fails closed through the chain-depth guard.
+pub fn terminal_is_local(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bool {
+    const MAX_WALK_STEPS: usize = 64;
+    const MAX_NESTED_WALKS: usize = 8;
+    std::thread_local! {
+        static WALK_NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    struct NestingGuard;
+    impl Drop for NestingGuard {
+        fn drop(&mut self) {
+            WALK_NESTING.with(|n| n.set(n.get().saturating_sub(1)));
+        }
+    }
+    if WALK_NESTING.with(std::cell::Cell::get) >= MAX_NESTED_WALKS {
+        return false;
+    }
+    WALK_NESTING.with(|n| n.set(n.get() + 1));
+    let _nesting = NestingGuard;
+
+    let mut current = Arc::clone(adapter);
+    for _ in 0..MAX_WALK_STEPS {
+        // A transparent dialer-proxy wrapper borrows its inner's type tag —
+        // `Direct` would end the walk here with the wrong answer. Its flow
+        // terminates at the configured front, so classify through to it;
+        // the loop's ordinary unwrap logic walks the front's own groups.
+        if let Some(front) = current.transparent_dialer_front() {
+            current = front as Arc<dyn ProxyAdapter>;
+            continue;
+        }
+        if matches!(
+            current.adapter_type(),
+            AdapterType::Direct
+                | AdapterType::Compatible
+                | AdapterType::WireGuard
+                | AdapterType::Masque
+                | AdapterType::Relay
+        ) {
+            return current.terminal_is_local_resolution(metadata);
+        }
+        let Some(inner) = current.unwrap_proxy(metadata, false) else {
+            return false;
+        };
+        // `unwrap_proxy` returns the group itself when nothing is selected
+        // yet on some implementations — a self-step would spin forever.
+        if Arc::ptr_eq(&(Arc::clone(&inner) as Arc<dyn ProxyAdapter>), &current) {
+            return false;
+        }
+        current = inner;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
