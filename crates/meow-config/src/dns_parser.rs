@@ -1,4 +1,5 @@
 use crate::raw::{RawConfig, RawHosts};
+use anyhow::Context as _;
 use crate::rule_provider::RuleProvider;
 use crate::DnsConfig;
 use meow_common::DnsMode;
@@ -461,7 +462,8 @@ pub async fn parse_dns(
                 &system_dns,
             )
             .await
-            .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?,
+            .map_err(anyhow::Error::new)
+            .context("proxy-server-nameserver")?,
         ))
     };
 
@@ -504,7 +506,8 @@ pub async fn parse_dns(
                 &system_dns,
             )
             .await
-            .map_err(|e| anyhow::anyhow!("default-nameserver: {e}"))?,
+            .map_err(anyhow::Error::new)
+            .context("default-nameserver")?,
         ))
     } else {
         None
@@ -595,7 +598,8 @@ pub async fn parse_dns(
                 &system_dns,
             )
             .await
-            .map_err(|e| anyhow::anyhow!("direct-nameserver: {e}"))?,
+            .map_err(anyhow::Error::new)
+            .context("direct-nameserver")?,
         ))
     };
 
@@ -629,7 +633,7 @@ pub async fn parse_dns(
         &system_dns,
     )
     .await
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    .map_err(anyhow::Error::new)?;
 
     // Fake-IP wiring: only when enhanced-mode == fake-ip. Errors here are
     // fatal (Class A per ADR-0002) — a misconfigured fake-IP range would
@@ -2283,6 +2287,24 @@ mod tests {
             None,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn bootstrap_failure_preserves_the_error_chain() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let yaml = format!(
+            "dns:\n  enable: true\n  default-nameserver: ['udp://{}']\n  nameserver: ['tls://bootstrap-chain.test']\n",
+            silent.local_addr().unwrap()
+        );
+        let Err(err) = parse_test_dns(&yaml).await else {
+            panic!("silent bootstrap nameserver must fail the hostname upstream")
+        };
+        assert!(
+            err.chain()
+                .any(|cause| cause.downcast_ref::<meow_dns::BootstrapError>().is_some()),
+            "formatted config error lost BootstrapError: {err:#?}"
+        );
+        drop(silent);
     }
 
     #[cfg(any(
