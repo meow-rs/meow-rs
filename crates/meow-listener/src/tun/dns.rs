@@ -6571,13 +6571,8 @@ pub(crate) mod linux {
             )
             .unwrap();
 
-            let backup = backup_and_set_at(
-                "198.18.0.2".parse().unwrap(),
-                2,
-                active.clone(),
-                sidecar.clone(),
-            )
-            .unwrap();
+            let backup = backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar)
+                .unwrap();
             assert_ne!(
                 backup.content, user_x,
                 "a payload that does not byte-bind to the hybrid must not be confiscated"
