@@ -580,8 +580,7 @@ impl SystemUdpSenderRegistration {
     /// the discovery snapshot being dialed: enumerating interfaces is a
     /// blocking syscall and must never run on this async first-send path.
     pub(crate) fn note_first_datagram_sent(&mut self, local_ips: &BTreeSet<IpAddr>) {
-        self.defer_on_drop =
-            system_udp_destination_may_be_local(self.destination.ip(), local_ips);
+        self.defer_on_drop = system_udp_destination_may_be_local(self.destination.ip(), local_ips);
     }
 
     /// A response proves this exchange was consumed as a real upstream

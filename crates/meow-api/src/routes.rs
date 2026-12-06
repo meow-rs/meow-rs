@@ -4345,7 +4345,11 @@ async fn get_chain_health(
 /// DNS writes from a dead generation.
 async fn stop_tun_and_revoke_pending_guard_installs(state: &AppState) {
     state.tunnel.stop_tun().await;
-    #[cfg(all(feature = "listener-tun", target_os = "linux", not(target_env = "ohos")))]
+    #[cfg(all(
+        feature = "listener-tun",
+        target_os = "linux",
+        not(target_env = "ohos")
+    ))]
     meow_listener::tun::revoke_pending_dns_guard_installs();
 }
 

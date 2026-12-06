@@ -115,8 +115,8 @@ pub use socket_protect::{
 };
 pub use system_dns_journal::{
     decode_system_dns_backup_journal, encode_system_dns_backup_journal,
-    parse_system_dns_backup_sidecar, read_system_dns_backup_journal, system_dns_journal_payload_is_usable,
-    SystemDnsBackupJournal, SystemDnsJournalState,
+    parse_system_dns_backup_sidecar, read_system_dns_backup_journal,
+    system_dns_journal_payload_is_usable, SystemDnsBackupJournal, SystemDnsJournalState,
 };
 pub use system_dns_state::{
     begin_system_dns_guard_install, lock_system_dns_publication, register_system_dns_exclusions,

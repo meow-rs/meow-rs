@@ -65,10 +65,7 @@ fn integrity64(bytes: &[u8]) -> u64 {
     hash
 }
 
-pub fn encode_system_dns_backup_journal(
-    state: SystemDnsJournalState,
-    payload: &[u8],
-) -> Vec<u8> {
+pub fn encode_system_dns_backup_journal(state: SystemDnsJournalState, payload: &[u8]) -> Vec<u8> {
     let mut out = format!(
         "{BACKUP_MAGIC}{STATE_LINE}{}\n{BYTES_LINE}{}\n{FNV_LINE}{:016x}\n{BACKUP_BODY}",
         state.as_str(),
@@ -133,9 +130,7 @@ pub fn parse_system_dns_backup_sidecar(bytes: &[u8]) -> Option<SystemDnsBackupJo
     })
 }
 
-pub fn read_system_dns_backup_journal(
-    path: &Path,
-) -> io::Result<Option<SystemDnsBackupJournal>> {
+pub fn read_system_dns_backup_journal(path: &Path) -> io::Result<Option<SystemDnsBackupJournal>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(parse_system_dns_backup_sidecar(&bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

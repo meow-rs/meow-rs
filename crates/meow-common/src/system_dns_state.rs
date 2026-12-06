@@ -362,9 +362,9 @@ pub fn retire_residual_system_dns_guard_exclusions_for_target(target: &std::path
     // synchronous first-packet publication critical section.
     let mut state = state().write();
     let before = state.entries.len();
-    state.entries.retain(|_, entry| {
-        entry.residual_guard_target.as_deref() != Some(target)
-    });
+    state
+        .entries
+        .retain(|_, entry| entry.residual_guard_target.as_deref() != Some(target));
     if state.entries.len() != before {
         state.version = state.version.wrapping_add(1);
     }
