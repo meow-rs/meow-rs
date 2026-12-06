@@ -3820,7 +3820,8 @@ pub(crate) mod linux {
         // File-semantics tests use an empty registration. Production passes
         // its real handle to `restore_owned_with_registration` so retry
         // ownership controls the live exclusions.
-        let registration = meow_common::register_system_dns_guard(std::collections::BTreeSet::new());
+        let registration =
+            meow_common::register_system_dns_guard(std::collections::BTreeSet::new());
         restore_owned_with_registration(backup, generation, &registration)
     }
 
@@ -3831,11 +3832,8 @@ pub(crate) mod linux {
     ) -> io::Result<()> {
         match restore_owned_once(backup, generation) {
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                let _ = spawn_contended_restore_retry(
-                    backup.clone(),
-                    generation,
-                    registration.clone(),
-                );
+                let _ =
+                    spawn_contended_restore_retry(backup.clone(), generation, registration.clone());
                 Err(error)
             }
             result => result,
@@ -3912,9 +3910,7 @@ pub(crate) mod linux {
             // boundary that makes the handoff explicit without parking the
             // original Tokio drop path.
             if unsafe { libc::atexit(wait_for_restore_retries_at_exit) } != 0 {
-                tracing::error!(
-                    "tun dns-guard: could not register the restore-retry exit wait"
-                );
+                tracing::error!("tun dns-guard: could not register the restore-retry exit wait");
             }
         });
     }
@@ -4017,10 +4013,10 @@ pub(crate) mod linux {
         use super::{
             backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
-            cancel_before_fill_for_test, cancel_next_write_to_for_test, fail_next_rename_with_ebusy_for_test,
-            fail_next_write_to_for_test, install_guard_at, replace_file_if_current_at,
-            restore_owned, write_backup_journal, LinuxGuardInstallControl, GENERATION_END,
-            GENERATION_LINE, MARKER,
+            cancel_before_fill_for_test, cancel_next_write_to_for_test,
+            fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
+            replace_file_if_current_at, restore_owned, write_backup_journal,
+            LinuxGuardInstallControl, GENERATION_END, GENERATION_LINE, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -4425,15 +4421,10 @@ pub(crate) mod linux {
             installation
                 .registration()
                 .set_injected(BTreeSet::from([dns_addr]));
-            let (backup, registration, generation) = install_guard_at(
-                dns_addr,
-                &control,
-                installation,
-                active.clone(),
-                sidecar,
-            )
-            .unwrap()
-            .unwrap();
+            let (backup, registration, generation) =
+                install_guard_at(dns_addr, &control, installation, active.clone(), sidecar)
+                    .unwrap()
+                    .unwrap();
 
             let holder = std::thread::spawn(|| {
                 let _file = super::RESOLV_CONF_FILE_LOCK.lock();
@@ -4507,15 +4498,10 @@ pub(crate) mod linux {
             let control = LinuxGuardInstallControl::new();
             let dns_addr: std::net::IpAddr = "198.18.0.2".parse().unwrap();
             let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
-            let (backup, registration, generation) = install_guard_at(
-                dns_addr,
-                &control,
-                installation,
-                active,
-                sidecar,
-            )
-            .unwrap()
-            .unwrap();
+            let (backup, registration, generation) =
+                install_guard_at(dns_addr, &control, installation, active, sidecar)
+                    .unwrap()
+                    .unwrap();
             std::thread::spawn(|| {
                 let _file = super::RESOLV_CONF_FILE_LOCK.lock();
                 std::thread::sleep(std::time::Duration::from_millis(1_600));
