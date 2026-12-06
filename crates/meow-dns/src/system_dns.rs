@@ -350,6 +350,12 @@ static SYSTEM_UDP_SENDERS: OnceLock<
 static SYSTEM_UDP_SENDER_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static SYSTEM_UDP_SENDER_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+// The channel bound alone cannot cap retention: the reaper drains it into
+// its own pending list, freeing channel capacity for more sockets. Count
+// accepted tombstones until their final release so the total number of
+// retained file descriptors stays bounded even under a sustained cancel race.
+static DEFERRED_SYSTEM_UDP_SENDER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 fn system_udp_senders() -> &'static dashmap::DashMap<SystemUdpSenderKey, Vec<SystemUdpSenderEntry>>
 {
@@ -395,6 +401,7 @@ fn release_expired_system_udp_senders(pending: &mut Vec<DeferredSystemUdpSender>
             let expired = pending.swap_remove(index);
             release_system_udp_sender(expired.key, expired.id);
             drop(expired.socket);
+            DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         } else {
             index += 1;
         }
@@ -449,6 +456,25 @@ fn deferred_system_udp_sender_sink() -> &'static std::sync::mpsc::SyncSender<Def
     })
 }
 
+fn try_defer_system_udp_sender(
+    deferred: DeferredSystemUdpSender,
+) -> Result<(), DeferredSystemUdpSender> {
+    let prior = DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDERS {
+        DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(deferred);
+    }
+    if let Err(error) = deferred_system_udp_sender_sink().try_send(deferred) {
+        DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let deferred = match error {
+            std::sync::mpsc::TrySendError::Full(deferred)
+            | std::sync::mpsc::TrySendError::Disconnected(deferred) => deferred,
+        };
+        return Err(deferred);
+    }
+    Ok(())
+}
+
 /// Positive identity of one System UDP query. Endpoint exclusions prevent new
 /// self-reference sends; this registration closes the residual race for a
 /// packet already queued before an externally supplied listener socket could
@@ -493,8 +519,13 @@ impl Drop for SystemUdpSenderRegistration {
                 release_at: Instant::now() + SYSTEM_UDP_SENDER_DRAIN_GRACE,
                 socket: self.socket.take(),
             };
-            if deferred_system_udp_sender_sink().try_send(deferred).is_ok() {
-                return;
+            match try_defer_system_udp_sender(deferred) {
+                Ok(()) => return,
+                Err(rejected) => {
+                    release_system_udp_sender(self.key, self.id);
+                    drop(rejected.socket);
+                    return;
+                }
             }
         }
         release_system_udp_sender(self.key, self.id);
@@ -1424,6 +1455,32 @@ mod tests {
         assert!(
             !is_system_udp_sender(local, destination, 0x6d32),
             "no datagram was emitted, so there is no drain race to close"
+        );
+    }
+
+    /// Cancelled queries may retain sockets for the drain grace, but retention
+    /// itself must stay bounded. The reaper drains the channel into its own
+    /// pending list, so a channel-only bound still lets a sustained race grow
+    /// the process FD footprint without limit.
+    #[test]
+    fn deferred_sender_tombstones_are_bounded() {
+        let local: SocketAddr = "127.0.0.1:23994".parse().unwrap();
+        let destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let rounds = MAX_DEFERRED_SYSTEM_UDP_SENDERS + 16;
+        for round in 0..rounds {
+            let query_id = 0x7200u16.wrapping_add(round as u16);
+            let mut registration = register_system_udp_sender(local, destination, query_id);
+            registration.note_first_datagram_sent();
+            drop(registration);
+        }
+        let retained = (0..rounds)
+            .filter(|round| {
+                is_system_udp_sender(local, destination, 0x7200u16.wrapping_add(*round as u16))
+            })
+            .count();
+        assert!(
+            retained <= MAX_DEFERRED_SYSTEM_UDP_SENDERS,
+            "{retained} tombstones retained, above the {MAX_DEFERRED_SYSTEM_UDP_SENDERS} cap"
         );
     }
 
