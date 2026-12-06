@@ -2040,6 +2040,13 @@ pub(crate) mod linux {
         static CANCEL_AFTER_BEGIN_WRITE: std::cell::RefCell<
             Option<(PathBuf, LinuxGuardInstallControl, bool)>,
         > = const { std::cell::RefCell::new(None) };
+        /// Cancels after the replacement fill has landed on the target but
+        /// before completion is recorded — the post-write cancellation the
+        /// rollback protocol exists for. The boolean additionally fails the
+        /// rollback write itself.
+        static CANCEL_AFTER_FILL: std::cell::RefCell<
+            Option<(PathBuf, LinuxGuardInstallControl, bool)>,
+        > = const { std::cell::RefCell::new(None) };
         /// Rename-publishes these bytes over the target in the instant
         /// after the replacement filled the vacancy — the network manager
         /// republication that races any post-fill witness handling.
@@ -2251,11 +2258,17 @@ pub(crate) mod linux {
     }
 
     #[cfg(test)]
-    fn cancel_after_write_begins_and_fail_rollback_for_test(
+    fn cancel_after_fill_for_test(path: &Path, control: LinuxGuardInstallControl) {
+        CANCEL_AFTER_FILL
+            .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control, false)));
+    }
+
+    #[cfg(test)]
+    fn cancel_after_fill_and_fail_rollback_for_test(
         path: &Path,
         control: LinuxGuardInstallControl,
     ) {
-        CANCEL_AFTER_BEGIN_WRITE
+        CANCEL_AFTER_FILL
             .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control, true)));
     }
 
@@ -2924,6 +2937,21 @@ pub(crate) mod linux {
             }
         }
 
+        // `begin_write` above is a point-in-time check, not a lease: the
+        // install may be cancelled at any moment afterwards while this
+        // thread stalls in filesystem I/O. Re-check immediately before the
+        // first mutation — a cancelled install must leave zero trace, and
+        // the window between the two checks is the few instructions a
+        // stalled thread cannot be parked inside for long.
+        if let Some(control) = control {
+            if control.cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "dns-guard install was cancelled before the vacate",
+                ));
+            }
+        }
+
         // Vacate. Any failure here leaves the target completely untouched.
         rename_noreplace_at(target, witness)?;
         #[cfg(test)]
@@ -3003,12 +3031,66 @@ pub(crate) mod linux {
             }
             return Ok(false);
         }
+        // The fill is the point of no return: past it, a cancellation can
+        // only be answered by the rollback transaction, and while that
+        // rollback is pending the live path would already carry guard bytes
+        // whose owning TUN may be torn down. The witness read above can
+        // stall arbitrarily long in filesystem I/O — long enough for the
+        // API to time out, revoke the listener and commit the shutdown —
+        // so re-check cancellation here, at the last instant where backing
+        // out is still free. A cancellation landing after this check but
+        // before the fill rename completes is the residual single-rename
+        // window no user-space algebra can close without a kernel
+        // compare-and-rename; the rollback protocol covers exactly it.
+        if let Some(control) = control {
+            if control.cancelled() {
+                match rename_noreplace_at(witness, target) {
+                    Ok(()) => {}
+                    Err(error) if is_exist(&error) => {
+                        // An external writer filled the vacancy meanwhile:
+                        // it is the newest state and wins untouched.
+                        let _ = fs::remove_file(witness);
+                    }
+                    Err(error) => return Err(error),
+                }
+                if let Some(parent) = target.parent() {
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "dns-guard install was cancelled before the fill",
+                ));
+            }
+        }
         match rename_noreplace_at(temp, target) {
             Ok(()) => {
                 #[cfg(test)]
                 FILL_OBSERVED_TARGETS.with(|observed| {
                     observed.borrow_mut().push(logical_path.to_path_buf());
                 });
+                #[cfg(test)]
+                if let Some((after_control, fail_rollback)) = CANCEL_AFTER_FILL.with(|target| {
+                    let matches = target
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(path, _, _)| path == logical_path);
+                    if matches {
+                        target
+                            .borrow_mut()
+                            .take()
+                            .map(|(_, control, fail)| (control, fail))
+                    } else {
+                        None
+                    }
+                }) {
+                    after_control.cancel();
+                    if fail_rollback {
+                        FAIL_WRITE_TARGET
+                            .with(|target| *target.borrow_mut() = Some(logical_path.to_path_buf()));
+                    }
+                }
                 #[cfg(test)]
                 fire_republish_after_fill_hook(logical_path)?;
                 // The replacement is live; the transfer is decided. Whatever
@@ -3546,8 +3628,8 @@ pub(crate) mod linux {
     #[cfg(test)]
     mod tests {
         use super::{
-            backup_and_set_at, cancel_after_write_begins_and_fail_rollback_for_test,
-            cancel_after_write_begins_for_test, cancel_next_write_to_for_test,
+            backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
+            cancel_after_fill_for_test, cancel_after_write_begins_for_test, cancel_next_write_to_for_test,
             fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
             replace_file_if_current_at, restore_owned, write_backup_journal,
             LinuxGuardInstallControl, MARKER,
@@ -4305,6 +4387,45 @@ pub(crate) mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
+        /// A cancellation that lands after `begin_write` but before the first
+        /// rename — the thread stalled exactly in that window while the API
+        /// timed out, revoked the listener and committed the shutdown —
+        /// must still never let the guard frame reach the live path. A
+        /// post-hoc rollback is not a substitute: while it is pending the
+        /// system resolver points at a TUN address whose teardown has
+        /// already been committed.
+        #[test]
+        fn cancellation_after_write_begins_never_fills_the_guard_frame() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("cancel-after-begin-fill");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            cancel_after_write_begins_for_test(&active, control.clone());
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+
+            let result = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar,
+            );
+            assert!(
+                result.is_err() || result.unwrap().is_none(),
+                "a cancelled install must not become active"
+            );
+            assert_eq!(fs::read(&active).unwrap(), user);
+            assert!(
+                !super::FILL_OBSERVED_TARGETS
+                    .with(|observed| observed.borrow().iter().any(|path| path == &active)),
+                "a cancelled install must never fill the live target with the guard frame"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// Cancellation racing a completed write rolls back the exact bytes
         /// that write replaced, not the predecessor's user backup; once a
         /// newer install owns the file, the older guard's restore is a no-op.
@@ -4319,7 +4440,7 @@ pub(crate) mod linux {
             fs::write(&active, &predecessor).unwrap();
             fs::write(&sidecar, user).unwrap();
             let control = LinuxGuardInstallControl::new();
-            cancel_after_write_begins_for_test(&active, control.clone());
+            cancel_after_fill_for_test(&active, control.clone());
             let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
             assert!(
                 install_guard_at(
@@ -4406,7 +4527,7 @@ pub(crate) mod linux {
             let predecessor_bytes = fs::read(&active).unwrap();
 
             let control_b = LinuxGuardInstallControl::new();
-            cancel_after_write_begins_for_test(&active, control_b.clone());
+            cancel_after_fill_for_test(&active, control_b.clone());
             let install_b = meow_common::begin_system_dns_guard_install(BTreeSet::new());
             assert!(
                 install_guard_at(
@@ -4894,7 +5015,7 @@ options edns0
                 .unwrap();
 
             let control_successor = LinuxGuardInstallControl::new();
-            cancel_after_write_begins_and_fail_rollback_for_test(
+            cancel_after_fill_and_fail_rollback_for_test(
                 &active,
                 control_successor.clone(),
             );
@@ -4972,7 +5093,7 @@ options edns0
             fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
             let target = fs::canonicalize(&active).unwrap();
             let control = LinuxGuardInstallControl::new();
-            cancel_after_write_begins_and_fail_rollback_for_test(&active, control.clone());
+            cancel_after_fill_and_fail_rollback_for_test(&active, control.clone());
             let dns_addr: std::net::IpAddr = "198.18.0.2".parse().unwrap();
             let reserved: std::net::IpAddr = "198.18.0.1".parse().unwrap();
             let installation =
