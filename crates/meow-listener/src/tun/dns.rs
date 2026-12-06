@@ -2027,6 +2027,14 @@ pub(crate) mod linux {
         static WITNESS_OPEN_FD_WRITE: std::cell::RefCell<
             Option<(PathBuf, fs::File, Vec<u8>)>,
         > = const { std::cell::RefCell::new(None) };
+        /// Test-only witness that the target mutation phase actually began.
+        static VACATE_OBSERVED_TARGETS: std::cell::RefCell<Vec<PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// Cancels after the final pre-write ownership check so rollback
+        /// behavior remains testable separately from pre-write abandonment.
+        static CANCEL_AFTER_BEGIN_WRITE: std::cell::RefCell<
+            Option<(PathBuf, LinuxGuardInstallControl, bool)>,
+        > = const { std::cell::RefCell::new(None) };
     }
 
     static RESOLV_CONF_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -2069,6 +2077,10 @@ pub(crate) mod linux {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum InstallState {
         Pending,
+        /// The transaction has committed to mutating the target. A cancel
+        /// after this point is still honored by post-write rollback; a cancel
+        /// observed by `begin_write` prevents the first target mutation.
+        Writing,
         Cancelled,
         Completed,
     }
@@ -2098,7 +2110,7 @@ pub(crate) mod linux {
 
         fn cancel(&self) {
             let mut state = self.state.lock();
-            if *state == InstallState::Pending {
+            if matches!(*state, InstallState::Pending | InstallState::Writing) {
                 *state = InstallState::Cancelled;
             }
         }
@@ -2107,9 +2119,27 @@ pub(crate) mod linux {
             *self.state.lock() == InstallState::Pending
         }
 
-        fn complete(&self) -> bool {
+        fn cancelled(&self) -> bool {
+            *self.state.lock() == InstallState::Cancelled
+        }
+
+        /// Final ownership check before the first target mutation. All sidecar
+        /// and replacement preparation may already have happened, but the
+        /// vacate/fill sequence may start only while the install still owns
+        /// this transaction.
+        fn begin_write(&self) -> bool {
             let mut state = self.state.lock();
             if *state == InstallState::Pending {
+                *state = InstallState::Writing;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn complete(&self) -> bool {
+            let mut state = self.state.lock();
+            if *state == InstallState::Writing {
                 *state = InstallState::Completed;
                 true
             } else {
@@ -2173,11 +2203,17 @@ pub(crate) mod linux {
     }
 
     #[cfg(test)]
-    fn cancel_next_write_and_fail_rollback_for_test(
+    fn cancel_after_write_begins_for_test(path: &Path, control: LinuxGuardInstallControl) {
+        CANCEL_AFTER_BEGIN_WRITE
+            .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control, false)));
+    }
+
+    #[cfg(test)]
+    fn cancel_after_write_begins_and_fail_rollback_for_test(
         path: &Path,
         control: LinuxGuardInstallControl,
     ) {
-        CANCEL_WRITE_TARGET
+        CANCEL_AFTER_BEGIN_WRITE
             .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control, true)));
     }
 
@@ -2788,13 +2824,20 @@ pub(crate) mod linux {
         temp: &Path,
         expected: &[u8],
         generation: u64,
+        control: Option<&LinuxGuardInstallControl>,
     ) -> io::Result<bool> {
         reconcile_transfer_orphans_except_at(target, Some(temp))?;
         let (witness, journal, nonce) = new_transfer_artifacts(target, generation);
         write_transfer_journal(&journal, target, &witness, generation, nonce)?;
 
-        let result =
-            replace_prepared_with_unique_witness(target, logical_path, temp, expected, &witness);
+        let result = replace_prepared_with_unique_witness(
+            target,
+            logical_path,
+            temp,
+            expected,
+            &witness,
+            control,
+        );
         // The journal is the crash-scanning hint for a live witness. Once the
         // witness is gone the transfer is closed; if witness cleanup itself
         // failed, keeping the journal lets the next locked scan retry both.
@@ -2818,6 +2861,7 @@ pub(crate) mod linux {
         temp: &Path,
         expected: &[u8],
         witness: &Path,
+        control: Option<&LinuxGuardInstallControl>,
     ) -> io::Result<bool> {
         #[cfg(not(test))]
         let _ = logical_path;
@@ -2835,8 +2879,42 @@ pub(crate) mod linux {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
 
+        if let Some(control) = control {
+            if !control.begin_write() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "dns-guard install was cancelled before the first target write",
+                ));
+            }
+            #[cfg(test)]
+            if let Some((after_control, fail_rollback)) = CANCEL_AFTER_BEGIN_WRITE.with(|target| {
+                let matches = target
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(path, _, _)| path == logical_path);
+                if matches {
+                    target
+                        .borrow_mut()
+                        .take()
+                        .map(|(_, control, fail)| (control, fail))
+                } else {
+                    None
+                }
+            }) {
+                after_control.cancel();
+                if fail_rollback {
+                    FAIL_WRITE_TARGET
+                        .with(|target| *target.borrow_mut() = Some(logical_path.to_path_buf()));
+                }
+            }
+        }
+
         // Vacate. Any failure here leaves the target completely untouched.
         rename_noreplace_at(target, witness)?;
+        #[cfg(test)]
+        VACATE_OBSERVED_TARGETS.with(|observed| {
+            observed.borrow_mut().push(logical_path.to_path_buf());
+        });
         #[cfg(test)]
         if let Some((_, bytes)) = VACATE_WRITE_TARGET.with(|target| {
             let matches = target
@@ -2976,6 +3054,35 @@ pub(crate) mod linux {
         expected: &[u8],
         generation: u64,
     ) -> io::Result<bool> {
+        replace_file_if_current_at_impl(target, logical_path, desired, expected, generation, None)
+    }
+
+    fn replace_file_if_current_at_with_control(
+        target: &Path,
+        logical_path: &Path,
+        desired: &[u8],
+        expected: &[u8],
+        generation: u64,
+        control: &LinuxGuardInstallControl,
+    ) -> io::Result<bool> {
+        replace_file_if_current_at_impl(
+            target,
+            logical_path,
+            desired,
+            expected,
+            generation,
+            Some(control),
+        )
+    }
+
+    fn replace_file_if_current_at_impl(
+        target: &Path,
+        logical_path: &Path,
+        desired: &[u8],
+        expected: &[u8],
+        generation: u64,
+        control: Option<&LinuxGuardInstallControl>,
+    ) -> io::Result<bool> {
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::other("resolv.conf path has no parent directory"))?;
@@ -3005,8 +3112,14 @@ pub(crate) mod linux {
             return Err(error);
         }
 
-        let result =
-            replace_prepared_if_current_at(target, logical_path, &temp, expected, generation);
+        let result = replace_prepared_if_current_at(
+            target,
+            logical_path,
+            &temp,
+            expected,
+            generation,
+            control,
+        );
         // A successful fill consumed the temp; every other outcome leaves it
         // behind for this cleanup.
         let _ = fs::remove_file(&temp);
@@ -3036,6 +3149,26 @@ pub(crate) mod linux {
         generation: u64,
         path: PathBuf,
         sidecar: PathBuf,
+    ) -> io::Result<ResolvConfBackup> {
+        backup_and_set_impl(dns_addr, generation, path, sidecar, None)
+    }
+
+    fn backup_and_set_controlled_at(
+        dns_addr: IpAddr,
+        generation: u64,
+        path: PathBuf,
+        sidecar: PathBuf,
+        control: &LinuxGuardInstallControl,
+    ) -> io::Result<ResolvConfBackup> {
+        backup_and_set_impl(dns_addr, generation, path, sidecar, Some(control))
+    }
+
+    fn backup_and_set_impl(
+        dns_addr: IpAddr,
+        generation: u64,
+        path: PathBuf,
+        sidecar: PathBuf,
+        control: Option<&LinuxGuardInstallControl>,
     ) -> io::Result<ResolvConfBackup> {
         let target = canonical_target(&path);
         // A process can die after the vacate rename but before filling the
@@ -3105,7 +3238,34 @@ pub(crate) mod linux {
         };
 
         let new_content = guard_content(dns_addr, generation);
-        if !replace_file_if_current_at(&target, &path, &new_content, &current, generation)? {
+        let replace_result = if let Some(control) = control {
+            replace_file_if_current_at_with_control(
+                &target,
+                &path,
+                &new_content,
+                &current,
+                generation,
+                control,
+            )
+        } else {
+            replace_file_if_current_at(&target, &path, &new_content, &current, generation)
+        };
+        let replaced = match replace_result {
+            Ok(replaced) => replaced,
+            Err(error) => {
+                // A pre-write cancellation is clean abandonment, not a failed
+                // restore: the target still carries exactly the sampled bytes,
+                // so a sidecar written by this install can be removed again.
+                if control.is_some_and(|control| control.cancelled())
+                    && fs::read(&target).ok().as_deref() == Some(current.as_slice())
+                    && sidecar_written
+                {
+                    let _ = fs::remove_file(&sidecar);
+                }
+                return Err(error);
+            }
+        };
+        if !replaced {
             return Err(io::Error::other(
                 "resolv.conf changed externally during dns-guard installation",
             ));
@@ -3218,7 +3378,19 @@ pub(crate) mod linux {
             );
             return Ok(None);
         }
-        let backup = backup_and_set_at(dns_addr, control.generation(), path, sidecar)?;
+        let backup = match backup_and_set_controlled_at(
+            dns_addr,
+            control.generation(),
+            path,
+            sidecar,
+            control,
+        ) {
+            Ok(backup) => backup,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && control.cancelled() => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         if control.complete() {
             ACTIVE_GUARD_GENERATION
                 .store(control.generation(), std::sync::atomic::Ordering::SeqCst);
@@ -3324,10 +3496,11 @@ pub(crate) mod linux {
     #[cfg(test)]
     mod tests {
         use super::{
-            backup_and_set_at, cancel_next_write_and_fail_rollback_for_test,
-            cancel_next_write_to_for_test, fail_next_rename_with_ebusy_for_test,
-            fail_next_write_to_for_test, install_guard_at, replace_file_if_current_at,
-            restore_owned, write_backup_journal, LinuxGuardInstallControl, MARKER,
+            backup_and_set_at, cancel_after_write_begins_and_fail_rollback_for_test,
+            cancel_after_write_begins_for_test, cancel_next_write_to_for_test,
+            fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
+            replace_file_if_current_at, restore_owned, write_backup_journal,
+            LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -3993,6 +4166,44 @@ pub(crate) mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
+        /// Cancellation is authoritative until the final pre-vacate instant.
+        /// If startup rollback cancels an install while it is still preparing
+        /// sidecar/temp files, the transaction must abandon the mutation
+        /// before the target is ever vacated rather than writing once and
+        /// relying on rollback afterwards.
+        #[test]
+        fn cancellation_before_first_target_write_prevents_target_mutation() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("cancel-before-first-write");
+            let user = b"nameserver 192.0.2.1
+";
+            fs::write(&active, user).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            cancel_next_write_to_for_test(&active, control.clone());
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+
+            let result = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar,
+            );
+            assert!(
+                result.is_err() || result.unwrap().is_none(),
+                "a cancelled install must not become active"
+            );
+            assert_eq!(fs::read(&active).unwrap(), user);
+            assert!(
+                !super::VACATE_OBSERVED_TARGETS
+                    .with(|observed| observed.borrow().iter().any(|path| path == &active)),
+                "a cancelled pre-write install must never vacate the live target"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// Cancellation racing a completed write rolls back the exact bytes
         /// that write replaced, not the predecessor's user backup; once a
         /// newer install owns the file, the older guard's restore is a no-op.
@@ -4007,7 +4218,7 @@ pub(crate) mod linux {
             fs::write(&active, &predecessor).unwrap();
             fs::write(&sidecar, user).unwrap();
             let control = LinuxGuardInstallControl::new();
-            cancel_next_write_to_for_test(&active, control.clone());
+            cancel_after_write_begins_for_test(&active, control.clone());
             let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
             assert!(
                 install_guard_at(
@@ -4094,7 +4305,7 @@ pub(crate) mod linux {
             let predecessor_bytes = fs::read(&active).unwrap();
 
             let control_b = LinuxGuardInstallControl::new();
-            cancel_next_write_to_for_test(&active, control_b.clone());
+            cancel_after_write_begins_for_test(&active, control_b.clone());
             let install_b = meow_common::begin_system_dns_guard_install(BTreeSet::new());
             assert!(
                 install_guard_at(
@@ -4549,7 +4760,10 @@ options edns0
                 .unwrap();
 
             let control_successor = LinuxGuardInstallControl::new();
-            cancel_next_write_and_fail_rollback_for_test(&active, control_successor.clone());
+            cancel_after_write_begins_and_fail_rollback_for_test(
+                &active,
+                control_successor.clone(),
+            );
             let successor_addr: std::net::IpAddr = "198.18.0.4".parse().unwrap();
             let successor_reserved: std::net::IpAddr = "198.18.0.5".parse().unwrap();
             let installation_successor =
@@ -4624,7 +4838,7 @@ options edns0
             fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
             let target = fs::canonicalize(&active).unwrap();
             let control = LinuxGuardInstallControl::new();
-            cancel_next_write_and_fail_rollback_for_test(&active, control.clone());
+            cancel_after_write_begins_and_fail_rollback_for_test(&active, control.clone());
             let dns_addr: std::net::IpAddr = "198.18.0.2".parse().unwrap();
             let reserved: std::net::IpAddr = "198.18.0.1".parse().unwrap();
             let installation =
