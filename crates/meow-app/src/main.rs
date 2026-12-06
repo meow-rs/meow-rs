@@ -3837,6 +3837,9 @@ mod tests {
             (handle, rx)
         }
 
+        static STARTUP_GENERATION_TEST_SERIAL: tokio::sync::Mutex<()> =
+            tokio::sync::Mutex::const_new(());
+
         /// r11: the startup generation must be inside the config-mutation
         /// lane from its committed-config decision through readiness and
         /// publish. Otherwise a PUT committed in the empty-handle window can
@@ -3844,6 +3847,7 @@ mod tests {
         /// generation still writes system DNS.
         #[tokio::test]
         async fn startup_generation_holds_config_mutation_lane_until_publish() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             assert!(
                 meow_api::routes::CONFIG_MUTATION.try_lock().is_ok(),
                 "test requires the mutation lane to start free"
@@ -3893,6 +3897,7 @@ mod tests {
         /// generation once it finally enters the lane.
         #[tokio::test]
         async fn startup_generation_uses_committed_config_not_boot_intent() {
+            let _serial = STARTUP_GENERATION_TEST_SERIAL.lock().await;
             let tunnel = test_tunnel();
             let raw = raw_with_tun("tun:\n  enable: false\n");
             let spawned = Arc::new(AtomicUsize::new(0));
