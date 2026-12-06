@@ -969,7 +969,17 @@ impl TunListener {
                     let install_control = self.linux_guard_control.clone();
                     #[cfg(target_os = "linux")]
                     let cancel_control = install_control.cancel_on_drop();
+                    // A startup timeout can abandon the outer JoinHandle, but
+                    // not this already-running blocking closure. Keep the
+                    // device Arc inside that closure so adapter/route teardown
+                    // cannot commit while a late fill/rollback pair is still in
+                    // flight; cancellation then owns the unfilled path, or the
+                    // published frame is rolled back before this Arc retires.
+                    #[cfg(target_os = "linux")]
+                    let dns_install_device = Arc::clone(&device);
                     let joined = tokio::task::spawn_blocking(move || {
+                        #[cfg(target_os = "linux")]
+                        let _device_retained_until_install_returns = dns_install_device;
                         #[cfg(target_os = "linux")]
                         {
                             dns::DnsGuard::setup_with_control(addrs, &install_control)

@@ -2142,14 +2142,15 @@ pub(crate) mod linux {
         /// after this point is still honored by post-write rollback; a cancel
         /// observed by `begin_write` prevents the first target mutation.
         Writing,
-        /// The publication edge has been decided, but the fill syscall has
-        /// not necessarily retired. Cancellation may record itself here, yet
-        /// cannot rescind the edge; rollback owns the response after the
-        /// syscall returns.
+        /// Publication has been armed, but the fill syscall has not
+        /// necessarily started or retired. Cancellation may record itself
+        /// here; the installer re-checks immediately before that syscall and
+        /// otherwise rolls a completed publication back.
         Filling,
-        /// Cancellation linearized after the publication edge but before
-        /// registry completion. The fill may still publish; completion must
-        /// fail so the installer rolls that publication back.
+        /// Cancellation linearized after publication was armed but before
+        /// registry completion. The fill must not publish when the token is
+        /// observed before the syscall; if the syscall already won that tiny
+        /// race, completion fails and rollback owns the published frame.
         FillingCancelled,
         Cancelled,
         Completed,
@@ -2181,9 +2182,9 @@ pub(crate) mod linux {
         fn cancel(&self) {
             // Cancellation never waits for filesystem I/O. Its linearization
             // edge is this short state mutation: before `begin_fill` it
-            // prevents publication; after `begin_fill` publication already
-            // won the edge, so cancellation only prevents completion and
-            // leaves rollback to the installer when the fill syscall retires.
+            // prevents publication; after `begin_fill` the installer still
+            // re-checks immediately before the fill syscall, and a fill that
+            // already started is covered by completion failure plus rollback.
             let mut state = self.state.lock();
             match *state {
                 InstallState::Pending | InstallState::Writing => {
@@ -3419,7 +3420,7 @@ pub(crate) mod linux {
         }) {
             before_control.cancel();
         }
-        let fill_permitted = control.map_or(true, LinuxGuardInstallControl::begin_fill);
+        let fill_permitted = control.is_none_or(LinuxGuardInstallControl::begin_fill);
         if !fill_permitted {
             match rename_noreplace_at(witness, target) {
                 Ok(()) => {}
@@ -3442,6 +3443,33 @@ pub(crate) mod linux {
         }
         #[cfg(test)]
         maybe_stall_fill_for_test(logical_path);
+        // `begin_fill` cannot make the subsequent filesystem syscall atomic
+        // with cancellation without parking cancellation behind that syscall.
+        // It can still narrow the exposed window: after an arbitrary stall,
+        // re-check the token immediately before publication. A cancellation
+        // observed here owns the unfilled vacancy in exactly the same way as
+        // one observed at the publication edge; a cancellation in the tiny
+        // remainder is handled by completion failure plus rollback while the
+        // TUN device Arc retained by this blocking closure keeps the adapter
+        // and route teardown from preceding that rollback.
+        if control.is_some_and(LinuxGuardInstallControl::cancelled) {
+            match rename_noreplace_at(witness, target) {
+                Ok(()) => {}
+                Err(error) if is_exist(&error) => {
+                    let _ = fs::remove_file(witness);
+                }
+                Err(error) => return Err(error),
+            }
+            if let Some(parent) = target.parent() {
+                if let Ok(directory) = fs::File::open(parent) {
+                    let _ = directory.sync_all();
+                }
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "dns-guard install was cancelled before the fill syscall",
+            ));
+        }
         let fill_result = rename_noreplace_at(temp, target);
         match fill_result {
             Ok(()) => {
@@ -5420,10 +5448,12 @@ pub(crate) mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
-        /// The publication edge may be decided without waiting for the
+        /// The publication state edge may be decided without waiting for the
         /// filesystem syscall itself. Once that edge is inside a stalled
-        /// fill, cancellation must still complete promptly; the installer
-        /// owns rollback when the syscall eventually retires.
+        /// fill, cancellation must still complete promptly; when the stall
+        /// retires the installer must observe that token before the real
+        /// publication syscall rather than filling a frame that can only be
+        /// repaired afterwards.
         #[test]
         fn cancellation_is_not_parked_behind_a_stalled_fill_syscall() {
             let _serial = GENERATION_TEST_LOCK.lock();
@@ -5434,60 +5464,59 @@ pub(crate) mod linux {
             let control = LinuxGuardInstallControl::new();
             let cancel = control.cancel_on_drop();
             let gate = new_fill_stall_gate();
-            stall_next_fill_for_test(&active, gate.clone());
+            stall_next_fill_for_test(&active, std::sync::Arc::clone(&gate));
             let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
-            let install_control = control.clone();
-            let install_active = active.clone();
-            let installer = std::thread::spawn(move || {
-                install_guard_at(
-                    "198.18.0.2".parse().unwrap(),
-                    &install_control,
-                    installation,
-                    install_active,
-                    sidecar,
-                )
-            });
-
-            let (lock, condvar) = &*gate;
-            let mut stalled = lock.lock().unwrap();
-            let entered_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !stalled.entered {
-                let remaining =
-                    entered_deadline.saturating_duration_since(std::time::Instant::now());
-                assert!(
-                    !remaining.is_zero(),
-                    "installer did not reach the fill edge"
-                );
-                let (state, timeout) = condvar.wait_timeout(stalled, remaining).unwrap();
-                stalled = state;
-                assert!(!timeout.timed_out() || stalled.entered);
-            }
-            drop(stalled);
-
             let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+            let watcher_gate = gate;
             let canceller = std::thread::spawn(move || {
+                let (lock, condvar) = &*watcher_gate;
+                let mut stalled = lock.lock().unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !stalled.entered {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        stalled.release = true;
+                        condvar.notify_one();
+                        panic!("installer did not reach the fill edge");
+                    }
+                    let (state, timeout) = condvar.wait_timeout(stalled, remaining).unwrap();
+                    stalled = state;
+                    if timeout.timed_out() && !stalled.entered {
+                        stalled.release = true;
+                        condvar.notify_one();
+                        panic!("installer did not reach the fill edge");
+                    }
+                }
+                let started = std::time::Instant::now();
                 drop(cancel);
-                let _ = cancelled_tx.send(());
+                let _ = cancelled_tx.send(started.elapsed());
+                stalled.release = true;
+                condvar.notify_one();
             });
-            let prompt = cancelled_rx
-                .recv_timeout(std::time::Duration::from_millis(150))
-                .is_ok();
 
-            let mut stalled = lock.lock().unwrap();
-            stalled.release = true;
-            condvar.notify_one();
-            drop(stalled);
+            let install_result = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar,
+            );
             canceller.join().unwrap();
-            let install_result = installer.join().unwrap();
+            let cancellation_latency = cancelled_rx.recv().unwrap();
             assert!(
-                install_result.is_ok(),
-                "the stalled fill must retire into owned rollback"
+                install_result.is_err() || install_result.unwrap().is_none(),
+                "a cancelled stalled fill must not become active"
             );
             assert!(
-                prompt,
-                "cancellation remained parked behind the stalled fill syscall"
+                cancellation_latency < std::time::Duration::from_millis(150),
+                "cancellation remained parked behind the stalled fill syscall: {cancellation_latency:?}"
             );
             assert_eq!(fs::read(&active).unwrap(), user);
+            assert!(
+                !super::FILL_OBSERVED_TARGETS
+                    .with(|observed| observed.borrow().iter().any(|path| path == &active)),
+                "cancellation observed after the fill stall must precede the publication syscall"
+            );
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
