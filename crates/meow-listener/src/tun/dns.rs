@@ -1977,9 +1977,9 @@ mod networksetup {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use std::fs;
-    use std::io::{self, Read, Seek, SeekFrom, Write};
+    use std::io::{self, Write};
     use std::net::IpAddr;
     use std::path::{Path, PathBuf};
     use tracing::debug;
@@ -1997,6 +1997,11 @@ mod linux {
             Option<(PathBuf, LinuxGuardInstallControl, bool)>,
         > = const { std::cell::RefCell::new(None) };
         static FAIL_RENAME_EBUSY_TARGET: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+        /// Simulates an external writer that lands inside the microseconds
+        /// short vacancy: after the target moves aside to the witness, the
+        /// hook recreates the target path with these bytes.
+        static VACATE_WRITE_TARGET: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -2094,6 +2099,12 @@ mod linux {
     }
 
     #[cfg(test)]
+    fn write_into_next_vacancy_for_test(logical_path: &Path, bytes: &[u8]) {
+        VACATE_WRITE_TARGET
+            .with(|target| *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec())));
+    }
+
+    #[cfg(test)]
     fn cancel_next_write_to_for_test(path: &Path, control: LinuxGuardInstallControl) {
         CANCEL_WRITE_TARGET
             .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), control, false)));
@@ -2175,8 +2186,6 @@ mod linux {
 
     const GENERATION_LINE: &str = "# meow-rs-guard-generation: ";
     const GENERATION_END: &str = "# meow-rs-guard-end\n";
-    const BACKUP_MAGIC: &str = "# meow-rs resolv.conf backup v1\n";
-    const BACKUP_BODY: &str = "# meow-rs-backup-body:\n";
 
     fn guard_content(dns_addr: IpAddr, generation: u64) -> Vec<u8> {
         format!("{MARKER}\n{GENERATION_LINE}{generation}\nnameserver {dns_addr}\n{GENERATION_END}")
@@ -2207,9 +2216,10 @@ mod linux {
             && rest.matches('\n').count() == 2
     }
 
-    /// A direct-write fragment always starts with some prefix of the fixed
-    /// marker. Require enough bytes to avoid condemning an unrelated comment;
-    /// shorter fragments are still covered by an open `guarded` journal.
+    /// An interrupted historical direct write always started with some
+    /// prefix of the fixed marker. Require enough bytes to avoid condemning
+    /// an unrelated comment; shorter fragments are still covered by an open
+    /// `guarded` journal.
     fn has_guard_prefix(bytes: &[u8]) -> bool {
         let marker = MARKER.as_bytes();
         let len = bytes.len().min(marker.len());
@@ -2220,130 +2230,15 @@ mod linux {
         bytes.starts_with(MARKER.as_bytes()) || has_guard_prefix(bytes)
     }
 
-    fn integrity64(bytes: &[u8]) -> u64 {
-        // FNV-1a is an integrity checksum here, not a security boundary:
-        // both files are writable only by the same privileged actor. It makes
-        // truncated or torn journal payloads structurally unusable without
-        // adding a crypto dependency to the listener binary.
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash
-    }
+    use meow_common::SystemDnsJournalState as JournalState;
+    type BackupJournal = meow_common::SystemDnsBackupJournal;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum JournalState {
-        Guarded,
-        Restoring,
-    }
-
-    impl JournalState {
-        fn as_str(self) -> &'static str {
-            match self {
-                Self::Guarded => "guarded",
-                Self::Restoring => "restoring",
-            }
-        }
-
-        fn parse(text: &str) -> Option<Self> {
-            match text {
-                "guarded" => Some(Self::Guarded),
-                "restoring" => Some(Self::Restoring),
-                _ => None,
-            }
-        }
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct BackupJournal {
-        state: JournalState,
-        payload: Vec<u8>,
-    }
-
-    fn encode_backup_journal(state: JournalState, payload: &[u8]) -> Vec<u8> {
-        let mut out = format!(
-            "{BACKUP_MAGIC}# meow-rs-backup-state: {}\n# meow-rs-backup-bytes: {}\n# meow-rs-backup-fnv1a64: {:016x}\n{BACKUP_BODY}",
-            state.as_str(),
-            payload.len(),
-            integrity64(payload),
-        )
-        .into_bytes();
-        out.extend_from_slice(payload);
-        out
-    }
-
-    fn decode_backup_journal(bytes: &[u8]) -> Option<BackupJournal> {
-        fn line<'a>(mut rest: &'a [u8], prefix: &str) -> Option<(&'a str, &'a [u8])> {
-            rest = rest.strip_prefix(prefix.as_bytes())?;
-            let end = rest.iter().position(|byte| *byte == b'\n')?;
-            let value = std::str::from_utf8(&rest[..end]).ok()?;
-            Some((value, &rest[end + 1..]))
-        }
-
-        let rest = bytes.strip_prefix(BACKUP_MAGIC.as_bytes())?;
-        let (state, rest) = line(rest, "# meow-rs-backup-state: ")?;
-        let state = JournalState::parse(state)?;
-        let (len, rest) = line(rest, "# meow-rs-backup-bytes: ")?;
-        let len = len.parse::<usize>().ok()?;
-        let (hash, rest) = line(rest, "# meow-rs-backup-fnv1a64: ")?;
-        let hash = u64::from_str_radix(hash, 16).ok()?;
-        let payload_bytes = rest.strip_prefix(BACKUP_BODY.as_bytes())?;
-        if payload_bytes.len() != len {
-            return None;
-        }
-        let payload = payload_bytes.to_vec();
-        (integrity64(&payload) == hash).then_some(BackupJournal { state, payload })
-    }
-
-    fn journal_payload_is_usable(payload: &[u8]) -> bool {
-        !payload
-            .windows(MARKER.len())
-            .any(|w| w == MARKER.as_bytes())
-            && !payload
-                .windows("the original /etc/resolv.conf was lost in an".len())
-                .any(|w| w == b"the original /etc/resolv.conf was lost in an")
-    }
-
-    /// Read a versioned journal. Pre-v1 sidecars were raw copies of the
-    /// user's resolv.conf; accept that shape so an upgrade can still recover
-    /// a guard left behind by an older meow process.
     fn read_backup_journal(path: &Path) -> io::Result<Option<BackupJournal>> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if bytes.starts_with(BACKUP_MAGIC.as_bytes()) {
-            return Ok(
-                decode_backup_journal(&bytes).filter(|j| journal_payload_is_usable(&j.payload))
-            );
-        }
-        if journal_payload_is_usable(&bytes) {
-            Ok(Some(BackupJournal {
-                state: JournalState::Guarded,
-                payload: bytes,
-            }))
-        } else {
-            Ok(None)
-        }
+        meow_common::read_system_dns_backup_journal(path)
     }
 
     fn canonical_target(path: &Path) -> PathBuf {
         fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    }
-
-    /// Write a whole file without the old truncate-first ordering. This is
-    /// still not crash-atomic — no in-place write can be — but an interrupted
-    /// write no longer passes through a guaranteed empty-file state, and the
-    /// exact length is installed only after the payload reaches storage.
-    fn write_file_directly_at(target: &Path, logical_path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let mut file = fs::OpenOptions::new().write(true).open(target)?;
-        write_logical(&mut file, bytes, logical_path)?;
-        file.sync_all()?;
-        file.set_len(bytes.len() as u64)?;
-        file.sync_all()
     }
 
     fn write_file_atomically_at(
@@ -2383,10 +2278,9 @@ mod linux {
                     }
                     Ok(())
                 }
-                Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
-                    let _ = fs::remove_file(&temp);
-                    write_file_directly_at(target, logical_path, bytes)
-                }
+                // No in-place fallback exists anywhere in this module: an
+                // overwrite that cannot be atomic fails loudly instead of
+                // gambling user data on a torn write.
                 Err(error) => Err(error),
             }
         })();
@@ -2401,19 +2295,124 @@ mod linux {
         write_file_atomically_at(&target, path, bytes)
     }
 
-    fn write_backup_journal(path: &Path, state: JournalState, payload: &[u8]) -> io::Result<()> {
-        write_file_atomically(path, &encode_backup_journal(state, payload))
+    fn write_backup_journal(path: &Path, payload: &[u8]) -> io::Result<()> {
+        write_file_atomically(
+            path,
+            &meow_common::encode_system_dns_backup_journal(JournalState::Guarded, payload),
+        )
     }
 
-    fn rename_exchange(temp: &Path, target: &Path, logical_path: &Path) -> io::Result<()> {
+    /// `renameat2(RENAME_NOREPLACE)`: the only rename primitive this module
+    /// uses. It never destroys an existing destination, which is what makes
+    /// the vacate-then-fill sequence below a no-overwrite algebra instead of
+    /// a time-of-check/time-of-use race.
+    fn rename_noreplace_at(from: &Path, to: &Path) -> io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
-        let temp_c = std::ffi::CString::new(temp.as_os_str().as_bytes())
-            .map_err(|_| io::Error::other("temporary path contains NUL"))?;
-        let target_c = std::ffi::CString::new(target.as_os_str().as_bytes())
+        let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("resolv.conf temporary path contains NUL"))?;
+        let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
             .map_err(|_| io::Error::other("resolv.conf path contains NUL"))?;
-        // Linux has no compare-and-rename. RENAME_EXCHANGE is the closest
-        // kernel serialization point: whichever target bytes lose the race
-        // move into the temporary name instead of being destroyed.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                libc::AT_FDCWD,
+                to_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn is_exist(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(libc::EEXIST)
+    }
+
+    /// Fixed crash-recovery witness for one target. A fixed name is correct
+    /// here — not a unique temp — precisely because the crash recovery rule
+    /// must know where to look, and because a second conditional replacement
+    /// must collide with an unreconciled one instead of piling up state.
+    fn witness_path_for(target: &Path) -> PathBuf {
+        let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+        let name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("resolv.conf");
+        parent.join(format!(".{name}.meow-witness"))
+    }
+
+    /// Reconcile the witness a crashed conditional replacement may have
+    /// left. There are exactly two shapes:
+    ///
+    /// - target absent: the process died inside the vacancy. The witness
+    ///   holds the only copy of the pre-decision bytes and moves back,
+    ///   making the interrupted operation a no-op.
+    /// - target present: the replacement either completed or an external
+    ///   writer filled the vacancy. The visible file is newer than anything
+    ///   the witness can hold — and the user baseline is independently
+    ///   durable in the sidecar journal — so the witness is stale and
+    ///   dropped.
+    ///
+    /// Every file visible at the target path is always a complete file;
+    /// recovery never has to guess whether bytes are a torn fragment.
+    fn reconcile_witness_at(target: &Path, witness: &Path) -> io::Result<()> {
+        match fs::metadata(witness) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        match fs::metadata(target) {
+            Ok(_) => fs::remove_file(witness),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                rename_noreplace_at(witness, target)?;
+                if let Some(parent) = target.parent() {
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Replace `target` with the prepared `temp` only while the exact bytes
+    /// visible at the decision instant are `expected`. Linux has no
+    /// compare-and-rename, so the sequence is vacate-then-fill:
+    ///
+    /// 1. the target inode moves aside to the fixed witness with
+    ///    `RENAME_NOREPLACE` — the exact bytes at that kernel-serialized
+    ///    instant are captured, whatever they are;
+    /// 2. witness bytes not equal to `expected` mean an external writer
+    ///    reached the file first: the observed bytes move straight back
+    ///    (or, if an even newer external file already occupies the path,
+    ///    that newest writer wins) and the replacement is abandoned;
+    /// 3. the prepared replacement fills the vacancy with
+    ///    `RENAME_NOREPLACE`. A destination that already exists again is a
+    ///    newer external write and wins untouched.
+    ///
+    /// A bind-mounted or otherwise unrenamable target (EBUSY), a kernel
+    /// without `renameat2` (ENOSYS/EINVAL), and every other rename failure
+    /// hard-fail loudly. There is deliberately no direct-write fallback:
+    /// overwriting user data in place can never be made crash-atomic or
+    /// race-free, and silent false success is the one outcome this guard
+    /// must never produce. The vacancy itself is microseconds short and
+    /// unavoidable — Linux offers no primitive that conditions a rename on
+    /// the destination's content.
+    fn replace_prepared_if_current_at(
+        target: &Path,
+        logical_path: &Path,
+        temp: &Path,
+        expected: &[u8],
+    ) -> io::Result<bool> {
+        let witness = witness_path_for(target);
+        reconcile_witness_at(target, &witness)?;
+
         #[cfg(not(test))]
         let _ = logical_path;
         #[cfg(test)]
@@ -2429,93 +2428,85 @@ mod linux {
         }) {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                temp_c.as_ptr(),
-                libc::AT_FDCWD,
-                target_c.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
 
-    /// Undo a compare-and-exchange whose atomic instant exposed an external
-    /// writer. Each exchange preserves the losing bytes in `temp`; the small
-    /// bounded chase installs the newest externally written bytes back at the
-    /// target once writers stop interleaving, rather than destroying them.
-    fn undo_compare_exchange(
-        temp: &Path,
-        target: &Path,
-        logical_path: &Path,
-        desired: &[u8],
-    ) -> io::Result<()> {
-        let mut candidate = fs::read(temp)?;
-        let mut previous: Option<Vec<u8>> = None;
-        for _ in 0..8 {
-            rename_exchange(temp, target, logical_path)?;
-            let observed = fs::read(temp)?;
-            if observed == desired || previous.as_ref() == Some(&observed) {
-                return Ok(());
+        // Vacate. Any failure here leaves the target completely untouched.
+        rename_noreplace_at(target, &witness)?;
+        #[cfg(test)]
+        if let Some((_, bytes)) = VACATE_WRITE_TARGET.with(|target| {
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(path, _)| path == logical_path);
+            if matches {
+                target.borrow_mut().take()
+            } else {
+                None
             }
-            previous = Some(candidate);
-            candidate = observed;
+        }) {
+            fs::write(target, bytes)?;
         }
-        Err(io::Error::other(
-            "could not restore an externally replaced resolv.conf after repeated write races",
-        ))
-    }
-
-    /// Verify and rewrite one already open inode. An external atomic
-    /// replacement after the open does not receive these bytes: they land on
-    /// the old inode, and the visible-path verification below reports lost
-    /// ownership instead of overwriting the external winner.
-    fn write_direct_if_current_at(
-        target: &Path,
-        logical_path: &Path,
-        desired: &[u8],
-        expected: &[u8],
-    ) -> io::Result<bool> {
-        let mut file = fs::OpenOptions::new().read(true).write(true).open(target)?;
-        let mut current = Vec::new();
-        file.read_to_end(&mut current)?;
-        if current != expected {
+        let vacated = match fs::read(&witness) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = rename_noreplace_at(&witness, target);
+                return Err(error);
+            }
+        };
+        if vacated != expected {
+            // An external writer reached the file before the decision
+            // instant. Restore exactly what the vacate captured; if the path
+            // is occupied again already, that newer file is the winner.
+            match rename_noreplace_at(&witness, target) {
+                Ok(()) => {}
+                Err(error) if is_exist(&error) => {
+                    let _ = fs::remove_file(&witness);
+                }
+                Err(error) => return Err(error),
+            }
+            if let Some(parent) = target.parent() {
+                if let Ok(directory) = fs::File::open(parent) {
+                    let _ = directory.sync_all();
+                }
+            }
             return Ok(false);
         }
-        file.seek(SeekFrom::Start(0))?;
-        if let Err(error) = write_logical(&mut file, desired, logical_path) {
-            // Best-effort immediate rollback: a write error can already have
-            // emitted a prefix. This cannot help a SIGKILL mid-write, which is
-            // what the sidecar journal covers, but it prevents ordinary short
-            // write/ENOSPC failures from needlessly leaving torn contents.
-            let _ = file.seek(SeekFrom::Start(0));
-            let _ = file.write_all(expected);
-            let _ = file.sync_all();
-            let _ = file.set_len(expected.len() as u64);
-            let _ = file.sync_all();
-            return Err(error);
-        }
-        file.sync_all()?;
-        file.set_len(desired.len() as u64)?;
-        file.sync_all()?;
-        drop(file);
-        match fs::read(target) {
-            Ok(visible) if visible == desired => Ok(true),
-            Ok(_) => Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
+        match rename_noreplace_at(temp, target) {
+            Ok(()) => {
+                let _ = fs::remove_file(&witness);
+                if let Some(parent) = target.parent() {
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                }
+                Ok(true)
+            }
+            Err(error) if is_exist(&error) => {
+                // An external writer filled the vacancy: it is newer than
+                // both the expected bytes and this replacement, so it wins
+                // untouched. The witness holds only the superseded expected
+                // bytes, which the external writer's own sequence replaced.
+                let _ = fs::remove_file(&witness);
+                if let Some(parent) = target.parent() {
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                }
+                Ok(false)
+            }
+            Err(error) => {
+                // Loud failure, but the vacancy is not user-visible fallout:
+                // put the original bytes back before reporting it.
+                let _ = rename_noreplace_at(&witness, target);
+                Err(error)
+            }
         }
     }
 
-    /// Atomically replace `target` only when the bytes at the exchange instant
-    /// are `expected`. Returns `Ok(false)` when ownership was already lost;
-    /// the external winner is preserved rather than renamed over.
+    /// Atomically replace `target` only when the bytes at the decision
+    /// instant are `expected`. Returns `Ok(false)` when ownership was
+    /// already lost; the external winner is preserved rather than renamed
+    /// over. The replacement itself is fully written and synced to a
+    /// temporary file before the target is touched at all.
     fn replace_file_if_current_at(
         target: &Path,
         logical_path: &Path,
@@ -2551,38 +2542,11 @@ mod linux {
             return Err(error);
         }
 
-        match rename_exchange(&temp, target, logical_path) {
-            Ok(()) => {
-                let overwritten = fs::read(&temp)?;
-                if overwritten == expected {
-                    let _ = fs::remove_file(&temp);
-                    if let Ok(directory) = fs::File::open(parent) {
-                        let _ = directory.sync_all();
-                    }
-                    Ok(true)
-                } else {
-                    undo_compare_exchange(&temp, target, logical_path, desired)?;
-                    let _ = fs::remove_file(&temp);
-                    if let Ok(directory) = fs::File::open(parent) {
-                        let _ = directory.sync_all();
-                    }
-                    Ok(false)
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::EBUSY) | Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EPERM)
-                ) =>
-            {
-                let _ = fs::remove_file(&temp);
-                write_direct_if_current_at(target, logical_path, desired, expected)
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temp);
-                Err(error)
-            }
-        }
+        let result = replace_prepared_if_current_at(target, logical_path, &temp, expected);
+        // A successful fill consumed the temp; every other outcome leaves it
+        // behind for this cleanup.
+        let _ = fs::remove_file(&temp);
+        result
     }
 
     pub(super) struct ResolvConfBackup {
@@ -2635,19 +2599,11 @@ mod linux {
                     (public_recovery_payload(), false)
                 }
             }
-        } else if journal.as_ref().is_some_and(|journal| {
-            journal.state == JournalState::Restoring && journal.payload != current
-        }) {
-            // A restore journal is open and the visible bytes are not the
-            // complete payload. They may be a truncated/mixed direct restore;
-            // they must never overwrite the intact baseline as a fresh backup.
-            let journal = journal.expect("checked above");
-            (journal.payload, false)
         } else {
             // A clean unmarked file is either the normal user configuration
             // or a network manager's external replacement. In both cases it,
             // not a stale pre-meow journal, is the current baseline.
-            write_backup_journal(&sidecar, JournalState::Guarded, &current)?;
+            write_backup_journal(&sidecar, &current)?;
             (current.clone(), true)
         };
 
@@ -2684,6 +2640,12 @@ mod linux {
     /// Restore the user baseline. Returns whether this guard actually put its
     /// baseline at the target; losing ownership to an external manager is a
     /// successful no-op, not a restore failure.
+    ///
+    /// No restore journal exists: every intermediate shape of the
+    /// conditional replacement is already a complete file (the guard frame,
+    /// the baseline, or a newer external write), so there is no torn state
+    /// for a journal to describe. The crash-recovery witness rule plus the
+    /// install-time sidecar cover every interruption window.
     fn restore_unlocked(backup: &ResolvConfBackup) -> io::Result<bool> {
         if !overwrite_still_owned(backup)? {
             debug!(
@@ -2693,11 +2655,6 @@ mod linux {
             );
             return Ok(false);
         }
-        // Open the restore journal before entering the only non-atomic shape
-        // (a bind-mount direct write). Atomic-exchange paths usually remove it
-        // microseconds later; crash recovery uses it only if something worse
-        // happens in between.
-        write_backup_journal(&backup.sidecar, JournalState::Restoring, &backup.content)?;
         let restored = replace_file_if_current_at(
             &backup.target,
             &backup.path,
@@ -2706,8 +2663,6 @@ mod linux {
         )?;
         if restored {
             let _ = fs::remove_file(&backup.sidecar);
-        } else {
-            let _ = write_backup_journal(&backup.sidecar, JournalState::Guarded, &backup.content);
         }
         Ok(restored)
     }
@@ -2772,11 +2727,25 @@ mod linux {
             // The override may still be active. Keep only its residual
             // address exclusions; the cancelled install itself is complete
             // and must not remain in the rewrite window forever.
-            installation.preserve_residual_exclusions();
+            installation.preserve_residual_exclusions(backup.target.clone());
             Err(error)
         } else {
             Ok(None)
         }
+    }
+
+    /// Revoke every guard install intent allocated so far without touching
+    /// an install already inside the serialized file mutation: the file lock
+    /// means an in-flight installer finishes first, and every still-queued
+    /// pending generation then fails its ownership re-check. A configuration
+    /// reload whose final document has no Linux guard uses this so a stale
+    /// queued intent cannot write to system DNS after its generation died.
+    pub(crate) fn revoke_pending_guard_installs() {
+        let _file = RESOLV_CONF_FILE_LOCK.lock();
+        let allocated = NEXT_GUARD_GENERATION
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .saturating_sub(1);
+        RETIRED_GUARD_GENERATION.fetch_max(allocated, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(super) fn install_guard(
@@ -2814,9 +2783,13 @@ mod linux {
         let restored = restore_unlocked(backup)?;
         ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
         RETIRED_GUARD_GENERATION.fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
-        if restored {
-            meow_common::retire_residual_system_dns_guard_exclusions();
-        }
+        // Every non-error outcome ends this file's meow ownership
+        // verifiably: a restored baseline, or an external winner whose
+        // presence means the injected override is gone. Either way this
+        // target's rollback residuals must stop filtering the address for
+        // future legitimate resolvers — and only this target's residuals.
+        let _ = restored;
+        meow_common::retire_residual_system_dns_guard_exclusions_for_target(&backup.target);
         Ok(())
     }
 
@@ -2874,21 +2847,23 @@ mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
-        /// A single-file bind mount cannot be the destination of `rename`;
-        /// Linux reports `EBUSY`. That container layout still needs a working
-        /// guard rather than a startup that only pretends DNS redirection is
-        /// active.
+        /// A single-file bind mount cannot be the source or destination of
+        /// any rename; Linux reports `EBUSY`. No in-place fallback exists:
+        /// the install fails loudly and the live resolver configuration
+        /// stays byte-for-byte intact rather than being torn by a direct
+        /// write. Silent false success is the only unacceptable outcome.
         #[test]
-        fn busy_rename_still_installs_the_guard_contents() {
+        fn unrenamable_target_fails_loudly_and_preserves_the_original() {
             let (root, active, sidecar) = fixture("busy-rename");
-            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
             fail_next_rename_with_ebusy_for_test(&active);
 
-            let backup =
+            assert!(
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
-                    .unwrap();
-            assert!(fs::read(&active).unwrap().starts_with(MARKER.as_bytes()));
-            drop(backup);
+                    .is_err()
+            );
+            assert_eq!(fs::read(&active).unwrap(), user);
             let _ = fs::remove_dir_all(root);
         }
 
@@ -3126,21 +3101,161 @@ mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
-        /// On the bind-mount fallback the replacement is a direct write. An
-        /// ordinary short-write failure must roll the open inode back to the
-        /// expected bytes and must not truncate the live resolver file.
+        /// The exchange design this replaces lost external writes that
+        /// landed inside its compare window. The vacate-then-fill algebra
+        /// closes that race structurally: an external writer recreating the
+        /// target inside the vacancy makes the conditional fill fail with
+        /// EEXIST, the external bytes win untouched, and the install
+        /// reports the ownership loss instead of overwriting them.
         #[test]
-        fn busy_direct_write_failure_rolls_back_to_the_live_baseline() {
-            let (root, active, sidecar) = fixture("busy-write-failure");
-            let user = b"nameserver 192.0.2.1\noptions ndots:1\n";
+        fn external_write_inside_install_vacancy_is_never_overwritten() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("vacancy-install");
+            let user = b"nameserver 192.0.2.1\n";
+            let external = b"nameserver 203.0.113.7\n";
             fs::write(&active, user).unwrap();
-            fail_next_rename_with_ebusy_for_test(&active);
-            fail_next_write_to_for_test(&active);
-            assert!(
-                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
-                    .is_err()
+            super::write_into_next_vacancy_for_test(&active, external);
+
+            let control = LinuxGuardInstallControl::new();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let result = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar.clone(),
             );
+            assert!(
+                result.is_err() || result.unwrap().is_none(),
+                "an install that lost the vacancy must not report success"
+            );
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                external,
+                "the external write inside the vacancy is the newest and must win"
+            );
+            assert!(
+                !super::witness_path_for(&active).exists(),
+                "no crash-recovery witness may be left behind"
+            );
+            assert!(
+                fs::read_dir(&root).unwrap().all(|entry| {
+                    let name = entry.unwrap().file_name();
+                    let name = name.to_string_lossy();
+                    !name.contains(".meow-cas-") && !name.ends_with(".tmp")
+                }),
+                "no replacement temporary file may be left behind"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// The same race against restore: the external write inside the
+        /// vacancy is newer than both the guard frame and the baseline, so
+        /// restore must leave it alone rather than reviving either one.
+        #[test]
+        fn external_write_inside_restore_vacancy_is_never_overwritten() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("vacancy-restore");
+            let user = b"nameserver 192.0.2.1\n";
+            let external = b"nameserver 203.0.113.9\n";
+            fs::write(&active, user).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, registration, generation) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+
+            super::write_into_next_vacancy_for_test(&active, external);
+            restore_owned(&backup, generation).unwrap();
+            assert_eq!(fs::read(&active).unwrap(), external);
+            assert!(!super::witness_path_for(&active).exists());
+            drop(registration);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Crash recovery shape one: the process died inside the vacancy.
+        /// The witness is the only copy of the pre-decision bytes and moves
+        /// back, making the interrupted operation a no-op.
+        #[test]
+        fn crashed_vacancy_restores_the_witness_when_target_is_absent() {
+            let (root, active, _sidecar) = fixture("crash-vacant");
+            let user = b"nameserver 192.0.2.1\n";
+            let witness = super::witness_path_for(&active);
+            fs::write(&witness, user).unwrap();
+            super::reconcile_witness_at(&active, &witness).unwrap();
             assert_eq!(fs::read(&active).unwrap(), user);
+            assert!(!witness.exists());
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Crash recovery shape two: the replacement completed (or an
+        /// external writer filled the vacancy) before the crash. The visible
+        /// file is newer than anything the witness holds; the witness is
+        /// dropped, never restored over it.
+        #[test]
+        fn crashed_completed_replacement_drops_the_stale_witness() {
+            let (root, active, _sidecar) = fixture("crash-complete");
+            let newer = b"nameserver 203.0.113.1\n";
+            let stale = b"nameserver 192.0.2.1\n";
+            fs::write(&active, newer).unwrap();
+            let witness = super::witness_path_for(&active);
+            fs::write(&witness, stale).unwrap();
+            super::reconcile_witness_at(&active, &witness).unwrap();
+            assert_eq!(fs::read(&active).unwrap(), newer);
+            assert!(!witness.exists());
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A corrupt versioned sidecar is structurally unusable everywhere:
+        /// it must not become the restore baseline, and a residue active
+        /// file falls back to the public recovery payload instead.
+        #[test]
+        fn corrupt_sidecar_never_becomes_the_restore_baseline() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("corrupt-sidecar");
+            let mut corrupt = meow_common::encode_system_dns_backup_journal(
+                meow_common::SystemDnsJournalState::Guarded,
+                b"nameserver 192.0.2.1\n",
+            );
+            let last = corrupt.len() - 1;
+            corrupt[last] = corrupt[last].wrapping_add(1);
+            fs::write(&sidecar, corrupt).unwrap();
+            fs::write(&active, &MARKER.as_bytes()[..24]).unwrap();
+
+            let control = LinuxGuardInstallControl::new();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, registration, generation) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup, generation).unwrap();
+            let restored = fs::read(&active).unwrap();
+            assert_ne!(
+                restored, b"nameserver 192.0.2.1\n",
+                "a corrupt journal payload must never be restored as the baseline"
+            );
+            assert!(
+                restored.windows(b"1.1.1.1".len()).any(|w| w == b"1.1.1.1"),
+                "the public recovery payload is the loud fallback"
+            );
+            drop(registration);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
@@ -3153,7 +3268,7 @@ mod linux {
             reset_generations();
             let (root, active, sidecar) = fixture("torn-fragment");
             let user = b"nameserver 192.0.2.1\n";
-            write_backup_journal(&sidecar, super::JournalState::Guarded, user).unwrap();
+            write_backup_journal(&sidecar, user).unwrap();
             fs::write(&active, &MARKER.as_bytes()[..24]).unwrap();
             let control = LinuxGuardInstallControl::new();
             let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
