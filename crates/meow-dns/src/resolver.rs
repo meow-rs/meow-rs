@@ -443,9 +443,8 @@ fn clamp_ttl(raw: Duration) -> Duration {
 /// Unix: parse `/etc/resolv.conf` `nameserver` lines (port 53, UDP). Other
 /// platforms — or a missing / unreadable resolv.conf yielding no addresses —
 /// fall back to well-known public resolvers so bootstrap still succeeds in an
-/// unconfigured environment. This mirrors mihomo's behaviour and the helper of
-/// the same name in `meow-config::ech_dns`; the logic is duplicated rather than
-/// shared because `meow-config` depends on `meow-dns`, not the reverse.
+/// unconfigured environment. This mirrors mihomo's behaviour; resolv.conf
+/// token parsing is shared with `system` upstream discovery.
 async fn system_nameservers() -> Vec<SocketAddr> {
     let mut out = Vec::new();
     #[cfg(unix)]
@@ -460,11 +459,8 @@ async fn system_nameservers() -> Vec<SocketAddr> {
                     continue;
                 };
                 let token = rest.split_whitespace().next().unwrap_or("");
-                // Strip an optional IPv6 zone identifier (`fe80::1%en0`):
-                // `IpAddr::from_str` rejects the `%zone` suffix.
-                let addr_str = token.split('%').next().unwrap_or(token);
-                if let Ok(ip) = addr_str.parse::<IpAddr>() {
-                    out.push(SocketAddr::new(ip, 53));
+                if let Some(addr) = crate::system::parse_nameserver_token(token) {
+                    out.push(addr);
                 }
             }
         }
@@ -1375,7 +1371,17 @@ impl Resolver {
                 };
                 (SocketAddr::new(ip, *port), proxy_target)
             }
-            NameServerUrl::System => return DnsClient::system(),
+            NameServerUrl::System => {
+                let client = DnsClient::system();
+                // The structured parser rejects this combination. Keep a
+                // programmatically supplied adapter attached so the exchange
+                // fails explicitly instead of silently falling back to a
+                // direct system-network query.
+                return match proxy {
+                    Some(p) => client.with_proxy(p),
+                    None => client,
+                };
+            }
             NameServerUrl::RCode { code, .. } => {
                 let client = DnsClient::rcode(*code);
                 let client = match proxy {

@@ -2201,6 +2201,11 @@ impl DnsClient {
         expected: &ExpectedResponse,
     ) -> Result<Message, ClientError> {
         if matches!(self.transport, Transport::System) {
+            if self.proxy.is_some() {
+                return Err(ClientError::Protocol(
+                    "system nameservers use the system network and cannot be proxied",
+                ));
+            }
             let servers = crate::system::nameservers().await;
             return exchange_system(&servers, wire, expected).await;
         }
@@ -2808,6 +2813,13 @@ async fn udp_exchange(
     }
 }
 
+fn no_system_dns_servers() -> ClientError {
+    ClientError::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no system DNS servers available",
+    ))
+}
+
 async fn exchange_system(
     servers: &[SocketAddr],
     wire: &[u8],
@@ -2815,14 +2827,18 @@ async fn exchange_system(
 ) -> Result<Message, ClientError> {
     use futures::stream::{FuturesUnordered, StreamExt};
 
+    match servers {
+        [] => return Err(no_system_dns_servers()),
+        [addr] => return udp_exchange(*addr, wire, expected).await,
+        _ => {}
+    }
+
     let mut pending: FuturesUnordered<_> = servers
         .iter()
         .map(|&addr| udp_exchange(addr, wire, expected))
         .collect();
-    let mut last_error = ClientError::Io(io::Error::new(
-        io::ErrorKind::NotFound,
-        "no system DNS servers available",
-    ));
+    let mut last_error = None;
+    let mut error_reply = None;
     while let Some(result) = pending.next().await {
         match result {
             Ok(reply)
@@ -2831,14 +2847,23 @@ async fn exchange_system(
                     ResponseCode::ServFail | ResponseCode::Refused
                 ) =>
             {
-                last_error =
-                    ClientError::Protocol("system DNS upstream returned SERVFAIL or REFUSED");
+                // A validated error reply is still a DNS answer. Keep the
+                // first one while the other servers race; a successful or
+                // name-authoritative reply still wins immediately, but if
+                // none arrives the listener must relay this reply's rcode
+                // and sections rather than synthesize a local failure.
+                if error_reply.is_none() {
+                    error_reply = Some(reply);
+                }
             }
             Ok(reply) => return Ok(reply),
-            Err(error) => last_error = error,
+            Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error)
+    if let Some(reply) = error_reply {
+        return Ok(reply);
+    }
+    Err(last_error.unwrap_or_else(no_system_dns_servers))
 }
 
 async fn write_lp<W: AsyncWriteExt + Unpin>(w: &mut W, payload: &[u8]) -> io::Result<()> {

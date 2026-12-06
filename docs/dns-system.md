@@ -15,15 +15,21 @@ dns:
 
 System servers receive the same DNS query types as other plain upstreams.
 The client races the servers over UDP and retries a truncated reply over
-TCP under the same query deadline. DNS lookup policy, FakeIP behavior and
-caches still belong to the resolver that contains the upstream.
+TCP under the same query deadline. A SERVFAIL or REFUSED reply is held as a
+fallback while the race continues and is relayed with its upstream sections
+when no better reply arrives. DNS lookup policy, FakeIP behavior and caches
+still belong to the resolver that contains the upstream.
 
 On Linux, macOS, and BSD targets, discovery reads `/etc/resolv.conf` and
 keeps the resulting address list for five minutes. Link-local IPv6 servers
-keep their zone, given as an interface name or index. On other targets the host
-supplies the list. Use an explicit server list when the OS resolver points
-at the tunnel's own DNS address. An unavailable list
-produces an upstream error and does not select a public resolver.
+keep their zone, given as an interface name or index; a zone that does not
+resolve is dropped rather than silently widened to an unscoped address. While
+meow's Linux TUN `dns-hijack` guard owns that file, discovery reads the
+guard's pre-hijack backup instead; if that backup is unavailable, system DNS
+fails rather than looping back into meow. On other targets the host supplies
+the list. Use an explicit server list when the OS resolver points at the
+tunnel's own DNS address. An unavailable list produces an upstream error and
+does not select a public resolver.
 
 A configured `system` upstream can answer in an eligible unproxied tier
 during proxy hostname bootstrap. If the bootstrap tiers yield no usable
