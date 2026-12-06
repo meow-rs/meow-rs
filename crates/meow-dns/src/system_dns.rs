@@ -344,6 +344,12 @@ const SYSTEM_UDP_SENDER_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// have their own bound; the stricter socket bound only controls FD pressure.
 const MAX_DEFERRED_SYSTEM_UDP_SENDERS: usize = 1024;
 const MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS: usize = 64;
+/// Ordinary destinations are conservative drain tombstones too, but they do
+/// not get the whole budget: the remainder is reserved for destinations that
+/// currently conflict with a live meow listener and can therefore represent
+/// a packet already queued inside that listener.
+const MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDERS: usize = 768;
+const MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS: usize = 48;
 
 static SYSTEM_UDP_SENDERS: OnceLock<
     dashmap::DashMap<SystemUdpSenderKey, Vec<SystemUdpSenderEntry>>,
@@ -358,6 +364,10 @@ static SYSTEM_UDP_SENDER_COUNT: std::sync::atomic::AtomicUsize =
 static DEFERRED_SYSTEM_UDP_SENDER_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 fn system_udp_senders() -> &'static dashmap::DashMap<SystemUdpSenderKey, Vec<SystemUdpSenderEntry>>
@@ -391,6 +401,10 @@ struct DeferredSystemUdpSender {
     id: u64,
     release_at: Instant,
     socket: Option<Arc<tokio::net::UdpSocket>>,
+    /// True when the destination currently conflicts with a live meow DNS
+    /// listener. Only those tombstones may spend the reserved portion of the
+    /// identity/FD budget; ordinary remote losers are capped below it.
+    listener_protected: bool,
 }
 
 struct DeferredSystemUdpSenderSink {
@@ -416,6 +430,14 @@ fn release_expired_system_udp_senders(pending: &mut Vec<DeferredSystemUdpSender>
             if expired.socket.is_some() {
                 drop(expired.socket);
                 DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                if !expired.listener_protected {
+                    ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if !expired.listener_protected {
+                ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_COUNT
                     .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             }
             DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -501,18 +523,43 @@ fn reset_deferred_system_udp_sender_sink(generation: u64) {
 fn try_defer_system_udp_sender(
     mut deferred: DeferredSystemUdpSender,
 ) -> Result<(), DeferredSystemUdpSender> {
+    let protected = deferred.listener_protected;
     let prior = DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDERS {
         DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         return Err(deferred);
     }
+    let mut ordinary_identity_reserved = false;
+    if !protected {
+        let prior = ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_COUNT
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if prior >= MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDERS {
+            ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_COUNT
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(deferred);
+        }
+        ordinary_identity_reserved = true;
+    }
 
     let socket_reserved = if deferred.socket.is_some() {
         let prior = DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS {
+        let ordinary_prior = if protected {
+            0
+        } else {
+            ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
+        if prior >= MAX_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS
+            || (!protected && ordinary_prior >= MAX_ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKETS)
+        {
             DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            if !protected {
+                ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // File descriptors are the scarce resource. Strip only the FD;
             // the cheap identity tombstone still protects the already-sent
             // packet for the remainder of its bounded drain grace.
@@ -525,20 +572,28 @@ fn try_defer_system_udp_sender(
         false
     };
 
-    let Some((generation, sink)) = deferred_system_udp_sender_sink() else {
+    let release_counts = |socket_reserved: bool, ordinary_identity_reserved: bool| {
         DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if ordinary_identity_reserved {
+            ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_COUNT
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if socket_reserved {
             DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            if ordinary_identity_reserved {
+                ORDINARY_DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
+    };
+
+    let Some((generation, sink)) = deferred_system_udp_sender_sink() else {
+        release_counts(socket_reserved, ordinary_identity_reserved);
         return Err(deferred);
     };
     if let Err(error) = sink.try_send(deferred) {
-        DEFERRED_SYSTEM_UDP_SENDER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        if socket_reserved {
-            DEFERRED_SYSTEM_UDP_SENDER_SOCKET_COUNT
-                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        release_counts(socket_reserved, ordinary_identity_reserved);
         let disconnected = matches!(error, std::sync::mpsc::TrySendError::Disconnected(_));
         let deferred = match error {
             std::sync::mpsc::TrySendError::Full(deferred)
@@ -562,6 +617,7 @@ fn try_defer_system_udp_sender(
 pub(crate) struct SystemUdpSenderRegistration {
     key: SystemUdpSenderKey,
     id: u64,
+    destination: SocketAddr,
     socket: Option<Arc<tokio::net::UdpSocket>>,
     defer_on_drop: bool,
 }
@@ -598,6 +654,7 @@ impl Drop for SystemUdpSenderRegistration {
                 id: self.id,
                 release_at: Instant::now() + SYSTEM_UDP_SENDER_DRAIN_GRACE,
                 socket: self.socket.take(),
+                listener_protected: destination_conflicts_with_live_listener(self.destination),
             };
             match try_defer_system_udp_sender(deferred) {
                 Ok(()) => return,
@@ -612,24 +669,37 @@ impl Drop for SystemUdpSenderRegistration {
     }
 }
 
+fn destination_conflicts_with_live_listener(destination: SocketAddr) -> bool {
+    let snapshot = system_dns_state_snapshot();
+    // Interface enumeration is deliberately not repeated on this drop path.
+    // Exact listener addresses are always decisive; loopback is covered by
+    // `listener_conflicts` even with an empty interface set. Non-loopback
+    // wildcard coverage that requires interface enumeration remains part of
+    // the ordinary conservative budget rather than blocking drop on
+    // getifaddrs.
+    snapshot
+        .listeners
+        .iter()
+        .any(|listener| listener_conflicts(destination, *listener, &BTreeSet::new()))
+}
+
 pub(crate) fn register_system_udp_sender(
     local_addr: SocketAddr,
     destination: SocketAddr,
     query_id: u16,
 ) -> SystemUdpSenderRegistration {
     let key = (meow_common::canonical_socket_addr(local_addr), query_id);
+    let destination = meow_common::canonical_socket_addr(destination);
     let id = SYSTEM_UDP_SENDER_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     system_udp_senders()
         .entry(key)
         .or_default()
-        .push(SystemUdpSenderEntry {
-            id,
-            destination: meow_common::canonical_socket_addr(destination),
-        });
+        .push(SystemUdpSenderEntry { id, destination });
     SYSTEM_UDP_SENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     SystemUdpSenderRegistration {
         key,
         id,
+        destination,
         socket: None,
         defer_on_drop: false,
     }
@@ -1804,6 +1874,60 @@ stderr:
         drop(registration);
         DEFERRED_SYSTEM_UDP_SENDER_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(!is_system_udp_sender(local, destination, 0x73ff));
+    }
+
+    /// Remote losers share a bounded ordinary budget instead of consuming
+    /// the identities reserved for datagrams that can really be queued in a
+    /// live meow listener. Filling every total slot with remote losers must
+    /// still leave room for the loopback listener's already-sent exchange.
+    #[test]
+    fn remote_loser_flood_cannot_consume_listener_identity_reserve() {
+        if std::env::var_os("MEOW_DNS_SENDER_RESERVE_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("system_dns::tests::remote_loser_flood_cannot_consume_listener_identity_reserve")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("MEOW_DNS_SENDER_RESERVE_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated sender-reserve regression failed with {:?}
+stdout:
+{}
+stderr:
+{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let listener_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listener_addr = listener_socket.local_addr().unwrap();
+        let _listener_owner = meow_common::register_system_dns_exclusions(
+            Vec::new(),
+            Default::default(),
+            vec![meow_common::SystemDnsListener::new(listener_addr, false)],
+        );
+        let remote_local: SocketAddr = "127.0.0.1:24001".parse().unwrap();
+        let remote_destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        for index in 0..MAX_DEFERRED_SYSTEM_UDP_SENDERS {
+            let mut registration =
+                register_system_udp_sender(remote_local, remote_destination, index as u16);
+            registration.note_first_datagram_sent();
+            drop(registration);
+        }
+
+        let local: SocketAddr = "127.0.0.1:24002".parse().unwrap();
+        let mut registration = register_system_udp_sender(local, listener_addr, 0x7311);
+        registration.note_first_datagram_sent();
+        drop(registration);
+        assert!(
+            is_system_udp_sender(local, listener_addr, 0x7311),
+            "ordinary remote losers must not consume the listener-protected identity reserve"
+        );
     }
 
     /// Interface ownership can change after the discovery snapshot was
