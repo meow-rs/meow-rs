@@ -601,6 +601,36 @@ fn bootstrap_tier_budget() -> Duration {
     }
 }
 
+/// Equal per-tier shares keep every applicable bootstrap tier reachable inside
+/// the aggregate cap: a silent earlier tier may spend only its own share
+/// before the pipeline advances.
+fn bootstrap_per_tier_budget(budget: Duration, tiers: u32) -> Duration {
+    budget / tiers.max(1)
+}
+
+/// Exact node `ip-version` modes make a wrong-family-only bootstrap answer a
+/// miss. Prefer modes intentionally admit either family because the fallback
+/// family remains a valid dial candidate.
+fn filter_bootstrap_ip_version(
+    ips: Vec<IpAddr>,
+    ip_version: meow_common::IpVersion,
+) -> Option<Vec<IpAddr>> {
+    let filtered = match ip_version {
+        meow_common::IpVersion::Ipv4 => ips
+            .into_iter()
+            .filter(|ip| ip.to_canonical().is_ipv4())
+            .collect(),
+        meow_common::IpVersion::Ipv6 => ips
+            .into_iter()
+            .filter(|ip| ip.to_canonical().is_ipv6())
+            .collect(),
+        meow_common::IpVersion::Dual
+        | meow_common::IpVersion::Ipv4Prefer
+        | meow_common::IpVersion::Ipv6Prefer => ips,
+    };
+    (!filtered.is_empty()).then_some(filtered)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpstreamRouting {
     All,
@@ -724,6 +754,27 @@ async fn query_pool_set(
         }
     }
     (negative, upstream_err)
+}
+
+/// [`query_pool_set`] with an optional tier share. A timeout is just another
+/// upstream failure for tier traversal: bootstrap must advance to the next
+/// unproxied tier instead of letting a silent tier consume the aggregate cap.
+async fn query_pool_maybe_bounded(
+    clients: &[Arc<DnsClient>],
+    host: &str,
+    want: QueryFamilies,
+    ipv6_enabled: bool,
+    routing: UpstreamRouting,
+    tier_budget: Option<Duration>,
+) -> (Option<FamilySet>, Option<ClientError>) {
+    let query = query_pool_set(clients, host, want, ipv6_enabled, routing);
+    match tier_budget {
+        Some(budget) => match tokio::time::timeout(budget, query).await {
+            Ok(outcome) => outcome,
+            Err(_) => (None, Some(ClientError::Timeout(budget))),
+        },
+        None => query.await,
+    }
 }
 
 /// At most four addresses, then a count of the rest, for connection notes.
@@ -1399,9 +1450,13 @@ impl Resolver {
     /// plumbing, not the dialing node's egress. `None` means the bootstrap
     /// sources produced no usable positive answer; whether to try the system
     /// resolver is the caller's decision.
-    pub(crate) async fn resolve_ips_bootstrap_only(&self, host: &str) -> Option<Vec<IpAddr>> {
+    pub(crate) async fn resolve_ips_bootstrap_only(
+        &self,
+        host: &str,
+        ip_version: meow_common::IpVersion,
+    ) -> Option<Vec<IpAddr>> {
         if let Some(ips) = self.resolve_ips_local(host) {
-            return Some(ips);
+            return filter_bootstrap_ip_version(ips, ip_version);
         }
         let lookup_host = match self
             .use_hosts
@@ -1411,10 +1466,16 @@ impl Resolver {
             Some(HostsLookup::Alias(alias)) => alias,
             _ => host,
         };
-        let want = if self.ipv6 {
-            QueryFamilies::BOTH
-        } else {
-            QueryFamilies::IPV4
+        let want = match ip_version {
+            meow_common::IpVersion::Ipv6 => QueryFamilies::IPV6,
+            meow_common::IpVersion::Dual
+            | meow_common::IpVersion::Ipv4Prefer
+            | meow_common::IpVersion::Ipv6Prefer
+                if self.ipv6 =>
+            {
+                QueryFamilies::BOTH
+            }
+            _ => QueryFamilies::IPV4,
         };
         let budget = bootstrap_tier_budget();
         if budget.is_zero() {
@@ -1427,13 +1488,22 @@ impl Resolver {
             meow_common::DialerOpts::global_only(),
             meow_common::brutal_carrier_scope(
                 None,
-                self.pipeline_inner(lookup_host, want, UpstreamRouting::UnproxiedOnly),
+                self.pipeline_inner_tier_bounded(
+                    lookup_host,
+                    want,
+                    UpstreamRouting::UnproxiedOnly,
+                    Some(bootstrap_per_tier_budget(
+                        budget,
+                        self.bootstrap_tier_count(lookup_host),
+                    )),
+                ),
             ),
         );
         let Ok((set, _)) = tokio::time::timeout(budget, bootstrap).await else {
             return None;
         };
         set.and_then(|set| self.filter_enabled_ips(&set.positive_ips()))
+            .and_then(|ips| filter_bootstrap_ip_version(ips, ip_version))
     }
 
     /// Resolve `host` to every enabled address.
@@ -1448,7 +1518,10 @@ impl Resolver {
     /// "host unresolvable" member-health failure (#682).
     pub async fn resolve_ips(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         if meow_common::socket_protect::in_dns_via_proxy_dial() {
-            if let Some(ips) = self.resolve_ips_bootstrap_only(host).await {
+            if let Some(ips) = self
+                .resolve_ips_bootstrap_only(host, meow_common::dialer_opts().ip_version)
+                .await
+            {
                 return Ok(Some(ips));
             }
             let mut ips: Vec<IpAddr> = tokio::net::lookup_host((host, 0u16))
@@ -2045,6 +2118,22 @@ impl Resolver {
             .and_then(|p| p.lookup(host).map(|entry| (entry, p.exclusive)))
     }
 
+    /// Number of serial bootstrap tiers that may run for `host`. The count is
+    /// structural rather than traffic-dependent, so a silent tier cannot make
+    /// a later configured tier unreachable inside the aggregate cap.
+    fn bootstrap_tier_count(&self, host: &str) -> u32 {
+        let matched = self.policy_match(host);
+        if matches!(matched, Some((_, true)))
+            || self
+                .fallback_filter
+                .as_ref()
+                .is_some_and(|ff| ff.domain_gated(host))
+        {
+            return 1;
+        }
+        1 + u32::from(matched.is_some()) + u32::from(self.fallback.is_some())
+    }
+
     /// A `debug!`/`conn_note!` pair for an exclusive match on a pool-less
     /// entry: `query_pool_*` on an empty slice returns no answer and no
     /// error, so without this line the query vanishes silently. Only
@@ -2075,6 +2164,17 @@ impl Resolver {
         want: QueryFamilies,
         routing: UpstreamRouting,
     ) -> (Option<FamilySet>, Option<ClientError>) {
+        self.pipeline_inner_tier_bounded(host, want, routing, None)
+            .await
+    }
+
+    async fn pipeline_inner_tier_bounded(
+        &self,
+        host: &str,
+        want: QueryFamilies,
+        routing: UpstreamRouting,
+        tier_budget: Option<Duration>,
+    ) -> (Option<FamilySet>, Option<ClientError>) {
         debug!(host, ?want, "DNS lookup");
 
         // An exclusive policy match owns the query end-to-end (mihomo
@@ -2086,14 +2186,24 @@ impl Resolver {
             if entry.nameservers.is_empty() {
                 Self::note_empty_exclusive_pool(host);
             }
-            return query_pool_set(&entry.nameservers, host, want, self.ipv6, routing).await;
+            return query_pool_maybe_bounded(
+                &entry.nameservers,
+                host,
+                want,
+                self.ipv6,
+                routing,
+                tier_budget,
+            )
+            .await;
         }
 
         // Domain-gate: skip primary entirely, go straight to fallback.
         if let Some(ff) = &self.fallback_filter {
             if ff.domain_gated(host) {
                 conn_note!(Dns, "fallback-filter sends {host} to the fallback servers");
-                return self.query_fallback_set(host, want, routing).await;
+                return self
+                    .query_fallback_set(host, want, routing, tier_budget)
+                    .await;
             }
         }
 
@@ -2107,8 +2217,15 @@ impl Resolver {
         // Nameserver-policy lookup.
         if let Some((entry, _)) = matched {
             conn_note!(Dns, "nameserver-policy matched {host}");
-            let (set, err) =
-                query_pool_set(&entry.nameservers, host, want, self.ipv6, routing).await;
+            let (set, err) = query_pool_maybe_bounded(
+                &entry.nameservers,
+                host,
+                want,
+                self.ipv6,
+                routing,
+                tier_budget,
+            )
+            .await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2122,7 +2239,9 @@ impl Resolver {
                             "fallback-filter rejects {}; asking the fallback servers",
                             IpList(&set.positive_ips())
                         );
-                        let (set, err) = self.query_fallback_set(host, want, routing).await;
+                        let (set, err) = self
+                            .query_fallback_set(host, want, routing, tier_budget)
+                            .await;
                         return (set, prefer_errno(err, upstream_err));
                     }
                     return (Some(set), upstream_err);
@@ -2136,7 +2255,9 @@ impl Resolver {
 
         // Global nameservers (parallel, first-positive / first-definitive-negative).
         {
-            let (set, err) = query_pool_set(&self.main, host, want, self.ipv6, routing).await;
+            let (set, err) =
+                query_pool_maybe_bounded(&self.main, host, want, self.ipv6, routing, tier_budget)
+                    .await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2150,7 +2271,9 @@ impl Resolver {
                             "fallback-filter rejects {}; asking the fallback servers",
                             IpList(&set.positive_ips())
                         );
-                        let (set, err) = self.query_fallback_set(host, want, routing).await;
+                        let (set, err) = self
+                            .query_fallback_set(host, want, routing, tier_budget)
+                            .await;
                         return (set, prefer_errno(err, upstream_err));
                     }
                     return (Some(set), upstream_err);
@@ -2162,7 +2285,9 @@ impl Resolver {
         }
 
         {
-            let (set, err) = self.query_fallback_set(host, want, routing).await;
+            let (set, err) = self
+                .query_fallback_set(host, want, routing, tier_budget)
+                .await;
             upstream_err = prefer_errno(upstream_err, err);
             if let Some(set) = set {
                 if set.has_positive() {
@@ -2181,9 +2306,12 @@ impl Resolver {
         host: &str,
         want: QueryFamilies,
         routing: UpstreamRouting,
+        tier_budget: Option<Duration>,
     ) -> (Option<FamilySet>, Option<ClientError>) {
         match self.fallback.as_deref() {
-            Some(clients) => query_pool_set(clients, host, want, self.ipv6, routing).await,
+            Some(clients) => {
+                query_pool_maybe_bounded(clients, host, want, self.ipv6, routing, tier_budget).await
+            }
             None => (None, None),
         }
     }
@@ -5549,6 +5677,11 @@ mod tests {
 #[cfg(all(test, feature = "encrypted"))]
 mod bootstrap_transport_tests {
     use super::*;
+    use hickory_proto::op::{MessageType, OpCode};
+    use hickory_proto::rr::rdata::{A, AAAA};
+    use hickory_proto::rr::{RData, Record};
+    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+    use std::net::Ipv6Addr;
     use tokio::io::AsyncReadExt;
 
     async fn assert_tls_bootstrap(scheme: &str, suffix: &str) {
@@ -5593,5 +5726,100 @@ mod bootstrap_transport_tests {
     #[tokio::test]
     async fn doh_bootstrap_preserves_transport_and_port() {
         assert_tls_bootstrap("https", "/dns-query#bootstrap.test").await;
+    }
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_exact_ipv4_treats_an_aaaa_only_answer_as_a_miss() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                let query = request.queries[0].clone();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_query(query.clone());
+                if query.query_type == RecordType::AAAA {
+                    response.add_answer(Record::from_rdata(
+                        query.name,
+                        60,
+                        RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+                    ));
+                }
+                socket
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let resolver = Resolver::new(
+            vec![addr],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            true,
+        );
+
+        assert_eq!(
+            resolver
+                .resolve_ips_bootstrap_only("v6only.test", meow_common::IpVersion::Ipv4)
+                .await,
+            None,
+            "a wrong-family-only positive must be a bootstrap miss for a hard ipv4 node"
+        );
+        assert_eq!(
+            resolver
+                .resolve_ips_bootstrap_only("v6only.test", meow_common::IpVersion::Dual)
+                .await,
+            Some(vec![IpAddr::V6(Ipv6Addr::LOCALHOST)])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_silent_main_tier_still_reaches_the_fallback_tier() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let fallback = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, peer) = fallback.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                let query = request.queries[0].clone();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_query(query.clone());
+                if query.query_type == RecordType::A {
+                    response.add_answer(Record::from_rdata(
+                        query.name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(192, 0, 2, 9))),
+                    ));
+                }
+                fallback
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        let resolver = Resolver::new(
+            vec![silent_addr],
+            vec![fallback_addr],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            true,
+        );
+
+        let answer = crate::client::query_deadline_scope(Duration::from_millis(900), async {
+            resolver
+                .resolve_ips_bootstrap_only("fallback.test", meow_common::IpVersion::Dual)
+                .await
+        })
+        .await;
+        assert_eq!(answer, Some(vec![IpAddr::from([192, 0, 2, 9])]));
+        drop(silent);
     }
 }

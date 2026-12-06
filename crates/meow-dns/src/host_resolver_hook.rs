@@ -121,7 +121,19 @@ impl HostResolver for ResolverHostHook {
     }
 
     async fn resolve_all_bootstrap(&self, host: &str) -> Option<Vec<IpAddr>> {
-        self.active().resolve_ips_bootstrap_only(host).await
+        self.active()
+            .resolve_ips_bootstrap_only(host, meow_common::IpVersion::Dual)
+            .await
+    }
+
+    async fn resolve_all_bootstrap_for(
+        &self,
+        host: &str,
+        ip_version: meow_common::IpVersion,
+    ) -> Option<Vec<IpAddr>> {
+        self.active()
+            .resolve_ips_bootstrap_only(host, ip_version)
+            .await
     }
 
     fn resolve_all_local(&self, host: &str) -> Option<Vec<IpAddr>> {

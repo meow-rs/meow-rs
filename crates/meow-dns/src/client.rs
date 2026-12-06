@@ -1347,13 +1347,9 @@ impl DnsClient {
     ) -> Result<IpLookupResult, ClientError> {
         query_deadline_scope(
             self.timeout,
-            tokio::time::timeout(
-                self.timeout,
-                self.lookup_ip_with_ipv6_inner(name, ipv6_enabled),
-            ),
+            self.lookup_ip_with_ipv6_inner(name, ipv6_enabled, self.timeout),
         )
         .await
-        .map_err(|_| ClientError::Timeout(self.timeout))?
     }
 
     pub(crate) async fn lookup_family(
@@ -1457,6 +1453,7 @@ impl DnsClient {
         &self,
         name: &str,
         ipv6_enabled: bool,
+        timeout: Duration,
     ) -> Result<IpLookupResult, ClientError> {
         // Query A and AAAA in parallel when IPv6 is enabled so callers
         // (notably `resolve_ips` → `DirectAdapter::dial_tcp`) receive *both*
@@ -1470,10 +1467,12 @@ impl DnsClient {
         // written to the shared cache.
         if !ipv6_enabled {
             // IPv4-only path: a single A query, no AAAA.
-            let answer = match self.query_inner(name, RecordType::A).await {
-                Ok(message) => classify_family_message(&message),
-                Err(error) => return Err(error),
-            };
+            let answer =
+                match tokio::time::timeout(timeout, self.query_inner(name, RecordType::A)).await {
+                    Ok(Ok(message)) => classify_family_message(&message),
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => return Err(ClientError::Timeout(timeout)),
+                };
             let (ips, ttl) = match &answer {
                 FamilyAnswer::Answer { ips, ttl } => (ips.clone(), *ttl),
                 FamilyAnswer::NoData(ttl) | FamilyAnswer::NxDomain(ttl) => (Vec::new(), *ttl),
@@ -1489,11 +1488,30 @@ impl DnsClient {
             });
         }
 
-        // Dual-stack path: race A and AAAA concurrently.
-        let (v4_result, v6_result) = tokio::join!(
-            self.query_inner(name, RecordType::A),
-            self.query_inner(name, RecordType::AAAA)
-        );
+        // Dual-stack path: race A and AAAA concurrently. Keep any positive
+        // family answer that arrived before the shared deadline even when the
+        // other family never answers; cancelling the whole joined future
+        // would discard that usable partial answer.
+        let v4_query = self.query_inner(name, RecordType::A);
+        let v6_query = self.query_inner(name, RecordType::AAAA);
+        tokio::pin!(v4_query);
+        tokio::pin!(v6_query);
+        let timer = tokio::time::timeout(timeout, std::future::pending::<()>());
+        tokio::pin!(timer);
+        let mut v4_result = None;
+        let mut v6_result = None;
+        loop {
+            if v4_result.is_some() && v6_result.is_some() {
+                break;
+            }
+            tokio::select! {
+                result = &mut v4_query, if v4_result.is_none() => v4_result = Some(result),
+                result = &mut v6_query, if v6_result.is_none() => v6_result = Some(result),
+                _ = &mut timer => break,
+            }
+        }
+        let v4_result = v4_result.unwrap_or(Err(ClientError::Timeout(timeout)));
+        let v6_result = v6_result.unwrap_or(Err(ClientError::Timeout(timeout)));
         merge_family_results(v4_result, v6_result)
     }
 
@@ -2235,7 +2253,8 @@ impl DnsClient {
             // fallback enough time to answer, or `prefer-h3` would turn a
             // dead UDP path into a dead resolver.
             let budget = self.timeout / 2;
-            let failure = match tokio::time::timeout(budget, upstream.exchange(wire)).await {
+            let exchange = query_deadline_scope(budget, upstream.exchange(wire));
+            let failure = match tokio::time::timeout(budget, exchange).await {
                 Ok(Ok(response)) => {
                     upstream.park_h3(false);
                     return decode_validated_response(&response, expected);
@@ -5250,6 +5269,35 @@ mod tests {
         )
         .unwrap();
         assert!(r.ips.is_empty());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn dual_lookup_keeps_a_positive_family_when_the_other_times_out() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                if request.queries[0].query_type != RecordType::A {
+                    continue; // AAAA stays silent.
+                }
+                let mut response = response_for(&request, request.metadata.id);
+                response.add_answer(a_record("example.test", 60, [192, 0, 2, 7]));
+                server
+                    .send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let result = DnsClient::udp(addr)
+            .with_timeout(Duration::from_millis(500))
+            .lookup_ip_with_ipv6("example.test", true)
+            .await
+            .expect("the completed A answer must survive the silent AAAA leg");
+        assert_eq!(result.ips, vec![IpAddr::from([192, 0, 2, 7])]);
+        assert!(result.v6.is_none(), "the timed-out family stays unknown");
     }
 }
 

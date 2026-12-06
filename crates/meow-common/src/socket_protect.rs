@@ -100,6 +100,26 @@ pub trait HostResolver: Send + Sync {
     async fn resolve_all_bootstrap(&self, host: &str) -> Option<Vec<IpAddr>> {
         self.resolve_all_local(host)
     }
+
+    /// [`Self::resolve_all_bootstrap`] constrained by the dialing node's
+    /// `ip-version`. Exact-family modes make a wrong-family-only upstream
+    /// answer a bootstrap miss, so the caller still falls through to the
+    /// system resolver; prefer modes admit both families by design.
+    async fn resolve_all_bootstrap_for(
+        &self,
+        host: &str,
+        ip_version: IpVersion,
+    ) -> Option<Vec<IpAddr>> {
+        self.resolve_all_bootstrap(host).await.map(|ips| {
+            ips.into_iter()
+                .filter(|ip| match ip_version {
+                    IpVersion::Ipv4 => ip.to_canonical().is_ipv4(),
+                    IpVersion::Ipv6 => ip.to_canonical().is_ipv6(),
+                    IpVersion::Dual | IpVersion::Ipv4Prefer | IpVersion::Ipv6Prefer => true,
+                })
+                .collect()
+        })
+    }
 }
 
 static RESOLVER: RwLock<Option<Arc<dyn HostResolver>>> = RwLock::new(None);
@@ -223,6 +243,54 @@ pub fn in_proxy_server_resolution() -> bool {
 /// fence-exempt proxy-server lookup is allowed to take.
 pub async fn proxy_server_resolution_scope<F: std::future::Future>(fut: F) -> F::Output {
     IN_PROXY_SERVER_RESOLUTION.scope((), fut).await
+}
+
+/// Snapshot of the resolver re-entry fences that a spawned driver task cannot
+/// inherit. The DNS-via-proxy marker is deliberately absent: the driver
+/// installs that itself around the adapter dial it performs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResolutionFence {
+    /// Already inside a host-resolver hook call.
+    pub in_host_resolver: bool,
+    /// The one proxy-server pipeline exemption has already been used.
+    pub in_proxy_server_resolution: bool,
+}
+
+impl ResolutionFence {
+    /// Conservative union across queries sharing one connection generation:
+    /// if any live query arrived under a fence, establishment must honor it.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            in_host_resolver: self.in_host_resolver || other.in_host_resolver,
+            in_proxy_server_resolution: self.in_proxy_server_resolution
+                || other.in_proxy_server_resolution,
+        }
+    }
+}
+
+/// Capture the current resolver re-entry fence state.
+pub fn resolution_fence() -> ResolutionFence {
+    ResolutionFence {
+        in_host_resolver: in_host_resolver(),
+        in_proxy_server_resolution: in_proxy_server_resolution(),
+    }
+}
+
+/// Run `fut` with a previously captured [`ResolutionFence`] restored.
+pub async fn resolution_fence_scope<F: std::future::Future>(
+    fence: ResolutionFence,
+    fut: F,
+) -> F::Output {
+    match (fence.in_host_resolver, fence.in_proxy_server_resolution) {
+        (true, true) => {
+            IN_HOST_RESOLVER
+                .scope((), IN_PROXY_SERVER_RESOLUTION.scope((), fut))
+                .await
+        }
+        (true, false) => IN_HOST_RESOLVER.scope((), fut).await,
+        (false, true) => IN_PROXY_SERVER_RESOLUTION.scope((), fut).await,
+        (false, false) => fut.await,
+    }
 }
 
 // ─── Per-node dialer options (issue #974) ──────────────────────────────────
@@ -1191,10 +1259,14 @@ fn apply_interface_binding(
 /// scope as [`resolve_via_hook`]. The caller is already inside
 /// [`IN_HOST_RESOLVER`]; repeating that scope is unnecessary, but upstream
 /// sockets still need the node's dialer options and carrier cell stripped.
-async fn resolve_bootstrap_via_hook(r: &dyn HostResolver, host: &str) -> Option<Vec<IpAddr>> {
+async fn resolve_bootstrap_via_hook(
+    r: &dyn HostResolver,
+    host: &str,
+    ip_version: IpVersion,
+) -> Option<Vec<IpAddr>> {
     dialer_opts_scope(
         DialerOpts::global_only(),
-        BRUTAL_CARRIER.scope(None, r.resolve_all_bootstrap(host)),
+        BRUTAL_CARRIER.scope(None, r.resolve_all_bootstrap_for(host, ip_version)),
     )
     .await
     .filter(|ips| !ips.is_empty())
@@ -1235,7 +1307,7 @@ async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
             // Re-entered: use only the hook's bootstrap-safe view, never the
             // unrestricted resolver pipeline that may already be waiting on
             // this dial. The system resolver remains the final fallback.
-            match resolve_bootstrap_via_hook(r.as_ref(), host).await {
+            match resolve_bootstrap_via_hook(r.as_ref(), host, dialer_opts().ip_version).await {
                 Some(ips) => ips
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, port))
@@ -1359,7 +1431,7 @@ pub async fn resolve_host_all_via(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let addrs = if in_host_resolver() {
-        match resolve_bootstrap_via_hook(r, host).await {
+        match resolve_bootstrap_via_hook(r, host, dialer_opts().ip_version).await {
             Some(ips) => ips
                 .into_iter()
                 .map(|ip| SocketAddr::new(ip, port))
