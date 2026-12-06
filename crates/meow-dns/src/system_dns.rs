@@ -401,9 +401,11 @@ struct DeferredSystemUdpSender {
     id: u64,
     release_at: Instant,
     socket: Option<Arc<tokio::net::UdpSocket>>,
-    /// True when the destination currently conflicts with a live meow DNS
-    /// listener. Only those tombstones may spend the reserved portion of the
-    /// identity/FD budget; ordinary remote losers are capped below it.
+    /// True when the destination conflicts with a live meow DNS listener or
+    /// is wildcard-covered non-loopback and therefore cannot be proven remote
+    /// for the whole drain window. Only those tombstones may spend the
+    /// reserved portion of the identity/FD budget; ordinary losers are capped
+    /// below it.
     listener_protected: bool,
 }
 
@@ -419,50 +421,6 @@ static DEFERRED_SYSTEM_UDP_SENDER_SINK: std::sync::Mutex<(
     u64,
     Option<DeferredSystemUdpSenderSink>,
 )> = std::sync::Mutex::new((0, None));
-
-// Test-only override for the interface address set, so wildcard-listener
-// coverage can be exercised deterministically without depending on the
-// host's actual NIC inventory.
-#[cfg(test)]
-thread_local! {
-    static TEST_INTERFACE_IPS: std::cell::RefCell<Option<BTreeSet<IpAddr>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn set_test_interface_ips(ips: BTreeSet<IpAddr>) {
-    TEST_INTERFACE_IPS.with(|overridden| *overridden.borrow_mut() = Some(ips));
-}
-
-/// The drop-path interface set. Interface enumeration is deliberately not
-/// repeated for every sender drop: exact listener addresses and loopback
-/// are decisive without it, and the non-loopback wildcard case it serves
-/// is rare — but when that case does occur, an empty set misclassifies a
-/// listener-bound packet as ordinary and lets the 768-deep ordinary budget
-/// evict its identity even while protected headroom sits idle. A
-/// one-second cache keeps the common path free of getifaddrs while the
-/// rare lookup stays correct; enumeration failure keeps the previous set
-/// and still refreshes the timestamp so a broken interface inventory is
-/// not re-queried on every drop.
-fn cached_local_interface_ips() -> BTreeSet<IpAddr> {
-    #[cfg(test)]
-    if let Some(overridden) = TEST_INTERFACE_IPS.with(|overridden| overridden.borrow().clone()) {
-        return overridden;
-    }
-    static CACHE: parking_lot::Mutex<(Option<Instant>, BTreeSet<IpAddr>)> =
-        parking_lot::Mutex::new((None, BTreeSet::new()));
-    let mut guard = CACHE.lock();
-    let fresh_enough = guard
-        .0
-        .is_some_and(|since| since.elapsed() < std::time::Duration::from_secs(1));
-    if !fresh_enough {
-        if let Ok(fresh) = local_interface_ips() {
-            guard.1 = fresh;
-        }
-        guard.0 = Some(Instant::now());
-    }
-    guard.1.clone()
-}
 
 fn release_expired_system_udp_senders(pending: &mut Vec<DeferredSystemUdpSender>) {
     let now = Instant::now();
@@ -724,24 +682,21 @@ fn destination_conflicts_with_live_listener(destination: SocketAddr) -> bool {
     {
         return true;
     }
-    // The interface set is decisive only for a non-loopback candidate a
-    // wildcard listener could cover; anything else is a definitive miss and
-    // never pays for enumeration. The cached set itself is nearly free —
-    // see `cached_local_interface_ips` — so the rarity gate exists mostly
-    // to keep the first-ever lookup off unrelated drop paths.
+    // A non-loopback address covered by a wildcard listener is never
+    // decisively remote on this drop path: interface ownership can change
+    // after any enumeration while the already-sent packet is still draining.
+    // Classify that whole shape as listener-protected instead of running
+    // blocking getifaddrs enumeration on a Tokio worker. This intentionally
+    // spends protected budget for packets that happen to stay remote; the
+    // reserve exists for exactly this otherwise unprovable ownership case.
     if destination.ip().is_loopback() {
         return false;
     }
-    if !snapshot.listeners.iter().any(|listener| {
-        listener.addr.ip().is_unspecified() && listener.addr.port() == destination.port()
-    }) {
-        return false;
-    }
-    let local_ips = cached_local_interface_ips();
-    snapshot
-        .listeners
-        .iter()
-        .any(|listener| listener_conflicts(destination, *listener, &local_ips))
+    snapshot.listeners.iter().any(|listener| {
+        listener.addr.ip().to_canonical().is_unspecified()
+            && listener.addr.port() == destination.port()
+            && wildcard_covers_candidate_family(*listener, destination.ip().to_canonical())
+    })
 }
 
 pub(crate) fn register_system_udp_sender(
@@ -1176,6 +1131,18 @@ fn ipnet_contains(net: IpNet, ip: IpAddr) -> bool {
     }
 }
 
+fn wildcard_covers_candidate_family(
+    listener: meow_common::SystemDnsListener,
+    candidate_ip: IpAddr,
+) -> bool {
+    match listener.addr.ip().to_canonical() {
+        IpAddr::V4(_) => candidate_ip.is_ipv4(),
+        IpAddr::V6(_) => {
+            candidate_ip.is_ipv6() || (listener.wildcard_dual_stack && candidate_ip.is_ipv4())
+        }
+    }
+}
+
 fn listener_conflicts(
     candidate: SocketAddr,
     listener: meow_common::SystemDnsListener,
@@ -1208,13 +1175,8 @@ fn listener_conflicts(
     // property of the bound socket (`IPV6_V6ONLY`), not of the address
     // family. Loopback is included explicitly because wildcard listeners
     // always cover it even when interface enumeration fails.
-    let covered_family = match listener_ip {
-        IpAddr::V4(_) => candidate_ip.is_ipv4(),
-        IpAddr::V6(_) => {
-            candidate_ip.is_ipv6() || (listener.wildcard_dual_stack && candidate_ip.is_ipv4())
-        }
-    };
-    covered_family && (candidate_ip.is_loopback() || local_ips.contains(&candidate_ip))
+    wildcard_covers_candidate_family(listener, candidate_ip)
+        && (candidate_ip.is_loopback() || local_ips.contains(&candidate_ip))
 }
 
 fn local_interface_ips() -> io::Result<BTreeSet<IpAddr>> {
@@ -1991,10 +1953,11 @@ stderr:
         );
     }
 
-    /// A packet queued to a pre-bound wildcard listener socket with an
-    /// actual destination on a local NIC address must classify as
-    /// listener-protected: otherwise the 768-deep ordinary budget can evict
-    /// its identity while the protected reserve sits idle.
+    /// A packet queued toward any non-loopback address a wildcard listener
+    /// could cover must classify as listener-protected. Interface ownership
+    /// can change after every enumeration, so even a currently remote address
+    /// is not decisively remote for the drain window; unmatched ports remain
+    /// ordinary.
     #[test]
     fn wildcard_listener_protects_non_loopback_local_destinations() {
         if std::env::var_os("MEOW_DNS_WILDCARD_CLASSIFY_CHILD").is_none() {
@@ -2023,15 +1986,18 @@ stderr:
             Default::default(),
             vec![listener],
         );
-        super::set_test_interface_ips(BTreeSet::from(["192.0.2.7".parse().unwrap()]));
         let local_destination: SocketAddr = "192.0.2.7:53".parse().unwrap();
         assert!(
             super::destination_conflicts_with_live_listener(local_destination),
             "a wildcard listener covers its local NIC addresses, not just loopback"
         );
         assert!(
-            !super::destination_conflicts_with_live_listener("192.0.2.8:53".parse().unwrap()),
-            "a remote address must never classify as listener-protected"
+            super::destination_conflicts_with_live_listener("192.0.2.8:53".parse().unwrap()),
+            "an address remote only in a stale snapshot can become local before drain"
+        );
+        assert!(
+            !super::destination_conflicts_with_live_listener("192.0.2.8:54".parse().unwrap()),
+            "a different port remains outside the wildcard listener conflict shape"
         );
     }
 
