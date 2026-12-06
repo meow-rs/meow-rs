@@ -2086,8 +2086,7 @@ mod linux {
 
     #[cfg(test)]
     fn fail_next_rename_with_ebusy_for_test(path: &Path) {
-        FAIL_RENAME_EBUSY_TARGET
-            .with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
+        FAIL_RENAME_EBUSY_TARGET.with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
     }
 
     #[cfg(test)]
@@ -2199,7 +2198,10 @@ mod linux {
         logical_path: &Path,
         bytes: &[u8],
     ) -> io::Result<FileIdentity> {
-        let mut file = fs::OpenOptions::new().write(true).truncate(true).open(target)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(target)?;
         write_logical(&mut file, bytes, logical_path)?;
         file.sync_all()?;
         let metadata = file.metadata()?;
@@ -2484,8 +2486,8 @@ mod linux {
         use super::{
             backup_and_set_at, cancel_next_write_and_fail_rollback_for_test,
             cancel_next_write_to_for_test, fail_next_rename_with_ebusy_for_test,
-            fail_next_write_to_for_test, install_guard_at, restore_owned,
-            LinuxGuardInstallControl, ACTIVE_GUARD_GENERATION, MARKER,
+            fail_next_write_to_for_test, install_guard_at, restore_owned, LinuxGuardInstallControl,
+            ACTIVE_GUARD_GENERATION, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -2537,8 +2539,8 @@ mod linux {
             fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
             fail_next_rename_with_ebusy_for_test(&active);
 
-            let backup = backup_and_set_at("198.18.0.2".parse().unwrap(), active.clone(), sidecar)
-                .unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), active.clone(), sidecar).unwrap();
             assert!(fs::read(&active).unwrap().starts_with(MARKER.as_bytes()));
             drop(backup);
             let _ = fs::remove_dir_all(root);

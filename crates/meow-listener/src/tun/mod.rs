@@ -367,6 +367,10 @@ struct TunDevice {
     /// binding keeps it; otherwise the binding is cleared.
     iface_guard: Option<OutboundBinding>,
     pub(super) device: tun_rs::AsyncDevice,
+    /// Kept after the device so the exclusion outlives every pump-held route
+    /// owner; dropping the parent task must not retire it first.
+    #[allow(dead_code)]
+    system_dns_registration: meow_common::SystemDnsRegistration,
 }
 
 pub struct TunListener {
@@ -796,8 +800,10 @@ impl TunListener {
         } else {
             Vec::new()
         };
-        let _tun_system_dns_registration =
-            meow_common::register_system_dns_exclusions(routed_fake_ip_nets, tun_owned, Vec::new());
+        let tun_system_dns_registration = {
+            let _publication = meow_common::lock_system_dns_publication();
+            meow_common::register_system_dns_exclusions(routed_fake_ip_nets, tun_owned, Vec::new())
+        };
 
         // auto-route: install the scope's routes in the main table (see
         // module docs).
@@ -866,6 +872,7 @@ impl TunListener {
             route_guard,
             iface_guard,
             device,
+            system_dns_registration: tun_system_dns_registration,
         });
 
         // Windows: bind the loopback DNS sockets *before* DnsGuard repoints
