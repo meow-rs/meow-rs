@@ -389,6 +389,9 @@ fn release_expired_system_udp_senders(pending: &mut Vec<DeferredSystemUdpSender>
     }
 }
 
+// The receiver must move into the reaper thread; its methods happen to use
+// `&self`, but borrowing it here cannot satisfy the thread's `'static` owner.
+#[allow(clippy::needless_pass_by_value)]
 fn deferred_system_udp_sender_reaper(rx: std::sync::mpsc::Receiver<DeferredSystemUdpSender>) {
     let mut pending = Vec::new();
     loop {
