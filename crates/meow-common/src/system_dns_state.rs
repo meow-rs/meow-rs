@@ -213,6 +213,15 @@ impl SystemDnsGuardRegistration {
         self.mutate_guard(|guard| guard.injected_ips = injected_ips);
     }
 
+    /// Invalidate discovery snapshots without changing the published values.
+    /// Platform guard backends use this after an externally visible resolver
+    /// file write: the write itself cannot participate in this registry's
+    /// versioning, so completion must still invalidate a sample taken while
+    /// the write was in progress.
+    pub fn invalidate(&self) {
+        self.mutate_guard(|_| {});
+    }
+
     fn mutate_guard(&self, f: impl FnOnce(&mut GuardEntry)) {
         let mut state = state().write();
         if let Some(entry) = state.entries.get_mut(&self.registration.id) {
@@ -268,5 +277,13 @@ mod tests {
             snap.guard_backups.get(&Some("Wi-Fi".to_string())),
             Some(&vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))])
         );
+    }
+
+    #[test]
+    fn guard_completion_invalidation_bumps_the_version() {
+        let guard = register_system_dns_guard(BTreeSet::new());
+        let before = system_dns_state_version();
+        guard.invalidate();
+        assert_ne!(system_dns_state_version(), before);
     }
 }

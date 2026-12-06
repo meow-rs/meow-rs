@@ -120,13 +120,21 @@ impl DnsGuard {
                                 .set_backup(Some(key.to_string()), entry.servers.clone());
                         }
                     }
-                    let succeeded = macos::set_all(dns_addr, &backup);
+                    let mut succeeded = Vec::new();
                     for entry in &backup {
-                        if !succeeded.iter().any(|name| name == &entry.name) {
-                            continue;
+                        let keys = service_identity_keys(entry);
+                        for key in &keys {
+                            system_dns_registration.set_covered_service((*key).to_string(), true);
                         }
-                        for key in service_identity_keys(entry) {
-                            system_dns_registration.set_covered_service(key.to_string(), true);
+                        match macos::set_one(dns_addr, entry) {
+                            Ok(()) => succeeded.push(entry.name.clone()),
+                            Err(e) => {
+                                for key in &keys {
+                                    system_dns_registration
+                                        .set_covered_service((*key).to_string(), false);
+                                }
+                                warn!("tun dns-guard: failed to set DNS on '{}': {e}", entry.name);
+                            }
                         }
                     }
                     if succeeded.len() != backup.len() {
@@ -153,17 +161,15 @@ impl DnsGuard {
         }
         #[cfg(target_os = "linux")]
         {
-            // Do not publish guard state before resolv.conf actually carries
-            // the override: discovery keys its source selection off that
-            // versioned state, and a premature version can cache the stub for
-            // the whole success TTL.
-            drop(system_dns_registration);
             let dns_addr = addrs.dns;
             match linux::backup_and_set(dns_addr) {
                 Ok(backup) => {
-                    let system_dns_registration =
-                        meow_common::register_system_dns_guard(BTreeSet::from(addrs.own));
-                    system_dns_registration.set_injected(BTreeSet::from([addrs.dns]));
+                    // The resolver-file write is externally visible but not
+                    // itself versioned. Publishing the guard before the write
+                    // invalidated pre-install snapshots; this completion bump
+                    // invalidates any sample taken while the write was in
+                    // progress, so no post-write query can reuse that stub.
+                    system_dns_registration.invalidate();
                     debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
                     Some(Self {
                         backup: Some(backup),
@@ -695,15 +701,8 @@ mod macos {
         }
     }
 
-    pub(super) fn set_all(dns_addr: IpAddr, saved: &[ServiceBackup]) -> Vec<String> {
-        let mut succeeded = Vec::new();
-        for entry in saved {
-            match set_dns(&entry.name, std::slice::from_ref(&dns_addr)) {
-                Ok(()) => succeeded.push(entry.name.clone()),
-                Err(e) => super::warn!("tun dns-guard: failed to set DNS on '{}': {e}", entry.name),
-            }
-        }
-        succeeded
+    pub(super) fn set_one(dns_addr: IpAddr, entry: &ServiceBackup) -> io::Result<()> {
+        set_dns(&entry.name, std::slice::from_ref(&dns_addr))
     }
 
     pub(super) fn restore_one(service: &str, servers: &[IpAddr]) -> io::Result<()> {
