@@ -235,14 +235,14 @@ fn looks_like_versioned_journal_frame(bytes: &[u8]) -> bool {
 
 /// Pre-v1 sidecars were byte copies of resolv.conf. That compatibility
 /// still does not make arbitrary binary damage a plausible resolver file;
-/// NUL/control damage or invalid UTF-8 is corrupt input, not a restorable
-/// legacy configuration.
+/// NUL/control damage is corrupt input, not a restorable legacy
+/// configuration. High bytes are deliberately not a UTF-8 gate: comments in
+/// a local encoding must restore byte-for-byte, while endpoint discovery
+/// applies its own stricter text decoding contract to the payload.
 fn is_plausible_legacy_raw_sidecar(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    text.chars()
-        .all(|ch| ch == '\n' || ch == '\r' || ch == '\t' || !ch.is_control())
+    bytes
+        .iter()
+        .all(|byte| matches!(byte, b'\n' | b'\r' | b'\t') || !byte.is_ascii_control())
 }
 
 /// The one interpretation of sidecar bytes shared by the guard writer and
@@ -393,6 +393,13 @@ mod tests {
         let raw = b"nameserver 192.0.2.9\noptions ndots:1\n";
         let journal = parse_system_dns_backup_sidecar(raw).unwrap();
         assert_eq!(journal.state, SystemDnsJournalState::Guarded);
+        assert_eq!(journal.payload, raw);
+    }
+
+    #[test]
+    fn legacy_raw_sidecar_preserves_local_encoded_comment_bytes() {
+        let raw = b"nameserver 192.0.2.9\n# local enc: \xff\xfe\n";
+        let journal = parse_system_dns_backup_sidecar(raw).unwrap();
         assert_eq!(journal.payload, raw);
     }
 

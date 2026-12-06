@@ -1556,6 +1556,18 @@ pub(crate) mod linux {
         }
 
         #[test]
+        fn local_encoded_raw_sidecar_is_restore_bytes_but_not_discovery_text() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            fs::write(&active, format!("{GUARD_MARKER}\nnameserver 198.18.0.1\n")).unwrap();
+            fs::write(&sidecar, b"nameserver 192.0.2.9\n# local enc: \xff\xfe\n").unwrap();
+            assert!(LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .is_err());
+        }
+
+        #[test]
         fn marked_file_with_missing_sidecar_is_unavailable() {
             let dir = tempfile::tempdir().unwrap();
             let active = dir.path().join("resolv.conf");

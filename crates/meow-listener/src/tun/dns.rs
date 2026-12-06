@@ -5550,6 +5550,36 @@ options edns0
             let _ = fs::remove_dir_all(root);
         }
 
+        /// Legacy raw sidecars are byte copies, not UTF-8 documents. A local
+        /// encoded comment must survive the upgrade recovery path unchanged;
+        /// endpoint discovery applies its own stricter text decoding.
+        #[test]
+        fn legacy_raw_sidecar_restores_local_encoded_bytes() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("legacy-local-encoded-raw");
+            let user = b"nameserver 192.0.2.1\n# local enc: \xff\xfe\n";
+            fs::write(&sidecar, user).unwrap();
+            fs::write(&active, &MARKER.as_bytes()[..24]).unwrap();
+
+            let control = LinuxGuardInstallControl::new();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, registration, generation) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup, generation).unwrap();
+            assert_eq!(fs::read(&active).unwrap(), user);
+            drop(registration);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// A corrupt versioned sidecar is structurally unusable everywhere:
         /// it must not become the restore baseline, and a residue active
         /// file falls back to the public recovery payload instead.
