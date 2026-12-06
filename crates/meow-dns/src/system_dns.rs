@@ -562,7 +562,6 @@ fn try_defer_system_udp_sender(
 pub(crate) struct SystemUdpSenderRegistration {
     key: SystemUdpSenderKey,
     id: u64,
-    destination: SocketAddr,
     socket: Option<Arc<tokio::net::UdpSocket>>,
     defer_on_drop: bool,
 }
@@ -576,11 +575,11 @@ impl SystemUdpSenderRegistration {
     /// The first successful send is the point where a packet can already be
     /// queued inside an externally supplied listener socket. Before that
     /// point there is no drain race, so cancellation releases immediately.
-    /// Locality is judged against the immutable interface set captured by
-    /// the discovery snapshot being dialed: enumerating interfaces is a
-    /// blocking syscall and must never run on this async first-send path.
-    pub(crate) fn note_first_datagram_sent(&mut self, local_ips: &BTreeSet<IpAddr>) {
-        self.defer_on_drop = system_udp_destination_may_be_local(self.destination.ip(), local_ips);
+    /// After it, every destination is conservatively drain-protected: an
+    /// address absent from the discovery-time interface set can be assigned
+    /// locally by a VPN or address change before a delayed packet drains.
+    pub(crate) fn note_first_datagram_sent(&mut self) {
+        self.defer_on_drop = true;
     }
 
     /// A response proves this exchange was consumed as a real upstream
@@ -631,7 +630,6 @@ pub(crate) fn register_system_udp_sender(
     SystemUdpSenderRegistration {
         key,
         id,
-        destination: meow_common::canonical_socket_addr(destination),
         socket: None,
         defer_on_drop: false,
     }
@@ -684,11 +682,6 @@ pub(crate) fn is_system_udp_sender_for_listener(
 #[derive(Clone)]
 pub(crate) struct SystemDnsSnapshot {
     pub(crate) endpoints: Arc<Vec<SocketAddr>>,
-    /// Interface addresses enumerated once inside the blocking discovery
-    /// that produced this snapshot. First-send tombstone classification
-    /// consumes this immutable view; neither the publication snapshot nor
-    /// the async send path may run `getifaddrs` synchronously.
-    pub(crate) local_interface_ips: Arc<BTreeSet<IpAddr>>,
     version: u64,
     fresh_until: Instant,
 }
@@ -911,13 +904,13 @@ fn discover_stable(
                     .map_or(SUCCESS_TTL, |lease| lease.min(SUCCESS_TTL));
                 // Interface enumeration is a blocking syscall; this is the
                 // blocking discovery closure, the one place it may run. The
-                // same immutable set both filters self-references now and
-                // classifies first-send tombstones later.
+                // set filters the endpoint snapshot itself. First-send drain
+                // protection deliberately does not consume it: interface
+                // ownership can change while the snapshot is still fresh.
                 let local_ips = local_interface_ips().unwrap_or_default();
                 filter_endpoints_with_local(&read, &after, &local_ips).map(|endpoints| {
                     SystemDnsSnapshot {
                         endpoints: Arc::new(endpoints),
-                        local_interface_ips: Arc::new(local_ips),
                         version: after.version,
                         fresh_until: started + ttl,
                     }
@@ -1091,11 +1084,6 @@ fn listener_conflicts(
         }
     };
     covered_family && (candidate_ip.is_loopback() || local_ips.contains(&candidate_ip))
-}
-
-fn system_udp_destination_may_be_local(ip: IpAddr, local_ips: &BTreeSet<IpAddr>) -> bool {
-    let ip = ip.to_canonical();
-    ip.is_loopback() || ip.is_unspecified() || local_ips.contains(&ip)
 }
 
 fn local_interface_ips() -> io::Result<BTreeSet<IpAddr>> {
@@ -1560,7 +1548,7 @@ mod tests {
         let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
         let mut registration = register_system_udp_sender(local, destination, 0x6d31);
         assert!(is_system_udp_sender(local, destination, 0x6d31));
-        registration.note_first_datagram_sent(&BTreeSet::new());
+        registration.note_first_datagram_sent();
         drop(registration);
         assert!(
             is_system_udp_sender(local, destination, 0x6d31),
@@ -1623,7 +1611,7 @@ mod tests {
         for round in 0..rounds {
             let query_id = 0x7200u16.wrapping_add(round as u16);
             let mut registration = register_system_udp_sender(local, destination, query_id);
-            registration.note_first_datagram_sent(&BTreeSet::new());
+            registration.note_first_datagram_sent();
             drop(registration);
         }
         let retained = (0..rounds)
@@ -1673,7 +1661,7 @@ stderr:
             let registration = register_system_udp_sender(local, destination, query_id)
                 .retain_socket(Arc::clone(&socket));
             let mut registration = registration;
-            registration.note_first_datagram_sent(&BTreeSet::new());
+            registration.note_first_datagram_sent();
             drop(registration);
         }
         assert_eq!(
@@ -1722,42 +1710,28 @@ stderr:
         let local: SocketAddr = "127.0.0.1:23995".parse().unwrap();
         let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
         let mut registration = register_system_udp_sender(local, destination, 0x73ff);
-        registration.note_first_datagram_sent(&BTreeSet::new());
+        registration.note_first_datagram_sent();
         drop(registration);
         DEFERRED_SYSTEM_UDP_SENDER_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
         assert!(!is_system_udp_sender(local, destination, 0x73ff));
     }
 
-    /// First-send tombstone classification consumes the immutable local
-    /// interface set carried by the system-DNS publication snapshot. The
-    /// async datagram path itself does not enumerate interfaces.
+    /// Interface ownership can change after the discovery snapshot was
+    /// enumerated: an address that was remote then can be assigned to a
+    /// local VPN or physical interface before a delayed packet drains. The
+    /// first-send tombstone is therefore conservative for every destination;
+    /// the bounded reaper — not a stale locality verdict — controls cost.
     #[test]
-    fn tombstone_locality_is_classified_from_the_snapshot_set() {
-        let local: std::net::IpAddr = "192.0.2.10".parse().unwrap();
-        let remote: std::net::IpAddr = "192.0.2.53".parse().unwrap();
-        let local_ips = BTreeSet::from([local.to_canonical()]);
-        assert!(system_udp_destination_may_be_local(local, &local_ips));
-        assert!(!system_udp_destination_may_be_local(remote, &local_ips));
-        assert!(system_udp_destination_may_be_local(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            &BTreeSet::new(),
-        ));
-    }
-
-    /// A remote upstream cannot have a packet queued in this process's DNS
-    /// listener. Cancelling that exchange must not spend tombstone capacity
-    /// defending against an impossible drain race.
-    #[test]
-    fn remote_system_sender_releases_without_the_drain_grace() {
+    fn potentially_remote_system_sender_uses_the_drain_grace() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let local = socket.local_addr().unwrap();
         let destination: SocketAddr = "192.0.2.53:53".parse().unwrap();
         let mut registration = register_system_udp_sender(local, destination, 0x6d34);
-        registration.note_first_datagram_sent(&BTreeSet::new());
+        registration.note_first_datagram_sent();
         drop(registration);
         assert!(
-            !is_system_udp_sender(local, destination, 0x6d34),
-            "a remote destination cannot be queued by a local listener tombstone"
+            is_system_udp_sender(local, destination, 0x6d34),
+            "a destination remote only in a stale interface snapshot can later be local"
         );
     }
 
@@ -1794,7 +1768,7 @@ stderr:
         let local: SocketAddr = "127.0.0.1:23995".parse().unwrap();
         let destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
         let mut registration = register_system_udp_sender(local, destination, 0x72ff);
-        registration.note_first_datagram_sent(&BTreeSet::new());
+        registration.note_first_datagram_sent();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(registration);
         }));
@@ -1817,7 +1791,7 @@ stderr:
         // drain grace instead of using the first failure's disconnected
         // channel forever.
         let mut recovered = register_system_udp_sender(local, destination, 0x72fe);
-        recovered.note_first_datagram_sent(&BTreeSet::new());
+        recovered.note_first_datagram_sent();
         drop(recovered);
         assert!(
             is_system_udp_sender(local, destination, 0x72fe),
@@ -1835,7 +1809,7 @@ stderr:
         let first_destination: SocketAddr = "127.0.0.1:5353".parse().unwrap();
         let second_destination: SocketAddr = "127.0.0.1:5354".parse().unwrap();
         let mut registration = register_system_udp_sender(local, first_destination, 0x6d33);
-        registration.note_first_datagram_sent(&BTreeSet::new());
+        registration.note_first_datagram_sent();
         drop(registration);
         assert!(is_system_udp_sender(local, first_destination, 0x6d33));
         assert!(

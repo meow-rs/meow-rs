@@ -2922,7 +2922,7 @@ async fn udp_exchange_impl(
     if let Some((source, snapshot)) = &system_snapshot {
         system_guarded_send(sock.as_ref(), wire, source, snapshot).await?;
         if let Some(mut registration) = system_sender.take() {
-            registration.note_first_datagram_sent(&snapshot.local_interface_ips);
+            registration.note_first_datagram_sent();
             system_sender = Some(registration.retain_socket(Arc::clone(&sock)));
         }
     } else {
