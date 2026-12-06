@@ -2043,6 +2043,29 @@ pub(crate) mod linux {
     /// process runs several transfers for the same guard generation.
     static NEXT_TRANSFER_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    /// Drop-path restoration must never park a Tokio worker behind a live
+    /// peer that is stopped or stuck in filesystem I/O. One second is long
+    /// enough for the normal microseconds-scale transfer critical section
+    /// and short enough to keep config rollback bounded; failure preserves
+    /// the guard registration instead of silently abandoning protection.
+    const RESTORE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn lock_resolv_conf_file_for_restore() -> io::Result<parking_lot::MutexGuard<'static, ()>> {
+        let deadline = std::time::Instant::now() + RESTORE_LOCK_TIMEOUT;
+        loop {
+            if let Some(guard) = RESOLV_CONF_FILE_LOCK.try_lock() {
+                return Ok(guard);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for the process-local resolv.conf lock",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum InstallState {
         Pending,
@@ -2484,6 +2507,17 @@ pub(crate) mod linux {
 
     impl ResolvConfTransferLock {
         fn acquire(logical_path: &Path) -> io::Result<Self> {
+            Self::acquire_impl(logical_path, None)
+        }
+
+        fn acquire_bounded(logical_path: &Path) -> io::Result<Self> {
+            Self::acquire_impl(logical_path, Some(RESTORE_LOCK_TIMEOUT))
+        }
+
+        fn acquire_impl(
+            logical_path: &Path,
+            timeout: Option<std::time::Duration>,
+        ) -> io::Result<Self> {
             let path = transfer_lock_path_for(logical_path);
             let file = fs::OpenOptions::new()
                 .read(true)
@@ -2492,15 +2526,30 @@ pub(crate) mod linux {
                 .truncate(false)
                 .mode(0o600)
                 .open(&path)?;
+            let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
             loop {
-                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                let flags = libc::LOCK_EX | if timeout.is_some() { libc::LOCK_NB } else { 0 };
+                let rc = unsafe { libc::flock(file.as_raw_fd(), flags) };
                 if rc == 0 {
                     return Ok(Self(file));
                 }
                 let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::EINTR) {
-                    return Err(error);
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
                 }
+                if let Some(deadline) = deadline {
+                    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out waiting for the cross-process resolv.conf lock",
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                }
+                return Err(error);
             }
         }
     }
@@ -3248,8 +3297,8 @@ pub(crate) mod linux {
     /// active must not roll back that newer generation's override or delete
     /// its shared sidecar.
     pub(super) fn restore_owned(backup: &ResolvConfBackup, generation: u64) -> io::Result<()> {
-        let _file = RESOLV_CONF_FILE_LOCK.lock();
-        let _transfer_lock = ResolvConfTransferLock::acquire(&backup.path)?;
+        let _file = lock_resolv_conf_file_for_restore()?;
+        let _transfer_lock = ResolvConfTransferLock::acquire_bounded(&backup.path)?;
         if ACTIVE_GUARD_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
             debug!(
                 "tun dns-guard: stale generation {generation} no longer owns /etc/resolv.conf; restore skipped"
@@ -3563,6 +3612,107 @@ pub(crate) mod linux {
             // inspects whether this first owner's Drop-like restore stole the
             // surviving owner's file.
             let _ = super::restore_unlocked(&backup).unwrap();
+        }
+
+        /// Restore runs in a synchronous Drop path. Waiting forever behind a
+        /// live peer's flock would park TUN teardown and the config-mutation
+        /// worker; a bounded failure must instead preserve the protective
+        /// registration for a later owner/crash-recovery pass.
+        #[test]
+        fn restore_owned_is_bounded_behind_a_live_process_transfer_lock() {
+            if std::env::var_os("MEOW_DNS_GUARD_HOLD_LOCK_CHILD").is_none() {
+                let _serial = GENERATION_TEST_LOCK.lock();
+                reset_generations();
+                let (root, active, sidecar) = fixture("bounded-restore-parent");
+                fs::write(
+                    &active,
+                    b"nameserver 192.0.2.1
+",
+                )
+                .unwrap();
+                let backup =
+                    backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                        .unwrap();
+                super::ACTIVE_GUARD_GENERATION.store(1, std::sync::atomic::Ordering::SeqCst);
+                let ready = root.join("held-lock-ready");
+                let release = root.join("release-held-lock");
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("tun::dns::linux::tests::restore_owned_is_bounded_behind_a_live_process_transfer_lock")
+                    .arg("--exact")
+                    .arg("--test-threads=1")
+                    .env("MEOW_DNS_GUARD_HOLD_LOCK_CHILD", "1")
+                    .env("MEOW_DNS_GUARD_HOLD_LOCK_ROOT", &root)
+                    .spawn()
+                    .unwrap();
+                for _ in 0..200 {
+                    if ready.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(ready.exists(), "lock-holding child did not become ready");
+
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = super::restore_owned(&backup, 1);
+                    let _ = tx.send(result);
+                });
+                assert!(
+                    rx.recv_timeout(std::time::Duration::from_millis(250))
+                        .is_err(),
+                    "a contended flock cannot finish instantly"
+                );
+                match rx.recv_timeout(std::time::Duration::from_millis(2_500)) {
+                    Ok(Err(_)) => {}
+                    Ok(Ok(())) => panic!("restore unexpectedly acquired the held peer lock"),
+                    Err(_) => {
+                        let _ = fs::write(
+                            &release,
+                            b"release
+",
+                        );
+                        let _ = child.wait();
+                        panic!("restore remained blocked behind the live peer lock");
+                    }
+                }
+                let _ = fs::write(
+                    &release,
+                    b"release
+",
+                );
+                let _ = child.wait();
+                reset_generations();
+                let _ = fs::remove_dir_all(root);
+                return;
+            }
+
+            let root = PathBuf::from(
+                std::env::var_os("MEOW_DNS_GUARD_HOLD_LOCK_ROOT").expect("held-lock child root"),
+            );
+            let logical = root.join("resolv.conf");
+            let lock_path = super::transfer_lock_path_for(&logical);
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            assert_eq!(rc, 0, "child could not flock transfer lock");
+            fs::write(
+                root.join("held-lock-ready"),
+                b"ready
+",
+            )
+            .unwrap();
+            for _ in 0..1_000 {
+                if root.join("release-held-lock").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
 
         /// The fixed process mutex cannot serialize two meow processes. The
