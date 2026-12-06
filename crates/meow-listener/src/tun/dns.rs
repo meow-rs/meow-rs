@@ -2238,8 +2238,29 @@ pub(crate) mod linux {
         meow_common::read_system_dns_backup_journal(path)
     }
 
+    /// Resolve symlinks even when the final target is absent. Crash recovery
+    /// depends on the true target directory: `fs::canonicalize` fails for a
+    /// dangling systemd-resolved link, and treating the link itself as the
+    /// target would search for the witness in the wrong directory.
     fn canonical_target(path: &Path) -> PathBuf {
-        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        if let Ok(canonical) = fs::canonicalize(path) {
+            return canonical;
+        }
+        let mut resolved = path.to_path_buf();
+        for _ in 0..40 {
+            let Ok(destination) = fs::read_link(&resolved) else {
+                break;
+            };
+            resolved = if destination.is_absolute() {
+                destination
+            } else {
+                resolved
+                    .parent()
+                    .unwrap_or_else(|| Path::new("/"))
+                    .join(destination)
+            };
+        }
+        resolved
     }
 
     fn write_file_atomically_at(
@@ -2585,6 +2606,11 @@ pub(crate) mod linux {
         sidecar: PathBuf,
     ) -> io::Result<ResolvConfBackup> {
         let target = canonical_target(&path);
+        // A process can die after the vacate rename but before filling the
+        // vacancy. Recovery is therefore part of the production entry path
+        // and must run before the first read: in exactly that state the read
+        // would fail with ENOENT and strand the only copy in the witness.
+        reconcile_witness_at(&target, &witness_path_for(&target))?;
         let current = fs::read(&target)?;
         let journal = read_backup_journal(&sidecar)?;
         let residue = active_is_guard_residue(&current);
@@ -2876,6 +2902,54 @@ pub(crate) mod linux {
                     .is_err()
             );
             assert_eq!(fs::read(&active).unwrap(), user);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// The production entry point — not only the recovery helper — must
+        /// reconcile a vacancy crash before trying to read the target. A
+        /// witness is then the only surviving copy of the pre-decision file.
+        #[test]
+        fn production_entry_recovers_a_vacancy_before_reading_the_target() {
+            let (root, active, sidecar) = fixture("entry-vacancy");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(super::witness_path_for(&active), user).unwrap();
+
+            let _backup = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                1,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
+            assert!(fs::read(&active).unwrap().starts_with(MARKER.as_bytes()));
+            let journal = meow_common::read_system_dns_backup_journal(&sidecar)
+                .unwrap()
+                .expect("the recovered user file must become the new baseline");
+            assert_eq!(journal.payload, user);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A missing final symlink target must still resolve to the real
+        /// target directory. Otherwise recovery looks for the witness beside
+        /// the dangling link while the crash left it beside the target.
+        #[test]
+        fn production_entry_recovers_a_vacancy_through_a_dangling_symlink() {
+            let (root, active, sidecar) = fixture("entry-dangling-vacancy");
+            let target_root = root.join("systemd");
+            fs::create_dir_all(&target_root).unwrap();
+            let target = target_root.join("resolv.conf");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(super::witness_path_for(&target), user).unwrap();
+            std::os::unix::fs::symlink(&target, &active).unwrap();
+
+            let _backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                    .unwrap();
+            assert!(fs::symlink_metadata(&active)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(fs::read(&target).unwrap().starts_with(MARKER.as_bytes()));
             let _ = fs::remove_dir_all(root);
         }
 
