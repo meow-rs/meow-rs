@@ -3271,6 +3271,7 @@ pub(crate) mod linux {
         result
     }
 
+    #[derive(Clone)]
     pub(super) struct ResolvConfBackup {
         path: PathBuf,
         target: PathBuf,
@@ -3639,6 +3640,80 @@ pub(crate) mod linux {
     /// active must not roll back that newer generation's override or delete
     /// its shared sidecar.
     pub(super) fn restore_owned(backup: &ResolvConfBackup, generation: u64) -> io::Result<()> {
+        match restore_owned_once(backup, generation) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                spawn_contended_restore_retry(backup.clone(), generation);
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    /// How often the detached retry re-attempts a contended restore, and
+    /// its total budget. Thirty seconds dwarfs the microseconds-scale
+    /// transfer critical section any live peer can legitimately hold, so
+    /// exhaustion means the lock holder is stuck or deadlocked, not busy.
+    const RESTORE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+    const RESTORE_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A restore that merely times out behind a live peer's transfer lock
+    /// must not be terminal: the peer releases within seconds in the normal
+    /// case, and without a retry the system resolver keeps pointing at a
+    /// TUN address whose teardown already committed until some external
+    /// rewrite happens to save it. The retry runs detached — the drop path
+    /// itself must never park a Tokio worker behind filesystem I/O — and
+    /// every attempt re-enters the full ownership protocol, so a newer
+    /// guard or external winner in the meantime ends the loop as the
+    /// no-op success it is. The terminal state is explicit either way:
+    /// success restores the baseline; exhaustion means a peer has held the
+    /// flock for half a minute, far beyond any legitimate critical section,
+    /// and the loud error names the intact sidecar so an operator can
+    /// recover by hand. The forgotten registration keeps its conservative
+    /// exclusions regardless, and the journaled sidecar remains the
+    /// crash-recovery backstop for the next install.
+    fn spawn_contended_restore_retry(backup: ResolvConfBackup, generation: u64) {
+        std::thread::Builder::new()
+            .name("resolv-conf-restore-retry".into())
+            .spawn(move || {
+                let deadline = std::time::Instant::now() + RESTORE_RETRY_BUDGET;
+                loop {
+                    std::thread::sleep(RESTORE_RETRY_INTERVAL);
+                    match restore_owned_once(&backup, generation) {
+                        Ok(()) => {
+                            super::warn!(
+                                "tun dns-guard: /etc/resolv.conf restored on retry after the \
+                                 contending peer released its lock"
+                            );
+                            return;
+                        }
+                        Err(error)
+                            if error.kind() == io::ErrorKind::TimedOut
+                                && std::time::Instant::now() < deadline => {}
+                        Err(error) => {
+                            tracing::error!(
+                                "tun dns-guard: giving up restoring {} after contended retries: \
+                                 {error}. The system resolver may still point at the removed TUN \
+                                 address; the pre-override baseline survives in {} — restore it \
+                                 manually or restart the network manager.",
+                                backup.target.display(),
+                                backup.sidecar.display()
+                            );
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|error| {
+                tracing::error!(
+                    "tun dns-guard: could not spawn the restore retry thread: {error}; \
+                     the system resolver may still point at the removed TUN address"
+                );
+                error
+            })
+            .ok();
+    }
+
+    fn restore_owned_once(backup: &ResolvConfBackup, generation: u64) -> io::Result<()> {
         let _file = lock_resolv_conf_file_for_restore()?;
         let _transfer_lock = ResolvConfTransferLock::acquire_bounded(&backup.path)?;
         if ACTIVE_GUARD_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
@@ -4050,6 +4125,89 @@ pub(crate) mod linux {
 ",
             )
             .unwrap();
+            for _ in 0..1_000 {
+                if root.join("release-held-lock").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        /// A restore that times out behind a live peer's transfer lock must
+        /// not be the end of the story: the peer releases within seconds in
+        /// the normal case, and without a retry the system resolver keeps
+        /// pointing at a TUN address whose teardown already committed until
+        /// some external rewrite happens to save it.
+        #[test]
+        fn contended_restore_is_recovered_by_detached_retry_after_release() {
+            if std::env::var_os("MEOW_DNS_GUARD_RETRY_LOCK_CHILD").is_none() {
+                let _serial = GENERATION_TEST_LOCK.lock();
+                reset_generations();
+                let (root, active, sidecar) = fixture("retry-restore-parent");
+                let user = b"nameserver 192.0.2.1\n";
+                fs::write(&active, user).unwrap();
+                let backup =
+                    backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                        .unwrap();
+                super::ACTIVE_GUARD_GENERATION.store(1, std::sync::atomic::Ordering::SeqCst);
+                let ready = root.join("held-lock-ready");
+                let release = root.join("release-held-lock");
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("tun::dns::linux::tests::contended_restore_is_recovered_by_detached_retry_after_release")
+                    .arg("--exact")
+                    .arg("--test-threads=1")
+                    .env("MEOW_DNS_GUARD_RETRY_LOCK_CHILD", "1")
+                    .env("MEOW_DNS_GUARD_RETRY_LOCK_ROOT", &root)
+                    .spawn()
+                    .unwrap();
+                for _ in 0..200 {
+                    if ready.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(ready.exists(), "lock-holding child did not become ready");
+
+                let result = super::restore_owned(&backup, 1);
+                assert!(
+                    result.is_err(),
+                    "the contended first restore attempt must time out behind the peer lock"
+                );
+                let _ = fs::write(&release, b"release\n");
+                let mut recovered = false;
+                for _ in 0..500 {
+                    if fs::read(&active).map(|bytes| bytes == user).unwrap_or(false) {
+                        recovered = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let _ = child.wait();
+                assert!(
+                    recovered,
+                    "a retry must restore the baseline once the peer lock releases"
+                );
+                reset_generations();
+                let _ = fs::remove_dir_all(root);
+                return;
+            }
+
+            let root = PathBuf::from(
+                std::env::var_os("MEOW_DNS_GUARD_RETRY_LOCK_ROOT").expect("retry-lock child root"),
+            );
+            let logical = root.join("resolv.conf");
+            let lock_path = super::transfer_lock_path_for(&logical);
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            assert_eq!(rc, 0, "child could not flock transfer lock");
+            fs::write(root.join("held-lock-ready"), b"ready\n").unwrap();
             for _ in 0..1_000 {
                 if root.join("release-held-lock").exists() {
                     break;
