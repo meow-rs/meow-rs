@@ -2528,6 +2528,23 @@ pub(crate) mod linux {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
     }
 
+    /// `<pid>-<counter>.tmp`, the suffix shared by the atomic sidecar writer
+    /// and the prepared compare-and-rename replacement. Counter and pid are
+    /// decimal-only so arbitrary user dotfiles containing `.meow-` are not
+    /// mistaken for meow transaction artifacts.
+    fn has_pid_counter_temp_suffix(text: &str) -> bool {
+        let Some(text) = text.strip_suffix(".tmp") else {
+            return false;
+        };
+        let mut parts = text.split('-');
+        let (Some(pid), Some(counter), None) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        [pid, counter]
+            .into_iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    }
+
     /// Startup/transaction-entry recovery for every transfer artifact owned
     /// by this target. The scan runs only inside the cross-process transfer
     /// lock in production, so a live peer's witness is never mistaken for an
@@ -2536,6 +2553,13 @@ pub(crate) mod linux {
     /// a remaining witness mean the process died before the vacate or after
     /// the witness was already closed, and are reaped after witness recovery.
     fn reconcile_transfer_orphans_at(target: &Path) -> io::Result<()> {
+        reconcile_transfer_orphans_except_at(target, None)
+    }
+
+    fn reconcile_transfer_orphans_except_at(
+        target: &Path,
+        current_temp: Option<&Path>,
+    ) -> io::Result<()> {
         reconcile_witness_at(target, &witness_path_for(target))?;
         let Some(parent) = target.parent() else {
             return Ok(());
@@ -2545,10 +2569,15 @@ pub(crate) mod linux {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        let witness_prefix = format!(".{}.meow-witness-", target_file_name(target));
-        let journal_prefix = format!(".{}.meow-transfer-", target_file_name(target));
+        let target_name = target_file_name(target);
+        let witness_prefix = format!(".{target_name}.meow-witness-");
+        let journal_prefix = format!(".{target_name}.meow-transfer-");
+        let cas_temp_prefix = format!(".{target_name}.meow-cas-");
+        let atomic_temp_prefix = format!(".{target_name}.meow-");
+        let sidecar_temp_prefix = format!(".{target_name}.meow-backup.meow-");
         let mut witnesses = Vec::new();
         let mut journals = Vec::new();
+        let mut temporaries = Vec::new();
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
@@ -2565,15 +2594,30 @@ pub(crate) mod linux {
                 {
                     journals.push(path);
                 }
+            } else if current_temp != Some(path.as_path())
+                && [&cas_temp_prefix, &atomic_temp_prefix, &sidecar_temp_prefix]
+                    .into_iter()
+                    .filter_map(|prefix| name.strip_prefix(prefix))
+                    .any(has_pid_counter_temp_suffix)
+            {
+                temporaries.push(path);
             }
         }
         witnesses.sort();
         journals.sort();
+        temporaries.sort();
         for witness in witnesses {
             reconcile_witness_at(target, &witness)?;
         }
         for journal in journals {
             match fs::remove_file(&journal) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for temporary in temporaries {
+            match fs::remove_file(&temporary) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -2615,7 +2659,7 @@ pub(crate) mod linux {
         expected: &[u8],
         generation: u64,
     ) -> io::Result<bool> {
-        reconcile_transfer_orphans_at(target)?;
+        reconcile_transfer_orphans_except_at(target, Some(temp))?;
         let (witness, journal, nonce) = new_transfer_artifacts(target, generation);
         write_transfer_journal(&journal, target, &witness, generation, nonce)?;
 
@@ -3295,6 +3339,30 @@ pub(crate) mod linux {
             assert!(
                 !journal.exists(),
                 "journal-only state means the transaction never vacated the target"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Crash sweeping covers every temporary shape a transaction can
+        /// leave behind, not only witnesses and transfer journals. A CAS or
+        /// sidecar temporary is already meaningless once its creating process
+        /// is gone; leaving it behind both litters the resolver directory and
+        /// can collide with the same pid/counter pair after restart.
+        #[test]
+        fn production_entry_reaps_orphaned_cas_and_sidecar_temporary_files() {
+            let (root, active, sidecar) = fixture("temporary-artifact-sweep");
+            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+            let cas_temp = root.join(".resolv.conf.meow-cas-424242-3.tmp");
+            let sidecar_temp = root.join(".resolv.conf.meow-backup.meow-424242-4.tmp");
+            fs::write(&cas_temp, b"prepared guard\n").unwrap();
+            fs::write(&sidecar_temp, b"prepared sidecar\n").unwrap();
+
+            let _backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 8, active, sidecar).unwrap();
+            assert!(!cas_temp.exists(), "orphaned CAS temporary must be reaped");
+            assert!(
+                !sidecar_temp.exists(),
+                "orphaned sidecar temporary must be reaped"
             );
             let _ = fs::remove_dir_all(root);
         }
