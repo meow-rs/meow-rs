@@ -2207,11 +2207,31 @@ pub(crate) mod linux {
     }
 
     const GENERATION_LINE: &str = "# meow-rs-guard-generation: ";
+    const OWNER_LINE: &str = "# meow-rs-guard-owner: ";
     const GENERATION_END: &str = "# meow-rs-guard-end\n";
 
+    /// Identity of this process instance inside the guard frame. Generation
+    /// numbers are process-local, so two meow processes can otherwise mint
+    /// byte-identical generation-1 frames for the same DNS address. The pid
+    /// distinguishes concurrent processes; the per-process nanosecond nonce
+    /// keeps a later pid reuse from inheriting an older process' ownership.
+    fn process_owner_token() -> &'static str {
+        static OWNER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        OWNER.get_or_init(|| {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            format!("{}-{nonce:x}", std::process::id())
+        })
+    }
+
     fn guard_content(dns_addr: IpAddr, generation: u64) -> Vec<u8> {
-        format!("{MARKER}\n{GENERATION_LINE}{generation}\nnameserver {dns_addr}\n{GENERATION_END}")
-            .into_bytes()
+        format!(
+            "{MARKER}\n{GENERATION_LINE}{generation}\n{OWNER_LINE}{}\nnameserver {dns_addr}\n{GENERATION_END}",
+            process_owner_token()
+        )
+        .into_bytes()
     }
 
     /// Complete enough to carry meow's rewrite identity. The parser is
@@ -2232,8 +2252,25 @@ pub(crate) mod linux {
         let Some((generation, rest)) = rest.split_once('\n') else {
             return false;
         };
-        generation.parse::<u64>().is_ok()
-            && rest.starts_with("nameserver ")
+        if !generation.parse::<u64>().is_ok() {
+            return false;
+        }
+        // Current frames carry process-instance identity. Legacy frames did
+        // not; accepting their absence keeps upgrade crash recovery oriented
+        // correctly, while exact-byte ownership still prevents a current
+        // process from claiming another current owner's frame.
+        let rest = if let Some(owner) = rest.strip_prefix(OWNER_LINE) {
+            let Some((owner, rest)) = owner.split_once('\n') else {
+                return false;
+            };
+            if owner.is_empty() {
+                return false;
+            }
+            rest
+        } else {
+            rest
+        };
+        rest.starts_with("nameserver ")
             && rest.ends_with(GENERATION_END)
             && rest.matches('\n').count() == 2
     }
@@ -3365,6 +3402,78 @@ pub(crate) mod linux {
                 "orphaned sidecar temporary must be reaped"
             );
             let _ = fs::remove_dir_all(root);
+        }
+
+        /// Content equality alone is not process ownership. Two meow
+        /// processes can both install generation 1 for the same DNS address;
+        /// the first one to exit must recognize that the visible bytes belong
+        /// to the surviving process rather than restoring the shared baseline
+        /// out from under it.
+        #[test]
+        fn identical_generation_guard_bytes_do_not_transfer_process_ownership() {
+            if std::env::var_os("MEOW_DNS_GUARD_OWNER_CHILD").is_none() {
+                let (root, active, sidecar) = fixture("cross-process-owner-parent");
+                fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+                let ready = root.join("child-ready");
+                let release = root.join("release-child");
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("tun::dns::linux::tests::identical_generation_guard_bytes_do_not_transfer_process_ownership")
+                    .arg("--exact")
+                    .arg("--test-threads=1")
+                    .env("MEOW_DNS_GUARD_OWNER_CHILD", "1")
+                    .env("MEOW_DNS_GUARD_OWNER_ROOT", &root)
+                    .spawn()
+                    .unwrap();
+                let mut child = child;
+                for _ in 0..200 {
+                    if ready.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(ready.exists(), "owner child did not install its guard");
+
+                let parent_backup = backup_and_set_at(
+                    "198.18.0.2".parse().unwrap(),
+                    1,
+                    active.clone(),
+                    sidecar.clone(),
+                )
+                .unwrap();
+                fs::write(&release, b"release\n").unwrap();
+                let status = child.wait().unwrap();
+                assert!(status.success(), "owner child failed: {status:?}");
+                assert!(
+                    fs::read(&active).unwrap().starts_with(MARKER.as_bytes()),
+                    "the first process' exit must not restore the surviving process' guard"
+                );
+                assert!(
+                    sidecar.exists(),
+                    "the first process' exit must not consume the surviving process' sidecar"
+                );
+                assert!(super::restore_unlocked(&parent_backup).unwrap());
+                let _ = fs::remove_dir_all(root);
+                return;
+            }
+
+            let root = PathBuf::from(
+                std::env::var_os("MEOW_DNS_GUARD_OWNER_ROOT").expect("owner child root"),
+            );
+            let active = root.join("resolv.conf");
+            let sidecar = root.join("resolv.conf.meow-backup");
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar).unwrap();
+            fs::write(root.join("child-ready"), b"ready\n").unwrap();
+            for _ in 0..500 {
+                if root.join("release-child").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Returning is enough: the parent waits for process exit and then
+            // inspects whether this first owner's Drop-like restore stole the
+            // surviving owner's file.
+            let _ = super::restore_unlocked(&backup).unwrap();
         }
 
         /// The fixed process mutex cannot serialize two meow processes. The
