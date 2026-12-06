@@ -60,6 +60,10 @@ struct GuardEntry {
     reserved_ips: BTreeSet<IpAddr>,
     injected_ips: BTreeSet<IpAddr>,
     backups: BTreeMap<Option<String>, Vec<IpAddr>>,
+    /// True only while the guard owns the resolver-file rewrite window.
+    /// Residual injected/reserved exclusions must not make an unmanaged,
+    /// independently owned loopback stub disappear after control is lost.
+    rewriting: bool,
     /// Services actually carrying this guard's injected address, keyed by
     /// stable service ID where known and otherwise by unique display name.
     covered_services: BTreeSet<String>,
@@ -80,6 +84,7 @@ pub struct SystemDnsStateSnapshot {
     pub guard_backups: BTreeMap<Option<String>, Vec<IpAddr>>,
     pub guard_covered_services: BTreeSet<String>,
     pub guard_active: bool,
+    pub guard_rewriting: bool,
 }
 
 static STATE: OnceLock<RwLock<State>> = OnceLock::new();
@@ -123,6 +128,7 @@ fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
     let mut guard_injected_ips = BTreeSet::new();
     let mut guard_backups: BTreeMap<Option<String>, Vec<IpAddr>> = BTreeMap::new();
     let mut guard_covered_services = BTreeSet::new();
+    let mut guard_rewriting = false;
     for entry in state.entries.values() {
         fake_ip_nets.extend(entry.fake_ip_nets.iter().copied());
         excluded_ips.extend(entry.excluded_ips.iter().copied());
@@ -131,6 +137,7 @@ fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
             guard_reserved_ips.extend(guard.reserved_ips.iter().copied());
             guard_injected_ips.extend(guard.injected_ips.iter().copied());
             guard_covered_services.extend(guard.covered_services.iter().cloned());
+            guard_rewriting |= guard.rewriting;
             for (service, servers) in &guard.backups {
                 guard_backups
                     .entry(service.clone())
@@ -155,6 +162,7 @@ fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
         guard_backups,
         guard_covered_services,
         guard_active: state.entries.values().any(|entry| entry.guard.is_some()),
+        guard_rewriting,
     }
 }
 
@@ -241,6 +249,14 @@ impl SystemDnsGuardRegistration {
         self.mutate_guard(|guard| guard.injected_ips = injected_ips);
     }
 
+    /// Mark whether this guard currently owns the resolver-file rewrite
+    /// window. Linux discovery uses this narrow state to suppress loopback
+    /// stubs only while an install can still leave a cached snapshot pointed
+    /// at the soon-to-be-overridden system view.
+    pub fn set_rewriting(&self, rewriting: bool) {
+        self.mutate_guard(|guard| guard.rewriting = rewriting);
+    }
+
     /// Invalidate discovery snapshots without changing the published values.
     /// Platform guard backends use this after an externally visible resolver
     /// file write: the write itself cannot participate in this registry's
@@ -265,6 +281,11 @@ pub fn register_system_dns_guard(reserved_ips: BTreeSet<IpAddr>) -> SystemDnsGua
     let registration = insert_entry(Entry {
         guard: Some(GuardEntry {
             reserved_ips,
+            // Guards are registered immediately before their platform override
+            // is installed. Until the backend reports completion the rewrite
+            // window is the conservative default; non-file platforms simply do
+            // not consume this bit.
+            rewriting: true,
             ..GuardEntry::default()
         }),
         ..Entry::default()

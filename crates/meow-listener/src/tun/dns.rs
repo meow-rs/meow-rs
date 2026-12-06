@@ -191,6 +191,11 @@ impl DnsGuard {
                     // invalidated pre-install snapshots; this completion bump
                     // invalidates any sample taken while the write was in
                     // progress, so no post-write query can reuse that stub.
+                    // Once the marked file exists, the narrow rewrite-window
+                    // bit must end: residual guard ownership after a later
+                    // loss of file control is not a reason to suppress an
+                    // independently managed loopback stub.
+                    system_dns_registration.set_rewriting(false);
                     system_dns_registration.invalidate();
                     debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
                     Some(Self {

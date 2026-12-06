@@ -789,7 +789,7 @@ pub(crate) mod linux {
                 active
             };
             let mut servers = parse_resolv_conf(&selected);
-            if guard_active || state.guard_active {
+            if guard_active || state.guard_rewriting {
                 // During a guard override a loopback stub can recursively
                 // consume the same overridden system view meow is trying to
                 // escape — and once the registry shows the guard installing,
@@ -993,6 +993,39 @@ mod tests {
     /// stub, because they can be reused after the rewrite lands and before
     /// the completion invalidate — a window in which the stub forwards
     /// through the overridden system view back into meow.
+    /// Residual guard registrations keep exact injected/reserved exclusions
+    /// alive after a failed restore, but they must not keep treating every
+    /// unmanaged loopback stub as recursive. Once the rewrite window is over
+    /// and the active file carries no meow marker, an independent stub owned
+    /// by the network manager is a legal upstream again.
+    #[tokio::test]
+    async fn linux_residual_guard_does_not_filter_independent_unmarked_stub() {
+        let _serial = SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("resolv.conf");
+        let sidecar = dir.path().join("backup");
+        std::fs::write(&active, "nameserver 127.0.0.53\n").unwrap();
+        let backend: Arc<dyn SystemDnsBackend> = Arc::new(linux::LinuxBackend::fixture(
+            active.clone(),
+            sidecar.clone(),
+        ));
+        let clock: Arc<dyn MonoClock> = Arc::new(TestClock::new());
+        let system = SystemDns::for_test(backend, clock);
+        let guard = meow_common::register_system_dns_guard(std::collections::BTreeSet::from([ip(
+            "198.18.0.1",
+        )]));
+        guard.set_injected(std::collections::BTreeSet::from([ip("127.0.0.1")]));
+        // Restore/teardown has ended. The registration is residual only;
+        // the file is now independently managed and unmarked.
+        guard.set_rewriting(false);
+        assert_eq!(
+            system.endpoints().await.unwrap().as_slice(),
+            &["127.0.0.53:53".parse().unwrap()],
+            "an unmarked independently managed stub must remain visible"
+        );
+        drop(guard);
+    }
+
     #[tokio::test]
     async fn linux_install_window_snapshots_carry_no_stub() {
         let _serial = SERIAL.lock().await;
@@ -1040,6 +1073,10 @@ mod tests {
         .unwrap();
         assert!(system.endpoints().await.is_err());
 
+        // Production marks the rewrite window complete once the file write
+        // lands. The marker — not residual registry ownership — now selects
+        // and filters the sidecar baseline.
+        guard.set_rewriting(false);
         // Completion invalidates; the sidecar baseline becomes visible and
         // the stub is still filtered from it.
         guard.invalidate();
