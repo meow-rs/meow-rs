@@ -710,7 +710,7 @@ mod macos {
     use core_foundation::base::TCFType;
     use core_foundation::string::CFString;
     use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
-    use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFTypeRef};
+    use core_foundation_sys::base::{Boolean, CFGetTypeID, CFRelease, CFTypeRef};
     use core_foundation_sys::dictionary::{
         kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreateMutable,
         CFDictionaryCreateMutableCopy, CFDictionaryGetValue, CFDictionaryRemoveValue,
@@ -718,6 +718,7 @@ mod macos {
     };
     use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
     use system_configuration_sys::network_configuration::{
+        SCNetworkProtocolGetConfiguration, SCNetworkProtocolRef, SCNetworkProtocolSetConfiguration,
         SCNetworkServiceAddProtocolType, SCNetworkServiceCopy, SCNetworkServiceCopyAll,
         SCNetworkServiceCopyProtocol, SCNetworkServiceGetEnabled, SCNetworkServiceGetName,
         SCNetworkServiceGetServiceID, SCNetworkServiceRef,
@@ -754,38 +755,155 @@ mod macos {
         service_id: String,
     }
 
-    struct Preferences(SCPreferencesRef);
+    /// SystemConfiguration calls the DNS write path depends on. Production
+    /// uses the framework directly; tests substitute a fake so the exact
+    /// FFI sequence — object ownership included — is observable without
+    /// touching the host network configuration.
+    trait ScApi {
+        unsafe fn create_preferences(&self) -> SCPreferencesRef;
+        unsafe fn release_object(&self, object: CFTypeRef);
+        unsafe fn lock_preferences(&self, prefs: SCPreferencesRef, wait: Boolean) -> Boolean;
+        unsafe fn unlock_preferences(&self, prefs: SCPreferencesRef) -> Boolean;
+        unsafe fn commit_preferences(&self, prefs: SCPreferencesRef) -> Boolean;
+        unsafe fn apply_preferences(&self, prefs: SCPreferencesRef) -> Boolean;
+        unsafe fn copy_service(
+            &self,
+            prefs: SCPreferencesRef,
+            service_id: CFStringRef,
+        ) -> SCNetworkServiceRef;
+        unsafe fn copy_protocol(
+            &self,
+            service: SCNetworkServiceRef,
+            protocol_type: CFStringRef,
+        ) -> SCNetworkProtocolRef;
+        unsafe fn add_protocol_type(
+            &self,
+            service: SCNetworkServiceRef,
+            protocol_type: CFStringRef,
+        ) -> Boolean;
+        unsafe fn protocol_configuration(
+            &self,
+            protocol: SCNetworkProtocolRef,
+        ) -> core_foundation_sys::dictionary::CFDictionaryRef;
+        unsafe fn set_protocol_configuration(
+            &self,
+            protocol: SCNetworkProtocolRef,
+            config: core_foundation_sys::dictionary::CFDictionaryRef,
+        ) -> Boolean;
+    }
 
-    impl Preferences {
-        fn create() -> Option<Self> {
+    struct RealScApi;
+    static REAL_SC_API: RealScApi = RealScApi;
+
+    impl ScApi for RealScApi {
+        unsafe fn create_preferences(&self) -> SCPreferencesRef {
             let app = CFString::new("meow-dns-guard");
-            let prefs =
-                unsafe { SCPreferencesCreate(ptr::null(), app.as_concrete_TypeRef(), ptr::null()) };
-            (!prefs.is_null()).then_some(Self(prefs))
+            unsafe { SCPreferencesCreate(ptr::null(), app.as_concrete_TypeRef(), ptr::null()) }
+        }
+
+        unsafe fn release_object(&self, object: CFTypeRef) {
+            unsafe { CFRelease(object) };
+        }
+
+        unsafe fn lock_preferences(&self, prefs: SCPreferencesRef, wait: Boolean) -> Boolean {
+            unsafe { SCPreferencesLock(prefs, wait) }
+        }
+
+        unsafe fn unlock_preferences(&self, prefs: SCPreferencesRef) -> Boolean {
+            unsafe { SCPreferencesUnlock(prefs) }
+        }
+
+        unsafe fn commit_preferences(&self, prefs: SCPreferencesRef) -> Boolean {
+            unsafe { SCPreferencesCommitChanges(prefs) }
+        }
+
+        unsafe fn apply_preferences(&self, prefs: SCPreferencesRef) -> Boolean {
+            unsafe { SCPreferencesApplyChanges(prefs) }
+        }
+
+        unsafe fn copy_service(
+            &self,
+            prefs: SCPreferencesRef,
+            service_id: CFStringRef,
+        ) -> SCNetworkServiceRef {
+            unsafe { SCNetworkServiceCopy(prefs, service_id) }
+        }
+
+        unsafe fn copy_protocol(
+            &self,
+            service: SCNetworkServiceRef,
+            protocol_type: CFStringRef,
+        ) -> SCNetworkProtocolRef {
+            unsafe { SCNetworkServiceCopyProtocol(service, protocol_type) }
+        }
+
+        unsafe fn add_protocol_type(
+            &self,
+            service: SCNetworkServiceRef,
+            protocol_type: CFStringRef,
+        ) -> Boolean {
+            unsafe { SCNetworkServiceAddProtocolType(service, protocol_type) }
+        }
+
+        unsafe fn protocol_configuration(
+            &self,
+            protocol: SCNetworkProtocolRef,
+        ) -> core_foundation_sys::dictionary::CFDictionaryRef {
+            unsafe { SCNetworkProtocolGetConfiguration(protocol) }
+        }
+
+        unsafe fn set_protocol_configuration(
+            &self,
+            protocol: SCNetworkProtocolRef,
+            config: core_foundation_sys::dictionary::CFDictionaryRef,
+        ) -> Boolean {
+            unsafe { SCNetworkProtocolSetConfiguration(protocol, config) }
+        }
+    }
+
+    struct Preferences<'a> {
+        raw: SCPreferencesRef,
+        api: &'a dyn ScApi,
+    }
+
+    impl<'a> Preferences<'a> {
+        fn create(api: &'a dyn ScApi) -> Option<Self> {
+            let prefs = unsafe { api.create_preferences() };
+            if prefs.is_null() {
+                None
+            } else {
+                Some(Self { raw: prefs, api })
+            }
         }
 
         fn lock(&self) -> io::Result<PreferencesLock<'_>> {
-            if unsafe { SCPreferencesLock(self.0, 1) } == 0 {
+            if unsafe { self.api.lock_preferences(self.raw, 1) } == 0 {
                 return Err(io::Error::other(
                     "SCPreferencesLock failed (another preferences writer holds the lock)",
                 ));
             }
-            Ok(PreferencesLock(self))
+            Ok(PreferencesLock {
+                raw: self.raw,
+                api: self.api,
+            })
         }
     }
 
-    impl Drop for Preferences {
+    impl Drop for Preferences<'_> {
         fn drop(&mut self) {
-            unsafe { CFRelease(self.0 as CFTypeRef) };
+            unsafe { self.api.release_object(self.raw as CFTypeRef) };
         }
     }
 
-    struct PreferencesLock<'a>(&'a Preferences);
+    struct PreferencesLock<'a> {
+        raw: SCPreferencesRef,
+        api: &'a dyn ScApi,
+    }
 
     impl Drop for PreferencesLock<'_> {
         fn drop(&mut self) {
             unsafe {
-                SCPreferencesUnlock((self.0).0);
+                self.api.unlock_preferences(self.raw);
             }
         }
     }
@@ -799,18 +917,16 @@ mod macos {
         Some(unsafe { CFString::wrap_under_get_rule(raw) }.to_string())
     }
 
-    fn copy_dns_protocol(
-        service: SCNetworkServiceRef,
-    ) -> system_configuration_sys::network_configuration::SCNetworkProtocolRef {
+    fn copy_dns_protocol(api: &dyn ScApi, service: SCNetworkServiceRef) -> SCNetworkProtocolRef {
         unsafe {
             let protocol_type = kSCNetworkProtocolTypeDNS;
-            let mut protocol = SCNetworkServiceCopyProtocol(service, protocol_type);
+            let mut protocol = api.copy_protocol(service, protocol_type);
             // A service can exist before its DNS protocol entity has ever
             // been materialized. Absence means automatic DNS on the read
             // path; on the write path establish the protocol object first,
             // exactly as the configuration API expects.
-            if protocol.is_null() && SCNetworkServiceAddProtocolType(service, protocol_type) != 0 {
-                protocol = SCNetworkServiceCopyProtocol(service, protocol_type);
+            if protocol.is_null() && api.add_protocol_type(service, protocol_type) != 0 {
+                protocol = api.copy_protocol(service, protocol_type);
             }
             protocol
         }
@@ -827,17 +943,19 @@ mod macos {
     ) -> io::Result<Option<Vec<IpAddr>>> {
         unsafe {
             let service_id_cf = CFString::new(service_id);
-            let service = SCNetworkServiceCopy(prefs.0, service_id_cf.as_concrete_TypeRef());
+            let service = prefs
+                .api
+                .copy_service(prefs.raw, service_id_cf.as_concrete_TypeRef());
             if service.is_null() {
                 return Ok(None);
             }
             let result = (|| {
-                let protocol = copy_dns_protocol(service);
+                let protocol = copy_dns_protocol(prefs.api, service);
                 if protocol.is_null() {
                     return Ok(Some(Vec::new()));
                 }
                 let servers = (|| {
-                    let config = system_configuration_sys::network_configuration::SCNetworkProtocolGetConfiguration(protocol);
+                    let config = prefs.api.protocol_configuration(protocol);
                     if config.is_null() {
                         return Ok(Vec::new());
                     }
@@ -870,10 +988,10 @@ mod macos {
                     }
                     Ok(servers)
                 })();
-                CFRelease(protocol as CFTypeRef);
+                prefs.api.release_object(protocol as CFTypeRef);
                 servers.map(Some)
             })();
-            CFRelease(service as CFTypeRef);
+            prefs.api.release_object(service as CFTypeRef);
             result
         }
     }
@@ -884,8 +1002,8 @@ mod macos {
     /// is semantically irrelevant.
     pub(super) fn enumerate_services() -> Option<Vec<(String, String)>> {
         unsafe {
-            let prefs = Preferences::create()?;
-            let services = SCNetworkServiceCopyAll(prefs.0);
+            let prefs = Preferences::create(&REAL_SC_API)?;
+            let services = SCNetworkServiceCopyAll(prefs.raw);
             if services.is_null() {
                 return Some(Vec::new());
             }
@@ -911,7 +1029,7 @@ mod macos {
         let identities = enumerate_services().ok_or_else(|| {
             io::Error::other("SystemConfiguration preferences session unavailable")
         })?;
-        let prefs = Preferences::create().ok_or_else(|| {
+        let prefs = Preferences::create(&REAL_SC_API).ok_or_else(|| {
             io::Error::other("SystemConfiguration preferences session unavailable")
         })?;
         let mut result = Vec::with_capacity(identities.len());
@@ -947,27 +1065,35 @@ mod macos {
     /// name parameter or fallback: `networksetup` is name-keyed, which is
     /// the same-named-replacement cross-write this backend removes.
     pub(super) fn set_dns_for_service(service_id: &str, servers: &[IpAddr]) -> io::Result<bool> {
+        set_dns_for_service_with_api(service_id, servers, &REAL_SC_API)
+    }
+
+    fn set_dns_for_service_with_api(
+        service_id: &str,
+        servers: &[IpAddr],
+        api: &dyn ScApi,
+    ) -> io::Result<bool> {
         use core_foundation::array::CFArray;
 
         unsafe {
-            let prefs = Preferences::create().ok_or_else(|| {
+            let prefs = Preferences::create(api).ok_or_else(|| {
                 io::Error::other("SystemConfiguration preferences session unavailable")
             })?;
             let _lock = prefs.lock()?;
             let service_id_cf = CFString::new(service_id);
-            let service = SCNetworkServiceCopy(prefs.0, service_id_cf.as_concrete_TypeRef());
+            let service = api.copy_service(prefs.raw, service_id_cf.as_concrete_TypeRef());
             if service.is_null() {
                 return Ok(false);
             }
             let result = (|| {
-                let protocol = copy_dns_protocol(service);
+                let protocol = copy_dns_protocol(api, service);
                 if protocol.is_null() {
                     return Err(io::Error::other(
                         "could not create the service's DNS protocol entity",
                     ));
                 }
                 let write_result = (|| {
-                    let existing = system_configuration_sys::network_configuration::SCNetworkProtocolGetConfiguration(protocol);
+                    let existing = api.protocol_configuration(protocol);
                     let config = if existing.is_null() {
                         CFDictionaryCreateMutable(
                             ptr::null(),
@@ -994,32 +1120,263 @@ mod macos {
                         let array = CFArray::from_CFTypes(&strings);
                         CFDictionarySetValue(config, key, array.as_concrete_TypeRef() as _);
                     }
-                    let configured = system_configuration_sys::network_configuration::SCNetworkProtocolSetConfiguration(
-                        protocol, config,
-                    );
-                    CFRelease(config as CFTypeRef);
+                    let configured = api.set_protocol_configuration(protocol, config);
+                    api.release_object(config as CFTypeRef);
                     if configured == 0 {
                         return Err(io::Error::other(
                             "SCNetworkProtocolSetConfiguration rejected the DNS configuration",
                         ));
                     }
-                    if SCPreferencesCommitChanges(prefs.0) == 0 {
+                    if api.commit_preferences(prefs.raw) == 0 {
                         return Err(io::Error::other(
                             "SCPreferencesCommitChanges failed (permission denied or preferences unavailable)",
                         ));
                     }
-                    if SCPreferencesApplyChanges(prefs.0) == 0 {
+                    if api.apply_preferences(prefs.raw) == 0 {
                         return Err(io::Error::other(
                             "SCPreferencesApplyChanges failed after committing the DNS configuration",
                         ));
                     }
                     Ok(())
                 })();
-                CFRelease(protocol as CFTypeRef);
+                api.release_object(protocol as CFTypeRef);
                 write_result
             })();
-            CFRelease(service as CFTypeRef);
+            api.release_object(service as CFTypeRef);
             result.map(|()| true)
+        }
+    }
+
+    #[cfg(test)]
+    mod write_api_tests {
+        use super::*;
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        struct FakeService {
+            has_protocol: bool,
+        }
+
+        struct FakeObject {
+            service_id: Option<String>,
+        }
+
+        /// A scriptable SystemConfiguration boundary. Fake SC objects are
+        /// real heap allocations (so object lifetimes are honest), while the
+        /// dictionaries produced by the production write path remain real
+        /// CoreFoundation objects and are released through the real CFRelease.
+        struct FakeScApi {
+            create_null: bool,
+            lock_result: Boolean,
+            commit_result: Boolean,
+            apply_result: Boolean,
+            configure_result: Boolean,
+            objects: Mutex<HashSet<usize>>,
+            services: Mutex<HashMap<String, FakeService>>,
+            writes: Mutex<Vec<(String, Vec<String>)>>,
+            events: Mutex<Vec<&'static str>>,
+            null_releases: AtomicUsize,
+        }
+
+        impl FakeScApi {
+            fn new(service_ids: &[&str]) -> Self {
+                Self {
+                    create_null: false,
+                    lock_result: 1,
+                    commit_result: 1,
+                    apply_result: 1,
+                    configure_result: 1,
+                    objects: Mutex::new(HashSet::new()),
+                    services: Mutex::new(
+                        service_ids
+                            .iter()
+                            .map(|id| ((*id).to_string(), FakeService { has_protocol: true }))
+                            .collect(),
+                    ),
+                    writes: Mutex::new(Vec::new()),
+                    events: Mutex::new(Vec::new()),
+                    null_releases: AtomicUsize::new(0),
+                }
+            }
+
+            fn event(&self, event: &'static str) {
+                self.events.lock().unwrap().push(event);
+            }
+
+            fn alloc_object(&self, service_id: Option<String>) -> CFTypeRef {
+                let object = Box::new(FakeObject { service_id });
+                let raw = Box::into_raw(object) as CFTypeRef;
+                self.objects.lock().unwrap().insert(raw as usize);
+                raw
+            }
+
+            fn object_service_id(&self, object: CFTypeRef) -> Option<String> {
+                if !self.objects.lock().unwrap().contains(&(object as usize)) {
+                    return None;
+                }
+                unsafe { (*(object as *const FakeObject)).service_id.clone() }
+            }
+
+            fn written_servers(
+                config: core_foundation_sys::dictionary::CFDictionaryRef,
+            ) -> Vec<String> {
+                let raw_servers = unsafe {
+                    CFDictionaryGetValue(
+                        config,
+                        kSCPropNetDNSServerAddresses as *const core::ffi::c_void,
+                    )
+                };
+                if raw_servers.is_null() {
+                    return Vec::new();
+                }
+                let mut servers = Vec::new();
+                for index in 0..unsafe { CFArrayGetCount(raw_servers as _) } {
+                    let raw = unsafe { CFArrayGetValueAtIndex(raw_servers as _, index) };
+                    if let Some(text) = cf_string(raw as CFStringRef) {
+                        servers.push(text);
+                    }
+                }
+                servers
+            }
+        }
+
+        impl ScApi for FakeScApi {
+            unsafe fn create_preferences(&self) -> SCPreferencesRef {
+                self.event("create");
+                if self.create_null {
+                    ptr::null()
+                } else {
+                    self.alloc_object(None) as SCPreferencesRef
+                }
+            }
+
+            unsafe fn release_object(&self, object: CFTypeRef) {
+                if object.is_null() {
+                    self.null_releases.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                if self.objects.lock().unwrap().remove(&(object as usize)) {
+                    drop(unsafe { Box::from_raw(object as *mut FakeObject) });
+                } else {
+                    unsafe { CFRelease(object) };
+                }
+            }
+
+            unsafe fn lock_preferences(&self, _prefs: SCPreferencesRef, _wait: Boolean) -> Boolean {
+                self.event("lock");
+                self.lock_result
+            }
+
+            unsafe fn unlock_preferences(&self, _prefs: SCPreferencesRef) -> Boolean {
+                self.event("unlock");
+                1
+            }
+
+            unsafe fn commit_preferences(&self, _prefs: SCPreferencesRef) -> Boolean {
+                self.event("commit");
+                self.commit_result
+            }
+
+            unsafe fn apply_preferences(&self, _prefs: SCPreferencesRef) -> Boolean {
+                self.event("apply");
+                self.apply_result
+            }
+
+            unsafe fn copy_service(
+                &self,
+                _prefs: SCPreferencesRef,
+                service_id: CFStringRef,
+            ) -> SCNetworkServiceRef {
+                self.event("copy-service");
+                let Some(service_id) = cf_string(service_id) else {
+                    return ptr::null();
+                };
+                if !self.services.lock().unwrap().contains_key(&service_id) {
+                    return ptr::null();
+                }
+                self.alloc_object(Some(service_id)) as SCNetworkServiceRef
+            }
+
+            unsafe fn copy_protocol(
+                &self,
+                service: SCNetworkServiceRef,
+                _protocol_type: CFStringRef,
+            ) -> SCNetworkProtocolRef {
+                self.event("copy-protocol");
+                let Some(service_id) = self.object_service_id(service as CFTypeRef) else {
+                    return ptr::null();
+                };
+                let has_protocol = self
+                    .services
+                    .lock()
+                    .unwrap()
+                    .get(&service_id)
+                    .is_some_and(|service| service.has_protocol);
+                if has_protocol {
+                    self.alloc_object(Some(service_id)) as SCNetworkProtocolRef
+                } else {
+                    ptr::null()
+                }
+            }
+
+            unsafe fn add_protocol_type(
+                &self,
+                service: SCNetworkServiceRef,
+                _protocol_type: CFStringRef,
+            ) -> Boolean {
+                self.event("add-protocol");
+                let Some(service_id) = self.object_service_id(service as CFTypeRef) else {
+                    return 0;
+                };
+                if let Some(service) = self.services.lock().unwrap().get_mut(&service_id) {
+                    service.has_protocol = true;
+                }
+                1
+            }
+
+            unsafe fn protocol_configuration(
+                &self,
+                _protocol: SCNetworkProtocolRef,
+            ) -> core_foundation_sys::dictionary::CFDictionaryRef {
+                self.event("get-configuration");
+                ptr::null()
+            }
+
+            unsafe fn set_protocol_configuration(
+                &self,
+                protocol: SCNetworkProtocolRef,
+                config: core_foundation_sys::dictionary::CFDictionaryRef,
+            ) -> Boolean {
+                self.event("set-configuration");
+                let service_id = self
+                    .object_service_id(protocol as CFTypeRef)
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push((service_id, Self::written_servers(config)));
+                self.configure_result
+            }
+        }
+
+        #[test]
+        fn null_preferences_session_is_an_error_without_owner_release() {
+            let mut fake = FakeScApi::new(&["SERVICE-UUID"]);
+            fake.create_null = true;
+            let err = set_dns_for_service_with_api(
+                "SERVICE-UUID",
+                &[IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 1))],
+                &fake,
+            )
+            .expect_err("a null preferences session must be an ordinary error");
+            assert!(err.to_string().contains("preferences session unavailable"));
+            assert_eq!(
+                fake.null_releases.load(Ordering::SeqCst),
+                0,
+                "a null SCPreferencesRef must never be wrapped in the CFRelease owner"
+            );
+            assert!(fake.events.lock().unwrap().as_slice() == ["create"]);
         }
     }
 
