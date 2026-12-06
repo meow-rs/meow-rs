@@ -527,7 +527,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(member, "direct", "the ip-keyed dial must select the direct member");
+        assert_eq!(
+            member, "direct",
+            "the ip-keyed dial must select the direct member"
+        );
         assert_eq!(
             target,
             UdpTarget::Addr(std::net::SocketAddr::new(ip, PORT)),

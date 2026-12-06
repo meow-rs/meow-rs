@@ -1098,8 +1098,16 @@ mod tests {
     async fn transparent_dialer_proxy_udp_classifies_through_to_its_front() {
         use meow_proxy::dialer::{DialerTarget, ProxyRegistry};
         let registry = ProxyRegistry::default();
-        let remote_front = udp_typed("remote-front", AdapterType::Vless, Arc::new(std::sync::Mutex::new(None)));
-        let direct_front = udp_typed("direct-front", AdapterType::Direct, Arc::new(std::sync::Mutex::new(None)));
+        let remote_front = udp_typed(
+            "remote-front",
+            AdapterType::Vless,
+            Arc::new(std::sync::Mutex::new(None)),
+        );
+        let direct_front = udp_typed(
+            "direct-front",
+            AdapterType::Direct,
+            Arc::new(std::sync::Mutex::new(None)),
+        );
         let mut fronts: HashMap<smol_str::SmolStr, Arc<dyn Proxy>> = HashMap::new();
         fronts.insert("remote-front".into(), remote_front);
         fronts.insert("direct-front".into(), direct_front);
@@ -1111,7 +1119,11 @@ mod tests {
             m
         };
         for (front, expect_local) in [("remote-front", false), ("direct-front", true)] {
-            let inner = udp_typed("inner-direct", AdapterType::Direct, Arc::new(std::sync::Mutex::new(None)));
+            let inner = udp_typed(
+                "inner-direct",
+                AdapterType::Direct,
+                Arc::new(std::sync::Mutex::new(None)),
+            );
             let proxy_dpa: Arc<dyn Proxy> = Arc::new(meow_proxy::DialerProxyAdapter::new(
                 inner,
                 DialerTarget::new(front, &registry),
@@ -1132,7 +1144,11 @@ mod tests {
     /// already classifies local. The walker must agree with that default.
     #[tokio::test]
     async fn leaf_masque_classifies_local_in_the_walker() {
-        let masque = udp_typed("masque", AdapterType::Masque, Arc::new(std::sync::Mutex::new(None)));
+        let masque = udp_typed(
+            "masque",
+            AdapterType::Masque,
+            Arc::new(std::sync::Mutex::new(None)),
+        );
         let as_adapter = Arc::clone(&masque) as Arc<dyn ProxyAdapter>;
         let mut meta = upstream_meta("192.0.2.53");
         meta.network = Network::Udp;
@@ -1234,14 +1250,16 @@ mod tests {
         host_shape.network = Network::Udp;
         host_shape.host = "dns.example.com".into();
         assert_eq!(
-            lb.unwrap_proxy(&host_shape, false).map(|p| p.name().to_string()),
+            lb.unwrap_proxy(&host_shape, false)
+                .map(|p| p.name().to_string()),
             Some("lb-direct".to_string()),
             "the host key must select the direct member"
         );
         let mut ip_shape = host_shape.clone();
         ip_shape.host = smol_str::SmolStr::default();
         assert_eq!(
-            lb.unwrap_proxy(&ip_shape, false).map(|p| p.name().to_string()),
+            lb.unwrap_proxy(&ip_shape, false)
+                .map(|p| p.name().to_string()),
             Some("lb-remote".to_string()),
             "the bootstrap-ip key must select the remote member"
         );
