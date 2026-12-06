@@ -323,11 +323,17 @@ fn scoped_state_snapshot(scope: &SystemDnsScope) -> SystemDnsStateSnapshot {
     snapshot
         .fake_ip_nets
         .extend(scope.fake_ip_nets.iter().copied());
+    let bound_addrs: BTreeSet<SocketAddr> = snapshot
+        .listeners
+        .iter()
+        .map(|listener| listener.addr)
+        .collect();
     snapshot.listeners.extend(
         scope
             .listeners
             .iter()
             .copied()
+            .filter(|addr| !bound_addrs.contains(addr))
             .map(meow_common::SystemDnsListener::conservative),
     );
     snapshot.fake_ip_nets.sort_unstable();
@@ -946,6 +952,38 @@ mod tests {
         assert!(a.is_ok());
         assert!(b.is_ok());
         assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn scoped_candidate_listener_yields_to_real_socket_metadata() {
+        let _serial = SERIAL.lock().await;
+        let candidate: SocketAddr = "[::]:53".parse().unwrap();
+        let scope = SystemDnsScope {
+            fake_ip_nets: Vec::new(),
+            listeners: vec![candidate],
+        };
+        assert!(scoped_state_snapshot(&scope)
+            .listeners
+            .iter()
+            .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack));
+        let registration = meow_common::register_system_dns_exclusions(
+            Vec::new(),
+            BTreeSet::new(),
+            vec![meow_common::SystemDnsListener::new(candidate, false)],
+        );
+        let snapshot = scoped_state_snapshot(&scope);
+        assert!(
+            !snapshot
+                .listeners
+                .iter()
+                .any(|listener| listener.addr == candidate && listener.wildcard_dual_stack),
+            "candidate conservative metadata must not overshadow the bound socket: {snapshot:?}"
+        );
+        assert!(snapshot
+            .listeners
+            .iter()
+            .any(|listener| listener.addr == candidate && !listener.wildcard_dual_stack));
+        drop(registration);
     }
 
     #[test]
