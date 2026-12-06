@@ -53,10 +53,16 @@ struct Entry {
     excluded_ips: BTreeSet<IpAddr>,
     listeners: Vec<SystemDnsListener>,
     guard: Option<GuardEntry>,
-    /// Addresses retained only because a resolver-file rollback failed.
-    /// They have no RAII owner: their lifetime ends when any guard proves
-    /// the file has been restored to an unmarked baseline.
-    residual_guard_exclusions: bool,
+    /// Addresses retained only because a resolver-file rollback failed,
+    /// keyed by the canonical resolver-file target they belong to. They
+    /// have no RAII owner: their lifetime ends when the guard of that same
+    /// target proves the file is no longer meow's override — either by
+    /// restoring the baseline or by observing that an external owner took
+    /// over. Keying by target is what keeps one platform file's residuals
+    /// from being batch-deleted by another file's restore, and what lets an
+    /// external takeover release them instead of filtering a legitimate
+    /// reinstalled resolver forever.
+    residual_guard_target: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -80,10 +86,6 @@ pub struct SystemDnsStateSnapshot {
     pub version: u64,
     pub fake_ip_nets: Vec<IpNet>,
     pub excluded_ips: BTreeSet<IpAddr>,
-    /// Local interface addresses captured in the same publication snapshot.
-    /// UDP tombstone classification consumes this immutable view instead of
-    /// enumerating interfaces synchronously on an async first datagram.
-    pub local_interface_ips: BTreeSet<IpAddr>,
     pub listeners: Vec<SystemDnsListener>,
     pub guard_reserved_ips: BTreeSet<IpAddr>,
     pub guard_injected_ips: BTreeSet<IpAddr>,
@@ -128,27 +130,6 @@ pub fn try_lock_system_dns_publication() -> Option<MutexGuard<'static, ()>> {
     PUBLICATION.get_or_init(|| Mutex::new(())).try_lock()
 }
 
-fn local_interface_ips() -> BTreeSet<IpAddr> {
-    let mut out = BTreeSet::from([
-        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-    ]);
-    if let Ok(interfaces) = getifaddrs::getifaddrs() {
-        for interface in interfaces {
-            use getifaddrs::Address;
-            let ip = match interface.address {
-                Address::V4(addr) => Some(IpAddr::V4(addr.address)),
-                Address::V6(addr) => Some(IpAddr::V6(addr.address)),
-                _ => None,
-            };
-            if let Some(ip) = ip {
-                out.insert(ip.to_canonical());
-            }
-        }
-    }
-    out
-}
-
 fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
     let mut fake_ip_nets = Vec::new();
     let mut excluded_ips = BTreeSet::new();
@@ -185,7 +166,6 @@ fn snapshot_from(state: &State) -> SystemDnsStateSnapshot {
         version: state.version,
         fake_ip_nets,
         excluded_ips,
-        local_interface_ips: local_interface_ips(),
         listeners,
         guard_reserved_ips,
         guard_injected_ips,
@@ -241,7 +221,7 @@ pub fn register_system_dns_exclusions(
         excluded_ips,
         listeners,
         guard: None,
-        residual_guard_exclusions: false,
+        residual_guard_target: None,
     })
 }
 
@@ -340,7 +320,7 @@ impl SystemDnsGuardInstall {
     /// published before the in-progress guard is dropped, and it carries no
     /// `rewriting` bit: a finished rollback failure must not make every later
     /// loopback-stub sample look like an active rewrite.
-    pub fn preserve_residual_exclusions(self) {
+    pub fn preserve_residual_exclusions(self, target: std::path::PathBuf) {
         let _publication = lock_system_dns_publication();
         let residual_ips = {
             let state = state().read();
@@ -362,27 +342,29 @@ impl SystemDnsGuardInstall {
         }
         let residual = insert_entry(Entry {
             excluded_ips: residual_ips,
-            residual_guard_exclusions: true,
+            residual_guard_target: Some(target),
             ..Entry::default()
         });
         std::mem::forget(residual);
     }
 }
 
-/// Retire rollback-failure residuals after a guard has verifiably restored
-/// the resolver file to its unmarked baseline. The exclusion addresses are
-/// dangerous only while meow's injected file may still be visible; once that
-/// file is gone they must not keep filtering a legitimate system resolver
-/// that later reuses the same address.
-pub fn retire_residual_system_dns_guard_exclusions() {
-    // The file restore has already happened under the platform guard's file
+/// Retire rollback-failure residuals belonging to one canonical resolver
+/// target after that file verifiably left meow ownership — restored to its
+/// unmarked baseline or observably taken over by an external writer. The
+/// exclusion addresses are dangerous only while meow's injected file may
+/// still be visible; once it is gone they must not keep filtering a
+/// legitimate system resolver that later reuses the same address. Residuals
+/// keyed to a different canonical target are untouched.
+pub fn retire_residual_system_dns_guard_exclusions_for_target(target: &std::path::Path) {
+    // The file decision has already happened under the platform guard's file
     // lock; this is only a registry mutation, so it must not lengthen the
     // synchronous first-packet publication critical section.
     let mut state = state().write();
     let before = state.entries.len();
-    state
-        .entries
-        .retain(|_, entry| !entry.residual_guard_exclusions);
+    state.entries.retain(|_, entry| {
+        entry.residual_guard_target.as_deref() != Some(target)
+    });
     if state.entries.len() != before {
         state.version = state.version.wrapping_add(1);
     }

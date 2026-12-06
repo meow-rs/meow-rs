@@ -47,6 +47,7 @@ pub mod replay_window;
 pub mod rule;
 pub mod sniffer;
 pub mod socket_protect;
+pub mod system_dns_journal;
 pub mod system_dns_state;
 pub mod tcp_opts;
 pub mod traffic;
@@ -112,9 +113,14 @@ pub use socket_protect::{
     routing_mark_pinned, set_global_interface_name, set_global_ua, set_routing_mark, BrutalCarrier,
     DialerOpts, GlobalDialerOpts, IpVersion, RoutingMarkPin, DEFAULT_USER_AGENT,
 };
+pub use system_dns_journal::{
+    decode_system_dns_backup_journal, encode_system_dns_backup_journal,
+    parse_system_dns_backup_sidecar, read_system_dns_backup_journal, system_dns_journal_payload_is_usable,
+    SystemDnsBackupJournal, SystemDnsJournalState,
+};
 pub use system_dns_state::{
     begin_system_dns_guard_install, lock_system_dns_publication, register_system_dns_exclusions,
-    register_system_dns_guard, retire_residual_system_dns_guard_exclusions,
+    register_system_dns_guard, retire_residual_system_dns_guard_exclusions_for_target,
     system_dns_state_snapshot, system_dns_state_version, try_lock_system_dns_publication,
     SystemDnsGuardInstall, SystemDnsGuardRegistration, SystemDnsListener, SystemDnsRegistration,
     SystemDnsStateSnapshot,
