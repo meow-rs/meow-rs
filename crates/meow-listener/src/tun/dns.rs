@@ -2021,6 +2021,12 @@ pub(crate) mod linux {
         /// hook recreates the target path with these bytes.
         static VACATE_WRITE_TARGET: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>> =
             const { std::cell::RefCell::new(None) };
+        /// Holds an already-open writer for the original inode and writes
+        /// through it after that inode has become the unique witness. This
+        /// reproduces a network manager whose open FD follows the rename.
+        static WITNESS_OPEN_FD_WRITE: std::cell::RefCell<
+            Option<(PathBuf, fs::File, Vec<u8>)>,
+        > = const { std::cell::RefCell::new(None) };
     }
 
     static RESOLV_CONF_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -2123,6 +2129,17 @@ pub(crate) mod linux {
     fn write_into_next_vacancy_for_test(logical_path: &Path, bytes: &[u8]) {
         VACATE_WRITE_TARGET.with(|target| {
             *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec()));
+        });
+    }
+
+    #[cfg(test)]
+    fn write_witness_through_open_fd_for_test(logical_path: &Path, bytes: &[u8]) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(logical_path)
+            .expect("open pre-vacate writer");
+        WITNESS_OPEN_FD_WRITE.with(|target| {
+            *target.borrow_mut() = Some((logical_path.to_path_buf(), file, bytes.to_vec()));
         });
     }
 
@@ -2396,6 +2413,33 @@ pub(crate) mod linux {
                 libc::AT_FDCWD,
                 to_c.as_ptr(),
                 libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Atomically exchange two pathnames. When an external writer modified
+    /// the witness inode through an already-open FD, this is the only way to
+    /// put that inode back at the target and move the guard replacement aside
+    /// without either overwriting one of them or exposing a second vacancy.
+    fn rename_exchange_at(first: &Path, second: &Path) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let first_c = std::ffi::CString::new(first.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("resolv.conf witness path contains NUL"))?;
+        let second_c = std::ffi::CString::new(second.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("resolv.conf path contains NUL"))?;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                first_c.as_ptr(),
+                libc::AT_FDCWD,
+                second_c.as_ptr(),
+                libc::RENAME_EXCHANGE,
             )
         };
         if rc == 0 {
@@ -2776,6 +2820,29 @@ pub(crate) mod linux {
                 return Err(error);
             }
         };
+        #[cfg(test)]
+        if let Some((file, bytes)) = WITNESS_OPEN_FD_WRITE.with(|target| {
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(path, _, _)| path == logical_path);
+            if matches {
+                target
+                    .borrow_mut()
+                    .take()
+                    .map(|(_, file, bytes)| (file, bytes))
+            } else {
+                None
+            }
+        }) {
+            // The directory entry has moved, but this descriptor still names
+            // the same inode. That is exactly the network-manager hazard:
+            // truncating and writing here changes the witness, not the path.
+            file.set_len(0)?;
+            (&mut &file).write_all(&bytes)?;
+            file.sync_all()?;
+        }
+
         if vacated.as_deref() != Some(expected) {
             // An external writer reached the file before the decision
             // instant. Restore exactly what the vacate captured; if the path
@@ -2796,6 +2863,28 @@ pub(crate) mod linux {
         }
         match rename_noreplace_at(temp, target) {
             Ok(()) => {
+                // The first witness read happened before the replacement
+                // filled the vacancy. Re-read it immediately before deletion:
+                // an external manager can hold the original inode open across
+                // the vacate and write through that FD while the guard frame
+                // is being installed. Those bytes are newer external state,
+                // not the expected bytes this transaction was allowed to
+                // replace.
+                let witness_now = fs::read(witness)?;
+                if witness_now != expected {
+                    rename_exchange_at(witness, target)?;
+                    // After the exchange the witness pathname holds the guard
+                    // replacement inode and the target once again names the
+                    // externally modified original inode. Removing the witness
+                    // therefore discards only this transaction's replacement.
+                    let _ = fs::remove_file(witness);
+                    if let Some(parent) = target.parent() {
+                        if let Ok(directory) = fs::File::open(parent) {
+                            let _ = directory.sync_all();
+                        }
+                    }
+                    return Ok(false);
+                }
                 let _ = fs::remove_file(witness);
                 if let Some(parent) = target.parent() {
                     if let Ok(directory) = fs::File::open(parent) {
@@ -3911,6 +4000,41 @@ pub(crate) mod linux {
             assert!(sidecar.exists());
             drop(registration);
             reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// An external manager's already-open FD follows the inode when the
+        /// directory entry moves to the witness. Bytes written through that FD
+        /// after the first witness comparison are newer external state: the
+        /// replacement must yield the target to them rather than deleting the
+        /// witness inode and silently discarding the successful write.
+        #[test]
+        fn open_fd_write_to_witness_inode_is_never_deleted() {
+            let (root, active, _sidecar) = fixture("witness-open-fd");
+            let user = b"nameserver 192.0.2.1
+";
+            let external = b"nameserver 203.0.113.8
+options edns0
+";
+            let desired = b"replacement-bytes
+";
+            fs::write(&active, user).unwrap();
+            super::write_witness_through_open_fd_for_test(&active, external);
+
+            let result = super::replace_file_if_current_at(&active, &active, desired, user, 1)
+                .expect("open-fd witness exchange should complete");
+            assert!(
+                !result,
+                "a witness changed through an external open FD means ownership was lost"
+            );
+            assert_eq!(fs::read(&active).unwrap(), external);
+            assert!(
+                fs::read_dir(&root).unwrap().all(|entry| {
+                    let name = entry.unwrap().file_name();
+                    !name.to_string_lossy().contains(".meow-witness-")
+                }),
+                "the exchanged guard witness must be consumed"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
