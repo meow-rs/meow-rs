@@ -785,6 +785,7 @@ dns:
   enhanced-mode: fake-ip
   fake-ip-filter:
     - captive.apple.com       # add the portal domains your network uses
+  nameserver-policy-exclusive: true
   nameserver-policy:
     captive.apple.com: system
 
@@ -793,7 +794,12 @@ rules:
   # ... the rest of the rules ...
 ```
 
-The DNS half only returns the portal network's real answer. HTTP probe
+`nameserver-policy-exclusive` matters here, and not only for this entry:
+without it a matched policy is one opinion among the fallback chain, so a
+fallback-filter hit could preempt the captive `system` policy and answer
+the probe from the wrong network. The switch makes every matched policy
+the final word for its domains. The DNS half only returns the portal
+network's real answer. HTTP probe
 requests, the portal login page and any additional portal domains still
 follow ordinary traffic rules and must be reachable under the network's
 pre-authentication policy; meow does not automatically bypass the proxy for
