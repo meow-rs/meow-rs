@@ -1373,6 +1373,15 @@ pub(crate) mod linux {
         meow_common::canonicalize_or_resolve_dangling(path)
     }
 
+    fn active_target_bytes_unchanged(
+        logical_path: &std::path::Path,
+        target: &std::path::Path,
+        expected: &[u8],
+    ) -> bool {
+        canonical_target(logical_path) == target
+            && fs::read(target).is_ok_and(|bytes| bytes.as_slice() == expected)
+    }
+
     impl SystemDnsBackend for LinuxBackend {
         fn discover(
             &self,
@@ -1398,7 +1407,15 @@ pub(crate) mod linux {
                 )));
             }
             let selected = if guard_active {
-                let bytes = fs::read(&self.sidecar).map_err(SystemDnsError::io)?;
+                let sidecar = fs::read(&self.sidecar);
+                // Even a sidecar-level failure is meaningful only for the
+                // target generation whose marker was sampled. Revalidate before
+                // classifying it so a symlink switch cannot turn that failure
+                // into a cacheable ordinary error instead of a stale retry.
+                if !active_target_bytes_unchanged(&self.active, &target, active.as_bytes()) {
+                    return Err(SystemDnsError::Stale);
+                }
+                let bytes = sidecar.map_err(SystemDnsError::io)?;
                 // The sidecar is interpreted exclusively through the shared
                 // versioned journal parser: exact magic/state/length/checksum
                 // for v1 frames, legacy raw bytes otherwise. A corrupt frame
@@ -1416,10 +1433,7 @@ pub(crate) mod linux {
                         "guard sidecar baseline belongs to another resolv.conf target",
                     )));
                 }
-                let unchanged = canonical_target(&self.active) == target
-                    && fs::read(&target).map_err(SystemDnsError::io)?.as_slice()
-                        == active.as_bytes();
-                if !unchanged {
+                if !active_target_bytes_unchanged(&self.active, &target, active.as_bytes()) {
                     return Err(SystemDnsError::Stale);
                 }
                 String::from_utf8(journal.payload).map_err(|_| {
@@ -1428,6 +1442,9 @@ pub(crate) mod linux {
                     ))
                 })?
             } else {
+                if !active_target_bytes_unchanged(&self.active, &target, active.as_bytes()) {
+                    return Err(SystemDnsError::Stale);
+                }
                 active
             };
             let mut servers = parse_resolv_conf(&selected);
@@ -1542,8 +1559,39 @@ pub(crate) mod linux {
             let result =
                 LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default());
             assert!(
-                result.is_err(),
-                "mixed X/Y discovery must not become a cacheable server list: {result:?}"
+                matches!(result, Err(SystemDnsError::Stale)),
+                "mixed X/Y discovery must be a stale retry, not a cacheable outcome: {result:?}"
+            );
+        }
+
+        /// The same target generation check applies to the ordinary unmarked
+        /// path: bytes read from X must never be cached as the current source
+        /// after the resolver symlink has already moved to Y.
+        #[cfg(unix)]
+        #[test]
+        fn unmarked_target_switch_is_stale_not_a_cached_source() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let target_x = dir.path().join("resolv.conf.x");
+            let target_y = dir.path().join("resolv.conf.y");
+            let sidecar = dir.path().join("backup");
+            fs::write(&target_x, "nameserver 192.0.2.1\n").unwrap();
+            fs::write(&target_y, "nameserver 203.0.113.10\n").unwrap();
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+
+            let hook_active = active.clone();
+            let hook_target_y = target_y;
+            AFTER_ACTIVE_READ_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fs::remove_file(&hook_active).unwrap();
+                    std::os::unix::fs::symlink(&hook_target_y, &hook_active).unwrap();
+                }));
+            });
+            let result =
+                LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default());
+            assert!(
+                matches!(result, Err(SystemDnsError::Stale)),
+                "unmarked X bytes must not survive the switch to Y: {result:?}"
             );
         }
 
