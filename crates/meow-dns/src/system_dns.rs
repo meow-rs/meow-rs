@@ -495,7 +495,14 @@ fn listener_conflicts(
     if listener_ip == candidate_ip {
         return match (listener_addr, candidate) {
             (SocketAddr::V6(listener), SocketAddr::V6(candidate)) => {
+                // Only link-local unicast has a meaningful interface zone on
+                // the wire. Loopback and global scoped constants compare equal
+                // without it; in particular Linux drops `%lo` when connecting
+                // a datagram socket to ::1, so treating that spelling as a
+                // separate endpoint reopens the self-recursion this filter
+                // exists to prevent.
                 listener.scope_id() == candidate.scope_id()
+                    || !is_ipv6_link_local(*listener.ip())
             }
             _ => true,
         };
@@ -1017,6 +1024,28 @@ mod tests {
             filter_endpoints(&read, &state).is_ok(),
             "the same link-local address on another interface is a distinct listener"
         );
+    }
+
+    #[test]
+    fn loopback_scope_does_not_make_a_distinct_ipv6_endpoint() {
+        let listener = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            53,
+            0,
+            0,
+        ));
+        let mut state = SystemDnsStateSnapshot::default();
+        state
+            .listeners
+            .push(meow_common::SystemDnsListener::conservative(listener));
+        let mut server = SystemDnsServer::new(ip("::1"));
+        server.scope_id = 1;
+        let read = SystemDnsRead {
+            servers: vec![server],
+            lease_valid_for: None,
+        };
+        let err = filter_endpoints(&read, &state).unwrap_err();
+        assert!(err.to_string().contains("belong to meow"), "{err}");
     }
 
     #[test]
