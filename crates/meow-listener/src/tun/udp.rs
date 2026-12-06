@@ -680,7 +680,14 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     }
     // A static hosts override is authoritative even if no rule asks for an
     // IP; the name itself stays available to the rule scan.
-    crate::udp_route::resolve_hosts_override(inner, &mut metadata).await;
+    let hosts_override = match crate::udp_route::resolve_hosts_override(inner, &mut metadata).await
+    {
+        Ok(overridden) => overridden,
+        Err(e) => {
+            drop_held(&held);
+            return Err(e.to_string());
+        }
+    };
     // Like TCP, resolve the name only if the rule scan needs an IP.
     let target = tokio::select! {
         biased;
@@ -720,7 +727,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             drop_held(&held);
             return Ok(());
         }
-        result = crate::udp_route::dial(inner, proxy.as_ref(), &mut metadata, Some(dst)) => result,
+        result = crate::udp_route::dial(inner, &proxy, &mut metadata, Some(dst), hosts_override) => result,
     };
     let (conn, dst_addr) = match dialed {
         Ok((conn, dst_addr)) => (
@@ -1200,6 +1207,110 @@ mod tests {
         assert_no_dns_query(&dns);
         drop(tx);
         tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
+    }
+
+    /// TUN uses the same hosts-override path as the socket listeners: a
+    /// static hosts answer becomes the literal wire target without paying a
+    /// DNS query, even though the fake-IP flow originally carried a name.
+    #[tokio::test]
+    async fn tun_fake_ip_udp_honors_static_hosts_without_dns() {
+        use super::{run_udp, AtomicUsize, UdpIo};
+        use crate::udp_route::test_support::{
+            assert_no_dns_query, route_fixture_with, EchoMode, HOST, PORT, TIMEOUT,
+        };
+        use meow_proxy::dialer::UdpTarget;
+        use std::sync::Arc;
+
+        let (tunnel, dns, mut writes) = route_fixture_with(
+            false,
+            EchoMode::Named,
+            "hosts:
+  lazy.example: pinned.example
+  pinned.example: ['2001:db8::1', '127.0.0.2']
+",
+        )
+        .await;
+        let fake = SocketAddr::new(tunnel.resolver().lookup_ipv4(HOST).await.unwrap(), PORT);
+        let client = "192.0.2.10:40000".parse().unwrap();
+        let (tx, incoming) = tokio::sync::mpsc::channel(1);
+        let (replies, mut rx) = tokio::sync::mpsc::channel(1);
+        let gauge = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(run_udp(
+            tunnel,
+            UdpIo::Direct { incoming, replies },
+            false,
+            TIMEOUT * 3,
+            "tun".into(),
+            net(),
+            gauge,
+            None,
+            None,
+        ));
+        tx.send((b"hosts".to_vec(), client, fake)).await.unwrap();
+        let dst = SocketAddr::from(([127, 0, 0, 2], PORT));
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
+            Some(("first", UdpTarget::Addr(dst)))
+        );
+        assert_eq!(
+            tokio::time::timeout(TIMEOUT, rx.recv()).await.unwrap(),
+            Some((b"hosts".to_vec(), fake, client))
+        );
+        assert_no_dns_query(&dns);
+        drop(tx);
+        tokio::time::timeout(TIMEOUT, task).await.unwrap().unwrap();
+    }
+
+    /// A hosts alias whose terminal name does not resolve is authoritative:
+    /// the TUN flow dies instead of falling back to the overridden alias.
+    #[tokio::test]
+    async fn tun_fake_ip_udp_hosts_alias_nxdomain_fails_closed() {
+        use super::{run_udp, AtomicUsize, UdpIo};
+        use crate::udp_route::test_support::{
+            dns_nxdomain, route_fixture_with, EchoMode, HOST, PORT, TIMEOUT,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (tunnel, dns, mut writes) = route_fixture_with(
+            false,
+            EchoMode::Named,
+            "hosts:
+  lazy.example: missing.example
+",
+        )
+        .await;
+        let fake = SocketAddr::new(tunnel.resolver().lookup_ipv4(HOST).await.unwrap(), PORT);
+        let client = "192.0.2.10:40000".parse().unwrap();
+        let (tx, incoming) = tokio::sync::mpsc::channel(1);
+        let (replies, mut rx) = tokio::sync::mpsc::channel(1);
+        let gauge = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(run_udp(
+            tunnel,
+            UdpIo::Direct { incoming, replies },
+            false,
+            TIMEOUT * 3,
+            "tun".into(),
+            net(),
+            gauge,
+            None,
+            None,
+        ));
+        tx.send((b"missing".to_vec(), client, fake)).await.unwrap();
+        assert_eq!(dns_nxdomain(&dns).await, "missing.example");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), writes.recv())
+                .await
+                .is_err(),
+            "failed hosts override must not reach the outbound"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .is_err(),
+            "failed hosts override must not produce a TUN reply"
+        );
+        task.abort();
     }
 
     #[tokio::test]

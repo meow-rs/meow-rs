@@ -242,7 +242,7 @@ impl ProxyPacketConn for PeerPinnedPacketConn {
 /// reports rematch leaves only. Other groups forward the question to the
 /// member they would select for this metadata (`touch = false`: a DNS
 /// housekeeping dial must not count as use); a chain is walked to its end.
-fn terminal_is_local(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bool {
+pub fn terminal_is_local(adapter: &Arc<dyn ProxyAdapter>, metadata: &Metadata) -> bool {
     let mut current = Arc::clone(adapter);
     loop {
         if matches!(
@@ -361,7 +361,15 @@ impl ProxyAdapter for RulesDialer {
         // whose unspecified read sources are single-target bookkeeping to
         // normalize, a cleared-host conn is wire-visible and drops them as
         // garbage.
-        let local_terminal = terminal_is_local(&target.adapter, &resolved);
+        let local_terminal = if resolved.dst_ip.is_some() {
+            // Destination-keyed groups must select for the shape the dial
+            // will have after clearing, as the TCP arm above does.
+            let mut probe = resolved.clone();
+            probe.host = smol_str::SmolStr::default();
+            terminal_is_local(&target.adapter, &probe)
+        } else {
+            terminal_is_local(&target.adapter, &resolved)
+        };
         if resolved.dst_ip.is_some() && local_terminal {
             resolved.host = smol_str::SmolStr::default();
         }

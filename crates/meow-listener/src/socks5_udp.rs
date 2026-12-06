@@ -557,7 +557,9 @@ async fn run_session(
         }
         // A static hosts override is authoritative even if no rule asks
         // for an IP. Keep the original name available to the rule scan.
-        crate::udp_route::resolve_hosts_override(&inner, &mut metadata).await;
+        let hosts_override = crate::udp_route::resolve_hosts_override(&inner, &mut metadata)
+            .await
+            .map_err(|e| e.to_string())?;
         // Route by name until a reached IP rule or the selected outbound
         // needs a literal. Keep the route generation alive across the dial.
         let Some(ResolvedTarget {
@@ -581,7 +583,7 @@ async fn run_session(
         );
 
         let (conn, dst_addr) =
-            crate::udp_route::dial(&inner, proxy.as_ref(), &mut metadata, claimed)
+            crate::udp_route::dial(&inner, &proxy, &mut metadata, claimed, hosts_override)
                 .await
                 .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?;
         Ok::<_, String>((
@@ -647,11 +649,12 @@ async fn run_session(
                 let src_ip = src.ip().to_canonical();
                 match (fake_ip, &reply_host) {
                     // With local evidence of the dialed peer, restore the
-                    // fake-IP source only for that peer. Without evidence a
-                    // concrete wire source is more truthful than the fake
-                    // address: it may be an alternate STUN address, and the
-                    // lazy name binding cannot prove it is the resolved peer.
-                    (Some(fake), _) if reply_match_ip.is_some_and(|ip| src_ip == ip) => {
+                    // fake-IP source only for that peer. Without evidence the
+                    // association itself is the attribution: a concrete wire
+                    // source may be an alternate STUN address, but echoing it
+                    // back to a fake-IP client blackholes the flow, so restore
+                    // the claimed fake source instead.
+                    (Some(fake), _) if reply_match_ip.is_none_or(|ip| src_ip == ip) => {
                         encode_udp_header(&mut out, &SocketAddr::new(fake, src.port()));
                     }
                     // A bound protocol without per-packet source addresses
@@ -1382,8 +1385,8 @@ mod tests {
     }
 
     use crate::udp_route::test_support::{
-        assert_no_dns_query, dns_answer, route_fixture, route_fixture_with, udp_reply, EchoMode,
-        HOST, PORT, TIMEOUT,
+        assert_no_dns_query, dns_answer, dns_nxdomain, route_fixture, route_fixture_with,
+        udp_reply, EchoMode, HOST, PORT, TIMEOUT,
     };
     use meow_proxy::dialer::UdpTarget;
     use meow_rules::{domain::DomainRule, final_rule::FinalRule, ipcidr::IpCidrRule};
@@ -1450,10 +1453,11 @@ mod tests {
             let (requested, reply) = if fake_ip {
                 let alias =
                     SocketAddr::new(tunnel.resolver().lookup_ipv4(HOST).await.unwrap(), PORT);
-                // The conn reports a concrete real sender and the lazy
-                // name binding has no resolved-peer evidence, so even the
-                // fake-IP flow preserves that wire source.
-                (UdpTarget::Addr(alias), real)
+                // The conn reports a concrete real sender, but the lazy
+                // name binding has no resolved-peer evidence: the fake-IP
+                // flow restores the claimed fake source rather than
+                // blackholing the client on an address it never used.
+                (UdpTarget::Addr(alias), alias)
             } else {
                 (target.clone(), real)
             };
@@ -1464,7 +1468,7 @@ mod tests {
             // actual write and reply on both sides of the change.
             let (queries, write) = tokio::time::timeout(TIMEOUT, async {
                 tokio::select! {
-                () = dns_answer(&dns, [203, 0, 113, 12]) => {
+                _ = dns_answer(&dns, [203, 0, 113, 12]) => {
                     (1, tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap())
                 }
                     write = writes.recv() => (0, write),
@@ -1497,7 +1501,7 @@ mod tests {
         let target = SocketAddr::from((ip, PORT));
         assert_eq!(
             tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
-            Some(("first", UdpTarget::Addr(target)))
+            Some(("first", UdpTarget::named(HOST, PORT)))
         );
         assoc.reply(target, b"ip rule").await;
         assert_no_dns_query(&dns);
@@ -1677,7 +1681,7 @@ mod tests {
         .await;
         tunnel.update_rules(vec![
             Box::new(DomainRule::new(HOST, "first")),
-            Box::new(DomainRule::new("backend.example", "first")),
+            Box::new(DomainRule::new("backend.example", "second")),
         ]);
         let mut assoc = Association::new(tunnel).await;
         assoc.send(&UdpTarget::named(HOST, PORT), b"alias");
@@ -1692,38 +1696,59 @@ mod tests {
         assert_no_dns_query(&dns);
     }
 
+    /// The negative counterpart of the terminal-alias case: once the flow
+    /// commits to a hosts override, an empty terminal answer must fail the
+    /// flow rather than fall back to dialing the overridden alias name.
+    #[tokio::test]
+    async fn review_domain_udp_hosts_alias_nxdomain_fails_closed() {
+        let (tunnel, dns, mut writes) = route_fixture_with(
+            false,
+            EchoMode::Named,
+            "hosts:
+  lazy.example: missing.example
+",
+        )
+        .await;
+        let mut assoc = Association::new(tunnel).await;
+        assoc.send(&UdpTarget::named(HOST, PORT), b"missing");
+        assert_eq!(dns_nxdomain(&dns).await, "missing.example");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), writes.recv())
+                .await
+                .is_err(),
+            "failed hosts override must not fall back to an outbound write"
+        );
+        let mut packet = [0; 512];
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                assoc.client.recv_from(&mut packet)
+            )
+            .await
+            .is_err(),
+            "failed hosts override must not produce a client reply"
+        );
+    }
+
     #[tokio::test]
     async fn review_bound_domain_udp_reply_has_a_usable_source() {
         let (tunnel, dns, mut writes) = route_fixture_with(false, EchoMode::Bound, "").await;
         let mut assoc = Association::new(tunnel).await;
         assoc.send(&UdpTarget::named(HOST, PORT), b"bound");
-        let ip = [203, 0, 113, 12];
-        let (queries, write) = tokio::time::timeout(TIMEOUT, async {
-            tokio::select! {
-                () = dns_answer(&dns, ip) => {
-                    (1, tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap())
-                }
-                write = writes.recv() => (0, write),
-            }
-        })
-        .await
-        .unwrap();
+
+        // A name-capable bound association must be lazy deterministically:
+        // the first observable event is the upstream write itself, with no
+        // resolver query at all. The pre-change test's `queries == 1` arm
+        // was dead forgiveness for a race the fixture never had.
+        let write = tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap();
+        assert_eq!(write, Some(("first", UdpTarget::named(HOST, PORT))));
+
         let (packet, relay) = udp_reply(&assoc.client).await;
         assert_eq!(relay, assoc.relay.local_addr().unwrap());
         let (source, host, port, offset) = parse_udp_request(&packet).unwrap();
-        eprintln!(
-            "bound UDP queries={queries}, write={write:?}, reply=({source:?}, {host:?}, {port})"
-        );
-        assert_eq!(port, PORT);
+        eprintln!("bound UDP write={write:?}, reply=({source:?}, {host:?}, {port})");
+        assert_eq!((source, host.as_str(), port), (None, HOST, PORT));
         assert_eq!(&packet[offset..], b"bound");
-        if queries == 0 {
-            assert_eq!(write, Some(("first", UdpTarget::named(HOST, PORT))));
-            assert_eq!((source, host.as_str()), (None, HOST));
-        } else {
-            let dst = SocketAddr::from((ip, PORT));
-            assert_eq!(write, Some(("first", UdpTarget::Addr(dst))));
-            assert_eq!((source, host.as_str()), (Some(ip.into()), ""));
-        }
         assert_no_dns_query(&dns);
     }
 
@@ -1734,8 +1759,9 @@ mod tests {
         // A and AAAA for the same name are separate fake destinations.
         // The test outbound reports a concrete real sender for both
         // name-bound associations. Without local evidence that this is the
-        // resolved peer, that wire source is more truthful than either fake
-        // address and must pass through unchanged.
+        // resolved peer, each fake-IP flow still restores the address the
+        // client originally sent to; exposing the concrete wire source would
+        // blackhole clients that match the SOCKS5 reply source.
         let v4 = SocketAddr::new(resolver.lookup_ipv4(HOST).await.unwrap(), PORT);
         let v6 = SocketAddr::new(resolver.lookup_ipv6(HOST).await.unwrap(), PORT);
         let mut assoc = Association::new(tunnel).await;
@@ -1745,9 +1771,7 @@ mod tests {
                 tokio::time::timeout(TIMEOUT, writes.recv()).await.unwrap(),
                 Some(("first", UdpTarget::named(HOST, PORT)))
             );
-            assoc
-                .reply(SocketAddr::from(([203, 0, 113, 12], addr.port())), payload)
-                .await;
+            assoc.reply(addr, payload).await;
         }
         assert_eq!(assoc.nat.len(), 2);
         assert!(assoc
@@ -2563,13 +2587,17 @@ mod tests {
 
     #[test]
     fn domain_reply_frames_stay_inline() {
-        let host = "a".repeat(64);
-        let payload = vec![0xab; 1450];
+        // Worst-case ATYP_DOMAIN: a 255-byte name makes the header 262
+        // bytes, leaving exactly 1500 payload bytes inline.
+        let host = "a".repeat(255);
+        let payload = vec![0xab; 1500];
         let mut out: UdpFrame = SmallVec::new();
         encode_udp_domain_header(&mut out, &host, PORT);
         out.extend_from_slice(&payload);
         assert_eq!(out.len(), payload.len() + host.len() + 7);
         assert!(!out.spilled(), "maximum QUIC-shaped domain reply spilled");
+        out.push(0);
+        assert!(out.spilled(), "one byte past the boundary must spill");
     }
 
     #[test]

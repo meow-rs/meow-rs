@@ -599,10 +599,24 @@ fn encode_udp_header_domain(out: &mut UdpFrame, host: &str, port: u16) {
     out.extend_from_slice(&port.to_be_bytes());
 }
 
+/// Whether two wire domain names are the same DNS name. DNS comparisons are
+/// ASCII case-insensitive and ignore a terminal root dot; no IDNA or Unicode
+/// normalization is applied (SOCKS5 carries the wire bytes unchanged).
+fn same_wire_domain(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.')
+        .eq_ignore_ascii_case(b.trim_end_matches('.'))
+}
+
 /// Parse a received SOCKS5 UDP datagram in place: validate the header, return
 /// the source `SocketAddr`, and shift the DATA portion to the front of `buf`.
-/// Returns `(data_len, src)`.
-fn decode_udp_datagram(buf: &mut [u8], n: usize) -> Result<(usize, SocketAddr)> {
+/// Returns `(data_len, src)`. `bound_domain` is the association's bound UDP
+/// target name, when it has one: an ATYP_DOMAIN reply must name exactly that
+/// target, and a literal association must not receive domain-form replies.
+fn decode_udp_datagram(
+    buf: &mut [u8],
+    n: usize,
+    bound_domain: Option<&str>,
+) -> Result<(usize, SocketAddr)> {
     if n < 4 {
         return Err(MeowError::Proxy("socks5: short UDP datagram".into()));
     }
@@ -647,11 +661,22 @@ fn decode_udp_datagram(buf: &mut [u8], n: usize) -> Result<(usize, SocketAddr)> 
                     "socks5: truncated domain UDP header".into(),
                 ));
             }
+            let wire = std::str::from_utf8(&buf[5..5 + len])
+                .map_err(|_| MeowError::Proxy("socks5: non-UTF-8 domain in UDP reply".into()))?;
+            let Some(bound) = bound_domain else {
+                return Err(MeowError::Proxy(
+                    "socks5: domain UDP reply on a literal association".into(),
+                ));
+            };
+            if !same_wire_domain(wire, bound) {
+                return Err(MeowError::Proxy(format!(
+                    "socks5: domain UDP reply from {wire} while bound to {bound}"
+                )));
+            }
             // `ProxyPacketConn` cannot carry a hostname source. Report the
             // established no-source-information shape instead of resolving
-            // the name per datagram: a name-bound association's peer is
-            // already the only legitimate origin, and consumers know to
-            // treat an unspecified IP as bookkeeping rather than wire truth.
+            // the authenticated name per datagram: consumers know to treat
+            // an unspecified IP as bookkeeping rather than wire truth.
             (
                 SocketAddr::new(
                     IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
@@ -967,7 +992,11 @@ impl ProxyPacketConn for Socks5UdpConn {
                     rn
                 }
             };
-            match decode_udp_datagram(buf, n) {
+            match decode_udp_datagram(
+                buf,
+                n,
+                self.write_target.as_ref().map(|(host, _)| host.as_str()),
+            ) {
                 Ok(ok) => return Ok(ok),
                 Err(e) => debug!("socks5 udp: dropping malformed relay datagram: {e}"),
             }
@@ -1588,7 +1617,7 @@ mod tests {
         let (frame, wire_dst) = front.written.lock().unwrap().remove(0);
         assert_eq!(wire_dst, relay);
         let mut dec = frame.clone();
-        let (data_len, inner_src) = decode_udp_datagram(&mut dec, frame.len()).unwrap();
+        let (data_len, inner_src) = decode_udp_datagram(&mut dec, frame.len(), None).unwrap();
         assert_eq!(inner_src, target);
         assert_eq!(&dec[..data_len], b"payload");
 
@@ -2387,6 +2416,15 @@ mod tests {
         }
     }
 
+    fn meta_with_udp_host(host: &str, port: u16) -> Metadata {
+        Metadata {
+            network: Network::Udp,
+            host: host.into(),
+            dst_port: port,
+            ..Default::default()
+        }
+    }
+
     fn meta_with_ipv4(ip: Ipv4Addr, port: u16) -> Metadata {
         Metadata {
             dst_ip: Some(IpAddr::V4(ip)),
@@ -2654,7 +2692,7 @@ mod tests {
 
             let mut buf = pkt.to_vec();
             let n = buf.len();
-            let (data_len, src) = decode_udp_datagram(&mut buf, n).unwrap();
+            let (data_len, src) = decode_udp_datagram(&mut buf, n, None).unwrap();
             assert_eq!(src, target);
             assert_eq!(&buf[..data_len], b"payload");
         }
@@ -2665,10 +2703,68 @@ mod tests {
         // FRAG != 0 → unsupported.
         let mut frag = vec![0, 0, 1, ATYP_IPV4, 1, 2, 3, 4, 0, 80];
         let n = frag.len();
-        assert!(decode_udp_datagram(&mut frag, n).is_err());
+        assert!(decode_udp_datagram(&mut frag, n, None).is_err());
         // Too short for even the fixed header.
         let mut short = vec![0, 0];
-        assert!(decode_udp_datagram(&mut short, 2).is_err());
+        assert!(decode_udp_datagram(&mut short, 2, None).is_err());
+    }
+
+    #[test]
+    fn udp_domain_decode_authenticates_the_bound_name() {
+        let host = "backend.invalid";
+        let port = 853;
+        let mut pkt: UdpFrame = SmallVec::new();
+        encode_udp_header_domain(&mut pkt, host, port);
+        pkt.extend_from_slice(b"payload");
+        let mut buf = pkt.to_vec();
+        let n = buf.len();
+        let (data_len, src) = decode_udp_datagram(&mut buf, n, Some(host)).unwrap();
+        assert_eq!(&buf[..data_len], b"payload");
+        assert!(src.ip().is_unspecified());
+        assert_eq!(src.port(), port);
+
+        // DNS names compare ASCII case-insensitively, with a trailing root
+        // dot normalized away.
+        let mut pkt: UdpFrame = SmallVec::new();
+        encode_udp_header_domain(&mut pkt, "BACKEND.invalid.", port);
+        pkt.extend_from_slice(b"x");
+        let mut buf = pkt.to_vec();
+        let n = buf.len();
+        assert!(decode_udp_datagram(&mut buf, n, Some(host)).is_ok());
+
+        for (wire, bound, label) in [
+            ("other.invalid", Some(host), "mismatched names"),
+            (host, None, "domain on a literal association"),
+        ] {
+            let mut pkt: UdpFrame = SmallVec::new();
+            encode_udp_header_domain(&mut pkt, wire, port);
+            pkt.extend_from_slice(b"x");
+            let mut buf = pkt.to_vec();
+            let n = buf.len();
+            assert!(
+                decode_udp_datagram(&mut buf, n, bound).is_err(),
+                "{label} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_domain_decode_rejects_malformed_headers() {
+        let port = 853u16;
+        // len byte missing entirely.
+        let mut missing = vec![0, 0, 0, ATYP_DOMAIN];
+        let n = missing.len();
+        assert!(decode_udp_datagram(&mut missing, n, Some("example.com")).is_err());
+        // len == 0 is not a name.
+        let mut empty = vec![0, 0, 0, ATYP_DOMAIN, 0];
+        empty.extend_from_slice(&port.to_be_bytes());
+        let n = empty.len();
+        assert!(decode_udp_datagram(&mut empty, n, Some("example.com")).is_err());
+        // Declared name/port bytes truncated.
+        let mut truncated = vec![0, 0, 0, ATYP_DOMAIN, 11];
+        truncated.extend_from_slice(b"example");
+        let n = truncated.len();
+        assert!(decode_udp_datagram(&mut truncated, n, Some("example.com")).is_err());
     }
 
     // ─── UDP ASSOCIATE end-to-end against a mock relay ─────────────────────────
@@ -2791,7 +2887,7 @@ mod tests {
         let host = "backend.invalid";
         let port = 853;
         let conn = adapter
-            .dial_udp(&meta_with_host(host, port))
+            .dial_udp(&meta_with_udp_host(host, port))
             .await
             .expect("dial_udp");
         let write_addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -2813,13 +2909,17 @@ mod tests {
 
     #[test]
     fn domain_udp_frames_stay_inline() {
-        let host = "a".repeat(64);
-        let payload = vec![0xab; 1450];
+        // Worst-case ATYP_DOMAIN: a 255-byte name makes the header 262
+        // bytes, leaving exactly 1500 payload bytes inline.
+        let host = "a".repeat(255);
+        let payload = vec![0xab; 1500];
         let mut pkt: UdpFrame = SmallVec::new();
         encode_udp_header_domain(&mut pkt, &host, 443);
         pkt.extend_from_slice(&payload);
         assert_eq!(pkt.len(), payload.len() + host.len() + 7);
         assert!(!pkt.spilled(), "maximum QUIC-shaped domain frame spilled");
+        pkt.push(0);
+        assert!(pkt.spilled(), "one byte past the boundary must spill");
     }
 
     // ─── socks5_connect_over_relay ────────────────────────────────────────────

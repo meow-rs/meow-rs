@@ -1,4 +1,5 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use meow_common::{AdapterType, Metadata, ProxyAdapter, ProxyPacketConn};
 use meow_tunnel::TunnelInner;
@@ -8,31 +9,55 @@ use meow_tunnel::TunnelInner;
 /// an alias that leaves the hosts table uses the ordinary resolver pipeline —
 /// the same resolution the eager UDP path used to perform. The original name
 /// stays in metadata throughout rule matching.
-pub(crate) async fn resolve_hosts_override(inner: &TunnelInner, metadata: &mut Metadata) {
+///
+/// A configured override that yields no enabled address fails the flow rather
+/// than silently falling back to the overridden name. The failure is the DNS
+/// lookup error/empty answer, so operators see and correct the bad alias.
+pub(crate) async fn resolve_hosts_override(
+    inner: &TunnelInner,
+    metadata: &mut Metadata,
+) -> meow_common::Result<bool> {
     if metadata.domain_udp_target().is_none() || !inner.resolver().has_hosts_entry(&metadata.host) {
-        return;
+        return Ok(false);
     }
-    metadata.dst_ip = inner.resolver().resolve_ip_real(&metadata.host).await;
+    match inner.resolver().resolve_ip_real(&metadata.host).await {
+        Some(ip) => {
+            metadata.dst_ip = Some(ip);
+            Ok(true)
+        }
+        None => Err(meow_common::MeowError::Dns(format!(
+            "hosts override for {} resolved no enabled address",
+            metadata.host
+        ))),
+    }
 }
 
 /// Dial the committed route as a name when possible. If the outbound needs
 /// a literal, resolve it and retry the dial without scanning the rules again.
 pub(crate) async fn dial(
     inner: &TunnelInner,
-    proxy: &dyn ProxyAdapter,
+    proxy: &Arc<dyn ProxyAdapter>,
     metadata: &mut Metadata,
     claimed: Option<SocketAddr>,
+    hosts_override: bool,
 ) -> meow_common::Result<(Box<dyn ProxyPacketConn>, SocketAddr)> {
     // A static hosts result is the dial target, not merely rule-scan evidence.
     // Host-first wire encoders (VMess/VLESS) would otherwise keep sending the
     // original name and let the remote resolver discard the local override.
-    if metadata.dst_ip.is_some()
-        && inner.resolver().has_hosts_entry(&metadata.host)
-        && !proxy.terminal_is_local_resolution(metadata)
-    {
-        metadata.host = Default::default();
+    // The trigger must be this flow's hosts pre-scan: an ordinary resolver or
+    // sniffed answer plus a stale same-name hosts table must not strip the
+    // name. Classification probes the post-clearing shape because clearing a
+    // name also removes the terminal adapter's need to resolve.
+    if hosts_override && metadata.dst_ip.is_some() {
+        let mut probe = metadata.clone();
+        probe.host = Default::default();
+        if !meow_tunnel::rules_dialer::terminal_is_local(proxy, &probe) {
+            metadata.host = Default::default();
+        }
     }
-    let conn = inner.dial_udp_with_literal_retry(proxy, metadata).await?;
+    let conn = inner
+        .dial_udp_with_literal_retry(proxy.as_ref(), metadata)
+        .await?;
 
     // The DNS outbound echoes the claimed destination as the reply source.
     // A name-bound conn ignores the wildcard write address.
@@ -61,7 +86,6 @@ pub(crate) mod test_support {
     use std::time::Duration;
     use tokio::net::UdpSocket;
     use tokio::sync::{mpsc, Mutex};
-    #[cfg(feature = "listener-socks5")]
     use tokio::time::timeout;
 
     pub(crate) const HOST: &str = "lazy.example";
@@ -114,12 +138,24 @@ pub(crate) mod test_support {
             &self,
             metadata: &Metadata,
         ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
-            let name = match metadata.domain_udp_target() {
-                Some(_) if matches!(self.mode, EchoMode::Literal) => {
+            let name_capable = match self.mode {
+                EchoMode::Literal => false,
+                EchoMode::Named => true,
+                #[cfg(feature = "listener-socks5")]
+                EchoMode::Bound => true,
+            };
+            // Host-first encoders prefer a retained hostname even when the
+            // metadata also carries an IP. That shape is exactly what host
+            // clearing controls, so the fixture must reproduce it rather
+            // than collapsing to a literal whenever `dst_ip` is populated.
+            let host_first = !metadata.host.is_empty()
+                && meow_common::metadata_ip_literal(&metadata.host).is_none();
+            let name = match (name_capable, host_first, metadata.dst_ip) {
+                (false, true, None) => {
                     return Err(MeowError::NotSupported("literal-only outbound".into()));
                 }
-                Some((host, port)) => Some(UdpTarget::named(host, port)),
-                None => None,
+                (true, true, _) => Some(UdpTarget::named(&metadata.host, metadata.dst_port)),
+                _ => None,
             };
             let (tx, rx) = mpsc::channel(4);
             Ok(Box::new(EchoConn {
@@ -155,10 +191,11 @@ pub(crate) mod test_support {
         async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> meow_common::Result<usize> {
             let (target, reply) = match &self.name {
                 Some(name) => {
-                    assert!(
-                        addr.ip().is_unspecified(),
-                        "name-bound write needs no local address"
-                    );
+                    // The listener may pass a concrete advisory address when
+                    // rule matching resolved the destination. A host-first
+                    // encoder ignores it for the wire target, just as it
+                    // ignores the wildcard placeholder of an unresolved lazy
+                    // bind.
                     // Native bound UDP (such as VMess CommandUDP) carries
                     // no source on the wire and reports its bound address.
                     let reply = SocketAddr::from(([203, 0, 113, 12], addr.port()));
@@ -235,7 +272,6 @@ pub(crate) mod test_support {
         (tunnel, dns, rx)
     }
 
-    #[cfg(feature = "listener-socks5")]
     pub(crate) async fn udp_reply(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
         let mut packet = vec![0; 512];
         let (n, peer) = timeout(TIMEOUT, socket.recv_from(&mut packet))
@@ -246,24 +282,43 @@ pub(crate) mod test_support {
         (packet, peer)
     }
 
-    #[cfg(feature = "listener-socks5")]
-    pub(crate) async fn dns_answer(dns: &UdpSocket, ip: [u8; 4]) {
+    fn question_name(query: &[u8]) -> (String, usize) {
+        let mut pos = 12;
+        let mut labels = Vec::new();
+        while query[pos] != 0 {
+            let len = usize::from(query[pos]);
+            pos += 1;
+            labels.push(std::str::from_utf8(&query[pos..pos + len]).unwrap());
+            pos += len;
+        }
+        (labels.join("."), pos + 1)
+    }
+
+    pub(crate) async fn dns_answer(dns: &UdpSocket, ip: [u8; 4]) -> String {
         let (mut query, peer) = udp_reply(dns).await;
         // Keep only the header and question, since the query may carry
         // an EDNS OPT record. The answer below is a single A record. Parse
         // the uncompressed question name rather than assuming the fixture's
         // primary host: hosts aliases can legitimately resolve another name.
-        let mut zero = 12;
-        while query[zero] != 0 {
-            zero += usize::from(query[zero]) + 1;
-        }
-        let name_end = zero + 1;
+        let (name, name_end) = question_name(&query);
         assert_eq!(&query[name_end..name_end + 4], &[0, 1, 0, 1]);
         query.truncate(name_end + 4);
         query[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
         query.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
         query.extend_from_slice(&ip);
         dns.send_to(&query, peer).await.unwrap();
+        name
+    }
+
+    /// Answer NXDOMAIN for the next A query and return its question name.
+    pub(crate) async fn dns_nxdomain(dns: &UdpSocket) -> String {
+        let (mut query, peer) = udp_reply(dns).await;
+        let (name, name_end) = question_name(&query);
+        assert_eq!(&query[name_end..name_end + 4], &[0, 1, 0, 1]);
+        query.truncate(name_end + 4);
+        query[2..12].copy_from_slice(&[0x81, 0x83, 0, 1, 0, 0, 0, 0, 0, 0]);
+        dns.send_to(&query, peer).await.unwrap();
+        name
     }
 
     pub(crate) fn assert_no_dns_query(dns: &UdpSocket) {
@@ -274,6 +329,90 @@ pub(crate) mod test_support {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock
             ),
             "unexpected local DNS query"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{route_fixture, HOST, PORT};
+    use meow_common::{Metadata, Network, Proxy};
+    use meow_config::proxy_parser::WrappedProxy;
+    use meow_proxy::direct::DirectAdapter;
+    use meow_proxy::group::load_balance::{LbStrategy, LoadBalanceGroup};
+    use meow_rules::domain::DomainRule;
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    fn host_metadata() -> Metadata {
+        Metadata {
+            network: Network::Udp,
+            host: HOST.into(),
+            dst_port: PORT,
+            dst_ip: Some(Ipv4Addr::new(203, 0, 113, 44).into()),
+            ..Default::default()
+        }
+    }
+
+    /// A populated `dst_ip` alone is not hosts provenance: it may be the
+    /// client's literal destination or resolver/sniffer evidence. Only the
+    /// pre-scan that actually applied a hosts override may clear the name for
+    /// a host-first wire encoder.
+    #[tokio::test]
+    async fn udp_host_clearing_requires_hosts_override_provenance() {
+        for hosts_override in [false, true] {
+            let (tunnel, _dns, _writes) = route_fixture(false, true).await;
+            let mut metadata = host_metadata();
+            let resolved = tunnel.inner().resolve_proxy(&metadata).await.unwrap();
+            let _conn = super::dial(
+                tunnel.inner(),
+                &resolved.adapter,
+                &mut metadata,
+                None,
+                hosts_override,
+            )
+            .await
+            .unwrap();
+            if hosts_override {
+                assert!(
+                    metadata.host.is_empty(),
+                    "hosts result must become the wire target"
+                );
+            } else {
+                assert_eq!(
+                    metadata.host.as_str(),
+                    HOST,
+                    "ordinary dst_ip evidence is not hosts provenance"
+                );
+            }
+        }
+    }
+
+    /// Terminal classification must walk a group to its leaf. A group object
+    /// itself is never a local-resolution terminal; before the walk, even a
+    /// group whose only member is DIRECT looked like a remote-resolution
+    /// outbound and lost the hostname here.
+    #[tokio::test]
+    async fn udp_host_clearing_walks_groups_to_the_terminal() {
+        let (tunnel, _dns, _writes) = route_fixture(false, true).await;
+        let direct: Arc<dyn Proxy> = Arc::new(WrappedProxy::new(Box::new(DirectAdapter::new())));
+        let group = LoadBalanceGroup::new("local-group", vec![direct], LbStrategy::RoundRobin);
+        tunnel.update_proxies(
+            HashMap::from([("local-group".into(), Arc::new(group) as _)]),
+            Default::default(),
+        );
+        tunnel.update_rules(vec![Box::new(DomainRule::new(HOST, "local-group"))]);
+
+        let mut metadata = host_metadata();
+        let resolved = tunnel.inner().resolve_proxy(&metadata).await.unwrap();
+        let _conn = super::dial(tunnel.inner(), &resolved.adapter, &mut metadata, None, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            metadata.host.as_str(),
+            HOST,
+            "a group ending in a local-resolution terminal must retain the name"
         );
     }
 }
