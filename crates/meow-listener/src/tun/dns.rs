@@ -73,6 +73,69 @@ fn service_identity_keys(entry: &macos::ServiceBackup) -> Vec<&str> {
     vec![entry.service_id.as_str()]
 }
 
+#[cfg(target_os = "macos")]
+fn install_macos_dns_overrides(
+    dns_addr: IpAddr,
+    backup: &[macos::ServiceBackup],
+    system_dns_registration: &meow_common::SystemDnsGuardRegistration,
+    write: impl Fn(&str, &[IpAddr]) -> Result<bool, macos::ServiceWriteError>,
+) -> Vec<String> {
+    for entry in backup {
+        for key in service_identity_keys(entry) {
+            system_dns_registration.set_backup(Some(key.to_string()), entry.servers.clone());
+        }
+    }
+    // Every write is keyed directly by the backed-up SystemConfiguration
+    // UUID. There is no batch-level display-name resolution to go stale: if
+    // the service is replaced — even by a same-named one — SCNetworkServiceCopy
+    // simply no longer finds the old UUID and the replacement is left
+    // untouched.
+    let mut succeeded = Vec::new();
+    for entry in backup {
+        let keys = service_identity_keys(entry);
+        // Pre-mark coverage before the write: a System discovery racing the
+        // override must already treat this service as covered (its backup is
+        // the only safe source) rather than read the half-overridden live
+        // view.
+        for key in &keys {
+            system_dns_registration.set_covered_service((*key).to_string(), true);
+        }
+        match write(&entry.service_id, std::slice::from_ref(&dns_addr)) {
+            Ok(true) => succeeded.push(entry.name.clone()),
+            Ok(false) => {
+                for key in &keys {
+                    system_dns_registration.set_covered_service((*key).to_string(), false);
+                }
+                debug!(
+                    "tun dns-guard: service '{}' no longer exists; leaving any \
+                     same-named replacement untouched",
+                    entry.name
+                );
+            }
+            Err(e) => {
+                if !e.persisted() {
+                    for key in &keys {
+                        system_dns_registration.set_covered_service((*key).to_string(), false);
+                    }
+                }
+                warn!("tun dns-guard: failed to set DNS on '{}': {e}", entry.name);
+            }
+        }
+    }
+    if succeeded.len() != backup.len() {
+        warn!(
+            "tun dns-guard: set DNS to {dns_addr} on {} of {} network services",
+            succeeded.len(),
+            backup.len()
+        );
+    }
+    debug!(
+        "tun dns-guard: DNS set to {dns_addr} on {} network services",
+        succeeded.len()
+    );
+    succeeded
+}
+
 impl DnsGuard {
     /// Save current DNS settings and set all interfaces to `addrs.dns`.
     /// Returns `None` on platforms without a supported backend, or when
@@ -111,64 +174,11 @@ impl DnsGuard {
             let dns_addr = addrs.dns;
             match macos::backup(&addrs.own) {
                 Ok(backup) => {
-                    for entry in &backup {
-                        for key in service_identity_keys(entry) {
-                            system_dns_registration
-                                .set_backup(Some(key.to_string()), entry.servers.clone());
-                        }
-                    }
-                    // Every write is keyed directly by the backed-up
-                    // SystemConfiguration UUID. There is no batch-level
-                    // display-name resolution to go stale: if the service is
-                    // replaced — even by a same-named one — SCNetworkServiceCopy
-                    // simply no longer finds the old UUID and the replacement
-                    // is left untouched.
-                    let mut succeeded = Vec::new();
-                    for entry in &backup {
-                        let keys = service_identity_keys(entry);
-                        // Pre-mark coverage before the write: a System
-                        // discovery racing the override must already treat
-                        // this service as covered (its backup is the only
-                        // safe source) rather than read the half-overridden
-                        // live view.
-                        for key in &keys {
-                            system_dns_registration.set_covered_service((*key).to_string(), true);
-                        }
-                        match macos::set_dns_for_service(
-                            &entry.service_id,
-                            std::slice::from_ref(&dns_addr),
-                        ) {
-                            Ok(true) => succeeded.push(entry.name.clone()),
-                            Ok(false) => {
-                                for key in &keys {
-                                    system_dns_registration
-                                        .set_covered_service((*key).to_string(), false);
-                                }
-                                debug!(
-                                    "tun dns-guard: service '{}' no longer exists; leaving any \
-                                     same-named replacement untouched",
-                                    entry.name
-                                );
-                            }
-                            Err(e) => {
-                                for key in &keys {
-                                    system_dns_registration
-                                        .set_covered_service((*key).to_string(), false);
-                                }
-                                warn!("tun dns-guard: failed to set DNS on '{}': {e}", entry.name);
-                            }
-                        }
-                    }
-                    if succeeded.len() != backup.len() {
-                        warn!(
-                            "tun dns-guard: set DNS to {dns_addr} on {} of {} network services",
-                            succeeded.len(),
-                            backup.len()
-                        );
-                    }
-                    debug!(
-                        "tun dns-guard: DNS set to {dns_addr} on {} network services",
-                        succeeded.len()
+                    install_macos_dns_overrides(
+                        dns_addr,
+                        &backup,
+                        &system_dns_registration,
+                        macos::set_dns_for_service,
                     );
                     Some(Self {
                         backup,
@@ -333,6 +343,43 @@ mod guard_identity_tests {
     #[test]
     fn uuid_keyed_service_does_not_publish_display_name_state() {
         assert_eq!(service_identity_keys(&uuid_entry()), vec!["SERVICE-UUID"]);
+    }
+
+    /// Commit/apply are two distinct persistence phases. When commit has
+    /// already stored the override, a later apply failure does not mean the
+    /// service was never covered: any subsequent successful apply (even one
+    /// for another service) can activate the stored injection, so discovery
+    /// must keep treating the UUID as covered and consume its backup.
+    #[test]
+    fn apply_failure_after_commit_keeps_service_coverage_and_backup() {
+        let registration = meow_common::register_system_dns_guard(BTreeSet::new());
+        let entry = macos::ServiceBackup {
+            service_id: "APPLY-FAIL-UUID".to_string(),
+            ..uuid_entry()
+        };
+        install_macos_dns_overrides(
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            std::slice::from_ref(&entry),
+            &registration,
+            |_service_id, _servers| {
+                Err(macos::ServiceWriteError::after_commit(
+                    std::io::Error::other(
+                        "SCPreferencesApplyChanges failed after committing the DNS configuration",
+                    ),
+                ))
+            },
+        );
+        let snapshot = meow_common::system_dns_state_snapshot();
+        assert!(
+            snapshot.guard_covered_services.contains("APPLY-FAIL-UUID"),
+            "a committed override must remain covered until rollback or restore succeeds"
+        );
+        assert_eq!(
+            snapshot
+                .guard_backups
+                .get(&Some("APPLY-FAIL-UUID".to_string())),
+            Some(&entry.servers)
+        );
     }
 
     /// Pin the exact P0 interleaving without changing the host's real DNS:
@@ -1060,11 +1107,57 @@ mod macos {
         Ok(result)
     }
 
+    /// Whether a failed service write had already been committed to the
+    /// persistent preferences store. Commit and apply are separate
+    /// SystemConfiguration phases: after a successful commit the injection
+    /// can become active through a later apply, even when this call's apply
+    /// fails, so callers must not treat the two failure shapes alike.
+    #[derive(Debug)]
+    pub(super) enum ServiceWriteError {
+        BeforeCommit(io::Error),
+        AfterCommit(io::Error),
+    }
+
+    impl ServiceWriteError {
+        pub(super) fn after_commit(err: io::Error) -> Self {
+            Self::AfterCommit(err)
+        }
+
+        pub(super) fn persisted(&self) -> bool {
+            matches!(self, Self::AfterCommit(_))
+        }
+    }
+
+    impl From<io::Error> for ServiceWriteError {
+        fn from(err: io::Error) -> Self {
+            Self::BeforeCommit(err)
+        }
+    }
+
+    impl std::fmt::Display for ServiceWriteError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::BeforeCommit(err) | Self::AfterCommit(err) => err.fmt(f),
+            }
+        }
+    }
+
+    impl std::error::Error for ServiceWriteError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            match self {
+                Self::BeforeCommit(err) | Self::AfterCommit(err) => Some(err),
+            }
+        }
+    }
+
     /// Write exactly the service UUID in `service_id`. Returns `Ok(false)`
     /// when that UUID no longer exists. There is intentionally no display
     /// name parameter or fallback: `networksetup` is name-keyed, which is
     /// the same-named-replacement cross-write this backend removes.
-    pub(super) fn set_dns_for_service(service_id: &str, servers: &[IpAddr]) -> io::Result<bool> {
+    pub(super) fn set_dns_for_service(
+        service_id: &str,
+        servers: &[IpAddr],
+    ) -> Result<bool, ServiceWriteError> {
         set_dns_for_service_with_api(service_id, servers, &REAL_SC_API)
     }
 
@@ -1072,7 +1165,7 @@ mod macos {
         service_id: &str,
         servers: &[IpAddr],
         api: &dyn ScApi,
-    ) -> io::Result<bool> {
+    ) -> Result<bool, ServiceWriteError> {
         use core_foundation::array::CFArray;
 
         unsafe {
@@ -1085,14 +1178,15 @@ mod macos {
             if service.is_null() {
                 return Ok(false);
             }
-            let result = (|| {
+            let result: Result<(), ServiceWriteError> = (|| {
                 let protocol = copy_dns_protocol(api, service);
                 if protocol.is_null() {
                     return Err(io::Error::other(
                         "could not create the service's DNS protocol entity",
-                    ));
+                    )
+                    .into());
                 }
-                let write_result = (|| {
+                let write_result: Result<(), ServiceWriteError> = (|| {
                     let existing = api.protocol_configuration(protocol);
                     let config = if existing.is_null() {
                         CFDictionaryCreateMutable(
@@ -1107,7 +1201,8 @@ mod macos {
                     if config.is_null() {
                         return Err(io::Error::other(
                             "could not allocate the DNS protocol configuration",
-                        ));
+                        )
+                        .into());
                     }
                     let key = kSCPropNetDNSServerAddresses as *const core::ffi::c_void;
                     if servers.is_empty() {
@@ -1125,17 +1220,19 @@ mod macos {
                     if configured == 0 {
                         return Err(io::Error::other(
                             "SCNetworkProtocolSetConfiguration rejected the DNS configuration",
-                        ));
+                        )
+                        .into());
                     }
                     if api.commit_preferences(prefs.raw) == 0 {
                         return Err(io::Error::other(
                             "SCPreferencesCommitChanges failed (permission denied or preferences unavailable)",
-                        ));
+                        )
+                        .into());
                     }
                     if api.apply_preferences(prefs.raw) == 0 {
-                        return Err(io::Error::other(
+                        return Err(ServiceWriteError::after_commit(io::Error::other(
                             "SCPreferencesApplyChanges failed after committing the DNS configuration",
-                        ));
+                        )));
                     }
                     Ok(())
                 })();
