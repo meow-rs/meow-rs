@@ -54,29 +54,13 @@ pub(crate) static ECH_LOOKUPS: std::sync::atomic::AtomicUsize =
 
 /// Read the platform's configured recursive resolvers.
 ///
-/// Unix: parse `/etc/resolv.conf` `nameserver` lines.  Other platforms (or a
-/// missing / unreadable resolv.conf) fall back to a short list of well-known
-/// public resolvers so ECH lookups still succeed in unconfigured environments.
+/// Unix uses meow-dns's backup-aware `/etc/resolv.conf` scan, so a TUN
+/// dns-guard hijack never turns ECH bootstrap into a meow self-query. Other
+/// platforms (or a scan yielding no addresses) fall back to a short list of
+/// well-known public resolvers so ECH lookups still succeed in unconfigured
+/// environments.
 async fn system_nameservers() -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    #[cfg(unix)]
-    {
-        if let Ok(contents) = tokio::fs::read_to_string("/etc/resolv.conf").await {
-            for line in contents.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
-                }
-                let Some(rest) = line.strip_prefix("nameserver") else {
-                    continue;
-                };
-                let token = rest.split_whitespace().next().unwrap_or("");
-                if let Some(addr) = meow_dns::parse_system_nameserver_token(token) {
-                    out.push(addr);
-                }
-            }
-        }
-    }
+    let mut out = meow_dns::resolv_conf_nameservers().await;
     if out.is_empty() {
         // Fallback: well-known public resolvers.
         out.push(SocketAddr::from(([1, 1, 1, 1], 53)));

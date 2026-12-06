@@ -440,31 +440,13 @@ fn clamp_ttl(raw: Duration) -> Duration {
 /// nameservers when `default-nameserver` is absent but an encrypted upstream
 /// (DoH/DoT) carries a hostname that must be resolved first.
 ///
-/// Unix: parse `/etc/resolv.conf` `nameserver` lines (port 53, UDP). Other
-/// platforms — or a missing / unreadable resolv.conf yielding no addresses —
+/// Unix uses the shared backup-aware `/etc/resolv.conf` scan (port 53, UDP):
+/// while the Linux TUN dns-guard owns that file, its pre-hijack backup is the
+/// host configuration. Other platforms — or a scan yielding no addresses —
 /// fall back to well-known public resolvers so bootstrap still succeeds in an
-/// unconfigured environment. This mirrors mihomo's behaviour; resolv.conf
-/// token parsing is shared with `system` upstream discovery.
+/// unconfigured environment. This mirrors mihomo's behaviour.
 async fn system_nameservers() -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    #[cfg(unix)]
-    {
-        if let Ok(contents) = tokio::fs::read_to_string("/etc/resolv.conf").await {
-            for line in contents.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    continue;
-                }
-                let Some(rest) = line.strip_prefix("nameserver") else {
-                    continue;
-                };
-                let token = rest.split_whitespace().next().unwrap_or("");
-                if let Some(addr) = crate::system::parse_nameserver_token(token) {
-                    out.push(addr);
-                }
-            }
-        }
-    }
+    let mut out = crate::system::resolv_conf_nameservers().await;
     if out.is_empty() {
         // Fallback: well-known public resolvers.
         out.push(SocketAddr::from(([1, 1, 1, 1], 53)));
