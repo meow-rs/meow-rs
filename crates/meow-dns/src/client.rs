@@ -302,9 +302,23 @@ pub enum ClientError {
     Tls(String),
     #[error("upstream returned rcode {0:?}")]
     Rcode(hickory_proto::op::ResponseCode),
+    /// A validated upstream response carrying an error rcode. Unlike a
+    /// transport failure, this is DNS wire evidence the server can relay:
+    /// its sections travel with the error instead of being replaced by a
+    /// locally synthesized empty SERVFAIL.
+    #[error("upstream returned rcode {:?}", .0.metadata.response_code)]
+    UpstreamErrorResponse(Arc<Message>),
 }
 
 impl ClientError {
+    /// The validated upstream error response, when this failure is one.
+    pub(crate) fn upstream_error_message(&self) -> Option<&Arc<Message>> {
+        match self {
+            Self::UpstreamErrorResponse(message) => Some(message),
+            _ => None,
+        }
+    }
+
     /// True when this failure carries a concrete OS errno (e.g. `EMFILE`
     /// opening the upstream socket). That errno is the signal
     /// `is_local_resource_error` uses to keep local resource exhaustion
@@ -338,17 +352,27 @@ impl ClientError {
 /// Multi-candidate error accumulator, mirroring
 /// `MeowError::prefer_errno`: an errno-backed failure outranks a
 /// context-only one, because it is the concrete local cause the caller's
-/// error classifier must see (#682).
+/// error classifier must see (#682). A validated upstream error response
+/// outranks timeouts and other context-only transport failures — it is DNS
+/// wire evidence the server can relay — but still yields to an errno.
 pub(crate) fn prefer_errno(
     prev: Option<ClientError>,
     next: Option<ClientError>,
 ) -> Option<ClientError> {
     let Some(next) = next else { return prev };
-    if prev.as_ref().is_some_and(ClientError::is_errno_backed) && !next.is_errno_backed() {
-        prev
-    } else {
-        Some(next)
+    let Some(prev_err) = prev else {
+        return Some(next);
+    };
+    if prev_err.is_errno_backed() && !next.is_errno_backed() {
+        return Some(prev_err);
     }
+    if prev_err.upstream_error_message().is_some()
+        && next.upstream_error_message().is_none()
+        && !next.is_errno_backed()
+    {
+        return Some(prev_err);
+    }
+    Some(next)
 }
 
 /// Optional proxy adapter for routing DNS queries through. When set, the
@@ -1420,7 +1444,9 @@ impl DnsClient {
                 let ttl = negative_ttl(&message);
                 return Ok(FamilyLookupResult::NxDomain(ttl));
             }
-            code => return Err(ClientError::Rcode(code)),
+            _ => {
+                return Err(ClientError::UpstreamErrorResponse(Arc::new(message)));
+            }
         }
         let (ips, answer_ttl) = relevant_ip_answers(&message);
         let ttl = if ips.is_empty() {
@@ -1480,10 +1506,9 @@ impl DnsClient {
                 }
             }
             Ok(FamilyLookupResult::NxDomain(ttl)) => FamilyAnswer::NxDomain(ttl),
-            // A transport failure must propagate: folding it into
-            // `FamilyAnswer::Failed` erases the errno before the
-            // resolver's error bookkeeping sees it (#682). `Failed`
-            // remains for *response* verdicts (SERVFAIL rcode etc.).
+            // A failure must propagate: folding it into `FamilyAnswer::Failed`
+            // would erase either the transport errno (#682) or the validated
+            // upstream error message the DNS server can relay.
             Err(e) => return Err(e),
         };
         let (v4, v6) = if family == QueryFamilies::IPV4 {
@@ -5421,6 +5446,32 @@ mod tests {
             .is_errno_backed());
         assert!(prefer_errno(None, Some(plain())).is_some());
         assert!(prefer_errno(Some(errno()), None).unwrap().is_errno_backed());
+
+        let upstream = || {
+            let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+            message.metadata.response_code = ResponseCode::Refused;
+            ClientError::UpstreamErrorResponse(Arc::new(message))
+        };
+        for (prev, next) in [
+            (upstream(), ClientError::Timeout(Duration::from_secs(5))),
+            (ClientError::Timeout(Duration::from_secs(5)), upstream()),
+        ] {
+            assert!(
+                prefer_errno(Some(prev), Some(next))
+                    .unwrap()
+                    .upstream_error_message()
+                    .is_some(),
+                "a validated upstream error response outranks a timeout"
+            );
+        }
+        for (prev, next) in [(upstream(), errno()), (errno(), upstream())] {
+            assert!(
+                prefer_errno(Some(prev), Some(next))
+                    .unwrap()
+                    .is_errno_backed(),
+                "an errno-backed local failure still outranks the relayable reply"
+            );
+        }
     }
 
     /// #682 dual-stack merge precedence: a positive Answer on one family
