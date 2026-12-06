@@ -1924,9 +1924,9 @@ mod tests {
         let pin: SocketAddr = "192.0.2.53:853".parse().unwrap();
         let (pinned, inner_reads) = scripted_pin(
             &[
-                "203.0.113.9:853",  // the remote resolver's answer — legitimate
+                "203.0.113.9:853",   // the remote resolver's answer — legitimate
                 "[2001:db8::9]:853", // a different family, same association
-                "203.0.113.9:5353", // wrong port — garbage
+                "203.0.113.9:5353",  // wrong port — garbage
                 "192.0.2.53:853",
             ],
             true,

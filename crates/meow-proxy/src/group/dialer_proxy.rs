@@ -842,10 +842,7 @@ mod tests {
             "example.com",
             "a retained host IS the wire contract for a remote-resolution front"
         );
-        assert_eq!(
-            seen[0].dst_ip, None,
-            "a name delegation carries no literal"
-        );
+        assert_eq!(seen[0].dst_ip, None, "a name delegation carries no literal");
     }
 
     /// The local-front counterpart: the hosts-override contract retains
