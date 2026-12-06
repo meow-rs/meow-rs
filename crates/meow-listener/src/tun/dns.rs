@@ -1981,6 +1981,8 @@ pub(crate) mod linux {
     use std::fs;
     use std::io::{self, Write};
     use std::net::IpAddr;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
     use std::path::{Path, PathBuf};
     use tracing::debug;
 
@@ -2015,6 +2017,9 @@ pub(crate) mod linux {
     /// because the replacement that superseded it has already stopped.
     static RETIRED_GUARD_GENERATION: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
+    /// Process-local nonce making every witness path unique even when one
+    /// process runs several transfers for the same guard generation.
+    static NEXT_TRANSFER_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum InstallState {
@@ -2101,7 +2106,7 @@ pub(crate) mod linux {
     #[cfg(test)]
     fn write_into_next_vacancy_for_test(logical_path: &Path, bytes: &[u8]) {
         VACATE_WRITE_TARGET.with(|target| {
-            *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec()))
+            *target.borrow_mut() = Some((logical_path.to_path_buf(), bytes.to_vec()));
         });
     }
 
@@ -2355,40 +2360,136 @@ pub(crate) mod linux {
         error.raw_os_error() == Some(libc::EEXIST)
     }
 
-    /// Fixed crash-recovery witness for one target. A fixed name is correct
-    /// here — not a unique temp — precisely because the crash recovery rule
-    /// must know where to look, and because a second conditional replacement
-    /// must collide with an unreconciled one instead of piling up state.
-    fn witness_path_for(target: &Path) -> PathBuf {
-        let parent = target.parent().unwrap_or_else(|| Path::new("/"));
-        let name = target
-            .file_name()
+    fn target_file_name(path: &Path) -> &str {
+        path.file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("resolv.conf");
-        parent.join(format!(".{name}.meow-witness"))
+            .unwrap_or("resolv.conf")
     }
 
-    /// Reconcile the witness a crashed conditional replacement may have
+    /// Compatibility witness used by the pre-unique-file algebra. Current
+    /// transactions never create it, but startup recovery must still know how
+    /// to reconcile one written by an older meow process.
+    fn witness_path_for(target: &Path) -> PathBuf {
+        let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+        parent.join(format!(".{}.meow-witness", target_file_name(target)))
+    }
+
+    fn transfer_lock_path_for(logical_path: &Path) -> PathBuf {
+        let parent = logical_path.parent().unwrap_or_else(|| Path::new("/"));
+        parent.join(format!(
+            ".{}.meow-transfer-lock",
+            target_file_name(logical_path)
+        ))
+    }
+
+    /// Advisory cross-process critical section for one logical resolv.conf
+    /// path. The process-local mutex cannot stop a second meow process from
+    /// observing or deleting another transaction's witness; flock can. The
+    /// lock file is never deleted: unlinking it would recreate the classic
+    /// lock-file race, while leaving one zero-byte root-owned file is inert.
+    struct ResolvConfTransferLock(fs::File);
+
+    impl ResolvConfTransferLock {
+        fn acquire(logical_path: &Path) -> io::Result<Self> {
+            let path = transfer_lock_path_for(logical_path);
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path)?;
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    return Ok(Self(file));
+                }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    impl Drop for ResolvConfTransferLock {
+        fn drop(&mut self) {
+            let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+
+    fn transfer_artifact_paths(target: &Path, generation: u64, nonce: u64) -> (PathBuf, PathBuf) {
+        let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+        let name = target_file_name(target);
+        let pid = std::process::id();
+        (
+            parent.join(format!(".{name}.meow-witness-{pid}-{generation}-{nonce}")),
+            parent.join(format!(
+                ".{name}.meow-transfer-{pid}-{generation}-{nonce}.journal"
+            )),
+        )
+    }
+
+    fn new_transfer_artifacts(target: &Path, generation: u64) -> (PathBuf, PathBuf, u64) {
+        let nonce = NEXT_TRANSFER_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (witness, journal) = transfer_artifact_paths(target, generation, nonce);
+        (witness, journal, nonce)
+    }
+
+    /// Durable diagnostic record for one transfer. Recovery does not need to
+    /// parse arbitrary text for correctness — the filesystem shapes are the
+    /// algebra — but the record identifies the owner and the matching unique
+    /// witness instead of leaving anonymous dotfiles behind.
+    fn write_transfer_journal(
+        path: &Path,
+        target: &Path,
+        witness: &Path,
+        generation: u64,
+        nonce: u64,
+    ) -> io::Result<()> {
+        let record = format!(
+            "meow-rs resolv.conf transfer v1\npid: {}\ngeneration: {generation}\nnonce: {nonce}\ntarget: {}\nwitness: {}\n",
+            std::process::id(),
+            target.display(),
+            witness.display(),
+        );
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(record.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(parent) = path.parent() {
+            if let Ok(directory) = fs::File::open(parent) {
+                let _ = directory.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile one witness a crashed conditional replacement may have
     /// left. There are exactly two shapes:
     ///
     /// - target absent: the process died inside the vacancy. The witness
-    ///   holds the only copy of the pre-decision bytes and moves back,
+    ///   holds the only copy of the pre-decision object and moves back,
     ///   making the interrupted operation a no-op.
     /// - target present: the replacement either completed or an external
-    ///   writer filled the vacancy. The visible file is newer than anything
+    ///   writer filled the vacancy. The visible object is newer than anything
     ///   the witness can hold — and the user baseline is independently
     ///   durable in the sidecar journal — so the witness is stale and
     ///   dropped.
     ///
-    /// Every file visible at the target path is always a complete file;
-    /// recovery never has to guess whether bytes are a torn fragment.
+    /// Metadata for both paths deliberately does not follow symlinks. The
+    /// object captured by the rename is what recovery must preserve.
     fn reconcile_witness_at(target: &Path, witness: &Path) -> io::Result<()> {
-        match fs::metadata(witness) {
+        match fs::symlink_metadata(witness) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
             Ok(_) => {}
         }
-        match fs::metadata(target) {
+        match fs::symlink_metadata(target) {
             Ok(_) => fs::remove_file(witness),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 rename_noreplace_at(witness, target)?;
@@ -2403,12 +2504,81 @@ pub(crate) mod linux {
         }
     }
 
+    fn has_pid_generation_nonce_suffix(text: &str) -> bool {
+        let mut parts = text.split('-');
+        let (Some(pid), Some(generation), Some(nonce), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        [pid, generation, nonce]
+            .into_iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    }
+
+    /// Startup/transaction-entry recovery for every transfer artifact owned
+    /// by this target. The scan runs only inside the cross-process transfer
+    /// lock in production, so a live peer's witness is never mistaken for an
+    /// orphan. Legacy fixed witnesses are included for upgrades; unique
+    /// witnesses are matched by their meow prefix. Transfer journals without
+    /// a remaining witness mean the process died before the vacate or after
+    /// the witness was already closed, and are reaped after witness recovery.
+    fn reconcile_transfer_orphans_at(target: &Path) -> io::Result<()> {
+        reconcile_witness_at(target, &witness_path_for(target))?;
+        let Some(parent) = target.parent() else {
+            return Ok(());
+        };
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let witness_prefix = format!(".{}.meow-witness-", target_file_name(target));
+        let journal_prefix = format!(".{}.meow-transfer-", target_file_name(target));
+        let mut witnesses = Vec::new();
+        let mut journals = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = entry.path();
+            if let Some(suffix) = name.strip_prefix(&witness_prefix) {
+                if has_pid_generation_nonce_suffix(suffix) {
+                    witnesses.push(path);
+                }
+            } else if let Some(suffix) = name.strip_prefix(&journal_prefix) {
+                if suffix
+                    .strip_suffix(".journal")
+                    .is_some_and(has_pid_generation_nonce_suffix)
+                {
+                    journals.push(path);
+                }
+            }
+        }
+        witnesses.sort();
+        journals.sort();
+        for witness in witnesses {
+            reconcile_witness_at(target, &witness)?;
+        }
+        for journal in journals {
+            match fs::remove_file(&journal) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    }
+
     /// Replace `target` with the prepared `temp` only while the exact bytes
     /// visible at the decision instant are `expected`. Linux has no
     /// compare-and-rename, so the sequence is vacate-then-fill:
     ///
-    /// 1. the target inode moves aside to the fixed witness with
-    ///    `RENAME_NOREPLACE` — the exact bytes at that kernel-serialized
+    /// 1. the target inode moves aside to this transaction's unique witness
+    ///    with `RENAME_NOREPLACE` — the exact bytes at that kernel-serialized
     ///    instant are captured, whatever they are;
     /// 2. witness bytes not equal to `expected` mean an external writer
     ///    reached the file first: the observed bytes move straight back
@@ -2431,10 +2601,38 @@ pub(crate) mod linux {
         logical_path: &Path,
         temp: &Path,
         expected: &[u8],
+        generation: u64,
     ) -> io::Result<bool> {
-        let witness = witness_path_for(target);
-        reconcile_witness_at(target, &witness)?;
+        reconcile_transfer_orphans_at(target)?;
+        let (witness, journal, nonce) = new_transfer_artifacts(target, generation);
+        write_transfer_journal(&journal, target, &witness, generation, nonce)?;
 
+        let result =
+            replace_prepared_with_unique_witness(target, logical_path, temp, expected, &witness);
+        // The journal is the crash-scanning hint for a live witness. Once the
+        // witness is gone the transfer is closed; if witness cleanup itself
+        // failed, keeping the journal lets the next locked scan retry both.
+        if matches!(
+            fs::symlink_metadata(&witness),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ) {
+            let _ = fs::remove_file(&journal);
+            if let Some(parent) = target.parent() {
+                if let Ok(directory) = fs::File::open(parent) {
+                    let _ = directory.sync_all();
+                }
+            }
+        }
+        result
+    }
+
+    fn replace_prepared_with_unique_witness(
+        target: &Path,
+        logical_path: &Path,
+        temp: &Path,
+        expected: &[u8],
+        witness: &Path,
+    ) -> io::Result<bool> {
         #[cfg(not(test))]
         let _ = logical_path;
         #[cfg(test)]
@@ -2452,7 +2650,7 @@ pub(crate) mod linux {
         }
 
         // Vacate. Any failure here leaves the target completely untouched.
-        rename_noreplace_at(target, &witness)?;
+        rename_noreplace_at(target, witness)?;
         #[cfg(test)]
         if let Some((_, bytes)) = VACATE_WRITE_TARGET.with(|target| {
             let matches = target
@@ -2472,16 +2670,16 @@ pub(crate) mod linux {
         // swapped the path to a symlink in the canonicalize/read race,
         // following the witness would compare the symlink target's bytes and
         // falsely claim ownership of a different path object.
-        let vacated = match fs::symlink_metadata(&witness).and_then(|metadata| {
+        let vacated = match fs::symlink_metadata(witness).and_then(|metadata| {
             if metadata.file_type().is_file() {
-                fs::read(&witness).map(Some)
+                fs::read(witness).map(Some)
             } else {
                 Ok(None)
             }
         }) {
             Ok(bytes) => bytes,
             Err(error) => {
-                let _ = rename_noreplace_at(&witness, target);
+                let _ = rename_noreplace_at(witness, target);
                 return Err(error);
             }
         };
@@ -2489,10 +2687,10 @@ pub(crate) mod linux {
             // An external writer reached the file before the decision
             // instant. Restore exactly what the vacate captured; if the path
             // is occupied again already, that newer file is the winner.
-            match rename_noreplace_at(&witness, target) {
+            match rename_noreplace_at(witness, target) {
                 Ok(()) => {}
                 Err(error) if is_exist(&error) => {
-                    let _ = fs::remove_file(&witness);
+                    let _ = fs::remove_file(witness);
                 }
                 Err(error) => return Err(error),
             }
@@ -2505,7 +2703,7 @@ pub(crate) mod linux {
         }
         match rename_noreplace_at(temp, target) {
             Ok(()) => {
-                let _ = fs::remove_file(&witness);
+                let _ = fs::remove_file(witness);
                 if let Some(parent) = target.parent() {
                     if let Ok(directory) = fs::File::open(parent) {
                         let _ = directory.sync_all();
@@ -2518,7 +2716,7 @@ pub(crate) mod linux {
                 // both the expected bytes and this replacement, so it wins
                 // untouched. The witness holds only the superseded expected
                 // bytes, which the external writer's own sequence replaced.
-                let _ = fs::remove_file(&witness);
+                let _ = fs::remove_file(witness);
                 if let Some(parent) = target.parent() {
                     if let Ok(directory) = fs::File::open(parent) {
                         let _ = directory.sync_all();
@@ -2529,7 +2727,7 @@ pub(crate) mod linux {
             Err(error) => {
                 // Loud failure, but the vacancy is not user-visible fallout:
                 // put the original bytes back before reporting it.
-                let _ = rename_noreplace_at(&witness, target);
+                let _ = rename_noreplace_at(witness, target);
                 Err(error)
             }
         }
@@ -2545,6 +2743,7 @@ pub(crate) mod linux {
         logical_path: &Path,
         desired: &[u8],
         expected: &[u8],
+        generation: u64,
     ) -> io::Result<bool> {
         let parent = target
             .parent()
@@ -2575,7 +2774,8 @@ pub(crate) mod linux {
             return Err(error);
         }
 
-        let result = replace_prepared_if_current_at(target, logical_path, &temp, expected);
+        let result =
+            replace_prepared_if_current_at(target, logical_path, &temp, expected, generation);
         // A successful fill consumed the temp; every other outcome leaves it
         // behind for this cleanup.
         let _ = fs::remove_file(&temp);
@@ -2589,6 +2789,7 @@ pub(crate) mod linux {
         content: Vec<u8>,
         rollback_content: Vec<u8>,
         installed_content: Vec<u8>,
+        generation: u64,
         sidecar_written: bool,
     }
 
@@ -2610,7 +2811,7 @@ pub(crate) mod linux {
         // vacancy. Recovery is therefore part of the production entry path
         // and must run before the first read: in exactly that state the read
         // would fail with ENOENT and strand the only copy in the witness.
-        reconcile_witness_at(&target, &witness_path_for(&target))?;
+        reconcile_transfer_orphans_at(&target)?;
         let current = fs::read(&target)?;
         let journal = read_backup_journal(&sidecar)?;
         let residue = active_is_guard_residue(&current);
@@ -2663,7 +2864,7 @@ pub(crate) mod linux {
         };
 
         let new_content = guard_content(dns_addr, generation);
-        if !replace_file_if_current_at(&target, &path, &new_content, &current)? {
+        if !replace_file_if_current_at(&target, &path, &new_content, &current, generation)? {
             return Err(io::Error::other(
                 "resolv.conf changed externally during dns-guard installation",
             ));
@@ -2675,6 +2876,7 @@ pub(crate) mod linux {
             content,
             rollback_content: current,
             installed_content: new_content,
+            generation,
             sidecar_written,
         })
     }
@@ -2715,6 +2917,7 @@ pub(crate) mod linux {
             &backup.path,
             &backup.content,
             &backup.installed_content,
+            backup.generation,
         )?;
         if restored {
             let _ = fs::remove_file(&backup.sidecar);
@@ -2733,6 +2936,7 @@ pub(crate) mod linux {
                 &backup.path,
                 &backup.rollback_content,
                 &backup.installed_content,
+                backup.generation,
             )?;
         }
         if backup.sidecar_written {
@@ -2760,6 +2964,7 @@ pub(crate) mod linux {
         )>,
     > {
         let _file = RESOLV_CONF_FILE_LOCK.lock();
+        let _transfer_lock = ResolvConfTransferLock::acquire(&path)?;
         if !control.pending() {
             return Ok(None);
         }
@@ -2829,6 +3034,7 @@ pub(crate) mod linux {
     /// its shared sidecar.
     pub(super) fn restore_owned(backup: &ResolvConfBackup, generation: u64) -> io::Result<()> {
         let _file = RESOLV_CONF_FILE_LOCK.lock();
+        let _transfer_lock = ResolvConfTransferLock::acquire(&backup.path)?;
         if ACTIVE_GUARD_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
             debug!(
                 "tun dns-guard: stale generation {generation} no longer owns /etc/resolv.conf; restore skipped"
@@ -2970,6 +3176,135 @@ pub(crate) mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
+        /// Unique witnesses are the cross-process crash contract: a crashed
+        /// transaction must not depend on the fixed legacy name being the
+        /// only place recovery knows to inspect.
+        #[test]
+        fn production_entry_recovers_a_unique_orphan_witness_before_reading_the_target() {
+            let (root, active, sidecar) = fixture("unique-orphan-witness");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(root.join(".resolv.conf.meow-witness-424242-7-3"), user).unwrap();
+
+            let _backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 8, active.clone(), sidecar)
+                    .unwrap();
+            assert!(fs::read(&active).unwrap().starts_with(MARKER.as_bytes()));
+            assert!(
+                !root.join(".resolv.conf.meow-witness-424242-7-3").exists(),
+                "recovery must consume the unique orphan witness"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A crash just after creating the transfer record but before the
+        /// vacate rename leaves no witness. Recovery must still reap that
+        /// journal rather than accumulating hidden transfer state forever.
+        #[test]
+        fn production_entry_reaps_journal_only_transfer_artifacts() {
+            let (root, active, sidecar) = fixture("journal-only-transfer");
+            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+            let journal = root.join(".resolv.conf.meow-transfer-424242-7-3.journal");
+            fs::write(&journal, b"orphaned transfer\n").unwrap();
+
+            let _backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 8, active, sidecar).unwrap();
+            assert!(
+                !journal.exists(),
+                "journal-only state means the transaction never vacated the target"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// The fixed process mutex cannot serialize two meow processes. The
+        /// transfer lock is part of the file algebra: while one process holds
+        /// it, another process' install must not enter the vacate/fill
+        /// critical section at all.
+        #[test]
+        fn install_waits_for_another_process_transfer_lock() {
+            if std::env::var_os("MEOW_DNS_GUARD_TRANSFER_LOCK_CHILD").is_none() {
+                let _serial = GENERATION_TEST_LOCK.lock();
+                reset_generations();
+                let (root, active, sidecar) = fixture("transfer-lock-parent");
+                fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+                let ready = root.join("lock-ready");
+                let release = root.join("lock-release");
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("tun::dns::linux::tests::install_waits_for_another_process_transfer_lock")
+                    .arg("--exact")
+                    .arg("--test-threads=1")
+                    .env("MEOW_DNS_GUARD_TRANSFER_LOCK_CHILD", "1")
+                    .env("MEOW_DNS_GUARD_TRANSFER_LOCK_ROOT", &root)
+                    .spawn()
+                    .unwrap();
+                let mut child = child;
+                for _ in 0..100 {
+                    if ready.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(ready.exists(), "transfer-lock child did not become ready");
+
+                let worker_active = active.clone();
+                let worker_sidecar = sidecar;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    let control = LinuxGuardInstallControl::new();
+                    let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+                    let result = install_guard_at(
+                        "198.18.0.2".parse().unwrap(),
+                        &control,
+                        installation,
+                        worker_active,
+                        worker_sidecar,
+                    )
+                    .map(|installed| installed.is_some())
+                    .map_err(|error| error.to_string());
+                    let _ = tx.send(result);
+                });
+
+                match rx.recv_timeout(std::time::Duration::from_millis(80)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    other => panic!(
+                        "install entered the file transaction while another process held the lock: {other:?}"
+                    ),
+                }
+                fs::write(&release, b"release\n").unwrap();
+                let status = child.wait().unwrap();
+                assert!(status.success());
+                assert_eq!(rx.recv().unwrap(), Ok(true));
+                worker.join().unwrap();
+                assert!(fs::read(&active).unwrap().starts_with(MARKER.as_bytes()));
+                reset_generations();
+                let _ = fs::remove_dir_all(root);
+                return;
+            }
+
+            let root = PathBuf::from(
+                std::env::var_os("MEOW_DNS_GUARD_TRANSFER_LOCK_ROOT").expect("child lock root"),
+            );
+            let lock_path = root.join(".resolv.conf.meow-transfer-lock");
+            let lock_file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            use std::os::unix::io::AsRawFd;
+            assert_eq!(
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) },
+                0
+            );
+            fs::write(root.join("lock-ready"), b"ready\n").unwrap();
+            for _ in 0..500 {
+                if root.join("lock-release").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
         /// Older meow builds could restore a bind-mounted file in place. If
         /// that process died after copying a short user configuration but
         /// before truncating the longer guard file, the upgrade must trust
@@ -3050,7 +3385,7 @@ pub(crate) mod linux {
             std::os::unix::fs::symlink(&generated, &active).unwrap();
 
             let replaced =
-                replace_file_if_current_at(&active, &active, b"nameserver 198.18.0.2\n", user)
+                replace_file_if_current_at(&active, &active, b"nameserver 198.18.0.2\n", user, 1)
                     .unwrap();
             assert!(
                 !replaced,
