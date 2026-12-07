@@ -179,6 +179,7 @@ fn address_message(if_index: u32, network: IpNet) -> AddressMessage {
 pub(super) struct TunAddressOwnership {
     if_index: u32,
     owned_networks: Vec<IpNet>,
+    retire_on_drop: bool,
 }
 
 impl TunAddressOwnership {
@@ -186,6 +187,18 @@ impl TunAddressOwnership {
         Self {
             if_index,
             owned_networks: Vec::new(),
+            retire_on_drop: true,
+        }
+    }
+
+    /// Unit tests need to exercise the recording algebra without making the
+    /// process emit a real RTM_DELADDR for an interface index it invented.
+    #[cfg(test)]
+    fn new_recording_only_for_test(if_index: u32) -> Self {
+        Self {
+            if_index,
+            owned_networks: Vec::new(),
+            retire_on_drop: false,
         }
     }
 
@@ -203,7 +216,7 @@ impl TunAddressOwnership {
 
 impl Drop for TunAddressOwnership {
     fn drop(&mut self) {
-        if self.owned_networks.is_empty() {
+        if self.owned_networks.is_empty() || !self.retire_on_drop {
             return;
         }
         let mut socket = match AddressSocket::new() {
@@ -250,7 +263,8 @@ mod tests {
     #[test]
     fn ownership_records_only_confirmed_creates() {
         let network: IpNet = "198.18.0.1/30".parse().unwrap();
-        let mut ownership = TunAddressOwnership::new(42);
+        let mut ownership = TunAddressOwnership::new_recording_only_for_test(42);
+        assert!(!ownership.retire_on_drop);
         assert!(ownership.owned_networks().is_empty());
         ownership.record_created(network);
         ownership.record_created(network);
