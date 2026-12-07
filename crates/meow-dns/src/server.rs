@@ -223,7 +223,7 @@ impl DnsServer {
     }
 
     /// Answer one UDP query, fitted to the client hop's advertised payload.
-    /// TCP callers use [`Self::handle_query_charged`] through the stream
+    /// TCP callers use `Self::handle_query_charged` through the stream
     /// serving path instead, where the 512-byte/EDNS datagram ceiling does
     /// not apply.
     pub async fn handle_query(
