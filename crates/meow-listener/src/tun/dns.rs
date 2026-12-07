@@ -2080,6 +2080,17 @@ pub(crate) mod linux {
         static CANCEL_ON_TRANSITION_WRITE: std::cell::RefCell<
             Option<LinuxGuardInstallControl>,
         > = const { std::cell::RefCell::new(None) };
+        /// Fails the first write to this path after the guarded transition
+        /// write has landed — in production shape that write is the
+        /// rollback's restoring-evidence rewrite, the failure the rollback
+        /// ordering exists to survive.
+        static FAIL_WRITE_AFTER_TRANSITION: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    fn fail_write_after_transition_for_test(path: &Path) {
+        FAIL_WRITE_AFTER_TRANSITION.with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
     }
 
     #[cfg(test)]
@@ -2921,10 +2932,24 @@ pub(crate) mod linux {
         fixed: Option<&BackupJournal>,
         candidate: &BackupJournalCandidate,
     ) -> io::Result<bool> {
-        if candidate.fixed {
+        // A fixed journal already bound to this target needs no write. Every
+        // other consumed candidate must be cemented into the fixed slot
+        // *before* the target mutation begins — including a targetless legacy
+        // frame the byte-binding proof just attributed. The overlay bytes
+        // that proved attribution are destroyed by the fill, so skipping the
+        // write here leaves a crash window in which a complete guard frame
+        // and an identity-less journal can no longer prove each other.
+        let needs_binding =
+            candidate.journal.target.as_deref() != Some(target.as_os_str().as_bytes());
+        if candidate.fixed && !needs_binding {
             return Ok(false);
         }
-        archive_foreign_backup_journal(sidecar, target, fixed)?;
+        // When the fixed slot already holds the very frame being consumed,
+        // there is no foreign evidence to preserve: the atomic write below
+        // either upgrades it in place or fails leaving it untouched.
+        if fixed != Some(&candidate.journal) {
+            archive_foreign_backup_journal(sidecar, target, fixed)?;
+        }
         write_backup_journal_state(
             sidecar,
             candidate.journal.state,
@@ -3857,6 +3882,13 @@ pub(crate) mod linux {
         sidecar_written: bool,
         consumed_archive_path: Option<PathBuf>,
         transition_restoring_on_complete: bool,
+        /// True when the consumed journal already occupied the fixed slot
+        /// before this install began. Cancellation cleanup must never delete
+        /// it: the journal is pre-existing crash evidence, and a byte-bound
+        /// legacy frame loses the overlay bytes that proved its attribution
+        /// the moment the guard fill lands, so the binding write is the only
+        /// surviving attribution record.
+        fixed_journal_preexisted: bool,
     }
 
     fn public_recovery_payload() -> Vec<u8> {
@@ -3986,6 +4018,7 @@ pub(crate) mod linux {
         };
         let mut consumed_archive_path = None;
         let mut transition_restoring_on_complete = false;
+        let mut fixed_journal_preexisted = false;
         let (content, sidecar_written) = if let Some(candidate) = legacy_candidate {
             // Pre-atomic meow builds could restore a bind-mounted target in
             // place. A crash in that window can leave a hybrid active file
@@ -3998,6 +4031,7 @@ pub(crate) mod linux {
                 "tun dns-guard: recovered an interrupted legacy resolv.conf restore \
                  from the sidecar journal"
             );
+            fixed_journal_preexisted = candidate.fixed;
             let (payload, written, archive_path, restoring) = publish_candidate(candidate)?;
             consumed_archive_path = archive_path;
             transition_restoring_on_complete = restoring;
@@ -4012,6 +4046,7 @@ pub(crate) mod linux {
                         "tun dns-guard: /etc/resolv.conf was left over from an unclean \
                          shutdown; recovered the original from the sidecar journal"
                     );
+                    fixed_journal_preexisted = candidate.fixed;
                     let (payload, written, archive_path, restoring) = publish_candidate(candidate)?;
                     consumed_archive_path = archive_path;
                     transition_restoring_on_complete = restoring;
@@ -4080,6 +4115,7 @@ pub(crate) mod linux {
                 if control.is_some_and(LinuxGuardInstallControl::cancelled)
                     && fs::read(&target).ok().as_deref() == Some(current.as_slice())
                     && sidecar_written
+                    && !fixed_journal_preexisted
                 {
                     remove_owned_backup_journal(&sidecar, &target, &content);
                     if consumed_archive_path.is_none() {
@@ -4105,6 +4141,7 @@ pub(crate) mod linux {
             sidecar_written,
             consumed_archive_path,
             transition_restoring_on_complete,
+            fixed_journal_preexisted,
         })
     }
 
@@ -4178,16 +4215,28 @@ pub(crate) mod linux {
             // carries, and no later installer could recover its payload. The
             // target binding written here is sound — this very install proved
             // the payload belongs to this target when it consumed the frame.
-            if let Err(error) = write_backup_journal_state(
+            //
+            // The rewrite is the price of admission for touching the bytes at
+            // all: if it fails, the journal still says `guarded` — which is
+            // only true while the complete guard frame remains at the target.
+            // Restoring bytes anyway would pair hybrid content with a journal
+            // that denies the interrupted restore, and the next install would
+            // skip the recovery branch and adopt or discard the hybrid. A
+            // stranded consistent guard frame is recoverable; a contradicting
+            // pair is not.
+            write_backup_journal_state(
                 &backup.sidecar,
                 JournalState::Restoring,
                 &backup.content,
                 &backup.target,
-            ) {
+            )
+            .map_err(|error| {
                 super::warn!(
-                    "tun dns-guard: could not restore the conservative restoring journal state during rollback; recovery evidence may be degraded: {error}"
+                    "tun dns-guard: could not restore the conservative restoring journal state; \
+                     leaving the consistent guard frame in place instead of rolling back: {error}"
                 );
-            }
+                error
+            })?;
         }
         if overwrite_still_owned(backup)? {
             replace_file_if_current_at(
@@ -4198,7 +4247,11 @@ pub(crate) mod linux {
                 backup.generation,
             )?;
         }
-        if backup.sidecar_written {
+        // A journal that already occupied the fixed slot before this install
+        // is pre-existing crash evidence, not a sidecar this install wrote.
+        // The byte-binding write only re-cemented its attribution; deleting
+        // it here would destroy the recovery record it predates.
+        if backup.sidecar_written && !backup.fixed_journal_preexisted {
             remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
             if backup.consumed_archive_path.is_none() {
                 remove_target_archive(&backup.sidecar, &backup.target);
@@ -4276,6 +4329,14 @@ pub(crate) mod linux {
                     super::warn!(
                         "tun dns-guard: could not retire the restoring journal state; keeping the conservative state for recovery: {error}"
                     );
+                }
+            }
+            #[cfg(test)]
+            if transition_written {
+                if let Some(fail_path) =
+                    FAIL_WRITE_AFTER_TRANSITION.with(|target| target.borrow_mut().take())
+                {
+                    FAIL_WRITE_TARGET.with(|target| *target.borrow_mut() = Some(fail_path));
                 }
             }
         }
@@ -4563,7 +4624,8 @@ pub(crate) mod linux {
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
             cancel_before_fill_for_test, cancel_next_write_to_for_test,
             cancel_on_transition_write_for_test, fail_next_rename_with_ebusy_for_test,
-            fail_next_write_to_for_test, install_guard_at, new_fill_stall_gate,
+            fail_next_write_to_for_test, fail_write_after_transition_for_test, install_guard_at,
+            new_fill_stall_gate,
             replace_file_if_current_at, restore_owned, stall_next_fill_for_test,
             write_backup_journal, LinuxGuardInstallControl, GENERATION_END, GENERATION_LINE,
             MARKER,
@@ -5630,6 +5692,126 @@ pub(crate) mod linux {
                 meow_common::SystemDnsJournalState::Restoring,
                 "a rolled-back install must never leave the journal claiming the restore finished"
             );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// The byte-binding proof dies with the overlay bytes: the fill
+        /// destroys the hybrid tail that tied the targetless legacy journal
+        /// to this target. The v2 target binding must therefore exist before
+        /// the first target mutation — a crash after the fill but before any
+        /// later write must still leave a journal that names this target.
+        #[test]
+        fn byte_bound_legacy_journal_is_target_bound_before_the_fill() {
+            let (root, active, sidecar) = fixture("byte-bound-binding-order");
+            let user = b"nameserver 192.0.2.1\n";
+            let guard =
+                format!("{MARKER}\n{GENERATION_LINE}1\nnameserver 198.18.0.2\n{GENERATION_END}")
+                    .into_bytes();
+            assert!(guard.len() > user.len());
+            let mut hybrid = guard;
+            hybrid[..user.len()].copy_from_slice(user);
+            fs::write(&active, &hybrid).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    user,
+                ),
+            )
+            .unwrap();
+
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar.clone())
+                    .unwrap();
+            assert_eq!(backup.content, user);
+            let journal = meow_common::read_system_dns_backup_journal(&sidecar)
+                .unwrap()
+                .expect("the byte-bound journal must be cemented, not deleted");
+            let target = super::canonical_target(&active);
+            assert_eq!(
+                journal.target.as_deref(),
+                Some(target.as_os_str().as_encoded_bytes()),
+                "the target binding must exist before the fill destroys the overlay evidence"
+            );
+            assert_eq!(
+                journal.state,
+                meow_common::SystemDnsJournalState::Restoring,
+                "the interrupted restore is still in flight until completion retires it"
+            );
+            // Simulated crash window: the guard frame is on disk, no further
+            // write ever lands. A fresh install must still attribute and
+            // recover the payload from the binding alone.
+            assert!(super::has_complete_guard_frame(&fs::read(&active).unwrap()));
+            let recovered =
+                backup_and_set_at("198.18.0.3".parse().unwrap(), 3, active.clone(), sidecar.clone())
+                    .unwrap();
+            assert_eq!(
+                recovered.content, user,
+                "the cemented binding must carry recovery across the crash window"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// When the restoring-evidence rewrite fails inside rollback, the
+        /// journal still claims `guarded` — true only while the complete
+        /// guard frame stays at the target. Restoring the pre-install bytes
+        /// anyway would pair hybrid content with a journal denying the
+        /// interrupted restore, and the next install would skip recovery.
+        #[test]
+        fn rollback_leaves_consistent_guard_frame_when_restoring_rewrite_fails() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("rollback-rewrite-failure");
+            let user = b"nameserver 192.0.2.1\n";
+            let guard = super::guard_content("198.18.0.2".parse().unwrap(), 1);
+            assert!(guard.len() > user.len());
+            let mut hybrid = guard;
+            hybrid[..user.len()].copy_from_slice(user);
+            fs::write(&active, &hybrid).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    user,
+                ),
+            )
+            .unwrap();
+
+            let control = LinuxGuardInstallControl::new();
+            cancel_on_transition_write_for_test(control.clone());
+            fail_write_after_transition_for_test(&sidecar);
+            let outcome = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            );
+            assert!(
+                outcome.is_err(),
+                "a rollback that cannot restore the restoring evidence must fail loudly"
+            );
+            let remaining = fs::read(&active).unwrap();
+            assert!(
+                super::has_complete_guard_frame(&remaining),
+                "the target must keep the consistent guard frame the journal still describes"
+            );
+            let journal = meow_common::read_system_dns_backup_journal(&sidecar)
+                .unwrap()
+                .expect("the guarded journal must survive the blocked rollback");
+            assert_eq!(
+                journal.state,
+                meow_common::SystemDnsJournalState::Guarded,
+                "frame and journal must agree: guarded bytes, guarded evidence"
+            );
+            assert_eq!(journal.payload, user);
+            // The stranded pair is the ordinary unclean-shutdown shape: the
+            // next install recovers the payload through the residue branch.
+            let recovered =
+                backup_and_set_at("198.18.0.4".parse().unwrap(), 4, active.clone(), sidecar.clone())
+                    .unwrap();
+            assert_eq!(recovered.content, user);
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
