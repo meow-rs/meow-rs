@@ -366,6 +366,39 @@ struct TunDevice {
     system_dns_registration: meow_common::SystemDnsRegistration,
 }
 
+/// Last-field device owner for route teardown. Its Drop runs after the
+/// policy/main-table route guards and outbound binding have already been
+/// dropped, but before its retained adapter clone is released. On Linux the
+/// kernel-connected `/30` (or IPv6 prefix) is an independent route import
+/// path: merely keeping the adapter alive for the blocking resolver-file
+/// transaction would otherwise leave that route aimed at dead pumps.
+struct TunDeviceAddressRetirement {
+    device: Arc<TunDevice>,
+    ipv4: std::net::Ipv4Addr,
+    ipv6: Option<std::net::Ipv6Addr>,
+}
+
+impl Drop for TunDeviceAddressRetirement {
+    fn drop(&mut self) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (&self.device, self.ipv4, self.ipv6);
+        #[cfg(target_os = "linux")]
+        for addr in [
+            Some(std::net::IpAddr::V4(self.ipv4)),
+            self.ipv6.map(std::net::IpAddr::V6),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Err(error) = self.device.device.remove_address(addr) {
+                warn!(
+                    "tun device teardown could not remove address {addr}: {error};                      the adapter close remains the route-teardown backstop"
+                );
+            }
+        }
+    }
+}
+
 /// Route ownership deliberately outside `Arc<TunDevice>`. A blocking
 /// dns-guard file transaction may need to retain the device after the
 /// listener task is aborted, but route lifetime must not be extended with
@@ -385,7 +418,7 @@ struct TunRouteTeardown {
     #[allow(dead_code, reason = "held only for its Drop side effect")]
     iface_guard: Option<OutboundBinding>,
     #[allow(dead_code, reason = "keeps the adapter alive while routes are deleted")]
-    device: Arc<TunDevice>,
+    device: TunDeviceAddressRetirement,
 }
 
 /// Linux promised an OS-resolver redirect whenever fake-ip `dns-hijack` is
@@ -947,7 +980,11 @@ impl TunListener {
             policy_routes,
             route_guard,
             iface_guard,
-            device: Arc::clone(&device),
+            device: TunDeviceAddressRetirement {
+                device: Arc::clone(&device),
+                ipv4: used_addr,
+                ipv6: used_addr6,
+            },
         };
 
         // Windows: bind the loopback DNS sockets *before* DnsGuard repoints
@@ -2276,10 +2313,27 @@ mod tests {
                     cols.next() == Some(iface) && cols.next() == Some("000012C6")
                 })
         }
+        // 172.19.0.0/30 is the kernel-connected route created merely by
+        // configuring 172.19.0.1/30. It is not one of RouteGuard's manually
+        // added fake-IP routes, so only retiring the device address (or the
+        // device itself) removes it. Keeping it after abort still routes the
+        // guard resolver address 172.19.0.2 into the unread device.
+        fn proc_net_route_has_device_subnet(iface: &str) -> bool {
+            std::fs::read_to_string("/proc/net/route")
+                .unwrap_or_default()
+                .lines()
+                .skip(1)
+                .any(|line| {
+                    let mut cols = line.split_whitespace();
+                    cols.next() == Some(iface) && cols.next() == Some("000013AC")
+                })
+        }
         run.abort();
         let routes_removed = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if !proc_net_route_has_fake_ip("meowtest0") {
+                if !proc_net_route_has_fake_ip("meowtest0")
+                    && !proc_net_route_has_device_subnet("meowtest0")
+                {
                     break true;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2291,7 +2345,8 @@ mod tests {
         assert!(
             routes_removed,
             "aborting the listener while the blocking fill remains stalled must remove \
-             the routes instead of importing traffic into dead pumps"
+             both the installed routes and the kernel-connected device /30 instead of \
+             importing traffic into dead pumps"
         );
         // The abort drops every guard handle the listener held, and each
         // drop runs the restore path — but the stalled install may still be

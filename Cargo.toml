@@ -196,7 +196,7 @@ smoltcp = { version = "0.13", default-features = false, features = [
 # stack + route table control. Optional; pulled in only by meow-listener's
 # `listener-tun` feature. The stack is madeye/lwip (lwIP), not smoltcp:
 # accept is post-handshake, PCB/window/memory caps live in lwipopts.h.
-tun-rs = { version = "2.8", features = ["async_tokio"] }
+tun-rs = { version = "2.8", features = ["async_tokio", "address-management"] }
 # Published fork of `lwip` (madeye/lwip): single-owner core plus the
 # poll_next UAF / poll_flush deadlock / FIN_WAIT_2 leak / livelock fixes that
 # upstream `lwip` lacks. Registry version, not a `git =` pin — crates.io
