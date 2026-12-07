@@ -420,6 +420,14 @@ impl ProxyPacketConn for Hy2PacketConn {
         self.write_target.is_some()
     }
 
+    fn udp_reply_source_attests_peer(&self) -> bool {
+        // QUIC authenticates and orders the session carrying this address.
+        // Once the association is name-bound, its concrete reply source is
+        // therefore the responder identity for that one remote association,
+        // not an off-path UDP source label.
+        self.write_target.is_some()
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let mut packets = self.packets.lock().await;
         match packets.recv().await {
