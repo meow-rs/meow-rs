@@ -8128,6 +8128,91 @@ options edns0
             let _ = fs::remove_dir_all(root);
         }
 
+        /// The same retirement proof must come from the kernel at a real
+        /// process boundary, not merely from dropping an in-process backup
+        /// object. The child installs its guard and exits with `process::exit`
+        /// so no destructor runs: only process death closing the lease fd may
+        /// release ownership.
+        #[test]
+        fn rollback_retry_never_resurrects_a_guard_after_owner_process_exit() {
+            if std::env::var_os("MEOW_DNS_GUARD_EXIT_OWNER_CHILD").is_some() {
+                let root = PathBuf::from(
+                    std::env::var_os("MEOW_DNS_GUARD_EXIT_OWNER_ROOT").expect("owner child root"),
+                );
+                let active = root.join("resolv.conf");
+                let sidecar = root.join("resolv.conf.meow-backup");
+                let control = LinuxGuardInstallControl::new();
+                let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+                let installed = install_guard_at(
+                    "198.18.0.2".parse().unwrap(),
+                    &control,
+                    installation,
+                    active,
+                    sidecar,
+                )
+                .unwrap();
+                assert!(installed.is_some(), "owner child must install its guard");
+                fs::write(root.join("owner-ready"), b"ready\n").unwrap();
+                std::process::exit(0);
+            }
+
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("rollback-retry-owner-process-exit");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("tun::dns::linux::tests::rollback_retry_never_resurrects_a_guard_after_owner_process_exit")
+                .arg("--exact")
+                .arg("--test-threads=1")
+                .env("MEOW_DNS_GUARD_EXIT_OWNER_CHILD", "1")
+                .env("MEOW_DNS_GUARD_EXIT_OWNER_ROOT", &root)
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "owner child did not exit after installing its guard"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert!(status.success(), "owner child failed: {status:?}");
+            let predecessor_guard = fs::read(&active).unwrap();
+            assert!(predecessor_guard.starts_with(MARKER.as_bytes()));
+
+            let control_b = LinuxGuardInstallControl::new();
+            cancel_after_fill_and_fail_rollback_for_test(&active, control_b.clone());
+            let install_b = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            assert!(
+                install_guard_at(
+                    "198.18.0.3".parse().unwrap(),
+                    &control_b,
+                    install_b,
+                    active.clone(),
+                    sidecar,
+                )
+                .is_err(),
+                "the test must force the successor's first rollback write to fail"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut observed = fs::read(&active).unwrap();
+            while observed != user && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                observed = fs::read(&active).unwrap();
+            }
+            assert_eq!(
+                observed, user,
+                "process exit must retire the predecessor guard; its bytes were {predecessor_guard:?}"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// A rollback failure can leave meow's injected bytes on disk, so the
         /// residual self-reference exclusions must remain. The in-progress
         /// rewrite bit is a separate state: the cancelled install is finished
