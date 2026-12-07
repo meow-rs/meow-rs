@@ -240,7 +240,7 @@ pub(super) async fn run_udp(
         route_override,
         None,
     )
-    .await
+    .await;
 }
 
 #[allow(
