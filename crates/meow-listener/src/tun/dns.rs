@@ -2645,8 +2645,7 @@ pub(crate) mod linux {
             ".{}.meow-owner-{generation}-{owner}-{hash:x}",
             target
                 .file_name()
-                .map(|name| name.to_string_lossy())
-                .unwrap_or_else(|| "resolv.conf".into())
+                .map_or_else(|| "resolv.conf".into(), |name| name.to_string_lossy())
         ))
     }
 
@@ -2988,7 +2987,7 @@ pub(crate) mod linux {
     }
 
     fn hex_decode(text: &str) -> Option<Vec<u8>> {
-        if text.is_empty() || text.len() % 2 != 0 {
+        if text.is_empty() || !text.len().is_multiple_of(2) {
             return None;
         }
         let value = |byte: u8| match byte {
@@ -2996,8 +2995,9 @@ pub(crate) mod linux {
             b'a'..=b'f' => Some(byte - b'a' + 10),
             _ => None,
         };
-        text.as_bytes()
-            .chunks_exact(2)
+        let (pairs, _) = text.as_bytes().as_chunks::<2>();
+        pairs
+            .iter()
             .map(|pair| Some(value(pair[0])? * 16 + value(pair[1])?))
             .collect()
     }
@@ -8128,6 +8128,62 @@ options edns0
             let _ = fs::remove_dir_all(root);
         }
 
+        /// Positive control for the retry lease: while the predecessor's
+        /// ownership object is still alive, the delayed rollback must restore
+        /// its exact guard bytes so restore ownership transfers back to it.
+        #[test]
+        fn rollback_retry_preserves_a_live_predecessor_guard() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("rollback-retry-live-owner");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+
+            let control_a = LinuxGuardInstallControl::new();
+            let install_a = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup_a, registration_a, generation_a) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_a,
+                install_a,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            let predecessor_guard = fs::read(&active).unwrap();
+
+            let control_b = LinuxGuardInstallControl::new();
+            cancel_after_fill_and_fail_rollback_for_test(&active, control_b.clone());
+            let install_b = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            assert!(
+                install_guard_at(
+                    "198.18.0.3".parse().unwrap(),
+                    &control_b,
+                    install_b,
+                    active.clone(),
+                    sidecar,
+                )
+                .is_err(),
+                "the test must force the successor's first rollback write to fail"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut observed = fs::read(&active).unwrap();
+            while observed != predecessor_guard && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                observed = fs::read(&active).unwrap();
+            }
+            assert_eq!(
+                observed, predecessor_guard,
+                "a live predecessor lease must authorize ownership transfer back to its guard"
+            );
+            restore_owned(&backup_a, generation_a).unwrap();
+            assert_eq!(fs::read(&active).unwrap(), user);
+            drop(registration_a);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// The same retirement proof must come from the kernel at a real
         /// process boundary, not merely from dropping an in-process backup
         /// object. The child installs its guard and exits with `process::exit`
@@ -8643,12 +8699,7 @@ options edns0
             std::os::unix::fs::symlink(&backup_a, &sidecar).unwrap();
             retarget_next_write_link_for_test(&sidecar, &backup_b);
 
-            let result = backup_and_set_at(
-                "198.18.0.2".parse().unwrap(),
-                1,
-                active_link.clone(),
-                sidecar,
-            );
+            let result = backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active_link, sidecar);
             assert_eq!(
                 fs::read(&backup_b).unwrap(),
                 backup_b_bytes,

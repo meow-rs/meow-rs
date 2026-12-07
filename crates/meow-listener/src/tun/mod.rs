@@ -2008,6 +2008,7 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
+    #[cfg(target_os = "linux")]
     fn probe_guard_marker_absent(bytes: io::Result<Vec<u8>>) -> bool {
         let Ok(bytes) = bytes else { return false };
         !bytes.windows(10).any(|w| w == b"meow-rs-gu")
