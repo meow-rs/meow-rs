@@ -1886,6 +1886,64 @@ pub(crate) mod linux {
             );
         }
 
+        /// r30 P1-3 red: the writer archives takeover evidence into
+        /// separate directories registered in the `.archive-dirs` index.
+        /// Online adoption must scan the same set recovery scans: a proof
+        /// archive that exists only in an index-registered directory still
+        /// validates the retained predecessor baseline.
+        #[test]
+        fn predecessor_fixed_journal_adopts_proof_from_index_registered_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let archive_dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            let target = fs::canonicalize(active.parent().unwrap())
+                .unwrap()
+                .join("resolv.conf");
+            let payload = b"nameserver 192.0.2.1\n";
+            fs::write(&active, complete_guard_frame(2, "owner-b")).unwrap();
+            fs::write(
+                &sidecar,
+                install_bound_journal(&target, payload, 1, "owner-a"),
+            )
+            .unwrap();
+            // The proof archive lives in a directory none of the fixed
+            // scan paths can see; only the index registration names it.
+            fs::write(
+                archive_dir.path().join(format!(
+                    "backup.target-{}.payload-{}",
+                    "a".repeat(64),
+                    "b".repeat(64)
+                )),
+                install_bound_journal(&target, payload, 2, "owner-b"),
+            )
+            .unwrap();
+            let hex_path: String = archive_dir
+                .path()
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let index_path = meow_common::system_dns_archive_dir_index_path(&sidecar);
+            fs::write(
+                index_path,
+                format!(
+                    "{}\n{hex_path}\n",
+                    meow_common::SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER
+                ),
+            )
+            .unwrap();
+
+            let read = LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .expect("the index-registered archive proves the retained predecessor baseline");
+            assert_eq!(
+                read.servers,
+                vec![SystemDnsServer::new("192.0.2.1".parse().unwrap())]
+            );
+        }
+
         #[test]
         fn active_file_precedes_sidecar() {
             let dir = tempfile::tempdir().unwrap();
