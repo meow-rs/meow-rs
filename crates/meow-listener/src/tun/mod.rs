@@ -2054,6 +2054,20 @@ mod tests {
             fill_stall_entered_for_test, new_fill_stall_gate, release_fill_stall_for_test,
             stall_next_fill_for_test,
         };
+        // This probe is destructive by design: it creates a real TUN device
+        // in the *current* network namespace, installs real routes, and
+        // rewrites the real /etc/resolv.conf through the production guard
+        // machinery. That is acceptable inside the disposable privileged
+        // container the evidence harness runs, but a bare `cargo test` on a
+        // privileged Linux host would enter the same path and mutate the
+        // host. It is therefore opt-in: without MEOW_TEST_REAL_TUN=1 the
+        // probe skips even when a TUN device is available.
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!(
+                "SKIP pump-ordering probe: set MEOW_TEST_REAL_TUN=1 to enable                  (mutates this namespace's routes and /etc/resolv.conf)"
+            );
+            return;
+        }
         if !std::path::Path::new("/dev/net/tun").exists() {
             eprintln!("SKIP pump-ordering probe: /dev/net/tun unavailable");
             return;
@@ -2153,6 +2167,31 @@ mod tests {
         let answered = tokio::time::timeout(Duration::from_secs(5), probe).await;
         release_fill_stall_for_test(&gate);
         run.abort();
+        // The abort drops every guard handle the listener held, and each
+        // drop runs the restore path — but the stalled install may still be
+        // finishing inside its blocking closure, so the restoration lands
+        // asynchronously. A test that exits before it lands leaves this
+        // namespace's /etc/resolv.conf pointing at a device that no longer
+        // exists. Wait bounded for the guard residue to disappear; whatever
+        // remains afterwards is still recoverable through the journal, and
+        // the wait upper bound keeps a genuinely broken environment from
+        // hanging the suite.
+        let restored = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let bytes = std::fs::read("/etc/resolv.conf").unwrap_or_default();
+                if !bytes.windows(10).any(|w| w == b"meow-rs-gu") {
+                    break true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !restored {
+            eprintln!(
+                "WARN pump-ordering probe: guard residue still in /etc/resolv.conf                  after abort; the sidecar journal keeps it recoverable"
+            );
+        }
         match answered {
             Ok(Ok(len)) if len >= 12 => {
                 eprintln!("PROBE_OK: hijacked DNS answered during stalled fill ({len} bytes)");
