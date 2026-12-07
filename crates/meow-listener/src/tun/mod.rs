@@ -425,6 +425,19 @@ impl Drop for ReadyNotifier {
 /// not in this object; see [`TunRouteTeardown`].
 struct TunDevice {
     pub(super) device: tun_rs::AsyncDevice,
+    /// Linux only: the dns guard, moved here exactly once when the live
+    /// startup receives it — the frame never keeps a guard reference of its
+    /// own. Field order is load-bearing: the device fd closes first, then
+    /// the guard's synchronous restore runs, and only then may the exclusion
+    /// registration retire. Because the pumps and the teardown frame share
+    /// this object through `Arc`, all three steps happen at the last close
+    /// — after every pump is dead and the kernel-connected subnet route is
+    /// already gone — instead of inside the listener frame while the
+    /// ownerless device keeps importing traffic into a black hole. The
+    /// write-once slot is empty until the install completes, so every
+    /// pre-install failure teardown restores nothing.
+    #[cfg(target_os = "linux")]
+    linux_dns_guard: std::sync::OnceLock<dns::DnsGuard>,
     /// Kept after the device so the exclusion outlives every pump-held route
     /// owner; dropping the parent task must not retire it first. Shared
     /// behind an `Arc` because the blocking dns-guard install retains the
@@ -1250,6 +1263,8 @@ impl TunListener {
             iface_guard,
             device: Arc::new(TunDevice {
                 device,
+                #[cfg(target_os = "linux")]
+                linux_dns_guard: std::sync::OnceLock::new(),
                 system_dns_registration: Arc::new(tun_system_dns_registration),
             }),
         };
@@ -1568,6 +1583,26 @@ impl TunListener {
                     let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
                     let dns_active = g.is_some();
                     info!("dns-guard setup took {dns_ms:.0}ms (active: {dns_active})");
+                    // Linux: the live startup has accepted the guard, so its
+                    // ownership moves into the device object exactly once and
+                    // the frame keeps nothing. An abort, a late startup
+                    // failure, or the ordered teardown now all reach the
+                    // restore only through the last `Arc<TunDevice>` close —
+                    // device fd first, synchronous restore second, exclusion
+                    // retirement last — instead of dropping the guard in the
+                    // frame while routes and the ownerless device still
+                    // import traffic. Insertion cannot fail because one
+                    // guard install exists per listener generation; if that
+                    // invariant ever broke, dropping the duplicate still
+                    // restores through its own destructor rather than
+                    // leaking the override.
+                    #[cfg(target_os = "linux")]
+                    let g: Option<dns::DnsGuard> = {
+                        if let Some(guard) = g {
+                            drop(route_teardown.device.linux_dns_guard.set(guard));
+                        }
+                        None
+                    };
                     g
                 }
                 None => None,
