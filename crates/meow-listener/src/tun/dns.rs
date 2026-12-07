@@ -2862,31 +2862,6 @@ pub(crate) mod linux {
         write_file_atomically_at(&target, path, bytes)
     }
 
-    /// Atomically publish `bytes` over exactly the occupant visible at this
-    /// transaction's decision point, or create it with no-overwrite when the
-    /// slot was empty. Even a byte-identical republication goes through the
-    /// compare-and-fill transaction: visibility alone proves neither that the
-    /// same object survived nor that its directory entry is durable.
-    fn write_file_atomically_compare(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let target = canonical_target(path);
-        let expected = match fs::read(&target) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        if let Some(expected) = expected {
-            let replaced = replace_file_if_current_at(&target, path, bytes, &expected, 0)?;
-            if replaced {
-                return Ok(());
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{} changed during compare-and-publish", path.display()),
-            ));
-        }
-        write_file_atomically_create(path, bytes)
-    }
-
     /// Write a content-keyed copy without ever replacing an occupant. An
     /// existing copy with exactly the same bytes is already the desired
     /// evidence; cement its directory entry instead of rewriting it. A
@@ -3177,7 +3152,11 @@ pub(crate) mod linux {
         let Ok(bytes) = fs::read(archive_dir_index_path(sidecar)) else {
             return Vec::new();
         };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+        parse_archive_dir_index(&bytes)
+    }
+
+    fn parse_archive_dir_index(bytes: &[u8]) -> Vec<PathBuf> {
+        let Ok(text) = std::str::from_utf8(bytes) else {
             return Vec::new();
         };
         let mut lines = text.lines();
@@ -3203,14 +3182,36 @@ pub(crate) mod linux {
         dirs
     }
 
-    fn write_archive_dir_index(sidecar: &Path, dirs: &[PathBuf]) -> io::Result<()> {
+    /// Publish the merged index over exactly the occupant the merge was
+    /// based on. `expected` is the raw byte image read when the new list was
+    /// generated — re-reading here would silently adopt an external writer's
+    /// intervening state as the merge base and discard its directories; an
+    /// absent original means the publication must create with no-overwrite.
+    fn write_archive_dir_index(
+        sidecar: &Path,
+        dirs: &[PathBuf],
+        expected: Option<&[u8]>,
+    ) -> io::Result<()> {
         let mut text = String::from(ARCHIVE_DIR_INDEX_HEADER);
         text.push('\n');
         for dir in dirs {
             text.push_str(&hex_encode(dir.as_os_str().as_bytes()));
             text.push('\n');
         }
-        write_file_atomically_compare(&archive_dir_index_path(sidecar), text.as_bytes())
+        let path = archive_dir_index_path(sidecar);
+        let Some(expected) = expected else {
+            return write_file_atomically_create(&path, text.as_bytes());
+        };
+        let target = canonical_target(&path);
+        let replaced = replace_file_if_current_at(&target, &path, text.as_bytes(), expected, 0)?;
+        if replaced {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "archive directory index changed during compare-and-publish",
+            ))
+        }
     }
 
     /// Record an archive directory that the post-link-deletion scan cannot
@@ -3236,11 +3237,25 @@ pub(crate) mod linux {
         if Some(&parent) == logical_parent.as_ref() || Some(&parent) == target_parent.as_ref() {
             return Ok(());
         }
-        let mut dirs = read_archive_dir_index(sidecar);
+        // The merge base and the compare condition must be the same byte
+        // image. `ENOENT` is a legitimately empty slot only because startup
+        // recovery already reconciled the index's own transfer artifacts;
+        // generating the new list from a vacated-crash witness that was
+        // never moved back would publish a one-directory index over the
+        // tombstone of every directory the lost bytes still named.
+        let original = match fs::read(archive_dir_index_path(sidecar)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let mut dirs = original
+            .as_deref()
+            .map(parse_archive_dir_index)
+            .unwrap_or_default();
         if !dirs.contains(&parent) {
             dirs.push(parent);
         }
-        write_archive_dir_index(sidecar, &dirs)
+        write_archive_dir_index(sidecar, &dirs, original.as_deref())
     }
 
     fn has_vacated_suffix(text: &str) -> bool {
@@ -4670,6 +4685,14 @@ pub(crate) mod linux {
         reconcile_transfer_orphans_at(&target)?;
         reconcile_sidecar_temporaries_at(&sidecar)?;
         reconcile_transfer_orphans_except_at(&canonical_target(&sidecar), None, Some(&sidecar))?;
+        // The archive directory index is a compare-published file like any
+        // other: a crash between its vacate and fill leaves the slot empty
+        // and the old directory list stranded in a witness. Its transaction
+        // must be reconciled before the first read below — the vacated
+        // evidence scan already consumes the index — or the emptied slot
+        // would be misread as a legitimately empty index and the next
+        // merge would publish over the tombstone of the lost directories.
+        reconcile_transfer_orphans_at(&canonical_target(&archive_dir_index_path(&sidecar)))?;
         reconcile_vacated_evidence_at(&sidecar, &target)?;
         let current = fs::read(&target)?;
         let fixed_bytes = match fs::read(&sidecar) {
@@ -9014,13 +9037,139 @@ options edns0
             let cold = root.join("cold");
             fs::create_dir(&cold).unwrap();
             let archive = cold.join("resolv.conf.meow-backup.target-archive");
-            super::write_archive_dir_index(&sidecar, std::slice::from_ref(&cold)).unwrap();
+            super::write_archive_dir_index(&sidecar, std::slice::from_ref(&cold), None).unwrap();
             let index = super::archive_dir_index_path(&sidecar);
             fail_next_dirsync_for_test(&index);
 
             assert!(
                 super::remember_archive_dir(&sidecar, &archive, b"/foreign/a.conf").is_err(),
                 "an already visible index entry must not bypass durability confirmation"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r24 P1-1 red: a crash between the index vacate and fill leaves the
+        /// slot empty with the old directory list stranded in a witness. Startup
+        /// recovery must close that transaction before the first index read, or
+        /// the next merge publishes a one-directory index over the tombstone of
+        /// every directory the lost bytes still named.
+        #[test]
+        fn archive_index_crash_vacate_recovers_the_directory_list_before_merge() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let root = std::env::temp_dir().join(format!(
+                "meow-resolvconf-index-crash-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let link_dir = root.join("linkdir");
+            let backup_dir = root.join("backupdir");
+            let target_dir = root.join("targetdir");
+            let cold_dir = root.join("colddir");
+            fs::create_dir_all(&link_dir).unwrap();
+            fs::create_dir_all(&backup_dir).unwrap();
+            fs::create_dir_all(&target_dir).unwrap();
+            fs::create_dir_all(&cold_dir).unwrap();
+            let target_x = target_dir.join("resolv.conf.x");
+            let target_y = target_dir.join("resolv.conf.y");
+            let user_x = b"nameserver 192.0.2.1\n";
+            let user_y = b"nameserver 203.0.113.10\n";
+            fs::write(&target_x, user_x).unwrap();
+            fs::write(&target_y, user_y).unwrap();
+            let active = root.join("resolv.conf");
+            std::os::unix::fs::symlink(&target_y, &active).unwrap();
+            let logical_sidecar = link_dir.join("resolv.conf.meow-backup");
+            let canonical_sidecar = backup_dir.join("canonical-backup");
+            fs::write(
+                &canonical_sidecar,
+                encoded_target_journal(&target_x, user_x),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&canonical_sidecar, &logical_sidecar).unwrap();
+            let index = super::archive_dir_index_path(&logical_sidecar);
+            let cold_dir = super::canonical_target(&cold_dir);
+            super::write_archive_dir_index(&logical_sidecar, std::slice::from_ref(&cold_dir), None)
+                .unwrap();
+            // Crash inside the vacate-verify-fill of a later index merge: the
+            // slot is empty and the only copy of the directory list is the
+            // stranded witness.
+            let index_bytes = fs::read(&index).unwrap();
+            let witness =
+                link_dir.join(".resolv.conf.meow-backup.archive-dirs.meow-witness-99999-0-0");
+            fs::rename(&index, &witness).unwrap();
+            assert!(!index.exists());
+
+            let control = LinuxGuardInstallControl::new();
+            let (backup, _registration, generation) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                logical_sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+
+            let dirs = super::read_archive_dir_index(&logical_sidecar);
+            assert!(
+                dirs.contains(&super::canonical_target(&cold_dir)),
+                "the stranded directory list must be recovered before the merge: {dirs:?}"
+            );
+            assert!(
+                dirs.contains(&super::canonical_target(&backup_dir)),
+                "the new archive directory must still be merged in: {dirs:?}"
+            );
+            assert_eq!(
+                fs::read(&index).unwrap().len() >= index_bytes.len(),
+                true,
+                "the merged index must cover the recovered bytes"
+            );
+            restore_owned(&backup, generation).unwrap();
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r24 P1-1 red: the compare condition of an index publication must be
+        /// the byte image the merge was generated from, not whatever currently
+        /// occupies the slot. A stale merge base must fail loudly rather than
+        /// adopt an intervening writer's state and discard its directories.
+        #[test]
+        fn archive_index_publication_compares_against_the_merge_base_bytes() {
+            let (root, _active, sidecar) = fixture("archive-index-compare-base");
+            let cold_a = root.join("cold-a");
+            let cold_b = root.join("cold-b");
+            fs::create_dir(&cold_a).unwrap();
+            fs::create_dir(&cold_b).unwrap();
+            super::write_archive_dir_index(&sidecar, std::slice::from_ref(&cold_a), None).unwrap();
+            let index = super::archive_dir_index_path(&sidecar);
+            let visible = fs::read(&index).unwrap();
+            let mut stale_base = visible.clone();
+            stale_base.push(b'\n');
+
+            assert!(
+                super::write_archive_dir_index(
+                    &sidecar,
+                    std::slice::from_ref(&cold_b),
+                    Some(&stale_base),
+                )
+                .is_err(),
+                "a merge base the slot never carried must fail the publication"
+            );
+            assert_eq!(
+                fs::read(&index).unwrap(),
+                visible,
+                "a failed publication must leave the visible index byte-for-byte intact"
+            );
+            super::write_archive_dir_index(
+                &sidecar,
+                &[cold_a.clone(), cold_b.clone()],
+                Some(&visible),
+            )
+            .unwrap();
+            let dirs = super::read_archive_dir_index(&sidecar);
+            assert!(
+                dirs.contains(&cold_a) && dirs.contains(&cold_b),
+                "a publication over its exact merge base must succeed: {dirs:?}"
             );
             let _ = fs::remove_dir_all(root);
         }
