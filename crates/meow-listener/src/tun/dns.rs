@@ -2902,12 +2902,57 @@ pub(crate) mod linux {
         archive_path: Option<PathBuf>,
     }
 
+    /// Every directory an archive for this target could plausibly occupy.
+    /// The derivation paths cover live and dangling links, but a cleanup
+    /// that deleted the sidecar link outright (the pre-canonical releases)
+    /// leaves the resolved object — and every archive beside it — behind in
+    /// a directory no derivation can name anymore. In every layout meow has
+    /// ever written, though, the archive still sits either beside one of
+    /// the sidecar derivations or beside the canonical target itself, and
+    /// its name always ends with the target-key hash. Scanning those
+    /// directories for the suffix recovers what derivation cannot.
+    fn target_archive_scan_paths(sidecar: &Path, target: &Path) -> Vec<PathBuf> {
+        let target_bytes = target.as_os_str().as_bytes();
+        let suffix = format!(".target-{}", sha256_hex(target_bytes));
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for base in [sidecar.to_path_buf(), canonical_target(sidecar)] {
+            if let Some(parent) = base.parent().map(|parent| parent.to_path_buf()) {
+                if !dirs.contains(&parent) {
+                    dirs.push(parent);
+                }
+            }
+        }
+        if let Some(parent) = target.parent().map(|parent| parent.to_path_buf()) {
+            if !dirs.contains(&parent) {
+                dirs.push(parent);
+            }
+        }
+        let mut found = Vec::new();
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if name.ends_with(&suffix) {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
     fn read_archived_backup_journal_for_target(
         sidecar: &Path,
         target: &Path,
     ) -> io::Result<Option<BackupJournalCandidate>> {
         let target_bytes = target.as_os_str().as_bytes();
-        for archive in target_archive_lookup_paths(sidecar, target_bytes) {
+        let mut candidates = target_archive_lookup_paths(sidecar, target_bytes);
+        for scanned in target_archive_scan_paths(sidecar, target) {
+            if !candidates.contains(&scanned) {
+                candidates.push(scanned);
+            }
+        }
+        for archive in candidates {
             if let Some(journal) = read_backup_journal(&archive)? {
                 if journal.target.as_deref() == Some(target_bytes) {
                     return Ok(Some(BackupJournalCandidate {
@@ -2999,20 +3044,38 @@ pub(crate) mod linux {
     }
 
     fn remove_owned_backup_journal(path: &Path, target: &Path, payload: &[u8]) {
-        if backup_journal_belongs_to(path, target, payload) {
-            // The atomic writer replaces the canonical object the sidecar
-            // path resolves to, so cleanup must remove that same object —
-            // never the link itself. Deleting the link would flip archive
-            // derivation back to the logical layout and strand every
-            // target-keyed archive written while the link was alive; a
-            // dangling link keeps resolving to the same canonical pathname.
-            let _ = fs::remove_file(canonical_target(path));
+        // Verify and delete must be the same resolved object. Resolving only
+        // after the read would let an external manager's atomic link switch
+        // retarget the deletion onto a different canonical file — possibly
+        // the only recovery journal of another still-guarded target. The
+        // atomic writer replaces the canonical object the sidecar path
+        // resolves to, so cleanup removes that object and never the link:
+        // deleting the link would flip archive derivation back to the
+        // logical layout and strand every target-keyed archive written
+        // while the link was alive; a dangling link keeps resolving to the
+        // same canonical pathname.
+        let resolved = canonical_target(path);
+        if backup_journal_belongs_to(&resolved, target, payload) {
+            let _ = fs::remove_file(resolved);
         }
     }
 
     fn remove_target_archive(sidecar: &Path, target: &Path) {
         for archive in target_archive_lookup_paths(sidecar, target.as_os_str().as_bytes()) {
             let _ = fs::remove_file(archive);
+        }
+        // Scanned copies are discovered by name alone; only a journal that
+        // verifiably binds this target may be removed. Anything else with a
+        // colliding name is left for the operator.
+        let target_bytes = target.as_os_str().as_bytes();
+        for archive in target_archive_scan_paths(sidecar, target) {
+            let verified = read_backup_journal(&archive)
+                .ok()
+                .flatten()
+                .is_some_and(|journal| journal.target.as_deref() == Some(target_bytes));
+            if verified {
+                let _ = fs::remove_file(archive);
+            }
         }
     }
 
@@ -5813,6 +5876,65 @@ pub(crate) mod linux {
                     .unwrap();
             assert_eq!(recovered.content, user);
             reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Pre-canonical cleanups deleted the sidecar link itself, stranding
+        /// the resolved journal object — and every archive beside it — in a
+        /// directory no live derivation names anymore. The archive name still
+        /// ends with the target-key hash and the directory still sits beside
+        /// the canonical target, so suffix scanning must recover the only
+        /// copy of this target's baseline.
+        #[test]
+        fn archived_journal_beside_canonical_target_survives_a_deleted_sidecar_link() {
+            let (root, _active_unused, sidecar) = fixture("deleted-link-archive-scan");
+            let user = b"nameserver 192.0.2.1\n";
+            // The active target lives in its own directory; the sidecar is a
+            // symlink whose canonical object sits beside that target — the
+            // layout a link-following deployment leaves behind. After the
+            // link is deleted, derivation only names the logical directory,
+            // never the canonical one.
+            let target_dir = root.join("resolved");
+            fs::create_dir_all(&target_dir).unwrap();
+            let active = target_dir.join("resolv.conf");
+            let canonical_sidecar = target_dir.join("resolv.conf.meow-backup");
+            fs::write(&canonical_sidecar, b"preexisting").unwrap();
+            let _ = fs::remove_file(&sidecar);
+            std::os::unix::fs::symlink(&canonical_sidecar, &sidecar).unwrap();
+            // While the link is alive, derive and write the archive exactly
+            // where the canonical layout puts it.
+            let target = super::canonical_target(&active);
+            let target_bytes = target.as_os_str().as_encoded_bytes();
+            let archive = super::target_archive_path(&sidecar, target_bytes);
+            assert_eq!(archive.parent(), canonical_sidecar.parent());
+            assert_ne!(archive.parent(), sidecar.parent());
+            fs::write(
+                &archive,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    target_bytes,
+                    user,
+                ),
+            )
+            .unwrap();
+            // The pre-canonical cleanup defect: the link itself is deleted,
+            // after which no derivation can name the canonical directory.
+            fs::remove_file(&sidecar).unwrap();
+            fs::remove_file(&canonical_sidecar).unwrap();
+            // Guard residue at the target forces journal recovery.
+            fs::write(
+                &active,
+                super::guard_content("198.18.0.2".parse().unwrap(), 1),
+            )
+            .unwrap();
+
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar.clone())
+                    .unwrap();
+            assert_eq!(
+                backup.content, user,
+                "the stranded archive is the only copy of this target's baseline"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
