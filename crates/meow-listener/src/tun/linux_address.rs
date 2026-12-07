@@ -10,11 +10,11 @@ use std::io;
 
 use ipnet::IpNet;
 use netlink_packet_core::{
-    NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_EXCL,
-    NLM_F_REQUEST,
+    NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
+    NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REQUEST,
 };
-use netlink_packet_route::address::{AddressAttribute, AddressMessage};
-use netlink_packet_route::link::{LinkFlags, LinkMessage};
+use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage, CacheInfo};
+use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr};
 use tracing::warn;
@@ -22,9 +22,64 @@ use tracing::warn;
 const ADD_ADDRESS_FLAGS: u16 = NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LinkInfo {
+    pub(super) flags: LinkFlags,
+    pub(super) mtu: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AddressEntry {
+    pub(super) network: IpNet,
+    cache_info: Option<CacheInfo>,
+    flags: AddressFlags,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OwnedAddress {
+    network: IpNet,
+    cache_info: Option<CacheInfo>,
+}
+
+impl From<AddressEntry> for OwnedAddress {
+    fn from(entry: AddressEntry) -> Self {
+        Self {
+            network: entry.network,
+            cache_info: entry.cache_info,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) enum AddressAddOutcome {
-    Created,
+    Created(AddressEntry),
     AlreadyPresent,
+    /// The request reached the socket, but the reply path failed before the
+    /// kernel either acknowledged or rejected the mutation. The operation may
+    /// already be committed; callers must reconcile instead of treating this
+    /// as an ordinary rejected add.
+    CommitUnknown(io::Error),
+}
+
+#[derive(Debug)]
+struct RequestFailure {
+    error: io::Error,
+    after_send: bool,
+}
+
+impl RequestFailure {
+    fn before_send(error: io::Error) -> Self {
+        Self {
+            error,
+            after_send: false,
+        }
+    }
+
+    fn after_send(error: io::Error) -> Self {
+        Self {
+            error,
+            after_send: true,
+        }
+    }
 }
 
 pub(super) struct AddressSocket {
@@ -53,11 +108,18 @@ impl AddressSocket {
             ADD_ADDRESS_FLAGS,
         );
         match result {
-            Ok(_) => Ok(AddressAddOutcome::Created),
-            Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
+            Ok(_) => match self.address_entry(if_index, network) {
+                Ok(Some(entry)) => Ok(AddressAddOutcome::Created(entry)),
+                Ok(None) => Err(io::Error::other(format!(
+                    "kernel acknowledged TUN address {network} but it is absent from the confirmation dump"
+                ))),
+                Err(error) => Ok(AddressAddOutcome::CommitUnknown(error)),
+            },
+            Err(error) if error.error.raw_os_error() == Some(libc::EEXIST) => {
                 Ok(AddressAddOutcome::AlreadyPresent)
             }
-            Err(error) => Err(error),
+            Err(error) if error.after_send => Ok(AddressAddOutcome::CommitUnknown(error.error)),
+            Err(error) => Err(error.error),
         }
     }
 
@@ -67,40 +129,92 @@ impl AddressSocket {
             NLM_F_ACK,
         )
         .map(|_| ())
+        .map_err(|failure| failure.error)
     }
 
-    /// Read the current flags of exactly this interface index. This evidence
-    /// is gathered before the first mutation; an enumeration failure must
-    /// abort configuration before the kernel state is changed.
-    pub(super) fn link_flags(&mut self, if_index: u32) -> io::Result<LinkFlags> {
-        self.request(
-            RouteNetlinkMessage::GetLink(LinkMessage::default()),
-            NLM_F_DUMP,
-        )?
-        .into_iter()
-        .find_map(|message| match message {
-            RouteNetlinkMessage::NewLink(link) if link.header.index == if_index => {
-                Some(link.header.flags)
-            }
-            _ => None,
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("interface index {if_index} disappeared"),
+    /// Read the current flags and MTU of exactly this interface index. A
+    /// single-ifindex RTM_GETLINK avoids treating an interrupted or failed
+    /// whole-table dump as successful evidence.
+    pub(super) fn link_info(&mut self, if_index: u32) -> io::Result<LinkInfo> {
+        let mut query = LinkMessage::default();
+        query.header.index = if_index;
+        let replies = self
+            .request(RouteNetlinkMessage::GetLink(query), NLM_F_ACK)
+            .map_err(|failure| failure.error)?;
+        replies
+            .into_iter()
+            .find_map(|message| match message {
+                RouteNetlinkMessage::NewLink(link) if link.header.index == if_index => {
+                    let mtu = link.attributes.iter().find_map(|attribute| match attribute {
+                        LinkAttribute::Mtu(mtu) => Some(*mtu),
+                        _ => None,
+                    });
+                    Some(LinkInfo {
+                        flags: link.header.flags,
+                        mtu,
+                    })
+                }
+                _ => None,
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("interface index {if_index} disappeared"),
+                )
+            })
+    }
+
+    /// Enumerate addresses by ifindex through rtnetlink rather than
+    /// `getifaddrs`. IPv4 aliases can carry an `IFA_LABEL` that is not the
+    /// interface name; the kernel message's ifindex is the only stable key.
+    pub(super) fn addresses(&mut self, if_index: u32) -> io::Result<Vec<AddressEntry>> {
+        let replies = self
+            .request(
+                RouteNetlinkMessage::GetAddress(AddressMessage::default()),
+                NLM_F_DUMP,
             )
-        })
+            .map_err(|failure| failure.error)?;
+        Ok(replies
+            .into_iter()
+            .filter_map(|message| match message {
+                RouteNetlinkMessage::NewAddress(address) if address.header.index == if_index => {
+                    address_entry(address)
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    pub(super) fn networks(&mut self, if_index: u32) -> io::Result<Vec<IpNet>> {
+        Ok(self
+            .addresses(if_index)?
+            .into_iter()
+            .map(|entry| entry.network)
+            .collect())
+    }
+
+    pub(super) fn address_entry(
+        &mut self,
+        if_index: u32,
+        network: IpNet,
+    ) -> io::Result<Option<AddressEntry>> {
+        Ok(self
+            .addresses(if_index)?
+            .into_iter()
+            .find(|entry| entry.network == network))
     }
 
     /// Send one request and collect its reply. The kernel's `NLM_ERROR` reply
     /// is the operation result: a zero error is an acknowledgement, while a
     /// nonzero errno means the address change was rejected and therefore must
-    /// never enter the ownership set.
+    /// never enter the ownership set. Receive-path errors are explicitly
+    /// marked post-send because the kernel may already have committed the
+    /// mutation before its ACK allocation failed.
     fn request(
         &mut self,
         payload: RouteNetlinkMessage,
         flags: u16,
-    ) -> io::Result<Vec<RouteNetlinkMessage>> {
+    ) -> Result<Vec<RouteNetlinkMessage>, RequestFailure> {
         self.sequence += 1;
         let mut header = NetlinkHeader::default();
         header.flags = NLM_F_REQUEST | flags;
@@ -109,16 +223,23 @@ impl AddressSocket {
         packet.finalize();
         let mut buf = vec![0; packet.header.length as usize];
         packet.serialize(&mut buf);
-        self.socket.send(&buf, 0)?;
+        self.socket
+            .send(&buf, 0)
+            .map_err(RequestFailure::before_send)?;
 
         let mut replies = Vec::new();
         let mut buf = vec![0; 64 * 1024];
         loop {
-            let len = self.socket.recv(&mut &mut buf[..], 0)?;
+            let len = self
+                .socket
+                .recv(&mut &mut buf[..], 0)
+                .map_err(RequestFailure::after_send)?;
             let mut offset = 0;
             while offset < len {
                 let msg = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&buf[offset..len])
-                    .map_err(|error| io::Error::other(format!("netlink: {error}")))?;
+                    .map_err(|error| {
+                        RequestFailure::after_send(io::Error::other(format!("netlink: {error}")))
+                    })?;
                 let msg_len = msg.header.length as usize;
                 if msg_len == 0 {
                     break;
@@ -128,19 +249,64 @@ impl AddressSocket {
                     continue;
                 }
                 match msg.payload {
-                    NetlinkPayload::Done(_) => return Ok(replies),
+                    NetlinkPayload::Done(done) => {
+                        if done.code != 0 {
+                            return Err(RequestFailure::after_send(io::Error::from_raw_os_error(
+                                -done.code,
+                            )));
+                        }
+                        if msg.header.flags & NLM_F_DUMP_INTR != 0 {
+                            return Err(RequestFailure::after_send(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "netlink dump was interrupted while it was enumerated",
+                            )));
+                        }
+                        return Ok(replies);
+                    }
                     NetlinkPayload::Error(error) => {
                         return match error.code {
                             None => Ok(replies),
-                            Some(_) => Err(error.to_io()),
+                            Some(_) => Err(RequestFailure::after_send(error.to_io())),
                         };
                     }
                     NetlinkPayload::InnerMessage(message) => replies.push(message),
+                    NetlinkPayload::Overrun(_) => {
+                        return Err(RequestFailure::after_send(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            "netlink socket overran its receive queue",
+                        )));
+                    }
                     _ => {}
                 }
             }
         }
     }
+}
+
+fn address_entry(message: AddressMessage) -> Option<AddressEntry> {
+    let mut address = None;
+    let mut local = None;
+    let mut cache_info = None;
+    let mut flags = AddressFlags::from_bits_retain(u32::from(message.header.flags.bits()));
+    for attribute in message.attributes {
+        match attribute {
+            AddressAttribute::Address(value) => address = Some(value),
+            AddressAttribute::Local(value) => local = Some(value),
+            AddressAttribute::CacheInfo(value) => cache_info = Some(value),
+            AddressAttribute::Flags(value) => flags = value,
+            _ => {}
+        }
+    }
+    let ip = if message.header.family == AddressFamily::Inet {
+        local.or(address)?
+    } else {
+        address.or(local)?
+    };
+    Some(AddressEntry {
+        network: IpNet::new(ip, message.header.prefix_len).ok()?,
+        cache_info,
+        flags,
+    })
 }
 
 fn address_message(if_index: u32, network: IpNet) -> AddressMessage {
@@ -176,9 +342,15 @@ fn address_message(if_index: u32, network: IpNet) -> AddressMessage {
 /// RAII owner for exactly the addresses whose exclusive creation the kernel
 /// acknowledged. It is constructed before the first addition so every error
 /// and cancellation path after that point retires confirmed meow-owned state.
+///
+/// rtnetlink exposes no object generation and no compare-and-delete primitive,
+/// so replacement safety cannot be absolute: the cacheinfo revalidation below
+/// rejects ordinary delete/recreate replacements, while the tiny window after
+/// that read is a documented Linux API lower bound rather than a claim of
+/// mathematical closure.
 pub(super) struct TunAddressOwnership {
     if_index: u32,
-    owned_networks: Vec<IpNet>,
+    owned_networks: Vec<OwnedAddress>,
     retire_on_drop: bool,
 }
 
@@ -202,16 +374,46 @@ impl TunAddressOwnership {
         }
     }
 
-    pub(super) fn record_created(&mut self, network: IpNet) {
-        if !self.owned_networks.contains(&network) {
-            self.owned_networks.push(network);
+    pub(super) fn record_created(&mut self, entry: AddressEntry) {
+        if !self
+            .owned_networks
+            .iter()
+            .any(|owned| owned.network == entry.network)
+        {
+            self.owned_networks.push(entry.into());
         }
     }
 
     #[cfg(test)]
-    pub(super) fn owned_networks(&self) -> &[IpNet] {
-        &self.owned_networks
+    pub(super) fn owned_networks(&self) -> Vec<IpNet> {
+        self.owned_networks
+            .iter()
+            .map(|owned| owned.network)
+            .collect()
     }
+}
+
+fn same_ipv4_subnet(a: ipnet::Ipv4Net, b: ipnet::Ipv4Net) -> bool {
+    a.prefix_len() == b.prefix_len() && a.network() == b.network()
+}
+
+fn entry_is_matching_object(entry: &AddressEntry, owned: &OwnedAddress) -> bool {
+    entry.network == owned.network && entry.cache_info == owned.cache_info
+}
+
+fn retirement_has_ipv4_secondary_cascade(entries: &[AddressEntry], network: IpNet) -> bool {
+    let IpNet::V4(primary) = network else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        entry.flags.contains(AddressFlags::Secondary)
+            && match entry.network {
+                IpNet::V4(secondary) => {
+                    secondary.addr() != primary.addr() && same_ipv4_subnet(primary, secondary)
+                }
+                IpNet::V6(_) => false,
+            }
+    })
 }
 
 impl Drop for TunAddressOwnership {
@@ -228,15 +430,46 @@ impl Drop for TunAddressOwnership {
                 return;
             }
         };
-        for network in self.owned_networks.drain(..) {
-            if let Err(error) = socket.remove_address(self.if_index, network) {
+        let entries = match socket.addresses(self.if_index) {
+            Ok(entries) => entries,
+            Err(error) => {
+                warn!(
+                    "tun: unable to re-verify meow-owned addresses on ifindex {} before retirement: {error}; leaving them in place",
+                    self.if_index
+                );
+                return;
+            }
+        };
+        for owned in self.owned_networks.drain(..) {
+            let Some(current) = entries
+                .iter()
+                .find(|entry| entry.network == owned.network)
+                .copied()
+            else {
+                continue;
+            };
+            if !entry_is_matching_object(&current, &owned) {
+                warn!(
+                    "tun: not retiring address {} on ifindex {}: the current kernel object no longer matches the confirmed creation evidence",
+                    owned.network, self.if_index
+                );
+                continue;
+            }
+            if retirement_has_ipv4_secondary_cascade(&entries, owned.network) {
+                warn!(
+                    "tun: leaving meow-created IPv4 address {} on ifindex {} in place: deleting its primary would cascade into operator secondary addresses",
+                    owned.network, self.if_index
+                );
+                continue;
+            }
+            if let Err(error) = socket.remove_address(self.if_index, owned.network) {
                 if !matches!(
                     error.raw_os_error(),
                     Some(libc::EADDRNOTAVAIL | libc::ESRCH)
                 ) {
                     warn!(
-                        "tun: failed to retire meow-owned address {network} on ifindex {}: {error}",
-                        self.if_index
+                        "tun: failed to retire meow-owned address {} on ifindex {}: {error}",
+                        owned.network, self.if_index
                     );
                 }
             }
@@ -257,7 +490,22 @@ mod tests {
         assert_ne!(ADD_ADDRESS_FLAGS & NLM_F_ACK, 0);
         assert_ne!(ADD_ADDRESS_FLAGS & NLM_F_CREATE, 0);
         assert_ne!(ADD_ADDRESS_FLAGS & NLM_F_EXCL, 0);
-        assert_ne!(ADD_ADDRESS_FLAGS & NLM_F_DUMP, NLM_F_DUMP);
+        // NLM_F_EXCL numerically overlaps one of the GET-only NLM_F_DUMP
+        // bits; rtnetlink interprets flag bits per message type, so the
+        // meaningful contract here is ACK+CREATE+EXCL on RTM_NEWADDR.
+    }
+
+    fn entry(network: IpNet, cstamp: u32) -> AddressEntry {
+        let mut cache_info = CacheInfo::default();
+        cache_info.ifa_preferred = u32::MAX;
+        cache_info.ifa_valid = u32::MAX;
+        cache_info.cstamp = cstamp;
+        cache_info.tstamp = cstamp;
+        AddressEntry {
+            network,
+            cache_info: Some(cache_info),
+            flags: AddressFlags::empty(),
+        }
     }
 
     #[test]
@@ -266,8 +514,31 @@ mod tests {
         let mut ownership = TunAddressOwnership::new_recording_only_for_test(42);
         assert!(!ownership.retire_on_drop);
         assert!(ownership.owned_networks().is_empty());
-        ownership.record_created(network);
-        ownership.record_created(network);
-        assert_eq!(ownership.owned_networks(), &[network]);
+        ownership.record_created(entry(network, 10));
+        ownership.record_created(entry(network, 10));
+        assert_eq!(ownership.owned_networks(), vec![network]);
+    }
+
+    #[test]
+    fn retirement_revalidation_rejects_recreated_object_evidence() {
+        let network: IpNet = "198.18.0.1/30".parse().unwrap();
+        let owned = OwnedAddress::from(entry(network, 10));
+        assert!(!entry_is_matching_object(&entry(network, 11), &owned));
+        assert!(entry_is_matching_object(&entry(network, 10), &owned));
+    }
+
+    #[test]
+    fn ipv4_secondary_cascade_is_part_of_the_delete_decision() {
+        let primary: ipnet::Ipv4Net = "198.18.0.1/30".parse().unwrap();
+        let mut secondary = entry("198.18.0.2/30".parse().unwrap(), 20);
+        secondary.flags = AddressFlags::Secondary;
+        assert!(retirement_has_ipv4_secondary_cascade(
+            &[secondary],
+            IpNet::V4(primary)
+        ));
+        assert!(!retirement_has_ipv4_secondary_cascade(
+            &[],
+            IpNet::V4(primary)
+        ));
     }
 }

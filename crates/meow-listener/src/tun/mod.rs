@@ -723,7 +723,15 @@ impl TunListener {
             ) {
                 let outcome: io::Result<OpenedTunDevice> = (|| {
                 let make = |offload: bool| {
-                let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
+                let mut builder = tun_rs::DeviceBuilder::new();
+                // Linux must not let tun-rs apply SIOCSIFMTU before the
+                // opened interface's ownership evidence exists; the exact
+                // device is examined first and MTU is applied only after
+                // that evidence has been captured below.
+                #[cfg(not(target_os = "linux"))]
+                {
+                    builder = builder.mtu(mtu);
+                }
                 // The system stack takes TSO/GRO aggregates: one NAT
                 // rewrite and one write per up-to-64 KiB segment.
                 #[cfg(target_os = "linux")]
@@ -801,16 +809,29 @@ impl TunListener {
                 )?;
                 #[cfg(target_os = "linux")]
                 let address_ownership = {
-                    let interface = netconfig_rs::Interface::try_from_index(if_index)?;
                     let mut socket = linux_address::AddressSocket::new()?;
-                    // State evidence precedes the first mutation. The initial
-                    // enable bit and the initial address enumeration are both
-                    // reads of the exact opened ifindex; failure aborts before
-                    // the kernel is asked to create anything.
-                    let initial_up = socket
-                        .link_flags(if_index)?
-                        .contains(netlink_packet_route::link::LinkFlags::Up);
-                    let opened_networks = interface.addresses()?;
+                    // State evidence precedes the first mutation. In
+                    // particular SIOCSIFMTU is not inside tun-rs' builder on
+                    // Linux anymore: lowering MTU can make the kernel drop a
+                    // reused interface's IPv6 state before meow even knows
+                    // that state exists.
+                    let initial_link = socket.link_info(if_index)?;
+                    let opened_networks = socket.networks(if_index)?;
+                    let current_mtu = initial_link.mtu.ok_or_else(|| {
+                        io::Error::other("opened TUN interface did not report an MTU")
+                    })?;
+                    if current_mtu != u32::from(mtu) {
+                        let operator_state_present = !opened_networks.is_empty()
+                            || initial_link
+                                .flags
+                                .contains(netlink_packet_route::link::LinkFlags::Up);
+                        if operator_state_present {
+                            return Err(io::Error::other(format!(
+                                "cannot change reused TUN interface MTU from {current_mtu} to {mtu}: operator interface state must not be sacrificed"
+                            )));
+                        }
+                        device.set_mtu(mtu)?;
+                    }
                     let mut ownership = linux_address::TunAddressOwnership::new(if_index);
                     let v4 = ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(addr, prefix));
                     let mut required_networks = vec![v4];
@@ -823,8 +844,8 @@ impl TunListener {
                     let configure = (|| {
                         for network in required_networks.iter().copied() {
                             match socket.add_address_exclusive(if_index, network)? {
-                                linux_address::AddressAddOutcome::Created => {
-                                    ownership.record_created(network);
+                                linux_address::AddressAddOutcome::Created(entry) => {
+                                    ownership.record_created(entry);
                                 }
                                 linux_address::AddressAddOutcome::AlreadyPresent => {
                                     if !opened_networks.contains(&network) {
@@ -833,6 +854,26 @@ impl TunListener {
                                         );
                                     }
                                 }
+                                linux_address::AddressAddOutcome::CommitUnknown(error) => {
+                                    let error_text = error.to_string();
+                                    match socket.address_entry(if_index, network) {
+                                        Ok(Some(entry)) if !opened_networks.contains(&network) => {
+                                            ownership.record_created(entry);
+                                            warn!(
+                                                "tun: address {network} committed but its netlink ACK was lost; recorded the reconciled object for retirement"
+                                            );
+                                        }
+                                        Ok(_) => {}
+                                        Err(reconcile_error) => {
+                                            warn!(
+                                                "tun: could not reconcile address {network} after an unknown netlink commit: {reconcile_error}; it may remain on the interface"
+                                            );
+                                        }
+                                    }
+                                    return Err(io::Error::other(format!(
+                                        "commit state of required TUN address {network} is unknown: {error_text}"
+                                    )));
+                                }
                             }
                         }
                         // The ACK is the create/delete result, but readiness
@@ -840,7 +881,7 @@ impl TunListener {
                         // address object is present on this exact interface
                         // before the device is enabled.
                         #[allow(unused_mut)]
-                        let mut confirmed = interface.addresses()?;
+                        let mut confirmed = socket.networks(if_index)?;
                         #[cfg(test)]
                         if HIDE_CONFIRMED_NETWORKS.load(Ordering::SeqCst) {
                             confirmed.clear();
@@ -855,13 +896,12 @@ impl TunListener {
                         }
                         device.enabled(true)
                     })();
-                    if configure.is_err() {
-                        if let Err(error) = device.enabled(initial_up) {
-                            warn!(
-                                "tun: failed to restore the opened interface enable state after a configuration error: {error}"
-                            );
-                        }
-                    }
+                    // Every fallible step above precedes the first and only
+                    // `enabled(true)`. A failure therefore must not write the
+                    // enable state at all: the initial bit is already stale in
+                    // exactly the window where an operator may have brought a
+                    // persistent interface up, and rewriting it can delete the
+                    // operator's IPv6 configuration.
                     configure?;
                     ownership
                 };
