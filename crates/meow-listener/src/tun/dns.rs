@@ -2959,20 +2959,53 @@ pub(crate) mod linux {
         )
     }
 
-    fn backup_journal_belongs_to(path: &Path, target: &Path, payload: &[u8]) -> bool {
-        read_backup_journal(path).is_ok_and(|journal| {
-            journal.is_some_and(|journal| {
-                journal.target.as_deref() == Some(target.as_os_str().as_bytes())
-                    && journal.payload == payload
-            })
-        })
+    /// Delete `path` only when its content passes `owned`, without a
+    /// read-then-delete window. The object is first renamed aside — an
+    /// atomic operation on the directory entry — which freezes its identity:
+    /// an external atomic replacement landing before the rename is vacated
+    /// instead of the evidence we mean to remove, fails verification, and is
+    /// restored; one landing after the rename populates the now-empty path
+    /// and is never touched. The verify-then-delete on the vacated object is
+    /// race-free because nothing outside this process knows its unique name.
+    /// A verification mismatch is always restored (never deleted), and when
+    /// the restore cannot land because a fresher object already occupies the
+    /// path, the evidence survives under the vacated name rather than
+    /// overwriting anything.
+    fn vacate_verify_delete(path: &Path, owned: impl FnOnce(&[u8]) -> bool) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static VACATE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let mut vacated = path.as_os_str().to_owned();
+        vacated.push(format!(
+            ".vacated.{}.{}",
+            std::process::id(),
+            VACATE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let vacated = PathBuf::from(vacated);
+        // A plain rename moves whatever object the path currently names;
+        // the vacated name is unique to this process and cannot collide.
+        if fs::rename(path, &vacated).is_err() {
+            return;
+        }
+        let is_owned = fs::read(&vacated).ok().as_deref().is_some_and(owned);
+        if is_owned {
+            let _ = fs::remove_file(&vacated);
+        } else if rename_noreplace_at(&vacated, path).is_err() {
+            super::warn!(
+                "tun dns-guard: foreign evidence at {} could not be restored over a newer                  occupant; it survives as {} — inspect it manually",
+                path.display(),
+                vacated.display()
+            );
+        }
     }
 
     fn remove_owned_backup_journal(path: &Path, target: &Path, payload: &[u8]) {
-        // Verify and delete must be the same resolved object. Resolving only
+        // Verify and delete must concern the same object. Resolving only
         // after the read would let an external manager's atomic link switch
         // retarget the deletion onto a different canonical file — possibly
-        // the only recovery journal of another still-guarded target. The
+        // the only recovery journal of another still-guarded target — and
+        // even on the resolved canonical object a bare read-then-delete can
+        // still be retargeted by an atomic replacement between the two
+        // operations. The vacate algebra above closes both windows. The
         // atomic writer replaces the canonical object the sidecar path
         // resolves to, so cleanup removes that object and never the link:
         // deleting the link would flip archive derivation back to the
@@ -2980,27 +3013,33 @@ pub(crate) mod linux {
         // while the link was alive; a dangling link keeps resolving to the
         // same canonical pathname.
         let resolved = canonical_target(path);
-        if backup_journal_belongs_to(&resolved, target, payload) {
-            let _ = fs::remove_file(resolved);
-        }
+        vacate_verify_delete(&resolved, |bytes| {
+            meow_common::decode_system_dns_backup_journal(bytes).is_some_and(|journal| {
+                journal.target.as_deref() == Some(target.as_os_str().as_bytes())
+                    && journal.payload == payload
+            })
+        });
     }
 
     fn remove_target_archive(sidecar: &Path, target: &Path) {
-        for archive in target_archive_lookup_paths(sidecar, target.as_os_str().as_bytes()) {
-            let _ = fs::remove_file(archive);
-        }
-        // Scanned copies are discovered by name alone; only a journal that
-        // verifiably binds this target may be removed. Anything else with a
-        // colliding name is left for the operator.
+        // Every removal — derived or scanned — goes through the same
+        // vacate-verify-delete algebra: the name alone is never proof of
+        // ownership, because an external atomic replacement can occupy any
+        // of these paths between discovery and deletion. Only a journal that
+        // verifiably binds this target may be removed; anything else is
+        // foreign evidence and stays on disk for the operator.
         let target_bytes = target.as_os_str().as_bytes();
-        for archive in target_archive_scan_paths(sidecar, target) {
-            let verified = read_backup_journal(&archive)
-                .ok()
-                .flatten()
-                .is_some_and(|journal| journal.target.as_deref() == Some(target_bytes));
-            if verified {
-                let _ = fs::remove_file(archive);
+        let mut archives = target_archive_lookup_paths(sidecar, target_bytes);
+        for scanned in target_archive_scan_paths(sidecar, target) {
+            if !archives.contains(&scanned) {
+                archives.push(scanned);
             }
+        }
+        for archive in archives {
+            vacate_verify_delete(&archive, |bytes| {
+                meow_common::decode_system_dns_backup_journal(bytes)
+                    .is_some_and(|journal| journal.target.as_deref() == Some(target_bytes))
+            });
         }
     }
 
@@ -7652,6 +7691,32 @@ options edns0
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
+        /// r21 P0-2 regression: deletion of recovery evidence must be a
+        /// vacate-verify-delete algebra, not a read-then-delete. Foreign
+        /// bytes occupying a cleanup path are restored to that exact path
+        /// (never silently unlinked, never stranded under the vacated name
+        /// when the original path is free), and owned bytes are removed.
+        #[test]
+        fn vacate_verify_delete_restores_foreign_evidence_and_removes_owned() {
+            let (root, _, _) = fixture("vacate-verify");
+            let path = root.join("evidence");
+            fs::write(&path, b"foreign").unwrap();
+            super::vacate_verify_delete(&path, |bytes| bytes == b"mine");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                b"foreign",
+                "foreign evidence must be restored to its original path"
+            );
+            assert_eq!(
+                fs::read_dir(&root).unwrap().count(),
+                1,
+                "no vacated straggler may survive a clean restore"
+            );
+            fs::write(&path, b"mine").unwrap();
+            super::vacate_verify_delete(&path, |bytes| bytes == b"mine");
+            assert!(!path.exists(), "owned evidence is deleted");
+        }
+
     }
 }
 
