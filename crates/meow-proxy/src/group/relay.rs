@@ -496,7 +496,7 @@ impl RelayGroup {
     pub(crate) fn prime_udp_selection_shape(&self, metadata: &Metadata) {
         if let Ok(hops) = flatten_hops(&self.proxies, metadata, true) {
             if let Some(exit) = udp_exit(&hops) {
-                super::prime_udp_selection_shape_sync(exit.as_ref(), metadata);
+                super::defer_udp_selection_prime(Arc::clone(exit));
             }
         }
     }

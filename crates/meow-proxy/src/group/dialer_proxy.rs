@@ -193,13 +193,13 @@ impl DialerProxyAdapter {
     /// Prime the front group's UDP member picks for the final flow target.
     /// Transparent dialer-proxy dials the front association itself; its
     /// transparent inner unwrap walk does not reach that front path.
-    pub(crate) fn prime_udp_selection_shape(&self, metadata: &Metadata) {
+    pub(crate) fn prime_udp_selection_shape(&self, _metadata: &Metadata) {
         // Only a transparent inner makes the configured front the UDP path.
         // A non-transparent wrapper refuses before reaching that front, so
         // priming it here would commit picks the real dial never replays.
         if self.transparent {
             if let Some(front) = self.dialer.resolve() {
-                super::prime_udp_selection_shape_sync(front.as_ref(), metadata);
+                super::defer_udp_selection_prime(front);
             }
         }
     }
@@ -791,7 +791,7 @@ mod tests {
         crate::group::prime_udp_selection_shape_sync(adapter_ref.as_ref(), &metadata);
     }
 
-    /// Eight valid transparent fronts must not trip cycle detection: the
+    /// Sixty-four valid transparent fronts must not overflow the worker stack: the
     /// terminal consistent-hash group is primed with the original host shape
     /// and replays that pick after the listener clears the host.
     #[tokio::test]
@@ -826,8 +826,8 @@ mod tests {
         let registry = ProxyRegistry::default();
         let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
         proxies.insert(SmolStr::from("terminal-lb"), Arc::clone(&group) as _);
-        for i in (0..8).rev() {
-            let front = if i == 7 {
+        for i in (0..64).rev() {
+            let front = if i == 63 {
                 "terminal-lb".to_string()
             } else {
                 format!("wrap{}", i + 1)
