@@ -4107,7 +4107,7 @@ pub(crate) mod linux {
         }
     }
 
-    fn remove_owned_backup_journal(path: &Path, target: &Path, payload: &[u8]) {
+    fn remove_owned_backup_journal(path: &Path, frame_bytes: &[u8]) {
         // Verify and delete must concern the same object. Resolving only
         // after the read would let an external manager's atomic link switch
         // retarget the deletion onto a different canonical file — possibly
@@ -4122,32 +4122,21 @@ pub(crate) mod linux {
         // while the link was alive; a dangling link keeps resolving to the
         // same canonical pathname.
         let resolved = canonical_target(path);
-        vacate_verify_delete(&resolved, |bytes| {
-            meow_common::decode_system_dns_backup_journal(bytes).is_some_and(|journal| {
-                journal.target.as_deref() == Some(target.as_os_str().as_bytes())
-                    && journal.payload == payload
-            })
-        });
+        vacate_verify_delete(&resolved, |bytes| bytes == frame_bytes);
     }
 
-    fn remove_consumed_archive(path: &Path, target: &Path, payload: &[u8]) {
-        let target_bytes = target.as_os_str().as_bytes();
-        vacate_verify_delete(path, |bytes| {
-            meow_common::decode_system_dns_backup_journal(bytes).is_some_and(|journal| {
-                journal.target.as_deref() == Some(target_bytes) && journal.payload == payload
-            })
-        });
+    fn remove_consumed_archive(path: &Path, frame_bytes: &[u8]) {
+        vacate_verify_delete(path, |bytes| bytes == frame_bytes);
     }
 
-    fn remove_target_archive(sidecar: &Path, target: &Path, payload: &[u8]) {
+    fn remove_target_archive(sidecar: &Path, target: &Path, frame_bytes: &[u8]) {
         // Every removal — derived or scanned — goes through the same
         // vacate-verify-delete algebra: the name alone is never proof of
         // ownership, because an external atomic replacement can occupy any
-        // of these paths between discovery and deletion. Only the exact
-        // journal generation being consumed may be removed. Multiple copies
-        // can bind the same target with different payloads; target matching
-        // alone would destroy the very manual-recovery evidence the
-        // fail-closed ambiguity path promised to preserve.
+        // of these paths between discovery and deletion. Only a byte-exact
+        // frame this install published or explicitly adopted may be removed.
+        // Target and payload equality are not ownership: another install can
+        // archive the same resolver bytes as independent recovery evidence.
         let target_bytes = target.as_os_str().as_bytes();
         let mut archives = target_archive_lookup_paths(sidecar, target_bytes);
         for scanned in target_archive_scan_paths(sidecar, target) {
@@ -4156,11 +4145,7 @@ pub(crate) mod linux {
             }
         }
         for archive in archives {
-            vacate_verify_delete(&archive, |bytes| {
-                meow_common::decode_system_dns_backup_journal(bytes).is_some_and(|journal| {
-                    journal.target.as_deref() == Some(target_bytes) && journal.payload == payload
-                })
-            });
+            vacate_verify_delete(&archive, |bytes| bytes == frame_bytes);
         }
     }
 
@@ -5345,6 +5330,13 @@ pub(crate) mod linux {
         /// fill; the cold archive remains until the baseline restore consumes
         /// it because a post-fill replacement cannot be made impossible.
         published_journal_slot: Option<(PathBuf, Vec<u8>)>,
+        /// Canonical archive frame this install published for its own crash
+        /// window. Cleanup may remove byte-identical copies of this frame;
+        /// target+payload equality is not ownership because another install
+        /// can legitimately archive the same resolver configuration.
+        owned_archive_frame: Option<Vec<u8>>,
+        /// Exact archive frame explicitly adopted as this install's baseline.
+        consumed_archive_frame: Option<Vec<u8>>,
         ownership_lease: Option<GuardOwnershipLease>,
     }
 
@@ -5504,6 +5496,13 @@ pub(crate) mod linux {
             } else {
                 candidate.archive_path.clone()
             };
+            let consumed_frame = candidate.frame_bytes.clone();
+            let owned_archive_frame = encode_targeted_backup_journal(
+                candidate.journal.state,
+                target.as_os_str().as_bytes(),
+                &candidate.journal.payload,
+                Some(&install_identity),
+            );
             let publication = publish_archived_backup_journal(
                 &sidecar,
                 &target,
@@ -5513,14 +5512,28 @@ pub(crate) mod linux {
                 &install_identity,
                 &candidate,
             )?;
-            Ok::<(Vec<u8>, bool, Option<PathBuf>, Option<(PathBuf, Vec<u8>)>), io::Error>((
+            Ok::<
+                (
+                    Vec<u8>,
+                    bool,
+                    Option<PathBuf>,
+                    Option<(PathBuf, Vec<u8>)>,
+                    Vec<u8>,
+                    Vec<u8>,
+                ),
+                io::Error,
+            >((
                 candidate.journal.payload,
                 publication.written,
                 archive_path,
                 publication.fixed_slot,
+                consumed_frame,
+                owned_archive_frame,
             ))
         };
         let mut consumed_archive_path = None;
+        let mut consumed_archive_frame = None;
+        let mut owned_archive_frame = None;
         let mut fixed_journal_preexisted = false;
         let mut published_slot = None;
         let (content, sidecar_written) = if residue || complete_frame {
@@ -5534,9 +5547,17 @@ pub(crate) mod linux {
                          shutdown; recovered the original from the sidecar journal"
                     );
                     fixed_journal_preexisted = candidate.fixed;
-                    let (payload, written, archive_path, publication_slot) =
-                        publish_candidate(candidate)?;
+                    let (
+                        payload,
+                        written,
+                        archive_path,
+                        publication_slot,
+                        consumed_frame,
+                        owned_frame,
+                    ) = publish_candidate(candidate)?;
+                    consumed_archive_frame = archive_path.as_ref().map(|_| consumed_frame);
                     consumed_archive_path = archive_path;
+                    owned_archive_frame = Some(owned_frame);
                     published_slot = publication_slot;
                     (payload, written)
                 }
@@ -5600,6 +5621,7 @@ pub(crate) mod linux {
                 &current,
                 Some(&install_identity),
             );
+            owned_archive_frame = Some(journal_bytes.clone());
             published_slot = Some((resolved, journal_bytes));
             (current.clone(), true)
         };
@@ -5659,13 +5681,13 @@ pub(crate) mod linux {
                     && sidecar_written
                     && !fixed_journal_preexisted
                 {
-                    remove_owned_backup_journal(&sidecar, &target, &content);
+                    if let Some((_, frame_bytes)) = &published_slot {
+                        remove_owned_backup_journal(&sidecar, frame_bytes);
+                    }
                     // The first-install archive is deliberately not removed
-                    // here. `write_target_archive_copy` is no-overwrite, so a
-                    // byte-identical copy may have predated this install; once
-                    // published, ownership of that copy is undecidable and
-                    // preserving a redundant archive is strictly safer than
-                    // deleting somebody else's only baseline evidence.
+                    // here: cancellation preserves crash evidence for manual
+                    // recovery. Successful-restore cleanup can remove only
+                    // byte-identical copies of this install's own frame.
                 }
                 return Err(error);
             }
@@ -5687,6 +5709,8 @@ pub(crate) mod linux {
             consumed_archive_path,
             fixed_journal_preexisted,
             published_journal_slot: published_slot,
+            owned_archive_frame,
+            consumed_archive_frame,
             ownership_lease: None,
         })
     }
@@ -5731,16 +5755,23 @@ pub(crate) mod linux {
         )?;
         if restored {
             // The sidecar pathname is shared across every resolv.conf target
-            // the symlink may have pointed at over time. Consume it only when
-            // its v2 identity names this exact canonical target; identity-less
-            // legacy frames and mismatched frames are recovery data for someone
-            // else (or undecidable), so preservation beats cleanup.
+            // the symlink may have pointed at over time. Consume only the
+            // byte-exact frame whose publication or adoption this install
+            // carried through the transaction; similarly decodable frames are
+            // recovery data for someone else, so preservation beats cleanup.
             if backup.sidecar_written || backup.fixed_journal_preexisted {
-                remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
+                if let Some((_, frame_bytes)) = &backup.published_journal_slot {
+                    remove_owned_backup_journal(&backup.sidecar, frame_bytes);
+                }
             }
-            remove_target_archive(&backup.sidecar, &backup.target, &backup.content);
-            if let Some(archive_path) = &backup.consumed_archive_path {
-                remove_consumed_archive(archive_path, &backup.target, &backup.content);
+            if let Some(frame_bytes) = &backup.owned_archive_frame {
+                remove_target_archive(&backup.sidecar, &backup.target, frame_bytes);
+            }
+            if let (Some(archive_path), Some(frame_bytes)) = (
+                &backup.consumed_archive_path,
+                &backup.consumed_archive_frame,
+            ) {
+                remove_consumed_archive(archive_path, frame_bytes);
             }
         }
         Ok(restored)
@@ -5772,13 +5803,13 @@ pub(crate) mod linux {
         // The byte-binding write only re-cemented its attribution; deleting
         // it here would destroy the recovery record it predates.
         if backup.sidecar_written && !backup.fixed_journal_preexisted {
-            remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
+            if let Some((_, frame_bytes)) = &backup.published_journal_slot {
+                remove_owned_backup_journal(&backup.sidecar, frame_bytes);
+            }
             // Cold archives are deliberately content-keyed and no-overwrite.
-            // A cancelled first install therefore cannot prove that the copy
-            // it sees is the one it created rather than pre-existing evidence
-            // with identical bytes. Leave that copy for the successful
-            // guard's post-restore cleanup (or for crash recovery); rollback
-            // may never use its own publication as proof of archive ownership.
+            // Cancellation preserves this install's copy as crash evidence;
+            // successful-restore cleanup — never payload matching — decides
+            // which exact frames may be consumed later.
         }
         Ok(())
     }
@@ -9968,6 +9999,66 @@ options edns0
             let _ = fs::remove_dir_all(root);
         }
 
+        /// r29 P1-1 red: payload equality is not archive ownership. When a
+        /// cancelled install and a later successful install use the same
+        /// resolver bytes, successful-restore cleanup may consume only the
+        /// frame evidence belonging to the successful install.
+        #[test]
+        fn restore_cleanup_preserves_a_same_payload_archive_from_another_install() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("restore-cleanup-install-identity");
+            let target = super::canonical_target(&active);
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+
+            let control_a = LinuxGuardInstallControl::new();
+            cancel_after_fill_for_test(&active, control_a.clone());
+            let result_a = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_a,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            );
+            assert!(result_a.is_err() || result_a.unwrap().is_none());
+            assert_eq!(fs::read(&active).unwrap(), user);
+
+            let control_b = LinuxGuardInstallControl::new();
+            let (backup_b, registration_b, generation_b) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_b,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(generation_b, 2);
+            restore_owned(&backup_b, generation_b).unwrap();
+            drop(registration_b);
+
+            let surviving_installs: Vec<u64> = flat_file_bytes(&root)
+                .into_iter()
+                .filter_map(|(_path, bytes)| meow_common::decode_system_dns_backup_journal(&bytes))
+                .filter(|journal| {
+                    journal.target.as_deref() == Some(target.as_os_str().as_encoded_bytes())
+                        && journal.payload == user
+                })
+                .filter_map(|journal| journal.install.map(|install| install.generation))
+                .collect();
+            assert!(
+                surviving_installs.contains(&1),
+                "cleanup must not delete cancelled install A's independent archive; generations present: {surviving_installs:?}"
+            );
+            assert!(
+                !surviving_installs.contains(&2),
+                "successful install B's own archive remains eligible for cleanup"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// r23 P0-2 red: a same-target archive carrying a different payload is
         /// independent evidence. Republishing an older displaced fixed journal
         /// must create a second copy, never overwrite the newer baseline.
@@ -10403,7 +10494,8 @@ options edns0
             let archive = super::target_archive_path(&sidecar, target_bytes);
             std::os::unix::fs::symlink(&victim, &archive).unwrap();
 
-            super::remove_consumed_archive(&archive, &target, payload);
+            let frame_bytes = fs::read(&victim).unwrap();
+            super::remove_consumed_archive(&archive, &frame_bytes);
 
             assert!(
                 fs::symlink_metadata(&archive)
