@@ -2084,6 +2084,14 @@ pub(crate) mod linux {
         /// installer inspected it and before the journal writer resolves it.
         static RETARGET_LINK_ON_WRITE: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
             const { std::cell::RefCell::new(None) };
+        /// Atomically retargets a sidecar link inside the resolver-file
+        /// transfer critical section, after the journal publication has
+        /// committed and before the vacate — the logical-slot switch the
+        /// pre-write verification exists to catch. Fields: trigger active
+        /// path, link path, new link target.
+        static RETARGET_LINK_BEFORE_FILL: std::cell::RefCell<
+            Option<(PathBuf, PathBuf, PathBuf)>,
+        > = const { std::cell::RefCell::new(None) };
     }
 
     #[cfg(test)]
@@ -2096,6 +2104,49 @@ pub(crate) mod linux {
         RETARGET_LINK_ON_WRITE.with(|target| {
             *target.borrow_mut() = Some((logical_path.to_path_buf(), new_target.to_path_buf()));
         });
+    }
+
+    #[cfg(test)]
+    fn retarget_link_before_fill_for_test(trigger: &Path, link: &Path, new_target: &Path) {
+        RETARGET_LINK_BEFORE_FILL.with(|target| {
+            *target.borrow_mut() = Some((
+                trigger.to_path_buf(),
+                link.to_path_buf(),
+                new_target.to_path_buf(),
+            ));
+        });
+    }
+
+    #[cfg(test)]
+    fn retarget_link_now_for_test(link: &Path, new_target: &Path) {
+        static RETARGET_TEMP_IDS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let parent = link.parent().expect("retarget link parent");
+        let temp = parent.join(format!(
+            ".meow-test-retarget-fill-{}-{}",
+            std::process::id(),
+            RETARGET_TEMP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::os::unix::fs::symlink(new_target, &temp).expect("create retarget link");
+        fs::rename(&temp, link).expect("publish retarget link");
+    }
+
+    #[cfg(test)]
+    fn maybe_retarget_link_before_fill_for_test(logical_path: &Path) {
+        let retarget = RETARGET_LINK_BEFORE_FILL.with(|target| {
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(trigger, _, _)| trigger == logical_path);
+            if matches {
+                target.borrow_mut().take().map(|(_, link, new)| (link, new))
+            } else {
+                None
+            }
+        });
+        if let Some((link, new_target)) = retarget {
+            retarget_link_now_for_test(&link, &new_target);
+        }
     }
 
     #[cfg(test)]
@@ -2891,13 +2942,18 @@ pub(crate) mod linux {
     /// atomic replacement that intervenes changes the captured bytes, loses
     /// the race, and is restored rather than overwritten. `None` means the
     /// inspected slot was empty and publication must use `RENAME_NOREPLACE`.
+    /// Returns the canonical object the journal was published onto. That
+    /// object identity is the slot binding the rest of the install
+    /// transaction must carry forward: `system` reads the journal through
+    /// the logical fixed sidecar, so a publication is only meaningful while
+    /// the logical slot still resolves to this same object.
     fn write_backup_journal_state(
         path: &Path,
         state: JournalState,
         payload: &[u8],
         target: &Path,
         expected_occupant: Option<&[u8]>,
-    ) -> io::Result<()> {
+    ) -> io::Result<PathBuf> {
         #[cfg(test)]
         maybe_retarget_write_link_for_test(path);
         let bytes = meow_common::encode_system_dns_backup_journal_for_target(
@@ -2912,7 +2968,8 @@ pub(crate) mod linux {
             Err(error) => return Err(error),
         };
         if !exists {
-            return write_file_atomically_create(path, &bytes);
+            write_file_atomically_create(path, &bytes)?;
+            return Ok(resolved);
         }
         let Some(expected) = expected_occupant else {
             return Err(io::Error::new(
@@ -2926,7 +2983,7 @@ pub(crate) mod linux {
         let replaced =
             replace_file_if_current_at_preserving_witness(&resolved, path, &bytes, expected, 0)?;
         if replaced {
-            Ok(())
+            Ok(resolved)
         } else {
             Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -2940,7 +2997,7 @@ pub(crate) mod linux {
         payload: &[u8],
         target: &Path,
         expected_occupant: Option<&[u8]>,
-    ) -> io::Result<()> {
+    ) -> io::Result<PathBuf> {
         write_backup_journal_state(
             path,
             JournalState::Guarded,
@@ -3478,13 +3535,16 @@ pub(crate) mod linux {
         archive_foreign_backup_journal(sidecar, current_target, fixed)
     }
 
+    /// Returns whether the journal was newly written and the canonical
+    /// object the publication landed on — the slot binding the install must
+    /// re-verify before the resolver-file fill.
     fn publish_archived_backup_journal(
         sidecar: &Path,
         target: &Path,
         fixed: Option<&BackupJournal>,
         fixed_bytes: Option<&[u8]>,
         candidate: &BackupJournalCandidate,
-    ) -> io::Result<bool> {
+    ) -> io::Result<(bool, PathBuf)> {
         // A fixed journal already bound to this target needs no write. Every
         // other consumed candidate must be cemented into the fixed slot
         // *before* the target mutation begins — including a targetless legacy
@@ -3501,14 +3561,14 @@ pub(crate) mod linux {
             // journal this install sampled, and the directory sync is part of
             // that committed publication. Any observed change aborts before
             // the resolver-file fill.
-            write_backup_journal_state(
+            let resolved = write_backup_journal_state(
                 sidecar,
                 candidate.journal.state,
                 &candidate.journal.payload,
                 target,
                 fixed_bytes,
             )?;
-            return Ok(false);
+            return Ok((false, resolved));
         }
         // When the fixed slot already holds the very frame being consumed,
         // there is no foreign evidence to preserve: the atomic write below
@@ -3516,14 +3576,14 @@ pub(crate) mod linux {
         if fixed != Some(&candidate.journal) {
             archive_fixed_sidecar_evidence(sidecar, target, fixed, fixed_bytes)?;
         }
-        write_backup_journal_state(
+        let resolved = write_backup_journal_state(
             sidecar,
             candidate.journal.state,
             &candidate.journal.payload,
             target,
             fixed_bytes,
         )?;
-        Ok(true)
+        Ok((true, resolved))
     }
 
     fn archive_foreign_backup_journal(
@@ -4130,6 +4190,13 @@ pub(crate) mod linux {
         control: Option<&'a LinuxGuardInstallControl>,
         preserve_witness: bool,
         strict_dirsync: bool,
+        /// Last-instruction invariant check before the first mutation. The
+        /// dns-guard install uses it to carry the published fixed-slot
+        /// binding into the transfer critical section: the logical sidecar
+        /// must still resolve to the object the journal publication landed
+        /// on, or the guard fill would become visible while `system` reads
+        /// a journal bound to a different resolver file.
+        pre_write_verification: Option<&'a dyn Fn() -> io::Result<()>>,
     }
 
     /// Replace `target` with the prepared `temp` only while the exact bytes
@@ -4258,6 +4325,16 @@ pub(crate) mod linux {
                     "dns-guard install was cancelled before the vacate",
                 ));
             }
+        }
+
+        #[cfg(test)]
+        maybe_retarget_link_before_fill_for_test(logical_path);
+        // The slot-binding verification shares the placement of the
+        // cancellation re-check: it is the last invariant that can still be
+        // proven before the first mutation, and everything after it is the
+        // few-instruction window no userspace protocol can close.
+        if let Some(verify) = tx.pre_write_verification {
+            verify()?;
         }
 
         // Vacate. Any failure here leaves the target completely untouched.
@@ -4531,6 +4608,7 @@ pub(crate) mod linux {
             control: None,
             preserve_witness: false,
             strict_dirsync: true,
+            pre_write_verification: None,
         };
         replace_file_if_current_at_impl(&tx, desired)
     }
@@ -4550,26 +4628,38 @@ pub(crate) mod linux {
             control: None,
             preserve_witness: true,
             strict_dirsync: true,
+            pre_write_verification: None,
         };
         replace_file_if_current_at_impl(&tx, desired)
     }
 
-    fn replace_file_if_current_at_with_control(
+    /// The resolver-file guard fill. Beyond byte ownership and cancellation,
+    /// the transaction carries the fixed-slot binding the journal
+    /// publication established: `verification` runs inside the critical
+    /// section immediately before the first mutation, so a logical slot that
+    /// no longer resolves to the published object aborts the install before
+    /// the guard frame can become visible against a foreign journal.
+    fn replace_file_if_current_at_verifying_slot(
         target: &Path,
         logical_path: &Path,
         desired: &[u8],
         expected: &[u8],
         generation: u64,
-        control: &LinuxGuardInstallControl,
+        control: Option<&LinuxGuardInstallControl>,
+        verification: Option<&dyn Fn() -> io::Result<()>>,
     ) -> io::Result<bool> {
         let tx = ReplacementTx {
             target,
             logical_path,
             expected,
             generation,
-            control: Some(control),
+            control,
             preserve_witness: false,
-            strict_dirsync: false,
+            // The uncontrolled harness keeps the strict durability contract;
+            // a controlled install owns the committed fill through completion
+            // or rollback instead of erroring over a visible guard.
+            strict_dirsync: control.is_none(),
+            pre_write_verification: verification,
         };
         replace_file_if_current_at_impl(&tx, desired)
     }
@@ -4736,21 +4826,23 @@ pub(crate) mod linux {
             } else {
                 candidate.archive_path.clone()
             };
-            let written = publish_archived_backup_journal(
+            let (written, resolved) = publish_archived_backup_journal(
                 &sidecar,
                 &target,
                 fixed_journal.as_ref(),
                 fixed_bytes.as_deref(),
                 &candidate,
             )?;
-            Ok::<(Vec<u8>, bool, Option<PathBuf>), io::Error>((
+            Ok::<(Vec<u8>, bool, Option<PathBuf>, PathBuf), io::Error>((
                 candidate.journal.payload,
                 written,
                 archive_path,
+                resolved,
             ))
         };
         let mut consumed_archive_path = None;
         let mut fixed_journal_preexisted = false;
+        let mut published_slot = None;
         let (content, sidecar_written) = if residue || complete_frame {
             // A marked, partial, or torn meow file is never a user baseline.
             // Recover the journaled payload; a missing/torn journal keeps the
@@ -4762,8 +4854,9 @@ pub(crate) mod linux {
                          shutdown; recovered the original from the sidecar journal"
                     );
                     fixed_journal_preexisted = candidate.fixed;
-                    let (payload, written, archive_path) = publish_candidate(candidate)?;
+                    let (payload, written, archive_path, resolved) = publish_candidate(candidate)?;
                     consumed_archive_path = archive_path;
+                    published_slot = Some(resolved);
                     (payload, written)
                 }
                 None => {
@@ -4798,24 +4891,51 @@ pub(crate) mod linux {
                 fixed_journal.as_ref(),
                 fixed_bytes.as_deref(),
             )?;
-            write_backup_journal(&sidecar, &current, &target, fixed_bytes.as_deref())?;
+            published_slot = Some(write_backup_journal(
+                &sidecar,
+                &current,
+                &target,
+                fixed_bytes.as_deref(),
+            )?);
             remove_target_archive(&sidecar, &target, &current);
             (current.clone(), true)
         };
 
         let new_content = guard_content(dns_addr, generation);
-        let replace_result = if let Some(control) = control {
-            replace_file_if_current_at_with_control(
-                &target,
-                &path,
-                &new_content,
-                &current,
-                generation,
-                control,
-            )
-        } else {
-            replace_file_if_current_at(&target, &path, &new_content, &current, generation)
-        };
+        // The journal publication above bound the logical fixed sidecar to
+        // one canonical object. `system` reads the journal through that
+        // logical slot, so the guard may only become visible while the slot
+        // still resolves to the object this install published onto: a link
+        // retargeted to another object in the meantime would make the new
+        // guard frame and the journal it is validated against describe
+        // different resolver files. The binding travels into the transfer
+        // critical section and is re-verified immediately before the vacate;
+        // a switch observed there aborts before the first target mutation.
+        let slot_verification = published_slot.map(|published| {
+            let sidecar = sidecar.clone();
+            move || {
+                if canonical_target(&sidecar) == published {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "resolv.conf backup sidecar link retargeted during installation",
+                    ))
+                }
+            }
+        });
+        let verification_ref = slot_verification
+            .as_ref()
+            .map(|verify| verify as &dyn Fn() -> io::Result<()>);
+        let replace_result = replace_file_if_current_at_verifying_slot(
+            &target,
+            &path,
+            &new_content,
+            &current,
+            generation,
+            control,
+            verification_ref,
+        );
         let replaced = match replace_result {
             Ok(replaced) => replaced,
             Err(error) => {
@@ -5381,8 +5501,9 @@ pub(crate) mod linux {
             cancel_before_fill_for_test, cancel_next_write_to_for_test, fail_next_dirsync_for_test,
             fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
             new_fill_stall_gate, replace_file_if_current_at, restore_owned,
-            retarget_next_write_link_for_test, stall_next_fill_for_test, write_backup_journal,
-            write_backup_journal_state, LinuxGuardInstallControl, MARKER,
+            retarget_link_before_fill_for_test, retarget_next_write_link_for_test,
+            stall_next_fill_for_test, write_backup_journal, write_backup_journal_state,
+            LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -9025,6 +9146,62 @@ options edns0
                 "the fixed slot original name is a generated shape and must be restored"
             );
             let _ = fs::remove_file(sidecar);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r24 P1-2 red: the journal publication binds the logical fixed
+        /// sidecar to one canonical object. When the link switches to another
+        /// object after that publication committed but before the resolver-file
+        /// fill, the install must abort rather than make the guard visible
+        /// while `system` validates it against a foreign journal.
+        #[test]
+        fn install_aborts_when_the_logical_slot_switches_before_the_fill() {
+            let (root, active, sidecar) = fixture("slot-switch-before-fill");
+            let real_a = root.join("real-a-journal");
+            let real_b = root.join("real-b-journal");
+            let target = super::canonical_target(&active);
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            fs::write(&real_a, encoded_target_journal(&target, user)).unwrap();
+            fs::write(
+                &real_b,
+                encoded_target_journal(Path::new("/foreign/b.conf"), b"nameserver 192.0.2.2\n"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&real_a, &sidecar).unwrap();
+            retarget_link_before_fill_for_test(&active, &sidecar, &real_b);
+
+            assert!(
+                backup_and_set_at("198.18.0.3".parse().unwrap(), 2, active.clone(), sidecar)
+                    .is_err(),
+                "a logical slot switch before the fill must abort the install"
+            );
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                user,
+                "an aborted install must never fill the guard over a switched journal slot"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r24 P1-2 green complement: while the logical slot keeps resolving to
+        /// the object the journal publication landed on, the same install must
+        /// succeed — the verification is a binding check, not a freeze.
+        #[test]
+        fn install_proceeds_while_the_logical_slot_binding_is_intact() {
+            let (root, active, sidecar) = fixture("slot-binding-intact");
+            let real_a = root.join("real-a-journal");
+            let target = super::canonical_target(&active);
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            fs::write(&real_a, encoded_target_journal(&target, user)).unwrap();
+            std::os::unix::fs::symlink(&real_a, &sidecar).unwrap();
+
+            let backup =
+                backup_and_set_at("198.18.0.3".parse().unwrap(), 2, active.clone(), sidecar)
+                    .expect("an unchanged slot binding must not abort the install");
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert_eq!(fs::read(&active).unwrap(), user);
             let _ = fs::remove_dir_all(root);
         }
 
