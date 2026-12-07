@@ -1426,53 +1426,6 @@ pub(crate) mod linux {
         Ok(bytes)
     }
 
-    const GUARD_GENERATION_LINE: &str = "# meow-rs-guard-generation: ";
-    const GUARD_OWNER_LINE: &str = "# meow-rs-guard-owner: ";
-
-    /// Strictly parse the identity the listener embeds at the head of a
-    /// current guard frame. Legacy frames have no such lines and deliberately
-    /// yield no identity rather than a failure.
-    fn guard_frame_identity(text: &str) -> Option<meow_common::SystemDnsBackupInstallIdentity> {
-        let rest = text.strip_prefix(GUARD_MARKER)?.strip_prefix('\n')?;
-        let rest = rest.strip_prefix(GUARD_GENERATION_LINE)?;
-        let (generation, rest) = rest.split_once('\n')?;
-        let generation = generation.parse::<u64>().ok()?;
-        let owner = rest.strip_prefix(GUARD_OWNER_LINE)?;
-        let (owner, _) = owner.split_once('\n')?;
-        (!owner.is_empty()).then(|| meow_common::SystemDnsBackupInstallIdentity {
-            generation,
-            owner: owner.as_bytes().to_vec(),
-        })
-    }
-
-    /// The complete frame layout pre-owner writers actually emitted:
-    /// marker, generation line, the resolver line, end marker — with no
-    /// owner line at all. This is a known, closed grammar, not a byte
-    /// heuristic: anything carrying the generation line that does not fit
-    /// either this layout or the current identity-bearing one is corruption
-    /// and stays unusable. In particular an owner line that is present but
-    /// malformed can never satisfy the `nameserver ` prefix required here.
-    fn legacy_complete_guard_frame(text: &str) -> bool {
-        let Some(rest) = text
-            .strip_prefix(GUARD_MARKER)
-            .and_then(|rest| rest.strip_prefix('\n'))
-        else {
-            return false;
-        };
-        let Some(rest) = rest.strip_prefix(GUARD_GENERATION_LINE) else {
-            return false;
-        };
-        let Some((generation, rest)) = rest.split_once('\n') else {
-            return false;
-        };
-        if generation.parse::<u64>().is_err() {
-            return false;
-        }
-        rest.starts_with("nameserver ")
-            && rest.ends_with("# meow-rs-guard-end\n")
-            && rest.matches('\n').count() == 2
-    }
-
     fn archive_digest(text: &str) -> bool {
         text.len() == 64
             && text
@@ -1550,15 +1503,22 @@ pub(crate) mod linux {
         sidecar: &std::path::Path,
         target: &std::path::Path,
         journal: &meow_common::SystemDnsBackupJournal,
-        visible: Option<&meow_common::SystemDnsBackupInstallIdentity>,
+        visible: &meow_common::SystemDnsGuardFrameClassification,
     ) -> bool {
-        let Some(visible) = visible else {
-            // Pre-v3 guard frames expose no install identity. Their legacy
-            // target-bound sidecar behavior is retained for upgrade recovery.
-            return true;
-        };
-        journal.install.as_ref() == Some(visible)
-            || adoption_archive_proves_fixed_journal(sidecar, target, journal, visible)
+        match visible {
+            meow_common::SystemDnsGuardFrameClassification::Current(visible) => {
+                journal.install.as_ref() == Some(visible)
+                    || adoption_archive_proves_fixed_journal(sidecar, target, journal, visible)
+            }
+            meow_common::SystemDnsGuardFrameClassification::Legacy => {
+                // Pre-install-identity frames can only be paired with the
+                // target-bound journals their writers actually produced. A
+                // v3 install-bound journal belongs to an identity the legacy
+                // frame cannot validate.
+                journal.install.is_none()
+            }
+            meow_common::SystemDnsGuardFrameClassification::CorruptedIdentity => false,
+        }
     }
 
     impl SystemDnsBackend for LinuxBackend {
@@ -1656,20 +1616,24 @@ pub(crate) mod linux {
                         "guard sidecar baseline belongs to another resolv.conf target",
                     )));
                 }
-                let visible_install = guard_frame_identity(&active);
-                if visible_install.is_none()
-                    && active.contains(GUARD_GENERATION_LINE)
-                    && !legacy_complete_guard_frame(&active)
-                {
+                let visible_frame = meow_common::classify_system_dns_guard_frame(active.as_bytes());
+                if !matches!(
+                    visible_frame,
+                    Some(
+                        meow_common::SystemDnsGuardFrameClassification::Current(_)
+                            | meow_common::SystemDnsGuardFrameClassification::Legacy
+                    )
+                ) {
                     return Err(SystemDnsError::Empty(Arc::from(
                         "guard frame install identity is present but not parseable",
                     )));
                 }
+                let visible_frame = visible_frame.expect("validated guard frame classification");
                 if !fixed_journal_matches_visible_guard(
                     &self.sidecar,
                     &target,
                     &journal,
-                    visible_install.as_ref(),
+                    &visible_frame,
                 ) {
                     return Err(SystemDnsError::Empty(Arc::from(
                         "guard sidecar baseline is not bound to or adopted by the visible guard install",
@@ -1883,6 +1847,111 @@ pub(crate) mod linux {
             assert!(
                 matches!(result, Err(SystemDnsError::Empty(_))),
                 "a corrupted owner line is not a legacy frame: {result:?}"
+            );
+        }
+
+        /// r31 P0-2 red: damaging the exact generation prefix must not bypass
+        /// identity classification altogether. The bytes still form a meow
+        /// guard frame, but they fit neither the current identity grammar nor
+        /// either legacy layout actually written.
+        #[test]
+        fn damaged_generation_identity_is_not_a_legacy_frame() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            let target = fs::canonicalize(active.parent().unwrap())
+                .unwrap()
+                .join("resolv.conf");
+            fs::write(
+                &active,
+                format!(
+                    "{GUARD_MARKER}\n# meow-rs-guard-generatXon: 2\nnameserver 198.18.0.2\n# meow-rs-guard-end\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    target.as_os_str().as_encoded_bytes(),
+                    b"nameserver 192.0.2.1\n",
+                ),
+            )
+            .unwrap();
+
+            let result =
+                LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default());
+            assert!(
+                matches!(result, Err(SystemDnsError::Empty(_))),
+                "a damaged generation identity line must be corruption, not legacy: {result:?}"
+            );
+        }
+
+        /// The legacy grammar is the exact numeric `nameserver` line the old
+        /// writer emitted. Text after the keyword is not a legacy frame merely
+        /// because it occupies the same line position.
+        #[test]
+        fn legacy_frame_requires_numeric_nameserver() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            let target = fs::canonicalize(active.parent().unwrap())
+                .unwrap()
+                .join("resolv.conf");
+            fs::write(
+                &active,
+                format!(
+                    "{GUARD_MARKER}\n# meow-rs-guard-generation: 2\nnameserver not-an-ip\n# meow-rs-guard-end\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    target.as_os_str().as_encoded_bytes(),
+                    b"nameserver 192.0.2.1\n",
+                ),
+            )
+            .unwrap();
+
+            let result =
+                LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default());
+            assert!(
+                matches!(result, Err(SystemDnsError::Empty(_))),
+                "a non-numeric legacy nameserver must be rejected: {result:?}"
+            );
+        }
+
+        /// Legacy visible frames cannot validate a journal cemented for a
+        /// newer install identity. Their compatible fixed-slot binding is a
+        /// target-bound journal that likewise carries no install identity.
+        #[test]
+        fn legacy_frame_rejects_install_bound_fixed_journal() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            let target = fs::canonicalize(active.parent().unwrap())
+                .unwrap()
+                .join("resolv.conf");
+            fs::write(
+                &active,
+                format!(
+                    "{GUARD_MARKER}\n# meow-rs-guard-generation: 2\nnameserver 198.18.0.2\n# meow-rs-guard-end\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                &sidecar,
+                install_bound_journal(&target, b"nameserver 192.0.2.1\n", 1, "owner-a"),
+            )
+            .unwrap();
+
+            let result =
+                LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default());
+            assert!(
+                matches!(result, Err(SystemDnsError::Empty(_))),
+                "an install-bound journal is not compatible with a legacy visible frame: {result:?}"
             );
         }
 

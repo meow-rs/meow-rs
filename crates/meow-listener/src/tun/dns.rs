@@ -2733,18 +2733,18 @@ pub(crate) mod linux {
     }
 
     /// Generation and process-instance identity embedded in a current
-    /// guard frame. Legacy frames without an owner line deliberately return
-    /// no identity: they cannot prove a live owner and therefore cannot be
-    /// republished by another generation's rollback.
+    /// guard frame. The grammar itself is the shared meow-common classifier;
+    /// this wrapper only adapts the owner token to the listener's lease-path
+    /// string representation.
     fn guard_frame_identity(bytes: &[u8]) -> Option<(u64, String)> {
-        let text = std::str::from_utf8(bytes).ok()?;
-        let rest = text.strip_prefix(MARKER)?.strip_prefix('\n')?;
-        let rest = rest.strip_prefix(GENERATION_LINE)?;
-        let (generation, rest) = rest.split_once('\n')?;
-        let generation = generation.parse::<u64>().ok()?;
-        let owner = rest.strip_prefix(OWNER_LINE)?;
-        let (owner, _) = owner.split_once('\n')?;
-        (!owner.is_empty()).then(|| (generation, owner.to_string()))
+        let meow_common::SystemDnsGuardFrameClassification::Current(identity) =
+            meow_common::classify_system_dns_guard_frame(bytes)?
+        else {
+            return None;
+        };
+        String::from_utf8(identity.owner)
+            .ok()
+            .map(|owner| (identity.generation, owner))
     }
 
     /// Pathname of the kernel-held liveness lease for one guard frame. The
@@ -3784,7 +3784,7 @@ pub(crate) mod linux {
     fn read_archived_backup_journal_for_target(
         sidecar: &Path,
         target: &Path,
-        visible_install: Option<&BackupInstallIdentity>,
+        visible_frame: Option<&meow_common::SystemDnsGuardFrameClassification>,
         fixed_candidate: Option<BackupJournalCandidate>,
     ) -> io::Result<Option<BackupJournalCandidate>> {
         let target_bytes = target.as_os_str().as_bytes();
@@ -3808,6 +3808,12 @@ pub(crate) mod linux {
             }
         }
 
+        let visible_install = match visible_frame {
+            Some(meow_common::SystemDnsGuardFrameClassification::Current(identity)) => {
+                Some(identity)
+            }
+            _ => None,
+        };
         if let Some(visible_install) = visible_install {
             if let Some(fixed) = fixed_candidate.clone() {
                 // The fixed slot is evidence in the same trust domain as a
@@ -3872,27 +3878,36 @@ pub(crate) mod linux {
             return Ok(None);
         }
 
-        // Legacy frames carry no installation identity. In that upgrade shape
-        // the fixed slot retains its historical priority because there is no
-        // visible owner pair against which it could be validated.
+        // Legacy frames carry no installation identity, so they can validate
+        // only the target-bound journals their own writers actually produced.
+        // A v3 journal cemented to some install identity is evidence for that
+        // install, never for an identity-less legacy frame; keep it preserved
+        // rather than laundering it through the fixed slot's positional
+        // priority.
         if let Some(fixed) = fixed_candidate {
-            return Ok(Some(fixed));
+            if fixed.journal.install.is_none() {
+                return Ok(Some(fixed));
+            }
         }
 
-        // Without a complete owner-bearing guard frame there is no visible
-        // installation identity to match. Preserve the pre-v3 upgrade rule
-        // for that shape only: unanimous target-bound copies are decidable,
-        // while conflicting copies are manual evidence rather than a guess.
-        if let Some(first) = found.first() {
-            if found.iter().all(|candidate| {
+        // Apply the same compatibility boundary to cold copies before using
+        // the pre-v3 unanimity rule: only identity-less target-bound journals
+        // are legacy evidence. Install-bound copies remain manual evidence
+        // unless a current visible frame above can match their identity.
+        let compatible: Vec<&BackupJournalCandidate> = found
+            .iter()
+            .filter(|candidate| candidate.journal.install.is_none())
+            .collect();
+        if let Some(first) = compatible.first() {
+            if compatible.iter().all(|candidate| {
                 candidate.journal.payload == first.journal.payload
                     && candidate.journal.state == first.journal.state
             }) {
-                return Ok(Some(first.clone()));
+                return Ok(Some((*first).clone()));
             }
             super::warn!(
                 "tun dns-guard: {} conflicting backup archives bind {}; refusing to guess among them — restore manually, the copies are preserved",
-                found.len(),
+                compatible.len(),
                 target.display()
             );
             return Ok(None);
@@ -5444,6 +5459,20 @@ pub(crate) mod linux {
         // real list moments later, and still never scans those directories.
         reconcile_transfer_orphans_except_at(&canonical_target(&sidecar), None, Some(&sidecar))?;
         let current = fs::read(&target)?;
+        let visible_frame = meow_common::classify_system_dns_guard_frame(&current);
+        if matches!(
+            visible_frame,
+            Some(meow_common::SystemDnsGuardFrameClassification::CorruptedIdentity)
+        ) {
+            // Corrupted identity is an operator-visible crime scene, not an
+            // upgrade opportunity. Refuse before evidence sweeping or any
+            // fixed-slot/active-file mutation so both files remain exactly as
+            // they were found for diagnosis.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "guard frame install identity is present but not parseable",
+            ));
+        }
         let residue = active_is_guard_residue(&current);
         let complete_frame = has_complete_guard_frame(&current);
         // Historical directories named only by the archive index are cold
@@ -5470,11 +5499,6 @@ pub(crate) mod linux {
         // answer. Frame completeness and exact-byte equality keep their
         // separate roles in the write-ownership algebra below, where a torn
         // frame must never be rewritten as this install's own publication.
-        let visible_install =
-            guard_frame_identity(&current).map(|(generation, owner)| BackupInstallIdentity {
-                generation,
-                owner: owner.into_bytes(),
-            });
         let mut fixed_slot_blocked = false;
         let fixed_bytes = match read_regular_file_nonblocking(&sidecar, 0, "backup journal") {
             Ok(bytes) => Some(bytes),
@@ -5516,7 +5540,7 @@ pub(crate) mod linux {
             read_archived_backup_journal_for_target(
                 &sidecar,
                 &target,
-                visible_install.as_ref(),
+                visible_frame.as_ref(),
                 fixed_candidate,
             )?
         } else {
@@ -10136,6 +10160,49 @@ options edns0
                 "a torn frame tail must not demote the visible install to the fixed slot's older baseline"
             );
             drop(registration_c);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r31 P0-2 red: a frame whose owner identity is present but damaged
+        /// is corruption, never a legacy frame. Recovery must refuse this
+        /// takeover before touching either the active file or the fixed slot;
+        /// otherwise a valid journal left by another install becomes the
+        /// payload this install later writes back.
+        #[test]
+        fn corrupted_owner_identity_stops_takeover_and_preserves_scene() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("corrupted-owner-stops-takeover");
+            let target = super::canonical_target(&active);
+            let user_a = b"nameserver 192.0.2.1\n";
+            let corrupted = format!(
+                "{MARKER}\n# meow-rs-guard-generation: 7\n# meow-rs-guard-owner: \nnameserver 198.18.0.3\n# meow-rs-guard-end\n"
+            );
+            fs::write(&active, &corrupted).unwrap();
+            let fixed = install_bound_target_journal(&target, user_a, 3);
+            fs::write(&sidecar, &fixed).unwrap();
+
+            let outcome = backup_and_set_at(
+                "198.18.0.4".parse().unwrap(),
+                9,
+                active.clone(),
+                sidecar.clone(),
+            );
+            assert!(
+                outcome.is_err(),
+                "a corrupted install identity must stop the takeover"
+            );
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                corrupted.as_bytes(),
+                "the corrupted visible frame must remain byte-for-byte untouched"
+            );
+            assert_eq!(
+                fs::read(&sidecar).unwrap(),
+                fixed,
+                "the fixed journal must remain byte-for-byte untouched"
+            );
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
