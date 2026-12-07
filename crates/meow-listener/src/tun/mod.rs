@@ -355,33 +355,37 @@ impl Drop for ReadyNotifier {
     }
 }
 
-/// Wraps [`tun_rs::AsyncDevice`] together with its [`RouteGuard`] in a
-/// single `Arc` so they share one reference-counted lifetime. Field
-/// declaration order guarantees `route_guard` is dropped (routes deleted)
-/// **before** `device` (adapter destroyed) when the last `Arc` clone goes
-/// away — ensuring route deletion always succeeds because the adapter is
-/// still alive.
+/// The reference-counted device half shared by pumps and, transiently, by a
+/// blocking dns-guard install. Routes are intentionally not in this object;
+/// see [`TunRouteTeardown`].
 struct TunDevice {
-    /// Global scope's policy routing on Linux, removed first: while its
-    /// rules stand, the outbound binding (`iface_guard`) must hold.
-    #[cfg(target_os = "linux")]
-    #[allow(dead_code, reason = "held only for its Drop side effect")]
-    policy_routes: Option<policy_route::PolicyRoutes>,
-    /// Held only for its `Drop` side effect — routes are deleted when
-    /// this field is dropped, before `device` is destroyed.
-    #[allow(dead_code)]
-    route_guard: Option<RouteGuard>,
-    /// This listener's ownership of the process-global outbound-interface
-    /// binding for global route scope, committed once the listener is up.
-    /// Dropping it gives the ownership up (after `route_guard` has removed
-    /// the routes it protects). A successor that already installed its own
-    /// binding keeps it; otherwise the binding is cleared.
-    iface_guard: Option<OutboundBinding>,
     pub(super) device: tun_rs::AsyncDevice,
     /// Kept after the device so the exclusion outlives every pump-held route
     /// owner; dropping the parent task must not retire it first.
     #[allow(dead_code)]
     system_dns_registration: meow_common::SystemDnsRegistration,
+}
+
+/// Route ownership deliberately outside `Arc<TunDevice>`. A blocking
+/// dns-guard file transaction may need to retain the device after the
+/// listener task is aborted, but route lifetime must not be extended with
+/// it: once the pumps are cancelled, every imported packet is a black hole.
+/// Keeping these guards in the async listener frame makes abort drop them
+/// immediately, while the final `device` clone inside this frame keeps the
+/// adapter alive for the deletion itself even if pump tasks still hold
+/// other clones. Field order is load-bearing: policy rules and main-table
+/// routes go first, then the outbound binding they required, then the
+/// device reference.
+struct TunRouteTeardown {
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "held only for its Drop side effect")]
+    policy_routes: Option<policy_route::PolicyRoutes>,
+    #[allow(dead_code, reason = "held only for its Drop side effect")]
+    route_guard: Option<RouteGuard>,
+    #[allow(dead_code, reason = "held only for its Drop side effect")]
+    iface_guard: Option<OutboundBinding>,
+    #[allow(dead_code, reason = "keeps the adapter alive while routes are deleted")]
+    device: Arc<TunDevice>,
 }
 
 /// Linux promised an OS-resolver redirect whenever fake-ip `dns-hijack` is
@@ -928,19 +932,21 @@ impl TunListener {
             }
         };
 
-        // Wrap the device and its route guard in a single `Arc` so they share
-        // one reference-counted lifetime. Field order guarantees `route_guard`
-        // is dropped (routes deleted) **before** `device` (adapter destroyed)
-        // when the last `Arc` clone goes away — ensuring route deletion always
-        // succeeds because the adapter is still alive.
+        // Share only the device through the pump/closure `Arc`. The route
+        // guards stay in this async frame: aborting the frame therefore stops
+        // traffic import immediately even when the blocking dns-guard closure
+        // still needs a device clone for its file-transaction lifetime.
         let device = Arc::new(TunDevice {
+            device,
+            system_dns_registration: tun_system_dns_registration,
+        });
+        let route_teardown = TunRouteTeardown {
             #[cfg(target_os = "linux")]
             policy_routes,
             route_guard,
             iface_guard,
-            device,
-            system_dns_registration: tun_system_dns_registration,
-        });
+            device: Arc::clone(&device),
+        };
 
         // Windows: bind the loopback DNS sockets *before* DnsGuard repoints
         // the OS resolver at them. If port 53 is already taken (ICS, Docker,
@@ -1024,7 +1030,7 @@ impl TunListener {
 
         // Nothing past here fails: the listener is up, and its binding is
         // the running one.
-        if let Some(binding) = &device.iface_guard {
+        if let Some(binding) = &route_teardown.iface_guard {
             binding.commit();
         }
         // `tun.stack: system`: TCP to the kernel through the pump's NAT.
@@ -1151,10 +1157,12 @@ impl TunListener {
                     let cancel_control = install_control.cancel_on_drop();
                     // A startup timeout can abandon the outer JoinHandle, but
                     // not this already-running blocking closure. Keep the
-                    // device Arc inside that closure so adapter/route teardown
-                    // cannot commit while a late fill/rollback pair is still in
-                    // flight; cancellation then owns the unfilled path, or the
-                    // published frame is rolled back before this Arc retires.
+                    // device Arc inside that closure so adapter teardown cannot
+                    // commit while a late fill/rollback pair is still in flight;
+                    // cancellation then owns the unfilled path, or the published
+                    // frame is rolled back before this Arc retires. Routes are
+                    // deliberately not retained here — they belong to the
+                    // async frame and close the import path as soon as it dies.
                     #[cfg(target_os = "linux")]
                     let dns_install_device = Arc::clone(&device);
                     let joined = tokio::task::spawn_blocking(move || {
@@ -2204,8 +2212,39 @@ mod tests {
             std::io::Result::Ok(len)
         };
         let answered = tokio::time::timeout(Duration::from_secs(5), probe).await;
-        release_fill_stall_for_test(&gate);
+
+        // Abort while the filesystem fill is still parked. Cancelling the
+        // listener must stop importing traffic even though the blocking file
+        // transaction cannot be killed: pumps and UDP loops are cancelled,
+        // so leaving the routes up would import every new packet into a
+        // black hole for the rest of that transaction.
+        fn proc_net_route_has_fake_ip(iface: &str) -> bool {
+            std::fs::read_to_string("/proc/net/route")
+                .unwrap_or_default()
+                .lines()
+                .skip(1)
+                .any(|line| {
+                    let mut cols = line.split_whitespace();
+                    cols.next() == Some(iface) && cols.next() == Some("000012C6")
+                })
+        }
         run.abort();
+        let routes_removed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !proc_net_route_has_fake_ip("meowtest0") {
+                    break true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        release_fill_stall_for_test(&gate);
+        assert!(
+            routes_removed,
+            "aborting the listener while the blocking fill remains stalled must remove \
+             the routes instead of importing traffic into dead pumps"
+        );
         // The abort drops every guard handle the listener held, and each
         // drop runs the restore path — but the stalled install may still be
         // finishing inside its blocking closure, so the restoration lands
