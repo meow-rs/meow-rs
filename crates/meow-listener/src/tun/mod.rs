@@ -357,23 +357,27 @@ impl Drop for ReadyNotifier {
     }
 }
 
-/// The reference-counted device half shared by pumps and, transiently, by a
-/// blocking dns-guard install. Routes are intentionally not in this object;
-/// see [`TunRouteTeardown`].
+/// The reference-counted device half shared by the pumps and the route
+/// teardown frame — deliberately nothing else, so the transient Linux
+/// device is destroyed at teardown's last close. Routes are intentionally
+/// not in this object; see [`TunRouteTeardown`].
 struct TunDevice {
     pub(super) device: tun_rs::AsyncDevice,
     /// Kept after the device so the exclusion outlives every pump-held route
-    /// owner; dropping the parent task must not retire it first.
+    /// owner; dropping the parent task must not retire it first. Shared
+    /// behind an `Arc` because the blocking dns-guard install retains the
+    /// exclusion — not the device — until its file transaction has either
+    /// been cancelled unfilled or rolled back: a resolv.conf still pointing
+    /// at these addresses must never become discoverable as a System
+    /// upstream, while the transient device itself may already be gone.
     #[allow(dead_code)]
-    system_dns_registration: meow_common::SystemDnsRegistration,
+    system_dns_registration: Arc<meow_common::SystemDnsRegistration>,
 }
 
 /// Output of the blocking device builder.
 struct OpenedTunDevice {
     device: tun_rs::AsyncDevice,
     if_index: u32,
-    #[cfg(target_os = "linux")]
-    provenance: LinuxTunProvenance,
 }
 
 #[cfg(target_os = "linux")]
@@ -437,100 +441,23 @@ fn clear_before_confirm_action_for_test() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
-/// Test-only operator interposition at the retirement edge. A lifecycle
-/// probe uses it to rename a device and enable a replacement after teardown
-/// has begun, modelling the operator race without depending on scheduling.
-#[cfg(all(test, target_os = "linux"))]
-type BeforeCreatedRetirementAction = fn();
-
-#[cfg(all(test, target_os = "linux"))]
-static BEFORE_CREATED_RETIREMENT_ACTION_FOR_TEST: std::sync::Mutex<
-    Option<BeforeCreatedRetirementAction>,
-> = std::sync::Mutex::new(None);
-
-#[cfg(all(test, target_os = "linux"))]
-fn set_before_created_retirement_action_for_test(action: BeforeCreatedRetirementAction) {
-    *BEFORE_CREATED_RETIREMENT_ACTION_FOR_TEST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(action);
-}
-
-#[cfg(all(test, target_os = "linux"))]
-fn clear_before_created_retirement_action_for_test() {
-    *BEFORE_CREATED_RETIREMENT_ACTION_FOR_TEST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-}
-
-#[cfg(all(test, target_os = "linux"))]
-fn run_before_created_retirement_action_for_test() {
-    let action = *BEFORE_CREATED_RETIREMENT_ACTION_FOR_TEST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(action) = action {
-        action();
-    }
-}
-
-/// Device owner for route teardown. The connected `/30` (or IPv6 prefix) is
-/// an independent route import path: merely keeping the adapter alive for the
-/// blocking resolver-file transaction would otherwise leave that route aimed
-/// at dead pumps.
-struct TunDeviceAddressRetirement {
-    /// Retains the owned fd until this retirement has run; teardown ordering
-    /// is the field's purpose even though rtnetlink rather than the device
-    /// object performs the Linux link-down.
-    #[allow(dead_code)]
-    device: Arc<TunDevice>,
-    #[cfg(target_os = "linux")]
-    if_index: u32,
-    #[cfg(target_os = "linux")]
-    provenance: LinuxTunProvenance,
-}
-
-impl Drop for TunDeviceAddressRetirement {
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        if self.provenance == LinuxTunProvenance::Created {
-            // A transient device meow created is an owned kernel object even
-            // while a stalled blocking DNS transaction keeps its fd alive.
-            // Bringing only that object down withdraws its kernel-connected
-            // subnet without deleting any address object whose continuity
-            // rtnetlink cannot authenticate. Operator-preexisting devices are
-            // deliberately outside this branch.
-            //
-            // The target is the ifindex captured when that object was opened,
-            // never its current or original name. tun-rs' name-based flag
-            // ioctl has a TUNGETIFF→SIOCSIFFLAGS window in which an operator
-            // rename plus replacement enable would make teardown down the
-            // replacement. If the netlink socket cannot even be opened, fail
-            // safe by leaving the owned fd's eventual close to retire the
-            // transient device rather than falling back to a mutable name.
-            #[cfg(test)]
-            run_before_created_retirement_action_for_test();
-            if let Ok(mut socket) = linux_address::AddressSocket::new() {
-                let _ = socket.set_link_down(self.if_index);
-            } else {
-                warn!(
-                    "could not open rtnetlink to retire created TUN ifindex {}; \
-                     leaving teardown to transient-device close",
-                    self.if_index
-                );
-            }
-        }
-    }
-}
-
-/// Route ownership deliberately outside `Arc<TunDevice>`. A blocking
-/// dns-guard file transaction may need to retain the device after the
-/// listener task is aborted, but route lifetime must not be extended with
-/// it: once the pumps are cancelled, every imported packet is a black hole.
-/// Keeping these guards in the async listener frame makes abort drop them
-/// immediately, while the final `device` clone inside this frame keeps the
-/// adapter alive for the deletion itself even if pump tasks still hold
-/// other clones. Field order is load-bearing: policy rules and main-table
-/// routes go first, then the outbound binding they required, then the
-/// device reference.
+/// Route ownership deliberately outside `Arc<TunDevice>`. An aborted
+/// listener task must stop traffic import immediately even if a blocking
+/// dns-guard file transaction is still in flight: once the pumps are
+/// cancelled, every imported packet is a black hole. Keeping these guards
+/// in the async listener frame makes abort drop them immediately, while
+/// the final `device` clone inside this frame keeps the adapter alive for
+/// the deletion itself even if pump tasks still hold other clones. Field
+/// order is load-bearing: policy rules and main-table routes go first,
+/// then the outbound binding they required, then the device reference.
+///
+/// Linux retirement of a created device is the transient fd's last close,
+/// never a link write: an ifindex is recycled as soon as the kernel
+/// unregisters its device, so no netlink message addressed by index or
+/// name can provably hit the object meow created rather than a later
+/// occupant of either identifier. Because nothing outside the pumps and
+/// this frame holds the device, that close is exactly what withdraws the
+/// kernel-connected subnet once the pumps stop.
 struct TunRouteTeardown {
     #[cfg(target_os = "linux")]
     #[allow(dead_code, reason = "held only for its Drop side effect")]
@@ -540,7 +467,7 @@ struct TunRouteTeardown {
     #[allow(dead_code, reason = "held only for its Drop side effect")]
     iface_guard: Option<OutboundBinding>,
     #[allow(dead_code, reason = "keeps the adapter alive while routes are deleted")]
-    device: TunDeviceAddressRetirement,
+    device: Arc<TunDevice>,
 }
 
 /// Linux promised an OS-resolver redirect whenever fake-ip `dns-hijack` is
@@ -750,8 +677,6 @@ impl TunListener {
             _ => None,
         };
         let mut device: Option<tun_rs::AsyncDevice> = None;
-        #[cfg(target_os = "linux")]
-        let mut device_provenance: Option<LinuxTunProvenance> = None;
         let mut dev_name = String::new();
         let mut used_addr = base_addr;
         // The IPv6 address the device actually carries: attempt >= 2
@@ -1053,12 +978,7 @@ impl TunListener {
                     // operator's IPv6 configuration.
                     configure?;
                 }
-                Ok(OpenedTunDevice {
-                    device,
-                    if_index,
-                    #[cfg(target_os = "linux")]
-                    provenance,
-                })
+                Ok(OpenedTunDevice { device, if_index })
                 })();
                 (outcome, attempt_registration)
             })
@@ -1069,8 +989,6 @@ impl TunListener {
                     let OpenedTunDevice {
                         device: d,
                         if_index: idx,
-                        #[cfg(target_os = "linux")]
-                        provenance,
                     } = opened;
                     dev_name = d
                         .name()
@@ -1078,10 +996,6 @@ impl TunListener {
                     used_addr = addr;
                     used_addr6 = inet6.map(|net| net.addr());
                     device = Some(d);
-                    #[cfg(target_os = "linux")]
-                    {
-                        device_provenance = Some(provenance);
-                    }
                     if_index = Some(idx);
                     break;
                 }
@@ -1116,8 +1030,6 @@ impl TunListener {
         // SAFETY: the loop either breaks with `device = Some(...)` and
         // `dev_name` set, or returns `Err` above.
         let device = device.unwrap();
-        #[cfg(target_os = "linux")]
-        let device_provenance = device_provenance.unwrap();
         // SAFETY: set on the same break that sets `device`.
         let if_index = if_index.unwrap();
 
@@ -1257,26 +1169,21 @@ impl TunListener {
             }
         };
 
-        // Share only the device through the pump/closure `Arc`. The route
-        // guards stay in this async frame: aborting the frame therefore stops
-        // traffic import immediately even when the blocking dns-guard closure
-        // still needs a device clone for its file-transaction lifetime.
+        // Share only the device through the pump `Arc`. The route guards
+        // stay in this async frame: aborting the frame therefore stops
+        // traffic import immediately, and nothing else retaining the device
+        // means the transient Linux device is destroyed with its last close
+        // even while a blocking dns-guard closure is still in flight.
         let device = Arc::new(TunDevice {
             device,
-            system_dns_registration: tun_system_dns_registration,
+            system_dns_registration: Arc::new(tun_system_dns_registration),
         });
         let route_teardown = TunRouteTeardown {
             #[cfg(target_os = "linux")]
             policy_routes,
             route_guard,
             iface_guard,
-            device: TunDeviceAddressRetirement {
-                device: Arc::clone(&device),
-                #[cfg(target_os = "linux")]
-                if_index,
-                #[cfg(target_os = "linux")]
-                provenance: device_provenance,
-            },
+            device: Arc::clone(&device),
         };
 
         // Windows: bind the loopback DNS sockets *before* DnsGuard repoints
@@ -1487,18 +1394,22 @@ impl TunListener {
                     #[cfg(target_os = "linux")]
                     let cancel_control = install_control.cancel_on_drop();
                     // A startup timeout can abandon the outer JoinHandle, but
-                    // not this already-running blocking closure. Keep the
-                    // device Arc inside that closure so adapter teardown cannot
-                    // commit while a late fill/rollback pair is still in flight;
-                    // cancellation then owns the unfilled path, or the published
-                    // frame is rolled back before this Arc retires. Routes are
-                    // deliberately not retained here — they belong to the
-                    // async frame and close the import path as soon as it dies.
+                    // not this already-running blocking closure. The closure
+                    // retains only the DNS exclusion registration — never the
+                    // device fd: a resolv.conf the late fill/rollback pair can
+                    // still publish or restore must keep these addresses
+                    // undiscoverable as System upstreams, while the transient
+                    // device itself is owned by the async frame and the pumps
+                    // alone, so its kernel object — and with it the connected
+                    // subnet route — is destroyed at their last close instead
+                    // of waiting on uncancellable filesystem I/O.
                     #[cfg(target_os = "linux")]
-                    let dns_install_device = Arc::clone(&device);
+                    let dns_install_registration =
+                        Arc::clone(&device.system_dns_registration);
                     let install_join = tokio::task::spawn_blocking(move || {
                         #[cfg(target_os = "linux")]
-                        let _device_retained_until_install_returns = dns_install_device;
+                        let _registration_retained_until_install_returns =
+                            dns_install_registration;
                         #[cfg(target_os = "linux")]
                         {
                             dns::DnsGuard::setup_with_control(addrs, &install_control)
@@ -2486,7 +2397,6 @@ mod tests {
         fn drop(&mut self) {
             super::clear_hidden_confirmed_networks_for_test();
             super::clear_before_confirm_action_for_test();
-            super::clear_before_created_retirement_action_for_test();
             restore_persistent_probe_device_for_test();
         }
     }
@@ -2524,7 +2434,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn operator_renames_created_device_and_enables_replacement_for_test() {
         run_ip_for_test(&["link", "set", "dev", "meowtest0", "name", "meowold0"])
-            .expect("probe must rename the created device at the retirement edge");
+            .expect("probe must rename the created device before retirement");
         run_ip_for_test(&["tuntap", "add", "dev", "meowtest0", "mode", "tun"])
             .expect("probe must create the replacement under the original name");
         run_ip_for_test(&["link", "set", "dev", "meowtest0", "up"])
@@ -3184,8 +3094,8 @@ mod tests {
     /// Created-device teardown is ownership of a kernel object, not of a
     /// string. Rename the object while the listener is live, enable a fresh
     /// replacement under the original name, then retire the listener: the
-    /// renamed object meow created must go down (or disappear with its fd),
-    /// while the operator-visible replacement must remain up. Requires the
+    /// renamed object meow created must disappear with its fd close, while
+    /// the operator-visible replacement must remain up. Requires the
     /// privileged real-TUN probe environment.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3232,9 +3142,14 @@ mod tests {
             }
         }
 
-        super::set_before_created_retirement_action_for_test(
-            operator_renames_created_device_and_enables_replacement_for_test,
-        );
+        // The operator race no longer needs a retirement-edge interposition:
+        // teardown performs no link write at all, so every interleaving of
+        // the rename and the replacement's enable is equally safe. Renaming
+        // before the abort still proves the positive half — retirement is
+        // the created object's own fd close, which cannot be steered onto
+        // the wrong kernel object by either a stale name or a recycled
+        // ifindex.
+        operator_renames_created_device_and_enables_replacement_for_test();
         run.abort();
         let _ = tokio::time::timeout(Duration::from_secs(5), &mut run).await;
         let original_retired = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3250,7 +3165,7 @@ mod tests {
         let replacement_up = interface_is_up_for_test("meowtest0");
         assert!(
             original_retired,
-            "retirement must down the exact renamed object meow created"
+            "retirement must retire the exact renamed object meow created"
         );
         assert!(
             replacement_up,
