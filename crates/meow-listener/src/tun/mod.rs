@@ -2224,21 +2224,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn run_ip_for_test(args: &[&str]) -> io::Result<()> {
-        let status = std::process::Command::new("ip")
+        let output = std::process::Command::new("ip")
             .args(args)
-            .status()
+            .output()
             .map_err(|error| io::Error::other(format!("failed to execute ip {args:?}: {error}")))?;
-        if status.success() {
+        if output.status.success() {
             Ok(())
         } else {
             Err(io::Error::other(format!(
-                "ip {args:?} exited with {status}"
+                "ip {args:?} exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
             )))
         }
     }
 
     #[cfg(target_os = "linux")]
     fn restore_persistent_probe_device_for_test() {
+        // fd00:250::1 is the address under meow's ownership in this probe
+        // namespace. Delete it explicitly so a mutation/probe ordering artifact
+        // cannot be mistaken for operator state by the next reuse.
+        let _ = run_ip_for_test(&["-6", "addr", "del", "fd00:250::1/64", "dev", "meowpersist0"]);
         let _ = run_ip_for_test(&["link", "set", "dev", "meowpersist0", "mtu", "1500"]);
         let _ = run_ip_for_test(&["link", "set", "dev", "meowpersist0", "up"]);
         let _ = run_ip_for_test(&["addr", "replace", "172.31.250.1/30", "dev", "meowpersist0"]);
@@ -2475,6 +2481,11 @@ mod tests {
             return;
         }
         let name = "meowpersist0";
+        // This probe designates fd00:250::1 as meow-owned. Clear residue from
+        // an earlier fault-injection run before deciding what the initial
+        // operator-owned state is; otherwise a correct teardown would be
+        // judged against an address meow never owned in this generation.
+        let _ = run_ip_for_test(&["-6", "addr", "del", "fd00:250::1/64", "dev", name]);
         let expected_v4: netconfig_rs::ipnet::IpNet = "172.31.250.1/30".parse().unwrap();
         let expected_v6: netconfig_rs::ipnet::IpNet = "fd00:250::2/64".parse().unwrap();
         let meow_v6: netconfig_rs::ipnet::IpNet = "fd00:250::1/64".parse().unwrap();
@@ -2680,6 +2691,14 @@ mod tests {
         ])
         .unwrap();
         let operator_v4: netconfig_rs::ipnet::IpNet = "172.31.250.1/30".parse().unwrap();
+        assert!(
+            !interface_has_network_for_test("meowpersist0", operator_v4),
+            "probe precondition failed: getifaddrs must hide the labeled IPv4 object behind its alias name"
+        );
+        assert!(
+            interface_has_network_netlink_for_test("meowpersist0", operator_v4),
+            "probe precondition failed: rtnetlink ifindex evidence must see the labeled IPv4 object"
+        );
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let listener = persistent_probe_listener_for_test(1500, "ifa-label-probe")
             .with_readiness_signal(ready_tx);
