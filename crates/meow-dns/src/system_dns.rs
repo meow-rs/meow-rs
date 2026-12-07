@@ -1271,7 +1271,10 @@ fn zone_index(zone: &str) -> Option<u32> {
     zone.parse::<u32>().ok().filter(|index| *index != 0)
 }
 
-#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    all(test, unix)
+))]
 pub(crate) fn parse_resolv_conf(content: &str) -> Vec<SystemDnsServer> {
     content
         .lines()
@@ -1321,7 +1324,10 @@ impl SystemDnsBackend for UnsupportedBackend {
     }
 }
 
-#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), test))]
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    all(test, unix)
+))]
 pub(crate) mod linux {
     use super::*;
     use std::fs;
@@ -3151,6 +3157,7 @@ stderr:
     /// unmanaged loopback stub as recursive. Once the rewrite window is over
     /// and the active file carries no meow marker, an independent stub owned
     /// by the network manager is a legal upstream again.
+    #[cfg(all(test, unix))]
     #[tokio::test]
     async fn linux_residual_guard_does_not_filter_independent_unmarked_stub() {
         let _serial = SERIAL.lock().await;
@@ -3179,6 +3186,7 @@ stderr:
         drop(guard);
     }
 
+    #[cfg(all(test, unix))]
     #[tokio::test]
     async fn linux_install_window_snapshots_carry_no_stub() {
         let _serial = SERIAL.lock().await;

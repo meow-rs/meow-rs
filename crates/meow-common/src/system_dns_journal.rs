@@ -389,6 +389,7 @@ pub fn system_dns_archive_dir_index_path(sidecar: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(path)
 }
 
+#[cfg(unix)]
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
     if text.is_empty() || !text.len().is_multiple_of(2) {
         return None;
