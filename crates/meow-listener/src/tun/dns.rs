@@ -498,16 +498,12 @@ mod guard_identity_tests {
         );
         assert_eq!(persisted, vec!["AFTER-COMMIT-UUID".to_string()]);
         let snapshot = meow_common::system_dns_state_snapshot();
-        assert!(
-            !snapshot
-                .guard_covered_services
-                .contains("BEFORE-COMMIT-UUID")
-        );
-        assert!(
-            snapshot
-                .guard_covered_services
-                .contains("AFTER-COMMIT-UUID")
-        );
+        assert!(!snapshot
+            .guard_covered_services
+            .contains("BEFORE-COMMIT-UUID"));
+        assert!(snapshot
+            .guard_covered_services
+            .contains("AFTER-COMMIT-UUID"));
     }
 
     /// Pin the exact P0 interleaving without changing the host's real DNS:
@@ -887,9 +883,9 @@ mod macos {
     use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
     use core_foundation_sys::base::{Boolean, CFGetTypeID, CFRelease, CFTypeRef};
     use core_foundation_sys::dictionary::{
-        CFDictionaryCreateMutable, CFDictionaryCreateMutableCopy, CFDictionaryGetValue,
-        CFDictionaryRemoveValue, CFDictionarySetValue, kCFTypeDictionaryKeyCallBacks,
-        kCFTypeDictionaryValueCallBacks,
+        kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreateMutable,
+        CFDictionaryCreateMutableCopy, CFDictionaryGetValue, CFDictionaryRemoveValue,
+        CFDictionarySetValue,
     };
     use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
     use system_configuration_sys::network_configuration::{
@@ -1376,8 +1372,8 @@ mod macos {
     mod write_api_tests {
         use super::*;
         use std::collections::{HashMap, HashSet};
-        use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
 
         struct FakeService {
             has_protocol: bool,
@@ -1927,15 +1923,13 @@ mod networksetup {
         fn check_exit_accepts_only_exit_zero() {
             assert!(check_exit("-setdnsservers", Some(0), "", "").is_ok());
             assert!(check_exit("-getdnsservers", Some(0), "9.9.9.9\n", "").is_ok());
-            assert!(
-                check_exit(
-                    "-getdnsservers",
-                    Some(0),
-                    "There aren't any DNS Servers set on Ethernet.\n",
-                    ""
-                )
-                .is_ok()
-            );
+            assert!(check_exit(
+                "-getdnsservers",
+                Some(0),
+                "There aren't any DNS Servers set on Ethernet.\n",
+                ""
+            )
+            .is_ok());
         }
 
         #[test]
@@ -3013,6 +3007,14 @@ pub(crate) mod linux {
         let needs_binding =
             candidate.journal.target.as_deref() != Some(target.as_os_str().as_bytes());
         if candidate.fixed && !needs_binding {
+            // A previous attempt can have completed this rename and then
+            // failed the parent-directory sync. The bytes are visible, but
+            // visibility is not durability: before a new guard fill relies on
+            // this journal, cement the existing directory entry again.
+            let canonical = canonical_target(sidecar);
+            if let Some(parent) = canonical.parent() {
+                sync_parent_dir(parent, sidecar)?;
+            }
             return Ok(false);
         }
         // When the fixed slot already holds the very frame being consumed,
@@ -3894,9 +3896,7 @@ pub(crate) mod linux {
                 // instant before a rename it would have lost to anyway.
                 let _ = fs::remove_file(witness);
                 if let Some(parent) = target.parent() {
-                    if let Ok(directory) = fs::File::open(parent) {
-                        let _ = directory.sync_all();
-                    }
+                    sync_parent_dir(parent, logical_path)?;
                 }
                 Ok(true)
             }
@@ -4720,13 +4720,12 @@ pub(crate) mod linux {
     #[cfg(test)]
     mod tests {
         use super::{
-            LinuxGuardInstallControl, MARKER, backup_and_set_at,
-            cancel_after_fill_and_fail_rollback_for_test, cancel_after_fill_for_test,
-            cancel_after_write_begins_for_test, cancel_before_fill_for_test,
-            cancel_next_write_to_for_test, fail_next_dirsync_for_test,
+            backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
+            cancel_after_fill_for_test, cancel_after_write_begins_for_test,
+            cancel_before_fill_for_test, cancel_next_write_to_for_test, fail_next_dirsync_for_test,
             fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
             new_fill_stall_gate, replace_file_if_current_at, restore_owned,
-            stall_next_fill_for_test, write_backup_journal,
+            stall_next_fill_for_test, write_backup_journal, LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -4834,12 +4833,10 @@ pub(crate) mod linux {
             let _backup =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
                     .unwrap();
-            assert!(
-                fs::symlink_metadata(&active)
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
+            assert!(fs::symlink_metadata(&active)
+                .unwrap()
+                .file_type()
+                .is_symlink());
             assert!(fs::read(&target).unwrap().starts_with(MARKER.as_bytes()));
             let _ = fs::remove_dir_all(root);
         }
@@ -4869,11 +4866,9 @@ pub(crate) mod linux {
 
             let _backup =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar).unwrap();
-            assert!(
-                fs::read(&real_target)
-                    .unwrap()
-                    .starts_with(MARKER.as_bytes())
-            );
+            assert!(fs::read(&real_target)
+                .unwrap()
+                .starts_with(MARKER.as_bytes()));
             assert!(
                 !super::witness_path_for(&real_target).exists(),
                 "recovery must consume the witness beside the kernel-resolved target"
@@ -7829,6 +7824,63 @@ options edns0
                 fs::read(&active).unwrap(),
                 user,
                 "a failed binding write must abort before the guard fill touches the target"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r22 P0-4 red: a fixed journal left behind by an earlier rename
+        /// whose directory sync failed is not yet crash-durable evidence.
+        /// Before the next fill may rely on it, its directory entry must be
+        /// synced again even though the bytes already match this target.
+        #[test]
+        fn an_already_bound_fixed_journal_is_re_durable_before_the_fill() {
+            let (root, active, sidecar) = fixture("fixed-journal-redurable");
+            let target = super::canonical_target(&active);
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(
+                &active,
+                super::guard_content("198.18.0.2".parse().unwrap(), 1),
+            )
+            .unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    target.as_os_str().as_encoded_bytes(),
+                    user,
+                ),
+            )
+            .unwrap();
+            fail_next_dirsync_for_test(&sidecar);
+
+            assert!(
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).is_err(),
+                "a pre-existing fixed journal must not skip the durability sync it missed"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r22 P0-4 red: once restore rename has landed but the target
+        /// directory cannot be synced, the backup evidence is the only proof
+        /// that survives a power loss. It must not be deleted as though the
+        /// restore were durable.
+        #[test]
+        fn a_restore_whose_directory_sync_fails_keeps_recovery_evidence() {
+            let (root, active, sidecar) = fixture("restore-dirsync-evidence");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar.clone())
+                    .unwrap();
+            fail_next_dirsync_for_test(&backup.target);
+
+            assert!(
+                super::restore_unlocked(&backup).is_err(),
+                "restore durability failure must be loud"
+            );
+            assert!(
+                sidecar.exists(),
+                "recovery evidence must survive until the restored directory entry is durable"
             );
             let _ = fs::remove_dir_all(root);
         }
