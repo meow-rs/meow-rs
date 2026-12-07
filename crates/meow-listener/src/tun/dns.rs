@@ -2944,6 +2944,26 @@ pub(crate) mod linux {
 
     use meow_common::SystemDnsJournalState as JournalState;
     type BackupJournal = meow_common::SystemDnsBackupJournal;
+    type BackupInstallIdentity = meow_common::SystemDnsBackupInstallIdentity;
+
+    fn encode_targeted_backup_journal(
+        state: JournalState,
+        target: &[u8],
+        payload: &[u8],
+        install: Option<&BackupInstallIdentity>,
+    ) -> Vec<u8> {
+        if let Some(install) = install {
+            meow_common::encode_system_dns_backup_journal_for_install(
+                state,
+                target,
+                install.generation,
+                &install.owner,
+                payload,
+            )
+        } else {
+            meow_common::encode_system_dns_backup_journal_for_target(state, target, payload)
+        }
+    }
 
     fn read_backup_journal(path: &Path) -> io::Result<Option<BackupJournal>> {
         match read_regular_file_no_follow(path) {
@@ -3180,20 +3200,18 @@ pub(crate) mod linux {
     /// transaction must carry forward: `system` reads the journal through
     /// the logical fixed sidecar, so a publication is only meaningful while
     /// the logical slot still resolves to this same object.
-    fn write_backup_journal_state(
+    fn write_backup_journal_state_impl(
         path: &Path,
         state: JournalState,
         payload: &[u8],
         target: &Path,
         expected_occupant: Option<&[u8]>,
+        install: Option<&BackupInstallIdentity>,
     ) -> io::Result<PathBuf> {
         #[cfg(test)]
         maybe_retarget_write_link_for_test(path);
-        let bytes = meow_common::encode_system_dns_backup_journal_for_target(
-            state,
-            target.as_os_str().as_bytes(),
-            payload,
-        );
+        let bytes =
+            encode_targeted_backup_journal(state, target.as_os_str().as_bytes(), payload, install);
         let resolved = canonical_target(path);
         let exists = match fs::symlink_metadata(&resolved) {
             Ok(_) => true,
@@ -3225,6 +3243,34 @@ pub(crate) mod linux {
         }
     }
 
+    fn write_backup_journal_state(
+        path: &Path,
+        state: JournalState,
+        payload: &[u8],
+        target: &Path,
+        expected_occupant: Option<&[u8]>,
+    ) -> io::Result<PathBuf> {
+        write_backup_journal_state_impl(path, state, payload, target, expected_occupant, None)
+    }
+
+    fn write_backup_journal_state_for_install(
+        path: &Path,
+        state: JournalState,
+        payload: &[u8],
+        target: &Path,
+        expected_occupant: Option<&[u8]>,
+        install: &BackupInstallIdentity,
+    ) -> io::Result<PathBuf> {
+        write_backup_journal_state_impl(
+            path,
+            state,
+            payload,
+            target,
+            expected_occupant,
+            Some(install),
+        )
+    }
+
     fn write_backup_journal(
         path: &Path,
         payload: &[u8],
@@ -3237,6 +3283,23 @@ pub(crate) mod linux {
             payload,
             target,
             expected_occupant,
+        )
+    }
+
+    fn write_backup_journal_for_install(
+        path: &Path,
+        payload: &[u8],
+        target: &Path,
+        expected_occupant: Option<&[u8]>,
+        install: &BackupInstallIdentity,
+    ) -> io::Result<PathBuf> {
+        write_backup_journal_state_for_install(
+            path,
+            JournalState::Guarded,
+            payload,
+            target,
+            expected_occupant,
+            install,
         )
     }
 
@@ -3317,9 +3380,9 @@ pub(crate) mod linux {
         target: &[u8],
         state: JournalState,
         payload: &[u8],
+        install: Option<&BackupInstallIdentity>,
     ) -> io::Result<()> {
-        let bytes =
-            meow_common::encode_system_dns_backup_journal_for_target(state, target, payload);
+        let bytes = encode_targeted_backup_journal(state, target, payload, install);
         let primary = target_archive_path(sidecar, target);
         remember_archive_dir(sidecar, &primary, target)?;
         match write_content_addressed_copy(&primary, &bytes) {
@@ -3338,7 +3401,13 @@ pub(crate) mod linux {
     /// content-addressed operator evidence.
     fn archive_backup_journal_evidence(sidecar: &Path, journal: &BackupJournal) -> io::Result<()> {
         if let Some(target) = journal.target.as_deref() {
-            write_target_archive_copy(sidecar, target, journal.state, &journal.payload)
+            write_target_archive_copy(
+                sidecar,
+                target,
+                journal.state,
+                &journal.payload,
+                journal.install.as_ref(),
+            )
         } else {
             write_targetless_archive_copy(sidecar, &targetless_archive_bytes(journal))
         }
@@ -3705,6 +3774,7 @@ pub(crate) mod linux {
     fn read_archived_backup_journal_for_target(
         sidecar: &Path,
         target: &Path,
+        visible_install: Option<&BackupInstallIdentity>,
     ) -> io::Result<Option<BackupJournalCandidate>> {
         let target_bytes = target.as_os_str().as_bytes();
         let mut candidates = target_archive_lookup_paths(sidecar, target_bytes);
@@ -3713,13 +3783,6 @@ pub(crate) mod linux {
                 candidates.push(scanned);
             }
         }
-        // Every valid copy is evidence, but only unanimous evidence is
-        // decidable. Distinct payloads binding the same target arise when
-        // the sidecar link target changed across pre-upgrade guard episodes;
-        // directory order is not recency, and picking either copy can
-        // restore a stale baseline whose cleanup then deletes the correct
-        // one. Ambiguity fails closed: every copy survives on disk as
-        // manual-recovery evidence.
         let mut found: Vec<BackupJournalCandidate> = Vec::new();
         for archive in candidates {
             if let Some(journal) = read_backup_journal(&archive)? {
@@ -3732,6 +3795,45 @@ pub(crate) mod linux {
                 }
             }
         }
+
+        if let Some(visible_install) = visible_install {
+            // A complete guard frame carries the only decidable ownership
+            // identity in this shape. Once conflicting cold copies exist,
+            // payload equality and directory order are evidence of nothing:
+            // the copy written for the visible install may be adopted, while
+            // every older, newer, legacy, or identity-less copy remains
+            // manual-recovery evidence.
+            let matching: Vec<&BackupJournalCandidate> = found
+                .iter()
+                .filter(|candidate| candidate.journal.install.as_ref() == Some(visible_install))
+                .collect();
+            if let Some(first) = matching.first() {
+                if matching.iter().all(|candidate| {
+                    candidate.journal.payload == first.journal.payload
+                        && candidate.journal.state == first.journal.state
+                }) {
+                    return Ok(Some((*first).clone()));
+                }
+                super::warn!(
+                    "tun dns-guard: conflicting backup archives claim the visible guard install for {}; refusing to guess — restore manually, the copies are preserved",
+                    target.display()
+                );
+                return Ok(None);
+            }
+            if !found.is_empty() {
+                super::warn!(
+                    "tun dns-guard: {} backup archives bind {} but none carries the visible guard install identity; preserving them for manual recovery",
+                    found.len(),
+                    target.display()
+                );
+            }
+            return Ok(None);
+        }
+
+        // Without a complete owner-bearing guard frame there is no visible
+        // installation identity to match. Preserve the pre-v3 upgrade rule
+        // for that shape only: unanimous target-bound copies are decidable,
+        // while conflicting copies are manual evidence rather than a guess.
         if let Some(first) = found.first() {
             if found.iter().all(|candidate| {
                 candidate.journal.payload == first.journal.payload
@@ -3740,7 +3842,7 @@ pub(crate) mod linux {
                 return Ok(Some(first.clone()));
             }
             super::warn!(
-                "tun dns-guard: {} conflicting backup archives bind {};                  refusing to guess among them — restore manually, the copies are preserved",
+                "tun dns-guard: {} conflicting backup archives bind {}; refusing to guess among them — restore manually, the copies are preserved",
                 found.len(),
                 target.display()
             );
@@ -3789,8 +3891,21 @@ pub(crate) mod linux {
         fixed: Option<&BackupJournal>,
         fixed_bytes: Option<&[u8]>,
         fixed_slot_blocked: bool,
+        install_identity: &BackupInstallIdentity,
         candidate: &BackupJournalCandidate,
     ) -> io::Result<BackupJournalPublication> {
+        // Rebind the adopted payload to this install before the visible
+        // frame can change. A recovery install C consuming dead install B's
+        // baseline must not rely on B's identity after C's frame becomes
+        // visible; this no-overwrite archive is the evidence a later C crash
+        // can attribute back to C.
+        write_target_archive_copy(
+            sidecar,
+            target.as_os_str().as_bytes(),
+            candidate.journal.state,
+            &candidate.journal.payload,
+            Some(install_identity),
+        )?;
         if fixed_slot_blocked {
             if candidate.fixed || candidate.archive_path.is_none() {
                 return Err(io::Error::new(
@@ -3822,17 +3937,27 @@ pub(crate) mod linux {
             // journal this install sampled, and the directory sync is part of
             // that committed publication. Any observed change aborts before
             // the resolver-file fill.
-            let resolved = write_backup_journal_state(
+            // A journal that already occupied the fixed slot is pre-existing
+            // recovery evidence. Re-cement exactly its own identity/frame
+            // (v2 legacy or v3 owner identity), not the recovering install's
+            // identity: if this install is cancelled and the predecessor
+            // residue remains visible, that evidence must still describe the
+            // visible episode. The current install's identity-bound cold
+            // archive was already published above for its own crash window.
+            let fixed_identity = candidate.journal.install.as_ref();
+            let resolved = write_backup_journal_state_impl(
                 sidecar,
                 candidate.journal.state,
                 &candidate.journal.payload,
                 target,
                 fixed_bytes,
+                fixed_identity,
             )?;
-            let journal_bytes = meow_common::encode_system_dns_backup_journal_for_target(
+            let journal_bytes = encode_targeted_backup_journal(
                 candidate.journal.state,
                 target.as_os_str().as_bytes(),
                 &candidate.journal.payload,
+                fixed_identity,
             );
             return Ok(BackupJournalPublication {
                 written: false,
@@ -3845,17 +3970,19 @@ pub(crate) mod linux {
         if fixed != Some(&candidate.journal) {
             archive_fixed_sidecar_evidence(sidecar, target, fixed, fixed_bytes)?;
         }
-        let resolved = write_backup_journal_state(
+        let resolved = write_backup_journal_state_for_install(
             sidecar,
             candidate.journal.state,
             &candidate.journal.payload,
             target,
             fixed_bytes,
+            install_identity,
         )?;
-        let journal_bytes = meow_common::encode_system_dns_backup_journal_for_target(
+        let journal_bytes = encode_targeted_backup_journal(
             candidate.journal.state,
             target.as_os_str().as_bytes(),
             &candidate.journal.payload,
+            Some(install_identity),
         );
         Ok(BackupJournalPublication {
             written: true,
@@ -3882,6 +4009,7 @@ pub(crate) mod linux {
                 foreign_target,
                 journal.state,
                 &journal.payload,
+                journal.install.as_ref(),
             );
         }
         // v1 and legacy raw frames have no target to key on. Preserve their
@@ -5249,6 +5377,10 @@ pub(crate) mod linux {
         control: Option<&LinuxGuardInstallControl>,
     ) -> io::Result<ResolvConfBackup> {
         let target = canonical_target(&path);
+        let install_identity = BackupInstallIdentity {
+            generation,
+            owner: process_owner_token().as_bytes().to_vec(),
+        };
         // A process can die after the vacate rename but before filling the
         // vacancy. Recovery is therefore part of the production entry path
         // and must run before the first read: in exactly that state the read
@@ -5270,6 +5402,15 @@ pub(crate) mod linux {
         reconcile_transfer_orphans_except_at(&canonical_target(&sidecar), None, Some(&sidecar))?;
         reconcile_vacated_evidence_at(&sidecar, &target)?;
         let current = fs::read(&target)?;
+        let residue = active_is_guard_residue(&current);
+        let complete_frame = has_complete_guard_frame(&current);
+        let visible_install = complete_frame.then(|| {
+            guard_frame_identity(&current).map(|(generation, owner)| BackupInstallIdentity {
+                generation,
+                owner: owner.into_bytes(),
+            })
+        });
+        let visible_install = visible_install.flatten();
         let mut fixed_slot_blocked = false;
         let fixed_bytes = match read_regular_file_nonblocking(&sidecar, 0, "backup journal") {
             Ok(bytes) => Some(bytes),
@@ -5296,10 +5437,8 @@ pub(crate) mod linux {
                 archive_path: None,
             })
         } else {
-            read_archived_backup_journal_for_target(&sidecar, &target)?
+            read_archived_backup_journal_for_target(&sidecar, &target, visible_install.as_ref())?
         };
-        let residue = active_is_guard_residue(&current);
-        let complete_frame = has_complete_guard_frame(&current);
 
         // No byte-content heuristic ever upgrades a journal into evidence
         // here. Attribution questions — "is this active file the interrupted
@@ -5322,6 +5461,7 @@ pub(crate) mod linux {
                 fixed_journal.as_ref(),
                 fixed_bytes.as_deref(),
                 fixed_slot_blocked,
+                &install_identity,
                 &candidate,
             )?;
             Ok::<(Vec<u8>, bool, Option<PathBuf>, Option<(PathBuf, Vec<u8>)>), io::Error>((
@@ -5396,13 +5536,20 @@ pub(crate) mod linux {
                 target.as_os_str().as_bytes(),
                 JournalState::Guarded,
                 &current,
+                Some(&install_identity),
             )?;
-            let resolved =
-                write_backup_journal(&sidecar, &current, &target, fixed_bytes.as_deref())?;
-            let journal_bytes = meow_common::encode_system_dns_backup_journal_for_target(
+            let resolved = write_backup_journal_for_install(
+                &sidecar,
+                &current,
+                &target,
+                fixed_bytes.as_deref(),
+                &install_identity,
+            )?;
+            let journal_bytes = encode_targeted_backup_journal(
                 JournalState::Guarded,
                 target.as_os_str().as_bytes(),
                 &current,
+                Some(&install_identity),
             );
             published_slot = Some((resolved, journal_bytes));
             (current.clone(), true)
@@ -6914,15 +7061,7 @@ pub(crate) mod linux {
             let archive = super::target_archive_path(&sidecar, target_bytes);
             assert_eq!(archive.parent(), canonical_sidecar.parent());
             assert_ne!(archive.parent(), sidecar.parent());
-            fs::write(
-                &archive,
-                meow_common::encode_system_dns_backup_journal_for_target(
-                    meow_common::SystemDnsJournalState::Guarded,
-                    target_bytes,
-                    user,
-                ),
-            )
-            .unwrap();
+            fs::write(&archive, install_bound_target_journal(&target, user, 1)).unwrap();
             // The pre-canonical cleanup defect: the link itself is deleted,
             // after which no derivation can name the canonical directory.
             fs::remove_file(&sidecar).unwrap();
@@ -7742,11 +7881,7 @@ pub(crate) mod linux {
             ));
             fs::write(
                 &logical_archive,
-                meow_common::encode_system_dns_backup_journal_for_target(
-                    meow_common::SystemDnsJournalState::Guarded,
-                    &target_x_bytes,
-                    user_x,
-                ),
+                install_bound_target_journal(&target_x, user_x, 1),
             )
             .unwrap();
 
@@ -7809,11 +7944,7 @@ pub(crate) mod linux {
                 .to_vec();
             fs::write(
                 &canonical_sidecar,
-                meow_common::encode_system_dns_backup_journal_for_target(
-                    meow_common::SystemDnsJournalState::Guarded,
-                    &target_x_bytes,
-                    user_x,
-                ),
+                install_bound_target_journal(&target_x, user_x, 1),
             )
             .unwrap();
             std::os::unix::fs::symlink(&canonical_sidecar, &logical_sidecar).unwrap();
@@ -7862,6 +7993,7 @@ pub(crate) mod linux {
                 state: meow_common::SystemDnsJournalState::Guarded,
                 payload: b"nameserver 192.0.2.1\n".to_vec(),
                 target: None,
+                install: None,
             };
             let bytes = super::targetless_archive_bytes(&journal);
             let primary = super::raw_targetless_archive_path(&sidecar, &bytes);
@@ -7899,6 +8031,7 @@ pub(crate) mod linux {
                 state: meow_common::SystemDnsJournalState::Guarded,
                 payload: b"nameserver 192.0.2.1\n".to_vec(),
                 target: None,
+                install: None,
             };
             let bytes = super::targetless_archive_bytes(&journal);
             let primary = super::raw_targetless_archive_path(&sidecar, &bytes);
@@ -7942,6 +8075,7 @@ pub(crate) mod linux {
                 state: meow_common::SystemDnsJournalState::Guarded,
                 payload: b"nameserver 192.0.2.1\n".to_vec(),
                 target: None,
+                install: None,
             };
             let bytes = super::targetless_archive_bytes(&journal);
             let primary = super::raw_targetless_archive_path(&sidecar, &bytes);
@@ -8099,15 +8233,7 @@ pub(crate) mod linux {
                 .as_encoded_bytes()
                 .to_vec();
             let archive = super::target_archive_path(&sidecar, &target_y_bytes);
-            fs::write(
-                &archive,
-                meow_common::encode_system_dns_backup_journal_for_target(
-                    meow_common::SystemDnsJournalState::Guarded,
-                    &target_y_bytes,
-                    user_y,
-                ),
-            )
-            .unwrap();
+            fs::write(&archive, install_bound_target_journal(&target_y, user_y, 7)).unwrap();
 
             let control = LinuxGuardInstallControl::new();
             let (backup, _registration, generation) = install_guard_at(
@@ -9533,6 +9659,18 @@ options edns0
             )
         }
 
+        fn install_bound_target_journal(target: &Path, payload: &[u8], generation: u64) -> Vec<u8> {
+            meow_common::encode_system_dns_backup_journal_for_install(
+                meow_common::SystemDnsJournalState::Guarded,
+                super::canonical_target(target)
+                    .as_os_str()
+                    .as_encoded_bytes(),
+                generation,
+                super::process_owner_token().as_bytes(),
+                payload,
+            )
+        }
+
         fn flat_file_bytes(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             let mut files = Vec::new();
             for entry in fs::read_dir(root).unwrap() {
@@ -9609,6 +9747,82 @@ options edns0
                     .any(|(path, bytes)| { path != &sidecar && bytes == &journal_b }),
                 "startup must keep the foreign witness journal as recoverable evidence"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r28 P0-4: a cancelled install leaves its cold archive as manual
+        /// evidence. When the network manager later moves the baseline and a
+        /// newer install crashes after losing the fixed sidecar, the visible
+        /// guard frame's install identity must select the newer archive even
+        /// though the older cancelled archive conflicts with it.
+        #[test]
+        fn visible_guard_identity_selects_newer_archive_among_conflicts() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("visible-identity-archive-choice");
+            let user_a = b"nameserver 192.0.2.1\n";
+            let user_b = b"nameserver 192.0.2.2\n";
+            fs::write(&active, user_a).unwrap();
+
+            // Install A is cancelled after its fill. Rollback restores A but
+            // deliberately preserves the no-overwrite cold archive because its
+            // ownership cannot be distinguished from identical foreign evidence.
+            let control_a = LinuxGuardInstallControl::new();
+            cancel_after_fill_for_test(&active, control_a.clone());
+            let result_a = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_a,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            );
+            assert!(
+                result_a.is_err() || result_a.unwrap().is_none(),
+                "install A must be cancelled before ownership"
+            );
+            assert_eq!(fs::read(&active).unwrap(), user_a);
+
+            // The network manager moves the baseline to B. Install B then
+            // archives B in a conflict copy, fills its guard, and loses the
+            // fixed sidecar before dying without rollback.
+            fs::write(&active, user_b).unwrap();
+            let control_b = LinuxGuardInstallControl::new();
+            let (backup_b, registration_b, _generation_b) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_b,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                super::has_complete_guard_frame(&fs::read(&active).unwrap()),
+                "install B's complete guard frame must be visible"
+            );
+            fs::remove_file(&sidecar).unwrap();
+            drop(backup_b);
+            drop(registration_b);
+
+            let control_c = LinuxGuardInstallControl::new();
+            let (backup_c, registration_c, generation_c) = install_guard_at(
+                "198.18.0.4".parse().unwrap(),
+                &control_c,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            )
+            .expect("the visible guard's identity-bound archive must recover startup")
+            .unwrap();
+            restore_owned(&backup_c, generation_c).unwrap();
+
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                user_b,
+                "only the archive belonging to visible install B may be adopted; A stays manual evidence"
+            );
+            drop(registration_c);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
@@ -10891,15 +11105,7 @@ options edns0
             let user = b"nameserver 192.0.2.1
 ";
             let archive = super::target_archive_path(&sidecar, target_bytes);
-            fs::write(
-                &archive,
-                meow_common::encode_system_dns_backup_journal_for_target(
-                    meow_common::SystemDnsJournalState::Guarded,
-                    target_bytes,
-                    user,
-                ),
-            )
-            .unwrap();
+            fs::write(&archive, install_bound_target_journal(&target, user, 1)).unwrap();
             fs::write(
                 &active,
                 super::guard_content("198.18.0.2".parse().unwrap(), 1),
@@ -11003,15 +11209,7 @@ options edns0
             let target_bytes = target.as_os_str().as_encoded_bytes();
             let user = b"nameserver 192.0.2.1\n";
             let archive = super::target_archive_path(&sidecar, target_bytes);
-            fs::write(
-                &archive,
-                meow_common::encode_system_dns_backup_journal_for_target(
-                    meow_common::SystemDnsJournalState::Guarded,
-                    target_bytes,
-                    user,
-                ),
-            )
-            .unwrap();
+            fs::write(&archive, install_bound_target_journal(&target, user, 1)).unwrap();
             fs::write(
                 &active,
                 super::guard_content("198.18.0.2".parse().unwrap(), 1),
