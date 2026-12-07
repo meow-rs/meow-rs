@@ -141,52 +141,25 @@ pub use outbound_binding::OutboundBinding;
 static PREVIOUS_CORE: tokio::sync::Mutex<Option<tokio::sync::watch::Receiver<bool>>> =
     tokio::sync::Mutex::const_new(None);
 
-/// Serialization for uncancellable macOS/Windows DNS installs. The permit is
-/// acquired inside the blocking install worker and travels with its output;
-/// when a timed-out startup abandons that output, the contained guard drops
-/// (and synchronously restores) before the permit releases the next install.
+/// Serialization for uncancellable macOS/Windows DNS installs. The permit
+/// wait happens in the async listener before the blocking install worker is
+/// spawned: a startup cancelled or timed out while queued simply drops that
+/// wait and never enters the install phase at all. Once acquired the permit
+/// travels into the uncancellable worker and back out with its output; when
+/// a timed-out startup abandons that output, the contained guard drops (and
+/// synchronously restores) before the permit releases the next install.
 #[cfg(not(target_os = "linux"))]
-struct DnsGuardStartupPermit;
-
-#[cfg(not(target_os = "linux"))]
-impl Drop for DnsGuardStartupPermit {
-    fn drop(&mut self) {
-        let (lock, changed) = dns_guard_startup_serialization();
-        *lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-        changed.notify_one();
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn dns_guard_startup_serialization() -> &'static (std::sync::Mutex<bool>, std::sync::Condvar) {
-    static STATE: std::sync::OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> =
-        std::sync::OnceLock::new();
-    STATE.get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn acquire_dns_guard_startup_permit() -> DnsGuardStartupPermit {
-    let (lock, changed) = dns_guard_startup_serialization();
-    let mut busy = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    while *busy {
-        busy = changed
-            .wait(busy)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
-    *busy = true;
-    DnsGuardStartupPermit
+fn dns_guard_startup_semaphore() -> &'static Semaphore {
+    static SEMAPHORE: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
+    SEMAPHORE.get_or_init(|| Semaphore::new(1))
 }
 
 /// Field order is load-bearing: an abandoned output drops `result` — and
-/// therefore an installed guard's synchronous restore — before `_permit`.
+/// therefore an installed guard's synchronous restore — before `permit`.
 #[cfg(not(target_os = "linux"))]
 struct DnsGuardStartupOutcome {
     result: Option<dns::DnsGuard>,
-    permit: DnsGuardStartupPermit,
+    permit: tokio::sync::SemaphorePermit<'static>,
 }
 
 /// Upper bound on waiting for a previous lwIP core's teardown. Teardown is
@@ -1482,6 +1455,19 @@ impl TunListener {
                     // of waiting on uncancellable filesystem I/O.
                     #[cfg(target_os = "linux")]
                     let dns_install_registration = Arc::clone(&device.system_dns_registration);
+                    // The macOS/Windows install worker cannot be cancelled
+                    // once it starts, so the startup permit must be won
+                    // *before* that worker exists: this async wait is the
+                    // only queue a timed-out startup can still leave. A
+                    // listener cancelled here drops the wait and never
+                    // spawns an install nobody would own; a listener that
+                    // wins the permit carries it through the uncancellable
+                    // install and the readiness decision below.
+                    #[cfg(not(target_os = "linux"))]
+                    let startup_permit = dns_guard_startup_semaphore()
+                        .acquire()
+                        .await
+                        .expect("dns guard startup semaphore is never closed");
                     let install_join = tokio::task::spawn_blocking(move || {
                         #[cfg(target_os = "linux")]
                         let _registration_retained_until_install_returns = dns_install_registration;
@@ -1491,9 +1477,11 @@ impl TunListener {
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
-                            let permit = acquire_dns_guard_startup_permit();
                             let result = dns::DnsGuard::setup(addrs);
-                            DnsGuardStartupOutcome { result, permit }
+                            DnsGuardStartupOutcome {
+                                result,
+                                permit: startup_permit,
+                            }
                         }
                     });
                     tokio::pin!(install_join);
@@ -1626,12 +1614,16 @@ impl TunListener {
         // later `stop_tun` can await real teardown (issue #514). An `Err`
         // return from this function sends `TunReady::Failed` (with the
         // real error) from `run` instead.
-        #[cfg(not(target_os = "linux"))]
-        drop(dns_guard_startup_permit.take());
         if let Some(notifier) = notifier.take() {
             notifier.ready(core_done.clone(), udp_flows);
             debug!("TUN listener '{}' readiness signalled", self.name);
         }
+        // The startup permit outlives every failure branch above: those
+        // return with it still held, so the guard's synchronous restore
+        // completes before the next install may begin. Only a live startup
+        // that owns its guard releases the queue here.
+        #[cfg(not(target_os = "linux"))]
+        drop(dns_guard_startup_permit.take());
 
         let conn_limit: Option<Arc<Semaphore>> = if max_conn > 0 {
             Some(Arc::new(Semaphore::new(max_conn)))
@@ -4225,5 +4217,69 @@ mod tests {
         assert_eq!(&buf, b"cd");
         assert_eq!(conn.read(&mut buf).await.unwrap(), 2);
         assert_eq!(&buf, b"ef");
+    }
+
+    /// r32 P0 regression: the startup permit is won in the async listener
+    /// before the uncancellable install worker exists. A startup cancelled
+    /// while queued drops that wait and never runs an install, and its
+    /// cancellation must not poison the queue for the next generation.
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn cancelled_queued_startup_never_installs() {
+        use std::sync::atomic::Ordering;
+        // Generation A holds the startup permit through its install.
+        let permit_a = super::dns_guard_startup_semaphore()
+            .acquire()
+            .await
+            .unwrap();
+        // Generation B replicates the production startup shape: wait for
+        // the permit in the async listener, then carry it into the
+        // uncancellable blocking install worker.
+        let waiting = Arc::new(AtomicBool::new(false));
+        let installed = Arc::new(AtomicBool::new(false));
+        let (b_waiting, b_installed) = (Arc::clone(&waiting), Arc::clone(&installed));
+        let b = tokio::spawn(async move {
+            b_waiting.store(true, Ordering::SeqCst);
+            let permit = super::dns_guard_startup_semaphore()
+                .acquire()
+                .await
+                .unwrap();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                b_installed.store(true, Ordering::SeqCst);
+            })
+            .await
+        });
+        // There is no await point between the store and the acquire, so
+        // once the flag lands B is either queued in the permit wait or
+        // not yet polled — both cancel cleanly.
+        timeout(Duration::from_secs(5), async {
+            while !waiting.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("B must reach the permit wait");
+        // The startup timeout fires: B's outer listener task is cancelled
+        // before its install worker exists.
+        b.abort();
+        let _ = b.await;
+        // Generation A finishes its install and releases the permit.
+        drop(permit_a);
+        // Generation C must still win the permit — B's cancelled wait
+        // consumed nothing — while B's install never runs.
+        let permit_c = timeout(
+            Duration::from_secs(5),
+            super::dns_guard_startup_semaphore().acquire(),
+        )
+        .await
+        .expect("cancelled queue waiters must not consume the permit")
+        .unwrap();
+        drop(permit_c);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !installed.load(Ordering::SeqCst),
+            "a cancelled queued startup must never run its install"
+        );
     }
 }
