@@ -468,7 +468,20 @@ impl MuxClient {
                 )));
             }
         }
-        let host = Self::metadata_host(metadata, adapter)?;
+        let host = if matches!(self.options.protocol, Protocol::MuxCool) {
+            // Mux.Cool datagrams carry literal SocketAddr destinations in
+            // every Keep frame. Open the stream with the same literal when
+            // rule matching supplies one: otherwise Xray Freedom can label
+            // replies with the stream-open domain even though the datagrams
+            // went to the IP, producing synthetic unspecified sources that
+            // peer-pinned DNS conns cannot distinguish.
+            metadata
+                .dst_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or(Self::metadata_host(metadata, adapter)?)
+        } else {
+            Self::metadata_host(metadata, adapter)?
+        };
         self.open_packet_stream(&host, metadata.dst_port)
             .await
             .map(Some)
