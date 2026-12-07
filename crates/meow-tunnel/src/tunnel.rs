@@ -430,6 +430,19 @@ impl TunnelInner {
     ///   `replaceDomain` clears the IP too; a snooped name and real
     ///   addresses keep their literal.
     pub fn pre_handle_metadata(&self, metadata: &mut Metadata) -> PreHandleVerdict {
+        let resolver = self.resolver();
+        self.pre_handle_metadata_with_resolver(metadata, &resolver)
+    }
+
+    /// [`Self::pre_handle_metadata`] with an explicit resolver generation.
+    /// TUN setup uses this for the bounded window in which the device was
+    /// routed for a candidate fake-IP pool that the live slot does not yet
+    /// publish.
+    pub fn pre_handle_metadata_with_resolver(
+        &self,
+        metadata: &mut Metadata,
+        resolver: &Resolver,
+    ) -> PreHandleVerdict {
         // `fixMetadata` parity: an IP literal in `host` IS the
         // destination, not a name — fold it into `dst_ip` so a
         // domain-typed literal cannot slip past the range check below.
@@ -460,7 +473,6 @@ impl TunnelInner {
             return PreHandleVerdict::Continue;
         };
         metadata.dst_ip = Some(ip);
-        let resolver = self.resolver();
         if resolver.in_fake_ip_range(ip) {
             match resolver.reverse_lookup(ip) {
                 Some(host) if !is_valid_host(&host) => {

@@ -517,6 +517,7 @@ pub(super) async fn run_udp_with_setup_resolver(
                 last_activity,
                 sniffer: sniffer.clone(),
                 route_override: route_override.clone(),
+                setup_resolver: setup_resolver.clone(),
             },
         ));
         let task_id = task.id();
@@ -554,6 +555,10 @@ struct FlowSpec {
     /// A named `type: tun` entry's `proxy`/`rule` override — stamped on
     /// the metadata before routing (upstream's `Additions` shape).
     route_override: Option<meow_common::InboundRouteOverride>,
+    /// Candidate resolver valid only for the bounded TUN setup window.
+    /// Flow admission consults the same generation that answered the
+    /// hijack, so a candidate fake-IP allocation can recover its domain.
+    setup_resolver: Option<super::SetupResolverPin>,
 }
 
 /// Count a dropped hijack response and warn on a power-of-two cadence so
@@ -638,6 +643,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         last_activity,
         sniffer,
         route_override,
+        setup_resolver,
     } = spec;
     // The watch belongs to the admission generation even if the flow was
     // scheduled after a flush. Do not sniff, resolve or dial old traffic.
@@ -708,8 +714,12 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     }
 
     let inner = tunnel.inner();
+    let resolver = match setup_resolver.as_ref() {
+        Some(pin) => pin.select(inner.resolver()),
+        None => inner.resolver(),
+    };
     if matches!(
-        inner.pre_handle_metadata(&mut metadata),
+        inner.pre_handle_metadata_with_resolver(&mut metadata, &resolver),
         meow_tunnel::PreHandleVerdict::Drop
     ) {
         drop_held(&held);
@@ -1876,6 +1886,7 @@ mod tests {
                     last_activity: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                     sniffer: None,
                     route_override: None,
+                    setup_resolver: None,
                 },
             )
             .await;
@@ -1957,6 +1968,7 @@ mod cleanup_tests {
         read_dropped: AtomicBool,
         conn_dropped: Notify,
         closed_while_reading: AtomicBool,
+        dialed_hosts: std::sync::Mutex<Vec<String>>,
     }
     struct DialGuard(Arc<Probe>);
     impl Drop for DialGuard {
@@ -2026,7 +2038,15 @@ mod cleanup_tests {
         ) -> meow_common::Result<Box<dyn meow_common::ProxyConn>> {
             Err(meow_common::MeowError::NotSupported("no tcp".into()))
         }
-        async fn dial_udp(&self, _: &Metadata) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        async fn dial_udp(
+            &self,
+            metadata: &Metadata,
+        ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+            self.probe
+                .dialed_hosts
+                .lock()
+                .unwrap()
+                .push(metadata.host.to_string());
             if self.probe.stall_dial.load(Ordering::SeqCst) {
                 let _guard = DialGuard(Arc::clone(&self.probe));
                 self.probe.dialing.notify_one();
@@ -2079,6 +2099,7 @@ mod cleanup_tests {
             last_activity: Arc::new(AtomicU64::new(0)),
             sniffer: None,
             route_override: None,
+            setup_resolver: None,
         };
         (tunnel, spec, tx, probe)
     }
@@ -2301,6 +2322,72 @@ mod cleanup_tests {
         assert!(done.is_ok(), "flush left the QUIC gather pending");
         assert!(done.unwrap().is_ok());
         assert_eq!(count, 1);
+    }
+
+    fn cleanup_fake_pool_resolver(cidr: &str, resolve_flow_host: bool) -> meow_dns::Resolver {
+        let mut hosts = meow_trie::DomainTrie::new();
+        if resolve_flow_host {
+            assert!(hosts.insert(
+                "flow.example",
+                meow_dns::HostEntry::Addresses(vec!["192.0.2.80".parse().unwrap()]),
+            ));
+        }
+        let mut resolver = meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            hosts,
+            true,
+            true,
+        );
+        resolver.set_fakeip_v4(Arc::new(
+            meow_dns::Pool::new(
+                cidr.parse().unwrap(),
+                Arc::new(meow_dns::MemoryStore::new(64)),
+            )
+            .unwrap(),
+        ));
+        resolver
+    }
+
+    /// r22 P1-5 red: a hijack answer allocated in the candidate pool must
+    /// be reverse-mapped by that same resolver when the client immediately
+    /// uses it. The live predecessor pool does not know the allocation.
+    #[tokio::test]
+    async fn setup_resolver_flow_recovers_candidate_fake_ip_host() {
+        let old = Arc::new(cleanup_fake_pool_resolver("198.18.0.0/16", true));
+        let candidate = Arc::new(cleanup_fake_pool_resolver("198.19.0.0/16", false));
+        let fake = candidate.lookup_ipv4("flow.example").await.unwrap();
+        let (tunnel, mut spec, _tx, probe) = fixture();
+        tunnel.set_resolver(Arc::clone(&old), true);
+        spec.key.1.set_ip(fake);
+        spec.setup_resolver = Some(super::super::SetupResolverPin::new(
+            Arc::clone(&candidate),
+            old,
+        ));
+        let worker_tunnel = tunnel.clone();
+        let mut task = tokio::spawn(async move { relay_flow(&worker_tunnel, spec).await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if task.is_finished() {
+                let outcome = (&mut task).await.expect("relay task panicked");
+                panic!("candidate fake-IP flow exited before dialing: {outcome:?}");
+            }
+            if let Some(host) = probe.dialed_hosts.lock().unwrap().first() {
+                assert_eq!(
+                    host, "flow.example",
+                    "the flow must recover the candidate allocation's domain"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the candidate fake-IP flow never reached the proxy"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        task.abort();
+        let _ = task.await;
     }
 
     #[tokio::test]
