@@ -4015,8 +4015,22 @@ pub(crate) mod linux {
             .create_new(true)
             .mode(0o600)
             .open(path)?;
-        file.write_all(record.as_bytes())?;
-        file.sync_all()?;
+        let write_result = (|| {
+            #[cfg(test)]
+            if transfer_journal_failure_injected_for_test(target) {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected post-create transfer journal write failure",
+                ));
+            }
+            file.write_all(record.as_bytes())?;
+            file.sync_all()
+        })();
+        if let Err(error) = write_result {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
         drop(file);
         if let Some(parent) = path.parent() {
             if let Ok(directory) = fs::File::open(parent) {
@@ -4384,16 +4398,6 @@ pub(crate) mod linux {
             None => None,
         };
         let (witness, journal, nonce) = new_transfer_artifacts(target, generation);
-        #[cfg(test)]
-        let journal_write = if transfer_journal_failure_injected_for_test(logical_path) {
-            Err(io::Error::new(
-                io::ErrorKind::StorageFull,
-                "injected transfer journal write failure",
-            ))
-        } else {
-            write_transfer_journal(&journal, target, &witness, generation, nonce)
-        };
-        #[cfg(not(test))]
         let journal_write = write_transfer_journal(&journal, target, &witness, generation, nonce);
         if let Err(error) = journal_write {
             // Both payload temporaries were durable before journal creation.
@@ -9499,10 +9503,14 @@ options edns0
                 .filter(|entry| {
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
-                    name.contains(".meow-") && name.ends_with(".tmp")
+                    name.contains(".meow-")
+                        && (name.ends_with(".tmp") || name.ends_with(".journal"))
                 })
                 .collect();
-            assert!(leaked.is_empty(), "leaked payload temporaries: {leaked:?}");
+            assert!(
+                leaked.is_empty(),
+                "leaked payload temporaries or transfer journals: {leaked:?}"
+            );
             let _ = super::restore_owned(&backup, generation);
             reset_generations();
             let _ = fs::remove_dir_all(root);
