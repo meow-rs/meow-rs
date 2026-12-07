@@ -317,6 +317,10 @@ struct DirectPacketConn {
     /// advances to the next resolved candidate; the sockets themselves stay
     /// unconnected so second-endpoint replies remain readable.
     bound: Option<std::sync::Mutex<DirectUdpBound>>,
+    /// Serialize async write futures: each `poll_send_to` direction supports
+    /// only one registered waiter, so concurrent writers must queue before
+    /// entering the poll loop rather than stealing one another's wakeups.
+    write_serializer: tokio::sync::Mutex<()>,
 }
 
 /// Outbound-binding class of a peer: family plus loopback. Interface-bound
@@ -347,6 +351,7 @@ impl ProxyPacketConn for DirectPacketConn {
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
+        let _write = self.write_serializer.lock().await;
         std::future::poll_fn(|cx| self.poll_write_packet(cx, buf, addr)).await
     }
 
@@ -653,6 +658,7 @@ impl ProxyAdapter for DirectAdapter {
                         candidates: fallback_candidates,
                         proven: false,
                     })),
+                    write_serializer: tokio::sync::Mutex::new(()),
                 }));
             }
             return Err(MeowError::Io(last_err.unwrap_or_else(|| {
@@ -682,6 +688,7 @@ impl ProxyAdapter for DirectAdapter {
         Ok(Box::new(DirectPacketConn {
             sockets: std::sync::Mutex::new(vec![(key, socket)]),
             bound: None,
+            write_serializer: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -1180,6 +1187,7 @@ mod tests {
                     .collect(),
                 proven: false,
             })),
+            write_serializer: tokio::sync::Mutex::new(()),
         });
         // Park the reply reader before the first write: fallback must leave it
         // registered on the replacement family socket, not stranded on v4.
@@ -1244,6 +1252,7 @@ mod tests {
                         .collect(),
                     proven: false,
                 })),
+                write_serializer: tokio::sync::Mutex::new(()),
             });
             let barrier = Arc::new(tokio::sync::Barrier::new(9));
             let mut tasks = Vec::new();
@@ -1304,6 +1313,7 @@ mod tests {
                     .collect(),
                 proven: false,
             })),
+            write_serializer: tokio::sync::Mutex::new(()),
         };
         conn.write_packet(b"ping", &"0.0.0.0:0".parse().unwrap())
             .await
