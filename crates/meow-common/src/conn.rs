@@ -353,19 +353,6 @@ pub trait ProxyPacketConn: Send + Sync {
     fn udp_target_is_delegated(&self) -> bool {
         false
     }
-
-    /// Whether a concrete `read_packet` source is protocol-level evidence of
-    /// the single association peer for a name-bound conn. This is stronger
-    /// than merely carrying an address field: the transport must make that
-    /// source part of the remote association's authenticated/sequenced reply
-    /// stream, so an off-path UDP sender cannot use it to pass validation.
-    /// It remains remote evidence, not proof of the original send decision;
-    /// callers therefore still prefer [`Self::local_udp_destination`] when
-    /// that local fact exists. Payload-transforming relays (notably nested
-    /// SOCKS5 UDP) and raw datagram sockets keep the default `false`.
-    fn udp_reply_source_attests_peer(&self) -> bool {
-        false
-    }
 }
 
 /// The synchronous-poll counterpart of [`ProxyPacketConn`], obtained

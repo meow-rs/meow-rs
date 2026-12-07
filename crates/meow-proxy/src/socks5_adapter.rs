@@ -821,7 +821,7 @@ impl ProxyAdapter for Socks5Adapter {
                 }
             };
             let mut selection_lease = crate::group::UdpSelectionLease::default();
-            let dispatch_mark = crate::group::udp_front_dispatch_mark().or(Some(0));
+            let dispatch_mark = selection_lease.dispatch_mark();
             let (conn, bound) = match selection_lease
                 .dial(self.dialer.dial_udp_conn(target.clone(), internal))
                 .await
@@ -837,13 +837,10 @@ impl ProxyAdapter for Socks5Adapter {
                     // flow at runtime.
                     if matches!(target, UdpTarget::Name { .. })
                         && conn.local_udp_destination(target.write_dst()).is_none()
-                        && !conn.udp_reply_source_attests_peer()
                     {
                         let _ = conn.close();
                         drop(conn);
-                        if let Some(mark) = dispatch_mark {
-                            selection_lease.discard_dispatch_since(mark);
-                        }
+                        selection_lease.discard_dispatch_since(dispatch_mark);
                         let addr = self.resolve_relay(&relay).await?;
                         match selection_lease
                             .dial(self.dialer.dial_udp_conn(UdpTarget::Addr(addr), internal))
@@ -1046,8 +1043,7 @@ impl ProxyPacketConn for Socks5UdpConn {
                         // spoofing on the relay port.
                         outer_src.port() != 0 && outer_src.port() != self.relay.port()
                     } else {
-                        !(conn.udp_reply_source_attests_peer()
-                            && outer_src.port() == self.relay.port())
+                        true
                     };
                     if mismatch {
                         debug!(
@@ -1522,7 +1518,7 @@ mod tests {
         short_write: std::sync::atomic::AtomicBool,
         /// Set by `close()` — proves the Chained arm delegates teardown.
         closed: std::sync::atomic::AtomicBool,
-        attests_replies: std::sync::atomic::AtomicBool,
+        lifecycle: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
     #[async_trait]
@@ -1555,6 +1551,7 @@ mod tests {
         fn close(&self) -> Result<()> {
             self.closed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.lifecycle.lock().unwrap().push("close");
             Ok(())
         }
 
@@ -1562,10 +1559,11 @@ mod tests {
             let _ = requested;
             self.local_dest
         }
+    }
 
-        fn udp_reply_source_attests_peer(&self) -> bool {
-            self.attests_replies
-                .load(std::sync::atomic::Ordering::Relaxed)
+    impl Drop for ScriptedFront {
+        fn drop(&mut self) {
+            self.lifecycle.lock().unwrap().push("drop");
         }
     }
 
@@ -1589,6 +1587,11 @@ mod tests {
         /// `internal` flags seen on `dial_udp_conn` — proves metadata
         /// propagation through the chained leg.
         seen_internal: std::sync::Mutex<Vec<bool>>,
+        /// `(first conn closed, first conn strong count)` observed by each
+        /// UDP dial. The retry assertions use the second entry to prove the
+        /// abandoned association was closed and the adapter's strong ref was
+        /// released before redialing, not merely by the end of setup.
+        front_state_at_dial: std::sync::Mutex<Vec<(bool, usize)>>,
     }
 
     #[async_trait]
@@ -1628,6 +1631,12 @@ mod tests {
             }
             self.udp_dialed.lock().unwrap().push(remote);
             let use_replacement = self.udp_dialed.lock().unwrap().len() > 1;
+            if let Some(front) = self.front.lock().unwrap().as_ref() {
+                self.front_state_at_dial.lock().unwrap().push((
+                    front.closed.load(std::sync::atomic::Ordering::Relaxed),
+                    Arc::strong_count(front),
+                ));
+            }
             let conn = if use_replacement {
                 self.replacement_front
                     .lock()
@@ -1663,7 +1672,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -1674,6 +1683,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -1751,7 +1761,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -1762,6 +1772,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -1804,7 +1815,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -1815,6 +1826,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -1884,7 +1896,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -1895,6 +1907,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -1935,7 +1948,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -1946,6 +1959,7 @@ mod tests {
             dial_udp_err: Some(std::io::ErrorKind::Unsupported),
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -1980,7 +1994,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -1991,6 +2005,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -2039,7 +2054,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -2050,6 +2065,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -2103,7 +2119,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -2114,6 +2130,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -2152,7 +2169,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: Some("127.0.0.1:5301".parse().unwrap()),
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -2163,6 +2180,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -2187,66 +2205,6 @@ mod tests {
         );
     }
 
-    /// A protocol-attesting name-bound front keeps split-horizon delegation:
-    /// local NXDOMAIN is irrelevant because its concrete reply source is
-    /// authenticated association evidence, not an unverifiable UDP label.
-    #[tokio::test]
-    async fn chained_udp_attesting_name_front_preserves_split_horizon_delegation() {
-        let (srv, _server) = spawn_associate_server_domain("relay.internal", 5300).await;
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let front = Arc::new(ScriptedFront {
-            inbound: tokio::sync::Mutex::new(rx),
-            written: std::sync::Mutex::new(Vec::new()),
-            bound: "10.200.1.2:5300".parse().unwrap(),
-            short_write: std::sync::atomic::AtomicBool::new(false),
-            local_dest: None,
-            closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(true),
-        });
-        let dialer = Arc::new(ChainedDialer {
-            server_addr: srv,
-            front: std::sync::Mutex::new(Some(Arc::clone(&front))),
-            replacement_front: std::sync::Mutex::new(None),
-            udp_dialed: std::sync::Mutex::new(Vec::new()),
-            udp_ok: true,
-            dial_udp_err: None,
-            refuse_name_targets: false,
-            seen_internal: std::sync::Mutex::new(Vec::new()),
-        });
-        let adapter = Socks5Adapter::new(
-            "s",
-            "127.0.0.1",
-            srv.port(),
-            None,
-            false,
-            false,
-            Arc::clone(&dialer) as Arc<dyn crate::dialer::TcpDialer>,
-        )
-        .with_udp(true);
-        let conn = adapter
-            .dial_udp(&meta_with_ipv4(Ipv4Addr::new(8, 8, 8, 8), 53))
-            .await
-            .expect("attesting front keeps the delegated name");
-        assert_eq!(
-            dialer.udp_dialed.lock().unwrap().as_slice(),
-            &[crate::dialer::UdpTarget::Name {
-                host: "relay.internal".into(),
-                port: 5300
-            }]
-        );
-        let inner: SocketAddr = "8.8.8.8:53".parse().unwrap();
-        tx.send((
-            encode_socks5_datagram(inner, b"reply"),
-            "10.200.1.2:5300".parse().unwrap(),
-        ))
-        .await
-        .unwrap();
-        let mut buf = [0u8; 128];
-        let (n, src) = conn.read_packet(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"reply");
-        assert_eq!(src, inner);
-    }
-
     /// A front that cannot carry a domain target answers `Unsupported`;
     /// the adapter resolves the name locally and redials the literal —
     /// the pre-#657 behavior, still fail-closed through the chain.
@@ -2262,7 +2220,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -2273,6 +2231,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: true,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -2312,6 +2271,7 @@ mod tests {
     async fn chained_udp_unattesting_name_relay_retries_literal_and_filters() {
         let (srv, _server) = spawn_associate_server_domain("localhost", 5300).await;
         let (_tx, rx) = tokio::sync::mpsc::channel(8);
+        let lifecycle = Arc::new(std::sync::Mutex::new(Vec::new()));
         let front = Arc::new(ScriptedFront {
             inbound: tokio::sync::Mutex::new(rx),
             written: std::sync::Mutex::new(Vec::new()),
@@ -2319,7 +2279,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::clone(&lifecycle),
         });
         let (replacement_tx, replacement_rx) = tokio::sync::mpsc::channel(8);
         let replacement = Arc::new(ScriptedFront {
@@ -2327,9 +2287,9 @@ mod tests {
             written: std::sync::Mutex::new(Vec::new()),
             bound: "127.0.0.1:5300".parse().unwrap(),
             short_write: std::sync::atomic::AtomicBool::new(false),
-            local_dest: Some("127.0.0.1:5300".parse().unwrap()),
+            local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -2340,6 +2300,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         *dialer.replacement_front.lock().unwrap() = Some(Arc::clone(&replacement));
         let adapter = Socks5Adapter::new(
@@ -2372,9 +2333,12 @@ mod tests {
                 .any(|(frame, _)| frame.windows(7).any(|w| w == b"payload")),
             "the distinct replacement association must carry traffic"
         );
-        assert!(
-            replacement.local_dest.is_some(),
-            "replacement evidence fixture"
+        let front_states = dialer.front_state_at_dial.lock().unwrap().clone();
+        assert_eq!(front_states.len(), 2, "name attempt then literal retry");
+        assert_eq!(
+            front_states[1],
+            (true, 2),
+            "literal retry must happen only after close and after the adapter              released its strong ref (test + dialer fixture refs remain)"
         );
         let literal_relay = match dialer.udp_dialed.lock().unwrap().last() {
             Some(crate::dialer::UdpTarget::Addr(addr)) => *addr,
@@ -2426,6 +2390,16 @@ mod tests {
         .unwrap();
         assert_eq!(&buf[..n], b"reply");
         assert_eq!(src, inner);
+
+        // The first object remains reachable through the test and dialer
+        // fixtures. Releasing those references must reveal exactly one close
+        // followed by the final drop; if the adapter had kept its association
+        // Arc alive across resolve/redial, the drop would not happen here.
+        assert_eq!(lifecycle.lock().unwrap().as_slice(), ["close"]);
+        drop(adapter);
+        drop(dialer);
+        drop(front);
+        assert_eq!(lifecycle.lock().unwrap().as_slice(), ["close", "drop"]);
     }
 
     /// A name-form relay is not a license to accept every same-port frame
@@ -2446,7 +2420,7 @@ mod tests {
             local_dest: Some(relay),
             short_write: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -2457,6 +2431,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -2684,7 +2659,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -2695,6 +2670,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
@@ -2750,7 +2726,7 @@ mod tests {
             short_write: std::sync::atomic::AtomicBool::new(false),
             local_dest: None,
             closed: std::sync::atomic::AtomicBool::new(false),
-            attests_replies: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let dialer = Arc::new(ChainedDialer {
             server_addr: srv,
@@ -2761,6 +2737,7 @@ mod tests {
             dial_udp_err: None,
             refuse_name_targets: false,
             seen_internal: std::sync::Mutex::new(Vec::new()),
+            front_state_at_dial: std::sync::Mutex::new(Vec::new()),
         });
         let adapter = Socks5Adapter::new(
             "s",
