@@ -2965,9 +2965,12 @@ pub(crate) mod linux {
         }
     }
 
-    fn read_backup_journal(path: &Path) -> io::Result<Option<BackupJournal>> {
+    fn read_backup_journal_with_bytes(
+        path: &Path,
+    ) -> io::Result<Option<(BackupJournal, Vec<u8>)>> {
         match read_regular_file_no_follow(path) {
-            Ok(bytes) => Ok(meow_common::decode_system_dns_backup_journal(&bytes)),
+            Ok(bytes) => Ok(meow_common::decode_system_dns_backup_journal(&bytes)
+                .map(|journal| (journal, bytes))),
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
                     || error.kind() == io::ErrorKind::InvalidInput
@@ -2977,6 +2980,12 @@ pub(crate) mod linux {
             }
             Err(error) => Err(error),
         }
+    }
+
+    #[cfg(test)]
+    fn read_backup_journal(path: &Path) -> io::Result<Option<BackupJournal>> {
+        read_backup_journal_with_bytes(path)
+            .map(|found| found.map(|(journal, _bytes)| journal))
     }
 
     /// Resolve symlinks even when the final target is absent. Crash recovery
@@ -3718,6 +3727,11 @@ pub(crate) mod linux {
     #[derive(Clone)]
     struct BackupJournalCandidate {
         journal: BackupJournal,
+        /// Exact frame bytes sampled from the evidence slot. Byte identity is
+        /// retained separately from decoded equality because republication
+        /// and cleanup may only consume the frame this install inspected or
+        /// explicitly adopted.
+        frame_bytes: Vec<u8>,
         fixed: bool,
         archive_path: Option<PathBuf>,
     }
@@ -3790,6 +3804,7 @@ pub(crate) mod linux {
         sidecar: &Path,
         target: &Path,
         visible_install: Option<&BackupInstallIdentity>,
+        fixed_candidate: Option<BackupJournalCandidate>,
     ) -> io::Result<Option<BackupJournalCandidate>> {
         let target_bytes = target.as_os_str().as_bytes();
         let mut candidates = target_archive_lookup_paths(sidecar, target_bytes);
@@ -3800,10 +3815,11 @@ pub(crate) mod linux {
         }
         let mut found: Vec<BackupJournalCandidate> = Vec::new();
         for archive in candidates {
-            if let Some(journal) = read_backup_journal(&archive)? {
+            if let Some((journal, frame_bytes)) = read_backup_journal_with_bytes(&archive)? {
                 if journal.target.as_deref() == Some(target_bytes) {
                     found.push(BackupJournalCandidate {
                         journal,
+                        frame_bytes,
                         fixed: false,
                         archive_path: Some(archive),
                     });
@@ -3812,6 +3828,14 @@ pub(crate) mod linux {
         }
 
         if let Some(visible_install) = visible_install {
+            if let Some(fixed) = fixed_candidate.clone() {
+                // The fixed slot is evidence in the same trust domain as a
+                // cold archive, not an override of it. Once a complete guard
+                // frame exposes the visible install identity, an older
+                // install's valid target-bound fixed journal cannot preempt
+                // the archive written for that visible install.
+                found.insert(0, fixed);
+            }
             // A complete guard frame carries the only decidable ownership
             // identity in this shape. Once conflicting cold copies exist,
             // payload equality and directory order are evidence of nothing:
@@ -3843,6 +3867,13 @@ pub(crate) mod linux {
                 );
             }
             return Ok(None);
+        }
+
+        // Legacy frames carry no installation identity. In that upgrade shape
+        // the fixed slot retains its historical priority because there is no
+        // visible owner pair against which it could be validated.
+        if let Some(fixed) = fixed_candidate {
+            return Ok(Some(fixed));
         }
 
         // Without a complete owner-bearing guard frame there is no visible
@@ -3959,12 +3990,13 @@ pub(crate) mod linux {
             // residue remains visible, that evidence must still describe the
             // visible episode. The current install's identity-bound cold
             // archive was already published above for its own crash window.
-            let original_frame = fixed_bytes.ok_or_else(|| {
-                io::Error::new(
+            if fixed_bytes != Some(candidate.frame_bytes.as_slice()) {
+                return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "fixed backup journal candidate lacks its sampled frame bytes",
-                )
-            })?;
+                    "fixed backup journal candidate lost its sampled frame bytes",
+                ));
+            }
+            let original_frame = candidate.frame_bytes.as_slice();
             let resolved = write_backup_journal_frame_impl(sidecar, original_frame, fixed_bytes)?;
             return Ok(BackupJournalPublication {
                 written: false,
@@ -5437,15 +5469,25 @@ pub(crate) mod linux {
                 target.as_os_str().as_bytes(),
             )
         });
-        let journal = if fixed_matches_target {
-            fixed_journal.clone().map(|journal| BackupJournalCandidate {
-                journal,
-                fixed: true,
-                archive_path: None,
-            })
+        let fixed_candidate = if fixed_matches_target {
+            fixed_journal
+                .clone()
+                .zip(fixed_bytes.clone())
+                .map(|(journal, frame_bytes)| BackupJournalCandidate {
+                    journal,
+                    frame_bytes,
+                    fixed: true,
+                    archive_path: None,
+                })
         } else {
-            read_archived_backup_journal_for_target(&sidecar, &target, visible_install.as_ref())?
+            None
         };
+        let journal = read_archived_backup_journal_for_target(
+            &sidecar,
+            &target,
+            visible_install.as_ref(),
+            fixed_candidate,
+        )?;
 
         // No byte-content heuristic ever upgrades a journal into evidence
         // here. Attribution questions — "is this active file the interrupted
@@ -9848,6 +9890,78 @@ options edns0
                 fs::read(&active).unwrap(),
                 user_b,
                 "only the archive belonging to visible install B may be adopted; A stays manual evidence"
+            );
+            drop(registration_c);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r29 P0-1 red: target binding alone does not make the fixed slot
+        /// the visible episode's evidence. When an older install's journal is
+        /// moved back into that slot, the cold archive carrying the visible
+        /// guard's install identity still wins.
+        #[test]
+        fn visible_guard_identity_archive_beats_an_older_fixed_journal() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("visible-identity-fixed-preemption");
+            let target = super::canonical_target(&active);
+            let user_a = b"nameserver 192.0.2.1\n";
+            let user_b = b"nameserver 192.0.2.2\n";
+            fs::write(&active, user_a).unwrap();
+
+            let control_a = LinuxGuardInstallControl::new();
+            cancel_after_fill_for_test(&active, control_a.clone());
+            let result_a = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_a,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            );
+            assert!(result_a.is_err() || result_a.unwrap().is_none());
+            assert_eq!(fs::read(&active).unwrap(), user_a);
+
+            fs::write(&active, user_b).unwrap();
+            let control_b = LinuxGuardInstallControl::new();
+            let (backup_b, registration_b, generation_b) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_b,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(generation_b, 2);
+            assert!(super::has_complete_guard_frame(&fs::read(&active).unwrap()));
+            // The fixed slot is externally moved back to cancelled install
+            // A's valid target-bound journal while B's complete guard remains
+            // visible and B's identity-bound cold archive survives.
+            fs::write(
+                &sidecar,
+                install_bound_target_journal(&target, user_a, 1),
+            )
+            .unwrap();
+            drop(backup_b);
+            drop(registration_b);
+
+            let control_c = LinuxGuardInstallControl::new();
+            let (backup_c, registration_c, generation_c) = install_guard_at(
+                "198.18.0.4".parse().unwrap(),
+                &control_c,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar,
+            )
+            .expect("the visible guard's identity-bound archive must beat the stale fixed journal")
+            .unwrap();
+            restore_owned(&backup_c, generation_c).unwrap();
+
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                user_b,
+                "fixed journal target matching must not preempt the visible install's archive"
             );
             drop(registration_c);
             reset_generations();

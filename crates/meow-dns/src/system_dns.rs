@@ -1426,6 +1426,133 @@ pub(crate) mod linux {
         Ok(bytes)
     }
 
+    const GUARD_GENERATION_LINE: &str = "# meow-rs-guard-generation: ";
+    const GUARD_OWNER_LINE: &str = "# meow-rs-guard-owner: ";
+
+    /// Strictly parse the identity the listener embeds at the head of a
+    /// current guard frame. Legacy frames have no such lines and deliberately
+    /// yield no identity rather than a failure.
+    fn guard_frame_identity(
+        text: &str,
+    ) -> Option<meow_common::SystemDnsBackupInstallIdentity> {
+        let rest = text.strip_prefix(GUARD_MARKER)?.strip_prefix('\n')?;
+        let rest = rest.strip_prefix(GUARD_GENERATION_LINE)?;
+        let (generation, rest) = rest.split_once('\n')?;
+        let generation = generation.parse::<u64>().ok()?;
+        let owner = rest.strip_prefix(GUARD_OWNER_LINE)?;
+        let (owner, _) = owner.split_once('\n')?;
+        (!owner.is_empty()).then(|| meow_common::SystemDnsBackupInstallIdentity {
+            generation,
+            owner: owner.as_bytes().to_vec(),
+        })
+    }
+
+    fn archive_digest(text: &str) -> bool {
+        text.len() == 64
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
+
+    /// Recognize the target-archive filename grammar without deriving the
+    /// digest itself. The journal's embedded target bytes remain the actual
+    /// authentication check; the filename grammar only keeps this scan away
+    /// from unrelated operator files.
+    fn target_archive_candidate_name(name: &str) -> bool {
+        let Some((_, rest)) = name.rsplit_once(".target-") else {
+            return false;
+        };
+        if archive_digest(rest) {
+            return true;
+        }
+        let Some((target_digest, payload_digest)) = rest.split_once(".payload-") else {
+            return false;
+        };
+        archive_digest(target_digest) && archive_digest(payload_digest)
+    }
+
+    /// Directories in which a current target archive can exist in every
+    /// sidecar layout the writer has ever used. This read-only scan does not
+    /// trust filenames beyond the archive grammar: every candidate must
+    /// decode as a journal for the same canonical target and carry the
+    /// visible install identity.
+    fn adoption_scan_dirs(target: &std::path::Path, sidecar: &std::path::Path) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for base in [
+            sidecar.to_path_buf(),
+            canonical_target(sidecar),
+            target.to_path_buf(),
+        ] {
+            if let Some(parent) = base.parent().map(PathBuf::from) {
+                if !dirs.contains(&parent) {
+                    dirs.push(parent);
+                }
+            }
+        }
+        dirs
+    }
+
+    /// Whether cold evidence proves that the visible install adopted exactly
+    /// the fixed journal's decoded baseline. Retakeover intentionally leaves
+    /// a predecessor journal in the fixed slot so cancellation can roll back
+    /// to a consistent predecessor pair; once the successor frame is visible,
+    /// that journal is valid online only when the successor's own
+    /// identity-bound archive carries the same target, state, and payload.
+    fn adoption_archive_proves_fixed_journal(
+        sidecar: &std::path::Path,
+        target: &std::path::Path,
+        fixed: &meow_common::SystemDnsBackupJournal,
+        visible: &meow_common::SystemDnsBackupInstallIdentity,
+    ) -> bool {
+        let target_bytes = target.as_os_str().as_encoded_bytes();
+        for dir in adoption_scan_dirs(target, sidecar) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    continue;
+                }
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if !target_archive_candidate_name(name) {
+                    continue;
+                }
+                let Ok(bytes) = read_sidecar_nonblocking(&entry.path()) else {
+                    continue;
+                };
+                let Some(journal) = meow_common::decode_system_dns_backup_journal(&bytes) else {
+                    continue;
+                };
+                if journal.install.as_ref() == Some(visible)
+                    && journal.target.as_deref() == Some(target_bytes)
+                    && journal.state == fixed.state
+                    && journal.payload == fixed.payload
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn fixed_journal_matches_visible_guard(
+        sidecar: &std::path::Path,
+        target: &std::path::Path,
+        journal: &meow_common::SystemDnsBackupJournal,
+        visible: Option<&meow_common::SystemDnsBackupInstallIdentity>,
+    ) -> bool {
+        let Some(visible) = visible else {
+            // Pre-v3 guard frames expose no install identity. Their legacy
+            // target-bound sidecar behavior is retained for upgrade recovery.
+            return true;
+        };
+        journal.install.as_ref() == Some(visible)
+            || adoption_archive_proves_fixed_journal(sidecar, target, journal, visible)
+    }
+
     impl SystemDnsBackend for LinuxBackend {
         fn discover(
             &self,
@@ -1521,6 +1648,22 @@ pub(crate) mod linux {
                         "guard sidecar baseline belongs to another resolv.conf target",
                     )));
                 }
+                let visible_install = guard_frame_identity(&active);
+                if visible_install.is_none() && active.contains(GUARD_GENERATION_LINE) {
+                    return Err(SystemDnsError::Empty(Arc::from(
+                        "guard frame install identity is present but not parseable",
+                    )));
+                }
+                if !fixed_journal_matches_visible_guard(
+                    &self.sidecar,
+                    &target,
+                    &journal,
+                    visible_install.as_ref(),
+                ) {
+                    return Err(SystemDnsError::Empty(Arc::from(
+                        "guard sidecar baseline is not bound to or adopted by the visible guard install",
+                    )));
+                }
                 if !active_target_bytes_unchanged(&self.active, &target, active.as_bytes()) {
                     return Err(SystemDnsError::Stale);
                 }
@@ -1567,8 +1710,90 @@ pub(crate) mod linux {
     mod tests {
         use super::*;
         use std::io::Write;
+        use std::path::Path;
 
         static RESIDUAL_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+        fn complete_guard_frame(generation: u64, owner: &str) -> String {
+            format!(
+                "{GUARD_MARKER}\n# meow-rs-guard-generation: {generation}\n# meow-rs-guard-owner: {owner}\nnameserver 198.18.0.2\n# meow-rs-guard-end\n"
+            )
+        }
+
+        fn install_bound_journal(
+            target: &Path,
+            payload: &[u8],
+            generation: u64,
+            owner: &str,
+        ) -> Vec<u8> {
+            meow_common::encode_system_dns_backup_journal_for_install(
+                meow_common::SystemDnsJournalState::Guarded,
+                target.as_os_str().as_encoded_bytes(),
+                generation,
+                owner.as_bytes(),
+                payload,
+            )
+        }
+
+        /// r29 P0-1 red: target binding is necessary but not sufficient once
+        /// the visible guard carries an install identity. A valid fixed-slot
+        /// journal left by another install must not supply system DNS.
+        #[test]
+        fn complete_guard_rejects_fixed_journal_from_another_install() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            let target = fs::canonicalize(&active.parent().unwrap()).unwrap().join("resolv.conf");
+            fs::write(&active, complete_guard_frame(2, "owner-b")).unwrap();
+            fs::write(
+                &sidecar,
+                install_bound_journal(&target, b"nameserver 192.0.2.1\n", 1, "owner-a"),
+            )
+            .unwrap();
+
+            let result = LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default());
+            assert!(
+                matches!(result, Err(SystemDnsError::Empty(_))),
+                "another install's fixed journal must not be dialed: {result:?}"
+            );
+        }
+
+        /// Retakeover deliberately keeps the predecessor journal in the fixed
+        /// slot. It remains usable only because the visible successor's cold
+        /// archive carries the same target/state/payload as explicit adoption
+        /// evidence.
+        #[test]
+        fn predecessor_fixed_journal_requires_visible_install_adoption_archive() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            let target = fs::canonicalize(&active.parent().unwrap()).unwrap().join("resolv.conf");
+            let payload = b"nameserver 192.0.2.1\n";
+            fs::write(&active, complete_guard_frame(2, "owner-b")).unwrap();
+            fs::write(
+                &sidecar,
+                install_bound_journal(&target, payload, 1, "owner-a"),
+            )
+            .unwrap();
+            fs::write(
+                dir.path().join(format!(
+                    "backup.target-{}.payload-{}",
+                    "a".repeat(64),
+                    "b".repeat(64)
+                )),
+                install_bound_journal(&target, payload, 2, "owner-b"),
+            )
+            .unwrap();
+
+            let read = LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .expect("the visible install's archive proves the retained predecessor baseline");
+            assert_eq!(
+                read.servers,
+                vec![SystemDnsServer::new("192.0.2.1".parse().unwrap())]
+            );
+        }
 
         #[test]
         fn active_file_precedes_sidecar() {
