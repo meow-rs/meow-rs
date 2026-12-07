@@ -2629,19 +2629,6 @@ pub(crate) mod linux {
         bytes.starts_with(MARKER.as_bytes()) || has_guard_prefix(bytes)
     }
 
-    /// Any byte-level proof that meow's guard frame was written to this file.
-    /// A legacy interrupted write can be a hybrid whose leading bytes are user
-    /// configuration while the generation or end lines survive in the tail.
-    fn has_guard_write_evidence(bytes: &[u8]) -> bool {
-        active_is_guard_residue(bytes)
-            || bytes
-                .windows(GENERATION_LINE.len())
-                .any(|window| window == GENERATION_LINE.as_bytes())
-            || bytes
-                .windows(GENERATION_END.len())
-                .any(|window| window == GENERATION_END.as_bytes())
-    }
-
     use meow_common::SystemDnsJournalState as JournalState;
     type BackupJournal = meow_common::SystemDnsBackupJournal;
 
@@ -4145,23 +4132,14 @@ pub(crate) mod linux {
                     (public_recovery_payload(), false)
                 }
             }
-        } else if has_guard_write_evidence(&current) {
-            // The file neither is guard residue nor carries a complete frame,
-            // yet meow guard-write lines survive in it: a hybrid left by an
-            // interrupted legacy restore whose journal could not be trusted
-            // (identity-less or missing). Adopting these bytes as the
-            // baseline would restore meow's own frame fragments on exit, so
-            // fail closed on the loud public payload instead.
-            super::warn!(
-                "tun dns-guard: /etc/resolv.conf carries fragments of a meow guard frame \
-                 but no journal can prove the interrupted restore; will restore public \
-                 resolvers on exit — reconfigure your resolver manually if needed"
-            );
-            (public_recovery_payload(), false)
         } else {
             // A clean unmarked file is either the normal user configuration
             // or a network manager's external replacement. In both cases it,
-            // not a stale pre-meow journal, is the current baseline. The
+            // not a stale pre-meow journal, is the current baseline. Inert
+            // guard-comment fragments elsewhere in the file cannot change
+            // that decision: once byte-level attribution is undecidable,
+            // confiscating a valid configuration is worse than preserving
+            // comment residue inside it. The
             // platform contract has one shared sidecar pathname, so making it
             // describe this active target can evict another target's old
             // journal; v2 target binding is what prevents that displaced or
@@ -7741,11 +7719,23 @@ options edns0
             .unwrap();
 
             let backup =
-                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).unwrap();
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar)
+                    .unwrap();
             assert_ne!(
                 backup.content, payload,
                 "a byte shape any legitimate edit can reproduce must never attribute \
                  the targetless journal — the payload is operator evidence, not a baseline"
+            );
+            assert_eq!(
+                backup.content, edited,
+                "an unmarked active file with valid user configuration remains the baseline: \
+                 inert guard-comment fragments cannot authorize discarding it"
+            );
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                edited,
+                "normal shutdown must restore the valid user configuration byte-for-byte"
             );
             let _ = fs::remove_dir_all(root);
         }
