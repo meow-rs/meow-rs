@@ -2892,7 +2892,7 @@ async fn exchange_system(
     deadline: Option<tokio::time::Instant>,
     timeout: Duration,
 ) -> Result<Message, ClientError> {
-    use futures::stream::{FuturesUnordered, StreamExt};
+    use futures::stream::FuturesUnordered;
 
     match servers {
         [] => return Err(no_system_dns_servers()),
@@ -2900,10 +2900,26 @@ async fn exchange_system(
         _ => {}
     }
 
-    let mut pending: FuturesUnordered<_> = servers
+    let pending: FuturesUnordered<_> = servers
         .iter()
         .map(|&addr| udp_exchange(addr, wire, expected))
         .collect();
+    return race_system_exchanges(pending, deadline, timeout).await;
+}
+
+/// Shared body of the multi-system-server race, split from socket creation
+/// so the expiry/error-selection contract can be exercised with
+/// deterministic simulated transport failures.
+async fn race_system_exchanges<F>(
+    mut pending: futures::stream::FuturesUnordered<F>,
+    deadline: Option<tokio::time::Instant>,
+    timeout: Duration,
+) -> Result<Message, ClientError>
+where
+    F: std::future::Future<Output = Result<Message, ClientError>>,
+{
+    use futures::stream::StreamExt;
+
     let expiry = match deadline {
         Some(deadline) => futures::future::Either::Left(tokio::time::sleep_until(deadline)),
         None => futures::future::Either::Right(std::future::pending::<()>()),
@@ -2935,7 +2951,12 @@ async fn exchange_system(
                         }
                     }
                     Ok(reply) => return Ok(reply),
-                    Err(error) => last_error = Some(error),
+                    // An errno-backed local failure (for example EMFILE
+                    // opening one sibling socket) outranks later context-
+                    // only transport errors. It is the signal the caller's
+                    // local-resource classifier needs (#682); preserving
+                    // only the last error would erase it.
+                    Err(error) => last_error = prefer_errno(last_error, Some(error)),
                 }
             }
             _ = &mut expiry => {
@@ -2944,6 +2965,15 @@ async fn exchange_system(
                 // still parked in `recv`.
                 if let Some(reply) = error_reply {
                     return Ok(reply);
+                }
+                // Expiry must not demote a concrete local errno to the
+                // blackholed sibling's timeout: callers use the errno to
+                // distinguish local resource exhaustion from a failed
+                // upstream/proxy member.
+                if let Some(error) = last_error {
+                    if error.is_errno_backed() {
+                        return Err(error);
+                    }
                 }
                 return Err(ClientError::Timeout(timeout));
             }
@@ -4099,6 +4129,29 @@ mod tests {
             reply.additionals.len(),
             1,
             "the retained error reply must keep the upstream sections"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn system_race_expiry_preserves_simulated_errno() {
+        use futures::stream::FuturesUnordered;
+
+        type Exchange = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Message, ClientError>> + Send>,
+        >;
+        let timeout = Duration::from_millis(200);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let blackhole: Exchange = Box::pin(std::future::pending());
+        let errno: Exchange =
+            Box::pin(async { Err(ClientError::Io(io::Error::from_raw_os_error(EMFILE))) });
+        let pending: FuturesUnordered<_> = [blackhole, errno].into_iter().collect();
+
+        let err = race_system_exchanges(pending, Some(deadline), timeout)
+            .await
+            .expect_err("no server produced a DNS answer");
+        assert!(
+            err.is_errno_backed(),
+            "expiry must preserve the errno-bearing sibling failure, got {err:?}"
         );
     }
 
