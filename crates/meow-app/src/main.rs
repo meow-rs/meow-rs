@@ -101,6 +101,11 @@ struct Args {
     #[arg(long = "ext-ctl-routing-mark")]
     ext_ctl_routing_mark: Option<u32>,
 
+    /// Keep the configured Linux routing mark fixed until the process exits
+    #[cfg(target_os = "linux")]
+    #[arg(long)]
+    pin_routing_mark: bool,
+
     /// Override secret for RESTful API
     #[arg(long = "secret")]
     secret: Option<String>,
@@ -652,6 +657,10 @@ fn run_application_inner(
         // mihomo's `routing-mark` marks every outbound socket, from the first
         // provider fetch on (the deployer's rules exempt it).
         meow_common::set_routing_mark(raw.routing_mark);
+        // External firewall rules may depend on the same exemption as the
+        // managed tproxy tables. Hold the pin across build, reload and shutdown.
+        #[cfg(target_os = "linux")]
+        let _routing_mark_pin = args.pin_routing_mark.then(meow_common::pin_routing_mark);
         // mihomo's `interface-name` (issue #974) binds every outbound
         // socket likewise — installed before the build so the first
         // provider fetch already takes it. A node's own `interface-name`
@@ -3017,6 +3026,19 @@ mod tests {
         tokio::net::TcpListener::bind(("127.0.0.1", free_port))
             .await
             .expect("first address stayed bound — group not released");
+    }
+
+    /// `--pin-routing-mark` exists only where `routing-mark` does.
+    #[test]
+    fn pin_routing_mark_flag_is_linux_only() {
+        let parsed = Args::try_parse_from(["meow", "--pin-routing-mark"]);
+        #[cfg(target_os = "linux")]
+        assert!(parsed.is_ok());
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            parsed.err().expect("Linux-only flag").kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
     }
 
     #[test]

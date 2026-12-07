@@ -10,6 +10,11 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- `--pin-routing-mark` (Linux) keeps the configured `routing-mark` fixed
+  until exit, as meow's managed tproxy rules already do, for deployments whose
+  own firewall rules exempt that mark. A reload that would change it is
+  refused until restart.
+
 - Accept `system` and `system://` DNS upstreams, including the legacy
   `dhcp://system` spelling. Hosts can supply the OS network’s recursive server
   list. System queries use normal DNS over UDP with TCP retry on truncation.

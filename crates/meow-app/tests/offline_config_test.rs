@@ -542,6 +542,42 @@ async fn config_string_run_never_writes_phantom_config() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pin_routing_mark_survives_reload_without_tproxy() {
+    for (pinned, startup_mark) in [(false, ""), (true, ""), (true, "routing-mark: 17")] {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let config = format!(
+            "mixed-port: 0\nexternal-controller: 127.0.0.1:{port}\nrules: ['MATCH,DIRECT']\n"
+        );
+        let original = format!("{config}{startup_mark}\n");
+        std::fs::write(dir.path().join("config.yaml"), &original).unwrap();
+        let args = if pinned {
+            vec!["--pin-routing-mark".into()]
+        } else {
+            vec![]
+        };
+        let mut child = spawn_meow(&args, dir.path());
+        wait_api(port, &mut child).await;
+
+        // A successful reload must leave the startup pin in force for the next one.
+        let changed = format!("{config}routing-mark: 23\n");
+        for (yaml, expected) in [(&original, 204), (&changed, if pinned { 400 } else { 204 })] {
+            std::fs::write(dir.path().join("reload.yaml"), yaml).unwrap();
+            let status = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                raw_http_status(port, "PUT /configs", r#"{"path":"reload.yaml"}"#),
+            )
+            .await
+            .expect("reload timed out")
+            .unwrap();
+            assert_eq!(status, expected, "pinned={pinned}, candidate={yaml}");
+        }
+        child.kill().await.unwrap();
+    }
+}
+
 fn free_port() -> u16 {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
@@ -602,14 +638,19 @@ async fn wait_api(port: u16, child: &mut tokio::process::Child) {
     }
 }
 
-/// Minimal HTTP POST for the e2e above — keeps the test file free of an
-/// HTTP-client dependency; returns the status code.
 async fn raw_http_save(port: u16) -> std::io::Result<u16> {
+    raw_http_status(port, "POST /api/config/save", "").await
+}
+
+/// Send a loopback controller request and read its HTTP status.
+async fn raw_http_status(port: u16, request: &str, body: &str) -> std::io::Result<u16> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-    stream
-        .write_all(b"POST /api/config/save HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .await?;
+    let request = format!(
+        "{request} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await?;
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await?;
     let head = String::from_utf8_lossy(&buf);

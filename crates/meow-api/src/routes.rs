@@ -2697,15 +2697,15 @@ pub fn listener_route_deps_guard(
     Ok(())
 }
 
-/// A candidate that changes `routing-mark` while meow's managed tproxy
-/// rules exempt the current one: applying it would mark meow's own
+/// A candidate that changes `routing-mark` while firewall rules
+/// exempt the current one: applying it would mark meow's own
 /// traffic with a mark nothing exempts, and the rules recapture it.
 fn routing_mark_change_refused(candidate: &RawConfig) -> Option<String> {
     let new = candidate.routing_mark.unwrap_or(0);
     (meow_common::routing_mark_pinned() && new != meow_common::routing_mark()).then(|| {
         format!(
-            "routing-mark cannot change to {new} at runtime: meow's managed tproxy \
-             rules exempt mark {}; restart meow to apply it",
+            "routing-mark cannot change to {new} at runtime: mark {} is pinned for firewall rules; \
+             restart meow to apply it",
             meow_common::routing_mark()
         )
     })
