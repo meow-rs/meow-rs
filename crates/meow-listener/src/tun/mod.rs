@@ -372,6 +372,8 @@ struct TunDevice {
 struct OpenedTunDevice {
     device: tun_rs::AsyncDevice,
     if_index: u32,
+    #[cfg(target_os = "linux")]
+    provenance: LinuxTunProvenance,
 }
 
 #[cfg(target_os = "linux")]
@@ -440,8 +442,24 @@ fn clear_before_confirm_action_for_test() {
 /// blocking resolver-file transaction would otherwise leave that route aimed
 /// at dead pumps.
 struct TunDeviceAddressRetirement {
-    #[allow(dead_code, reason = "keeps the adapter alive while routes are deleted")]
     device: Arc<TunDevice>,
+    #[cfg(target_os = "linux")]
+    provenance: LinuxTunProvenance,
+}
+
+impl Drop for TunDeviceAddressRetirement {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.provenance == LinuxTunProvenance::Created {
+            // A transient device meow created is an owned kernel object even
+            // while a stalled blocking DNS transaction keeps its fd alive.
+            // Bringing only that object down withdraws its kernel-connected
+            // subnet without deleting any address object whose continuity
+            // rtnetlink cannot authenticate. Operator-preexisting devices are
+            // deliberately outside this branch.
+            let _ = self.device.device.enabled(false);
+        }
+    }
 }
 
 /// Route ownership deliberately outside `Arc<TunDevice>`. A blocking
@@ -673,6 +691,8 @@ impl TunListener {
             _ => None,
         };
         let mut device: Option<tun_rs::AsyncDevice> = None;
+        #[cfg(target_os = "linux")]
+        let mut device_provenance: Option<LinuxTunProvenance> = None;
         let mut dev_name = String::new();
         let mut used_addr = base_addr;
         // The IPv6 address the device actually carries: attempt >= 2
@@ -977,6 +997,8 @@ impl TunListener {
                 Ok(OpenedTunDevice {
                     device,
                     if_index,
+                    #[cfg(target_os = "linux")]
+                    provenance,
                 })
                 })();
                 (outcome, attempt_registration)
@@ -988,6 +1010,8 @@ impl TunListener {
                     let OpenedTunDevice {
                         device: d,
                         if_index: idx,
+                        #[cfg(target_os = "linux")]
+                        provenance,
                     } = opened;
                     dev_name = d
                         .name()
@@ -995,6 +1019,10 @@ impl TunListener {
                     used_addr = addr;
                     used_addr6 = inet6.map(|net| net.addr());
                     device = Some(d);
+                    #[cfg(target_os = "linux")]
+                    {
+                        device_provenance = Some(provenance);
+                    }
                     if_index = Some(idx);
                     break;
                 }
@@ -1029,6 +1057,8 @@ impl TunListener {
         // SAFETY: the loop either breaks with `device = Some(...)` and
         // `dev_name` set, or returns `Err` above.
         let device = device.unwrap();
+        #[cfg(target_os = "linux")]
+        let device_provenance = device_provenance.unwrap();
         // SAFETY: set on the same break that sets `device`.
         let if_index = if_index.unwrap();
 
@@ -1183,6 +1213,8 @@ impl TunListener {
             iface_guard,
             device: TunDeviceAddressRetirement {
                 device: Arc::clone(&device),
+                #[cfg(target_os = "linux")]
+                provenance: device_provenance,
             },
         };
 
