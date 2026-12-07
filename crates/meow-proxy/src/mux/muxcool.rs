@@ -1321,6 +1321,9 @@ fn dest_to_socket(dest: &Dest, port: u16, fallback: SocketAddr) -> SocketAddr {
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for PacketConn {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.bound.ip().is_unspecified()
+    }
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let mut rx = self.rx.lock().await;
         loop {

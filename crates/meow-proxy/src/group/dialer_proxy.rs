@@ -103,20 +103,23 @@ fn inner_is_transparent(inner: &Arc<dyn Proxy>) -> bool {
 /// association. `dial_udp_conn` returns `Arc` for multi-consumer
 /// transports (kcptun's pump tasks); a `dial_udp` caller needs only the
 /// trait object.
-struct ArcPacketConn(Arc<dyn ProxyPacketConn>);
+struct ArcPacketConn {
+    conn: Arc<dyn ProxyPacketConn>,
+    delegated: bool,
+}
 
 #[async_trait]
 impl ProxyPacketConn for ArcPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        self.0.read_packet(buf).await
+        self.conn.read_packet(buf).await
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
-        self.0.write_packet(buf, addr).await
+        self.conn.write_packet(buf, addr).await
     }
 
     fn tracked_write_capability(&self) -> bool {
-        self.0.tracked_write_capability()
+        self.conn.tracked_write_capability()
     }
 
     async fn write_packet_tracked(
@@ -125,29 +128,36 @@ impl ProxyPacketConn for ArcPacketConn {
         addr: &SocketAddr,
         writes: &mut Option<meow_common::WritePermitBatch>,
     ) -> Result<usize> {
-        self.0.write_packet_tracked(buf, addr, writes).await
+        self.conn.write_packet_tracked(buf, addr, writes).await
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
-        self.0.local_addr()
+        self.conn.local_addr()
     }
 
     fn close(&self) -> Result<()> {
-        self.0.close()
+        self.conn.close()
     }
 
     async fn writes_quiesced(&self) {
-        self.0.writes_quiesced().await;
+        self.conn.writes_quiesced().await;
     }
 
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
-        self.0.local_udp_destination(requested)
+        self.conn.local_udp_destination(requested)
+    }
+
+    fn udp_target_is_delegated(&self) -> bool {
+        // The transparent adapter made the delegation decision at dispatch
+        // time; the front conn cannot reconstruct a literal fallback after
+        // the fact, so this boundary's answer is authoritative.
+        self.delegated
     }
 
     /// A pure shim — the inner conn's own poll capability, passed
     /// through untouched.
     fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn PollPacketConn>> {
-        Arc::clone(&self.0).poll_packet_conn()
+        Arc::clone(&self.conn).poll_packet_conn()
     }
 }
 
@@ -342,6 +352,7 @@ impl ProxyAdapter for DialerProxyAdapter {
         let dispatch = lease
             .dial(dialer.dial_udp_conn_dispatch(target.clone(), internal))
             .await;
+        let mut delegated = matches!(&target, UdpTarget::Name { .. });
         let dispatch = match dispatch {
             Ok(dispatch) => dispatch,
             Err(e) => {
@@ -362,6 +373,7 @@ impl ProxyAdapter for DialerProxyAdapter {
                     }
                     _ => return Err(MeowError::io_with("dialer-proxy udp", e)),
                 };
+                delegated = false;
                 lease
                     .dial(dialer.dial_udp_conn_dispatch(fallback, internal))
                     .await
@@ -371,7 +383,10 @@ impl ProxyAdapter for DialerProxyAdapter {
         if let Some(carrier) = dispatch.carrier.clone() {
             super::mark_udp_transparent_delegation(carrier, dispatch.path.clone());
         }
-        Ok(Box::new(ArcPacketConn(dispatch.conn)))
+        Ok(Box::new(ArcPacketConn {
+            conn: dispatch.conn,
+            delegated,
+        }))
     }
 
     /// As a relay hop the chain already defines the path; do not re-apply the

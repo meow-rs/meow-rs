@@ -694,6 +694,10 @@ impl AnytlsPacketConn {
 
 #[async_trait]
 impl ProxyPacketConn for AnytlsPacketConn {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.write_target.is_some()
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         crate::check_not_desynced(&self.poisoned)?;
         let mut reader = self.stream.read_guard().await;

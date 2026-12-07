@@ -961,6 +961,10 @@ struct Socks5UdpConn {
 
 #[async_trait]
 impl ProxyPacketConn for Socks5UdpConn {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.write_target.is_some()
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         // A malformed relay datagram is per-datagram: it is already
         // consumed from the transport, so skip it instead of letting one
@@ -980,8 +984,11 @@ impl ProxyPacketConn for Socks5UdpConn {
                     // A `Name` relay was resolved by the front: only the port
                     // is comparable, since the wire source legitimately
                     // differs from any local resolution.
-                    if !self.relay.src_matches(outer_src)
-                        && !outer_src.ip().to_canonical().is_unspecified()
+                    let unspecified = outer_src.ip().to_canonical().is_unspecified();
+                    if (unspecified
+                        && outer_src.port() != 0
+                        && outer_src.port() != self.relay.port())
+                        || (!unspecified && !self.relay.src_matches(outer_src))
                     {
                         debug!(
                             "socks5 udp: dropped chained datagram from {outer_src} (expected {})",
@@ -2100,19 +2107,24 @@ mod tests {
             .await
             .expect("dial_udp");
 
+        let inner: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        // A domain-form relay source decoded by the front is represented as
+        // an unspecified IP with the reported source port. The port is still
+        // association-level relay evidence: the wrong one must be dropped.
+        let mut junk: UdpFrame = SmallVec::new();
+        encode_udp_header(&mut junk, &inner);
+        junk.extend_from_slice(b"junk");
+        tx.send((junk.to_vec(), "0.0.0.0:9999".parse().unwrap()))
+            .await
+            .unwrap();
         // A datagram arriving from the *front's* resolution of
         // relay.internal — a different IP than any local answer, same port.
-        let inner: SocketAddr = "8.8.8.8:53".parse().unwrap();
         let mut frame: UdpFrame = SmallVec::new();
         encode_udp_header(&mut frame, &inner);
         frame.extend_from_slice(b"reply");
         tx.send((frame.to_vec(), "198.51.100.99:5300".parse().unwrap()))
             .await
             .unwrap();
-        // A foreign source on the wrong port must be dropped.
-        let mut junk: UdpFrame = SmallVec::new();
-        encode_udp_header(&mut junk, &inner);
-        junk.extend_from_slice(b"junk");
         tx.send((junk.to_vec(), "198.51.100.99:9999".parse().unwrap()))
             .await
             .unwrap();

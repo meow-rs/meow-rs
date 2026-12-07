@@ -416,6 +416,10 @@ async fn run_udp_session(
 
 #[async_trait]
 impl ProxyPacketConn for Hy2PacketConn {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.write_target.is_some()
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let mut packets = self.packets.lock().await;
         match packets.recv().await {

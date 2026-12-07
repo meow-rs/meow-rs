@@ -308,9 +308,9 @@ impl ProxyConn for DirectConn {
 // UDP wrapper
 struct DirectPacketConn {
     socket: UdpSocket,
-    /// `Some` when the socket is `connect()`ed to a name-resolved target
-    /// (a chained `UdpTarget::Name`, issue #657): writes ignore the
-    /// advisory arg and reads report the connected peer.
+    /// `Some` when a name-resolved target pinned the write destination
+    /// (a chained `UdpTarget::Name`, issue #657). The socket itself stays
+    /// unconnected so second-endpoint replies remain readable.
     bound: Option<SocketAddr>,
 }
 
@@ -322,9 +322,9 @@ impl ProxyPacketConn for DirectPacketConn {
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         match self.bound {
-            // send_to() with the caller's placeholder arg would fail with
-            // EISCONN on a connected socket.
-            Some(_) => self.socket.send(buf).await.map_err(MeowError::Io),
+            // The write pin is advisory-only: the socket is deliberately
+            // unconnected, so `send_to` preserves unfiltered receive semantics.
+            Some(bound) => self.socket.send_to(buf, bound).await.map_err(MeowError::Io),
             // The socket's family follows the canonical peer
             // (`bind_udp_for_peer`), so a mapped destination is sent as IPv4.
             None => self
@@ -360,9 +360,8 @@ impl ProxyPacketConn for DirectPacketConn {
     }
 
     /// A raw direct socket is the one conn whose answer is local fact:
-    /// `connect()`ed, replies can only come from the bound peer (the
-    /// kernel filters the rest); unbound, `send_to` goes exactly to the
-    /// canonical requested address.
+    /// pinned writes go to the resolved peer; unpinned `send_to` goes exactly
+    /// to the canonical requested address.
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
         Some(match self.bound {
             Some(bound) => bound,
@@ -398,10 +397,10 @@ impl PollPacketConn for DirectPacketConn {
         addr: &SocketAddr,
     ) -> std::task::Poll<Result<usize>> {
         match self.bound {
-            // Same arms as `write_packet`: connected sockets `poll_send`
-            // (a `poll_send_to` with the placeholder arg would be
-            // EISCONN), unbound ones `poll_send_to` the canonical addr.
-            Some(_) => self.socket.poll_send(cx, buf),
+            // Same arms as `write_packet`: pinned writes target the resolved
+            // peer while remaining unconnected; unbound writes use the
+            // canonical caller address.
+            Some(bound) => self.socket.poll_send_to(cx, buf, bound),
             None => self
                 .socket
                 .poll_send_to(cx, buf, meow_common::canonical_socket_addr(*addr)),
@@ -504,19 +503,17 @@ impl ProxyAdapter for DirectAdapter {
                         continue;
                     }
                 };
-                match socket.connect(addr).await {
-                    Ok(()) => {
-                        // A chained QUIC transport can ride this
-                        // association — same receive-buffer headroom as
-                        // the QUIC raw path.
-                        meow_common::enlarge_udp_recv_buffer(&socket);
-                        return Ok(Box::new(DirectPacketConn {
-                            socket,
-                            bound: Some(addr),
-                        }));
-                    }
-                    Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
-                }
+                // Resolve once at dial time, but deliberately do NOT
+                // connect(2) the UDP socket: TFTP-style servers answer
+                // from a second endpoint/port and a connected kernel
+                // socket would discard those replies. `bound` pins only
+                // the write destination; receive semantics stay the
+                // unconnected `recv_from` shape the eager path always had.
+                meow_common::enlarge_udp_recv_buffer(&socket);
+                return Ok(Box::new(DirectPacketConn {
+                    socket,
+                    bound: Some(addr),
+                }));
             }
             return Err(MeowError::Io(last_err.unwrap_or_else(|| {
                 std::io::Error::new(
@@ -910,17 +907,18 @@ mod tests {
     }
 
     /// Front role: a chained `UdpTarget::Name` arrives as host-only UDP
-    /// metadata (issue #657). Direct is the terminal hop — it resolves via
-    /// the adapter's configured resolver and returns a *connected* socket
-    /// whose write arg is advisory.
+    /// metadata (issue #657). Direct resolves once and pins writes to that
+    /// answer, but the socket stays unconnected so TFTP-style cross-port
+    /// replies are not filtered by the kernel.
     #[tokio::test]
-    async fn dial_udp_host_only_resolves_and_connects() {
+    async fn dial_udp_host_only_resolves_and_accepts_cross_port_reply() {
         let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = echo.local_addr().unwrap().port();
         let echo_task = tokio::spawn(async move {
             let mut buf = [0u8; 16];
             let (n, src) = echo.recv_from(&mut buf).await.unwrap();
-            echo.send_to(&buf[..n], src).await.unwrap();
+            let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            second.send_to(&buf[..n], src).await.unwrap();
         });
 
         let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
@@ -951,7 +949,12 @@ mod tests {
         let mut buf = [0u8; 16];
         let (n, src) = conn.read_packet(&mut buf).await.expect("read");
         assert_eq!(&buf[..n], b"ping");
-        assert_eq!(src, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        assert_eq!(src.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(
+            src.port(),
+            port,
+            "the fixture must answer from a second endpoint"
+        );
         echo_task.await.unwrap();
     }
 

@@ -41,6 +41,7 @@ pub(super) struct VmessPacketConn {
     writer_arc: Arc<Mutex<(WriteHalf<Half>, BodyCipher)>>,
     poisoned: AtomicBool,
     remote: SocketAddr,
+    delegated: bool,
 }
 
 impl VmessPacketConn {
@@ -50,6 +51,7 @@ impl VmessPacketConn {
         sealed: &SealedHeader,
         security: Security,
         remote: SocketAddr,
+        delegated: bool,
     ) -> Self {
         let (resp_key, resp_iv) = response_body_keys(&sealed.req_key, &sealed.req_iv);
         let (rd, wr) = tokio::io::split(stream);
@@ -69,12 +71,16 @@ impl VmessPacketConn {
             ))),
             poisoned: AtomicBool::new(false),
             remote,
+            delegated,
         }
     }
 }
 
 #[async_trait]
 impl ProxyPacketConn for VmessPacketConn {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.delegated
+    }
     /// Returns the bound destination as the source: VMess UDP carries no
     /// per-packet address (unspecified IP when the destination is a name).
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {

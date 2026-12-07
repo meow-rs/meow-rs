@@ -1537,6 +1537,10 @@ impl SsPacketConn {
 
 #[async_trait]
 impl ProxyPacketConn for SsPacketConn {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.write_target.is_some()
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         match &self.io {
             SsUdpIo::Raw(socket) => {

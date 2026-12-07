@@ -2499,6 +2499,10 @@ impl ProxyPacketConn for CountedHopPacketConn {
         self.conn.local_udp_destination(requested)
     }
 
+    fn udp_target_is_delegated(&self) -> bool {
+        self.conn.udp_target_is_delegated()
+    }
+
     /// The counting wrapper keeps the inner conn's fast path *through
     /// itself*: handing out the inner handle would let a `PacketConnSocket`
     /// move datagrams the hop counters never see.
