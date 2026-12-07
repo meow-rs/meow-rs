@@ -2347,11 +2347,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn operator_reenables_persistent_device_for_test() -> io::Result<()> {
         run_ip_for_test(&["link", "set", "dev", "meowpersist0", "up"])?;
+        // Link-down can make the kernel withdraw IPv6 addresses before meow
+        // ever runs. The interposed operator therefore restores its complete
+        // address configuration, including the address meow requires but does
+        // not own, when bringing the persistent device back up.
         run_ip_for_test(&[
             "-6",
             "addr",
             "replace",
             "fd00:250::2/64",
+            "dev",
+            "meowpersist0",
+        ])?;
+        run_ip_for_test(&[
+            "-6",
+            "addr",
+            "replace",
+            "fd00:250::1/64",
             "dev",
             "meowpersist0",
         ])
@@ -2794,8 +2806,13 @@ mod tests {
         super::hide_confirmed_networks_for_test();
         super::set_before_confirm_action_for_test(operator_reenables_persistent_device_for_test);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let listener = persistent_probe_listener_for_test(1500, "stale-enable-probe")
-            .with_readiness_signal(ready_tx);
+        // Use the IPv4-only shape here: Linux itself withdraws IPv6 state
+        // while the persistent interface is down, so requiring IPv6 would
+        // fail the new read-only preexisting-device validation before the
+        // enable/confirmation window this probe exists to exercise.
+        let mut listener = persistent_probe_listener_for_test(1500, "stale-enable-probe");
+        listener.cfg.inet6_address = None;
+        let listener = listener.with_readiness_signal(ready_tx);
         let run = tokio::spawn(listener.run());
         let outcome = timeout(Duration::from_secs(15), ready_rx).await;
         super::clear_hidden_confirmed_networks_for_test();
