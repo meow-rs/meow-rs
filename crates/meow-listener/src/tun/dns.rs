@@ -9684,7 +9684,7 @@ options edns0
             fs::create_dir(&olddir).unwrap();
             fs::create_dir(&newdir).unwrap();
             let new_sidecar = newdir.join("new-backup");
-            super::write_archive_dir_index(&new_sidecar, &[olddir.clone()], None).unwrap();
+            super::write_archive_dir_index(&new_sidecar, std::slice::from_ref(&olddir), None).unwrap();
             let a = "a".repeat(64);
             let b = "b".repeat(64);
             let temp = olddir.join(format!(".old-backup.target-{a}.payload-{b}.meow-123-4.tmp"));
@@ -9719,9 +9719,8 @@ options edns0
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .expect("archive comparison blocked behind the FIFO occupant");
             assert!(result.is_err());
-            assert_eq!(
+            assert!(
                 fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
-                true,
                 "the foreign FIFO occupant must survive untouched"
             );
             let _ = fs::remove_dir_all(root);
