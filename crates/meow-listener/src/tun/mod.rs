@@ -391,6 +391,27 @@ fn clear_hidden_confirmed_networks_for_test() {
     HIDE_CONFIRMED_NETWORKS.store(false, Ordering::SeqCst);
 }
 
+/// Test-only interposition immediately before the post-write address
+/// confirmation. Real-device probes use it to model a network manager that
+/// changes operator state after meow captured its initial evidence.
+#[cfg(all(test, target_os = "linux"))]
+static BEFORE_CONFIRM_ACTION_FOR_TEST: std::sync::Mutex<Option<fn() -> io::Result<()>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(all(test, target_os = "linux"))]
+fn set_before_confirm_action_for_test(action: fn() -> io::Result<()>) {
+    *BEFORE_CONFIRM_ACTION_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(action);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn clear_before_confirm_action_for_test() {
+    *BEFORE_CONFIRM_ACTION_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 /// Device owner for route teardown. On Linux the ownership owner is declared
 /// before the retained adapter clone, so kernel-confirmed meow-owned address
 /// objects are retired before the adapter itself is released. The connected
@@ -875,6 +896,13 @@ impl TunListener {
                                     )));
                                 }
                             }
+                        }
+                        #[cfg(test)]
+                        if let Some(action) = *BEFORE_CONFIRM_ACTION_FOR_TEST
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        {
+                            action()?;
                         }
                         // The ACK is the create/delete result, but readiness
                         // also needs positive evidence that every required
@@ -2191,6 +2219,97 @@ mod tests {
             .is_some_and(|flags| flags & 1 != 0)
     }
 
+    #[cfg(target_os = "linux")]
+    fn run_ip_for_test(args: &[&str]) -> io::Result<()> {
+        let status = std::process::Command::new("ip")
+            .args(args)
+            .status()
+            .map_err(|error| io::Error::other(format!("failed to execute ip {args:?}: {error}")))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "ip {args:?} exited with {status}"
+            )))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restore_persistent_probe_device_for_test() {
+        let _ = run_ip_for_test(&["link", "set", "dev", "meowpersist0", "mtu", "1500"]);
+        let _ = run_ip_for_test(&["link", "set", "dev", "meowpersist0", "up"]);
+        let _ = run_ip_for_test(&["addr", "replace", "172.31.250.1/30", "dev", "meowpersist0"]);
+        let _ = run_ip_for_test(&[
+            "-6",
+            "addr",
+            "replace",
+            "fd00:250::2/64",
+            "dev",
+            "meowpersist0",
+        ]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn interface_has_network_netlink_for_test(
+        name: &str,
+        network: netconfig_rs::ipnet::IpNet,
+    ) -> bool {
+        (|| -> io::Result<bool> {
+            let interface = netconfig_rs::Interface::try_from_name(name)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let if_index = interface
+                .index()
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let mut socket = super::linux_address::AddressSocket::new()?;
+            Ok(socket.networks(if_index)?.contains(&network))
+        })()
+        .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn persistent_probe_prerequisites_for_test() -> bool {
+        let operator_v4: netconfig_rs::ipnet::IpNet = "172.31.250.1/30".parse().unwrap();
+        let operator_v6: netconfig_rs::ipnet::IpNet = "fd00:250::2/64".parse().unwrap();
+        std::path::Path::new("/dev/net/tun").exists()
+            && interface_is_up_for_test("meowpersist0")
+            && interface_has_network_netlink_for_test("meowpersist0", operator_v4)
+            && interface_has_network_netlink_for_test("meowpersist0", operator_v6)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn operator_reenables_persistent_device_for_test() -> io::Result<()> {
+        run_ip_for_test(&["link", "set", "dev", "meowpersist0", "up"])?;
+        run_ip_for_test(&[
+            "-6",
+            "addr",
+            "replace",
+            "fd00:250::2/64",
+            "dev",
+            "meowpersist0",
+        ])
+    }
+
+    #[cfg(target_os = "linux")]
+    fn persistent_probe_listener_for_test(mtu: u16, label: &str) -> super::TunListener {
+        super::TunListener::new(
+            crate::test_rule_tunnel(),
+            super::TunListenerConfig {
+                device: Some("meowpersist0".into()),
+                mtu,
+                inet4_address: "172.31.250.1/30".parse().unwrap(),
+                inet6_address: Some("fd00:250::1/64".parse().unwrap()),
+                auto_route: false,
+                route_scope: super::TunRouteScope::Global,
+                outbound_interface: None,
+                dns_hijack: false,
+                udp_timeout: Duration::from_secs(60),
+                max_connections: 0,
+                stack: super::TunStack::Lwip,
+            },
+            label.into(),
+        )
+    }
+
     /// Linux cannot treat a missing OS-resolver redirect as an active guard:
     /// both the file-algebra error and a cancelled/not-active install must
     /// fail TUN startup rather than let readiness report a silent illusory
@@ -2424,6 +2543,220 @@ mod tests {
         eprintln!(
             "PERSISTENT_TUN_PROBE_OK: {expected_v4} and {expected_v6} on {name} survived listener teardown"
         );
+    }
+
+    /// r27 P0-1 behavioral probe: a lowered MTU must not be applied before
+    /// ownership evidence. On a reused persistent device carrying operator
+    /// state, the mismatch is a startup failure rather than a destructive
+    /// NETDEV_CHANGEMTU event.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mtu_mismatch_fails_without_sacrificing_operator_ipv6() {
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!("SKIP MTU-mismatch probe: set MEOW_TEST_REAL_TUN=1");
+            return;
+        }
+        restore_persistent_probe_device_for_test();
+        if !persistent_probe_prerequisites_for_test() {
+            eprintln!(
+                "SKIP MTU-mismatch probe: preconfigure meowpersist0 as in the persistent probe"
+            );
+            return;
+        }
+        let operator_v6: netconfig_rs::ipnet::IpNet = "fd00:250::2/64".parse().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let listener = persistent_probe_listener_for_test(1200, "mtu-mismatch-probe")
+            .with_readiness_signal(ready_tx);
+        let run = tokio::spawn(listener.run());
+        let outcome = timeout(Duration::from_secs(15), ready_rx).await;
+        let failed = matches!(&outcome, Ok(Ok(super::TunReady::Failed(_))));
+        if !failed {
+            run.abort();
+        }
+        let _ = run.await;
+        let operator_v6_survived =
+            interface_has_network_netlink_for_test("meowpersist0", operator_v6);
+        let mtu = std::fs::read_to_string("/sys/class/net/meowpersist0/mtu")
+            .ok()
+            .and_then(|mtu| mtu.trim().parse::<u32>().ok());
+        restore_persistent_probe_device_for_test();
+        assert!(
+            failed,
+            "a persistent device whose MTU differs must fail startup instead of applying SIOCSIFMTU first"
+        );
+        assert_eq!(mtu, Some(1500), "the operator MTU must remain unchanged");
+        assert!(
+            operator_v6_survived,
+            "the operator static IPv6 address must survive the rejected MTU change"
+        );
+        eprintln!("MTU_MISMATCH_PROBE_OK: startup failed and operator IPv6 survived");
+    }
+
+    /// r27 P0-2 behavioral probe: a pre-enable configuration failure must
+    /// not write the initially sampled enable bit. The injected operator
+    /// action happens after that sample and before confirmation failure.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pre_enable_failure_does_not_down_operator_enabled_device() {
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!("SKIP stale-enable probe: set MEOW_TEST_REAL_TUN=1");
+            return;
+        }
+        restore_persistent_probe_device_for_test();
+        if !persistent_probe_prerequisites_for_test() {
+            eprintln!(
+                "SKIP stale-enable probe: preconfigure meowpersist0 as in the persistent probe"
+            );
+            return;
+        }
+        run_ip_for_test(&["link", "set", "dev", "meowpersist0", "down"]).unwrap();
+        super::hide_confirmed_networks_for_test();
+        super::set_before_confirm_action_for_test(operator_reenables_persistent_device_for_test);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let listener = persistent_probe_listener_for_test(1500, "stale-enable-probe")
+            .with_readiness_signal(ready_tx);
+        let run = tokio::spawn(listener.run());
+        let outcome = timeout(Duration::from_secs(15), ready_rx).await;
+        super::clear_hidden_confirmed_networks_for_test();
+        super::clear_before_confirm_action_for_test();
+        let failed = matches!(&outcome, Ok(Ok(super::TunReady::Failed(_))));
+        if !failed {
+            run.abort();
+        }
+        let _ = run.await;
+        let operator_v6: netconfig_rs::ipnet::IpNet = "fd00:250::2/64".parse().unwrap();
+        let meow_v6: netconfig_rs::ipnet::IpNet = "fd00:250::1/64".parse().unwrap();
+        let final_up = interface_is_up_for_test("meowpersist0");
+        let operator_v6_survived =
+            interface_has_network_netlink_for_test("meowpersist0", operator_v6);
+        let meow_v6_retired = !interface_has_network_netlink_for_test("meowpersist0", meow_v6);
+        restore_persistent_probe_device_for_test();
+        assert!(
+            failed,
+            "hidden post-write address evidence must make setup fail before enable"
+        );
+        assert!(
+            final_up,
+            "failure before meow's first enable write must not down an operator-enabled device"
+        );
+        assert!(
+            operator_v6_survived,
+            "operator IPv6 added after the initial enable sample must survive setup failure"
+        );
+        assert!(
+            meow_v6_retired,
+            "meow's own confirmed IPv6 addition must retire"
+        );
+        eprintln!("STALE_ENABLE_PROBE_OK: operator-up state and IPv6 survived setup failure");
+    }
+
+    /// r27 P1-1 behavioral probe: an IPv4 label is not the interface name in
+    /// getifaddrs, but the rtnetlink ifindex evidence must still confirm the
+    /// required address and use the operator-selected persistent device.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn labeled_ipv4_on_persistent_device_is_confirmed_by_ifindex() {
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!("SKIP IFA_LABEL probe: set MEOW_TEST_REAL_TUN=1");
+            return;
+        }
+        restore_persistent_probe_device_for_test();
+        if !persistent_probe_prerequisites_for_test() {
+            eprintln!("SKIP IFA_LABEL probe: preconfigure meowpersist0 as in the persistent probe");
+            return;
+        }
+        run_ip_for_test(&["addr", "del", "172.31.250.1/30", "dev", "meowpersist0"]).unwrap();
+        run_ip_for_test(&[
+            "addr",
+            "add",
+            "172.31.250.1/30",
+            "dev",
+            "meowpersist0",
+            "label",
+            "meowpersist0:o",
+        ])
+        .unwrap();
+        let operator_v4: netconfig_rs::ipnet::IpNet = "172.31.250.1/30".parse().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let listener = persistent_probe_listener_for_test(1500, "ifa-label-probe")
+            .with_readiness_signal(ready_tx);
+        let run = tokio::spawn(listener.run());
+        let outcome = timeout(Duration::from_secs(15), ready_rx).await;
+        let ready = matches!(&outcome, Ok(Ok(super::TunReady::Ready { .. })));
+        run.abort();
+        let _ = run.await;
+        let operator_v4_visible =
+            interface_has_network_netlink_for_test("meowpersist0", operator_v4);
+        let _ = run_ip_for_test(&["addr", "del", "172.31.250.1/30", "dev", "meowpersist0"]);
+        let _ = run_ip_for_test(&["addr", "add", "172.31.250.1/30", "dev", "meowpersist0"]);
+        restore_persistent_probe_device_for_test();
+        assert!(
+            ready,
+            "the labeled operator IPv4 address must satisfy rtnetlink ifindex confirmation"
+        );
+        assert!(
+            operator_v4_visible,
+            "the labeled operator IPv4 object must survive probe teardown"
+        );
+        eprintln!("IFA_LABEL_PROBE_OK: labeled IPv4 accepted by ifindex evidence");
+    }
+
+    /// r27 P1-2 behavioral probe: when the kernel mutation is sent but the
+    /// ACK receive path reports ENOBUFS, reconciliation must still bind the
+    /// newly visible object to ownership so setup failure cannot leak it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ack_loss_after_address_create_is_reconciled_and_retired() {
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!("SKIP ACK-loss probe: set MEOW_TEST_REAL_TUN=1");
+            return;
+        }
+        restore_persistent_probe_device_for_test();
+        if !persistent_probe_prerequisites_for_test() {
+            eprintln!("SKIP ACK-loss probe: preconfigure meowpersist0 as in the persistent probe");
+            return;
+        }
+        // Keep failing create reply paths across every retry. Correct
+        // reconciliation retires each uncertain commit, so every attempt
+        // fails honestly; the broken alternative leaks the first IPv6 object,
+        // a later attempt then mistakes it for operator state, and startup
+        // falsely becomes ready.
+        super::linux_address::inject_recv_failure_on_create_for_test(
+            "fd00:250::1/64".parse().unwrap(),
+        );
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let listener = persistent_probe_listener_for_test(1500, "ack-loss-probe")
+            .with_readiness_signal(ready_tx);
+        let run = tokio::spawn(listener.run());
+        let outcome = timeout(Duration::from_secs(15), ready_rx).await;
+        let core_done = match &outcome {
+            Ok(Ok(super::TunReady::Ready { core_done, .. })) => Some(core_done.clone()),
+            _ => None,
+        };
+        // Retries deliberately rotate to fresh devices/addresses after the
+        // uncertain commit. Either terminal startup failure or readiness on a
+        // later generation is acceptable here; the ownership contract is that
+        // the uncertain object on the original persistent device never leaks.
+        run.abort();
+        let _ = run.await;
+        if let Some(mut core_done) = core_done {
+            let _ = timeout(Duration::from_secs(5), core_done.wait_for(|done| *done)).await;
+        }
+        let operator_v6: netconfig_rs::ipnet::IpNet = "fd00:250::2/64".parse().unwrap();
+        let meow_v6: netconfig_rs::ipnet::IpNet = "fd00:250::1/64".parse().unwrap();
+        let operator_v6_survived =
+            interface_has_network_netlink_for_test("meowpersist0", operator_v6);
+        let meow_v6_retired = !interface_has_network_netlink_for_test("meowpersist0", meow_v6);
+        restore_persistent_probe_device_for_test();
+        assert!(
+            meow_v6_retired,
+            "the address whose commit was uncertain but visible must not leak on the persistent device"
+        );
+        assert!(
+            operator_v6_survived,
+            "ACK-loss reconciliation must not disturb operator IPv6 state"
+        );
+        eprintln!("ACK_LOSS_PROBE_OK: unknown commit reconciled and meow IPv6 retired");
     }
 
     /// r26 P1-1/P1-2 red: a required address missing from the post-write

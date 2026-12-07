@@ -21,6 +21,33 @@ use tracing::warn;
 
 const ADD_ADDRESS_FLAGS: u16 = NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
 
+/// Real-device tests can make every exclusive-create reply path for one
+/// address fail with ENOBUFS. The kernel mutation itself has already been
+/// sent, reproducing the ACK-loss state for which commit reconciliation exists.
+#[cfg(test)]
+static INJECT_RECV_FAILURE_NETWORK: std::sync::Mutex<Option<IpNet>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn inject_recv_failure_on_create_for_test(network: IpNet) {
+    *INJECT_RECV_FAILURE_NETWORK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(network);
+}
+
+#[cfg(test)]
+fn injected_recv_failure_for_test(payload: &RouteNetlinkMessage) -> bool {
+    let RouteNetlinkMessage::NewAddress(message) = payload else {
+        return false;
+    };
+    let Some(entry) = address_entry(message.clone()) else {
+        return false;
+    };
+    INJECT_RECV_FAILURE_NETWORK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|network| network == entry.network)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LinkInfo {
     pub(super) flags: LinkFlags,
@@ -145,10 +172,13 @@ impl AddressSocket {
             .into_iter()
             .find_map(|message| match message {
                 RouteNetlinkMessage::NewLink(link) if link.header.index == if_index => {
-                    let mtu = link.attributes.iter().find_map(|attribute| match attribute {
-                        LinkAttribute::Mtu(mtu) => Some(*mtu),
-                        _ => None,
-                    });
+                    let mtu = link
+                        .attributes
+                        .iter()
+                        .find_map(|attribute| match attribute {
+                            LinkAttribute::Mtu(mtu) => Some(*mtu),
+                            _ => None,
+                        });
                     Some(LinkInfo {
                         flags: link.header.flags,
                         mtu,
@@ -215,6 +245,8 @@ impl AddressSocket {
         payload: RouteNetlinkMessage,
         flags: u16,
     ) -> Result<Vec<RouteNetlinkMessage>, RequestFailure> {
+        #[cfg(test)]
+        let inject_recv_failure = injected_recv_failure_for_test(&payload);
         self.sequence += 1;
         let mut header = NetlinkHeader::default();
         header.flags = NLM_F_REQUEST | flags;
@@ -226,6 +258,13 @@ impl AddressSocket {
         self.socket
             .send(&buf, 0)
             .map_err(RequestFailure::before_send)?;
+
+        #[cfg(test)]
+        if flags & NLM_F_CREATE != 0 && inject_recv_failure {
+            return Err(RequestFailure::after_send(io::Error::from_raw_os_error(
+                libc::ENOBUFS,
+            )));
+        }
 
         let mut replies = Vec::new();
         let mut buf = vec![0; 64 * 1024];
@@ -250,18 +289,10 @@ impl AddressSocket {
                 }
                 match msg.payload {
                     NetlinkPayload::Done(done) => {
-                        if done.code != 0 {
-                            return Err(RequestFailure::after_send(io::Error::from_raw_os_error(
-                                -done.code,
-                            )));
-                        }
-                        if msg.header.flags & NLM_F_DUMP_INTR != 0 {
-                            return Err(RequestFailure::after_send(io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "netlink dump was interrupted while it was enumerated",
-                            )));
-                        }
-                        return Ok(replies);
+                        return match validate_dump_done(done.code, msg.header.flags) {
+                            Ok(()) => Ok(replies),
+                            Err(error) => Err(RequestFailure::after_send(error)),
+                        };
                     }
                     NetlinkPayload::Error(error) => {
                         return match error.code {
@@ -281,6 +312,25 @@ impl AddressSocket {
             }
         }
     }
+}
+
+/// Validate the terminal status of a netlink dump. `NLMSG_DONE` is not
+/// inherently success: modern kernels can carry an error code, and a dump
+/// interrupted by concurrent table mutation sets NLM_F_DUMP_INTR. Either
+/// shape is evidence failure, never an empty or partial enumeration.
+fn validate_dump_done(code: i32, flags: u16) -> io::Result<()> {
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(
+            code.checked_abs().unwrap_or(libc::EIO),
+        ));
+    }
+    if flags & NLM_F_DUMP_INTR != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "netlink dump was interrupted while it was enumerated",
+        ));
+    }
+    Ok(())
 }
 
 fn address_entry(message: AddressMessage) -> Option<AddressEntry> {
@@ -525,6 +575,25 @@ mod tests {
         let owned = OwnedAddress::from(entry(network, 10));
         assert!(!entry_is_matching_object(&entry(network, 11), &owned));
         assert!(entry_is_matching_object(&entry(network, 10), &owned));
+    }
+
+    #[test]
+    fn dump_done_status_and_interruption_are_evidence_failures() {
+        assert!(validate_dump_done(0, 0).is_ok());
+        assert_eq!(
+            validate_dump_done(-libc::EINTR, 0)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINTR)
+        );
+        assert_eq!(
+            validate_dump_done(libc::EIO, 0).unwrap_err().raw_os_error(),
+            Some(libc::EIO)
+        );
+        assert_eq!(
+            validate_dump_done(0, NLM_F_DUMP_INTR).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 
     #[test]
