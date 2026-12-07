@@ -2652,12 +2652,27 @@ pub(crate) mod linux {
 
     struct GuardOwnershipLeaseInner {
         path: PathBuf,
-        _file: fs::File,
+        file: std::sync::Mutex<Option<fs::File>>,
+    }
+
+    impl GuardOwnershipLeaseInner {
+        /// Close the kernel lease before removing its pathname. Probe order
+        /// is irrelevant after the close: either the open fails or the flock
+        /// is free, and both mean this ownership episode has ended.
+        fn release(&self) {
+            let file = self
+                .file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            drop(file);
+            let _ = fs::remove_file(&self.path);
+        }
     }
 
     impl Drop for GuardOwnershipLeaseInner {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.path);
+            self.release();
         }
     }
 
@@ -2666,7 +2681,13 @@ pub(crate) mod linux {
     /// still an active ownership episode until that retry finishes.
     #[derive(Clone)]
     struct GuardOwnershipLease {
-        _inner: std::sync::Arc<GuardOwnershipLeaseInner>,
+        inner: std::sync::Arc<GuardOwnershipLeaseInner>,
+    }
+
+    impl GuardOwnershipLease {
+        fn release(&self) {
+            self.inner.release();
+        }
     }
 
     fn acquire_guard_ownership_lease(
@@ -2687,7 +2708,10 @@ pub(crate) mod linux {
             return Err(io::Error::last_os_error());
         }
         Ok(Some(GuardOwnershipLease {
-            _inner: std::sync::Arc::new(GuardOwnershipLeaseInner { path, _file: file }),
+            inner: std::sync::Arc::new(GuardOwnershipLeaseInner {
+                path,
+                file: std::sync::Mutex::new(Some(file)),
+            }),
         }))
     }
 
@@ -4350,6 +4374,14 @@ pub(crate) mod linux {
         ownership_lease: Option<GuardOwnershipLease>,
     }
 
+    impl ResolvConfBackup {
+        fn release_ownership_lease(&self) {
+            if let Some(lease) = &self.ownership_lease {
+                lease.release();
+            }
+        }
+    }
+
     fn public_recovery_payload() -> Vec<u8> {
         b"# meow-rs tun dns-guard: the original /etc/resolv.conf was lost in an\n\
           # unclean shutdown; falling back to public resolvers.\n\
@@ -4623,7 +4655,7 @@ pub(crate) mod linux {
             replace_file_if_current_at(
                 &backup.target,
                 &backup.path,
-                rollback_replacement_bytes(backup),
+                &backup.rollback_content,
                 &backup.installed_content,
                 backup.generation,
             )?;
@@ -5046,9 +5078,11 @@ pub(crate) mod linux {
             debug!(
                 "tun dns-guard: stale generation {generation} no longer owns /etc/resolv.conf; restore skipped"
             );
+            backup.release_ownership_lease();
             return Ok(());
         }
         let restored = restore_unlocked(backup)?;
+        backup.release_ownership_lease();
         ACTIVE_GUARD_GENERATION.store(0, std::sync::atomic::Ordering::SeqCst);
         RETIRED_GUARD_GENERATION.fetch_max(generation, std::sync::atomic::Ordering::SeqCst);
         // `Ok(false)` only proves that this generation's exact bytes are
