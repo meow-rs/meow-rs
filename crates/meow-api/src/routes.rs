@@ -4357,7 +4357,7 @@ async fn spawn_tun_from_raw(
     tunnel: &Tunnel,
     raw: &RawConfig,
     binding: Option<OutboundBinding>,
-    setup_resolver: &meow_dns::Resolver,
+    setup_resolver: &Arc<meow_dns::Resolver>,
 ) -> Result<Option<meow_tunnel::TunHandle>, String> {
     let tun_cfg = match meow_config::parse_tun_config(
         raw.tun.as_ref(),
@@ -4381,7 +4381,7 @@ async fn spawn_tun_from_raw(
     )
     .with_readiness_signal(ready_tx)
     .with_tcp_dns_hijack(tun_cfg.dns_hijack)
-    .with_setup_resolver(Some(setup_resolver));
+    .with_setup_resolver(Some(Arc::clone(setup_resolver)));
     // A broken `sniffer:` section is a parse error like `tun:`'s above,
     // not a warn-and-continue — silently spawning a snifferless TUN while
     // the API still reports success hides the defect (review #887).
@@ -4455,7 +4455,7 @@ async fn spawn_tun_from_raw(
     _tunnel: &Tunnel,
     raw: &RawConfig,
     _binding: Option<OutboundBinding>,
-    _setup_resolver: &meow_dns::Resolver,
+    _setup_resolver: &Arc<meow_dns::Resolver>,
 ) -> Result<Option<meow_tunnel::TunHandle>, String> {
     if raw.tun.as_ref().is_some_and(|t| t.enable) {
         // Err (not Ok(None)) so the off→on reconcile path rolls
@@ -4819,9 +4819,7 @@ async fn swap_config_and_reconcile_tun(
             stop_tun_and_revoke_pending_guard_installs(state).await;
             let binding = preinstalled.take_binding();
             let adopted = binding.is_some();
-            match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref())
-                .await
-            {
+            match spawn_tun_from_raw(&state.tunnel, &candidate, binding, &setup_resolver).await {
                 Ok(Some(handle)) => {
                     tun_handle = Some(handle);
                     adopted_binding = adopted.then(|| preinstalled.interface_changed());
@@ -4863,8 +4861,7 @@ async fn swap_config_and_reconcile_tun(
         stop_tun_and_revoke_pending_guard_installs(state).await;
         let binding = preinstalled.take_binding();
         let adopted = binding.is_some();
-        match spawn_tun_from_raw(&state.tunnel, &candidate, binding, setup_resolver.as_ref()).await
-        {
+        match spawn_tun_from_raw(&state.tunnel, &candidate, binding, &setup_resolver).await {
             Ok(Some(handle)) => {
                 tun_handle = Some(handle);
                 adopted_binding = adopted.then(|| preinstalled.interface_changed());

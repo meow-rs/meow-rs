@@ -435,12 +435,13 @@ pub struct TunListener {
     /// the tunnel's live slot. A reload that changes `dns.fake-ip-range*`
     /// builds the candidate resolver before it is published;
     /// [`Self::with_setup_resolver`] extracts this geometry eagerly so the
-    /// device's gateway/routes come from the generation being committed —
-    /// WITHOUT retaining the resolver itself: a listener that survives a
-    /// DNS-only reload must not pin the retired resolver's caches and
-    /// flush tasks for its whole life (Codex review). Live-traffic
-    /// readers keep following the tunnel slot.
+    /// device's gateway/routes come from the generation being committed.
     setup_geometry: Option<FakeIpGeometry>,
+    /// Bounded candidate-resolver pin used only by DNS hijack until the
+    /// tunnel publishes that very resolver at commit. It is self-releasing
+    /// and therefore does not recreate the lifetime problem the geometry
+    /// snapshot solved.
+    setup_resolver_pin: Option<SetupResolverPin>,
 }
 
 impl TunListener {
@@ -457,6 +458,7 @@ impl TunListener {
             #[cfg(target_os = "linux")]
             linux_guard_control: dns::LinuxGuardInstallControl::new(),
             setup_geometry: None,
+            setup_resolver_pin: None,
         }
     }
 
@@ -483,13 +485,13 @@ impl TunListener {
         self
     }
 
-    /// Override the resolver setup reads for fake-IP geometry — see the
-    /// field's comment. The geometry is extracted NOW so the resolver
-    /// itself is never retained by the listener; `None` (the default)
-    /// keeps reading the tunnel's live resolver, which is also what
-    /// post-setup traffic sees.
-    pub fn with_setup_resolver(mut self, resolver: Option<&meow_dns::Resolver>) -> Self {
-        self.setup_geometry = resolver.map(FakeIpGeometry::extract);
+    /// Override the resolver setup reads for fake-IP geometry and pin the
+    /// same generation for the bounded UDP-hijack startup window. `None`
+    /// (the default) keeps both setup geometry and traffic resolver reads
+    /// on the tunnel's live resolver.
+    pub fn with_setup_resolver(mut self, resolver: Option<Arc<meow_dns::Resolver>>) -> Self {
+        self.setup_geometry = resolver.as_deref().map(FakeIpGeometry::extract);
+        self.setup_resolver_pin = resolver.map(SetupResolverPin::new);
         self
     }
 
@@ -1093,7 +1095,7 @@ impl TunListener {
         // share this gauge: each applies only its own table's deltas, so
         // it always reads the sum of the two tables.
         let udp_flows = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        tasks.spawn(udp::run_udp(
+        tasks.spawn(udp::run_udp_with_setup_resolver(
             self.tunnel.clone(),
             udp_io,
             cfg.dns_hijack,
@@ -1103,9 +1105,10 @@ impl TunListener {
             std::sync::Arc::clone(&udp_flows),
             self.sniffer.clone(),
             self.route_override.clone(),
+            self.setup_resolver_pin.clone(),
         ));
         if let Some(socket) = lwip_udp {
-            tasks.spawn(udp::run_udp(
+            tasks.spawn(udp::run_udp_with_setup_resolver(
                 self.tunnel.clone(),
                 udp::UdpIo::Lwip(socket),
                 cfg.dns_hijack,
@@ -1115,6 +1118,7 @@ impl TunListener {
                 std::sync::Arc::clone(&udp_flows),
                 self.sniffer.clone(),
                 self.route_override.clone(),
+                self.setup_resolver_pin.clone(),
             ));
         }
 
@@ -1596,6 +1600,42 @@ impl FakeIpGeometry {
     }
 }
 
+/// Bounded pin of the resolver whose fake-IP pool a candidate TUN device was
+/// routed for. UDP hijack must allocate in that pool until the commit edge
+/// publishes the same resolver into the tunnel. `Arc::ptr_eq` is the release
+/// condition: the first live read that observes the pinned object drops the
+/// pin, so a committed listener retains no extra resolver generation.
+#[derive(Clone)]
+pub(super) struct SetupResolverPin {
+    inner: Arc<parking_lot::Mutex<Option<Arc<meow_dns::Resolver>>>>,
+}
+
+impl SetupResolverPin {
+    fn new(resolver: Arc<meow_dns::Resolver>) -> Self {
+        Self {
+            inner: Arc::new(parking_lot::Mutex::new(Some(resolver))),
+        }
+    }
+
+    pub(super) fn select(&self, live: Arc<meow_dns::Resolver>) -> Arc<meow_dns::Resolver> {
+        let mut slot = self.inner.lock();
+        let Some(pinned) = slot.as_ref() else {
+            return live;
+        };
+        if Arc::ptr_eq(pinned, &live) {
+            *slot = None;
+            live
+        } else {
+            Arc::clone(pinned)
+        }
+    }
+
+    #[cfg(test)]
+    fn is_released(&self) -> bool {
+        self.inner.lock().is_none()
+    }
+}
+
 /// Main-table fake-IP routes also capture forwarded LAN/container traffic,
 /// which Linux's host-originated policy rules deliberately leave untouched.
 fn fake_ip_route_nets(geometry: &FakeIpGeometry, ipv6: bool) -> Vec<ipnet::IpNet> {
@@ -1967,12 +2007,11 @@ mod tests {
         );
     }
 
-    /// `with_setup_resolver` must snapshot the geometry without keeping
-    /// the resolver: a listener that outlives a DNS-only reload would
-    /// otherwise pin the retired resolver (caches, FileStore flush tasks)
-    /// for its whole lifetime (Codex review).
+    /// `with_setup_resolver` snapshots geometry independently of the
+    /// resolver. The bounded startup pin is not a leak path either: when a
+    /// listener never runs and is dropped, its pin drops with it.
     #[test]
-    fn setup_geometry_does_not_retain_the_resolver() {
+    fn dropping_listener_releases_the_setup_resolver_pin() {
         let resolver = Arc::new(meow_dns::Resolver::new(
             vec![],
             vec![],
@@ -1998,13 +2037,13 @@ mod tests {
             },
             "t".into(),
         )
-        .with_setup_resolver(Some(resolver.as_ref()));
+        .with_setup_resolver(Some(Arc::clone(&resolver)));
         assert!(listener.setup_geometry.is_some());
         drop(listener);
         assert_eq!(
             Arc::strong_count(&resolver),
             1,
-            "the listener must not retain the setup resolver"
+            "dropping a never-run listener must release the setup resolver pin"
         );
     }
 

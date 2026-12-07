@@ -212,6 +212,7 @@ impl Drop for FlowTable {
     }
 }
 
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "the listener's UDP knobs, passed once"
@@ -226,6 +227,37 @@ pub(super) async fn run_udp(
     live_flows: Arc<AtomicUsize>,
     sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
     route_override: Option<meow_common::InboundRouteOverride>,
+) {
+    run_udp_with_setup_resolver(
+        tunnel,
+        io,
+        dns_hijack,
+        udp_timeout,
+        in_name,
+        tun_net,
+        live_flows,
+        sniffer,
+        route_override,
+        None,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the listener's UDP knobs plus the bounded setup-resolver pin, passed once"
+)]
+pub(super) async fn run_udp_with_setup_resolver(
+    tunnel: Tunnel,
+    io: UdpIo,
+    dns_hijack: bool,
+    udp_timeout: Duration,
+    in_name: String,
+    tun_net: TunNets,
+    live_flows: Arc<AtomicUsize>,
+    sniffer: Option<Arc<crate::sniffer::SnifferRuntime>>,
+    route_override: Option<meow_common::InboundRouteOverride>,
+    setup_resolver: Option<super::SetupResolverPin>,
 ) {
     // One owner for the loop's cancellable async work: flows, DNS queries
     // and the lwIP reply pump. Blocking nftset hooks are handled separately.
@@ -303,7 +335,11 @@ pub(super) async fn run_udp(
             continue;
         }
         if dns_hijack && dst.port() == 53 {
-            let resolver = tunnel.resolver();
+            let live = tunnel.resolver();
+            let resolver = match setup_resolver.as_ref() {
+                Some(pin) => pin.select(live),
+                None => live,
+            };
             debug!(
                 "tun dns-hijack: recv {} bytes from {src} to {dst} | {}",
                 data.len(),
@@ -1269,6 +1305,146 @@ mod tests {
             RecordType::A,
         ));
         message.to_bytes().unwrap()
+    }
+
+    fn a_query(id: u16, host: &str) -> Vec<u8> {
+        use hickory_proto::op::Query;
+        use hickory_proto::op::{Message, MessageType, OpCode};
+        use hickory_proto::rr::RecordType;
+        use hickory_proto::serialize::binary::BinEncodable;
+
+        let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        message.add_query(Query::query(host.parse().unwrap(), RecordType::A));
+        message.to_bytes().unwrap()
+    }
+
+    fn fake_pool_resolver(cidr: &str) -> meow_dns::Resolver {
+        let mut resolver = meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        );
+        resolver.set_fakeip_v4(std::sync::Arc::new(
+            meow_dns::Pool::new(
+                cidr.parse().unwrap(),
+                std::sync::Arc::new(meow_dns::MemoryStore::new(64)),
+            )
+            .unwrap(),
+        ));
+        resolver
+    }
+
+    fn first_a(response: &[u8]) -> std::net::Ipv4Addr {
+        use hickory_proto::op::Message;
+        use hickory_proto::rr::RData;
+        use hickory_proto::serialize::binary::BinDecodable;
+
+        Message::from_bytes(response)
+            .unwrap()
+            .answers
+            .iter()
+            .find_map(|record| match &record.data {
+                RData::A(addr) => Some(addr.0),
+                _ => None,
+            })
+            .expect("fake-IP response carries an A answer")
+    }
+
+    /// The candidate resolver's fake-IP pool is the pool the candidate TUN
+    /// routes. Before the commit publishes that resolver, hijack answers must
+    /// allocate from it rather than from the previous live generation. Once
+    /// the same object appears in the tunnel slot the pin releases itself,
+    /// and subsequent resolver generations are followed normally.
+    #[tokio::test]
+    async fn setup_resolver_pin_uses_candidate_pool_until_commit_then_releases() {
+        let old = std::sync::Arc::new(fake_pool_resolver("198.18.0.0/16"));
+        let candidate = std::sync::Arc::new(fake_pool_resolver("198.19.0.0/16"));
+        let tunnel = meow_tunnel::Tunnel::new(old);
+        let pin = super::super::SetupResolverPin::new(std::sync::Arc::clone(&candidate));
+        let (input_tx, incoming) = tokio::sync::mpsc::channel(8);
+        let (replies, mut reply_rx) = tokio::sync::mpsc::channel(8);
+        let task = tokio::spawn(super::run_udp_with_setup_resolver(
+            tunnel.clone(),
+            super::UdpIo::Direct { incoming, replies },
+            true,
+            std::time::Duration::from_secs(5),
+            "tun".to_string(),
+            net(),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            None,
+            None,
+            Some(pin.clone()),
+        ));
+        let client: SocketAddr = "198.19.0.10:53000".parse().unwrap();
+        let original_dst: SocketAddr = "198.19.0.2:53".parse().unwrap();
+        async fn roundtrip(
+            input_tx: &tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
+            reply_rx: &mut tokio::sync::mpsc::Receiver<(Vec<u8>, SocketAddr, SocketAddr)>,
+            id: u16,
+            host: &str,
+            client: SocketAddr,
+            original_dst: SocketAddr,
+        ) -> Vec<u8> {
+            input_tx
+                .send((a_query(id, host), client, original_dst))
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), reply_rx.recv())
+                .await
+                .expect("hijack reply timed out")
+                .expect("reply queue closed")
+                .0
+        }
+
+        let before = roundtrip(
+            &input_tx,
+            &mut reply_rx,
+            1,
+            "before.example",
+            client,
+            original_dst,
+        )
+        .await;
+        assert_eq!(first_a(&before).octets()[..2], [198, 19]);
+        assert!(!pin.is_released());
+
+        tunnel.set_resolver(std::sync::Arc::clone(&candidate), true);
+        let committed = roundtrip(
+            &input_tx,
+            &mut reply_rx,
+            2,
+            "committed.example",
+            client,
+            original_dst,
+        )
+        .await;
+        assert_eq!(first_a(&committed).octets()[..2], [198, 19]);
+        assert!(pin.is_released(), "the commit edge must release the pin");
+
+        tunnel.set_resolver(
+            std::sync::Arc::new(fake_pool_resolver("198.20.0.0/16")),
+            true,
+        );
+        let next = roundtrip(
+            &input_tx,
+            &mut reply_rx,
+            3,
+            "next.example",
+            client,
+            original_dst,
+        )
+        .await;
+        assert_eq!(
+            first_a(&next).octets()[..2],
+            [198, 20],
+            "after release the hijack follows the tunnel's live resolver"
+        );
+        task.abort();
+        let _ = task.await;
     }
 
     async fn drive_hijack(
