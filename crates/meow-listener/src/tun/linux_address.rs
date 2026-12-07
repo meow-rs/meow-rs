@@ -20,41 +20,6 @@ use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr};
 
 const ADD_ADDRESS_FLAGS: u16 = NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
 
-/// Real-device tests can make every exclusive-create reply path for one
-/// address fail with ENOBUFS. The kernel mutation itself has already been
-/// sent, reproducing the ACK-loss state which must fail startup without
-/// claiming ownership of the visible object.
-#[cfg(test)]
-static INJECT_RECV_FAILURE_NETWORK: std::sync::Mutex<Option<IpNet>> = std::sync::Mutex::new(None);
-
-#[cfg(test)]
-pub(super) fn inject_recv_failure_on_create_for_test(network: IpNet) {
-    *INJECT_RECV_FAILURE_NETWORK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(network);
-}
-
-#[cfg(test)]
-pub(super) fn clear_recv_failure_injection_for_test() {
-    *INJECT_RECV_FAILURE_NETWORK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-}
-
-#[cfg(test)]
-fn injected_recv_failure_for_test(payload: &RouteNetlinkMessage) -> bool {
-    let RouteNetlinkMessage::NewAddress(message) = payload else {
-        return false;
-    };
-    let Some(entry) = address_entry(message.clone()) else {
-        return false;
-    };
-    INJECT_RECV_FAILURE_NETWORK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some_and(|network| network == entry.network)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LinkInfo {
     pub(super) flags: LinkFlags,
@@ -250,8 +215,6 @@ impl AddressSocket {
         payload: RouteNetlinkMessage,
         flags: u16,
     ) -> Result<Vec<RouteNetlinkMessage>, RequestFailure> {
-        #[cfg(test)]
-        let inject_recv_failure = injected_recv_failure_for_test(&payload);
         self.sequence += 1;
         let mut header = NetlinkHeader::default();
         header.flags = NLM_F_REQUEST | flags;
@@ -263,13 +226,6 @@ impl AddressSocket {
         self.socket
             .send(&buf, 0)
             .map_err(RequestFailure::before_send)?;
-
-        #[cfg(test)]
-        if flags & NLM_F_CREATE != 0 && inject_recv_failure {
-            return Err(RequestFailure::unknown_commit(
-                io::Error::from_raw_os_error(libc::ENOBUFS),
-            ));
-        }
 
         let mut replies = Vec::new();
         let mut buf = vec![0; 64 * 1024];
