@@ -1491,6 +1491,7 @@ mod tests {
         writes: AtomicUsize,
         inject: tokio::sync::broadcast::Sender<(Bytes, SocketAddr)>,
         local_dest: std::sync::Mutex<Option<SocketAddr>>,
+        evidence_reads: AtomicUsize,
     }
 
     struct HarnessProbeConn {
@@ -1532,6 +1533,7 @@ mod tests {
 
         fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
             let _ = requested;
+            self.probe.evidence_reads.fetch_add(1, Ordering::Relaxed);
             *self.probe.local_dest.lock().unwrap()
         }
     }
@@ -1611,6 +1613,7 @@ mod tests {
             writes: AtomicUsize::new(0),
             inject: tokio::sync::broadcast::channel(64).0,
             local_dest: std::sync::Mutex::new(local_dest),
+            evidence_reads: AtomicUsize::new(0),
         });
         let mut trie = meow_trie::DomainTrie::new();
         for (host, ip) in hosts {
@@ -1898,35 +1901,55 @@ mod tests {
         .await;
 
         // A reply from the conn-answered peer rewrites to the domain…
-        probe
-            .inject
-            .send((Bytes::from_static(b"reply"), real_peer))
-            .unwrap();
+        let before_reply = probe.evidence_reads.load(Ordering::Relaxed);
+        for _ in 0..20 {
+            probe
+                .inject
+                .send((Bytes::from_static(b"reply"), real_peer))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if probe.evidence_reads.load(Ordering::Relaxed) > before_reply {
+                break;
+            }
+        }
+        assert!(probe.evidence_reads.load(Ordering::Relaxed) > before_reply);
         // …while one from any other source — including the pre-dial
-        // resolution — stays a raw IP. The probe conn re-subscribes its
-        // broadcast on every read, so back-to-back injections can race
-        // the resubscribe; space them like the other harness tests do.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        probe
-            .inject
-            .send((
-                Bytes::from_static(b"other"),
-                "10.99.0.1:15353".parse().unwrap(),
-            ))
-            .unwrap();
+        // resolution — stays a raw IP. Retrying until the evidence counter
+        // moves synchronizes with attribution instead of relying on a fixed
+        // resubscribe sleep.
+        let before_other = probe.evidence_reads.load(Ordering::Relaxed);
+        for _ in 0..20 {
+            probe
+                .inject
+                .send((
+                    Bytes::from_static(b"other"),
+                    "10.99.0.1:15353".parse().unwrap(),
+                ))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if probe.evidence_reads.load(Ordering::Relaxed) > before_other {
+                break;
+            }
+        }
+        assert!(probe.evidence_reads.load(Ordering::Relaxed) > before_other);
 
-        // First-write fallback can move the real peer after flow admission.
-        // Evidence is re-read per reply, so the replacement peer rewrites too;
-        // an admission-time snapshot would leave this as a raw IP forever.
+        // Change evidence only after the old reply was attributed.
         *probe.local_dest.lock().unwrap() = Some("10.99.0.3:15353".parse().unwrap());
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        probe
-            .inject
-            .send((
-                Bytes::from_static(b"fallback"),
-                "10.99.0.3:15354".parse().unwrap(),
-            ))
-            .unwrap();
+        let before_fallback = probe.evidence_reads.load(Ordering::Relaxed);
+        for _ in 0..20 {
+            probe
+                .inject
+                .send((
+                    Bytes::from_static(b"fallback"),
+                    "10.99.0.3:15354".parse().unwrap(),
+                ))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if probe.evidence_reads.load(Ordering::Relaxed) > before_fallback {
+                break;
+            }
+        }
+        assert!(probe.evidence_reads.load(Ordering::Relaxed) > before_fallback);
         let frames = client.collect_frames(Duration::from_millis(500)).await;
         let by_payload = |want: &[u8]| {
             frames.iter().find_map(|f| match f {
