@@ -374,20 +374,52 @@ fn linux_network_preexisted(
     preexisting.contains(&network)
 }
 
-/// Decide which device networks this generation may retire. Exact-address
-/// ownership is deliberately pessimistic: an unobserved or prefix-mismatched
-/// network is treated as meow-installed because the builder is about to
-/// replace the device's address set.
+/// The pre-open address evidence for one device attempt. Ownership of a
+/// network is provable only against this snapshot's shape; the failure modes
+/// are deliberately asymmetric because leaking an address meow added is
+/// recoverable operator work while deleting one the operator owned is not.
 #[cfg(target_os = "linux")]
-fn linux_address_retirement_ownership(
-    preexisting: &[netconfig_rs::ipnet::IpNet],
+enum LinuxNetworkSnapshot {
+    /// The device did not exist before the builder opened it: every network
+    /// the install placed on it is meow-installed teardown work.
+    FreshDevice,
+    /// The persistent device pre-existed. Exact networks (address plus
+    /// prefix) absent from this list are meow-installed; everything else is
+    /// operator state, and a different prefix is a different kernel address
+    /// object rather than ownership evidence.
+    Preexisting(Vec<netconfig_rs::ipnet::IpNet>),
+    /// The snapshot itself failed, so ownership is unprovable and nothing
+    /// may be retired. Reading no snapshot as an empty snapshot — the old
+    /// shape — inverted this asymmetry and treated every operator network
+    /// as meow-installed.
+    Unknown,
+}
+
+/// Decide which device networks this generation may retire, as exact kernel
+/// networks (address plus prefix). Exact-address ownership is deliberately
+/// pessimistic against a proven snapshot: an unobserved or prefix-mismatched
+/// network is treated as meow-installed because the builder is about to
+/// replace the device's address set — but only because the snapshot itself
+/// is known to be complete.
+#[cfg(target_os = "linux")]
+fn linux_owned_networks(
+    snapshot: &LinuxNetworkSnapshot,
     ipv4: netconfig_rs::ipnet::IpNet,
     ipv6: Option<netconfig_rs::ipnet::IpNet>,
-) -> (bool, bool) {
-    (
-        !linux_network_preexisted(preexisting, ipv4),
-        ipv6.is_some_and(|network| !linux_network_preexisted(preexisting, network)),
-    )
+) -> Vec<netconfig_rs::ipnet::IpNet> {
+    let candidates = std::iter::once(ipv4).chain(ipv6);
+    match snapshot {
+        LinuxNetworkSnapshot::FreshDevice => candidates.collect(),
+        LinuxNetworkSnapshot::Preexisting(preexisting) => candidates
+            .filter(|network| !linux_network_preexisted(preexisting, *network))
+            .collect(),
+        LinuxNetworkSnapshot::Unknown => {
+            warn!(
+                "tun device address snapshot failed before the device opened;                  ownership of its networks is unprovable, so teardown will leave                  them attached rather than risk deleting operator state"
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Last-field device owner for route teardown. Its Drop runs after the
@@ -398,28 +430,68 @@ fn linux_address_retirement_ownership(
 /// transaction would otherwise leave that route aimed at dead pumps.
 struct TunDeviceAddressRetirement {
     device: Arc<TunDevice>,
-    ipv4: std::net::Ipv4Addr,
-    ipv6: Option<std::net::Ipv6Addr>,
-    retire_ipv4: bool,
-    retire_ipv6: bool,
+    /// The kernel index of the interface this install actually opened.
+    /// Removal must bind the opened object, not whatever interface happens
+    /// to bear the device name at teardown time: a persistent device keeps
+    /// its index for as long as it exists, so an index that no longer
+    /// resolves means the opened device is gone entirely and there is
+    /// nothing to retire.
+    #[cfg(target_os = "linux")]
+    if_index: u32,
+    /// The exact kernel networks — address plus prefix — this install owns.
+    /// Prefix is identity, not metadata: an operator reconfiguring
+    /// `172.31.250.1/30` as `/24` has replaced the kernel address object,
+    /// and a bare-address removal would delete operator state this install
+    /// never owned.
+    #[cfg(target_os = "linux")]
+    owned_networks: Vec<netconfig_rs::ipnet::IpNet>,
 }
 
 impl Drop for TunDeviceAddressRetirement {
     fn drop(&mut self) {
         #[cfg(not(target_os = "linux"))]
-        let _ = (&self.device, self.ipv4, self.ipv6);
+        let _ = &self.device;
         #[cfg(target_os = "linux")]
-        for addr in [
-            (Some(std::net::IpAddr::V4(self.ipv4)), self.retire_ipv4),
-            (self.ipv6.map(std::net::IpAddr::V6), self.retire_ipv6),
-        ]
-        .into_iter()
-        .filter_map(|(addr, owned)| owned.then_some(addr?))
         {
-            if let Err(error) = self.device.device.remove_address(addr) {
-                warn!(
-                    "tun device teardown could not remove address {addr}: {error};                      the adapter close remains the route-teardown backstop"
-                );
+            let _ = &self.device;
+            if self.owned_networks.is_empty() {
+                return;
+            }
+            let interface = match netconfig_rs::Interface::try_from_index(self.if_index) {
+                Ok(interface) => interface,
+                Err(error) => {
+                    warn!(
+                        "tun device teardown could not resolve ifindex {}: {error};                          the opened device is gone, so no owned network remains to retire",
+                        self.if_index
+                    );
+                    return;
+                }
+            };
+            let current = match interface.addresses() {
+                Ok(current) => current,
+                Err(error) => {
+                    warn!(
+                        "tun device teardown could not read the addresses of ifindex {}:                          {error}; leaving the owned networks attached rather than risking                          operator state",
+                        self.if_index
+                    );
+                    return;
+                }
+            };
+            for network in &self.owned_networks {
+                // Only a network the interface still carries exactly as this
+                // install left it may be retired. An absent exact network is
+                // already operator-handled — deleted, or reconfigured under
+                // a different prefix — and removing anything further would
+                // cross into someone else's configuration.
+                if !current.contains(network) {
+                    continue;
+                }
+                if let Err(error) = interface.remove_address(*network) {
+                    warn!(
+                        "tun device teardown could not remove network {network} from                          ifindex {}: {error}; the adapter close remains the                          route-teardown backstop",
+                        self.if_index
+                    );
+                }
             }
         }
     }
@@ -664,7 +736,7 @@ impl TunListener {
         let mut if_index: Option<u32> = None;
         let mut system_dns_registration = None;
         #[cfg(target_os = "linux")]
-        let mut preexisting_networks = Vec::new();
+        let mut preexisting_networks = LinuxNetworkSnapshot::Unknown;
 
         for attempt in 0..MAX_TUN_RETRIES {
             let name = device_name_for_attempt(cfg.device.as_deref(), attempt);
@@ -691,11 +763,19 @@ impl TunListener {
             // prefix) is ownership evidence; a different prefix is a distinct
             // kernel address object.
             #[cfg(target_os = "linux")]
-            let attempt_preexisting_networks = name
-                .as_deref()
-                .and_then(|name| netconfig_rs::Interface::try_from_name(name).ok())
-                .and_then(|interface| interface.addresses().ok())
-                .unwrap_or_default();
+            let attempt_preexisting_networks = match name.as_deref() {
+                Some(name) => match netconfig_rs::Interface::try_from_name(name) {
+                    Ok(interface) => match interface.addresses() {
+                        Ok(networks) => LinuxNetworkSnapshot::Preexisting(networks),
+                        Err(_) => LinuxNetworkSnapshot::Unknown,
+                    },
+                    Err(netconfig_rs::Error::InterfaceNotFound) => {
+                        LinuxNetworkSnapshot::FreshDevice
+                    }
+                    Err(_) => LinuxNetworkSnapshot::Unknown,
+                },
+                None => LinuxNetworkSnapshot::FreshDevice,
+            };
 
             // Publish this attempt's exact device addresses and capture
             // ranges before the blocking builder can assign either address.
@@ -1027,7 +1107,7 @@ impl TunListener {
             iface_guard,
             device: {
                 #[cfg(target_os = "linux")]
-                let (retire_ipv4, retire_ipv6) = {
+                let owned_networks = {
                     let v4 = netconfig_rs::ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(
                         used_addr, prefix,
                     ));
@@ -1039,16 +1119,14 @@ impl TunListener {
                             ))
                         })
                     });
-                    linux_address_retirement_ownership(&preexisting_networks, v4, v6)
+                    linux_owned_networks(&preexisting_networks, v4, v6)
                 };
-                #[cfg(not(target_os = "linux"))]
-                let (retire_ipv4, retire_ipv6) = (true, true);
                 TunDeviceAddressRetirement {
                     device: Arc::clone(&device),
-                    ipv4: used_addr,
-                    ipv6: used_addr6,
-                    retire_ipv4,
-                    retire_ipv6,
+                    #[cfg(target_os = "linux")]
+                    if_index,
+                    #[cfg(target_os = "linux")]
+                    owned_networks,
                 }
             },
         };
@@ -2267,24 +2345,44 @@ mod tests {
         let v4_other_prefix: netconfig_rs::ipnet::IpNet = "172.19.0.1/24".parse().unwrap();
         let v6: netconfig_rs::ipnet::IpNet = "fd00::1/64".parse().unwrap();
         let v6_other_prefix: netconfig_rs::ipnet::IpNet = "fd00::1/48".parse().unwrap();
-        assert_eq!(
-            super::linux_address_retirement_ownership(&[v4, v6], v4, Some(v6)),
-            (false, false),
+        fn owned(
+            snapshot: &super::LinuxNetworkSnapshot,
+            v4: netconfig_rs::ipnet::IpNet,
+            v6: netconfig_rs::ipnet::IpNet,
+        ) -> Vec<netconfig_rs::ipnet::IpNet> {
+            super::linux_owned_networks(snapshot, v4, Some(v6))
+        }
+        assert!(
+            owned(
+                &super::LinuxNetworkSnapshot::Preexisting(vec![v4, v6]),
+                v4,
+                v6
+            )
+            .is_empty(),
             "exact networks carried before the device opens belong to the operator"
         );
         assert_eq!(
-            super::linux_address_retirement_ownership(
-                &[v4_other_prefix, v6_other_prefix],
+            owned(
+                &super::LinuxNetworkSnapshot::Preexisting(vec![v4_other_prefix, v6_other_prefix]),
                 v4,
-                Some(v6),
+                v6,
             ),
-            (true, true),
+            vec![v4, v6],
             "a different prefix is a different kernel address object, not ownership evidence"
         );
         assert_eq!(
-            super::linux_address_retirement_ownership(&[], v4, Some(v6)),
-            (true, true),
-            "networks absent from the pre-open snapshot are meow-installed teardown work"
+            owned(&super::LinuxNetworkSnapshot::Preexisting(vec![]), v4, v6),
+            vec![v4, v6],
+            "networks absent from a complete pre-open snapshot are meow-installed teardown work"
+        );
+        assert_eq!(
+            owned(&super::LinuxNetworkSnapshot::FreshDevice, v4, v6),
+            vec![v4, v6],
+            "a device that did not exist before the open owns everything the install placed"
+        );
+        assert!(
+            owned(&super::LinuxNetworkSnapshot::Unknown, v4, v6).is_empty(),
+            "a failed snapshot must never degrade into ownership of operator networks"
         );
     }
 
