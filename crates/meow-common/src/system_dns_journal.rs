@@ -522,33 +522,41 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 
 /// Parse the archive-directory index bytes. Any malformed line invalidates
 /// the whole index: a partial list would silently drop evidence.
+///
+/// The return distinguishes a structurally valid index — possibly an empty
+/// one — from corruption: `Some(dirs)` is the complete directory list the
+/// bytes carry, while `None` means the file is damaged. Callers that merge
+/// into the index must treat `None` as corruption evidence to preserve,
+/// never as an empty merge base they may publish over; read-only
+/// enumeration degrades it to no contribution, exactly like an unreadable
+/// or absent index.
 #[cfg(unix)]
-pub fn system_dns_parse_archive_dir_index(bytes: &[u8]) -> Vec<std::path::PathBuf> {
+pub fn system_dns_parse_archive_dir_index(bytes: &[u8]) -> Option<Vec<std::path::PathBuf>> {
     use std::os::unix::ffi::OsStrExt;
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return Vec::new();
+        return None;
     };
     let mut lines = text.lines();
     if lines.next() != Some(SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER) {
-        return Vec::new();
+        return None;
     }
     let mut dirs = Vec::new();
     for line in lines {
         let Some(bytes) = hex_decode(line) else {
-            return Vec::new();
+            return None;
         };
         if bytes.contains(&0) {
-            return Vec::new();
+            return None;
         }
         let dir = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
         if !dir.is_absolute() {
-            return Vec::new();
+            return None;
         }
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
     }
-    dirs
+    Some(dirs)
 }
 
 /// Read a logical pathname without ever allowing a FIFO occupant to block
@@ -580,7 +588,10 @@ pub fn system_dns_read_regular_file_nonblocking(
 }
 
 /// Read the index companion of one sidecar, tolerating a missing,
-/// unreadable, or non-regular file as an absent index.
+/// unreadable, or non-regular file as an absent index. This is the
+/// read-only enumeration: malformed bytes contribute no directories, the
+/// same degradation an unreadable index already had — the corruption
+/// itself stays preserved for the merge path to refuse over.
 #[cfg(unix)]
 pub fn system_dns_read_archive_dir_index(sidecar: &Path) -> Vec<std::path::PathBuf> {
     let Ok(bytes) = system_dns_read_regular_file_nonblocking(
@@ -590,7 +601,7 @@ pub fn system_dns_read_archive_dir_index(sidecar: &Path) -> Vec<std::path::PathB
     ) else {
         return Vec::new();
     };
-    system_dns_parse_archive_dir_index(&bytes)
+    system_dns_parse_archive_dir_index(&bytes).unwrap_or_default()
 }
 
 /// Directories in which target-bound guard evidence can exist in every
@@ -909,6 +920,58 @@ mod tests {
             classify_system_dns_guard_frame(&frame),
             Some(SystemDnsGuardFrameClassification::CorruptedIdentity)
         ));
+    }
+
+    /// r33 P1-4: the shared parser distinguishes a structurally valid index
+    /// — including a legitimate empty one — from corruption. Read-only
+    /// enumeration keeps degrading both unreadable and malformed input to no
+    /// directories, but the merge path may only create fresh over `NotFound`;
+    /// a malformed occupant is corruption evidence to preserve.
+    #[cfg(unix)]
+    #[test]
+    fn archive_dir_index_parser_distinguishes_empty_from_malformed() {
+        // The bare header is a legitimate empty index.
+        let empty = format!("{SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER}\n");
+        assert_eq!(
+            system_dns_parse_archive_dir_index(empty.as_bytes()),
+            Some(Vec::new())
+        );
+        // A well-formed entry round-trips.
+        let mut valid = empty.clone();
+        valid.push_str(&hex_lower(b"/var/lib/meow-archive"));
+        valid.push('\n');
+        assert_eq!(
+            system_dns_parse_archive_dir_index(valid.as_bytes()),
+            Some(vec![std::path::PathBuf::from("/var/lib/meow-archive")])
+        );
+        // Every malformed shape is `None`, never a partial or empty list:
+        // odd-length hex in the tail line, a missing header, non-UTF-8
+        // bytes, a relative directory, and embedded NUL all invalidate the
+        // whole file.
+        let mut odd_hex = empty.clone();
+        odd_hex.push_str("abc\n");
+        let mut no_header = String::new();
+        no_header.push_str(&hex_lower(b"/var/lib/meow-archive"));
+        no_header.push('\n');
+        let mut non_utf8 = empty.clone().into_bytes();
+        non_utf8.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        let mut relative = empty.clone();
+        relative.push_str(&hex_lower(b"relative/dir"));
+        relative.push('\n');
+        let mut nul_dir = empty.clone();
+        nul_dir.push_str(&hex_lower(b"/with\0nul"));
+        nul_dir.push('\n');
+        for malformed in [odd_hex, no_header, relative, nul_dir] {
+            assert_eq!(
+                system_dns_parse_archive_dir_index(malformed.as_bytes()),
+                None,
+                "malformed index bytes must be corruption, not a partial list"
+            );
+        }
+        assert_eq!(system_dns_parse_archive_dir_index(&non_utf8), None);
+        // Zero bytes are a torn write, not a legitimate empty index: the
+        // writer always emits the header line.
+        assert_eq!(system_dns_parse_archive_dir_index(b""), None);
     }
 
     /// A FIFO at the archive-index pathname must behave like unreadable or

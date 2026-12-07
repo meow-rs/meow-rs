@@ -3600,10 +3600,25 @@ pub(crate) mod linux {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let mut dirs = original
-            .as_deref()
-            .map(meow_common::system_dns_parse_archive_dir_index)
-            .unwrap_or_default();
+        // An occupant that is present but malformed is corruption evidence,
+        // not an empty merge base: the strict parser rejects the whole file,
+        // so treating it as an empty list would publish a one-directory
+        // index over the surviving record — the compare against the original
+        // bytes would even succeed, because those bytes are exactly what the
+        // publication replaces. Fail the install and preserve the file for
+        // manual recovery instead; only `NotFound` above may create fresh.
+        let mut dirs = match original.as_deref() {
+            Some(bytes) => match meow_common::system_dns_parse_archive_dir_index(bytes) {
+                Some(dirs) => dirs,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "archive directory index is malformed; preserving it for manual recovery",
+                    ));
+                }
+            },
+            None => Vec::new(),
+        };
         if !dirs.contains(&parent) {
             dirs.push(parent);
         }
@@ -11112,6 +11127,46 @@ options edns0
             assert!(
                 result.is_err(),
                 "a non-regular occupant is not a missing index: {result:?}"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r33 P1-4 red: a readable but malformed archive index is
+        /// corruption evidence, never an empty merge base. The strict parser
+        /// rejects the whole file, so treating it as an empty list lets the
+        /// compare-and-publish overwrite the surviving directory list with
+        /// a one-directory index — destroying the repair-path record while
+        /// the original bytes were still readable. The merge must fail with
+        /// `InvalidData` and the file must stay byte-for-byte intact.
+        #[test]
+        fn corrupt_archive_index_is_not_an_empty_merge_base() {
+            let (root, _active, sidecar) = fixture("archive-index-corrupt-merge");
+            let cold = root.join("cold");
+            fs::create_dir(&cold).unwrap();
+            let archive = cold.join("resolv.conf.meow-backup.target-archive");
+            let index = super::archive_dir_index_path(&sidecar);
+            let valid_dir = super::canonical_target(&root.join("valid-history"));
+            let mut corrupted = String::from(meow_common::SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER);
+            corrupted.push('\n');
+            corrupted.push_str(&super::hex_encode(valid_dir.as_os_str().as_bytes()));
+            corrupted.push('\n');
+            // The torn tail: odd-length hex can never be a directory line.
+            corrupted.push_str("abc\n");
+            fs::write(&index, &corrupted).unwrap();
+
+            let result = super::remember_archive_dir(&sidecar, &archive, b"/foreign/a.conf");
+            let Err(error) = result else {
+                panic!("a malformed index must fail the merge, not be overwritten");
+            };
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData,
+                "a malformed index is corruption evidence: {error:?}"
+            );
+            assert_eq!(
+                fs::read(&index).unwrap(),
+                corrupted.as_bytes(),
+                "the corrupted index bytes must be preserved for manual recovery"
             );
             let _ = fs::remove_dir_all(root);
         }
