@@ -57,6 +57,10 @@ pub(super) struct LinkInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AddressEntry {
     pub(super) network: IpNet,
+    /// IPv4 cascade identity uses the kernel's `ifa_address`, which is the
+    /// peer/destination attribute on a point-to-point address rather than
+    /// `IFA_LOCAL`. IPv6 has no separate local/peer split here.
+    cascade_network: IpNet,
     cache_info: Option<CacheInfo>,
     flags: AddressFlags,
 }
@@ -376,13 +380,15 @@ fn address_entry(message: AddressMessage) -> Option<AddressEntry> {
             _ => {}
         }
     }
-    let ip = if message.header.family == AddressFamily::Inet {
-        local.or(address)?
+    let (ip, cascade_ip) = if message.header.family == AddressFamily::Inet {
+        (local.or(address)?, address.or(local)?)
     } else {
-        address.or(local)?
+        let ip = address.or(local)?;
+        (ip, ip)
     };
     Some(AddressEntry {
         network: IpNet::new(ip, message.header.prefix_len).ok()?,
+        cascade_network: IpNet::new(cascade_ip, message.header.prefix_len).ok()?,
         cache_info,
         flags,
     })
@@ -486,7 +492,7 @@ fn retirement_has_ipv4_secondary_cascade(entries: &[AddressEntry], network: IpNe
     };
     entries.iter().any(|entry| {
         entry.flags.contains(AddressFlags::Secondary)
-            && match entry.network {
+            && match entry.cascade_network {
                 IpNet::V4(secondary) => {
                     secondary.addr() != primary.addr() && same_ipv4_subnet(primary, secondary)
                 }
@@ -582,6 +588,7 @@ mod tests {
         cache_info.tstamp = cstamp;
         AddressEntry {
             network,
+            cascade_network: network,
             cache_info: Some(cache_info),
             flags: AddressFlags::empty(),
         }
@@ -672,5 +679,17 @@ mod tests {
             &[],
             IpNet::V4(primary)
         ));
+    }
+
+    #[test]
+    fn ipv4_point_to_point_cascade_uses_kernel_address_not_local() {
+        let primary: ipnet::Ipv4Net = "198.18.0.1/30".parse().unwrap();
+        let mut secondary = entry("192.0.2.10/30".parse().unwrap(), 20);
+        secondary.cascade_network = "198.18.0.2/30".parse().unwrap();
+        secondary.flags = AddressFlags::Secondary;
+        assert!(
+            retirement_has_ipv4_secondary_cascade(&[secondary], IpNet::V4(primary)),
+            "devinet groups point-to-point secondaries by ifa_address; the distinct IFA_LOCAL subnet must not hide the cascade"
+        );
     }
 }
