@@ -3243,6 +3243,7 @@ pub(crate) mod linux {
         }
     }
 
+    #[cfg(test)]
     fn write_backup_journal_state(
         path: &Path,
         state: JournalState,
@@ -3271,6 +3272,7 @@ pub(crate) mod linux {
         )
     }
 
+    #[cfg(test)]
     fn write_backup_journal(
         path: &Path,
         payload: &[u8],
@@ -9810,7 +9812,7 @@ options edns0
                 &control_c,
                 meow_common::begin_system_dns_guard_install(BTreeSet::new()),
                 active.clone(),
-                sidecar.clone(),
+                sidecar,
             )
             .expect("the visible guard's identity-bound archive must recover startup")
             .unwrap();
