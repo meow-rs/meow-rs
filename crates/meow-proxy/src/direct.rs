@@ -1226,6 +1226,9 @@ mod tests {
     /// must never leave `proven` set while the socket for `current` is gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn udp_concurrent_first_writes_keep_proven_socket_invariant() {
+        let Ok(_v6_probe) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
         for _ in 0..16 {
             let v4 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let v6 = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
