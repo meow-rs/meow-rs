@@ -2098,11 +2098,34 @@ pub(crate) mod linux {
         /// underneath a rollback whose probe ran too early.
         static BEFORE_FILL_ACTION: std::cell::RefCell<Option<BeforeFillAction>> =
             const { std::cell::RefCell::new(None) };
+        /// Fails the next transfer-journal creation for this logical target
+        /// after every replacement payload has already been prepared.
+        static FAIL_TRANSFER_JOURNAL_TARGET: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     #[cfg(test)]
     fn fail_next_dirsync_for_test(path: &Path) {
         FAIL_DIRSYNC_TARGET.with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
+    }
+
+    #[cfg(test)]
+    fn fail_next_transfer_journal_for_test(path: &Path) {
+        FAIL_TRANSFER_JOURNAL_TARGET.with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
+    }
+
+    #[cfg(test)]
+    fn transfer_journal_failure_injected_for_test(logical_path: &Path) -> bool {
+        FAIL_TRANSFER_JOURNAL_TARGET.with(|target| {
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|injected| injected == logical_path);
+            if matches {
+                let _ = target.borrow_mut().take();
+            }
+            matches
+        })
     }
 
     #[cfg(test)]
@@ -4228,14 +4251,21 @@ pub(crate) mod linux {
                     .into_iter()
                     .filter_map(|prefix| name.strip_prefix(prefix))
                     .any(|rest| {
-                        let Some((digest, suffix)) = rest.split_once(".meow-") else {
+                        fn hex_digest(bytes: &str) -> bool {
+                            bytes.len() == 64
+                                && bytes.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                                })
+                        }
+                        let Some((digests, suffix)) = rest.split_once(".meow-") else {
                             return false;
                         };
-                        digest.len() == 64
-                            && digest
-                                .bytes()
-                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                            && has_pid_counter_temp_suffix(suffix)
+                        let digest_parts: Vec<&str> = digests.split(".payload-").collect();
+                        let valid_digests = match digest_parts.as_slice() {
+                            [primary] => hex_digest(primary),
+                            _ => false,
+                        };
+                        valid_digests && has_pid_counter_temp_suffix(suffix)
                     });
                 let orphaned = name
                     .strip_prefix(&fixed_prefix)
@@ -4338,7 +4368,27 @@ pub(crate) mod linux {
             None => None,
         };
         let (witness, journal, nonce) = new_transfer_artifacts(target, generation);
-        write_transfer_journal(&journal, target, &witness, generation, nonce)?;
+        #[cfg(test)]
+        let journal_write = if transfer_journal_failure_injected_for_test(logical_path) {
+            Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected transfer journal write failure",
+            ))
+        } else {
+            write_transfer_journal(&journal, target, &witness, generation, nonce)
+        };
+        #[cfg(not(test))]
+        let journal_write = write_transfer_journal(&journal, target, &witness, generation, nonce);
+        if let Err(error) = journal_write {
+            // Both payload temporaries were durable before journal creation.
+            // The caller owns only the primary one; closing the alternate
+            // here keeps an injected/IO journal failure from bypassing its
+            // cleanup through the early return.
+            if let Some(alt_temp) = alt_temp {
+                let _ = fs::remove_file(alt_temp);
+            }
+            return Err(error);
+        }
 
         let result = replace_prepared_with_unique_witness(tx, temp, alt_temp.as_deref(), &witness);
         if let Some(alt_temp) = alt_temp {
@@ -5664,11 +5714,11 @@ pub(crate) mod linux {
             backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
             cancel_before_fill_for_test, cancel_next_write_to_for_test, fail_next_dirsync_for_test,
-            fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
-            new_fill_stall_gate, replace_file_if_current_at, restore_owned,
-            retarget_link_before_fill_for_test, retarget_next_write_link_for_test,
-            run_before_fill_for_test, stall_next_fill_for_test, write_backup_journal,
-            write_backup_journal_state, LinuxGuardInstallControl, MARKER,
+            fail_next_rename_with_ebusy_for_test, fail_next_transfer_journal_for_test,
+            fail_next_write_to_for_test, install_guard_at, new_fill_stall_gate,
+            replace_file_if_current_at, restore_owned, retarget_link_before_fill_for_test,
+            retarget_next_write_link_for_test, run_before_fill_for_test, stall_next_fill_for_test,
+            write_backup_journal, write_backup_journal_state, LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -9388,6 +9438,55 @@ options edns0
                 user,
                 "an aborted install must never fill the guard over a switched journal slot"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r25 P2-1 red: the alternate rollback payload is a second temp file
+        /// owned inside the transfer helper. A transfer-journal failure after
+        /// both payloads are durable must not leak it through the early return.
+        #[test]
+        fn transfer_journal_failure_cleans_the_alternate_payload_temp() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("journal-failure-alt-temp");
+            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+            let control = LinuxGuardInstallControl::new();
+            let install = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (_backup_a, _registration_a, _generation_a) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                install,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            let control_b = LinuxGuardInstallControl::new();
+            let install_b = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, _registration, generation) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_b,
+                install_b,
+                active.clone(),
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            fail_next_transfer_journal_for_test(&active);
+
+            assert!(super::rollback_write_if_still_owned(&backup).is_err());
+            let leaked: Vec<_> = fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.contains(".meow-") && name.ends_with(".tmp")
+                })
+                .collect();
+            assert!(leaked.is_empty(), "leaked payload temporaries: {leaked:?}");
+            let _ = super::restore_owned(&backup, generation);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
