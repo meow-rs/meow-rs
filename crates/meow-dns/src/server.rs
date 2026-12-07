@@ -1866,22 +1866,80 @@ fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
     let Ok(mut msg) = Message::from_vec(response) else {
         return response.to_vec();
     };
-    loop {
-        let removed = msg
-            .additionals
-            .pop()
-            .or_else(|| msg.authorities.pop())
-            .or_else(|| msg.answers.pop());
-        if removed.is_none() {
-            break;
+    let answer_total = msg.answers.len();
+    let authority_total = msg.authorities.len();
+    let additional_total = msg.additionals.len();
+    if answer_total + authority_total + additional_total == 0 {
+        return msg.to_vec().unwrap_or_else(|_| response.to_vec());
+    }
+    msg.metadata.truncation = true;
+
+    // Records are removed only from the tail of a section, and DNS name
+    // compression never refers forwards. Truncating a suffix therefore
+    // cannot make the retained prefix encode larger, so the number of
+    // records that fit is monotone and can be binary-searched. The old
+    // pop-and-reencode loop turned a large upstream error relay into
+    // hundreds of increasingly large serializations; this does at most a
+    // few logarithmic trials per section and re-encodes once at the end.
+    let encoded_len = |answers: usize, authorities: usize, additionals: usize| {
+        let mut trial = msg.clone();
+        trial.answers.truncate(answers);
+        trial.authorities.truncate(authorities);
+        trial.additionals.truncate(additionals);
+        trial.to_vec().ok().map(|bytes| bytes.len())
+    };
+    let max_fitting = |total: usize, fits: &mut dyn FnMut(usize) -> bool| {
+        let mut lo = 0usize;
+        let mut hi = total;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
         }
-        msg.metadata.truncation = true;
-        match msg.to_vec() {
-            Ok(bytes) if bytes.len() <= bound => return bytes,
-            Ok(_) => {}
-            Err(_) => return response.to_vec(),
+        lo
+    };
+
+    // The legacy pop loop always removed the final record of a non-empty
+    // section before its first size check in that section. Batch each
+    // section the same way: entering it already costs one record, then the
+    // fitting suffix is binary-searched. Only when even zero records there
+    // overshoot the bound does fitting move to the next section.
+    let mut answer_keep = answer_total;
+    let mut authority_keep = authority_total;
+    let mut additional_keep = additional_total;
+    let mut fitted = false;
+
+    if additional_total > 0 {
+        additional_keep = max_fitting(additional_total - 1, &mut |keep| {
+            encoded_len(answer_keep, authority_keep, keep).is_some_and(|len| len <= bound)
+        });
+        fitted = encoded_len(answer_keep, authority_keep, additional_keep)
+            .is_some_and(|len| len <= bound);
+        if !fitted {
+            additional_keep = 0;
         }
     }
+    if !fitted && authority_total > 0 {
+        authority_keep = max_fitting(authority_total - 1, &mut |keep| {
+            encoded_len(answer_keep, keep, 0).is_some_and(|len| len <= bound)
+        });
+        fitted = encoded_len(answer_keep, authority_keep, 0).is_some_and(|len| len <= bound);
+        if !fitted {
+            authority_keep = 0;
+        }
+    }
+    if !fitted && answer_total > 0 {
+        answer_keep = max_fitting(answer_total - 1, &mut |keep| {
+            encoded_len(keep, 0, 0).is_some_and(|len| len <= bound)
+        });
+    }
+
+    msg.answers.truncate(answer_keep);
+    msg.authorities.truncate(authority_keep);
+    msg.additionals.truncate(additional_keep);
     msg.to_vec().unwrap_or_else(|_| response.to_vec())
 }
 
@@ -5466,6 +5524,40 @@ mod tests {
         let msg = Message::from_vec(&reply).unwrap();
         assert_eq!(msg.metadata.id, 0x77);
         assert_eq!(msg.metadata.response_code, ResponseCode::ServFail);
+    }
+
+    /// Large upstream error relays are fitted in bounded work. This is a
+    /// performance regression test as much as a correctness one: dropping
+    /// one record at a time re-encodes the whole message hundreds of times.
+    #[test]
+    fn fit_udp_response_large_additional_is_fast_and_correct() {
+        use hickory_proto::rr::rdata::A;
+        use std::str::FromStr;
+        let mut response = Message::new(42, MessageType::Response, OpCode::Query);
+        response.metadata.response_code = ResponseCode::Refused;
+        for i in 0..1200u32 {
+            response.add_additional(Record::from_rdata(
+                hickory_proto::rr::Name::from_str(&format!("a{i}.example.com.")).unwrap(),
+                300,
+                RData::A(A::new(192, 0, 2, (i % 250 + 1) as u8)),
+            ));
+        }
+        let response = response.to_vec().unwrap();
+        assert!(response.len() > 512);
+        let query = Message::from_vec(&sample_query(42, 1)).unwrap();
+        let start = std::time::Instant::now();
+        let fitted = fit_udp_response(&query, &response);
+        let elapsed = start.elapsed();
+        eprintln!("fit 1200-additional response in {elapsed:?}");
+        let msg = Message::from_vec(&fitted).unwrap();
+        assert!(fitted.len() <= 512, "fitted {} bytes", fitted.len());
+        assert!(msg.metadata.truncation);
+        assert_eq!(msg.metadata.response_code, ResponseCode::Refused);
+        assert!(msg.additionals.len() < 1200);
+        assert!(
+            elapsed < std::time::Duration::from_millis(75),
+            "fitting took {elapsed:?}; record-at-a-time re-encoding is quadratic"
+        );
     }
 
     /// `fit_udp_response` honours the advertised EDNS bound — an oversize
