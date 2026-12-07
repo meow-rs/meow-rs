@@ -2521,25 +2521,6 @@ pub(crate) mod linux {
         }
     }
 
-    fn rename_logical(temp: &Path, target: &Path, logical_path: &Path) -> io::Result<()> {
-        #[cfg(not(test))]
-        let _ = logical_path;
-        #[cfg(test)]
-        if FAIL_RENAME_EBUSY_TARGET.with(|injected| {
-            let matches = injected
-                .borrow()
-                .as_ref()
-                .is_some_and(|path| path == logical_path);
-            if matches {
-                let _ = injected.borrow_mut().take();
-            }
-            matches
-        }) {
-            return Err(io::Error::from_raw_os_error(libc::EBUSY));
-        }
-        fs::rename(temp, target)
-    }
-
     fn write_logical(file: &mut fs::File, bytes: &[u8], logical_path: &Path) -> io::Result<()> {
         #[cfg(not(test))]
         let _ = logical_path;
@@ -2821,11 +2802,16 @@ pub(crate) mod linux {
         meow_common::canonicalize_or_resolve_dangling(path)
     }
 
+    /// Create `target` with `bytes` through a write-temp-then-rename
+    /// transaction that can never replace an occupant: the publication rename
+    /// is always `RENAME_NOREPLACE`. No caller of this module ever needs the
+    /// overwriting rename — every replacement goes through the
+    /// compare/vacate/fill algebra instead, so a plain `rename(2)` has no
+    /// legitimate use here.
     fn write_file_atomically_at(
         target: &Path,
         logical_path: &Path,
         bytes: &[u8],
-        overwrite: bool,
     ) -> io::Result<()> {
         let parent = target
             .parent()
@@ -2852,12 +2838,7 @@ pub(crate) mod linux {
             }
             file.sync_all()?;
             drop(file);
-            let rename_result = if overwrite {
-                rename_logical(&temp, target, logical_path)
-            } else {
-                rename_noreplace_at(&temp, target)
-            };
-            match rename_result {
+            match rename_noreplace_at(&temp, target) {
                 // The rename is committed only when the directory update is
                 // durable. Anything less gambles the sole crash-attribution
                 // evidence on a power loss: the guard fill can reach the disk
@@ -2876,14 +2857,9 @@ pub(crate) mod linux {
         result
     }
 
-    fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let target = canonical_target(path);
-        write_file_atomically_at(&target, path, bytes, true)
-    }
-
     fn write_file_atomically_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let target = canonical_target(path);
-        write_file_atomically_at(&target, path, bytes, false)
+        write_file_atomically_at(&target, path, bytes)
     }
 
     /// Atomically publish `bytes` over exactly the occupant visible at this
@@ -3099,10 +3075,7 @@ pub(crate) mod linux {
         if let Some(target) = journal.target.as_deref() {
             write_target_archive_copy(sidecar, target, journal.state, &journal.payload)
         } else {
-            write_file_atomically(
-                &targetless_archive_path(sidecar, journal),
-                &targetless_archive_bytes(journal),
-            )
+            write_targetless_archive_copy(sidecar, &targetless_archive_bytes(journal))
         }
     }
 
@@ -3139,8 +3112,43 @@ pub(crate) mod linux {
             .join(name)
     }
 
-    fn targetless_archive_path(sidecar: &Path, journal: &BackupJournal) -> PathBuf {
-        raw_targetless_archive_path(sidecar, &targetless_archive_bytes(journal))
+    /// Fallback copy when the primary targetless pathname already holds
+    /// different bytes. The primary name is a pure function of the payload,
+    /// so a differing occupant can never be another generation's legitimate
+    /// copy — it is foreign or corrupted evidence, which is exactly why it
+    /// must survive. The `.payload-` qualifier keeps this copy content-keyed
+    /// and deterministic, mirroring the target-bound conflict grammar.
+    fn targetless_archive_conflict_path(sidecar: &Path, bytes: &[u8]) -> PathBuf {
+        let canonical_sidecar = canonical_target(sidecar);
+        let name = format!(
+            "{}.targetless-{}.payload-{}",
+            target_file_name(&canonical_sidecar),
+            sha256_hex(bytes),
+            sha256_hex(bytes)
+        );
+        canonical_sidecar
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .join(name)
+    }
+
+    /// Publish one targetless journal copy without ever replacing an
+    /// occupant. The same no-overwrite algebra the target-bound archives
+    /// already had applies here: the content-keyed name is created with
+    /// `RENAME_NOREPLACE` — never renamed over, never resolved through a
+    /// symlink into the file it points at — identical bytes are cemented,
+    /// and a differing occupant moves this copy to its content-qualified
+    /// conflict name so both survive for manual recovery.
+    fn write_targetless_archive_copy(sidecar: &Path, bytes: &[u8]) -> io::Result<()> {
+        let primary = raw_targetless_archive_path(sidecar, bytes);
+        match write_content_addressed_copy(&primary, bytes) {
+            Ok(()) => Ok(()),
+            Err(error) if is_exist(&error) => {
+                let conflict = targetless_archive_conflict_path(sidecar, bytes);
+                write_content_addressed_copy(&conflict, bytes)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Preserve a fixed occupant that does not decode as a journal at all.
@@ -3526,10 +3534,7 @@ pub(crate) mod linux {
         // slot is repurposed; because that content identity cannot prove the
         // owning target, the archive is evidence for manual recovery rather
         // than an automatic baseline source.
-        write_file_atomically(
-            &targetless_archive_path(sidecar, journal),
-            &targetless_archive_bytes(journal),
-        )
+        write_targetless_archive_copy(sidecar, &targetless_archive_bytes(journal))
     }
 
     /// Delete `path` only when its content passes `owned`, without a
@@ -7175,6 +7180,130 @@ pub(crate) mod linux {
             restore_owned(&backup, generation).unwrap();
             assert_eq!(fs::read(&target_x).unwrap(), user_x);
             reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r24 P0-1 red: a targetless archive name is a pure function of its
+        /// payload, so a differing occupant at that name is foreign or
+        /// corrupted evidence. The no-overwrite publication must preserve it
+        /// and still preserve the new copy under its conflict name.
+        #[test]
+        fn targetless_archive_write_never_overwrites_a_differing_occupant() {
+            let (root, _active, sidecar) = fixture("targetless-no-overwrite");
+            let journal = super::BackupJournal {
+                state: meow_common::SystemDnsJournalState::Guarded,
+                payload: b"nameserver 192.0.2.1\n".to_vec(),
+                target: None,
+            };
+            let bytes = super::targetless_archive_bytes(&journal);
+            let primary = super::raw_targetless_archive_path(&sidecar, &bytes);
+            let foreign = b"foreign evidence that must survive\n".to_vec();
+            fs::write(&primary, &foreign).unwrap();
+
+            super::archive_foreign_backup_journal(
+                &sidecar,
+                Path::new("/etc/resolv.conf"),
+                Some(&journal),
+            )
+            .unwrap();
+
+            assert_eq!(
+                fs::read(&primary).unwrap(),
+                foreign,
+                "the differing occupant is evidence and must never be overwritten"
+            );
+            let conflict = super::targetless_archive_conflict_path(&sidecar, &bytes);
+            assert_eq!(
+                fs::read(&conflict).unwrap(),
+                bytes,
+                "the journal copy must survive under its content-qualified conflict name"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r24 P0-1 red: an archive name that is a symlink must never be
+        /// resolved into an overwrite of the file it points at. The victim
+        /// file, the link itself, and the new evidence copy all survive.
+        #[test]
+        fn targetless_archive_write_never_writes_through_a_symlink() {
+            let (root, _active, sidecar) = fixture("targetless-symlink");
+            let journal = super::BackupJournal {
+                state: meow_common::SystemDnsJournalState::Guarded,
+                payload: b"nameserver 192.0.2.1\n".to_vec(),
+                target: None,
+            };
+            let bytes = super::targetless_archive_bytes(&journal);
+            let primary = super::raw_targetless_archive_path(&sidecar, &bytes);
+            let victim = root.join("operator-victim.conf");
+            let victim_bytes = b"operator owned\n".to_vec();
+            fs::write(&victim, &victim_bytes).unwrap();
+            std::os::unix::fs::symlink(&victim, &primary).unwrap();
+
+            super::archive_backup_journal_evidence(&sidecar, &journal).unwrap();
+
+            assert_eq!(
+                fs::read(&victim).unwrap(),
+                victim_bytes,
+                "the symlink target must never be overwritten"
+            );
+            assert!(
+                fs::symlink_metadata(&primary)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the foreign symlink itself must survive as evidence"
+            );
+            let conflict = super::targetless_archive_conflict_path(&sidecar, &bytes);
+            assert_eq!(
+                fs::read(&conflict).unwrap(),
+                bytes,
+                "the journal copy must survive under its content-qualified conflict name"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r24 P0-1 red: the fixed-slot witness recovery archives a decoded
+        /// v1 journal before closing the witness. When the targetless archive
+        /// name is already occupied by different bytes, neither the occupant
+        /// nor the journal evidence may be lost.
+        #[test]
+        fn sidecar_witness_recovery_preserves_occupied_targetless_evidence() {
+            let (root, active, sidecar) = fixture("witness-targetless-conflict");
+            let target = super::canonical_target(&active);
+            let journal_bytes = meow_common::encode_system_dns_backup_journal(
+                meow_common::SystemDnsJournalState::Guarded,
+                b"nameserver 192.0.2.1\n",
+            );
+            let primary = super::raw_targetless_archive_path(&sidecar, &journal_bytes);
+            let foreign = b"foreign evidence that must survive\n".to_vec();
+            fs::write(&primary, &foreign).unwrap();
+            let witness = root.join(format!(
+                ".{}.meow-witness-test",
+                target
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("resolv.conf")
+            ));
+            fs::write(&witness, &journal_bytes).unwrap();
+            fs::write(&target, b"nameserver 203.0.113.1\n").unwrap();
+
+            super::reconcile_sidecar_witness_at(&sidecar, &target, &witness).unwrap();
+
+            assert_eq!(
+                fs::read(&primary).unwrap(),
+                foreign,
+                "the differing occupant is evidence and must never be overwritten"
+            );
+            let conflict = super::targetless_archive_conflict_path(&sidecar, &journal_bytes);
+            assert_eq!(
+                fs::read(&conflict).unwrap(),
+                journal_bytes,
+                "the witness journal must survive under its conflict name"
+            );
+            assert!(
+                !witness.exists(),
+                "the witness closes only after its evidence is durably archived"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
