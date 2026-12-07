@@ -2611,6 +2611,121 @@ pub(crate) mod linux {
         .into_bytes()
     }
 
+    /// Generation and process-instance identity embedded in a current
+    /// guard frame. Legacy frames without an owner line deliberately return
+    /// no identity: they cannot prove a live owner and therefore cannot be
+    /// republished by another generation's rollback.
+    fn guard_frame_identity(bytes: &[u8]) -> Option<(u64, String)> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let rest = text.strip_prefix(MARKER)?.strip_prefix('\n')?;
+        let rest = rest.strip_prefix(GENERATION_LINE)?;
+        let (generation, rest) = rest.split_once('\n')?;
+        let generation = generation.parse::<u64>().ok()?;
+        let owner = rest.strip_prefix(OWNER_LINE)?;
+        let (owner, _) = owner.split_once('\n')?;
+        (!owner.is_empty()).then(|| (generation, owner.to_string()))
+    }
+
+    /// Pathname of the kernel-held liveness lease for one guard frame. The
+    /// hash only keeps pathnames bounded; the generation plus the pid/nonce
+    /// owner token are the uniqueness input, so PID reuse cannot inherit an
+    /// older process instance's lease.
+    fn guard_ownership_lease_path(target: &Path, generation: u64, owner: &str) -> PathBuf {
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in target
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .chain(generation.to_string().as_bytes())
+            .chain(owner.as_bytes())
+        {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+        }
+        target.with_file_name(format!(
+            ".{}.meow-owner-{generation}-{owner}-{hash:x}",
+            target
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_else(|| "resolv.conf".into())
+        ))
+    }
+
+    struct GuardOwnershipLeaseInner {
+        path: PathBuf,
+        _file: fs::File,
+    }
+
+    impl Drop for GuardOwnershipLeaseInner {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    /// Shared ownership of the flock. Backup clones handed to recovery retry
+    /// threads intentionally keep the lease alive: a contended restore is
+    /// still an active ownership episode until that retry finishes.
+    #[derive(Clone)]
+    struct GuardOwnershipLease {
+        _inner: std::sync::Arc<GuardOwnershipLeaseInner>,
+    }
+
+    fn acquire_guard_ownership_lease(
+        target: &Path,
+        frame: &[u8],
+    ) -> io::Result<Option<GuardOwnershipLease>> {
+        let Some((generation, owner)) = guard_frame_identity(frame) else {
+            return Ok(None);
+        };
+        let path = guard_ownership_lease_path(target, generation, &owner);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(GuardOwnershipLease {
+            _inner: std::sync::Arc::new(GuardOwnershipLeaseInner { path, _file: file }),
+        }))
+    }
+
+    /// Whether the owner of a captured guard frame still holds its kernel
+    /// lease. Any absence or probe error is conservatively “not live”:
+    /// republication of a marked override requires positive liveness proof,
+    /// never merely byte equality or a reusable pid.
+    fn guard_ownership_lease_live(target: &Path, frame: &[u8]) -> bool {
+        let Some((generation, owner)) = guard_frame_identity(frame) else {
+            return false;
+        };
+        let path = guard_ownership_lease_path(target, generation, &owner);
+        let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path) else {
+            return false;
+        };
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return false;
+        }
+        matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EWOULDBLOCK)
+        )
+    }
+
+    /// Bytes a cancelled install may publish when undoing itself. A live
+    /// predecessor's guard is restored verbatim so ownership transfers back;
+    /// once that predecessor's lease is gone the marked bytes are a tombstone
+    /// for a dead owner, and the journaled user baseline is the only safe
+    /// replacement.
+    fn rollback_replacement_bytes(backup: &ResolvConfBackup) -> &[u8] {
+        if active_is_guard_residue(&backup.rollback_content)
+            && !guard_ownership_lease_live(&backup.target, &backup.rollback_content)
+        {
+            return &backup.content;
+        }
+        &backup.rollback_content
+    }
+
     /// Complete enough to carry meow's rewrite identity. The parser is
     /// deliberately structural; ownership still compares the exact bytes.
     fn has_complete_guard_frame(bytes: &[u8]) -> bool {
@@ -4232,6 +4347,7 @@ pub(crate) mod linux {
         /// the moment the guard fill lands, so the binding write is the only
         /// surviving attribution record.
         fixed_journal_preexisted: bool,
+        ownership_lease: Option<GuardOwnershipLease>,
     }
 
     fn public_recovery_payload() -> Vec<u8> {
@@ -4434,6 +4550,7 @@ pub(crate) mod linux {
             sidecar_written,
             consumed_archive_path,
             fixed_journal_preexisted,
+            ownership_lease: None,
         })
     }
 
@@ -4506,7 +4623,7 @@ pub(crate) mod linux {
             replace_file_if_current_at(
                 &backup.target,
                 &backup.path,
-                &backup.rollback_content,
+                rollback_replacement_bytes(backup),
                 &backup.installed_content,
                 backup.generation,
             )?;
@@ -4561,7 +4678,10 @@ pub(crate) mod linux {
             );
             return Ok(None);
         }
-        let backup = match backup_and_set_controlled_at(
+        let prospective_frame = guard_content(dns_addr, control.generation());
+        let ownership_lease =
+            acquire_guard_ownership_lease(&canonical_target(&path), &prospective_frame)?;
+        let mut backup = match backup_and_set_controlled_at(
             dns_addr,
             control.generation(),
             path,
@@ -4580,6 +4700,7 @@ pub(crate) mod linux {
         // cancelled install rolls back through exactly one conditional
         // replacement whose failure mode is retryable (see below).
         if control.complete() {
+            backup.ownership_lease = ownership_lease;
             ACTIVE_GUARD_GENERATION
                 .store(control.generation(), std::sync::atomic::Ordering::SeqCst);
             let registration = installation.complete();
@@ -4592,21 +4713,24 @@ pub(crate) mod linux {
                 remove_consumed_archive(archive_path, &backup.target, &backup.content);
             }
             Ok(Some((backup, registration, control.generation())))
-        } else if let Err(error) = rollback_cancelled_install(&backup) {
-            // The override may still be active. Keep only its residual
-            // address exclusions; the cancelled install itself is complete
-            // and must not remain in the rewrite window forever. The failed
-            // startup that follows tears the TUN down while the system
-            // resolver still points at it, so the rollback cannot rest here:
-            // byte-identical ownership makes the conditional replacement
-            // idempotent, and a detached bounded retry re-attempts it until
-            // the resolver file is consistent or an external owner takes
-            // over.
-            installation.preserve_residual_exclusions(backup.target.clone());
-            spawn_cancelled_rollback_retry(backup);
-            Err(error)
         } else {
-            Ok(None)
+            drop(ownership_lease);
+            if let Err(error) = rollback_cancelled_install(&backup) {
+                // The override may still be active. Keep only its residual
+                // address exclusions; the cancelled install itself is complete
+                // and must not remain in the rewrite window forever. The failed
+                // startup that follows tears the TUN down while the system
+                // resolver still points at it, so the rollback cannot rest here:
+                // byte-identical ownership makes the conditional replacement
+                // idempotent, and a detached bounded retry re-attempts it until
+                // the resolver file is consistent or an external owner takes
+                // over.
+                installation.preserve_residual_exclusions(backup.target.clone());
+                spawn_cancelled_rollback_retry(backup);
+                Err(error)
+            } else {
+                Ok(None)
+            }
         }
     }
 
@@ -4640,7 +4764,7 @@ pub(crate) mod linux {
                         replace_file_if_current_at(
                             &backup.target,
                             &backup.path,
-                            &backup.rollback_content,
+                            rollback_replacement_bytes(&backup),
                             &backup.installed_content,
                             backup.generation,
                         )?;
@@ -7910,6 +8034,64 @@ options edns0
                     && !snapshot.excluded_ips.contains(&successor_reserved),
                 "surviving rollback residuals are conditional, not permanent exclusions"
             );
+        }
+
+        /// r22 P1-2 red: a cancelled successor's delayed rollback may not
+        /// republish the predecessor's marked guard after that predecessor's
+        /// ownership episode has ended. The successor's captured baseline is
+        /// the only safe bytes to publish then.
+        #[test]
+        fn rollback_retry_does_not_resurrect_a_retired_predecessor_guard() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("rollback-retry-retired-owner");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+
+            let control_a = LinuxGuardInstallControl::new();
+            let install_a = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup_a, registration_a, generation_a) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_a,
+                install_a,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            let predecessor_guard = fs::read(&active).unwrap();
+
+            let control_b = LinuxGuardInstallControl::new();
+            cancel_after_fill_and_fail_rollback_for_test(&active, control_b.clone());
+            let install_b = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            assert!(
+                install_guard_at(
+                    "198.18.0.3".parse().unwrap(),
+                    &control_b,
+                    install_b,
+                    active.clone(),
+                    sidecar,
+                )
+                .is_err(),
+                "the test must force the successor's first rollback write to fail"
+            );
+
+            restore_owned(&backup_a, generation_a).unwrap();
+            drop(backup_a);
+            drop(registration_a);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut observed = fs::read(&active).unwrap();
+            while observed != user && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                observed = fs::read(&active).unwrap();
+            }
+            assert_eq!(
+                observed, user,
+                "a retired predecessor guard must never be republished; predecessor bytes were {predecessor_guard:?}"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
         }
 
         /// A rollback failure can leave meow's injected bytes on disk, so the
