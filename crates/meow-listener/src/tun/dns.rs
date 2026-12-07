@@ -2886,6 +2886,52 @@ pub(crate) mod linux {
         write_archive_dir_index(sidecar, &dirs)
     }
 
+    fn has_vacated_suffix(text: &str) -> bool {
+        let mut parts = text.split('.');
+        let (Some(pid), Some(counter), None) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        [pid, counter]
+            .into_iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    }
+
+    /// Recover evidence stranded by a crash inside vacate-verify-delete.
+    /// The vacated name is the original name plus a strict pid-counter
+    /// suffix, so stripping that suffix identifies the exact pathname the
+    /// interrupted cleanup owned. Restoration is conservative: an occupied
+    /// original pathname is newer evidence and wins, while a free pathname
+    /// receives the stranded object back with `RENAME_NOREPLACE`.
+    fn reconcile_vacated_evidence_at(sidecar: &Path, target: &Path) -> io::Result<()> {
+        for dir in evidence_scan_dirs(sidecar, target) {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some((original_name, suffix)) = name.split_once(".vacated.") else {
+                    continue;
+                };
+                if original_name.is_empty() || !has_vacated_suffix(suffix) {
+                    continue;
+                }
+                let original = dir.join(original_name);
+                if fs::symlink_metadata(&original).is_ok() {
+                    continue;
+                }
+                rename_noreplace_at(&entry.path(), &original)?;
+                if let Some(parent) = original.parent() {
+                    sync_parent_dir(parent, &original)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[derive(Clone)]
     struct BackupJournalCandidate {
         journal: BackupJournal,
@@ -2902,9 +2948,7 @@ pub(crate) mod linux {
     /// the sidecar derivations or beside the canonical target itself, and
     /// its name always ends with the target-key hash. Scanning those
     /// directories for the suffix recovers what derivation cannot.
-    fn target_archive_scan_paths(sidecar: &Path, target: &Path) -> Vec<PathBuf> {
-        let target_bytes = target.as_os_str().as_bytes();
-        let suffix = format!(".target-{}", sha256_hex(target_bytes));
+    fn evidence_scan_dirs(sidecar: &Path, target: &Path) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
         for base in [sidecar.to_path_buf(), canonical_target(sidecar)] {
             if let Some(parent) = base.parent().map(Path::to_path_buf) {
@@ -2923,8 +2967,14 @@ pub(crate) mod linux {
                 dirs.push(dir);
             }
         }
+        dirs
+    }
+
+    fn target_archive_scan_paths(sidecar: &Path, target: &Path) -> Vec<PathBuf> {
+        let target_bytes = target.as_os_str().as_bytes();
+        let suffix = format!(".target-{}", sha256_hex(target_bytes));
         let mut found = Vec::new();
-        for dir in dirs {
+        for dir in evidence_scan_dirs(sidecar, target) {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
@@ -3082,18 +3132,24 @@ pub(crate) mod linux {
     fn vacate_verify_delete(path: &Path, owned: impl FnOnce(&[u8]) -> bool) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static VACATE_COUNTER: AtomicU64 = AtomicU64::new(0);
-        let mut vacated = path.as_os_str().to_owned();
-        vacated.push(format!(
-            ".vacated.{}.{}",
-            std::process::id(),
-            VACATE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let vacated = PathBuf::from(vacated);
-        // A plain rename moves whatever object the path currently names;
-        // the vacated name is unique to this process and cannot collide.
-        if fs::rename(path, &vacated).is_err() {
-            return;
-        }
+        let vacated = loop {
+            let mut candidate = path.as_os_str().to_owned();
+            candidate.push(format!(
+                ".vacated.{}.{}",
+                std::process::id(),
+                VACATE_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let candidate = PathBuf::from(candidate);
+            // PID reuse restarts the counter, so the vacated name is not
+            // unique across process lifetimes. `RENAME_NOREPLACE` makes a
+            // same-named crash artifact another occupant to preserve rather
+            // than bytes this cleanup may overwrite.
+            match rename_noreplace_at(path, &candidate) {
+                Ok(()) => break candidate,
+                Err(error) if is_exist(&error) => continue,
+                Err(_) => return,
+            }
+        };
         let is_owned = fs::read(&vacated).ok().as_deref().is_some_and(owned);
         if is_owned {
             let _ = fs::remove_file(&vacated);
@@ -4067,6 +4123,7 @@ pub(crate) mod linux {
         // would fail with ENOENT and strand the only copy in the witness.
         reconcile_transfer_orphans_at(&target)?;
         reconcile_sidecar_temporaries_at(&sidecar)?;
+        reconcile_vacated_evidence_at(&sidecar, &target)?;
         let current = fs::read(&target)?;
         let fixed_journal = read_backup_journal(&sidecar)?;
         let fixed_matches_target = fixed_journal.as_ref().is_some_and(|journal| {
@@ -7984,6 +8041,62 @@ options edns0
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
+        /// r22 P1-1 red: a process dying between the vacate and verify
+        /// leaves the fixed journal only under `.vacated`. Startup must
+        /// discover that crash artifact and make it the fixed journal again
+        /// before residue recovery decides there is no evidence.
+        #[test]
+        fn a_vacated_fixed_journal_is_recovered_before_residue_attribution() {
+            let (root, active, sidecar) = fixture("vacated-fixed-journal");
+            let target = super::canonical_target(&active);
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(
+                &active,
+                super::guard_content("198.18.0.2".parse().unwrap(), 1),
+            )
+            .unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    target.as_os_str().as_encoded_bytes(),
+                    user,
+                ),
+            )
+            .unwrap();
+            let vacated = root.join(format!(
+                "resolv.conf.meow-backup.vacated.{}.0",
+                std::process::id()
+            ));
+            fs::rename(&sidecar, &vacated).unwrap();
+
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).unwrap();
+            assert_eq!(
+                backup.content, user,
+                "the vacated fixed journal is crash evidence, not orphan litter"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r22 P1-1 red: pid reuse resets the counter, so a new cleanup must
+        /// never rename over an older crashed process' same-named vacated
+        /// evidence.
+        #[test]
+        fn vacate_never_overwrites_a_same_named_crash_artifact() {
+            let (root, _, _) = fixture("vacate-collision");
+            let path = root.join("evidence");
+            let vacated = root.join(format!("evidence.vacated.{}.0", std::process::id()));
+            fs::write(&path, b"mine").unwrap();
+            fs::write(&vacated, b"older crash evidence").unwrap();
+            super::vacate_verify_delete(&path, |bytes| bytes == b"mine");
+            assert_eq!(
+                fs::read(&vacated).unwrap(),
+                b"older crash evidence",
+                "pid reuse must never overwrite the older artifact"
+            );
+        }
+
         /// r21 P0-2 regression: deletion of recovery evidence must be a
         /// vacate-verify-delete algebra, not a read-then-delete. Foreign
         /// bytes occupying a cleanup path are restored to that exact path
