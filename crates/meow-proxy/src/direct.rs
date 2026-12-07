@@ -483,14 +483,15 @@ impl ProxyAdapter for DirectAdapter {
         // host-only metadata (issue #657): direct is the terminal hop —
         // there is no further resolver view to delegate to, so resolve
         // through this adapter's configured resolver (the front's own view)
-        // and *connect* the socket. The conn is bound: the caller holds no
+        // and pin its write destination without connecting the socket. The
+        // conn is bound: the caller holds no
         // literal for a name target and its write arg is only an advisory
         // placeholder.
         //
         // A named destination under `dns.direct-nameserver` takes the same
         // bound path: the listener's `dst_ip` came from the main
         // nameservers (NAT key), while `resolve_targets` re-resolves the
-        // host through the direct resolver, so the socket connects there
+        // host through the direct resolver, so the socket pins writes there
         // and the caller's main-resolved write address is ignored.
         if metadata.domain_udp_target().is_some() || self.direct_resolver_applies(metadata) {
             let mut last_err = None;
@@ -504,11 +505,24 @@ impl ProxyAdapter for DirectAdapter {
                     }
                 };
                 // Resolve once at dial time, but deliberately do NOT
-                // connect(2) the UDP socket: TFTP-style servers answer
+                // connect(2) the receive socket: TFTP-style servers answer
                 // from a second endpoint/port and a connected kernel
-                // socket would discard those replies. `bound` pins only
-                // the write destination; receive semantics stay the
-                // unconnected `recv_from` shape the eager path always had.
+                // socket would discard those replies. Probe the candidate
+                // with a short-lived connected socket instead. This keeps
+                // the old no-route/broadcast candidate fallback without
+                // filtering replies on the socket we return.
+                let probe = match meow_common::bind_udp_for_peer(addr.ip()).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last_err = MeowError::prefer_errno_io(last_err, e);
+                        continue;
+                    }
+                };
+                if let Err(e) = probe.connect(addr).await {
+                    last_err = MeowError::prefer_errno_io(last_err, e);
+                    continue;
+                }
+                drop(probe);
                 meow_common::enlarge_udp_recv_buffer(&socket);
                 return Ok(Box::new(DirectPacketConn {
                     socket,
@@ -958,9 +972,62 @@ mod tests {
         echo_task.await.unwrap();
     }
 
+    /// Candidate iteration did not end with connect(2): a first answer
+    /// whose UDP connect/write probe is nonviable must advance to the next
+    /// resolved address while the accepted socket remains unconnected.
+    /// The limited-broadcast first candidate deterministically fails an
+    /// unprivileged UDP connect on sockets that did not opt in to broadcast.
+    #[tokio::test]
+    async fn dial_udp_host_only_skips_nonviable_first_candidate() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            let (n, src) = echo.recv_from(&mut buf).await.unwrap();
+            echo.send_to(&buf[..n], src).await.unwrap();
+        });
+
+        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+        hosts.insert(
+            "fallback.test",
+            vec![
+                IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ]
+            .into(),
+        );
+        let resolver = Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        ));
+        let adapter = DirectAdapter::new().with_resolver(resolver);
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            host: "fallback.test".into(),
+            dst_port: port,
+            ..Default::default()
+        };
+        let conn = adapter.dial_udp(&meta).await.expect("host-only dial_udp");
+        conn.write_packet(b"ping", &"0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("write must use the viable fallback candidate");
+        let mut buf = [0u8; 16];
+        let (n, src) = tokio::time::timeout(Duration::from_secs(2), conn.read_packet(&mut buf))
+            .await
+            .expect("reply from fallback candidate")
+            .expect("read");
+        assert_eq!(&buf[..n], b"ping");
+        assert_eq!(src, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        echo_task.await.unwrap();
+    }
+
     /// Ordinary listener UDP carries a main-resolved `dst_ip` (NAT key).
     /// Under `dns.direct-nameserver` the named destination re-resolves
-    /// through the direct resolver and the socket connects there; the
+    /// through the direct resolver and the socket pins writes there; the
     /// caller's main-resolved write address is ignored.
     #[tokio::test]
     async fn dial_udp_named_destination_uses_direct_resolver() {
