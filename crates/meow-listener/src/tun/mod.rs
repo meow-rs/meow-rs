@@ -2725,11 +2725,10 @@ mod tests {
             eprintln!("SKIP ACK-loss probe: preconfigure meowpersist0 as in the persistent probe");
             return;
         }
-        // Keep failing create reply paths across every retry. Correct
-        // reconciliation retires each uncertain commit, so every attempt
-        // fails honestly; the broken alternative leaks the first IPv6 object,
-        // a later attempt then mistakes it for operator state, and startup
-        // falsely becomes ready.
+        // Keep failing the original IPv6 create reply path across every retry
+        // that still uses it. Correct reconciliation retires each uncertain
+        // commit even when retry rotation later becomes ready on another
+        // device/address; the broken alternative leaks the first object.
         super::linux_address::inject_recv_failure_on_create_for_test(
             "fd00:250::1/64".parse().unwrap(),
         );

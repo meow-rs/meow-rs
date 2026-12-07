@@ -5420,9 +5420,12 @@ pub(crate) mod linux {
                     && !fixed_journal_preexisted
                 {
                     remove_owned_backup_journal(&sidecar, &target, &content);
-                    if consumed_archive_path.is_none() {
-                        remove_target_archive(&sidecar, &target, &content);
-                    }
+                    // The first-install archive is deliberately not removed
+                    // here. `write_target_archive_copy` is no-overwrite, so a
+                    // byte-identical copy may have predated this install; once
+                    // published, ownership of that copy is undecidable and
+                    // preserving a redundant archive is strictly safer than
+                    // deleting somebody else's only baseline evidence.
                 }
                 return Err(error);
             }
@@ -5528,9 +5531,12 @@ pub(crate) mod linux {
         // it here would destroy the recovery record it predates.
         if backup.sidecar_written && !backup.fixed_journal_preexisted {
             remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
-            if backup.consumed_archive_path.is_none() {
-                remove_target_archive(&backup.sidecar, &backup.target, &backup.content);
-            }
+            // Cold archives are deliberately content-keyed and no-overwrite.
+            // A cancelled first install therefore cannot prove that the copy
+            // it sees is the one it created rather than pre-existing evidence
+            // with identical bytes. Leave that copy for the successful
+            // guard's post-restore cleanup (or for crash recovery); rollback
+            // may never use its own publication as proof of archive ownership.
         }
         Ok(())
     }
@@ -8220,6 +8226,10 @@ pub(crate) mod linux {
             let control = LinuxGuardInstallControl::new();
             cancel_next_write_to_for_test(&active, control.clone());
             let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let target = super::canonical_target(&active);
+            let archive =
+                super::target_archive_path(&sidecar, target.as_os_str().as_encoded_bytes());
+            assert!(!archive.exists());
 
             let result = install_guard_at(
                 "198.18.0.2".parse().unwrap(),
@@ -8237,6 +8247,48 @@ pub(crate) mod linux {
                 !super::VACATE_OBSERVED_TARGETS
                     .with(|observed| observed.borrow().iter().any(|path| path == &active)),
                 "a cancelled pre-write install must never vacate the live target"
+            );
+            assert!(
+                archive.exists(),
+                "first-install cold evidence is indistinguishable from pre-existing evidence once published, so cancellation must preserve it"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// First-install cold evidence has no ownership bit. Once publication
+        /// uses a no-overwrite content key, a cancelled install cannot know
+        /// whether it created that copy or merely observed an identical one;
+        /// rollback must restore the target but leave the archive behind.
+        #[test]
+        fn cancelled_first_install_rollback_preserves_cold_archive_evidence() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("cancel-first-install-archive");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let target = super::canonical_target(&active);
+            let archive =
+                super::target_archive_path(&sidecar, target.as_os_str().as_encoded_bytes());
+            assert!(!archive.exists());
+            let control = LinuxGuardInstallControl::new();
+            cancel_after_fill_for_test(&active, control.clone());
+
+            let result = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar,
+            );
+            assert!(
+                result.unwrap().is_none(),
+                "the first install must roll back after cancellation"
+            );
+            assert_eq!(fs::read(&active).unwrap(), user);
+            assert!(
+                archive.exists(),
+                "cancelled first-install rollback must not delete potentially foreign cold evidence"
             );
             reset_generations();
             let _ = fs::remove_dir_all(root);
