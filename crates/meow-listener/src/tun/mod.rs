@@ -689,13 +689,27 @@ impl TunListener {
             // (attempt >= 2), so a conflict with an address another
             // adapter still holds is worked around (`rotate_v4`); the
             // IPv6 one steps within the configured subnet.
-            let addr = rotate_v4(base_addr, attempt, fake_ip_gateway);
+            let addr = if cfg.device.is_some() {
+                // An explicit persistent device is configured by its operator
+                // with the exact requested addresses. Rotating those inputs on
+                // retry would turn a transient failure into a permanent missing
+                // address on the same read-only device.
+                base_addr
+            } else {
+                rotate_v4(base_addr, attempt, fake_ip_gateway)
+            };
             let ip_display = format!("{addr}/{prefix}");
 
             // Copy the values we need inside `spawn_blocking` so we don't
             // borrow `cfg` across the closure boundary.
             let mtu = cfg.mtu;
-            let inet6 = cfg.inet6_address.map(|net| rotate_v6(net, attempt));
+            let inet6 = cfg.inet6_address.map(|net| {
+                if cfg.device.is_some() {
+                    net
+                } else {
+                    rotate_v6(net, attempt)
+                }
+            });
             let name_for_closure = name.clone();
             #[cfg(target_os = "windows")]
             let wintun_file = wintun_file.clone();
@@ -2613,51 +2627,68 @@ mod tests {
         );
     }
 
-    /// r27 P0-1 behavioral probe: a lowered MTU must not be applied before
-    /// ownership evidence. On a reused persistent device carrying operator
-    /// state, the mismatch is a startup failure rather than a destructive
-    /// NETDEV_CHANGEMTU event.
+    /// r28 P1-1 behavioral probe: 1400 is a legal configured MTU (above the
+    /// IPv6 1280 floor and above lwIP's own minimum). Adjusting it on the
+    /// exact operator-selected persistent device must not be rejected merely
+    /// because that device is up or already carries addresses, and startup
+    /// must never escape to a `-1` retry device.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn mtu_mismatch_fails_without_sacrificing_operator_ipv6() {
+    async fn legal_mtu_adjustment_uses_the_exact_persistent_device() {
         if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
-            eprintln!("SKIP MTU-mismatch probe: set MEOW_TEST_REAL_TUN=1");
+            eprintln!("SKIP legal-MTU probe: set MEOW_TEST_REAL_TUN=1");
             return;
         }
         restore_persistent_probe_device_for_test();
         if !persistent_probe_prerequisites_for_test() {
-            eprintln!(
-                "SKIP MTU-mismatch probe: preconfigure meowpersist0 as in the persistent probe"
-            );
+            eprintln!("SKIP legal-MTU probe: preconfigure meowpersist0 as in the persistent probe");
             return;
         }
-        let operator_v6: netconfig_rs::ipnet::IpNet = "fd00:250::2/64".parse().unwrap();
+        // Persistent devices are read-only for addresses. The operator has
+        // therefore provisioned the complete required set before startup.
+        run_ip_for_test(&[
+            "-6",
+            "addr",
+            "replace",
+            "fd00:250::1/64",
+            "dev",
+            "meowpersist0",
+        ])
+        .unwrap();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let listener = persistent_probe_listener_for_test(1200, "mtu-mismatch-probe")
+        let listener = persistent_probe_listener_for_test(1400, "legal-mtu-probe")
             .with_readiness_signal(ready_tx);
         let run = tokio::spawn(listener.run());
         let outcome = timeout(Duration::from_secs(15), ready_rx).await;
-        let failed = matches!(&outcome, Ok(Ok(super::TunReady::Failed(_))));
-        if !failed {
-            run.abort();
-        }
-        let _ = run.await;
-        let operator_v6_survived =
-            interface_has_network_netlink_for_test("meowpersist0", operator_v6);
+        let mut core_done = match outcome {
+            Ok(Ok(super::TunReady::Ready { core_done, .. })) => core_done,
+            Ok(Ok(super::TunReady::Failed(error))) => {
+                run.abort();
+                let _ = run.await;
+                restore_persistent_probe_device_for_test();
+                panic!("legal MTU startup failed: {error}");
+            }
+            _ => {
+                run.abort();
+                let _ = run.await;
+                restore_persistent_probe_device_for_test();
+                panic!("legal MTU startup did not report readiness");
+            }
+        };
         let mtu = std::fs::read_to_string("/sys/class/net/meowpersist0/mtu")
             .ok()
             .and_then(|mtu| mtu.trim().parse::<u32>().ok());
+        let rotated_device_present = std::path::Path::new("/sys/class/net/meowpersist0-1").exists();
+        run.abort();
+        let _ = run.await;
+        let _ = timeout(Duration::from_secs(5), core_done.wait_for(|done| *done)).await;
         restore_persistent_probe_device_for_test();
+        assert_eq!(mtu, Some(1400), "the legal MTU must be applied in place");
         assert!(
-            failed,
-            "a persistent device whose MTU differs must fail startup instead of applying SIOCSIFMTU first"
+            !rotated_device_present,
+            "an explicit device name must never rotate to meowpersist0-1"
         );
-        assert_eq!(mtu, Some(1500), "the operator MTU must remain unchanged");
-        assert!(
-            operator_v6_survived,
-            "the operator static IPv6 address must survive the rejected MTU change"
-        );
-        eprintln!("MTU_MISMATCH_PROBE_OK: startup failed and operator IPv6 survived");
+        eprintln!("LEGAL_MTU_PROBE_OK: mtu=1400 on exact persistent device");
     }
 
     /// r27 P0-2 behavioral probe: a pre-enable configuration failure must
