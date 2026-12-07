@@ -1279,6 +1279,9 @@ mod tests {
         up: tokio::io::DuplexStream,
         down: Option<tokio::io::DuplexStream>,
         first_sent: bool,
+        deframer: HarnessDeframer,
+        decoder: XudpDecoder,
+        pending_frames: std::collections::VecDeque<XudpFrame>,
     }
 
     fn xudp_harness(pipe: usize) -> (VisionServerConn, HarnessClient) {
@@ -1295,6 +1298,9 @@ mod tests {
                 up: client_up,
                 down: Some(client_down),
                 first_sent: false,
+                deframer: HarnessDeframer::new(),
+                decoder: XudpDecoder::new(),
+                pending_frames: std::collections::VecDeque::new(),
             },
         )
     }
@@ -1323,29 +1329,56 @@ mod tests {
             self.down.take();
         }
 
-        /// Deframe everything readable until `quiet` passes with no new
-        /// bytes, returning the decoded XUDP frames.
-        async fn collect_frames(&mut self, quiet: Duration) -> Vec<XudpFrame> {
-            let mut frames = Vec::new();
-            let mut deframer = HarnessDeframer::new();
-            let mut decoder = XudpDecoder::new();
-            let Some(down) = self.down.as_mut() else {
-                return frames;
-            };
+        /// Deframe one downstream XUDP frame, preserving vision/XUDP decoder
+        /// state across calls so tests can synchronize on a particular reply
+        /// instead of guessing at scheduling with sleeps.
+        async fn next_frame(&mut self, quiet: Duration) -> Option<XudpFrame> {
             loop {
+                if let Some(frame) = self.pending_frames.pop_front() {
+                    return Some(frame);
+                }
+                let down = self.down.as_mut()?;
                 let mut buf = [0u8; 8192];
                 match tokio::time::timeout(quiet, down.read(&mut buf)).await {
                     Ok(Ok(n)) if n > 0 => {
                         let mut content = Vec::new();
-                        deframer.feed(&buf[..n], &mut content);
-                        if !content.is_empty() && decoder.feed(&content).is_ok() {
-                            while let Some(f) = decoder.next_frame() {
-                                frames.push(f);
+                        self.deframer.feed(&buf[..n], &mut content);
+                        if !content.is_empty() && self.decoder.feed(&content).is_ok() {
+                            while let Some(frame) = self.decoder.next_frame() {
+                                self.pending_frames.push_back(frame);
                             }
                         }
                     }
-                    _ => break,
+                    _ => return None,
                 }
+            }
+        }
+
+        async fn next_payload_frame(&mut self, what: &str) -> XudpFrame {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for {what}");
+                if let Some(frame) = self.next_frame(Duration::from_millis(100)).await {
+                    if matches!(
+                        &frame,
+                        XudpFrame::Keep {
+                            payload: Some(_),
+                            ..
+                        }
+                    ) {
+                        return frame;
+                    }
+                }
+            }
+        }
+
+        /// Deframe everything readable until `quiet` passes with no new
+        /// bytes, returning the decoded XUDP frames.
+        async fn collect_frames(&mut self, quiet: Duration) -> Vec<XudpFrame> {
+            let mut frames = Vec::new();
+            while let Some(frame) = self.next_frame(quiet).await {
+                frames.push(frame);
             }
             frames
         }
@@ -1491,7 +1524,8 @@ mod tests {
         writes: AtomicUsize,
         inject: tokio::sync::broadcast::Sender<(Bytes, SocketAddr)>,
         local_dest: std::sync::Mutex<Option<SocketAddr>>,
-        evidence_reads: AtomicUsize,
+        last_payload: std::sync::Mutex<Vec<u8>>,
+        attributed_payloads: std::sync::Mutex<Vec<Vec<u8>>>,
     }
 
     struct HarnessProbeConn {
@@ -1510,6 +1544,7 @@ mod tests {
                             continue;
                         }
                         buf[..bytes.len()].copy_from_slice(&bytes);
+                        *self.probe.last_payload.lock().unwrap() = bytes.to_vec();
                         return Ok((bytes.len(), src));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1533,7 +1568,8 @@ mod tests {
 
         fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
             let _ = requested;
-            self.probe.evidence_reads.fetch_add(1, Ordering::Relaxed);
+            let payload = self.probe.last_payload.lock().unwrap().clone();
+            self.probe.attributed_payloads.lock().unwrap().push(payload);
             *self.probe.local_dest.lock().unwrap()
         }
     }
@@ -1613,7 +1649,8 @@ mod tests {
             writes: AtomicUsize::new(0),
             inject: tokio::sync::broadcast::channel(64).0,
             local_dest: std::sync::Mutex::new(local_dest),
-            evidence_reads: AtomicUsize::new(0),
+            last_payload: std::sync::Mutex::new(Vec::new()),
+            attributed_payloads: std::sync::Mutex::new(Vec::new()),
         });
         let mut trie = meow_trie::DomainTrie::new();
         for (host, ip) in hosts {
@@ -1664,6 +1701,45 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("timed out waiting for {what}");
+    }
+
+    /// Inject one UDP reply until attribution records that exact payload.
+    /// Broadcast injection can race the probe conn's resubscribe; retrying is
+    /// deterministic because the success condition is the payload's own
+    /// attribution, not a fixed scheduling delay.
+    async fn inject_until_attributed(
+        probe: &HarnessProbe,
+        payload: &'static [u8],
+        src: SocketAddr,
+    ) {
+        let before = probe
+            .attributed_payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.as_slice() == payload)
+            .count();
+        for _ in 0..40 {
+            probe
+                .inject
+                .send((Bytes::copy_from_slice(payload), src))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let now = probe
+                .attributed_payloads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|seen| seen.as_slice() == payload)
+                .count();
+            if now > before {
+                return;
+            }
+        }
+        panic!(
+            "timed out waiting for attribution of {}",
+            String::from_utf8_lossy(payload)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1900,92 +1976,61 @@ mod tests {
         )
         .await;
 
-        // A reply from the conn-answered peer rewrites to the domain…
-        let before_reply = probe.evidence_reads.load(Ordering::Relaxed);
-        for _ in 0..20 {
-            probe
-                .inject
-                .send((Bytes::from_static(b"reply"), real_peer))
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            if probe.evidence_reads.load(Ordering::Relaxed) > before_reply {
-                break;
-            }
-        }
-        assert!(probe.evidence_reads.load(Ordering::Relaxed) > before_reply);
-        // …while one from any other source — including the pre-dial
-        // resolution — stays a raw IP. Retrying until the evidence counter
-        // moves synchronizes with attribution instead of relying on a fixed
-        // resubscribe sleep.
-        let before_other = probe.evidence_reads.load(Ordering::Relaxed);
-        for _ in 0..20 {
-            probe
-                .inject
-                .send((
-                    Bytes::from_static(b"other"),
-                    "10.99.0.1:15353".parse().unwrap(),
-                ))
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            if probe.evidence_reads.load(Ordering::Relaxed) > before_other {
-                break;
-            }
-        }
-        assert!(probe.evidence_reads.load(Ordering::Relaxed) > before_other);
-
-        // Change evidence only after the old reply was attributed.
-        *probe.local_dest.lock().unwrap() = Some("10.99.0.3:15353".parse().unwrap());
-        let before_fallback = probe.evidence_reads.load(Ordering::Relaxed);
-        for _ in 0..20 {
-            probe
-                .inject
-                .send((
-                    Bytes::from_static(b"fallback"),
-                    "10.99.0.3:15354".parse().unwrap(),
-                ))
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            if probe.evidence_reads.load(Ordering::Relaxed) > before_fallback {
-                break;
-            }
-        }
-        assert!(probe.evidence_reads.load(Ordering::Relaxed) > before_fallback);
-        let frames = client.collect_frames(Duration::from_millis(500)).await;
-        let by_payload = |want: &[u8]| {
-            frames.iter().find_map(|f| match f {
-                XudpFrame::Keep {
-                    target: Some(t),
-                    payload: Some(p),
-                    ..
-                } if p.as_ref() == want => Some(t.clone()),
-                _ => None,
-            })
+        // A reply from the conn-answered peer rewrites to the domain. Await
+        // that exact output frame before injecting the comparison frame; the
+        // payload-keyed attribution log proves the conn actually attributed it.
+        inject_until_attributed(&probe, b"reply", real_peer).await;
+        let frame = client.next_payload_frame("the reply frame").await;
+        let XudpFrame::Keep {
+            target: Some(rewritten),
+            payload: Some(payload),
+            ..
+        } = frame
+        else {
+            panic!("reply output must be a payload keep frame");
         };
-        let rewritten = by_payload(b"reply").expect("the reply frame");
+        assert_eq!(payload.as_ref(), b"reply");
         assert_eq!(
             rewritten.addr,
             XudpAddr::Domain("probe.test".into()),
             "the conn-answered peer's reply must be rewritten: {rewritten:?}"
         );
         assert_eq!(rewritten.port, 15353, "the real reply port is preserved");
-        let other = by_payload(b"other").expect("the other-source frame");
+
+        // …while one from any other source — including the pre-dial
+        // resolution — stays a raw IP.
+        inject_until_attributed(&probe, b"other", "10.99.0.1:15353".parse().unwrap()).await;
+        let frame = client.next_payload_frame("the other-source frame").await;
+        let XudpFrame::Keep {
+            target: Some(other),
+            payload: Some(payload),
+            ..
+        } = frame
+        else {
+            panic!("other-source output must be a payload keep frame");
+        };
+        assert_eq!(payload.as_ref(), b"other");
         assert_eq!(
             other.addr,
             XudpAddr::Ipv4("10.99.0.1".parse().unwrap()),
             "the pre-dial resolution must NOT rewrite once evidence comes from the conn: {other:?}"
         );
 
-        let fallback = frames
-            .iter()
-            .find_map(|f| match f {
-                XudpFrame::Keep {
-                    target: Some(t),
-                    payload: Some(p),
-                    ..
-                } if p.as_ref() == b"fallback" => Some(t.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("the fallback-peer frame; frames={frames:?}"));
+        // First-write fallback can move the real peer after flow admission.
+        // Change evidence only after both prior replies were attributed and
+        // emitted, then synchronize the replacement reply the same way.
+        *probe.local_dest.lock().unwrap() = Some("10.99.0.3:15353".parse().unwrap());
+        inject_until_attributed(&probe, b"fallback", "10.99.0.3:15354".parse().unwrap()).await;
+        let frame = client.next_payload_frame("the fallback-peer frame").await;
+        let XudpFrame::Keep {
+            target: Some(fallback),
+            payload: Some(payload),
+            ..
+        } = frame
+        else {
+            panic!("fallback output must be a payload keep frame");
+        };
+        assert_eq!(payload.as_ref(), b"fallback");
         assert_eq!(
             fallback.addr,
             XudpAddr::Domain("probe.test".into()),
