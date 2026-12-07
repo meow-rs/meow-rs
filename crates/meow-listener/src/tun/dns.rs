@@ -4242,6 +4242,38 @@ pub(crate) mod linux {
         Ok(())
     }
 
+    fn valid_archive_temp_parts(digests: &str, suffix: &str) -> bool {
+        fn hex_digest(bytes: &str) -> bool {
+            bytes.len() == 64
+                && bytes
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }
+        let digest_parts: Vec<&str> = digests.split(".payload-").collect();
+        let valid_digests = match digest_parts.as_slice() {
+            [primary] => hex_digest(primary),
+            [primary, conflict] => hex_digest(primary) && hex_digest(conflict),
+            _ => false,
+        };
+        valid_digests && has_pid_counter_temp_suffix(suffix)
+    }
+
+    /// Archive temp grammar independent of the sidecar basename. Indexed
+    /// directories exist precisely because the current canonical/logical
+    /// sidecar derivation can no longer name an older directory; after a
+    /// sidecar repoint it cannot name the older basename either.
+    fn indexed_archive_temp_name(name: &str) -> bool {
+        let Some((before_suffix, suffix)) = name.rsplit_once(".meow-") else {
+            return false;
+        };
+        for marker in [".target-", ".targetless-"] {
+            if let Some((_, digests)) = before_suffix.rsplit_once(marker) {
+                return valid_archive_temp_parts(digests, suffix);
+            }
+        }
+        false
+    }
+
     /// The atomic sidecar writer creates its temporaries next to the
     /// sidecar — named after the *link* in the systemd-resolved layout, in
     /// the link's directory — which the target-derived orphan scan never
@@ -4302,6 +4334,830 @@ pub(crate) mod linux {
                     .is_some_and(has_pid_counter_temp_suffix)
                     || archive_temporary;
                 if !orphaned {
+                    continue;
+                }
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        for dir in read_archive_dir_index(sidecar) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
+
+    fn is_target_archive_name(name: &str, target_hash: &str) -> bool {
+        let exact_suffix = format!(".target-{target_hash}");
+        if name.ends_with(&exact_suffix) {
+            return true;
+        }
+        let conflict_infix = format!("{exact_suffix}.payload-");
+        name.split_once(&conflict_infix).is_some_and(|(_, digest)| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    }
+
+    fn target_archive_scan_paths(sidecar: &Path, target: &Path) -> Vec<PathBuf> {
+        let target_bytes = target.as_os_str().as_bytes();
+        let target_hash = sha256_hex(target_bytes);
+        let mut found = Vec::new();
+        for dir in evidence_scan_dirs(sidecar, target) {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if is_target_archive_name(name, &target_hash) {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    fn read_archived_backup_journal_for_target(
+        sidecar: &Path,
+        target: &Path,
+    ) -> io::Result<Option<BackupJournalCandidate>> {
+        let target_bytes = target.as_os_str().as_bytes();
+        let mut candidates = target_archive_lookup_paths(sidecar, target_bytes);
+        for scanned in target_archive_scan_paths(sidecar, target) {
+            if !candidates.contains(&scanned) {
+                candidates.push(scanned);
+            }
+        }
+        // Every valid copy is evidence, but only unanimous evidence is
+        // decidable. Distinct payloads binding the same target arise when
+        // the sidecar link target changed across pre-upgrade guard episodes;
+        // directory order is not recency, and picking either copy can
+        // restore a stale baseline whose cleanup then deletes the correct
+        // one. Ambiguity fails closed: every copy survives on disk as
+        // manual-recovery evidence.
+        let mut found: Vec<BackupJournalCandidate> = Vec::new();
+        for archive in candidates {
+            if let Some(journal) = read_backup_journal(&archive)? {
+                if journal.target.as_deref() == Some(target_bytes) {
+                    found.push(BackupJournalCandidate {
+                        journal,
+                        fixed: false,
+                        archive_path: Some(archive),
+                    });
+                }
+            }
+        }
+        if let Some(first) = found.first() {
+            if found.iter().all(|candidate| {
+                candidate.journal.payload == first.journal.payload
+                    && candidate.journal.state == first.journal.state
+            }) {
+                return Ok(Some(first.clone()));
+            }
+            super::warn!(
+                "tun dns-guard: {} conflicting backup archives bind {};                  refusing to guess among them — restore manually, the copies are preserved",
+                found.len(),
+                target.display()
+            );
+            return Ok(None);
+        }
+        // Identity-less archives are preservation evidence, not attribution:
+        // once the fixed slot has been repurposed, even exactly one surviving
+        // targetless baseline says nothing about which resolver-file target
+        // owned it. They remain on disk for operator recovery but are never
+        // rebound automatically.
+        Ok(None)
+    }
+
+    fn archive_fixed_sidecar_evidence(
+        sidecar: &Path,
+        current_target: &Path,
+        fixed: Option<&BackupJournal>,
+        fixed_bytes: Option<&[u8]>,
+    ) -> io::Result<()> {
+        if fixed.is_none() {
+            if let Some(bytes) = fixed_bytes {
+                archive_unparsed_fixed_sidecar(sidecar, bytes)?;
+            }
+        }
+        archive_foreign_backup_journal(sidecar, current_target, fixed)
+    }
+
+    /// Returns whether the journal was newly written and the canonical
+    /// object the publication landed on — the slot binding the install must
+    /// re-verify before the resolver-file fill.
+    fn publish_archived_backup_journal(
+        sidecar: &Path,
+        target: &Path,
+        fixed: Option<&BackupJournal>,
+        fixed_bytes: Option<&[u8]>,
+        candidate: &BackupJournalCandidate,
+    ) -> io::Result<(bool, PathBuf)> {
+        // A fixed journal already bound to this target needs no write. Every
+        // other consumed candidate must be cemented into the fixed slot
+        // *before* the target mutation begins — including a targetless legacy
+        // frame the byte-binding proof just attributed. The overlay bytes
+        // that proved attribution are destroyed by the fill, so skipping the
+        // write here leaves a crash window in which a complete guard frame
+        // and an identity-less journal can no longer prove each other.
+        let needs_binding =
+            candidate.journal.target.as_deref() != Some(target.as_os_str().as_bytes());
+        if candidate.fixed && !needs_binding {
+            // Visibility is neither durability nor identity. Re-publish the
+            // same bytes through the compare/vacate/fill algebra: the occupant
+            // captured at the kernel-serialized instant must be exactly the
+            // journal this install sampled, and the directory sync is part of
+            // that committed publication. Any observed change aborts before
+            // the resolver-file fill.
+            let resolved = write_backup_journal_state(
+                sidecar,
+                candidate.journal.state,
+                &candidate.journal.payload,
+                target,
+                fixed_bytes,
+            )?;
+            return Ok((false, resolved));
+        }
+        // When the fixed slot already holds the very frame being consumed,
+        // there is no foreign evidence to preserve: the atomic write below
+        // either upgrades it in place or fails leaving it untouched.
+        if fixed != Some(&candidate.journal) {
+            archive_fixed_sidecar_evidence(sidecar, target, fixed, fixed_bytes)?;
+        }
+        let resolved = write_backup_journal_state(
+            sidecar,
+            candidate.journal.state,
+            &candidate.journal.payload,
+            target,
+            fixed_bytes,
+        )?;
+        Ok((true, resolved))
+    }
+
+    fn archive_foreign_backup_journal(
+        sidecar: &Path,
+        current_target: &Path,
+        fixed: Option<&BackupJournal>,
+    ) -> io::Result<()> {
+        let Some(journal) = fixed else { return Ok(()) };
+        if let Some(foreign_target) = journal.target.as_deref() {
+            if foreign_target == current_target.as_os_str().as_bytes() {
+                return Ok(());
+            }
+            // Index before the archive write inside the copy publisher: an
+            // orphan index entry is harmless, while the reverse order has a
+            // crash window in which the only copy exists in a directory nothing
+            // can enumerate.
+            return write_target_archive_copy(
+                sidecar,
+                foreign_target,
+                journal.state,
+                &journal.payload,
+            );
+        }
+        // v1 and legacy raw frames have no target to key on. Preserve their
+        // canonical bytes under a content identity before the shared fixed
+        // slot is repurposed; because that content identity cannot prove the
+        // owning target, the archive is evidence for manual recovery rather
+        // than an automatic baseline source.
+        write_targetless_archive_copy(sidecar, &targetless_archive_bytes(journal))
+    }
+
+    /// Delete `path` only when its content passes `owned`, without a
+    /// read-then-delete window. The object is first renamed aside — an
+    /// atomic operation on the directory entry — which freezes its identity:
+    /// an external atomic replacement landing before the rename is vacated
+    /// instead of the evidence we mean to remove, fails verification, and is
+    /// restored; one landing after the rename populates the now-empty path
+    /// and is never touched. The verify-then-delete on the vacated object is
+    /// race-free because nothing outside this process knows its unique name.
+    /// A verification mismatch is always restored (never deleted), and when
+    /// the restore cannot land because a fresher object already occupies the
+    /// path, the evidence survives under the vacated name rather than
+    /// overwriting anything.
+    fn vacate_verify_delete(path: &Path, owned: impl FnOnce(&[u8]) -> bool) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static VACATE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let vacated = loop {
+            let mut candidate = path.as_os_str().to_owned();
+            candidate.push(format!(
+                ".vacated.{}.{}",
+                std::process::id(),
+                VACATE_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let candidate = PathBuf::from(candidate);
+            // PID reuse restarts the counter, so the vacated name is not
+            // unique across process lifetimes. `RENAME_NOREPLACE` makes a
+            // same-named crash artifact another occupant to preserve rather
+            // than bytes this cleanup may overwrite.
+            match rename_noreplace_at(path, &candidate) {
+                Ok(()) => break candidate,
+                Err(error) if is_exist(&error) => continue,
+                Err(_) => return,
+            }
+        };
+        let is_owned = read_regular_file_no_follow(&vacated)
+            .ok()
+            .as_deref()
+            .is_some_and(owned);
+        if is_owned {
+            let _ = fs::remove_file(&vacated);
+        } else if rename_noreplace_at(&vacated, path).is_err() {
+            super::warn!(
+                "tun dns-guard: foreign evidence at {} could not be restored over a newer                  occupant; it survives as {} — inspect it manually",
+                path.display(),
+                vacated.display()
+            );
+        }
+    }
+
+    fn remove_owned_backup_journal(path: &Path, target: &Path, payload: &[u8]) {
+        // Verify and delete must concern the same object. Resolving only
+        // after the read would let an external manager's atomic link switch
+        // retarget the deletion onto a different canonical file — possibly
+        // the only recovery journal of another still-guarded target — and
+        // even on the resolved canonical object a bare read-then-delete can
+        // still be retargeted by an atomic replacement between the two
+        // operations. The vacate algebra above closes both windows. The
+        // atomic writer replaces the canonical object the sidecar path
+        // resolves to, so cleanup removes that object and never the link:
+        // deleting the link would flip archive derivation back to the
+        // logical layout and strand every target-keyed archive written
+        // while the link was alive; a dangling link keeps resolving to the
+        // same canonical pathname.
+        let resolved = canonical_target(path);
+        vacate_verify_delete(&resolved, |bytes| {
+            meow_common::decode_system_dns_backup_journal(bytes).is_some_and(|journal| {
+                journal.target.as_deref() == Some(target.as_os_str().as_bytes())
+                    && journal.payload == payload
+            })
+        });
+    }
+
+    fn remove_consumed_archive(path: &Path, target: &Path, payload: &[u8]) {
+        let target_bytes = target.as_os_str().as_bytes();
+        vacate_verify_delete(path, |bytes| {
+            meow_common::decode_system_dns_backup_journal(bytes).is_some_and(|journal| {
+                journal.target.as_deref() == Some(target_bytes) && journal.payload == payload
+            })
+        });
+    }
+
+    fn remove_target_archive(sidecar: &Path, target: &Path, payload: &[u8]) {
+        // Every removal — derived or scanned — goes through the same
+        // vacate-verify-delete algebra: the name alone is never proof of
+        // ownership, because an external atomic replacement can occupy any
+        // of these paths between discovery and deletion. Only the exact
+        // journal generation being consumed may be removed. Multiple copies
+        // can bind the same target with different payloads; target matching
+        // alone would destroy the very manual-recovery evidence the
+        // fail-closed ambiguity path promised to preserve.
+        let target_bytes = target.as_os_str().as_bytes();
+        let mut archives = target_archive_lookup_paths(sidecar, target_bytes);
+        for scanned in target_archive_scan_paths(sidecar, target) {
+            if !archives.contains(&scanned) {
+                archives.push(scanned);
+            }
+        }
+        for archive in archives {
+            vacate_verify_delete(&archive, |bytes| {
+                meow_common::decode_system_dns_backup_journal(bytes).is_some_and(|journal| {
+                    journal.target.as_deref() == Some(target_bytes) && journal.payload == payload
+                })
+            });
+        }
+    }
+
+    /// `renameat2(RENAME_NOREPLACE)`: the only rename primitive this module
+    /// uses. It never destroys an existing destination, which is what makes
+    /// the vacate-then-fill sequence below a no-overwrite algebra instead of
+    /// a time-of-check/time-of-use race.
+    fn rename_noreplace_at(from: &Path, to: &Path) -> io::Result<()> {
+        let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("resolv.conf temporary path contains NUL"))?;
+        let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("resolv.conf path contains NUL"))?;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                libc::AT_FDCWD,
+                to_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn is_exist(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(libc::EEXIST)
+    }
+
+    fn target_file_name(path: &Path) -> &str {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("resolv.conf")
+    }
+
+    /// Compatibility witness used by the pre-unique-file algebra. Current
+    /// transactions never create it, but startup recovery must still know how
+    /// to reconcile one written by an older meow process.
+    fn witness_path_for(target: &Path) -> PathBuf {
+        let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+        parent.join(format!(".{}.meow-witness", target_file_name(target)))
+    }
+
+    fn transfer_lock_path_for(logical_path: &Path) -> PathBuf {
+        let parent = logical_path.parent().unwrap_or_else(|| Path::new("/"));
+        parent.join(format!(
+            ".{}.meow-transfer-lock",
+            target_file_name(logical_path)
+        ))
+    }
+
+    /// Advisory cross-process critical section for one logical resolv.conf
+    /// path. The process-local mutex cannot stop a second meow process from
+    /// observing or deleting another transaction's witness; flock can. The
+    /// lock file is never deleted: unlinking it would recreate the classic
+    /// lock-file race, while leaving one zero-byte root-owned file is inert.
+    struct ResolvConfTransferLock(fs::File);
+
+    impl ResolvConfTransferLock {
+        fn open(logical_path: &Path) -> io::Result<fs::File> {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(transfer_lock_path_for(logical_path))
+        }
+
+        fn acquire_bounded(logical_path: &Path) -> io::Result<Self> {
+            Self::acquire_impl(logical_path, Some(RESTORE_LOCK_TIMEOUT))
+        }
+
+        /// Installation waits behind peer processes with cancellation armed.
+        /// A blocking `LOCK_EX` would park the `spawn_blocking` thread after
+        /// the API startup timeout had already committed TUN teardown, while
+        /// the device Arc retained by that closure kept the route imported.
+        fn acquire_cancellable(
+            logical_path: &Path,
+            control: &LinuxGuardInstallControl,
+        ) -> io::Result<Option<Self>> {
+            let file = Self::open(logical_path)?;
+            loop {
+                if !control.pending() {
+                    return Ok(None);
+                }
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(Some(Self(file)));
+                }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+
+        fn acquire_impl(
+            logical_path: &Path,
+            timeout: Option<std::time::Duration>,
+        ) -> io::Result<Self> {
+            let file = Self::open(logical_path)?;
+            let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
+            loop {
+                let flags = libc::LOCK_EX | if timeout.is_some() { libc::LOCK_NB } else { 0 };
+                let rc = unsafe { libc::flock(file.as_raw_fd(), flags) };
+                if rc == 0 {
+                    return Ok(Self(file));
+                }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if let Some(deadline) = deadline {
+                    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out waiting for the cross-process resolv.conf lock",
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    impl Drop for ResolvConfTransferLock {
+        fn drop(&mut self) {
+            let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+
+    fn transfer_artifact_paths(target: &Path, generation: u64, nonce: u64) -> (PathBuf, PathBuf) {
+        let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+        let name = target_file_name(target);
+        let pid = std::process::id();
+        (
+            parent.join(format!(".{name}.meow-witness-{pid}-{generation}-{nonce}")),
+            parent.join(format!(
+                ".{name}.meow-transfer-{pid}-{generation}-{nonce}.journal"
+            )),
+        )
+    }
+
+    fn new_transfer_artifacts(target: &Path, generation: u64) -> (PathBuf, PathBuf, u64) {
+        let nonce = NEXT_TRANSFER_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (witness, journal) = transfer_artifact_paths(target, generation, nonce);
+        (witness, journal, nonce)
+    }
+
+    /// Durable diagnostic record for one transfer. Recovery does not need to
+    /// parse arbitrary text for correctness — the filesystem shapes are the
+    /// algebra — but the record identifies the owner and the matching unique
+    /// witness instead of leaving anonymous dotfiles behind.
+    fn write_transfer_journal(
+        path: &Path,
+        target: &Path,
+        witness: &Path,
+        generation: u64,
+        nonce: u64,
+    ) -> io::Result<()> {
+        let record = format!(
+            "meow-rs resolv.conf transfer v1\npid: {}\ngeneration: {generation}\nnonce: {nonce}\ntarget: {}\nwitness: {}\n",
+            std::process::id(),
+            target.display(),
+            witness.display(),
+        );
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        let write_result = (|| {
+            #[cfg(test)]
+            if transfer_journal_failure_injected_for_test(target) {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected post-create transfer journal write failure",
+                ));
+            }
+            file.write_all(record.as_bytes())?;
+            file.sync_all()
+        })();
+        if let Err(error) = write_result {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
+        drop(file);
+        if let Some(parent) = path.parent() {
+            if let Ok(directory) = fs::File::open(parent) {
+                let _ = directory.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile one witness a crashed conditional replacement may have
+    /// left. There are exactly two shapes:
+    ///
+    /// - target absent: the process died inside the vacancy. The witness
+    ///   holds the only copy of the pre-decision object and moves back,
+    ///   making the interrupted operation a no-op.
+    /// - target present: the replacement either completed or an external
+    ///   writer filled the vacancy. The visible object is newer than anything
+    ///   the witness can hold — and the user baseline is independently
+    ///   durable in the sidecar journal — so the witness is stale and
+    ///   dropped.
+    ///
+    /// Metadata for both paths deliberately does not follow symlinks. The
+    /// object captured by the rename is what recovery must preserve.
+    fn reconcile_witness_at(target: &Path, witness: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(witness) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        match fs::symlink_metadata(target) {
+            Ok(_) => fs::remove_file(witness),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                rename_noreplace_at(witness, target)?;
+                if let Some(parent) = target.parent() {
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reconcile a witness of the shared fixed backup sidecar. Unlike the
+    /// resolver file itself, that witness may be the only recovery journal
+    /// for a different canonical target; deleting it merely because a third
+    /// journal occupies the fixed slot destroys evidence. Archive its exact
+    /// journal first, then close the transfer artifact.
+    fn reconcile_sidecar_witness_at(
+        sidecar: &Path,
+        target: &Path,
+        witness: &Path,
+    ) -> io::Result<()> {
+        match fs::symlink_metadata(witness) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                super::warn!(
+                    "tun dns-guard: non-file transfer witness {} preserved for manual inspection",
+                    witness.display()
+                );
+                return Ok(());
+            }
+            Ok(_) => {}
+        }
+        match fs::symlink_metadata(target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                rename_noreplace_at(witness, target)?;
+                if let Some(parent) = target.parent() {
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        let bytes = fs::read(witness)?;
+        if let Some(journal) = meow_common::decode_system_dns_backup_journal(&bytes) {
+            archive_backup_journal_evidence(sidecar, &journal)?;
+        } else {
+            archive_unparsed_fixed_sidecar(sidecar, &bytes)?;
+        }
+        fs::remove_file(witness)
+    }
+
+    fn has_pid_generation_nonce_suffix(text: &str) -> bool {
+        let mut parts = text.split('-');
+        let (Some(pid), Some(generation), Some(nonce), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        [pid, generation, nonce]
+            .into_iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    }
+
+    /// `<pid>-<counter>.tmp`, the suffix shared by the atomic sidecar writer
+    /// and the prepared compare-and-rename replacement. Counter and pid are
+    /// decimal-only so arbitrary user dotfiles containing `.meow-` are not
+    /// mistaken for meow transaction artifacts.
+    fn has_pid_counter_temp_suffix(text: &str) -> bool {
+        let Some(text) = text.strip_suffix(".tmp") else {
+            return false;
+        };
+        let mut parts = text.split('-');
+        let (Some(pid), Some(counter), None) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        [pid, counter]
+            .into_iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    }
+
+    /// Startup/transaction-entry recovery for every transfer artifact owned
+    /// by this target. The scan runs only inside the cross-process transfer
+    /// lock in production, so a live peer's witness is never mistaken for an
+    /// orphan. Legacy fixed witnesses are included for upgrades; unique
+    /// witnesses are matched by their meow prefix. Transfer journals without
+    /// a remaining witness mean the process died before the vacate or after
+    /// the witness was already closed, and are reaped after witness recovery.
+    fn reconcile_transfer_orphans_at(target: &Path) -> io::Result<()> {
+        reconcile_transfer_orphans_except_at(target, None, None)
+    }
+
+    fn reconcile_transfer_orphans_except_at(
+        target: &Path,
+        current_temp: Option<&Path>,
+        sidecar_evidence: Option<&Path>,
+    ) -> io::Result<()> {
+        let fixed_witness = witness_path_for(target);
+        if let Some(sidecar) = sidecar_evidence {
+            reconcile_sidecar_witness_at(sidecar, target, &fixed_witness)?;
+        } else {
+            reconcile_witness_at(target, &fixed_witness)?;
+        }
+        let Some(parent) = target.parent() else {
+            return Ok(());
+        };
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let target_name = target_file_name(target);
+        let witness_prefix = format!(".{target_name}.meow-witness-");
+        let journal_prefix = format!(".{target_name}.meow-transfer-");
+        let cas_temp_prefix = format!(".{target_name}.meow-cas-");
+        let atomic_temp_prefix = format!(".{target_name}.meow-");
+        let sidecar_temp_prefix = format!(".{target_name}.meow-backup.meow-");
+        let mut witnesses = Vec::new();
+        let mut journals = Vec::new();
+        let mut temporaries = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let path = entry.path();
+            if let Some(suffix) = name.strip_prefix(&witness_prefix) {
+                if has_pid_generation_nonce_suffix(suffix) {
+                    witnesses.push(path);
+                }
+            } else if let Some(suffix) = name.strip_prefix(&journal_prefix) {
+                if suffix
+                    .strip_suffix(".journal")
+                    .is_some_and(has_pid_generation_nonce_suffix)
+                {
+                    journals.push(path);
+                }
+            } else if current_temp != Some(path.as_path())
+                && [&cas_temp_prefix, &atomic_temp_prefix, &sidecar_temp_prefix]
+                    .into_iter()
+                    .filter_map(|prefix| name.strip_prefix(prefix))
+                    .any(has_pid_counter_temp_suffix)
+            {
+                temporaries.push(path);
+            }
+        }
+        witnesses.sort();
+        journals.sort();
+        temporaries.sort();
+        for witness in witnesses {
+            if let Some(sidecar) = sidecar_evidence {
+                reconcile_sidecar_witness_at(sidecar, target, &witness)?;
+            } else {
+                reconcile_witness_at(target, &witness)?;
+            }
+        }
+        for journal in journals {
+            match fs::remove_file(&journal) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for temporary in temporaries {
+            match fs::remove_file(&temporary) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    }
+
+    fn valid_archive_temp_parts(digests: &str, suffix: &str) -> bool {
+        fn hex_digest(bytes: &str) -> bool {
+            bytes.len() == 64
+                && bytes
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }
+        let digest_parts: Vec<&str> = digests.split(".payload-").collect();
+        let valid_digests = match digest_parts.as_slice() {
+            [primary] => hex_digest(primary),
+            [primary, conflict] => hex_digest(primary) && hex_digest(conflict),
+            _ => false,
+        };
+        valid_digests && has_pid_counter_temp_suffix(suffix)
+    }
+
+    /// Archive temp grammar independent of the sidecar basename. Indexed
+    /// directories exist precisely because the current canonical/logical
+    /// sidecar derivation can no longer name an older directory; after a
+    /// sidecar repoint it cannot name the older basename either.
+    fn indexed_archive_temp_name(name: &str) -> bool {
+        let Some((before_suffix, suffix)) = name.rsplit_once(".meow-") else {
+            return false;
+        };
+        for marker in [".target-", ".targetless-"] {
+            if let Some((_, digests)) = before_suffix.rsplit_once(marker) {
+                return valid_archive_temp_parts(digests, suffix);
+            }
+        }
+        false
+    }
+
+    /// The atomic sidecar writer creates its temporaries next to the
+    /// sidecar — named after the *link* in the systemd-resolved layout, in
+    /// the link's directory — which the target-derived orphan scan never
+    /// reaches. A process dying after the temp sync but before the rename
+    /// leaves that litter behind; sweep it with the same pid-counter shape
+    /// rule. When both live in one directory the target scan already covers
+    /// these names and the duplicate pass is a harmless no-op.
+    fn reconcile_sidecar_temporaries_at(sidecar: &Path) -> io::Result<()> {
+        let canonical = canonical_target(sidecar);
+        let mut bases = vec![canonical];
+        // Archive temporaries written by the pre-canonical layout live next
+        // to the logical link under the link's name; sweep that derivation
+        // too. When both resolve to the same directory entry names the
+        // duplicate pass only sees already-removed paths, which are ignored.
+        if !bases.contains(&sidecar.to_path_buf()) {
+            bases.push(sidecar.to_path_buf());
+        }
+        for base in bases {
+            let Some(parent) = base.parent().map(Path::to_path_buf) else {
+                continue;
+            };
+            let entries = match fs::read_dir(&parent) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let sidecar_name = target_file_name(&base);
+            let fixed_prefix = format!(".{sidecar_name}.meow-");
+            let target_archive_prefix = format!(".{sidecar_name}.target-");
+            let targetless_archive_prefix = format!(".{sidecar_name}.targetless-");
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let archive_temporary = [&target_archive_prefix, &targetless_archive_prefix]
+                    .into_iter()
+                    .filter_map(|prefix| name.strip_prefix(prefix))
+                    .any(|rest| {
+                        fn hex_digest(bytes: &str) -> bool {
+                            bytes.len() == 64
+                                && bytes.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                                })
+                        }
+                        let Some((digests, suffix)) = rest.split_once(".meow-") else {
+                            return false;
+                        };
+                        let digest_parts: Vec<&str> = digests.split(".payload-").collect();
+                        let valid_digests = match digest_parts.as_slice() {
+                            [primary] => hex_digest(primary),
+                            [primary, conflict] => hex_digest(primary) && hex_digest(conflict),
+                            _ => false,
+                        };
+                        valid_digests && has_pid_counter_temp_suffix(suffix)
+                    });
+                let orphaned = name
+                    .strip_prefix(&fixed_prefix)
+                    .is_some_and(has_pid_counter_temp_suffix)
+                    || archive_temporary;
+                if !orphaned {
+                    continue;
+                }
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        for dir in read_archive_dir_index(sidecar) {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if !indexed_archive_temp_name(name) {
                     continue;
                 }
                 match fs::remove_file(entry.path()) {
@@ -9513,6 +10369,33 @@ options edns0
             );
             let _ = super::restore_owned(&backup, generation);
             reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r26 P2-2 red: the archive-dir index is the only evidence that can
+        /// still name a directory after the sidecar is repointed. Sweeping
+        /// only the current canonical/logical basename misses even the strict
+        /// double-digest temporary grammar meow itself wrote there.
+        #[test]
+        fn sidecar_sweeper_scans_indexed_dirs_after_a_repoint() {
+            let (root, _active, _sidecar) = fixture("indexed-repoint-temp-sweep");
+            let olddir = root.join("old-archive-dir");
+            let newdir = root.join("new-archive-dir");
+            fs::create_dir(&olddir).unwrap();
+            fs::create_dir(&newdir).unwrap();
+            let new_sidecar = newdir.join("new-backup");
+            super::write_archive_dir_index(&new_sidecar, &[olddir.clone()], None).unwrap();
+            let a = "a".repeat(64);
+            let b = "b".repeat(64);
+            let temp = olddir.join(format!(".old-backup.target-{a}.payload-{b}.meow-123-4.tmp"));
+            fs::write(&temp, b"x").unwrap();
+
+            super::reconcile_sidecar_temporaries_at(&new_sidecar).unwrap();
+
+            assert!(
+                !temp.exists(),
+                "an indexed old-directory archive temp must be swept after the sidecar repoint"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
