@@ -5456,6 +5456,10 @@ pub(crate) mod linux {
         } else {
             reconcile_sidecar_temporaries_base_at(&sidecar)?;
             reconcile_vacated_evidence_base_at(&sidecar, &target)?;
+            // Clean startups still collect accessible historical litter, but
+            // retired-directory damage is outside their mandatory path.
+            let _ = reconcile_sidecar_temporaries_at(&sidecar);
+            let _ = reconcile_vacated_evidence_at(&sidecar, &target);
         }
         // Evidence selection uses the same header parse the online discovery
         // validates against. A tail-torn frame — truncated end marker, lost
