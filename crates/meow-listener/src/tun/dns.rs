@@ -3270,9 +3270,12 @@ pub(crate) mod linux {
         {
             return true;
         }
-        if let Some((_, digest)) = original_name.rsplit_once(".targetless-") {
-            return is_hex_digest(digest);
-        }
+        // The only `.vacated` producers are the vacate-verify-delete removals,
+        // and those run exclusively on the fixed slot and on target-bound
+        // archives — including scan-found copies whose basename prefix is not
+        // derivable. Targetless archives are content-addressed cold evidence:
+        // nothing ever vacates them, so a `.targetless-` original name cannot
+        // be stranded meow cleanup and must never be appropriated.
         if let Some((_, rest)) = original_name.rsplit_once(".target-") {
             if is_hex_digest(rest) {
                 return true;
@@ -8957,6 +8960,48 @@ options edns0
                 unrelated.exists() && !root.join("site.conf").exists(),
                 "an unrelated vacated-looking file must remain untouched"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r24 P2-1 red: targetless archives are content-addressed cold
+        /// evidence that no cleanup path ever vacates, so a `.targetless-`
+        /// original name cannot be stranded meow cleanup. The shapes the
+        /// removals do generate — the fixed slot and target-bound archives —
+        /// must still be restored.
+        #[test]
+        fn vacated_recovery_restores_only_generated_shapes() {
+            let (root, active, sidecar) = fixture("vacated-generated-shapes");
+            fs::write(&active, b"nameserver 192.0.2.1\n").unwrap();
+            let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            let targetless_original = format!("anything.targetless-{digest}");
+            let targetless = root.join(format!("{targetless_original}.vacated.123.0"));
+            fs::write(&targetless, b"not meow cleanup\n").unwrap();
+            let target_original = format!("resolv.conf.meow-backup.target-{digest}");
+            let target_archive = root.join(format!("{target_original}.vacated.123.0"));
+            fs::write(&target_archive, b"stranded archive\n").unwrap();
+            let fixed_original = sidecar
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("resolv.conf.meow-backup")
+                .to_owned();
+            let fixed = root.join(format!("{fixed_original}.vacated.123.0"));
+            fs::write(&fixed, b"stranded fixed slot\n").unwrap();
+
+            super::reconcile_vacated_evidence_at(&sidecar, &active).unwrap();
+
+            assert!(
+                targetless.exists() && !root.join(&targetless_original).exists(),
+                "a targetless original name is never stranded meow cleanup and must stay untouched"
+            );
+            assert!(
+                !target_archive.exists() && root.join(&target_original).exists(),
+                "a target-bound archive original name is a generated shape and must be restored"
+            );
+            assert!(
+                !fixed.exists() && sidecar.exists(),
+                "the fixed slot original name is a generated shape and must be restored"
+            );
+            let _ = fs::remove_file(sidecar);
             let _ = fs::remove_dir_all(root);
         }
 
