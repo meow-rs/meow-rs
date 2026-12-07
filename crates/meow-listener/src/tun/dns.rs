@@ -2092,6 +2092,13 @@ pub(crate) mod linux {
         static RETARGET_LINK_BEFORE_FILL: std::cell::RefCell<
             Option<(PathBuf, PathBuf, PathBuf)>,
         > = const { std::cell::RefCell::new(None) };
+        /// Runs a test action inside the transfer critical section after
+        /// every payload is durable and before the first mutation — the
+        /// window in which a predecessor's lease state can still change
+        /// underneath a rollback whose probe ran too early.
+        static BEFORE_FILL_ACTION: std::cell::RefCell<
+            Option<(PathBuf, Box<dyn FnOnce()>)>,
+        > = const { std::cell::RefCell::new(None) };
     }
 
     #[cfg(test)]
@@ -2129,6 +2136,30 @@ pub(crate) mod linux {
         ));
         std::os::unix::fs::symlink(new_target, &temp).expect("create retarget link");
         fs::rename(&temp, link).expect("publish retarget link");
+    }
+
+    #[cfg(test)]
+    fn run_before_fill_for_test(trigger: &Path, action: Box<dyn FnOnce()>) {
+        BEFORE_FILL_ACTION
+            .with(|target| *target.borrow_mut() = Some((trigger.to_path_buf(), action)));
+    }
+
+    #[cfg(test)]
+    fn maybe_run_before_fill_action_for_test(logical_path: &Path) {
+        let action = BEFORE_FILL_ACTION.with(|target| {
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(trigger, _)| trigger == logical_path);
+            if matches {
+                target.borrow_mut().take().map(|(_, action)| action)
+            } else {
+                None
+            }
+        });
+        if let Some(action) = action {
+            action();
+        }
     }
 
     #[cfg(test)]
@@ -2769,18 +2800,44 @@ pub(crate) mod linux {
         )
     }
 
-    /// Bytes a cancelled install may publish when undoing itself. A live
-    /// predecessor's guard is restored verbatim so ownership transfers back;
-    /// once that predecessor's lease is gone the marked bytes are a tombstone
-    /// for a dead owner, and the journaled user baseline is the only safe
-    /// replacement.
-    fn rollback_replacement_bytes(backup: &ResolvConfBackup) -> &[u8] {
-        if active_is_guard_residue(&backup.rollback_content)
-            && !guard_ownership_lease_live(&backup.target, &backup.rollback_content)
-        {
-            return &backup.content;
+    /// The rollback's conditional replacement. A live predecessor's guard is
+    /// restored verbatim so ownership transfers back; once that
+    /// predecessor's lease is gone the marked bytes are a tombstone for a
+    /// dead owner, and the journaled user baseline is the only safe
+    /// replacement. Which of the two the lease state authorizes cannot be
+    /// decided before the write: the answer can change during every blocking
+    /// preparation step. Both candidates are therefore prepared up front and
+    /// the lease is probed again inside the critical section, immediately
+    /// before the fill syscall — the predecessor's death is monotonic, so a
+    /// dead answer there is final and a live answer is stale by at most the
+    /// few instructions of the rename itself.
+    fn rollback_write_if_still_owned(backup: &ResolvConfBackup) -> io::Result<bool> {
+        if active_is_guard_residue(&backup.rollback_content) {
+            let target = &backup.target;
+            let tx = ReplacementTx {
+                target,
+                logical_path: &backup.path,
+                expected: &backup.installed_content,
+                generation: backup.generation,
+                control: None,
+                preserve_witness: false,
+                strict_dirsync: true,
+                pre_write_verification: None,
+                alt_desired: Some(&backup.content),
+                payload_selector: Some(&|| {
+                    !guard_ownership_lease_live(target, &backup.rollback_content)
+                }),
+            };
+            replace_file_if_current_at_impl(&tx, &backup.rollback_content)
+        } else {
+            replace_file_if_current_at(
+                &backup.target,
+                &backup.path,
+                &backup.rollback_content,
+                &backup.installed_content,
+                backup.generation,
+            )
         }
-        &backup.rollback_content
     }
 
     /// Complete enough to carry meow's rewrite identity. The parser is
@@ -4197,6 +4254,20 @@ pub(crate) mod linux {
         /// on, or the guard fill would become visible while `system` reads
         /// a journal bound to a different resolver file.
         pre_write_verification: Option<&'a dyn Fn() -> io::Result<()>>,
+        /// Second prepared payload for transfers whose correct bytes depend
+        /// on state the kernel cannot re-prove at rename time. The rollback
+        /// of a cancelled install uses it to carry the user baseline next to
+        /// the predecessor frame: both are written, synced and durable before
+        /// the critical section begins, and `payload_selector` picks between
+        /// them on the freshest possible lease probe.
+        alt_desired: Option<&'a [u8]>,
+        /// Runs inside the critical section immediately before the fill
+        /// syscall — after every blocking preparation, after the final
+        /// cancellation re-check — and returns whether the alternative
+        /// payload is the one to publish. Placing the probe here shrinks the
+        /// lease-state race to the few instructions of the rename itself,
+        /// the residual window no userspace protocol can close.
+        payload_selector: Option<&'a dyn Fn() -> bool>,
     }
 
     /// Replace `target` with the prepared `temp` only while the exact bytes
@@ -4233,10 +4304,21 @@ pub(crate) mod linux {
             Some(temp),
             preserve_witness.then_some(logical_path),
         )?;
+        // The alternative payload is prepared only after the orphan scan so
+        // the scan cannot mistake it for residue, and always before the
+        // critical section: the selector probe must sit flush against the
+        // fill syscall with no blocking write or sync in between.
+        let alt_temp = match tx.alt_desired {
+            Some(alt_bytes) => Some(write_cas_temp(target, logical_path, alt_bytes)?),
+            None => None,
+        };
         let (witness, journal, nonce) = new_transfer_artifacts(target, generation);
         write_transfer_journal(&journal, target, &witness, generation, nonce)?;
 
-        let result = replace_prepared_with_unique_witness(tx, temp, &witness);
+        let result = replace_prepared_with_unique_witness(tx, temp, alt_temp.as_deref(), &witness);
+        if let Some(alt_temp) = alt_temp {
+            let _ = fs::remove_file(alt_temp);
+        }
         // The journal is the crash-scanning hint for a live witness. Once the
         // witness is gone the transfer is closed; if witness cleanup itself
         // failed, keeping the journal lets the next locked scan retry both.
@@ -4257,6 +4339,7 @@ pub(crate) mod linux {
     fn replace_prepared_with_unique_witness(
         tx: &ReplacementTx<'_>,
         temp: &Path,
+        alt_temp: Option<&Path>,
         witness: &Path,
     ) -> io::Result<bool> {
         let target = tx.target;
@@ -4329,6 +4412,8 @@ pub(crate) mod linux {
 
         #[cfg(test)]
         maybe_retarget_link_before_fill_for_test(logical_path);
+        #[cfg(test)]
+        maybe_run_before_fill_action_for_test(logical_path);
         // The slot-binding verification shares the placement of the
         // cancellation re-check: it is the last invariant that can still be
         // proven before the first mutation, and everything after it is the
@@ -4492,7 +4577,17 @@ pub(crate) mod linux {
                 "dns-guard install was cancelled before the fill syscall",
             ));
         }
-        let fill_result = rename_noreplace_at(temp, target);
+        // The payload decision belongs to the last provable instant. Every
+        // byte payload this transfer can publish is already durable on disk;
+        // what remains is the probe whose answer the lease state decides —
+        // placed after the final cancellation re-check so a live-to-dead
+        // transition in any earlier preparation step cannot publish bytes
+        // the probe would no longer authorize.
+        let fill_temp = match (alt_temp, tx.payload_selector) {
+            (Some(alt), Some(selector)) if selector() => alt,
+            _ => temp,
+        };
+        let fill_result = rename_noreplace_at(fill_temp, target);
         match fill_result {
             Ok(()) => {
                 #[cfg(test)]
@@ -4609,6 +4704,8 @@ pub(crate) mod linux {
             preserve_witness: false,
             strict_dirsync: true,
             pre_write_verification: None,
+            alt_desired: None,
+            payload_selector: None,
         };
         replace_file_if_current_at_impl(&tx, desired)
     }
@@ -4629,6 +4726,8 @@ pub(crate) mod linux {
             preserve_witness: true,
             strict_dirsync: true,
             pre_write_verification: None,
+            alt_desired: None,
+            payload_selector: None,
         };
         replace_file_if_current_at_impl(&tx, desired)
     }
@@ -4660,14 +4759,18 @@ pub(crate) mod linux {
             // or rollback instead of erroring over a visible guard.
             strict_dirsync: control.is_none(),
             pre_write_verification: verification,
+            alt_desired: None,
+            payload_selector: None,
         };
         replace_file_if_current_at_impl(&tx, desired)
     }
 
-    fn replace_file_if_current_at_impl(tx: &ReplacementTx<'_>, desired: &[u8]) -> io::Result<bool> {
-        let target = tx.target;
-        let logical_path = tx.logical_path;
-
+    /// Write one fully prepared replacement candidate: created next to the
+    /// target, carrying the target's permission bits, content-synced before
+    /// the caller ever touches the live path. Dual-payload transfers prepare
+    /// both candidates through this one path so the critical section only
+    /// ever renames durable bytes.
+    fn write_cas_temp(target: &Path, logical_path: &Path, desired: &[u8]) -> io::Result<PathBuf> {
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::other("resolv.conf path has no parent directory"))?;
@@ -4696,6 +4799,14 @@ pub(crate) mod linux {
             let _ = fs::remove_file(&temp);
             return Err(error);
         }
+        Ok(temp)
+    }
+
+    fn replace_file_if_current_at_impl(tx: &ReplacementTx<'_>, desired: &[u8]) -> io::Result<bool> {
+        let target = tx.target;
+        let logical_path = tx.logical_path;
+
+        let temp = write_cas_temp(target, logical_path, desired)?;
 
         let result = replace_prepared_if_current_at(tx, &temp);
         // A successful fill consumed the temp; every other outcome leaves it
@@ -5047,13 +5158,7 @@ pub(crate) mod linux {
         // negative answer as death; the remaining hazard is only an owner that
         // exits in the small window after the positive probe.
         if overwrite_still_owned(backup)? {
-            replace_file_if_current_at(
-                &backup.target,
-                &backup.path,
-                rollback_replacement_bytes(backup),
-                &backup.installed_content,
-                backup.generation,
-            )?;
+            rollback_write_if_still_owned(backup)?;
         }
         // A journal that already occupied the fixed slot before this install
         // is pre-existing crash evidence, not a sidecar this install wrote.
@@ -5188,13 +5293,7 @@ pub(crate) mod linux {
                         if !overwrite_still_owned(&backup)? {
                             return Ok(false);
                         }
-                        replace_file_if_current_at(
-                            &backup.target,
-                            &backup.path,
-                            rollback_replacement_bytes(&backup),
-                            &backup.installed_content,
-                            backup.generation,
-                        )?;
+                        rollback_write_if_still_owned(&backup)?;
                         Ok(true)
                     })();
                     match attempt {
@@ -5502,8 +5601,8 @@ pub(crate) mod linux {
             fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
             new_fill_stall_gate, replace_file_if_current_at, restore_owned,
             retarget_link_before_fill_for_test, retarget_next_write_link_for_test,
-            stall_next_fill_for_test, write_backup_journal, write_backup_journal_state,
-            LinuxGuardInstallControl, MARKER,
+            run_before_fill_for_test, stall_next_fill_for_test, write_backup_journal,
+            write_backup_journal_state, LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -9202,6 +9301,121 @@ options edns0
                     .expect("an unchanged slot binding must not abort the install");
             assert!(super::restore_unlocked(&backup).unwrap());
             assert_eq!(fs::read(&active).unwrap(), user);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r24 P1-3 red: the predecessor lease can die anywhere inside the
+        /// rollback write's blocking preparation. Probing it before that
+        /// preparation — the old shape — restores the dead predecessor's
+        /// marked frame over the user baseline. Both candidate payloads are
+        /// prepared up front and the probe runs again flush against the fill
+        /// syscall, so the published bytes are the ones the lease state
+        /// authorizes at the last provable instant.
+        #[test]
+        fn rollback_publishes_the_user_baseline_when_the_predecessor_dies_in_the_write_window() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("rollback-lease-dies-in-window");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+
+            let control_a = LinuxGuardInstallControl::new();
+            let install_a = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup_a, registration_a, _) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_a,
+                install_a,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+
+            let control_b = LinuxGuardInstallControl::new();
+            let install_b = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup_b, _registration_b, _) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_b,
+                install_b,
+                active.clone(),
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                super::active_is_guard_residue(&backup_b.rollback_content),
+                "the overwritten predecessor frame must be guard residue for the lease probe to matter"
+            );
+
+            // The predecessor dies after every rollback payload decision
+            // that file preparation could inform, but before the fill
+            // syscall publishes one of them.
+            run_before_fill_for_test(
+                &active,
+                Box::new(move || {
+                    drop(backup_a);
+                    drop(registration_a);
+                }),
+            );
+            assert!(super::rollback_write_if_still_owned(&backup_b).unwrap());
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                user,
+                "a lease already dead at the fill instant must never republish the dead predecessor's frame"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r24 P1-3 positive control: while the predecessor's ownership
+        /// lease is still held at the fill instant, the same rollback must
+        /// restore its exact guard bytes so ownership transfers back.
+        #[test]
+        fn rollback_preserves_the_predecessor_frame_while_its_lease_survives_the_write() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("rollback-lease-survives-window");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+
+            let control_a = LinuxGuardInstallControl::new();
+            let install_a = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup_a, registration_a, generation_a) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_a,
+                install_a,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            let predecessor_guard = fs::read(&active).unwrap();
+
+            let control_b = LinuxGuardInstallControl::new();
+            let install_b = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup_b, _registration_b, _) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_b,
+                install_b,
+                active.clone(),
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+
+            assert!(super::rollback_write_if_still_owned(&backup_b).unwrap());
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                predecessor_guard,
+                "a live lease at the fill instant must transfer ownership back to the predecessor frame"
+            );
+            // Generation two completed, so the predecessor's own restore is
+            // stale by protocol; dropping its registration simply releases
+            // the lease the rollback correctly honored.
+            let _ = generation_a;
+            drop(backup_a);
+            drop(registration_a);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
