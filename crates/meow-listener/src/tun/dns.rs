@@ -4218,9 +4218,88 @@ pub(crate) mod linux {
             // the resolver file is consistent or an external owner takes
             // over.
             installation.preserve_residual_exclusions(backup.target.clone());
+            spawn_cancelled_rollback_retry(backup);
             Err(error)
         } else {
             Ok(None)
+        }
+    }
+
+    /// Bounded detached retry for a cancelled install's rollback. The first
+    /// attempt ran inside the install transaction and failed despite the
+    /// resolver file being otherwise writable — a transient filesystem error
+    /// must not pin the system resolver on a TUN the failed startup is
+    /// tearing down. Every attempt re-enters the full lock ordering and the
+    /// byte-ownership check, so a newer install or external winner in the
+    /// meantime ends the loop as the no-op success it is; only the file
+    /// repair runs here, never journal cleanup, because a newer install's
+    /// sidecar may legitimately repeat the same payload. Exhaustion is the
+    /// same loud terminal the contended-restore retry produces, naming the
+    /// intact sidecar for manual recovery.
+    fn spawn_cancelled_rollback_retry(backup: ResolvConfBackup) {
+        register_restore_retry_exit_wait();
+        let completion = RestoreRetryCompletion::start();
+        let spawned = std::thread::Builder::new()
+            .name("resolv-conf-rollback-retry".into())
+            .spawn(move || {
+                let _completion = completion;
+                let deadline = std::time::Instant::now() + RESTORE_RETRY_BUDGET;
+                loop {
+                    std::thread::sleep(RESTORE_RETRY_INTERVAL);
+                    let attempt: io::Result<bool> = (|| {
+                        let _file = lock_resolv_conf_file_for_restore()?;
+                        let _transfer_lock =
+                            ResolvConfTransferLock::acquire_bounded(&backup.path)?;
+                        if !overwrite_still_owned(&backup)? {
+                            return Ok(false);
+                        }
+                        replace_file_if_current_at(
+                            &backup.target,
+                            &backup.path,
+                            &backup.rollback_content,
+                            &backup.installed_content,
+                            backup.generation,
+                        )?;
+                        Ok(true)
+                    })();
+                    match attempt {
+                        Ok(repaired) => {
+                            if repaired {
+                                super::warn!(
+                                    "tun dns-guard: rolled back {} on retry after the \
+                                     cancelled install's first rollback write failed",
+                                    backup.target.display()
+                                );
+                            }
+                            if target_free_of_guard_residue(&backup.target) {
+                                meow_common::retire_residual_system_dns_guard_exclusions_for_target(
+                                    &backup.target,
+                                );
+                            }
+                            return;
+                        }
+                        Err(error) => {
+                            if std::time::Instant::now() >= deadline {
+                                tracing::error!(
+                                    "tun dns-guard: giving up rolling back {} after the \
+                                     cancelled install: {error}. The system resolver may still \
+                                     point at the removed TUN address; the pre-override baseline \
+                                     survives in {} — restore it manually or restart the \
+                                     network manager.",
+                                    backup.target.display(),
+                                    backup.sidecar.display()
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::error!(
+                "tun dns-guard: could not spawn the rollback retry thread: {error}; \
+                 the system resolver may still point at the removed TUN address"
+            );
         }
     }
 
@@ -7454,6 +7533,46 @@ options edns0
                 user,
                 "a failed binding write must abort before the guard fill touches the target"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+        /// leaves the guard frame pointing at the TUN the failed startup is
+        /// about to tear down. The rollback is a conditional replacement —
+        /// byte-identical ownership makes it safely retryable — so a
+        /// transient failure must be retried instead of abandoning the
+        /// system resolver until the next install or manual repair.
+        #[test]
+        fn a_failed_cancelled_rollback_is_retried_until_the_resolver_is_consistent() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("rollback-retry");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            cancel_after_fill_and_fail_rollback_for_test(&active, control.clone());
+            assert!(
+                install_guard_at(
+                    "198.18.0.2".parse().unwrap(),
+                    &control,
+                    meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                    active.clone(),
+                    sidecar,
+                )
+                .is_err(),
+                "the injected rollback failure must reach the installer"
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if fs::read(&active).ok().as_deref() == Some(&user[..]) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "a transient rollback failure must be retried, not abandoned: {}",
+                    String::from_utf8_lossy(&fs::read(&active).unwrap_or_default())
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
     }
