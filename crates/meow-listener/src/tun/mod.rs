@@ -2683,6 +2683,11 @@ mod tests {
         let run = tokio::spawn(listener.run());
         let outcome = timeout(Duration::from_secs(15), ready_rx).await;
         let ready = matches!(&outcome, Ok(Ok(super::TunReady::Ready { .. })));
+        // This probe specifically accepts the labeled object on the exact
+        // persistent device. A false-negative confirmation would be disguised
+        // if a later retry became ready on meowpersist0-1, so readiness alone
+        // is not sufficient evidence.
+        let rotated_device_present = std::path::Path::new("/sys/class/net/meowpersist0-1").exists();
         run.abort();
         let _ = run.await;
         let operator_v4_visible =
@@ -2693,6 +2698,10 @@ mod tests {
         assert!(
             ready,
             "the labeled operator IPv4 address must satisfy rtnetlink ifindex confirmation"
+        );
+        assert!(
+            !rotated_device_present,
+            "the probe must not escape the labeled persistent device through retry rotation"
         );
         assert!(
             operator_v4_visible,
