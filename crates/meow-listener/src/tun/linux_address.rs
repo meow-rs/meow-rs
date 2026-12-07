@@ -1,10 +1,10 @@
-//! Kernel-confirmed Linux TUN address ownership.
+//! Kernel-confirmed Linux TUN address creation.
 //!
 //! `netconfig-rs` sends address changes without requesting or reading the
-//! kernel acknowledgement. The guard cannot build ownership on that fire and
-//! forget operation: an exclusive create is the evidence that a particular
-//! address object was created by this process, and only that exact set may be
-//! retired later.
+//! kernel acknowledgement. Creation here is explicit and exclusive, but its
+//! result is used only for startup evidence: rtnetlink cannot later prove
+//! creator or object continuity, so this module deliberately has no
+//! delete-on-drop ownership machine.
 
 use std::io;
 
@@ -13,17 +13,17 @@ use netlink_packet_core::{
     NetlinkHeader, NetlinkMessage, NetlinkPayload, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP,
     NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REQUEST,
 };
-use netlink_packet_route::address::{AddressAttribute, AddressFlags, AddressMessage, CacheInfo};
+use netlink_packet_route::address::{AddressAttribute, AddressMessage};
 use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr};
-use tracing::warn;
 
 const ADD_ADDRESS_FLAGS: u16 = NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
 
 /// Real-device tests can make every exclusive-create reply path for one
 /// address fail with ENOBUFS. The kernel mutation itself has already been
-/// sent, reproducing the ACK-loss state for which commit reconciliation exists.
+/// sent, reproducing the ACK-loss state which must fail startup without
+/// claiming ownership of the visible object.
 #[cfg(test)]
 static INJECT_RECV_FAILURE_NETWORK: std::sync::Mutex<Option<IpNet>> = std::sync::Mutex::new(None);
 
@@ -32,6 +32,13 @@ pub(super) fn inject_recv_failure_on_create_for_test(network: IpNet) {
     *INJECT_RECV_FAILURE_NETWORK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(network);
+}
+
+#[cfg(test)]
+pub(super) fn clear_recv_failure_injection_for_test() {
+    *INJECT_RECV_FAILURE_NETWORK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 #[cfg(test)]
@@ -57,32 +64,11 @@ pub(super) struct LinkInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AddressEntry {
     pub(super) network: IpNet,
-    /// IPv4 cascade identity uses the kernel's `ifa_address`, which is the
-    /// peer/destination attribute on a point-to-point address rather than
-    /// `IFA_LOCAL`. IPv6 has no separate local/peer split here.
-    cascade_network: IpNet,
-    cache_info: Option<CacheInfo>,
-    flags: AddressFlags,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OwnedAddress {
-    network: IpNet,
-    cache_info: Option<CacheInfo>,
-}
-
-impl From<AddressEntry> for OwnedAddress {
-    fn from(entry: AddressEntry) -> Self {
-        Self {
-            network: entry.network,
-            cache_info: entry.cache_info,
-        }
-    }
 }
 
 #[derive(Debug)]
 pub(super) enum AddressAddOutcome {
-    Created(AddressEntry),
+    Created,
     AlreadyPresent,
     /// The request reached the socket, but the reply path failed before the
     /// kernel either acknowledged or rejected the mutation. Presence of the
@@ -168,26 +154,14 @@ impl AddressSocket {
             ADD_ADDRESS_FLAGS,
         );
         match result {
-            Ok(_) => match self.address_entry(if_index, network) {
-                Ok(Some(entry)) => Ok(AddressAddOutcome::Created(entry)),
-                Ok(None) => Err(io::Error::other(format!(
+            Ok(_) => match self.address_entry(if_index, network)? {
+                Some(_) => Ok(AddressAddOutcome::Created),
+                None => Err(io::Error::other(format!(
                     "kernel acknowledged TUN address {network} but it is absent from the confirmation dump"
-                ))),
-                Err(error) => Err(io::Error::other(format!(
-                    "kernel acknowledged TUN address {network} but its confirmation dump failed: {error}"
                 ))),
             },
             Err(error) => classify_add_failure(error),
         }
-    }
-
-    pub(super) fn remove_address(&mut self, if_index: u32, network: IpNet) -> io::Result<()> {
-        self.request(
-            RouteNetlinkMessage::DelAddress(address_message(if_index, network)),
-            NLM_F_ACK,
-        )
-        .map(|_| ())
-        .map_err(|failure| failure.error)
     }
 
     /// Read the current flags and MTU of exactly this interface index. A
@@ -369,28 +343,20 @@ fn validate_dump_done(code: i32, flags: u16) -> io::Result<()> {
 fn address_entry(message: AddressMessage) -> Option<AddressEntry> {
     let mut address = None;
     let mut local = None;
-    let mut cache_info = None;
-    let mut flags = AddressFlags::from_bits_retain(u32::from(message.header.flags.bits()));
     for attribute in message.attributes {
         match attribute {
             AddressAttribute::Address(value) => address = Some(value),
             AddressAttribute::Local(value) => local = Some(value),
-            AddressAttribute::CacheInfo(value) => cache_info = Some(value),
-            AddressAttribute::Flags(value) => flags = value,
             _ => {}
         }
     }
-    let (ip, cascade_ip) = if message.header.family == AddressFamily::Inet {
-        (local.or(address)?, address.or(local)?)
+    let ip = if message.header.family == AddressFamily::Inet {
+        local.or(address)?
     } else {
-        let ip = address.or(local)?;
-        (ip, ip)
+        address.or(local)?
     };
     Some(AddressEntry {
         network: IpNet::new(ip, message.header.prefix_len).ok()?,
-        cascade_network: IpNet::new(cascade_ip, message.header.prefix_len).ok()?,
-        cache_info,
-        flags,
     })
 }
 
@@ -424,185 +390,18 @@ fn address_message(if_index: u32, network: IpNet) -> AddressMessage {
     message
 }
 
-/// RAII owner for exactly the addresses whose exclusive creation the kernel
-/// acknowledged. It is constructed before the first addition so every error
-/// and cancellation path after that point retires confirmed meow-owned state.
-///
-/// rtnetlink exposes no object generation and no compare-and-delete primitive,
-/// so replacement safety cannot be absolute: the cacheinfo revalidation below
-/// rejects ordinary delete/recreate replacements, while the tiny window after
-/// that read is a documented Linux API lower bound rather than a claim of
-/// mathematical closure.
-pub(super) struct TunAddressOwnership {
-    if_index: u32,
-    owned_networks: Vec<OwnedAddress>,
-    retire_on_drop: bool,
-}
-
-impl TunAddressOwnership {
-    pub(super) fn new(if_index: u32) -> Self {
-        Self {
-            if_index,
-            owned_networks: Vec::new(),
-            retire_on_drop: true,
-        }
-    }
-
-    /// Unit tests need to exercise the recording algebra without making the
-    /// process emit a real RTM_DELADDR for an interface index it invented.
-    #[cfg(test)]
-    fn new_recording_only_for_test(if_index: u32) -> Self {
-        Self {
-            if_index,
-            owned_networks: Vec::new(),
-            retire_on_drop: false,
-        }
-    }
-
-    pub(super) fn record_created(&mut self, entry: AddressEntry) {
-        if !self
-            .owned_networks
-            .iter()
-            .any(|owned| owned.network == entry.network)
-        {
-            self.owned_networks.push(entry.into());
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn owned_networks(&self) -> Vec<IpNet> {
-        self.owned_networks
-            .iter()
-            .map(|owned| owned.network)
-            .collect()
-    }
-}
-
-fn same_ipv4_subnet(a: ipnet::Ipv4Net, b: ipnet::Ipv4Net) -> bool {
-    a.prefix_len() == b.prefix_len() && a.network() == b.network()
-}
-
-fn entry_is_matching_object(entry: &AddressEntry, owned: &OwnedAddress) -> bool {
-    entry.network == owned.network && entry.cache_info == owned.cache_info
-}
-
-fn retirement_has_ipv4_secondary_cascade(entries: &[AddressEntry], network: IpNet) -> bool {
-    let IpNet::V4(primary) = network else {
-        return false;
-    };
-    entries.iter().any(|entry| {
-        entry.flags.contains(AddressFlags::Secondary)
-            && match entry.cascade_network {
-                IpNet::V4(secondary) => {
-                    secondary.addr() != primary.addr() && same_ipv4_subnet(primary, secondary)
-                }
-                IpNet::V6(_) => false,
-            }
-    })
-}
-
-impl Drop for TunAddressOwnership {
-    fn drop(&mut self) {
-        if self.owned_networks.is_empty() || !self.retire_on_drop {
-            return;
-        }
-        let mut socket = match AddressSocket::new() {
-            Ok(socket) => socket,
-            Err(error) => {
-                warn!(
-                    "tun: unable to open netlink socket while retiring device addresses: {error}"
-                );
-                return;
-            }
-        };
-        let entries = match socket.addresses(self.if_index) {
-            Ok(entries) => entries,
-            Err(error) => {
-                warn!(
-                    "tun: unable to re-verify meow-owned addresses on ifindex {} before retirement: {error}; leaving them in place",
-                    self.if_index
-                );
-                return;
-            }
-        };
-        for owned in self.owned_networks.drain(..) {
-            let Some(current) = entries
-                .iter()
-                .find(|entry| entry.network == owned.network)
-                .copied()
-            else {
-                continue;
-            };
-            if !entry_is_matching_object(&current, &owned) {
-                warn!(
-                    "tun: not retiring address {} on ifindex {}: the current kernel object no longer matches the confirmed creation evidence",
-                    owned.network, self.if_index
-                );
-                continue;
-            }
-            if retirement_has_ipv4_secondary_cascade(&entries, owned.network) {
-                warn!(
-                    "tun: leaving meow-created IPv4 address {} on ifindex {} in place: deleting its primary would cascade into operator secondary addresses",
-                    owned.network, self.if_index
-                );
-                continue;
-            }
-            if let Err(error) = socket.remove_address(self.if_index, owned.network) {
-                if !matches!(
-                    error.raw_os_error(),
-                    Some(libc::EADDRNOTAVAIL | libc::ESRCH)
-                ) {
-                    warn!(
-                        "tun: failed to retire meow-owned address {} on ifindex {}: {error}",
-                        owned.network, self.if_index
-                    );
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Ownership must come from the kernel's exclusive-create result. The
-    /// netconfig-rs legacy request used dump flags and never read the reply,
-    /// making every externally supplied address indistinguishable from one
-    /// meow created.
+    /// Ownership of a mutation result starts with an exclusive create and a
+    /// kernel acknowledgement. The result is startup evidence only; no later
+    /// deletion is built on it because rtnetlink cannot prove object continuity.
     #[test]
     fn exclusive_create_requests_an_acknowledgement() {
         assert_ne!(ADD_ADDRESS_FLAGS & NLM_F_ACK, 0);
         assert_ne!(ADD_ADDRESS_FLAGS & NLM_F_CREATE, 0);
         assert_ne!(ADD_ADDRESS_FLAGS & NLM_F_EXCL, 0);
-        // NLM_F_EXCL numerically overlaps one of the GET-only NLM_F_DUMP
-        // bits; rtnetlink interprets flag bits per message type, so the
-        // meaningful contract here is ACK+CREATE+EXCL on RTM_NEWADDR.
-    }
-
-    fn entry(network: IpNet, cstamp: u32) -> AddressEntry {
-        let mut cache_info = CacheInfo::default();
-        cache_info.ifa_preferred = u32::MAX;
-        cache_info.ifa_valid = u32::MAX;
-        cache_info.cstamp = cstamp;
-        cache_info.tstamp = cstamp;
-        AddressEntry {
-            network,
-            cascade_network: network,
-            cache_info: Some(cache_info),
-            flags: AddressFlags::empty(),
-        }
-    }
-
-    #[test]
-    fn ownership_records_only_confirmed_creates() {
-        let network: IpNet = "198.18.0.1/30".parse().unwrap();
-        let mut ownership = TunAddressOwnership::new_recording_only_for_test(42);
-        assert!(!ownership.retire_on_drop);
-        assert!(ownership.owned_networks().is_empty());
-        ownership.record_created(entry(network, 10));
-        ownership.record_created(entry(network, 10));
-        assert_eq!(ownership.owned_networks(), vec![network]);
     }
 
     #[test]
@@ -640,14 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn retirement_revalidation_rejects_recreated_object_evidence() {
-        let network: IpNet = "198.18.0.1/30".parse().unwrap();
-        let owned = OwnedAddress::from(entry(network, 10));
-        assert!(!entry_is_matching_object(&entry(network, 11), &owned));
-        assert!(entry_is_matching_object(&entry(network, 10), &owned));
-    }
-
-    #[test]
     fn dump_done_status_and_interruption_are_evidence_failures() {
         assert!(validate_dump_done(0, 0).is_ok());
         assert_eq!(
@@ -663,33 +454,6 @@ mod tests {
         assert_eq!(
             validate_dump_done(0, NLM_F_DUMP_INTR).unwrap_err().kind(),
             io::ErrorKind::Interrupted
-        );
-    }
-
-    #[test]
-    fn ipv4_secondary_cascade_is_part_of_the_delete_decision() {
-        let primary: ipnet::Ipv4Net = "198.18.0.1/30".parse().unwrap();
-        let mut secondary = entry("198.18.0.2/30".parse().unwrap(), 20);
-        secondary.flags = AddressFlags::Secondary;
-        assert!(retirement_has_ipv4_secondary_cascade(
-            &[secondary],
-            IpNet::V4(primary)
-        ));
-        assert!(!retirement_has_ipv4_secondary_cascade(
-            &[],
-            IpNet::V4(primary)
-        ));
-    }
-
-    #[test]
-    fn ipv4_point_to_point_cascade_uses_kernel_address_not_local() {
-        let primary: ipnet::Ipv4Net = "198.18.0.1/30".parse().unwrap();
-        let mut secondary = entry("192.0.2.10/30".parse().unwrap(), 20);
-        secondary.cascade_network = "198.18.0.2/30".parse().unwrap();
-        secondary.flags = AddressFlags::Secondary;
-        assert!(
-            retirement_has_ipv4_secondary_cascade(&[secondary], IpNet::V4(primary)),
-            "devinet groups point-to-point secondaries by ifa_address; the distinct IFA_LOCAL subnet must not hide the cascade"
         );
     }
 }

@@ -368,14 +368,34 @@ struct TunDevice {
     system_dns_registration: meow_common::SystemDnsRegistration,
 }
 
-/// Output of the blocking device builder. On Linux the ownership owner is
-/// declared before the device so even an abandoned worker output retires the
-/// kernel-confirmed addresses before the adapter itself is closed.
+/// Output of the blocking device builder.
 struct OpenedTunDevice {
-    #[cfg(target_os = "linux")]
-    address_ownership: linux_address::TunAddressOwnership,
     device: tun_rs::AsyncDevice,
     if_index: u32,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxTunProvenance {
+    /// The kernel assigned an unused temporary name to a new transient
+    /// device, and renaming that object to the requested name succeeded.
+    /// Because name allocation and rename both serialize in the kernel, this
+    /// object cannot be an operator-created device that won a name race.
+    Created,
+    /// The requested name already existed before the open. This device is
+    /// operator state: meow may use a complete configuration but must not
+    /// add or delete its addresses.
+    AttachedPreexisting,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_interface_name_present(name: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        // Invalid input must fail closed as operator-occupied rather than be
+        // treated as a safely vacant creation name.
+        return true;
+    };
+    unsafe { libc::if_nametoindex(name.as_ptr()) != 0 }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -415,20 +435,12 @@ fn clear_before_confirm_action_for_test() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
-/// Device owner for route teardown. On Linux the ownership owner is declared
-/// before the retained adapter clone, so kernel-confirmed meow-owned address
-/// objects are retired before the adapter itself is released. The connected
-/// `/30` (or IPv6 prefix) is an independent route import path: merely keeping
-/// the adapter alive for the blocking resolver-file transaction would
-/// otherwise leave that route aimed at dead pumps.
+/// Device owner for route teardown. The connected `/30` (or IPv6 prefix) is
+/// an independent route import path: merely keeping the adapter alive for the
+/// blocking resolver-file transaction would otherwise leave that route aimed
+/// at dead pumps.
 struct TunDeviceAddressRetirement {
-    #[cfg(target_os = "linux")]
-    #[allow(dead_code, reason = "held only for its Drop side effect")]
-    address_ownership: linux_address::TunAddressOwnership,
-    #[allow(
-        dead_code,
-        reason = "keeps the adapter alive while addresses are retired"
-    )]
+    #[allow(dead_code, reason = "keeps the adapter alive while routes are deleted")]
     device: Arc<TunDevice>,
 }
 
@@ -670,9 +682,6 @@ impl TunListener {
         let mut last_err: Option<String>;
         let mut if_index: Option<u32> = None;
         let mut system_dns_registration = None;
-        #[cfg(target_os = "linux")]
-        let mut linux_address_ownership: Option<linux_address::TunAddressOwnership> = None;
-
         for attempt in 0..MAX_TUN_RETRIES {
             let name = device_name_for_attempt(cfg.device.as_deref(), attempt);
 
@@ -746,6 +755,10 @@ impl TunListener {
                 meow_common::SystemDnsRegistration,
             ) {
                 let outcome: io::Result<OpenedTunDevice> = (|| {
+                #[cfg(target_os = "linux")]
+                let attach_preexisting = name_for_closure
+                    .as_deref()
+                    .is_some_and(linux_interface_name_present);
                 let make = |offload: bool| {
                 let mut builder = tun_rs::DeviceBuilder::new();
                 // Linux must not let tun-rs apply SIOCSIFMTU before the
@@ -783,7 +796,14 @@ impl TunListener {
                     builder = builder.inherit_enable_state();
                 }
                 if let Some(n) = &name_for_closure {
-                    builder = builder.name(n);
+                    #[cfg(target_os = "linux")]
+                    if attach_preexisting {
+                        builder = builder.name(n);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        builder = builder.name(n);
+                    }
                 }
                 // Pin the Wintun DLL we resolved above so tun-rs does not
                 // walk the process DLL search path. The clone keeps
@@ -821,6 +841,26 @@ impl TunListener {
                     }
                     r => r?,
                 };
+                #[cfg(target_os = "linux")]
+                let provenance = if attach_preexisting {
+                    LinuxTunProvenance::AttachedPreexisting
+                } else {
+                    if let Some(name) = &name_for_closure {
+                        if device.name()? != *name {
+                            // A fresh TUN whose kernel-assigned temporary name
+                            // is renamed to the requested name cannot be an
+                            // operator device that lost a create race: a racing
+                            // occupant makes this exact rename fail instead.
+                            device.set_name(name)?;
+                        }
+                        if device.name()? != *name {
+                            return Err(io::Error::other(format!(
+                                "fresh TUN device did not retain requested name {name}"
+                            )));
+                        }
+                    }
+                    LinuxTunProvenance::Created
+                };
                 // One read of the index serves both the address setup
                 // and the caller.
                 let if_index = device.if_index()?;
@@ -832,7 +872,7 @@ impl TunListener {
                     inet6,
                 )?;
                 #[cfg(target_os = "linux")]
-                let address_ownership = {
+                {
                     let mut socket = linux_address::AddressSocket::new()?;
                     // State evidence precedes the first mutation. In
                     // particular SIOCSIFMTU is not inside tun-rs' builder on
@@ -841,22 +881,6 @@ impl TunListener {
                     // that state exists.
                     let initial_link = socket.link_info(if_index)?;
                     let opened_networks = socket.networks(if_index)?;
-                    let current_mtu = initial_link.mtu.ok_or_else(|| {
-                        io::Error::other("opened TUN interface did not report an MTU")
-                    })?;
-                    if current_mtu != u32::from(mtu) {
-                        let operator_state_present = !opened_networks.is_empty()
-                            || initial_link
-                                .flags
-                                .contains(netlink_packet_route::link::LinkFlags::Up);
-                        if operator_state_present {
-                            return Err(io::Error::other(format!(
-                                "cannot change reused TUN interface MTU from {current_mtu} to {mtu}: operator interface state must not be sacrificed"
-                            )));
-                        }
-                        device.set_mtu(mtu)?;
-                    }
-                    let mut ownership = linux_address::TunAddressOwnership::new(if_index);
                     let v4 = ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(addr, prefix));
                     let mut required_networks = vec![v4];
                     if let Some(v6net) = inet6 {
@@ -865,35 +889,40 @@ impl TunListener {
                             v6net.prefix_len(),
                         )));
                     }
+                    if provenance == LinuxTunProvenance::AttachedPreexisting {
+                        if let Some(missing) = required_networks
+                            .iter()
+                            .find(|network| !opened_networks.contains(network))
+                        {
+                            return Err(io::Error::other(format!(
+                                "preexisting TUN interface lacks required address {missing}: meow never adds addresses to operator-owned devices"
+                            )));
+                        }
+                    }
+                    let current_mtu = initial_link.mtu.ok_or_else(|| {
+                        io::Error::other("opened TUN interface did not report an MTU")
+                    })?;
+                    if current_mtu != u32::from(mtu) {
+                        device.set_mtu(mtu)?;
+                    }
                     let configure = (|| {
-                        for network in required_networks.iter().copied() {
-                            match socket.add_address_exclusive(if_index, network)? {
-                                linux_address::AddressAddOutcome::Created(entry) => {
-                                    ownership.record_created(entry);
-                                }
-                                linux_address::AddressAddOutcome::AlreadyPresent => {
-                                    if !opened_networks.contains(&network) {
-                                        debug!(
-                                            "tun: required address {network} appeared concurrently; treating it as operator-owned"
-                                        );
+                        if provenance == LinuxTunProvenance::Created {
+                            for network in required_networks.iter().copied() {
+                                match socket.add_address_exclusive(if_index, network)? {
+                                    linux_address::AddressAddOutcome::Created
+                                    | linux_address::AddressAddOutcome::AlreadyPresent => {}
+                                    linux_address::AddressAddOutcome::CommitUnknown(error) => {
+                                        // A post-send receipt failure is not
+                                        // proof of creation, and even proof of
+                                        // creation could not make a later kernel
+                                        // object continuously attributable. The
+                                        // fresh transient device is simply
+                                        // dropped here; its fd teardown is the
+                                        // only cleanup whose ownership is proof.
+                                        return Err(io::Error::other(format!(
+                                            "commit state of required TUN address {network} is unknown: {error}"
+                                        )));
                                     }
-                                }
-                                linux_address::AddressAddOutcome::CommitUnknown(error) => {
-                                    // A post-send receipt failure is not proof
-                                    // of creation. In particular, an operator
-                                    // can have won the create race with the
-                                    // same address and meow's exclusive request
-                                    // can have been rejected with EEXIST before
-                                    // that rejection was lost; the object visible
-                                    // now carries no creator identity. Recording
-                                    // it would expose that operator object to
-                                    // teardown, so an uncertain commit is only a
-                                    // startup failure. The matching transient
-                                    // device teardown (or operator ownership on
-                                    // a persistent device) is the safe cleanup.
-                                    return Err(io::Error::other(format!(
-                                        "commit state of required TUN address {network} is unknown: {error}"
-                                    )));
                                 }
                             }
                         }
@@ -904,8 +933,7 @@ impl TunListener {
                         {
                             action()?;
                         }
-                        // The ACK is the create/delete result, but readiness
-                        // also needs positive evidence that every required
+                        // Readiness needs positive evidence that every required
                         // address object is present on this exact interface
                         // before the device is enabled.
                         #[allow(unused_mut)]
@@ -931,11 +959,8 @@ impl TunListener {
                     // persistent interface up, and rewriting it can delete the
                     // operator's IPv6 configuration.
                     configure?;
-                    ownership
-                };
+                }
                 Ok(OpenedTunDevice {
-                    #[cfg(target_os = "linux")]
-                    address_ownership,
                     device,
                     if_index,
                 })
@@ -946,21 +971,10 @@ impl TunListener {
             {
                 Ok((Ok(opened), registration)) => {
                     system_dns_registration = Some(registration);
-                    #[cfg(target_os = "linux")]
-                    let OpenedTunDevice {
-                        address_ownership: ownership,
-                        device: d,
-                        if_index: idx,
-                    } = opened;
-                    #[cfg(not(target_os = "linux"))]
                     let OpenedTunDevice {
                         device: d,
                         if_index: idx,
                     } = opened;
-                    #[cfg(target_os = "linux")]
-                    {
-                        linux_address_ownership = Some(ownership);
-                    }
                     dev_name = d
                         .name()
                         .unwrap_or_else(|_| name.clone().unwrap_or_default());
@@ -1154,10 +1168,6 @@ impl TunListener {
             route_guard,
             iface_guard,
             device: TunDeviceAddressRetirement {
-                #[cfg(target_os = "linux")]
-                address_ownership: linux_address_ownership
-                    .take()
-                    .expect("successful device setup carries its address owner"),
                 device: Arc::clone(&device),
             },
         };
@@ -1943,10 +1953,16 @@ fn global_route_nets_for(ipv6: bool, zero_key_shadows_default: bool) -> Vec<ipne
 /// default to "meow-tun" and rotate a numeric suffix to sidestep stale
 /// adapters from unclean shutdowns (common with wintun).
 fn device_name_for_attempt(configured: Option<&str>, attempt: u32) -> Option<String> {
+    if let Some(configured) = configured {
+        // An explicit device is exact operator input, not a collision stem.
+        // Readiness on `name-N` would silently move the listener away from
+        // the interface the operator maintains.
+        return Some(configured.to_string());
+    }
     if cfg!(target_os = "macos") {
-        configured.map(str::to_string)
+        None
     } else {
-        let base = configured.unwrap_or("meow-tun");
+        let base = "meow-tun";
         Some(if attempt == 0 {
             base.to_string()
         } else {
@@ -2456,6 +2472,47 @@ mod tests {
             "a flow-retained released setup pin must not keep the predecessor resolver alive"
         );
         drop(flow_retained);
+    }
+
+    /// r28 P0-2 ownership-boundary probe: when a persistent operator device
+    /// lacks a required address, startup must fail instead of adding an object
+    /// whose creator/continuity rtnetlink cannot later prove.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preexisting_device_missing_required_address_is_never_added() {
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!("SKIP read-only persistent-device probe: set MEOW_TEST_REAL_TUN=1");
+            return;
+        }
+        restore_persistent_probe_device_for_test();
+        if !persistent_probe_prerequisites_for_test() {
+            eprintln!(
+                "SKIP read-only persistent-device probe: preconfigure meowpersist0 as in the persistent probe"
+            );
+            return;
+        }
+        let meow_v6: netconfig_rs::ipnet::IpNet = "fd00:250::1/64".parse().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let listener = persistent_probe_listener_for_test(1500, "read-only-persistent-probe")
+            .with_readiness_signal(ready_tx);
+        let run = tokio::spawn(listener.run());
+        let outcome = timeout(Duration::from_secs(15), ready_rx).await;
+        let failed = matches!(&outcome, Ok(Ok(super::TunReady::Failed(_))));
+        if !failed {
+            run.abort();
+        }
+        let _ = run.await;
+        let absent = !interface_has_network_netlink_for_test("meowpersist0", meow_v6);
+        restore_persistent_probe_device_for_test();
+        assert!(
+            failed,
+            "a preexisting device missing a required address must fail loudly"
+        );
+        assert!(
+            absent,
+            "meow must not add uncertain ownership state to an operator-preexisting device"
+        );
+        eprintln!("READONLY_PERSISTENT_PROBE_OK: missing address was not added");
     }
 
     /// End-to-end ownership evidence for the persistent-device case: the
