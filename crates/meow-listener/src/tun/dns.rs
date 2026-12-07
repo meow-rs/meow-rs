@@ -2080,11 +2080,48 @@ pub(crate) mod linux {
         /// a committed binding.
         static FAIL_DIRSYNC_TARGET: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        /// Atomically retargets a sidecar link in the window after the
+        /// installer inspected it and before the journal writer resolves it.
+        static RETARGET_LINK_ON_WRITE: std::cell::RefCell<Option<(PathBuf, PathBuf)>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     #[cfg(test)]
     fn fail_next_dirsync_for_test(path: &Path) {
         FAIL_DIRSYNC_TARGET.with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
+    }
+
+    #[cfg(test)]
+    fn retarget_next_write_link_for_test(logical_path: &Path, new_target: &Path) {
+        RETARGET_LINK_ON_WRITE.with(|target| {
+            *target.borrow_mut() = Some((logical_path.to_path_buf(), new_target.to_path_buf()));
+        });
+    }
+
+    #[cfg(test)]
+    fn maybe_retarget_write_link_for_test(logical_path: &Path) {
+        let new_target = RETARGET_LINK_ON_WRITE.with(|target| {
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(path, _)| path == logical_path);
+            if matches {
+                target.borrow_mut().take().map(|(_, new_target)| new_target)
+            } else {
+                None
+            }
+        });
+        let Some(new_target) = new_target else { return };
+        static RETARGET_TEMP_IDS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let parent = logical_path.parent().expect("retarget link parent");
+        let temp = parent.join(format!(
+            ".meow-test-retarget-{}-{}",
+            std::process::id(),
+            RETARGET_TEMP_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::os::unix::fs::symlink(new_target, &temp).expect("create retarget link");
+        fs::rename(&temp, logical_path).expect("publish retarget link");
     }
 
     /// Durably publish the rename that just landed in `parent`. A directory
@@ -2648,6 +2685,7 @@ pub(crate) mod linux {
         target: &Path,
         logical_path: &Path,
         bytes: &[u8],
+        overwrite: bool,
     ) -> io::Result<()> {
         let parent = target
             .parent()
@@ -2674,7 +2712,12 @@ pub(crate) mod linux {
             }
             file.sync_all()?;
             drop(file);
-            match rename_logical(&temp, target, logical_path) {
+            let rename_result = if overwrite {
+                rename_logical(&temp, target, logical_path)
+            } else {
+                rename_noreplace_at(&temp, target)
+            };
+            match rename_result {
                 // The rename is committed only when the directory update is
                 // durable. Anything less gambles the sole crash-attribution
                 // evidence on a power loss: the guard fill can reach the disk
@@ -2695,27 +2738,99 @@ pub(crate) mod linux {
 
     fn write_file_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let target = canonical_target(path);
-        write_file_atomically_at(&target, path, bytes)
+        write_file_atomically_at(&target, path, bytes, true)
     }
 
+    fn write_file_atomically_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let target = canonical_target(path);
+        write_file_atomically_at(&target, path, bytes, false)
+    }
+
+    /// Write a content-keyed copy without ever replacing an occupant. An
+    /// existing copy with exactly the same bytes is already the desired
+    /// evidence; cement its directory entry instead of rewriting it. A
+    /// different occupant is evidence for another generation and fails the
+    /// caller rather than being overwritten.
+    fn write_content_addressed_copy(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        match write_file_atomically_create(path, bytes) {
+            Ok(()) => Ok(()),
+            Err(error) if is_exist(&error) => {
+                let target = canonical_target(path);
+                if fs::read(&target).ok().as_deref() != Some(bytes) {
+                    return Err(error);
+                }
+                if let Some(parent) = target.parent() {
+                    sync_parent_dir(parent, path)?;
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Publish the fixed journal only over the exact occupant the caller
+    /// inspected and already authorized for displacement. Linux has no
+    /// compare-and-rename, so an existing occupant goes through the same
+    /// vacate-verify-fill algebra as the resolver file itself: a symlink or
+    /// atomic replacement that intervenes changes the captured bytes, loses
+    /// the race, and is restored rather than overwritten. `None` means the
+    /// inspected slot was empty and publication must use `RENAME_NOREPLACE`.
     fn write_backup_journal_state(
         path: &Path,
         state: JournalState,
         payload: &[u8],
         target: &Path,
+        expected_occupant: Option<&[u8]>,
     ) -> io::Result<()> {
-        write_file_atomically(
-            path,
-            &meow_common::encode_system_dns_backup_journal_for_target(
-                state,
-                target.as_os_str().as_bytes(),
-                payload,
-            ),
-        )
+        #[cfg(test)]
+        maybe_retarget_write_link_for_test(path);
+        let bytes = meow_common::encode_system_dns_backup_journal_for_target(
+            state,
+            target.as_os_str().as_bytes(),
+            payload,
+        );
+        let resolved = canonical_target(path);
+        let exists = match fs::symlink_metadata(&resolved) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if !exists {
+            return write_file_atomically_create(path, &bytes);
+        }
+        let Some(expected) = expected_occupant else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "resolv.conf backup sidecar appeared before journal publication",
+            ));
+        };
+        // Generation zero is only part of the diagnostic artifact name here;
+        // uniqueness comes from the transfer nonce. The resolver-file guard
+        // generation is meaningless for a sidecar replacement.
+        let replaced = replace_file_if_current_at(&resolved, path, &bytes, expected, 0)?;
+        if replaced {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "resolv.conf backup sidecar changed during journal publication",
+            ))
+        }
     }
 
-    fn write_backup_journal(path: &Path, payload: &[u8], target: &Path) -> io::Result<()> {
-        write_backup_journal_state(path, JournalState::Guarded, payload, target)
+    fn write_backup_journal(
+        path: &Path,
+        payload: &[u8],
+        target: &Path,
+        expected_occupant: Option<&[u8]>,
+    ) -> io::Result<()> {
+        write_backup_journal_state(
+            path,
+            JournalState::Guarded,
+            payload,
+            target,
+            expected_occupant,
+        )
     }
 
     /// Cold recovery copy for a journal displaced from the shared sidecar.
@@ -2788,18 +2903,30 @@ pub(crate) mod linux {
         meow_common::encode_system_dns_backup_journal(journal.state, &journal.payload)
     }
 
-    fn targetless_archive_path(sidecar: &Path, journal: &BackupJournal) -> PathBuf {
+    fn raw_targetless_archive_path(sidecar: &Path, bytes: &[u8]) -> PathBuf {
         let canonical_sidecar = canonical_target(sidecar);
-        let encoded = targetless_archive_bytes(journal);
         let name = format!(
             "{}.targetless-{}",
             target_file_name(&canonical_sidecar),
-            sha256_hex(&encoded)
+            sha256_hex(bytes)
         );
         canonical_sidecar
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .join(name)
+    }
+
+    fn targetless_archive_path(sidecar: &Path, journal: &BackupJournal) -> PathBuf {
+        raw_targetless_archive_path(sidecar, &targetless_archive_bytes(journal))
+    }
+
+    /// Preserve a fixed occupant that does not decode as a journal at all.
+    /// Corrupt frames are not a baseline, but they are still operator
+    /// evidence — especially when a sidecar link can name another target's
+    /// backup file. The exact bytes are content-addressed before the fixed
+    /// slot may be repurposed.
+    fn archive_unparsed_fixed_sidecar(sidecar: &Path, bytes: &[u8]) -> io::Result<()> {
+        write_content_addressed_copy(&raw_targetless_archive_path(sidecar, bytes), bytes)
     }
 
     /// Companion index beside the fixed sidecar pathname. The pathname —
@@ -3041,10 +3168,25 @@ pub(crate) mod linux {
         Ok(None)
     }
 
+    fn archive_fixed_sidecar_evidence(
+        sidecar: &Path,
+        current_target: &Path,
+        fixed: Option<&BackupJournal>,
+        fixed_bytes: Option<&[u8]>,
+    ) -> io::Result<()> {
+        if fixed.is_none() {
+            if let Some(bytes) = fixed_bytes {
+                archive_unparsed_fixed_sidecar(sidecar, bytes)?;
+            }
+        }
+        archive_foreign_backup_journal(sidecar, current_target, fixed)
+    }
+
     fn publish_archived_backup_journal(
         sidecar: &Path,
         target: &Path,
         fixed: Option<&BackupJournal>,
+        fixed_bytes: Option<&[u8]>,
         candidate: &BackupJournalCandidate,
     ) -> io::Result<bool> {
         // A fixed journal already bound to this target needs no write. Every
@@ -3071,13 +3213,14 @@ pub(crate) mod linux {
         // there is no foreign evidence to preserve: the atomic write below
         // either upgrades it in place or fails leaving it untouched.
         if fixed != Some(&candidate.journal) {
-            archive_foreign_backup_journal(sidecar, target, fixed)?;
+            archive_fixed_sidecar_evidence(sidecar, target, fixed, fixed_bytes)?;
         }
         write_backup_journal_state(
             sidecar,
             candidate.journal.state,
             &candidate.journal.payload,
             target,
+            fixed_bytes,
         )?;
         Ok(true)
     }
@@ -3181,6 +3324,15 @@ pub(crate) mod linux {
             meow_common::decode_system_dns_backup_journal(bytes).is_some_and(|journal| {
                 journal.target.as_deref() == Some(target.as_os_str().as_bytes())
                     && journal.payload == payload
+            })
+        });
+    }
+
+    fn remove_consumed_archive(path: &Path, target: &Path, payload: &[u8]) {
+        let target_bytes = target.as_os_str().as_bytes();
+        vacate_verify_delete(path, |bytes| {
+            meow_common::decode_system_dns_backup_journal(bytes).is_some_and(|journal| {
+                journal.target.as_deref() == Some(target_bytes) && journal.payload == payload
             })
         });
     }
@@ -4123,9 +4275,17 @@ pub(crate) mod linux {
         // would fail with ENOENT and strand the only copy in the witness.
         reconcile_transfer_orphans_at(&target)?;
         reconcile_sidecar_temporaries_at(&sidecar)?;
+        reconcile_transfer_orphans_at(&canonical_target(&sidecar))?;
         reconcile_vacated_evidence_at(&sidecar, &target)?;
         let current = fs::read(&target)?;
-        let fixed_journal = read_backup_journal(&sidecar)?;
+        let fixed_bytes = match fs::read(&sidecar) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let fixed_journal = fixed_bytes
+            .as_deref()
+            .and_then(meow_common::parse_system_dns_backup_sidecar);
         let fixed_matches_target = fixed_journal.as_ref().is_some_and(|journal| {
             meow_common::system_dns_backup_journal_matches_target(
                 journal,
@@ -4163,6 +4323,7 @@ pub(crate) mod linux {
                 &sidecar,
                 &target,
                 fixed_journal.as_ref(),
+                fixed_bytes.as_deref(),
                 &candidate,
             )?;
             Ok::<(Vec<u8>, bool, Option<PathBuf>), io::Error>((
@@ -4214,8 +4375,13 @@ pub(crate) mod linux {
             // its residuals must not survive into this new install and filter
             // a legitimate baseline address that happens to reuse them.
             meow_common::retire_residual_system_dns_guard_exclusions_for_target(&target);
-            archive_foreign_backup_journal(&sidecar, &target, fixed_journal.as_ref())?;
-            write_backup_journal(&sidecar, &current, &target)?;
+            archive_fixed_sidecar_evidence(
+                &sidecar,
+                &target,
+                fixed_journal.as_ref(),
+                fixed_bytes.as_deref(),
+            )?;
+            write_backup_journal(&sidecar, &current, &target, fixed_bytes.as_deref())?;
             remove_target_archive(&sidecar, &target, &current);
             (current.clone(), true)
         };
@@ -4318,7 +4484,7 @@ pub(crate) mod linux {
             remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
             remove_target_archive(&backup.sidecar, &backup.target, &backup.content);
             if let Some(archive_path) = &backup.consumed_archive_path {
-                let _ = fs::remove_file(archive_path);
+                remove_consumed_archive(archive_path, &backup.target, &backup.content);
             }
         }
         Ok(restored)
@@ -4423,7 +4589,7 @@ pub(crate) mod linux {
                 // has protected every earlier window and is now only a
                 // duplicate; identity-less copies would also become future
                 // attribution ambiguity if left behind.
-                let _ = fs::remove_file(archive_path);
+                remove_consumed_archive(archive_path, &backup.target, &backup.content);
             }
             Ok(Some((backup, registration, control.generation())))
         } else if let Err(error) = rollback_cancelled_install(&backup) {
@@ -4782,11 +4948,12 @@ pub(crate) mod linux {
             cancel_before_fill_for_test, cancel_next_write_to_for_test, fail_next_dirsync_for_test,
             fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
             new_fill_stall_gate, replace_file_if_current_at, restore_owned,
-            stall_next_fill_for_test, write_backup_journal, LinuxGuardInstallControl, MARKER,
+            retarget_next_write_link_for_test, stall_next_fill_for_test, write_backup_journal,
+            LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
-        use std::path::PathBuf;
+        use std::path::{Path, PathBuf};
 
         static GENERATION_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
@@ -7387,7 +7554,7 @@ options edns0
             let (root, active, sidecar) = fixture("foreign-v2-sidecar");
             let other = root.join("other-resolv.conf");
             let user = b"nameserver 192.0.2.1\n";
-            write_backup_journal(&sidecar, user, &super::canonical_target(&other)).unwrap();
+            write_backup_journal(&sidecar, user, &super::canonical_target(&other), None).unwrap();
             fs::write(&active, &MARKER.as_bytes()[..24]).unwrap();
 
             let control = LinuxGuardInstallControl::new();
@@ -7506,7 +7673,7 @@ options edns0
             reset_generations();
             let (root, active, sidecar) = fixture("torn-fragment");
             let user = b"nameserver 192.0.2.1\n";
-            write_backup_journal(&sidecar, user, &super::canonical_target(&active)).unwrap();
+            write_backup_journal(&sidecar, user, &super::canonical_target(&active), None).unwrap();
             fs::write(&active, &MARKER.as_bytes()[..24]).unwrap();
             let control = LinuxGuardInstallControl::new();
             let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
@@ -8095,6 +8262,108 @@ options edns0
                 b"older crash evidence",
                 "pid reuse must never overwrite the older artifact"
             );
+        }
+
+        /// r22 P0-3 red: consuming an archive never licenses deletion of
+        /// whatever later occupies that pathname. If the cold copy is
+        /// externally replaced before shutdown, the replacement is foreign
+        /// evidence and must survive the restore cleanup.
+        #[test]
+        fn shutdown_never_unlinks_a_replaced_consumed_archive() {
+            let (root, active, sidecar) = fixture("consumed-archive-replaced");
+            let target = super::canonical_target(&active);
+            let target_bytes = target.as_os_str().as_encoded_bytes();
+            let user = b"nameserver 192.0.2.1\n";
+            let archive = super::target_archive_path(&sidecar, target_bytes);
+            fs::write(
+                &archive,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    target_bytes,
+                    user,
+                ),
+            )
+            .unwrap();
+            fs::write(
+                &active,
+                super::guard_content("198.18.0.2".parse().unwrap(), 1),
+            )
+            .unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).unwrap();
+            assert_eq!(
+                backup.consumed_archive_path.as_deref(),
+                Some(archive.as_path()),
+                "the test must consume the archive it later replaces"
+            );
+            let foreign = b"foreign replacement evidence\n";
+            fs::write(&archive, foreign).unwrap();
+
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert_eq!(
+                fs::read(&archive).unwrap(),
+                foreign,
+                "a replacement at the consumed archive path is not the consumed object"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r22 P0-3 red: the fixed sidecar is a shared symlinked pathname.
+        /// If it is retargeted after the installer inspected the journal for
+        /// target A, the write for A must not land over target B's only
+        /// backup. Losing the race must fail before the guard fill instead of
+        /// destroying foreign recovery evidence.
+        #[test]
+        fn a_retargeted_sidecar_never_overwrites_another_targets_backup() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active_link, sidecar) = fixture("sidecar-retarget");
+            let target_a = root.join("resolv.conf.target-a");
+            let target_b = root.join("resolv.conf.target-b");
+            let backup_a = root.join("backup-a");
+            let backup_b = root.join("backup-b");
+            let user_a = b"nameserver 192.0.2.1\n";
+            let user_b = b"nameserver 203.0.113.10\n";
+            fs::write(&target_a, user_a).unwrap();
+            fs::write(&target_b, b"nameserver 203.0.113.11\n").unwrap();
+            std::os::unix::fs::symlink(&target_a, &active_link).unwrap();
+            let encode = |target: &Path, payload: &[u8]| {
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    super::canonical_target(target)
+                        .as_os_str()
+                        .as_encoded_bytes(),
+                    payload,
+                )
+            };
+            fs::write(&backup_a, encode(&target_a, user_a)).unwrap();
+            let backup_b_bytes = encode(&target_b, user_b);
+            fs::write(&backup_b, &backup_b_bytes).unwrap();
+            std::os::unix::fs::symlink(&backup_a, &sidecar).unwrap();
+            retarget_next_write_link_for_test(&sidecar, &backup_b);
+
+            let result = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                1,
+                active_link.clone(),
+                sidecar,
+            );
+            assert_eq!(
+                fs::read(&backup_b).unwrap(),
+                backup_b_bytes,
+                "target B's only backup must survive the lost sidecar race"
+            );
+            assert!(
+                result.is_err(),
+                "losing the sidecar retarget race must abort before the guard fill"
+            );
+            assert_eq!(
+                fs::read(&target_a).unwrap(),
+                user_a,
+                "the resolver target must remain untouched when its journal cannot be published"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
         }
 
         /// r21 P0-2 regression: deletion of recovery evidence must be a
