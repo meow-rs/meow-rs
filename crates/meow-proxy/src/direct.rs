@@ -311,7 +311,7 @@ struct DirectPacketConn {
     /// family plus the loopback exemption). First-send fallback may cross
     /// families after admission, and a receive pending on the old-family
     /// socket cannot observe replies to the new one, so reads poll them all.
-    sockets: Vec<(u8, UdpSocket)>,
+    sockets: std::sync::Mutex<Vec<(u8, UdpSocket)>>,
     /// `Some` when a name-resolved target pinned the write destination.
     /// Until the first payload send succeeds, a definite output failure
     /// advances to the next resolved candidate; the sockets themselves stay
@@ -328,14 +328,21 @@ fn udp_socket_key(ip: std::net::IpAddr) -> u8 {
 }
 
 impl DirectPacketConn {
-    fn socket_index_for(&self, peer: std::net::IpAddr) -> Option<usize> {
+    fn socket_index_for(sockets: &[(u8, UdpSocket)], peer: std::net::IpAddr) -> Option<usize> {
         let key = udp_socket_key(peer);
-        self.sockets.iter().position(|(k, _)| *k == key)
+        sockets.iter().position(|(k, _)| *k == key)
     }
 
-    fn socket_for(&self, peer: std::net::IpAddr) -> Option<&UdpSocket> {
-        self.socket_index_for(peer)
-            .map(|index| &self.sockets[index].1)
+    /// Retire every socket except the proven winner's binding class. Until
+    /// the first payload succeeds all classes must stay open so a parked
+    /// reader is registered on the fallback socket; after that proof the
+    /// extras can never carry this association again.
+    fn retain_proven_socket(&self, peer: std::net::IpAddr) {
+        let key = udp_socket_key(peer);
+        self.sockets
+            .lock()
+            .unwrap()
+            .retain(|(existing, _)| *existing == key);
     }
 }
 
@@ -372,14 +379,16 @@ impl ProxyPacketConn for DirectPacketConn {
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
-        let socket = match &self.bound {
+        let sockets = self.sockets.lock().unwrap();
+        let index = match &self.bound {
             Some(bound) => {
                 let current = bound.lock().unwrap().current;
-                self.socket_for(current.ip())
+                Self::socket_index_for(&sockets, current.ip())
             }
-            None => self.sockets.first().map(|(_, socket)| socket),
+            None => (!sockets.is_empty()).then_some(0),
         };
-        socket
+        index
+            .map(|index| &sockets[index].1)
             .ok_or_else(|| MeowError::Proxy("direct udp: no socket for peer".into()))?
             .local_addr()
             .map_err(MeowError::Io)
@@ -412,7 +421,8 @@ impl PollPacketConn for DirectPacketConn {
         cx: &mut std::task::Context<'_>,
         buf: &mut [u8],
     ) -> std::task::Poll<Result<(usize, SocketAddr)>> {
-        for (_, socket) in &self.sockets {
+        let sockets = self.sockets.lock().unwrap();
+        for (_, socket) in sockets.iter() {
             let mut rb = tokio::io::ReadBuf::new(buf);
             match socket.poll_recv_from(cx, &mut rb) {
                 std::task::Poll::Ready(Ok(src)) => {
@@ -434,15 +444,15 @@ impl PollPacketConn for DirectPacketConn {
         addr: &SocketAddr,
     ) -> std::task::Poll<Result<usize>> {
         match &self.bound {
-            Some(bound) => loop {
-                let (dest, socket_index) = {
-                    let state = bound.lock().unwrap();
-                    let dest = state.current;
-                    match self.socket_index_for(dest.ip()) {
-                        Some(index) => (dest, index),
-                        None => {
-                            drop(state);
-                            let mut state = bound.lock().unwrap();
+            Some(bound) => {
+                let sockets = self.sockets.lock().unwrap();
+                loop {
+                    let (dest, socket_index) = {
+                        let mut state = bound.lock().unwrap();
+                        let dest = state.current;
+                        if let Some(index) = Self::socket_index_for(&sockets, dest.ip()) {
+                            (dest, index)
+                        } else {
                             if state.proven {
                                 return std::task::Poll::Ready(Err(MeowError::Proxy(
                                     "direct udp: no socket for proven peer".into(),
@@ -456,34 +466,37 @@ impl PollPacketConn for DirectPacketConn {
                             state.current = next;
                             continue;
                         }
-                    }
-                };
-                match self.sockets[socket_index].1.poll_send_to(cx, buf, dest) {
-                    std::task::Poll::Ready(Ok(n)) => {
-                        bound.lock().unwrap().proven = true;
-                        return std::task::Poll::Ready(Ok(n));
-                    }
-                    std::task::Poll::Ready(Err(e)) => {
-                        let mut state = bound.lock().unwrap();
-                        if state.proven {
-                            return std::task::Poll::Ready(Err(MeowError::Io(e)));
+                    };
+                    match sockets[socket_index].1.poll_send_to(cx, buf, dest) {
+                        std::task::Poll::Ready(Ok(n)) => {
+                            drop(sockets);
+                            bound.lock().unwrap().proven = true;
+                            self.retain_proven_socket(dest.ip());
+                            return std::task::Poll::Ready(Ok(n));
                         }
-                        let Some(next) = state.candidates.pop_front() else {
-                            return std::task::Poll::Ready(Err(MeowError::Io(e)));
-                        };
-                        state.current = next;
+                        std::task::Poll::Ready(Err(e)) => {
+                            let mut state = bound.lock().unwrap();
+                            if state.proven {
+                                return std::task::Poll::Ready(Err(MeowError::Io(e)));
+                            }
+                            let Some(next) = state.candidates.pop_front() else {
+                                return std::task::Poll::Ready(Err(MeowError::Io(e)));
+                            };
+                            state.current = next;
+                        }
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
                     }
-                    std::task::Poll::Pending => return std::task::Poll::Pending,
                 }
-            },
+            }
             None => {
                 let dest = meow_common::canonical_socket_addr(*addr);
-                let Some(index) = self.socket_index_for(dest.ip()) else {
+                let sockets = self.sockets.lock().unwrap();
+                let Some(index) = Self::socket_index_for(&sockets, dest.ip()) else {
                     return std::task::Poll::Ready(Err(MeowError::Proxy(
                         "direct udp: no socket for requested family".into(),
                     )));
                 };
-                self.sockets[index]
+                sockets[index]
                     .1
                     .poll_send_to(cx, buf, dest)
                     .map(|r| r.map_err(MeowError::Io))
@@ -613,14 +626,19 @@ impl ProxyAdapter for DirectAdapter {
                 drop(probe);
                 meow_common::enlarge_udp_recv_buffer(&socket);
                 let mut sockets = vec![(udp_socket_key(addr.ip()), socket)];
+                let mut failed_classes = [false; 4];
                 for candidate in &candidates[index + 1..] {
                     let key = udp_socket_key(candidate.ip());
-                    if sockets.iter().any(|(existing, _)| *existing == key) {
+                    if failed_classes[key as usize]
+                        || sockets.iter().any(|(existing, _)| *existing == key)
+                    {
                         continue;
                     }
                     if let Ok(extra) = meow_common::bind_udp_for_peer(candidate.ip()).await {
                         meow_common::enlarge_udp_recv_buffer(&extra);
                         sockets.push((key, extra));
+                    } else {
+                        failed_classes[key as usize] = true;
                     }
                 }
                 // A fallback whose socket class could not be bound is not a
@@ -636,7 +654,7 @@ impl ProxyAdapter for DirectAdapter {
                     })
                     .collect();
                 return Ok(Box::new(DirectPacketConn {
-                    sockets,
+                    sockets: std::sync::Mutex::new(sockets),
                     bound: Some(std::sync::Mutex::new(DirectUdpBound {
                         current: addr,
                         candidates: fallback_candidates,
@@ -669,7 +687,7 @@ impl ProxyAdapter for DirectAdapter {
         meow_common::enlarge_udp_recv_buffer(&socket);
         let key = udp_socket_key(peer);
         Ok(Box::new(DirectPacketConn {
-            sockets: vec![(key, socket)],
+            sockets: std::sync::Mutex::new(vec![(key, socket)]),
             bound: None,
         }))
     }
@@ -1157,11 +1175,11 @@ mod tests {
         });
         let v4 = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let v6 = tokio::net::UdpSocket::bind("[::]:0").await.unwrap();
-        let conn = DirectPacketConn {
-            sockets: vec![
+        let conn = Arc::new(DirectPacketConn {
+            sockets: std::sync::Mutex::new(vec![
                 (udp_socket_key(Ipv4Addr::UNSPECIFIED.into()), v4),
                 (udp_socket_key(Ipv6Addr::LOCALHOST.into()), v6),
-            ],
+            ]),
             bound: Some(std::sync::Mutex::new(DirectUdpBound {
                 current: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), port),
                 candidates: [SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)]
@@ -1169,17 +1187,29 @@ mod tests {
                     .collect(),
                 proven: false,
             })),
-        };
+        });
+        // Park the reply reader before the first write: fallback must leave it
+        // registered on the replacement family socket, not stranded on v4.
+        let reader_conn = Arc::clone(&conn);
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            reader_conn
+                .read_packet(&mut buf)
+                .await
+                .map(|(n, _)| (n, buf))
+        });
+        tokio::task::yield_now().await;
         conn.write_packet(b"ping", &"0.0.0.0:0".parse().unwrap())
             .await
             .expect("cross-family first-write fallback reaches v6 loopback");
+        assert_eq!(conn.sockets.lock().unwrap().len(), 1);
         assert_eq!(
             conn.local_udp_destination("0.0.0.0:0".parse().unwrap()),
             Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port))
         );
-        let mut buf = [0u8; 16];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(2), conn.read_packet(&mut buf))
+        let (n, buf) = tokio::time::timeout(Duration::from_secs(2), reader)
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n], b"ping");
@@ -1201,10 +1231,10 @@ mod tests {
         let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let loopback_socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let conn = DirectPacketConn {
-            sockets: vec![
+            sockets: std::sync::Mutex::new(vec![
                 (udp_socket_key(Ipv4Addr::UNSPECIFIED.into()), socket),
                 (udp_socket_key(Ipv4Addr::LOCALHOST.into()), loopback_socket),
-            ],
+            ]),
             bound: Some(std::sync::Mutex::new(DirectUdpBound {
                 current: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), port),
                 candidates: [SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]
