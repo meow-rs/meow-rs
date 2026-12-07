@@ -364,16 +364,26 @@ fn udp_selection_prime_active() -> bool {
 /// nesting can hide another consistent-hashing group below the outer
 /// adapter. The marker keeps these probes out of the lease's event proof —
 /// they are convergence state, not successful dispatches.
+pub(crate) fn prime_udp_selection_shape_sync(proxy: &dyn ProxyAdapter, metadata: &Metadata) {
+    if proxy.prime_udp_selection_shape(metadata) {
+        return;
+    }
+    let mut member = proxy.unwrap_proxy(metadata, true);
+    for _ in 0..32 {
+        let Some(current) = member else {
+            return;
+        };
+        if current.prime_udp_selection_shape(metadata) {
+            return;
+        }
+        member = current.unwrap_proxy(metadata, true);
+    }
+}
+
 pub async fn prime_udp_selection_shape(proxy: &dyn ProxyAdapter, metadata: &Metadata) {
     UDP_SELECTION_PRIME
         .scope((), async {
-            let mut member = proxy.unwrap_proxy(metadata, true);
-            for _ in 0..32 {
-                let Some(current) = member else {
-                    return;
-                };
-                member = current.unwrap_proxy(metadata, true);
-            }
+            prime_udp_selection_shape_sync(proxy, metadata);
         })
         .await;
 }

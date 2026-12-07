@@ -190,6 +190,15 @@ impl DialerProxyAdapter {
         }
     }
 
+    /// Prime the front group's UDP member picks for the final flow target.
+    /// Transparent dialer-proxy dials the front association itself; its
+    /// transparent inner unwrap walk does not reach that front path.
+    pub(crate) fn prime_udp_selection_shape(&self, metadata: &Metadata) {
+        if let Some(front) = self.dialer.resolve() {
+            super::prime_udp_selection_shape_sync(front.as_ref(), metadata);
+        }
+    }
+
     /// Name of the front dialer proxy/group (for diagnostics/tests).
     pub fn dialer_name(&self) -> &str {
         self.dialer.name()
@@ -393,6 +402,11 @@ impl ProxyAdapter for DialerProxyAdapter {
         metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
         self.inner.connect_over(stream, metadata).await
+    }
+
+    fn prime_udp_selection_shape(&self, metadata: &Metadata) -> bool {
+        self.prime_udp_selection_shape(metadata);
+        true
     }
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
