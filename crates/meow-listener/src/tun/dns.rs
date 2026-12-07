@@ -2104,6 +2104,13 @@ pub(crate) mod linux {
             const { std::cell::RefCell::new(None) };
         static REPLACE_DURING_STABLE_READ: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>> =
             const { std::cell::RefCell::new(None) };
+        /// Holds a writer open across the stable-read verification point and
+        /// rewrites the same inode after the first read. Unlike an atomic
+        /// rename this preserves dev+inode, so only a content comparison can
+        /// catch it.
+        static REWRITE_IN_PLACE_DURING_STABLE_READ: std::cell::RefCell<
+            Option<(PathBuf, fs::File, Vec<u8>)>,
+        > = const { std::cell::RefCell::new(None) };
     }
 
     #[cfg(test)]
@@ -2120,6 +2127,16 @@ pub(crate) mod linux {
     fn replace_during_stable_read_for_test(path: &Path, bytes: Vec<u8>) {
         REPLACE_DURING_STABLE_READ
             .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), bytes)));
+    }
+
+    #[cfg(test)]
+    fn rewrite_in_place_during_stable_read_for_test(
+        path: &Path,
+        file: fs::File,
+        bytes: Vec<u8>,
+    ) {
+        REWRITE_IN_PLACE_DURING_STABLE_READ
+            .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), file, bytes)));
     }
 
     #[cfg(test)]
@@ -3023,16 +3040,27 @@ pub(crate) mod linux {
     }
 
     fn read_regular_file_no_follow(path: &Path) -> io::Result<Vec<u8>> {
+        read_regular_file_nonblocking(path, libc::O_NOFOLLOW, "archive evidence")
+    }
+
+    /// Read a logical pathname without ever allowing a FIFO occupant to block
+    /// the worker. Opening a read-only FIFO normally waits for a writer even
+    /// though the subsequent fstat would reject it, so O_NONBLOCK is part of
+    /// the authentication of the object rather than an I/O optimization.
+    /// `extra_flags` lets evidence files additionally exclude symlinks.
+    fn read_regular_file_nonblocking(
+        path: &Path,
+        extra_flags: libc::c_int,
+        object: &str,
+    ) -> io::Result<Vec<u8>> {
         let mut file = fs::OpenOptions::new()
             .read(true)
-            // A read-only FIFO open blocks for a writer unless O_NONBLOCK is
-            // set. The flag is inert for the regular files this reader accepts.
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .custom_flags(extra_flags | libc::O_NONBLOCK)
             .open(path)?;
         if !file.metadata()?.file_type().is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "archive evidence is not a regular file",
+                format!("{object} is not a regular file"),
             ));
         }
         let mut bytes = Vec::new();
@@ -3082,11 +3110,41 @@ pub(crate) mod linux {
                 }
             }
         });
-        let (_file, again_dev, again_ino) = open_regular(path)?;
+        #[cfg(test)]
+        if let Some((file, bytes)) = REWRITE_IN_PLACE_DURING_STABLE_READ.with(|slot| {
+            let matches = slot
+                .borrow()
+                .as_ref()
+                .is_some_and(|(target, _, _)| target == path);
+            if matches {
+                slot.borrow_mut()
+                    .take()
+                    .map(|(_, file, bytes)| (file, bytes))
+            } else {
+                None
+            }
+        }) {
+            file.set_len(0)?;
+            (&mut &file).write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        let (mut again_file, again_dev, again_ino) = open_regular(path)?;
         if (dev, ino) != (again_dev, again_ino) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "backup journal was replaced while it was verified",
+            ));
+        }
+        // dev+inode is necessary but not sufficient: a writer holding an
+        // already-open FD can truncate and rewrite the same object. Compare
+        // the bytes visible through an independent reopen as well, so that
+        // in-place rewrite cannot be mistaken for the journal that was read.
+        let mut again_bytes = Vec::new();
+        again_file.read_to_end(&mut again_bytes)?;
+        if again_bytes != bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "backup journal was rewritten in place while it was verified",
             ));
         }
         Ok(bytes)
@@ -5156,7 +5214,6 @@ pub(crate) mod linux {
         // and must run before the first read: in exactly that state the read
         // would fail with ENOENT and strand the only copy in the witness.
         reconcile_transfer_orphans_at(&target)?;
-        reconcile_sidecar_temporaries_at(&sidecar)?;
         // The archive directory index is a compare-published file like any
         // other: a crash between its vacate and fill leaves the slot empty
         // and the old directory list stranded in a witness. Its transaction
@@ -5165,10 +5222,15 @@ pub(crate) mod linux {
         // otherwise mistake the emptied slot for a legitimately empty index
         // and publish over the tombstone of the lost directories.
         reconcile_transfer_orphans_at(&canonical_target(&archive_dir_index_path(&sidecar)))?;
+        // Only sweep indexed archive directories after the index transaction
+        // itself has recovered. Otherwise a crash that left the index in its
+        // vacancy makes this boot read an empty directory list, restores the
+        // real list moments later, and still never scans those directories.
+        reconcile_sidecar_temporaries_at(&sidecar)?;
         reconcile_transfer_orphans_except_at(&canonical_target(&sidecar), None, Some(&sidecar))?;
         reconcile_vacated_evidence_at(&sidecar, &target)?;
         let current = fs::read(&target)?;
-        let fixed_bytes = match fs::read(&sidecar) {
+        let fixed_bytes = match read_regular_file_nonblocking(&sidecar, 0, "backup journal") {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
@@ -5281,6 +5343,20 @@ pub(crate) mod linux {
                 fixed_journal.as_ref(),
                 fixed_bytes.as_deref(),
             )?;
+            // First install is the case that most needs cold evidence: the
+            // fixed journal is itself the object later rechecked during the
+            // fill, while the original resolver-file witness is deliberately
+            // retired inside that critical section. Publish a target-bound
+            // archive copy before either window opens and keep it until the
+            // baseline has been restored. `write_target_archive_copy` is
+            // content-keyed/no-overwrite, so this cannot destroy evidence for
+            // an earlier generation.
+            write_target_archive_copy(
+                &sidecar,
+                target.as_os_str().as_bytes(),
+                JournalState::Guarded,
+                &current,
+            )?;
             let resolved =
                 write_backup_journal(&sidecar, &current, &target, fixed_bytes.as_deref())?;
             let journal_bytes = meow_common::encode_system_dns_backup_journal_for_target(
@@ -5289,7 +5365,6 @@ pub(crate) mod linux {
                 &current,
             );
             published_slot = Some((resolved, journal_bytes));
-            remove_target_archive(&sidecar, &target, &current);
             (current.clone(), true)
         };
 
@@ -5312,7 +5387,11 @@ pub(crate) mod linux {
                         "resolv.conf backup sidecar link retargeted during installation",
                     ));
                 }
-                if fs::read(&sidecar).ok().as_deref() != Some(journal_bytes.as_slice()) {
+                if read_regular_file_nonblocking(&sidecar, 0, "backup journal")
+                    .ok()
+                    .as_deref()
+                    != Some(journal_bytes.as_slice())
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         "resolv.conf backup journal changed during installation",
@@ -5893,6 +5972,7 @@ pub(crate) mod linux {
             fail_next_write_to_for_test, install_guard_at, new_fill_stall_gate,
             replace_during_stable_read_for_test, replace_file_if_current_at, restore_owned,
             retarget_link_before_fill_for_test, retarget_next_write_link_for_test,
+            rewrite_in_place_during_stable_read_for_test,
             run_before_fill_for_test, stall_next_fill_for_test, write_backup_journal,
             write_backup_journal_state, LinuxGuardInstallControl, MARKER,
         };
@@ -10612,6 +10692,73 @@ options edns0
                 "once the baseline is safely restored the consumed archive may be retired"
             );
             reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r27 P0-5 red: a first install has no pre-existing cold archive to
+        /// consume. It must nevertheless create target-bound cold evidence
+        /// before the guard fill and keep it until the baseline is restored.
+        #[test]
+        fn first_install_archive_survives_until_baseline_restore() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("first-install-archive-retained");
+            let target = super::canonical_target(&active);
+            let target_bytes = target.as_os_str().as_encoded_bytes();
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let archive = super::target_archive_path(&sidecar, target_bytes);
+            assert!(!archive.exists());
+            let control = LinuxGuardInstallControl::new();
+            let (backup, _registration, generation) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+
+            assert!(
+                archive.exists(),
+                "first install must retain a discoverable cold baseline copy while the guard is active"
+            );
+            restore_owned(&backup, generation).unwrap();
+            assert!(
+                !archive.exists(),
+                "once the baseline is safely restored the first-install archive may be retired"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r27 P1-4 red: dev+inode stability cannot authenticate a journal
+        /// rewritten through an already-open FD. The stable reader must also
+        /// compare the reopened object's bytes.
+        #[test]
+        fn stable_read_rejects_same_inode_rewrite() {
+            let (root, _, _) = fixture("stable-in-place-rewrite");
+            let journal = root.join("journal");
+            fs::write(&journal, b"old journal").unwrap();
+            let before = fs::metadata(&journal).unwrap();
+            let writer = fs::OpenOptions::new().write(true).open(&journal).unwrap();
+            rewrite_in_place_during_stable_read_for_test(
+                &journal,
+                writer,
+                b"new journal".to_vec(),
+            );
+
+            assert!(
+                super::stable_regular_file_bytes(&journal).is_err(),
+                "an in-place rewrite preserves dev+inode and must be caught by content comparison"
+            );
+            let after = fs::metadata(&journal).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+            }
             let _ = fs::remove_dir_all(root);
         }
 
