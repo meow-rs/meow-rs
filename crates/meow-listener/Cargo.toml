@@ -36,6 +36,7 @@ listener-tun = [
     "dep:core-foundation",
     "dep:core-foundation-sys",
     "dep:system-configuration-sys",
+    "dep:netconfig-rs",
 ]
 # Shadowsocks encrypted-server inbound. AEAD-v1 TCP uses meow-proxy's fast
 # server codec; other TCP ciphers and the UDP relay reuse the `shadowsocks`
@@ -122,6 +123,7 @@ futures = { workspace = true, optional = true }
 route_manager = { workspace = true, optional = true }
 meow-dns = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }
+netconfig-rs = { version = "0.1.6", optional = true }
 # listener-wireguard: vendored boringtun noise (responder side) + the
 # smoltcp/tokio plumbing shared with the WG outbound pump. The actor
 # itself holds smoltcp types, so smoltcp is a direct optional dep.

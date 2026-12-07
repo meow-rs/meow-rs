@@ -480,10 +480,16 @@ pub(super) async fn run_udp_with_setup_resolver(
             dst_port: dst.port(),
             ..Default::default()
         };
-        if matches!(
-            tunnel.inner().pre_handle_metadata(&mut probe),
-            meow_tunnel::PreHandleVerdict::Drop
-        ) {
+        let probe_drop = {
+            let inner = tunnel.inner();
+            let live = inner.resolver();
+            let resolver = match setup_resolver.as_ref() {
+                Some(pin) => pin.select(live),
+                None => live,
+            };
+            inner.pre_handle_metadata_with_resolver(&mut probe, &resolver)
+        };
+        if matches!(probe_drop, meow_tunnel::PreHandleVerdict::Drop) {
             debug!("tun udp: drop datagram to unmapped fake-ip {dst}");
             continue;
         }
@@ -685,7 +691,13 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     };
 
     if sniffer.is_some() {
-        crate::sniffer::prefill_host(&tunnel.inner().resolver(), &mut metadata);
+        let inner = tunnel.inner();
+        let live = inner.resolver();
+        let resolver = match setup_resolver.as_ref() {
+            Some(pin) => pin.select(live),
+            None => live,
+        };
+        crate::sniffer::prefill_host(&resolver, &mut metadata);
     }
     if let Some(rt) = sniffer.as_deref().filter(|rt| rt.wants_quic(&metadata)) {
         let deadline = Instant::now() + rt.timeout();
@@ -714,14 +726,15 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     }
 
     let inner = tunnel.inner();
-    let resolver = match setup_resolver.as_ref() {
-        Some(pin) => pin.select(inner.resolver()),
-        None => inner.resolver(),
+    let prehandle = {
+        let live = inner.resolver();
+        let resolver = match setup_resolver.as_ref() {
+            Some(pin) => pin.select(live),
+            None => live,
+        };
+        inner.pre_handle_metadata_with_resolver(&mut metadata, &resolver)
     };
-    if matches!(
-        inner.pre_handle_metadata_with_resolver(&mut metadata, &resolver),
-        meow_tunnel::PreHandleVerdict::Drop
-    ) {
+    if matches!(prehandle, meow_tunnel::PreHandleVerdict::Drop) {
         drop_held(&held);
         return Err("unmapped fake-ip destination".into());
     }
@@ -2348,6 +2361,78 @@ mod cleanup_tests {
             .unwrap(),
         ));
         resolver
+    }
+
+    /// r23 P1-6 red: production admission must use the same bounded setup
+    /// resolver as the hijack that minted the fake IP. The predecessor pool
+    /// below is broader (`198.18.0.0/15`), so the candidate allocation is an
+    /// in-range but unmapped address there; consulting the live predecessor
+    /// drops the datagram before `relay_flow` is ever spawned.
+    #[tokio::test]
+    async fn production_udp_admission_uses_candidate_pool_for_nested_fake_ip() {
+        let old = Arc::new(cleanup_fake_pool_resolver("198.18.0.0/15", true));
+        let candidate = Arc::new(cleanup_fake_pool_resolver("198.19.0.0/16", false));
+        let fake = candidate.lookup_ipv4("flow.example").await.unwrap();
+        let (tunnel, spec, _keepalive, probe) = fixture();
+        tunnel.set_resolver(Arc::clone(&old), true);
+        let pin = super::super::SetupResolverPin::new(Arc::clone(&candidate), old);
+        let (tx, incoming) = mpsc::channel(1);
+        let (replies, _reply_rx) = mpsc::channel(1);
+        let gauge = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(run_udp_with_setup_resolver(
+            tunnel,
+            UdpIo::Direct { incoming, replies },
+            false,
+            Duration::from_secs(60),
+            "tun".into(),
+            TunNets {
+                v4: "198.18.0.1/30".parse().unwrap(),
+                v6: None,
+                nat: None,
+            },
+            Arc::clone(&gauge),
+            None,
+            None,
+            Some(pin),
+        ));
+        let src = spec.key.0;
+        let dst = SocketAddr::new(fake.into(), 443);
+        tx.send((vec![1], src, dst)).await.unwrap();
+        let admitted = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if gauge.load(Ordering::Relaxed) == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            admitted.is_ok(),
+            "admission consulted the predecessor pool and dropped the candidate allocation"
+        );
+        let dialed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if probe
+                    .dialed_hosts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|host| host == "flow.example")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            dialed.is_ok(),
+            "the admitted flow did not recover the candidate allocation's host"
+        );
+        drop(tx);
+        task.abort();
+        let _ = task.await;
     }
 
     /// r22 P1-5 red: a hijack answer allocated in the candidate pool must

@@ -366,6 +366,14 @@ struct TunDevice {
     system_dns_registration: meow_common::SystemDnsRegistration,
 }
 
+#[cfg(target_os = "linux")]
+fn linux_network_preexisted(
+    preexisting: &[netconfig_rs::ipnet::IpNet],
+    network: netconfig_rs::ipnet::IpNet,
+) -> bool {
+    preexisting.contains(&network)
+}
+
 /// Last-field device owner for route teardown. Its Drop runs after the
 /// policy/main-table route guards and outbound binding have already been
 /// dropped, but before its retained adapter clone is released. On Linux the
@@ -376,6 +384,8 @@ struct TunDeviceAddressRetirement {
     device: Arc<TunDevice>,
     ipv4: std::net::Ipv4Addr,
     ipv6: Option<std::net::Ipv6Addr>,
+    retire_ipv4: bool,
+    retire_ipv6: bool,
 }
 
 impl Drop for TunDeviceAddressRetirement {
@@ -384,11 +394,11 @@ impl Drop for TunDeviceAddressRetirement {
         let _ = (&self.device, self.ipv4, self.ipv6);
         #[cfg(target_os = "linux")]
         for addr in [
-            Some(std::net::IpAddr::V4(self.ipv4)),
-            self.ipv6.map(std::net::IpAddr::V6),
+            (Some(std::net::IpAddr::V4(self.ipv4)), self.retire_ipv4),
+            (self.ipv6.map(std::net::IpAddr::V6), self.retire_ipv6),
         ]
         .into_iter()
-        .flatten()
+        .filter_map(|(addr, owned)| owned.then_some(addr?))
         {
             if let Err(error) = self.device.device.remove_address(addr) {
                 warn!(
@@ -637,6 +647,8 @@ impl TunListener {
         let mut last_err: Option<String>;
         let mut if_index: Option<u32> = None;
         let mut system_dns_registration = None;
+        #[cfg(target_os = "linux")]
+        let mut preexisting_networks = Vec::new();
 
         for attempt in 0..MAX_TUN_RETRIES {
             let name = device_name_for_attempt(cfg.device.as_deref(), attempt);
@@ -655,6 +667,19 @@ impl TunListener {
             let name_for_closure = name.clone();
             #[cfg(target_os = "windows")]
             let wintun_file = wintun_file.clone();
+
+            // A same-named persistent Linux device is opened rather than
+            // created. Snapshot the networks it already carries before the
+            // builder's address mutation: teardown may retire only networks
+            // absent from this snapshot. Exact network identity (address plus
+            // prefix) is ownership evidence; a different prefix is a distinct
+            // kernel address object.
+            #[cfg(target_os = "linux")]
+            let attempt_preexisting_networks = name
+                .as_deref()
+                .and_then(|name| netconfig_rs::Interface::try_from_name(name).ok())
+                .and_then(|interface| interface.addresses().ok())
+                .unwrap_or_default();
 
             // Publish this attempt's exact device addresses and capture
             // ranges before the blocking builder can assign either address.
@@ -795,6 +820,10 @@ impl TunListener {
                     used_addr6 = inet6.map(|net| net.addr());
                     device = Some(d);
                     if_index = Some(idx);
+                    #[cfg(target_os = "linux")]
+                    {
+                        preexisting_networks = attempt_preexisting_networks;
+                    }
                     break;
                 }
                 Ok((Err(e), registration)) => {
@@ -980,10 +1009,34 @@ impl TunListener {
             policy_routes,
             route_guard,
             iface_guard,
-            device: TunDeviceAddressRetirement {
-                device: Arc::clone(&device),
-                ipv4: used_addr,
-                ipv6: used_addr6,
+            device: {
+                #[cfg(target_os = "linux")]
+                let (retire_ipv4, retire_ipv6) = {
+                    let v4 = netconfig_rs::ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(
+                        used_addr, prefix,
+                    ));
+                    let v6 = used_addr6.and_then(|addr| {
+                        cfg.inet6_address.map(|net| {
+                            netconfig_rs::ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                                addr,
+                                net.prefix_len(),
+                            ))
+                        })
+                    });
+                    (
+                        !linux_network_preexisted(&preexisting_networks, v4),
+                        v6.is_some_and(|net| !linux_network_preexisted(&preexisting_networks, net)),
+                    )
+                };
+                #[cfg(not(target_os = "linux"))]
+                let (retire_ipv4, retire_ipv6) = (true, true);
+                TunDeviceAddressRetirement {
+                    device: Arc::clone(&device),
+                    ipv4: used_addr,
+                    ipv6: used_addr6,
+                    retire_ipv4,
+                    retire_ipv6,
+                }
             },
         };
 
@@ -1655,14 +1708,14 @@ impl FakeIpGeometry {
 #[derive(Clone)]
 pub(super) struct SetupResolverPin {
     inner: Arc<parking_lot::Mutex<Option<Arc<meow_dns::Resolver>>>>,
-    predecessor: Arc<meow_dns::Resolver>,
+    predecessor: std::sync::Weak<meow_dns::Resolver>,
 }
 
 impl SetupResolverPin {
     fn new(resolver: Arc<meow_dns::Resolver>, predecessor: Arc<meow_dns::Resolver>) -> Self {
         Self {
             inner: Arc::new(parking_lot::Mutex::new(Some(resolver))),
-            predecessor,
+            predecessor: Arc::downgrade(&predecessor),
         }
     }
 
@@ -1671,7 +1724,11 @@ impl SetupResolverPin {
         let Some(pinned) = slot.as_ref() else {
             return live;
         };
-        if Arc::ptr_eq(pinned, &live) || !Arc::ptr_eq(&self.predecessor, &live) {
+        let live_is_predecessor = self
+            .predecessor
+            .upgrade()
+            .is_some_and(|predecessor| Arc::ptr_eq(&predecessor, &live));
+        if Arc::ptr_eq(pinned, &live) || !live_is_predecessor {
             *slot = None;
             live
         } else {
@@ -2014,6 +2071,14 @@ mod tests {
         !bytes.windows(10).any(|w| w == b"meow-rs-gu")
     }
 
+    /// Restoration evidence is byte equality with the resolver file captured
+    /// before the install. Marker absence alone would accept an empty file or
+    /// an unrelated public-resolver replacement.
+    #[cfg(target_os = "linux")]
+    fn probe_original_resolver_restored(bytes: io::Result<Vec<u8>>, original: &[u8]) -> bool {
+        bytes.is_ok_and(|bytes| bytes == original)
+    }
+
     /// Linux cannot treat a missing OS-resolver redirect as an active guard:
     /// both the file-algebra error and a cancelled/not-active install must
     /// fail TUN startup rather than let readiness report a silent illusory
@@ -2129,6 +2194,47 @@ mod tests {
         assert!(pin.is_released());
     }
 
+    #[test]
+    fn released_setup_pin_does_not_strongly_own_the_predecessor_resolver() {
+        fn resolver() -> Arc<meow_dns::Resolver> {
+            Arc::new(meow_dns::Resolver::new(
+                vec![],
+                vec![],
+                meow_common::DnsMode::FakeIp,
+                meow_trie::DomainTrie::new(),
+                false,
+                true,
+            ))
+        }
+        let predecessor = resolver();
+        let candidate = resolver();
+        let pin = super::SetupResolverPin::new(candidate, Arc::clone(&predecessor));
+        let newer = resolver();
+        assert!(Arc::ptr_eq(&pin.select(Arc::clone(&newer)), &newer));
+        drop(pin);
+        assert_eq!(
+            Arc::strong_count(&predecessor),
+            1,
+            "a released setup pin must not keep the predecessor resolver alive"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preexisting_linux_network_identity_includes_its_prefix() {
+        let preexisting = vec![netconfig_rs::ipnet::IpNet::V4(
+            "172.19.0.1/30".parse().unwrap(),
+        )];
+        assert!(super::linux_network_preexisted(
+            &preexisting,
+            netconfig_rs::ipnet::IpNet::V4("172.19.0.1/30".parse().unwrap())
+        ));
+        assert!(!super::linux_network_preexisted(
+            &preexisting,
+            netconfig_rs::ipnet::IpNet::V4("172.19.0.1/24".parse().unwrap())
+        ));
+    }
+
     /// Linux guard ownership is an intent-launch epoch. The sequence number
     /// must be allocated when the listener object is created, before device,
     /// route, or blocking filesystem work can reorder the two generations.
@@ -2174,6 +2280,29 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_restore_requires_the_original_resolver_bytes() {
+        let original = b"nameserver 192.0.2.1
+";
+        assert!(probe_original_resolver_restored(
+            Ok(original.to_vec()),
+            original
+        ));
+        for bytes in [
+            Ok(Vec::new()),
+            Ok(b"nameserver 1.1.1.1
+"
+            .to_vec()),
+            Err(io::Error::other("read failed")),
+        ] {
+            assert!(
+                !probe_original_resolver_restored(bytes, original),
+                "only byte-identical restoration is evidence"
+            );
+        }
+    }
+
     /// The routes go in before the guard install begins, so a stalled
     /// install must not blackhole traffic the device already took over:
     /// the packet pumps and UDP pipelines are started *before* the blocking
@@ -2205,6 +2334,15 @@ mod tests {
             eprintln!("SKIP pump-ordering probe: /dev/net/tun unavailable");
             return;
         }
+        let original_resolv_conf = match std::fs::read("/etc/resolv.conf") {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!(
+                    "SKIP pump-ordering probe: cannot capture original /etc/resolv.conf bytes: {error}"
+                );
+                return;
+            }
+        };
 
         // A fake-ip resolver answers A queries out of the pool without any
         // upstream, so the probe never leaves the lab.
@@ -2306,7 +2444,7 @@ mod tests {
         // black hole for the rest of that transaction.
         fn proc_net_route_has_fake_ip(iface: &str) -> bool {
             std::fs::read_to_string("/proc/net/route")
-                .unwrap_or_default()
+                .unwrap_or_else(|error| panic!("probe could not read /proc/net/route: {error}"))
                 .lines()
                 .skip(1)
                 .any(|line| {
@@ -2321,7 +2459,7 @@ mod tests {
         // guard resolver address 172.19.0.2 into the unread device.
         fn proc_net_route_has_device_subnet(iface: &str) -> bool {
             std::fs::read_to_string("/proc/net/route")
-                .unwrap_or_default()
+                .unwrap_or_else(|error| panic!("probe could not read /proc/net/route: {error}"))
                 .lines()
                 .skip(1)
                 .any(|line| {
@@ -2360,7 +2498,10 @@ mod tests {
         // hanging the suite.
         let restored = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if probe_guard_marker_absent(std::fs::read("/etc/resolv.conf")) {
+                if probe_original_resolver_restored(
+                    std::fs::read("/etc/resolv.conf"),
+                    &original_resolv_conf,
+                ) {
                     break true;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2370,7 +2511,7 @@ mod tests {
         .unwrap_or(false);
         assert!(
             restored,
-            "the probe must not pass while the resolver file is missing or still guarded"
+            "the probe must not pass before the resolver file's original bytes are restored"
         );
         match answered {
             Ok(Ok(len)) if len >= 12 => {
