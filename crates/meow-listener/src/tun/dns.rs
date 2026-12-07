@@ -2854,16 +2854,39 @@ pub(crate) mod linux {
                 candidates.push(scanned);
             }
         }
+        // Every valid copy is evidence, but only unanimous evidence is
+        // decidable. Distinct payloads binding the same target arise when
+        // the sidecar link target changed across pre-upgrade guard episodes;
+        // directory order is not recency, and picking either copy can
+        // restore a stale baseline whose cleanup then deletes the correct
+        // one. Ambiguity fails closed: every copy survives on disk as
+        // manual-recovery evidence.
+        let mut found: Vec<BackupJournalCandidate> = Vec::new();
         for archive in candidates {
             if let Some(journal) = read_backup_journal(&archive)? {
                 if journal.target.as_deref() == Some(target_bytes) {
-                    return Ok(Some(BackupJournalCandidate {
+                    found.push(BackupJournalCandidate {
                         journal,
                         fixed: false,
                         archive_path: Some(archive),
-                    }));
+                    });
                 }
             }
+        }
+        if let Some(first) = found.first() {
+            if found
+                .iter()
+                .all(|candidate| candidate.journal.payload == first.journal.payload
+                    && candidate.journal.state == first.journal.state)
+            {
+                return Ok(Some(first.clone()));
+            }
+            super::warn!(
+                "tun dns-guard: {} conflicting backup archives bind {};                  refusing to guess among them — restore manually, the copies are preserved",
+                found.len(),
+                target.display()
+            );
+            return Ok(None);
         }
         // Identity-less archives are preservation evidence, not attribution:
         // once the fixed slot has been repurposed, even exactly one surviving
@@ -7507,10 +7530,6 @@ options edns0
         }
 
         /// r21 P0-3 red: the pre-fill journal binding is the only crash
-
-        /// r21 P0-5 red: two valid archives can bind the same target with
-
-        /// r21 P0-4 red: a cancelled install whose rollback write fails
         /// evidence once the guard frame lands. A parent directory that
         /// cannot be opened or synced means the rename may never reach the
         /// disk; treating it as committed would let a power loss strand a
@@ -7535,6 +7554,64 @@ options edns0
             );
             let _ = fs::remove_dir_all(root);
         }
+
+        /// r21 P0-5 red: two valid archives can bind the same target with
+        /// different payloads when the sidecar link target changed across
+        /// pre-upgrade guard episodes. Directory order is not evidence of
+        /// recency: picking the first match can restore a stale baseline and
+        /// the cleanup then deletes the correct copy. Ambiguity must fail
+        /// closed — every copy survives for manual recovery.
+        #[test]
+        fn ambiguous_same_target_archives_fail_closed_and_survive() {
+            let (root, active, sidecar) = fixture("ambiguous-archives");
+            let target = super::canonical_target(&active);
+            let target_bytes = target.as_os_str().as_encoded_bytes();
+            let suffix = format!(".target-{}", super::sha256_hex(target_bytes));
+            let stale = b"nameserver 192.0.2.1\n";
+            let current = b"nameserver 192.0.2.2\n";
+            for (prefix, payload) in [("alpha-backup", &stale[..]), ("zeta-backup", &current[..])] {
+                fs::write(
+                    root.join(format!("{prefix}{suffix}")),
+                    meow_common::encode_system_dns_backup_journal_for_target(
+                        meow_common::SystemDnsJournalState::Guarded,
+                        target_bytes,
+                        payload,
+                    ),
+                )
+                .unwrap();
+            }
+            // Guard residue at the target forces journal recovery.
+            fs::write(
+                &active,
+                super::guard_content("198.18.0.2".parse().unwrap(), 1),
+            )
+            .unwrap();
+
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).unwrap();
+            assert_ne!(
+                backup.content, stale,
+                "directory order must never resurrect the stale baseline"
+            );
+            assert_ne!(
+                backup.content, current,
+                "directory order must never crown the newer baseline either — ambiguity is undecidable"
+            );
+            assert_eq!(
+                backup.content,
+                super::public_recovery_payload(),
+                "conflicting same-target evidence fails closed loudly"
+            );
+            for prefix in ["alpha-backup", "zeta-backup"] {
+                assert!(
+                    root.join(format!("{prefix}{suffix}")).exists(),
+                    "ambiguous evidence is manual-recovery data and must survive the install"
+                );
+            }
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r21 P0-4 red: a cancelled install whose rollback write fails
         /// leaves the guard frame pointing at the TUN the failed startup is
         /// about to tear down. The rollback is a conditional replacement —
         /// byte-identical ownership makes it safely retryable — so a
