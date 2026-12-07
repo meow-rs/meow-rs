@@ -2929,7 +2929,9 @@ pub(crate) mod linux {
         }
         let mut found = Vec::new();
         for dir in dirs {
-            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
@@ -4688,10 +4690,9 @@ pub(crate) mod linux {
             cancel_before_fill_for_test, cancel_next_write_to_for_test,
             cancel_on_transition_write_for_test, fail_next_rename_with_ebusy_for_test,
             fail_next_write_to_for_test, fail_write_after_transition_for_test, install_guard_at,
-            new_fill_stall_gate,
-            replace_file_if_current_at, restore_owned, stall_next_fill_for_test,
-            write_backup_journal, LinuxGuardInstallControl, GENERATION_END, GENERATION_LINE,
-            MARKER,
+            new_fill_stall_gate, replace_file_if_current_at, restore_owned,
+            stall_next_fill_for_test, write_backup_journal, LinuxGuardInstallControl,
+            GENERATION_END, GENERATION_LINE, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -5784,9 +5785,13 @@ pub(crate) mod linux {
             )
             .unwrap();
 
-            let backup =
-                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar.clone())
-                    .unwrap();
+            let backup = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                2,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
             assert_eq!(backup.content, user);
             let journal = meow_common::read_system_dns_backup_journal(&sidecar)
                 .unwrap()
@@ -5806,9 +5811,13 @@ pub(crate) mod linux {
             // write ever lands. A fresh install must still attribute and
             // recover the payload from the binding alone.
             assert!(super::has_complete_guard_frame(&fs::read(&active).unwrap()));
-            let recovered =
-                backup_and_set_at("198.18.0.3".parse().unwrap(), 3, active.clone(), sidecar.clone())
-                    .unwrap();
+            let recovered = backup_and_set_at(
+                "198.18.0.3".parse().unwrap(),
+                3,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
             assert_eq!(
                 recovered.content, user,
                 "the cemented binding must carry recovery across the crash window"
@@ -5871,9 +5880,13 @@ pub(crate) mod linux {
             assert_eq!(journal.payload, user);
             // The stranded pair is the ordinary unclean-shutdown shape: the
             // next install recovers the payload through the residue branch.
-            let recovered =
-                backup_and_set_at("198.18.0.4".parse().unwrap(), 4, active.clone(), sidecar.clone())
-                    .unwrap();
+            let recovered = backup_and_set_at(
+                "198.18.0.4".parse().unwrap(),
+                4,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
             assert_eq!(recovered.content, user);
             reset_generations();
             let _ = fs::remove_dir_all(root);
@@ -5928,9 +5941,13 @@ pub(crate) mod linux {
             )
             .unwrap();
 
-            let backup =
-                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar.clone())
-                    .unwrap();
+            let backup = backup_and_set_at(
+                "198.18.0.2".parse().unwrap(),
+                2,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap();
             assert_eq!(
                 backup.content, user,
                 "the stranded archive is the only copy of this target's baseline"
@@ -6891,8 +6908,8 @@ pub(crate) mod linux {
             )
             .unwrap();
 
-            let backup = backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar)
-                .unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).unwrap();
             assert_ne!(
                 backup.content, user_x,
                 "a payload that does not byte-bind to the hybrid must not be confiscated"
@@ -6942,11 +6959,10 @@ pub(crate) mod linux {
             )
             .unwrap();
 
-            let backup = backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar)
-                .unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).unwrap();
             assert_ne!(
-                backup.content,
-                payload,
+                backup.content, payload,
                 "a present-day configuration that merely shares tail bytes with a guard \
                  frame is not evidence of an interrupted restore"
             );
