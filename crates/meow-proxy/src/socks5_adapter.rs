@@ -825,7 +825,31 @@ impl ProxyAdapter for Socks5Adapter {
                 .dial(self.dialer.dial_udp_conn(target.clone(), internal))
                 .await
             {
-                Ok(conn) => (conn, target),
+                Ok(conn) => {
+                    // A name relay is safe only when the successful front can
+                    // attest the concrete peer it resolved and wrote. Proxied
+                    // name-bound conns cannot: their payload sources are peer
+                    // addresses, not transport evidence, so keeping the name
+                    // would make every concrete reply unverifiable. Retry the
+                    // literal while local resolution is possible; if it is
+                    // not, fail association setup instead of blackholing the
+                    // flow at runtime.
+                    if matches!(target, UdpTarget::Name { .. })
+                        && conn.local_udp_destination(target.write_dst()).is_none()
+                    {
+                        let _ = conn.close();
+                        let addr = self.resolve_relay(&relay).await?;
+                        match selection_lease
+                            .dial(self.dialer.dial_udp_conn(UdpTarget::Addr(addr), internal))
+                            .await
+                        {
+                            Ok(conn) => (conn, UdpTarget::Addr(addr)),
+                            Err(e) => return Err(map_err(&UdpTarget::Addr(addr), e)),
+                        }
+                    } else {
+                        (conn, target)
+                    }
+                }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::Unsupported
                         && matches!(target, UdpTarget::Name { .. }) =>
@@ -962,16 +986,10 @@ struct Socks5UdpConn {
 
 #[async_trait]
 impl ProxyPacketConn for Socks5UdpConn {
-    fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
-        // As a front this association sends every datagram to `requested`
-        // inside the SOCKS5 payload; the logical UDP peer evidence is that
-        // requested endpoint. A name-bound association cannot carry a
-        // different caller endpoint and has no such evidence.
-        self.write_target
-            .is_none()
-            .then_some(meow_common::canonical_socket_addr(requested))
-    }
-
+    // No `local_udp_destination`: encoding an address in the SOCKS5 request
+    // does not attest where the remote proxy sent it. The chained relay
+    // filter uses the front transport's evidence or the literal relay
+    // endpoint instead.
     fn udp_target_is_delegated(&self) -> bool {
         self.write_target.is_some()
     }
@@ -1974,11 +1992,74 @@ mod tests {
         );
     }
 
-    /// A domain-form BND (`RelayAddr::Domain`) dials the front as
-    /// `UdpTarget::Name` — the front resolves the relay with the same view
-    /// that answered the control leg (issue #657).
+    /// A domain-form BND first offers `UdpTarget::Name` to the front. When
+    /// that front cannot attest the concrete peer it resolved, setup retries
+    /// the locally resolved literal rather than accepting unverifiable
+    /// concrete replies later (issue #657, chained-evidence review).
     #[tokio::test]
-    async fn chained_udp_domain_bnd_dials_name_target() {
+    async fn chained_udp_unattesting_domain_bnd_retries_literal() {
+        let (srv, _server) = spawn_associate_server_domain("localhost", 5300).await;
+        let (_tx, rx) = tokio::sync::mpsc::channel(8);
+        let front = Arc::new(ScriptedFront {
+            inbound: tokio::sync::Mutex::new(rx),
+            written: std::sync::Mutex::new(Vec::new()),
+            bound: "127.0.0.1:5300".parse().unwrap(),
+            short_write: std::sync::atomic::AtomicBool::new(false),
+            local_dest: None,
+            closed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let dialer = Arc::new(ChainedDialer {
+            server_addr: srv,
+            front: std::sync::Mutex::new(Some(Arc::clone(&front))),
+            udp_dialed: std::sync::Mutex::new(Vec::new()),
+            udp_ok: true,
+            dial_udp_err: None,
+            refuse_name_targets: false,
+            seen_internal: std::sync::Mutex::new(Vec::new()),
+        });
+        let adapter = Socks5Adapter::new(
+            "s",
+            "127.0.0.1",
+            srv.port(),
+            None,
+            false,
+            false,
+            Arc::clone(&dialer) as Arc<dyn crate::dialer::TcpDialer>,
+        )
+        .with_udp(true);
+        let conn = adapter
+            .dial_udp(&meta_with_ipv4(Ipv4Addr::new(8, 8, 8, 8), 53))
+            .await
+            .expect("dial_udp");
+        assert_eq!(
+            conn.local_udp_destination("8.8.8.8:53".parse().unwrap()),
+            None,
+            "encoding a SOCKS5 request target is not local peer evidence"
+        );
+        let dialed = dialer.udp_dialed.lock().unwrap().clone();
+        assert_eq!(
+            dialed.len(),
+            2,
+            "an unattesting name front must be retried with the local literal"
+        );
+        assert_eq!(
+            dialed[0],
+            crate::dialer::UdpTarget::Name {
+                host: "localhost".into(),
+                port: 5300
+            }
+        );
+        let crate::dialer::UdpTarget::Addr(addr) = dialed[1] else {
+            panic!("fallback must dial a literal, got {:?}", dialed[1]);
+        };
+        assert!(addr.ip().is_loopback() && addr.port() == 5300);
+    }
+
+    /// When an unattesting name front cannot use a local literal either,
+    /// association setup fails. Keeping the name association would only
+    /// blackhole every concrete reply later.
+    #[tokio::test]
+    async fn chained_udp_unattesting_name_fails_setup_without_local_resolution() {
         let (srv, _server) = spawn_associate_server_domain("relay.internal", 5300).await;
         let (_tx, rx) = tokio::sync::mpsc::channel(8);
         let front = Arc::new(ScriptedFront {
@@ -2008,17 +2089,15 @@ mod tests {
             Arc::clone(&dialer) as Arc<dyn crate::dialer::TcpDialer>,
         )
         .with_udp(true);
-        let _conn = adapter
+        let Err(err) = adapter
             .dial_udp(&meta_with_ipv4(Ipv4Addr::new(8, 8, 8, 8), 53))
             .await
-            .expect("dial_udp");
-        assert_eq!(
-            dialer.udp_dialed.lock().unwrap().as_slice(),
-            &[crate::dialer::UdpTarget::Name {
-                host: "relay.internal".into(),
-                port: 5300
-            }],
-            "domain BND must reach the front as a name, not a local resolution"
+        else {
+            panic!("unresolvable unattesting name relay must fail setup")
+        };
+        assert!(
+            matches!(err, MeowError::Io(_)),
+            "setup failure must stay an ordinary dial error, got {err:?}"
         );
     }
 
@@ -2035,7 +2114,7 @@ mod tests {
             written: std::sync::Mutex::new(Vec::new()),
             bound: "127.0.0.1:5301".parse().unwrap(),
             short_write: std::sync::atomic::AtomicBool::new(false),
-            local_dest: None,
+            local_dest: Some("127.0.0.1:5301".parse().unwrap()),
             closed: std::sync::atomic::AtomicBool::new(false),
         });
         let dialer = Arc::new(ChainedDialer {
@@ -2125,13 +2204,13 @@ mod tests {
         assert_eq!(addr.port(), 5301);
     }
 
-    /// Without front peer evidence a name-bound association can only fall
-    /// back to the wire source port — the front resolved the name with its
-    /// own view, so the relay source IP legitimately differs from any local
-    /// resolution (issue #657).
+    /// A name relay offered to a front without peer evidence is retried as
+    /// the locally resolved literal. After that retry the relay endpoint is
+    /// exact wire evidence: foreign concrete sources still drop while the
+    /// real relay's concrete replies are accepted.
     #[tokio::test]
-    async fn chained_udp_name_relay_without_evidence_fails_closed() {
-        let (srv, _server) = spawn_associate_server_domain("relay.internal", 5300).await;
+    async fn chained_udp_unattesting_name_relay_retries_literal_and_filters() {
+        let (srv, _server) = spawn_associate_server_domain("localhost", 5300).await;
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let front = Arc::new(ScriptedFront {
             inbound: tokio::sync::Mutex::new(rx),
@@ -2164,6 +2243,10 @@ mod tests {
             .dial_udp(&meta_with_ipv4(Ipv4Addr::new(8, 8, 8, 8), 53))
             .await
             .expect("dial_udp");
+        let literal_relay = match dialer.udp_dialed.lock().unwrap().last() {
+            Some(crate::dialer::UdpTarget::Addr(addr)) => *addr,
+            other => panic!("unattesting name front must retry a literal: {other:?}"),
+        };
 
         let inner: SocketAddr = "8.8.8.8:53".parse().unwrap();
         // A domain-form relay source decoded by the front is represented as
@@ -2175,13 +2258,11 @@ mod tests {
         tx.send((junk.to_vec(), "0.0.0.0:9999".parse().unwrap()))
             .await
             .unwrap();
-        // A concrete same-port source cannot be validated when the front
-        // supplies no endpoint evidence. Even if this might be the front's
-        // legitimate resolution, accepting it by port would reopen relay
-        // spoofing; it must fail closed.
+        // A concrete same-port source that is not the literal relay endpoint
+        // is foreign relay traffic, not a valid response to this association.
         let mut frame: UdpFrame = SmallVec::new();
         encode_udp_header(&mut frame, &inner);
-        frame.extend_from_slice(b"reply");
+        frame.extend_from_slice(b"rejected");
         tx.send((frame.to_vec(), "198.51.100.99:5300".parse().unwrap()))
             .await
             .unwrap();
@@ -2189,18 +2270,20 @@ mod tests {
             .await
             .unwrap();
 
+        let mut accepted: UdpFrame = SmallVec::new();
+        encode_udp_header(&mut accepted, &inner);
+        accepted.extend_from_slice(b"reply");
         let mut buf = [0u8; 128];
-        tx.send((frame.to_vec(), "0.0.0.0:5300".parse().unwrap()))
-            .await
-            .unwrap();
-        // The concrete frames are skipped; only genuinely source-less
-        // bookkeeping on the association port can be accepted.
+        tx.send((accepted.to_vec(), literal_relay)).await.unwrap();
+        // The foreign concrete frame is skipped; the literal retry makes the
+        // real relay endpoint locally verifiable, so its concrete reply is
+        // accepted instead of blackholed.
         let (n, src) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             conn.read_packet(&mut buf),
         )
         .await
-        .expect("source-less relay-port frame must remain usable")
+        .expect("verified literal relay reply must remain usable")
         .unwrap();
         assert_eq!(&buf[..n], b"reply");
         assert_eq!(src, inner);
