@@ -3416,7 +3416,8 @@ mod tests {
         );
         assert_eq!(
             device_name_for_attempt(Some("mytun"), 1),
-            Some("mytun-1".to_string())
+            Some("mytun".to_string()),
+            "an explicit device is exact operator input and never rotates"
         );
     }
 
