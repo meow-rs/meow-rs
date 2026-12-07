@@ -3208,10 +3208,23 @@ pub(crate) mod linux {
         expected_occupant: Option<&[u8]>,
         install: Option<&BackupInstallIdentity>,
     ) -> io::Result<PathBuf> {
-        #[cfg(test)]
-        maybe_retarget_write_link_for_test(path);
         let bytes =
             encode_targeted_backup_journal(state, target.as_os_str().as_bytes(), payload, install);
+        write_backup_journal_frame_impl(path, &bytes, expected_occupant)
+    }
+
+    /// Publish one already encoded journal frame. Recovery evidence is
+    /// byte-exact: re-cementing a sampled frame must not normalize spelling
+    /// that the parser happens to accept (for example uppercase hex), because
+    /// later ownership and cleanup decisions compare the durable object
+    /// against the bytes this install actually inspected.
+    fn write_backup_journal_frame_impl(
+        path: &Path,
+        bytes: &[u8],
+        expected_occupant: Option<&[u8]>,
+    ) -> io::Result<PathBuf> {
+        #[cfg(test)]
+        maybe_retarget_write_link_for_test(path);
         let resolved = canonical_target(path);
         let exists = match fs::symlink_metadata(&resolved) {
             Ok(_) => true,
@@ -3219,7 +3232,7 @@ pub(crate) mod linux {
             Err(error) => return Err(error),
         };
         if !exists {
-            write_file_atomically_create(path, &bytes)?;
+            write_file_atomically_create(path, bytes)?;
             return Ok(resolved);
         }
         let Some(expected) = expected_occupant else {
@@ -3232,7 +3245,7 @@ pub(crate) mod linux {
         // uniqueness comes from the transfer nonce. The resolver-file guard
         // generation is meaningless for a sidecar replacement.
         let replaced =
-            replace_file_if_current_at_preserving_witness(&resolved, path, &bytes, expected, 0)?;
+            replace_file_if_current_at_preserving_witness(&resolved, path, bytes, expected, 0)?;
         if replaced {
             Ok(resolved)
         } else {
@@ -3946,24 +3959,16 @@ pub(crate) mod linux {
             // residue remains visible, that evidence must still describe the
             // visible episode. The current install's identity-bound cold
             // archive was already published above for its own crash window.
-            let fixed_identity = candidate.journal.install.as_ref();
-            let resolved = write_backup_journal_state_impl(
-                sidecar,
-                candidate.journal.state,
-                &candidate.journal.payload,
-                target,
-                fixed_bytes,
-                fixed_identity,
-            )?;
-            let journal_bytes = encode_targeted_backup_journal(
-                candidate.journal.state,
-                target.as_os_str().as_bytes(),
-                &candidate.journal.payload,
-                fixed_identity,
-            );
+            let original_frame = fixed_bytes.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "fixed backup journal candidate lacks its sampled frame bytes",
+                )
+            })?;
+            let resolved = write_backup_journal_frame_impl(sidecar, original_frame, fixed_bytes)?;
             return Ok(BackupJournalPublication {
                 written: false,
-                fixed_slot: Some((resolved, journal_bytes)),
+                fixed_slot: Some((resolved, original_frame.to_vec())),
             });
         }
         // When the fixed slot already holds the very frame being consumed,
@@ -9673,6 +9678,27 @@ options edns0
             )
         }
 
+        fn uppercase_journal_hex_for_test(frame: &[u8]) -> Vec<u8> {
+            let text = String::from_utf8(frame.to_vec()).unwrap();
+            let mut out = String::new();
+            for line in text.split_inclusive('\n') {
+                let is_hex_line = line.starts_with("# meow-rs-backup-target-hex: ")
+                    || line.starts_with("# meow-rs-backup-install-owner-hex: ");
+                if is_hex_line {
+                    let mut parts = line.splitn(2, ": ");
+                    out.push_str(parts.next().unwrap());
+                    out.push_str(": ");
+                    out.push_str(&parts.next().unwrap().trim_end_matches('\n').to_ascii_uppercase());
+                    if line.ends_with('\n') {
+                        out.push('\n');
+                    }
+                } else {
+                    out.push_str(line);
+                }
+            }
+            out.into_bytes()
+        }
+
         fn flat_file_bytes(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             let mut files = Vec::new();
             for entry in fs::read_dir(root).unwrap() {
@@ -10834,6 +10860,41 @@ options edns0
                 user,
                 "a failed binding write must abort before the guard fill touches the target"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r29 P2-1 red: hexadecimal case is part of the sampled frame even
+        /// though the decoder deliberately accepts both cases. Re-cementing
+        /// an already bound fixed journal must republish those original
+        /// bytes, not a normalized re-encode.
+        #[test]
+        fn fixed_journal_recement_preserves_original_frame_bytes() {
+            let (root, active, sidecar) = fixture("fixed-recement-original-bytes");
+            let target = super::canonical_target(&active);
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(
+                &active,
+                super::guard_content("198.18.0.2".parse().unwrap(), 1),
+            )
+            .unwrap();
+            let canonical = install_bound_target_journal(&target, user, 1);
+            let original = uppercase_journal_hex_for_test(&canonical);
+            assert_ne!(original, canonical, "the fixture must exercise hex case");
+            assert!(
+                meow_common::decode_system_dns_backup_journal(&original).is_some(),
+                "uppercase hex remains a valid journal frame"
+            );
+            fs::write(&sidecar, &original).unwrap();
+
+            let backup = backup_and_set_at("198.18.0.3".parse().unwrap(), 2, active, sidecar.clone())
+                .unwrap();
+
+            assert_eq!(
+                fs::read(&sidecar).unwrap(),
+                original,
+                "the re-cemented fixed journal must be byte-identical to the sampled frame"
+            );
+            assert!(super::restore_unlocked(&backup).unwrap());
             let _ = fs::remove_dir_all(root);
         }
 
