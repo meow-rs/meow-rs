@@ -3682,11 +3682,16 @@ pub(crate) mod linux {
         target: &Path,
         sweep_indexed: bool,
     ) -> io::Result<()> {
-        let base_dirs = evidence_base_dirs(sidecar, target);
-        for dir in evidence_scan_dirs(sidecar, target) {
-            if !sweep_indexed && !base_dirs.contains(&dir) {
-                continue;
-            }
+        // The base sweep receives its directory list directly rather than
+        // filtering the full scan enumeration: even reading the index to
+        // discard it would make a clean install synchronously dependent on
+        // evidence directories it never needs.
+        let dirs = if sweep_indexed {
+            evidence_scan_dirs(sidecar, target)
+        } else {
+            evidence_base_dirs(sidecar, target)
+        };
+        for dir in dirs {
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -5483,19 +5488,18 @@ pub(crate) mod linux {
         let residue = active_is_guard_residue(&current);
         let complete_frame = has_complete_guard_frame(&current);
         // Historical directories named only by the archive index are cold
-        // evidence. A clean install never needs them, so their disappearance
-        // or permission damage must not block it; a guard residue still
-        // sweeps them before archive recovery and propagates every error.
+        // evidence. A clean install never needs them — and never even scans
+        // them: every sweep pass is a synchronous read_dir startup cannot
+        // cancel, so an unreachable hard-mounted directory would wedge the
+        // install in a pass whose result it ignored anyway. A guard residue
+        // still sweeps them before archive recovery and propagates every
+        // error.
         if residue || complete_frame {
             reconcile_sidecar_temporaries_at(&sidecar)?;
             reconcile_vacated_evidence_at(&sidecar, &target)?;
         } else {
             reconcile_sidecar_temporaries_base_at(&sidecar)?;
             reconcile_vacated_evidence_base_at(&sidecar, &target)?;
-            // Clean startups still collect accessible historical litter, but
-            // retired-directory damage is outside their mandatory path.
-            let _ = reconcile_sidecar_temporaries_at(&sidecar);
-            let _ = reconcile_vacated_evidence_at(&sidecar, &target);
         }
         // Evidence selection uses the same header parse the online discovery
         // validates against. A tail-torn frame — truncated end marker, lost
@@ -11192,9 +11196,15 @@ options edns0
                 fs::read(&index).unwrap().len() >= index_bytes.len(),
                 "the merged index must cover the recovered bytes"
             );
+            // r32 P1-3: a clean unmarked install never scans indexed archive
+            // directories — every sweep pass over them is an uncancellable
+            // synchronous read_dir startup must not perform for litter it
+            // does not need. The ordering this witness originally pinned is
+            // now structural: index-transaction recovery runs unconditionally
+            // before the residue branch whose sweeps are the only ones left.
             assert!(
-                !stale_indexed_temp.exists(),
-                "the indexed sweep must run after index recovery so this round still scans the recovered directory"
+                stale_indexed_temp.exists(),
+                "a clean install must not sweep indexed archive directories at all"
             );
             restore_owned(&backup, generation).unwrap();
             reset_generations();
@@ -11362,6 +11372,47 @@ options edns0
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
                     .expect("a clean install must not sweep retired indexed directories");
             assert_eq!(backup.content, user);
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert_eq!(fs::read(&active).unwrap(), user);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r32 P1-3 red: a clean unmarked install has nothing to recover,
+        /// so it must not scan index-registered archive directories at all —
+        /// even best-effort. Every sweep pass over those directories is a
+        /// synchronous read_dir the install cannot cancel, and an
+        /// unreachable hard mount wedges startup before the return value it
+        /// ignores anyway. The temp litter and stranded vacated object here
+        /// witness the scan: touching either proves the sweep ran.
+        #[test]
+        fn clean_install_does_not_sweep_indexed_archive_dirs() {
+            let (root, active, sidecar) = fixture("clean-install-no-indexed-sweep");
+            let user = b"nameserver 192.0.2.1\noptions ndots:1\n";
+            fs::write(&active, user).unwrap();
+            let indexed = root.join("indexed-archive-dir");
+            fs::create_dir(&indexed).unwrap();
+            let temp = indexed.join(format!(".cold.target-{}.meow-123-0.tmp", "a".repeat(64)));
+            fs::write(&temp, b"orphaned archive temp").unwrap();
+            let vacated = indexed.join(format!(".cold.target-{}.vacated.123.0", "b".repeat(64)));
+            fs::write(&vacated, b"stranded vacated evidence").unwrap();
+            super::write_archive_dir_index(&sidecar, &[indexed.clone()], None).unwrap();
+
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                    .expect("a clean install must not depend on indexed archive directories");
+            assert_eq!(backup.content, user);
+            assert!(
+                temp.exists(),
+                "a clean install must not sweep temp litter in indexed directories"
+            );
+            assert!(
+                vacated.exists(),
+                "a clean install must not restore vacated evidence in indexed directories"
+            );
+            assert!(
+                !indexed.join(format!(".cold.target-{}", "b".repeat(64))).exists(),
+                "the vacated object must not be restored by a clean install"
+            );
             assert!(super::restore_unlocked(&backup).unwrap());
             assert_eq!(fs::read(&active).unwrap(), user);
             let _ = fs::remove_dir_all(root);
