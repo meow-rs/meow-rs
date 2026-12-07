@@ -375,6 +375,7 @@ mod tests {
     use meow_config::proxy_parser::WrappedProxy;
     use meow_proxy::direct::DirectAdapter;
     use meow_proxy::group::load_balance::{LbStrategy, LoadBalanceGroup};
+    use meow_proxy::group::relay::RelayGroup;
     use meow_rules::domain::DomainRule;
     use std::collections::HashMap;
     use std::net::Ipv4Addr;
@@ -535,6 +536,72 @@ mod tests {
             target,
             UdpTarget::Addr(std::net::SocketAddr::new(ip, PORT)),
             "the hosts override address is the terminal wire target, not the original name"
+        );
+    }
+
+    /// Relay flattening — not the relay's deliberately non-committing
+    /// `unwrap_proxy` probe — is where the real UDP dial resolves nested
+    /// group members. The hosts-override prime must walk that same path:
+    /// `[DIRECT, consistent-hashing-group]`, host key → member A and
+    /// override-IP key → member B, still finishes on A while A receives the
+    /// authoritative literal.
+    #[tokio::test]
+    async fn udp_host_override_primes_relay_flattened_group_path() {
+        use meow_proxy::dialer::UdpTarget;
+        use tokio::sync::mpsc;
+
+        let (tx, mut writes) = mpsc::channel(8);
+        let member_a = echo_member("member-a", AdapterType::Socks5, tx.clone());
+        let member_b = echo_member("member-b", AdapterType::Socks5, tx.clone());
+        let group = Arc::new(LoadBalanceGroup::new(
+            "nested-lb",
+            vec![member_a as _, member_b as _],
+            LbStrategy::ConsistentHashing,
+        ));
+
+        let host = (0..64u8)
+            .map(|i| format!("relay{i}.example{i}.net"))
+            .find(|host| ch_pick(&group, host, None) == "member-a")
+            .expect("some host key must hash to member A");
+        let ip = (0..=255u8)
+            .map(|i| std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, i)))
+            .find(|ip| ch_pick(&group, "", Some(*ip)) == "member-b")
+            .expect("some ip key must hash to member B");
+        assert_eq!(
+            ch_pick(&group, &host, Some(ip)),
+            "member-a",
+            "the retained-host shape must key to member A"
+        );
+
+        let direct_entry: Arc<dyn Proxy> =
+            Arc::new(WrappedProxy::new(Box::new(DirectAdapter::new())));
+        let relay = RelayGroup::new("relay-chain", vec![direct_entry, group]);
+        let adapter: Arc<dyn ProxyAdapter> = Arc::new(relay);
+        let (tunnel, _dns, _fixture_writes) = route_fixture(false, true).await;
+        let mut metadata = Metadata {
+            network: Network::Udp,
+            host: host.as_str().into(),
+            dst_port: PORT,
+            dst_ip: Some(ip),
+            ..Default::default()
+        };
+        let (conn, dst_addr) = super::dial(tunnel.inner(), &adapter, &mut metadata, None, true)
+            .await
+            .unwrap();
+        assert!(metadata.host.is_empty());
+        conn.write_packet(b"x", &dst_addr).await.unwrap();
+        let (member, target) = tokio::time::timeout(super::test_support::TIMEOUT, writes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            member, "member-a",
+            "relay flattening must replay the original host-keyed group pick"
+        );
+        assert_eq!(
+            target,
+            UdpTarget::Addr(std::net::SocketAddr::new(ip, PORT)),
+            "the terminal still receives the authoritative hosts override literal"
         );
     }
 }

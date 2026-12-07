@@ -1318,6 +1318,69 @@ mod tests {
         assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// Xray Freedom AsIs can label UDP replies with the stream-open domain.
+    /// Mux.Cool avoids creating that ambiguous provenance in the first
+    /// place: whenever rule matching supplies `dst_ip`, the New frame uses
+    /// the same literal the subsequent Keep frames carry, so the peer never
+    /// has a name to echo back.
+    #[tokio::test]
+    async fn muxcool_packet_stream_opens_literal_when_dst_ip_present() {
+        use crate::mux::muxcool::{decode_meta, Dest, STATUS_NEW};
+
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::channel(1);
+        let dial: DialFn = Arc::new(move || {
+            let seen_tx = seen_tx.clone();
+            Box::pin(async move {
+                let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut len = [0u8; 2];
+                    server_io.read_exact(&mut len).await.unwrap();
+                    let len = u16::from_be_bytes(len) as usize;
+                    let mut meta = vec![0u8; len];
+                    server_io.read_exact(&mut meta).await.unwrap();
+                    let meta = decode_meta(&meta).unwrap();
+                    assert_eq!(meta.status, STATUS_NEW);
+                    seen_tx.send(meta.dest.unwrap()).await.unwrap();
+                    // Keep the server half open without needing to speak the
+                    // rest of the mux protocol; the assertion only concerns
+                    // the destination encoded by stream setup.
+                    let mut sink = [0u8; 1024];
+                    while matches!(server_io.read(&mut sink).await, Ok(n) if n > 0) {}
+                });
+                Ok(Box::new(TestConn(client_io)) as Box<dyn ProxyConn>)
+            })
+        });
+        let client = MuxClient::new(
+            dial,
+            MuxOptions {
+                protocol: Protocol::MuxCool,
+                ..MuxOptions::default()
+            },
+        );
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 53));
+        let mut meta = host_only_udp_meta("dns.example");
+        meta.dst_ip = Some(ip);
+        meta.dst_port = 853;
+        let conn = client
+            .open_packet_stream_for(&meta, "test")
+            .await
+            .unwrap()
+            .expect("literal-carrying mux.cool UDP must be supported");
+        let (dest, port) = tokio::time::timeout(Duration::from_secs(2), seen_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(port, 853);
+        match dest {
+            Dest::Ip(got) => assert_eq!(got, ip),
+            Dest::Domain(bytes) => panic!(
+                "stream-open destination delegated {:?}; Keep frames would use {ip}",
+                String::from_utf8_lossy(&bytes)
+            ),
+        }
+        drop(conn);
+    }
+
     /// Bound-flow protocols carry the name in the stream-open Socksaddr,
     /// whose FQDN length is a u8 — an oversized name must surface as
     /// `NotSupported` (capability class, so the chained caller falls back
