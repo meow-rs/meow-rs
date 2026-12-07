@@ -2010,7 +2010,7 @@ mod networksetup {
 #[cfg(target_os = "linux")]
 pub(crate) mod linux {
     use std::fs;
-    use std::io::{self, Write};
+    use std::io::{self, Read, Write};
     use std::net::IpAddr;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -2972,20 +2972,38 @@ pub(crate) mod linux {
         write_file_atomically_at(&target, path, bytes)
     }
 
+    /// Create the exact directory entry `path` names. Unlike the fixed
+    /// sidecar writer, content-addressed evidence must never resolve a final
+    /// symlink and publish at the link's target: the link itself is the
+    /// occupant the no-overwrite protocol exists to preserve.
+    fn write_file_atomically_create_entry(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        write_file_atomically_at(path, path, bytes)
+    }
+
+    fn read_regular_file_no_follow(path: &Path) -> io::Result<Vec<u8>> {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// Write a content-keyed copy without ever replacing an occupant. An
-    /// existing copy with exactly the same bytes is already the desired
-    /// evidence; cement its directory entry instead of rewriting it. A
-    /// different occupant is evidence for another generation and fails the
-    /// caller rather than being overwritten.
+    /// existing regular file with exactly the same bytes is already the
+    /// desired evidence; cement its directory entry instead of rewriting it.
+    /// A different occupant — including any final symlink, even a dangling
+    /// one — is evidence for another generation and fails the caller rather
+    /// than being overwritten or written through.
     fn write_content_addressed_copy(path: &Path, bytes: &[u8]) -> io::Result<()> {
-        match write_file_atomically_create(path, bytes) {
+        match write_file_atomically_create_entry(path, bytes) {
             Ok(()) => Ok(()),
             Err(error) if is_exist(&error) => {
-                let target = canonical_target(path);
-                if fs::read(&target).ok().as_deref() != Some(bytes) {
+                if read_regular_file_no_follow(path).ok().as_deref() != Some(bytes) {
                     return Err(error);
                 }
-                if let Some(parent) = target.parent() {
+                if let Some(parent) = path.parent() {
                     sync_parent_dir(parent, path)?;
                 }
                 Ok(())
@@ -7500,6 +7518,48 @@ pub(crate) mod linux {
                     .file_type()
                     .is_symlink(),
                 "the foreign symlink itself must survive as evidence"
+            );
+            let conflict = super::targetless_archive_conflict_path(&sidecar, &bytes);
+            assert_eq!(
+                fs::read(&conflict).unwrap(),
+                bytes,
+                "the journal copy must survive under its content-qualified conflict name"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r25 P1-1 red: a dangling final symlink is still the archive
+        /// directory entry's occupant. Publication must not resolve it and
+        /// create the missing target in another directory; the journal goes
+        /// to its conflict copy while both the link and the absent victim
+        /// remain untouched.
+        #[test]
+        fn targetless_archive_write_never_writes_through_a_dangling_symlink() {
+            let (root, _active, sidecar) = fixture("targetless-dangling-symlink");
+            let journal = super::BackupJournal {
+                state: meow_common::SystemDnsJournalState::Guarded,
+                payload: b"nameserver 192.0.2.1\n".to_vec(),
+                target: None,
+            };
+            let bytes = super::targetless_archive_bytes(&journal);
+            let primary = super::raw_targetless_archive_path(&sidecar, &bytes);
+            let victim_dir = root.join("victim-dir");
+            fs::create_dir(&victim_dir).unwrap();
+            let victim = victim_dir.join("missing-victim.conf");
+            std::os::unix::fs::symlink(&victim, &primary).unwrap();
+
+            super::archive_backup_journal_evidence(&sidecar, &journal).unwrap();
+
+            assert!(
+                fs::symlink_metadata(&primary)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the dangling symlink itself must survive as the occupying directory entry"
+            );
+            assert!(
+                !victim.exists(),
+                "archive publication must never create the symlink's missing target"
             );
             let conflict = super::targetless_archive_conflict_path(&sidecar, &bytes);
             assert_eq!(
