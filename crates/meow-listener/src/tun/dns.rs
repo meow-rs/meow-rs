@@ -3587,8 +3587,15 @@ pub(crate) mod linux {
         // recovery already reconciled the index's own transfer artifacts;
         // generating the new list from a vacated-crash witness that was
         // never moved back would publish a one-directory index over the
-        // tombstone of every directory the lost bytes still named.
-        let original = match fs::read(archive_dir_index_path(sidecar)) {
+        // tombstone of every directory the lost bytes still named. The read
+        // authenticates its object like every other consumer of this file:
+        // a writerless FIFO at the pathname must fail the install — never
+        // wedge it inside `open` while the file transaction lock is held.
+        let original = match read_regular_file_nonblocking(
+            &archive_dir_index_path(sidecar),
+            0,
+            "archive directory index",
+        ) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
@@ -11067,6 +11074,40 @@ options edns0
             assert!(
                 super::remember_archive_dir(&sidecar, &archive, b"/foreign/a.conf").is_err(),
                 "an already visible index entry must not bypass durability confirmation"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r32 P1-2 red: the merge base read must authenticate the object it
+        /// opens. A writerless FIFO at the index pathname blocks `fs::read`
+        /// inside `open` while the install holds the file transaction lock,
+        /// so the merge must use the shared nonblocking regular-file read.
+        /// Only `NotFound` is a missing index: a non-regular occupant is an
+        /// error, never an empty merge base.
+        #[test]
+        fn fifo_archive_index_does_not_wedge_the_merge() {
+            let (root, _active, sidecar) = fixture("archive-index-merge-fifo");
+            let cold = root.join("cold");
+            fs::create_dir(&cold).unwrap();
+            let archive = cold.join("resolv.conf.meow-backup.target-archive");
+            let index = super::archive_dir_index_path(&sidecar);
+            let path = std::ffi::CString::new(index.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(super::remember_archive_dir(
+                    &sidecar,
+                    &archive,
+                    b"/foreign/a.conf",
+                ));
+            });
+            let result = rx
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .expect("a FIFO archive index must not wedge the merge");
+            assert!(
+                result.is_err(),
+                "a non-regular occupant is not a missing index: {result:?}"
             );
             let _ = fs::remove_dir_all(root);
         }
