@@ -1497,27 +1497,6 @@ pub(crate) mod linux {
         archive_digest(target_digest) && archive_digest(payload_digest)
     }
 
-    /// Directories in which a current target archive can exist in every
-    /// sidecar layout the writer has ever used. This read-only scan does not
-    /// trust filenames beyond the archive grammar: every candidate must
-    /// decode as a journal for the same canonical target and carry the
-    /// visible install identity.
-    fn adoption_scan_dirs(target: &std::path::Path, sidecar: &std::path::Path) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        for base in [
-            sidecar.to_path_buf(),
-            canonical_target(sidecar),
-            target.to_path_buf(),
-        ] {
-            if let Some(parent) = base.parent().map(PathBuf::from) {
-                if !dirs.contains(&parent) {
-                    dirs.push(parent);
-                }
-            }
-        }
-        dirs
-    }
-
     /// Whether cold evidence proves that the visible install adopted exactly
     /// the fixed journal's decoded baseline. Retakeover intentionally leaves
     /// a predecessor journal in the fixed slot so cancellation can roll back
@@ -1531,7 +1510,10 @@ pub(crate) mod linux {
         visible: &meow_common::SystemDnsBackupInstallIdentity,
     ) -> bool {
         let target_bytes = target.as_os_str().as_encoded_bytes();
-        for dir in adoption_scan_dirs(target, sidecar) {
+        // The writer's own read-only enumeration — including every directory
+        // any generation registered in the archive-dir index — so online
+        // adoption can never miss evidence recovery would find.
+        for dir in meow_common::system_dns_guard_evidence_scan_dirs(sidecar, target) {
             let Ok(entries) = fs::read_dir(dir) else {
                 continue;
             };

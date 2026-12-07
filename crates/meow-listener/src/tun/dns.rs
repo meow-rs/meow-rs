@@ -3520,46 +3520,14 @@ pub(crate) mod linux {
     /// the platform contract and remains scannable after that link is
     /// deleted. Directory bytes are hex-encoded so every valid Linux path,
     /// including non-UTF-8 names and names containing newline, round-trips.
-    const ARCHIVE_DIR_INDEX_HEADER: &str = "# meow-rs dns-guard archive-dirs v1";
+    const ARCHIVE_DIR_INDEX_HEADER: &str = meow_common::SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER;
 
     fn archive_dir_index_path(sidecar: &Path) -> PathBuf {
-        let mut path = sidecar.as_os_str().to_owned();
-        path.push(".archive-dirs");
-        PathBuf::from(path)
+        meow_common::system_dns_archive_dir_index_path(sidecar)
     }
 
     fn read_archive_dir_index(sidecar: &Path) -> Vec<PathBuf> {
-        let Ok(bytes) = fs::read(archive_dir_index_path(sidecar)) else {
-            return Vec::new();
-        };
-        parse_archive_dir_index(&bytes)
-    }
-
-    fn parse_archive_dir_index(bytes: &[u8]) -> Vec<PathBuf> {
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return Vec::new();
-        };
-        let mut lines = text.lines();
-        if lines.next() != Some(ARCHIVE_DIR_INDEX_HEADER) {
-            return Vec::new();
-        }
-        let mut dirs = Vec::new();
-        for line in lines {
-            let Some(bytes) = hex_decode(line) else {
-                return Vec::new();
-            };
-            if bytes.contains(&0) {
-                return Vec::new();
-            }
-            let dir = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
-            if !dir.is_absolute() {
-                return Vec::new();
-            }
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
-        }
-        dirs
+        meow_common::system_dns_read_archive_dir_index(sidecar)
     }
 
     /// Publish the merged index over exactly the occupant the merge was
@@ -3630,7 +3598,7 @@ pub(crate) mod linux {
         };
         let mut dirs = original
             .as_deref()
-            .map(parse_archive_dir_index)
+            .map(meow_common::system_dns_parse_archive_dir_index)
             .unwrap_or_default();
         if !dirs.contains(&parent) {
             dirs.push(parent);
@@ -3742,26 +3710,12 @@ pub(crate) mod linux {
     /// the sidecar derivations or beside the canonical target itself, and
     /// its name always ends with the target-key hash. Scanning those
     /// directories for the suffix recovers what derivation cannot.
+    /// The writer and online discovery scan exactly the same directories:
+    /// this is the shared read-only enumeration rather than a local copy,
+    /// so an archive registered in the index cannot be visible to one side
+    /// and invisible to the other.
     fn evidence_scan_dirs(sidecar: &Path, target: &Path) -> Vec<PathBuf> {
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        for base in [sidecar.to_path_buf(), canonical_target(sidecar)] {
-            if let Some(parent) = base.parent().map(Path::to_path_buf) {
-                if !dirs.contains(&parent) {
-                    dirs.push(parent);
-                }
-            }
-        }
-        if let Some(parent) = target.parent().map(Path::to_path_buf) {
-            if !dirs.contains(&parent) {
-                dirs.push(parent);
-            }
-        }
-        for dir in read_archive_dir_index(sidecar) {
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
-        }
-        dirs
+        meow_common::system_dns_guard_evidence_scan_dirs(sidecar, target)
     }
 
     fn is_target_archive_name(name: &str, target_hash: &str) -> bool {
