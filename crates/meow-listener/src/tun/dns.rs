@@ -3653,8 +3653,33 @@ pub(crate) mod linux {
     /// interrupted cleanup owned. Restoration is conservative: an occupied
     /// original pathname is newer evidence and wins, while a free pathname
     /// receives the stranded object back with `RENAME_NOREPLACE`.
-    fn reconcile_vacated_evidence_at(sidecar: &Path, target: &Path) -> io::Result<()> {
+    fn evidence_base_dirs(sidecar: &Path, target: &Path) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for base in [sidecar.to_path_buf(), canonical_target(sidecar)] {
+            if let Some(parent) = base.parent().map(Path::to_path_buf) {
+                if !dirs.contains(&parent) {
+                    dirs.push(parent);
+                }
+            }
+        }
+        if let Some(parent) = target.parent().map(Path::to_path_buf) {
+            if !dirs.contains(&parent) {
+                dirs.push(parent);
+            }
+        }
+        dirs
+    }
+
+    fn reconcile_vacated_evidence_scoped(
+        sidecar: &Path,
+        target: &Path,
+        sweep_indexed: bool,
+    ) -> io::Result<()> {
+        let base_dirs = evidence_base_dirs(sidecar, target);
         for dir in evidence_scan_dirs(sidecar, target) {
+            if !sweep_indexed && !base_dirs.contains(&dir) {
+                continue;
+            }
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -3684,6 +3709,14 @@ pub(crate) mod linux {
             }
         }
         Ok(())
+    }
+
+    fn reconcile_vacated_evidence_at(sidecar: &Path, target: &Path) -> io::Result<()> {
+        reconcile_vacated_evidence_scoped(sidecar, target, true)
+    }
+
+    fn reconcile_vacated_evidence_base_at(sidecar: &Path, target: &Path) -> io::Result<()> {
+        reconcile_vacated_evidence_scoped(sidecar, target, false)
     }
 
     #[derive(Clone)]
@@ -4567,7 +4600,7 @@ pub(crate) mod linux {
     /// leaves that litter behind; sweep it with the same pid-counter shape
     /// rule. When both live in one directory the target scan already covers
     /// these names and the duplicate pass is a harmless no-op.
-    fn reconcile_sidecar_temporaries_at(sidecar: &Path) -> io::Result<()> {
+    fn reconcile_sidecar_temporaries_scoped(sidecar: &Path, sweep_indexed: bool) -> io::Result<()> {
         let canonical = canonical_target(sidecar);
         let mut bases = vec![canonical];
         // Archive temporaries written by the pre-canonical layout live next
@@ -4629,29 +4662,39 @@ pub(crate) mod linux {
                 }
             }
         }
-        for dir in read_archive_dir_index(sidecar) {
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            for entry in entries {
-                let entry = entry?;
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                if !indexed_archive_temp_name(name) {
-                    continue;
-                }
-                match fs::remove_file(entry.path()) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        if sweep_indexed {
+            for dir in read_archive_dir_index(sidecar) {
+                let entries = match fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(error),
+                };
+                for entry in entries {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else {
+                        continue;
+                    };
+                    if !indexed_archive_temp_name(name) {
+                        continue;
+                    }
+                    match fs::remove_file(entry.path()) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    fn reconcile_sidecar_temporaries_at(sidecar: &Path) -> io::Result<()> {
+        reconcile_sidecar_temporaries_scoped(sidecar, true)
+    }
+
+    fn reconcile_sidecar_temporaries_base_at(sidecar: &Path) -> io::Result<()> {
+        reconcile_sidecar_temporaries_scoped(sidecar, false)
     }
 
     /// Decision context shared by every stage of one compare-and-fill
@@ -5399,12 +5442,21 @@ pub(crate) mod linux {
         // itself has recovered. Otherwise a crash that left the index in its
         // vacancy makes this boot read an empty directory list, restores the
         // real list moments later, and still never scans those directories.
-        reconcile_sidecar_temporaries_at(&sidecar)?;
         reconcile_transfer_orphans_except_at(&canonical_target(&sidecar), None, Some(&sidecar))?;
-        reconcile_vacated_evidence_at(&sidecar, &target)?;
         let current = fs::read(&target)?;
         let residue = active_is_guard_residue(&current);
         let complete_frame = has_complete_guard_frame(&current);
+        // Historical directories named only by the archive index are cold
+        // evidence. A clean install never needs them, so their disappearance
+        // or permission damage must not block it; a guard residue still
+        // sweeps them before archive recovery and propagates every error.
+        if residue || complete_frame {
+            reconcile_sidecar_temporaries_at(&sidecar)?;
+            reconcile_vacated_evidence_at(&sidecar, &target)?;
+        } else {
+            reconcile_sidecar_temporaries_base_at(&sidecar)?;
+            reconcile_vacated_evidence_base_at(&sidecar, &target)?;
+        }
         // Evidence selection uses the same header parse the online discovery
         // validates against. A tail-torn frame — truncated end marker, lost
         // nameserver line — still carries its install identity at the head,
@@ -11132,6 +11184,29 @@ options edns0
                 backup.content, user,
                 "the clean baseline is the active file's own bytes"
             );
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert_eq!(fs::read(&active).unwrap(), user);
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A clean unmarked resolv.conf does not need retired archive
+        /// directories either. Make the indexed path deterministically
+        /// unreadable even as root by placing a regular file in it; startup
+        /// must still use the active bytes as the baseline.
+        #[test]
+        fn clean_install_is_not_blocked_by_an_inaccessible_indexed_archive_dir() {
+            let (root, active, sidecar) = fixture("clean-install-indexed-dir-error");
+            let user = b"nameserver 192.0.2.1\noptions ndots:1\n";
+            fs::write(&active, user).unwrap();
+            let blocker = root.join("retired-component");
+            fs::write(&blocker, b"not a directory\n").unwrap();
+            let retired = blocker.join("archive-dir");
+            super::write_archive_dir_index(&sidecar, &[retired], None).unwrap();
+
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                    .expect("a clean install must not sweep retired indexed directories");
+            assert_eq!(backup.content, user);
             assert!(super::restore_unlocked(&backup).unwrap());
             assert_eq!(fs::read(&active).unwrap(), user);
             let _ = fs::remove_dir_all(root);
