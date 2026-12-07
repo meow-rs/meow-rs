@@ -1661,7 +1661,7 @@ pub(crate) mod linux {
                 // The unmarked active file is itself the selected source —
                 // this is the only decode of its bytes, so damage here
                 // cannot preempt a guard frame's identity classification.
-                match String::from_utf8(active_bytes.clone()) {
+                match String::from_utf8(active_bytes) {
                     Ok(active) => active,
                     Err(error) => {
                         return Err(SystemDnsError::io(io::Error::new(

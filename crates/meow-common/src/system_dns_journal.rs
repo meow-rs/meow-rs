@@ -147,7 +147,7 @@ fn is_valid_guard_owner_token(owner: &[u8]) -> bool {
     // A second dash lands inside the nonce, which is not a hex digit —
     // the character class below already rejects it.
     !pid.is_empty()
-        && pid.iter().all(|byte| byte.is_ascii_digit())
+        && pid.iter().all(u8::is_ascii_digit)
         && !nonce.is_empty()
         && nonce
             .iter()
