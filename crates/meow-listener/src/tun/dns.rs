@@ -5613,7 +5613,7 @@ pub(crate) mod linux {
             user.extend(std::iter::repeat_n(b'x', padding));
             user.push(b'\n');
             assert_eq!(user.len(), target_len);
-            let mut hybrid = guard.clone();
+            let mut hybrid = guard;
             hybrid[..user.len()].copy_from_slice(&user);
             fs::write(&active, &hybrid).unwrap();
             fs::write(
@@ -5625,13 +5625,9 @@ pub(crate) mod linux {
             )
             .unwrap();
 
-            let backup = backup_and_set_at(
-                "198.18.0.2".parse().unwrap(),
-                2,
-                active.clone(),
-                sidecar.clone(),
-            )
-            .unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active.clone(), sidecar)
+                    .unwrap();
             assert_ne!(
                 backup.content, user,
                 "a tail fragment too short for the complete end marker must never \
@@ -5829,13 +5825,8 @@ pub(crate) mod linux {
             // write ever lands. A fresh install must still attribute and
             // recover the payload from the binding alone.
             assert!(super::has_complete_guard_frame(&fs::read(&active).unwrap()));
-            let recovered = backup_and_set_at(
-                "198.18.0.3".parse().unwrap(),
-                3,
-                active.clone(),
-                sidecar.clone(),
-            )
-            .unwrap();
+            let recovered =
+                backup_and_set_at("198.18.0.3".parse().unwrap(), 3, active, sidecar).unwrap();
             assert_eq!(
                 recovered.content, user,
                 "the cemented binding must carry recovery across the crash window"
@@ -5898,13 +5889,8 @@ pub(crate) mod linux {
             assert_eq!(journal.payload, user);
             // The stranded pair is the ordinary unclean-shutdown shape: the
             // next install recovers the payload through the residue branch.
-            let recovered = backup_and_set_at(
-                "198.18.0.4".parse().unwrap(),
-                4,
-                active.clone(),
-                sidecar.clone(),
-            )
-            .unwrap();
+            let recovered =
+                backup_and_set_at("198.18.0.4".parse().unwrap(), 4, active, sidecar).unwrap();
             assert_eq!(recovered.content, user);
             reset_generations();
             let _ = fs::remove_dir_all(root);
@@ -5959,13 +5945,8 @@ pub(crate) mod linux {
             )
             .unwrap();
 
-            let backup = backup_and_set_at(
-                "198.18.0.2".parse().unwrap(),
-                2,
-                active.clone(),
-                sidecar.clone(),
-            )
-            .unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).unwrap();
             assert_eq!(
                 backup.content, user,
                 "the stranded archive is the only copy of this target's baseline"

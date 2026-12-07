@@ -2103,7 +2103,7 @@ mod tests {
         );
 
         let gate = new_fill_stall_gate();
-        stall_next_fill_for_test(std::path::Path::new("/etc/resolv.conf"), gate.clone());
+        stall_next_fill_for_test(std::path::Path::new("/etc/resolv.conf"), Arc::clone(&gate));
         let run = tokio::spawn(listener.run());
 
         // Wait until the install is genuinely parked inside the fill — or
@@ -2137,7 +2137,9 @@ mod tests {
         let probe = async {
             let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
             let mut query = Vec::with_capacity(35);
-            query.extend([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            query.extend([
+                0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]);
             for label in ["example", "com"] {
                 query.push(label.len() as u8);
                 query.extend(label.bytes());
