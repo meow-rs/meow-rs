@@ -618,7 +618,7 @@ pub fn system_dns_archive_dir_index_path(sidecar: &Path) -> std::path::PathBuf {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.is_empty() || text.len() % 2 != 0 {
+    if text.is_empty() || !text.len().is_multiple_of(2) {
         return None;
     }
     let value = |byte: u8| match byte {
@@ -626,12 +626,11 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
     };
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        out.push(value(pair[0])? * 16 + value(pair[1])?);
-    }
-    Some(out)
+    let (pairs, _) = text.as_bytes().as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|pair| Some(value(pair[0])? * 16 + value(pair[1])?))
+        .collect()
 }
 
 /// Parse the archive-directory index bytes. Any malformed line invalidates
