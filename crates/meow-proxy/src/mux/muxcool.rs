@@ -1322,7 +1322,10 @@ fn dest_to_socket(dest: &Dest, port: u16, fallback: SocketAddr) -> SocketAddr {
 #[async_trait::async_trait]
 impl ProxyPacketConn for PacketConn {
     fn udp_target_is_delegated(&self) -> bool {
-        self.bound.ip().is_unspecified()
+        // Mux.Cool Keep frames carry only SocketAddr/IP destinations. Even
+        // when the stream was opened with a retained domain, writes encode
+        // the caller's literal IP rather than delegating the name.
+        false
     }
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         let mut rx = self.rx.lock().await;
@@ -2689,6 +2692,31 @@ mod tests {
         let (n, src) = conn.read_packet(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"ping-udp");
         assert_eq!(src, dst);
+    }
+
+    /// Even when the stream-open destination was a retained domain, every
+    /// Mux.Cool UDP datagram encodes the caller's literal IP in its Keep
+    /// frame. The stream's unspecified bookkeeping bound must therefore not
+    /// be misread as successful remote-resolution delegation.
+    #[tokio::test]
+    async fn muxcool_udp_literal_frames_are_not_reported_as_delegated() {
+        let (session, _log) = session_pair(vec![]).await;
+        let pool_session = Arc::new(MuxSession {
+            kind: super::super::client::SessionKind::MuxCool(Arc::clone(&session)),
+            streams: AtomicUsize::new(1),
+            last_used_ms: meow_common::atomic::AtomicU::new(0),
+            generation: 0,
+        });
+        let parts = session
+            .open_stream_parts("example.com", 18082, true)
+            .await
+            .unwrap();
+        let bound: SocketAddr = "0.0.0.0:18082".parse().unwrap();
+        let conn = PacketConn::new(parts, pool_session, bound);
+        assert!(
+            !conn.udp_target_is_delegated(),
+            "the per-datagram wire shape is a literal IP even for a domain-named stream"
+        );
     }
 
     #[tokio::test]

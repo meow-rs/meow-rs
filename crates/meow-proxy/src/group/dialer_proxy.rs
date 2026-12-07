@@ -105,7 +105,6 @@ fn inner_is_transparent(inner: &Arc<dyn Proxy>) -> bool {
 /// trait object.
 struct ArcPacketConn {
     conn: Arc<dyn ProxyPacketConn>,
-    delegated: bool,
 }
 
 #[async_trait]
@@ -148,10 +147,10 @@ impl ProxyPacketConn for ArcPacketConn {
     }
 
     fn udp_target_is_delegated(&self) -> bool {
-        // The transparent adapter made the delegation decision at dispatch
-        // time; the front conn cannot reconstruct a literal fallback after
-        // the fact, so this boundary's answer is authoritative.
-        self.delegated
+        // The dispatch shape is only intent. The successful front conn knows
+        // whether it really carried a name or resolved/fell back to a
+        // literal; forward that verdict rather than reconstructing it here.
+        self.conn.udp_target_is_delegated()
     }
 
     /// A pure shim — the inner conn's own poll capability, passed
@@ -352,7 +351,6 @@ impl ProxyAdapter for DialerProxyAdapter {
         let dispatch = lease
             .dial(dialer.dial_udp_conn_dispatch(target.clone(), internal))
             .await;
-        let mut delegated = matches!(&target, UdpTarget::Name { .. });
         let dispatch = match dispatch {
             Ok(dispatch) => dispatch,
             Err(e) => {
@@ -373,7 +371,6 @@ impl ProxyAdapter for DialerProxyAdapter {
                     }
                     _ => return Err(MeowError::io_with("dialer-proxy udp", e)),
                 };
-                delegated = false;
                 lease
                     .dial(dialer.dial_udp_conn_dispatch(fallback, internal))
                     .await
@@ -385,7 +382,6 @@ impl ProxyAdapter for DialerProxyAdapter {
         }
         Ok(Box::new(ArcPacketConn {
             conn: dispatch.conn,
-            delegated,
         }))
     }
 
@@ -798,6 +794,27 @@ mod tests {
         assert_eq!(seen[0].dst_port, 53);
         assert_eq!(seen[0].network, Network::Udp);
         assert!(!seen[0].internal);
+    }
+
+    /// The delegation verdict is a fact of the successful front conn, not
+    /// of the target shape this wrapper intended to dispatch. A DIRECT-like
+    /// front resolves a host-only target locally even when the dispatch was
+    /// `UdpTarget::Name`; reporting intent here would make downstream reply
+    /// attribution treat local evidence as remote-resolution evidence.
+    #[tokio::test]
+    async fn transparent_udp_verdict_comes_from_the_front_conn() {
+        let udp_front = UdpFront::new(true);
+        let (target, _registry) = publish(&(Arc::clone(&udp_front) as Arc<dyn Proxy>));
+        let adapter = DialerProxyAdapter::new(MockProxy::new("direct-node"), target);
+
+        let conn = adapter
+            .dial_udp(&udp_meta("example.com", None, 443))
+            .await
+            .expect("conn");
+        assert!(
+            !conn.udp_target_is_delegated(),
+            "SinkPacketConn reports local/literal resolution and the wrapper must forward that verdict"
+        );
     }
 
     /// The `internal` housekeeping marker rides the chained association —
