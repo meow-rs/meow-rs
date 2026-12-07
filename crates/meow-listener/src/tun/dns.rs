@@ -4093,6 +4093,22 @@ pub(crate) mod linux {
         Ok(())
     }
 
+    /// Decision context shared by every stage of one compare-and-fill
+    /// replacement transaction. `target` is the canonical filesystem object
+    /// being replaced, while `logical_path` remains the operator-visible path
+    /// used for diagnostics and test fault injection. `expected` is the exact
+    /// byte image that must still occupy the target when the vacate wins the
+    /// kernel's rename serialization.
+    struct ReplacementTx<'a> {
+        target: &'a Path,
+        logical_path: &'a Path,
+        expected: &'a [u8],
+        generation: u64,
+        control: Option<&'a LinuxGuardInstallControl>,
+        preserve_witness: bool,
+        strict_dirsync: bool,
+    }
+
     /// Replace `target` with the prepared `temp` only while the exact bytes
     /// visible at the decision instant are `expected`. Linux has no
     /// compare-and-rename, so the sequence is vacate-then-fill:
@@ -4116,16 +4132,12 @@ pub(crate) mod linux {
     /// must never produce. The vacancy itself is microseconds short and
     /// unavoidable — Linux offers no primitive that conditions a rename on
     /// the destination's content.
-    fn replace_prepared_if_current_at(
-        target: &Path,
-        logical_path: &Path,
-        temp: &Path,
-        expected: &[u8],
-        generation: u64,
-        control: Option<&LinuxGuardInstallControl>,
-        preserve_witness: bool,
-        strict_dirsync: bool,
-    ) -> io::Result<bool> {
+    fn replace_prepared_if_current_at(tx: &ReplacementTx<'_>, temp: &Path) -> io::Result<bool> {
+        let target = tx.target;
+        let logical_path = tx.logical_path;
+        let generation = tx.generation;
+        let preserve_witness = tx.preserve_witness;
+
         reconcile_transfer_orphans_except_at(
             target,
             Some(temp),
@@ -4134,16 +4146,7 @@ pub(crate) mod linux {
         let (witness, journal, nonce) = new_transfer_artifacts(target, generation);
         write_transfer_journal(&journal, target, &witness, generation, nonce)?;
 
-        let result = replace_prepared_with_unique_witness(
-            target,
-            logical_path,
-            temp,
-            expected,
-            &witness,
-            control,
-            preserve_witness,
-            strict_dirsync,
-        );
+        let result = replace_prepared_with_unique_witness(tx, temp, &witness);
         // The journal is the crash-scanning hint for a live witness. Once the
         // witness is gone the transfer is closed; if witness cleanup itself
         // failed, keeping the journal lets the next locked scan retry both.
@@ -4162,15 +4165,17 @@ pub(crate) mod linux {
     }
 
     fn replace_prepared_with_unique_witness(
-        target: &Path,
-        logical_path: &Path,
+        tx: &ReplacementTx<'_>,
         temp: &Path,
-        expected: &[u8],
         witness: &Path,
-        control: Option<&LinuxGuardInstallControl>,
-        preserve_witness: bool,
-        strict_dirsync: bool,
     ) -> io::Result<bool> {
+        let target = tx.target;
+        let logical_path = tx.logical_path;
+        let expected = tx.expected;
+        let control = tx.control;
+        let preserve_witness = tx.preserve_witness;
+        let strict_dirsync = tx.strict_dirsync;
+
         #[cfg(not(test))]
         let _ = logical_path;
         #[cfg(test)]
@@ -4495,16 +4500,16 @@ pub(crate) mod linux {
         expected: &[u8],
         generation: u64,
     ) -> io::Result<bool> {
-        replace_file_if_current_at_impl(
+        let tx = ReplacementTx {
             target,
             logical_path,
-            desired,
             expected,
             generation,
-            None,
-            false,
-            true,
-        )
+            control: None,
+            preserve_witness: false,
+            strict_dirsync: true,
+        };
+        replace_file_if_current_at_impl(&tx, desired)
     }
 
     fn replace_file_if_current_at_preserving_witness(
@@ -4514,16 +4519,16 @@ pub(crate) mod linux {
         expected: &[u8],
         generation: u64,
     ) -> io::Result<bool> {
-        replace_file_if_current_at_impl(
+        let tx = ReplacementTx {
             target,
             logical_path,
-            desired,
             expected,
             generation,
-            None,
-            true,
-            true,
-        )
+            control: None,
+            preserve_witness: true,
+            strict_dirsync: true,
+        };
+        replace_file_if_current_at_impl(&tx, desired)
     }
 
     fn replace_file_if_current_at_with_control(
@@ -4534,28 +4539,22 @@ pub(crate) mod linux {
         generation: u64,
         control: &LinuxGuardInstallControl,
     ) -> io::Result<bool> {
-        replace_file_if_current_at_impl(
+        let tx = ReplacementTx {
             target,
             logical_path,
-            desired,
             expected,
             generation,
-            Some(control),
-            false,
-            false,
-        )
+            control: Some(control),
+            preserve_witness: false,
+            strict_dirsync: false,
+        };
+        replace_file_if_current_at_impl(&tx, desired)
     }
 
-    fn replace_file_if_current_at_impl(
-        target: &Path,
-        logical_path: &Path,
-        desired: &[u8],
-        expected: &[u8],
-        generation: u64,
-        control: Option<&LinuxGuardInstallControl>,
-        preserve_witness: bool,
-        strict_dirsync: bool,
-    ) -> io::Result<bool> {
+    fn replace_file_if_current_at_impl(tx: &ReplacementTx<'_>, desired: &[u8]) -> io::Result<bool> {
+        let target = tx.target;
+        let logical_path = tx.logical_path;
+
         let parent = target
             .parent()
             .ok_or_else(|| io::Error::other("resolv.conf path has no parent directory"))?;
@@ -4585,16 +4584,7 @@ pub(crate) mod linux {
             return Err(error);
         }
 
-        let result = replace_prepared_if_current_at(
-            target,
-            logical_path,
-            &temp,
-            expected,
-            generation,
-            control,
-            preserve_witness,
-            strict_dirsync,
-        );
+        let result = replace_prepared_if_current_at(tx, &temp);
         // A successful fill consumed the temp; every other outcome leaves it
         // behind for this cleanup.
         let _ = fs::remove_file(&temp);
