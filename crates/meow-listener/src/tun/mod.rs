@@ -954,70 +954,6 @@ impl TunListener {
             None
         };
 
-        // When dns-hijack is on and we're in fake-IP mode, point the OS
-        // resolver at the loopback DNS server.  The backup + set calls into
-        // PowerShell (Get-DnsClientServerAddress / Set-DnsClientServerAddress)
-        // which can take tens of seconds on Windows, so run them on a
-        // blocking thread. The outer TUN_STARTUP_TIMEOUT guards the overall
-        // startup.
-        let _dns_guard = if cfg.dns_hijack && cfg.auto_route {
-            let t_dns = Instant::now();
-            let guard = match fake_ip_gateway {
-                Some(gateway) => {
-                    let addrs = dns::GuardAddrs::new(gateway, used_addr);
-                    #[cfg(target_os = "linux")]
-                    let install_control = self.linux_guard_control.clone();
-                    #[cfg(target_os = "linux")]
-                    let cancel_control = install_control.cancel_on_drop();
-                    // A startup timeout can abandon the outer JoinHandle, but
-                    // not this already-running blocking closure. Keep the
-                    // device Arc inside that closure so adapter/route teardown
-                    // cannot commit while a late fill/rollback pair is still in
-                    // flight; cancellation then owns the unfilled path, or the
-                    // published frame is rolled back before this Arc retires.
-                    #[cfg(target_os = "linux")]
-                    let dns_install_device = Arc::clone(&device);
-                    let joined = tokio::task::spawn_blocking(move || {
-                        #[cfg(target_os = "linux")]
-                        let _device_retained_until_install_returns = dns_install_device;
-                        #[cfg(target_os = "linux")]
-                        {
-                            dns::DnsGuard::setup_with_control(addrs, &install_control)
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            dns::DnsGuard::setup(addrs)
-                        }
-                    })
-                    .await;
-                    #[cfg(target_os = "linux")]
-                    cancel_control.disarm();
-                    let g = joined.map_err(|join_err| {
-                        Box::new(io::Error::other(format!(
-                            "dns-guard spawn_blocking panicked: {join_err}"
-                        )))
-                    })?;
-                    #[cfg(target_os = "linux")]
-                    let g = match require_linux_dns_guard(g) {
-                        Ok(guard) => guard,
-                        Err(error) => {
-                            return Err(Box::new(io::Error::other(format!(
-                                "dns-guard setup failed: {error}"
-                            ))));
-                        }
-                    };
-                    let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
-                    let dns_active = g.is_some();
-                    info!("dns-guard setup took {dns_ms:.0}ms (active: {dns_active})");
-                    g
-                }
-                None => None,
-            };
-            guard
-        } else {
-            None
-        };
-
         // lwIP answers ICMP echo itself. The core task is spawned inside
         // `NetStack::new` (one live stack per process — await `core_done`
         // before building a successor, e.g. on config reload).
@@ -1145,7 +1081,7 @@ impl TunListener {
             (udp::UdpIo::Lwip(udp_socket), None)
         };
         let (mut pump_in, mut pump_out) = device::spawn_pumps(
-            device,
+            Arc::clone(&device),
             stack,
             system.as_ref().map(|s| Arc::clone(&s.nat)),
             direct_udp,
@@ -1181,6 +1117,82 @@ impl TunListener {
                 self.route_override.clone(),
             ));
         }
+
+        // When dns-hijack is on and we're in fake-IP mode, point the OS
+        // resolver at the loopback DNS server. The backup + set calls into
+        // PowerShell (Get-DnsClientServerAddress / Set-DnsClientServerAddress)
+        // which can take tens of seconds on Windows, so run them on a
+        // blocking thread. The outer TUN_STARTUP_TIMEOUT guards the overall
+        // startup.
+        //
+        // Ordering is the point on Linux: the install's filesystem writes
+        // (journals, fsync, the vacate-then-fill transfer) may block for as
+        // long as the kernel cares to take, and the routes installed above
+        // already deliver traffic into the device. The pumps and UDP
+        // pipelines therefore exist *before* this install begins, so packets
+        // keep being read and served through a slow or stalled install —
+        // including the post-completion archive cleanup inside it — instead
+        // of blackholing into an unread device. Cancellation semantics are
+        // unchanged: the control token still rolls a cancelled install back,
+        // and a startup abort still tears the listener down in the usual
+        // order.
+        let _dns_guard = if cfg.dns_hijack && cfg.auto_route {
+            let t_dns = Instant::now();
+            let guard = match fake_ip_gateway {
+                Some(gateway) => {
+                    let addrs = dns::GuardAddrs::new(gateway, used_addr);
+                    #[cfg(target_os = "linux")]
+                    let install_control = self.linux_guard_control.clone();
+                    #[cfg(target_os = "linux")]
+                    let cancel_control = install_control.cancel_on_drop();
+                    // A startup timeout can abandon the outer JoinHandle, but
+                    // not this already-running blocking closure. Keep the
+                    // device Arc inside that closure so adapter/route teardown
+                    // cannot commit while a late fill/rollback pair is still in
+                    // flight; cancellation then owns the unfilled path, or the
+                    // published frame is rolled back before this Arc retires.
+                    #[cfg(target_os = "linux")]
+                    let dns_install_device = Arc::clone(&device);
+                    let joined = tokio::task::spawn_blocking(move || {
+                        #[cfg(target_os = "linux")]
+                        let _device_retained_until_install_returns = dns_install_device;
+                        #[cfg(target_os = "linux")]
+                        {
+                            dns::DnsGuard::setup_with_control(addrs, &install_control)
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            dns::DnsGuard::setup(addrs)
+                        }
+                    })
+                    .await;
+                    #[cfg(target_os = "linux")]
+                    cancel_control.disarm();
+                    let g = joined.map_err(|join_err| {
+                        Box::new(io::Error::other(format!(
+                            "dns-guard spawn_blocking panicked: {join_err}"
+                        )))
+                    })?;
+                    #[cfg(target_os = "linux")]
+                    let g = match require_linux_dns_guard(g) {
+                        Ok(guard) => guard,
+                        Err(error) => {
+                            return Err(Box::new(io::Error::other(format!(
+                                "dns-guard setup failed: {error}"
+                            ))));
+                        }
+                    };
+                    let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
+                    let dns_active = g.is_some();
+                    info!("dns-guard setup took {dns_ms:.0}ms (active: {dns_active})");
+                    g
+                }
+                None => None,
+            };
+            guard
+        } else {
+            None
+        };
 
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let max_conn = cfg.max_connections;
@@ -2027,6 +2039,130 @@ mod tests {
             first.linux_guard_control.generation() < second.linux_guard_control.generation(),
             "listener construction order must fix guard generation order"
         );
+    }
+
+    /// The routes go in before the guard install begins, so a stalled
+    /// install must not blackhole traffic the device already took over:
+    /// the packet pumps and UDP pipelines are started *before* the blocking
+    /// install, and a hijacked DNS query must still be answered while the
+    /// fill is parked inside its filesystem write. Requires a real TUN
+    /// device (privileged container); skips cleanly where none exists.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pumps_answer_hijacked_dns_while_the_guard_install_is_stalled() {
+        use super::dns::linux::{
+            fill_stall_entered_for_test, new_fill_stall_gate, release_fill_stall_for_test,
+            stall_next_fill_for_test,
+        };
+        if !std::path::Path::new("/dev/net/tun").exists() {
+            eprintln!("SKIP pump-ordering probe: /dev/net/tun unavailable");
+            return;
+        }
+
+        // A fake-ip resolver answers A queries out of the pool without any
+        // upstream, so the probe never leaves the lab.
+        let mut resolver = meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        );
+        let pool = Arc::new(
+            meow_dns::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(meow_dns::MemoryStore::new(64)),
+            )
+            .unwrap(),
+        );
+        resolver.set_fakeip_v4(pool);
+        let tunnel = meow_tunnel::Tunnel::new(Arc::new(resolver));
+        let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+        tunnel.update_proxies(res.proxies, res.dialer_registry);
+        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(
+            "REJECT",
+        ))]);
+
+        let listener = super::TunListener::new(
+            tunnel,
+            super::TunListenerConfig {
+                device: Some("meowtest0".into()),
+                mtu: 1500,
+                inet4_address: "172.19.0.1/30".parse().unwrap(),
+                inet6_address: None,
+                auto_route: true,
+                route_scope: super::TunRouteScope::FakeIp,
+                outbound_interface: None,
+                dns_hijack: true,
+                udp_timeout: Duration::from_secs(60),
+                max_connections: 0,
+                stack: super::TunStack::Lwip,
+            },
+            "pump-ordering-probe".into(),
+        );
+
+        let gate = new_fill_stall_gate();
+        stall_next_fill_for_test(std::path::Path::new("/etc/resolv.conf"), gate.clone());
+        let run = tokio::spawn(listener.run());
+
+        // Wait until the install is genuinely parked inside the fill — or
+        // bail out as a skip when the device cannot be created here.
+        let entered = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if fill_stall_entered_for_test(&gate) {
+                    break true;
+                }
+                if run.is_finished() {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !entered {
+            release_fill_stall_for_test(&gate);
+            let outcome = run.await;
+            eprintln!(
+                "SKIP pump-ordering probe: install never reached the fill stall \
+                 (device or routes unavailable in this environment): {outcome:?}"
+            );
+            return;
+        }
+
+        // The probe: a hand-built A query to a fake-range address port 53.
+        // The packet enters the device through the fake-ip route; only a
+        // running pump + UDP pipeline can hijack and answer it.
+        let probe = async {
+            let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+            let mut query = Vec::with_capacity(35);
+            query.extend([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            for label in ["example", "com"] {
+                query.push(label.len() as u8);
+                query.extend(label.bytes());
+            }
+            query.extend([0x00, 0x00, 0x01, 0x00, 0x01]);
+            socket.send_to(&query, "198.18.0.5:53").await?;
+            let mut buf = [0u8; 512];
+            let (len, _) = socket.recv_from(&mut buf).await?;
+            std::io::Result::Ok(len)
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(5), probe).await;
+        release_fill_stall_for_test(&gate);
+        run.abort();
+        match answered {
+            Ok(Ok(len)) if len >= 12 => {
+                eprintln!("PROBE_OK: hijacked DNS answered during stalled fill ({len} bytes)");
+            }
+            other => {
+                panic!(
+                    "the hijacked DNS query was not answered while the guard install \
+                     was stalled — traffic the routes already deliver into the device \
+                     blackholes for the whole blocking write: {other:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

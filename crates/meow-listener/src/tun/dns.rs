@@ -2115,20 +2115,38 @@ pub(crate) mod linux {
 
     #[cfg(test)]
     #[derive(Default)]
-    struct FillStallState {
+    pub(crate) struct FillStallState {
         entered: bool,
         release: bool,
     }
 
     #[cfg(test)]
-    type FillStallGate = std::sync::Arc<(std::sync::Mutex<FillStallState>, std::sync::Condvar)>;
+    pub(crate) type FillStallGate =
+        std::sync::Arc<(std::sync::Mutex<FillStallState>, std::sync::Condvar)>;
 
     #[cfg(test)]
-    fn new_fill_stall_gate() -> FillStallGate {
+    pub(crate) fn new_fill_stall_gate() -> FillStallGate {
         std::sync::Arc::new((
             std::sync::Mutex::new(FillStallState::default()),
             std::sync::Condvar::new(),
         ))
+    }
+
+    /// Whether the stalled fill critical section has been entered — the
+    /// startup-ordering regression test polls this to know the install is
+    /// genuinely parked inside its filesystem write before probing.
+    #[cfg(test)]
+    pub(crate) fn fill_stall_entered_for_test(gate: &FillStallGate) -> bool {
+        gate.0.lock().expect("fill stall gate poisoned").entered
+    }
+
+    /// Release the stalled fill so the install can finish and roll back or
+    /// complete normally.
+    #[cfg(test)]
+    pub(crate) fn release_fill_stall_for_test(gate: &FillStallGate) {
+        let mut state = gate.0.lock().expect("fill stall gate poisoned");
+        state.release = true;
+        gate.1.notify_all();
     }
 
     static RESOLV_CONF_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -2414,7 +2432,7 @@ pub(crate) mod linux {
     }
 
     #[cfg(test)]
-    fn stall_next_fill_for_test(path: &Path, gate: FillStallGate) {
+    pub(crate) fn stall_next_fill_for_test(path: &Path, gate: FillStallGate) {
         *STALL_FILL_TARGET
             .lock()
             .expect("fill stall target poisoned") = Some((path.to_path_buf(), gate));
