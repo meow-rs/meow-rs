@@ -116,9 +116,10 @@ pub use socket_protect::{
 };
 pub use system_dns_journal::{
     decode_system_dns_backup_journal, encode_system_dns_backup_journal,
-    encode_system_dns_backup_journal_for_target, parse_system_dns_backup_sidecar,
-    read_system_dns_backup_journal, system_dns_backup_journal_matches_target,
-    system_dns_journal_payload_is_usable, SystemDnsBackupJournal, SystemDnsJournalState,
+    encode_system_dns_backup_journal_for_install, encode_system_dns_backup_journal_for_target,
+    parse_system_dns_backup_sidecar, read_system_dns_backup_journal,
+    system_dns_backup_journal_matches_target, system_dns_journal_payload_is_usable,
+    SystemDnsBackupInstallIdentity, SystemDnsBackupJournal, SystemDnsJournalState,
 };
 pub use system_dns_path::canonicalize_or_resolve_dangling;
 pub use system_dns_state::{
