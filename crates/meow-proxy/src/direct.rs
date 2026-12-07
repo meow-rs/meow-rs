@@ -623,11 +623,23 @@ impl ProxyAdapter for DirectAdapter {
                         sockets.push((key, extra));
                     }
                 }
+                // A fallback whose socket class could not be bound is not a
+                // viable candidate at all. Drop it here rather than letting
+                // the first-write path skip it later and mask the original
+                // output error with a bookkeeping failure.
+                let fallback_candidates = candidates[index + 1..]
+                    .iter()
+                    .copied()
+                    .filter(|candidate| {
+                        let key = udp_socket_key(candidate.ip());
+                        sockets.iter().any(|(existing, _)| *existing == key)
+                    })
+                    .collect();
                 return Ok(Box::new(DirectPacketConn {
                     sockets,
                     bound: Some(std::sync::Mutex::new(DirectUdpBound {
                         current: addr,
-                        candidates: candidates[index + 1..].iter().copied().collect(),
+                        candidates: fallback_candidates,
                         proven: false,
                     })),
                 }));
