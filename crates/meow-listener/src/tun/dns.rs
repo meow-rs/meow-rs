@@ -9967,12 +9967,19 @@ options edns0
             )
             .unwrap()
             .unwrap();
-            assert_eq!(generation_b, 2);
+            assert!(
+                control_a.generation() < generation_b,
+                "cancelled install A must be older than visible install B"
+            );
             assert!(super::has_complete_guard_frame(&fs::read(&active).unwrap()));
             // The fixed slot is externally moved back to cancelled install
             // A's valid target-bound journal while B's complete guard remains
             // visible and B's identity-bound cold archive survives.
-            fs::write(&sidecar, install_bound_target_journal(&target, user_a, 1)).unwrap();
+            fs::write(
+                &sidecar,
+                install_bound_target_journal(&target, user_a, control_a.generation()),
+            )
+            .unwrap();
             drop(backup_b);
             drop(registration_b);
 
@@ -10033,7 +10040,10 @@ options edns0
             )
             .unwrap()
             .unwrap();
-            assert_eq!(generation_b, 2);
+            assert!(
+                control_a.generation() < generation_b,
+                "cancelled install A must be older than successful install B"
+            );
             restore_owned(&backup_b, generation_b).unwrap();
             drop(registration_b);
 
@@ -10047,11 +10057,11 @@ options edns0
                 .filter_map(|journal| journal.install.map(|install| install.generation))
                 .collect();
             assert!(
-                surviving_installs.contains(&1),
+                surviving_installs.contains(&control_a.generation()),
                 "cleanup must not delete cancelled install A's independent archive; generations present: {surviving_installs:?}"
             );
             assert!(
-                !surviving_installs.contains(&2),
+                !surviving_installs.contains(&generation_b),
                 "successful install B's own archive remains eligible for cleanup"
             );
             reset_generations();
@@ -10121,7 +10131,7 @@ options edns0
             let real_b = root.join("real-b-journal");
             let target = super::canonical_target(&active);
             let user = b"nameserver 192.0.2.1\n";
-            fs::write(&real_a, encoded_target_journal(&target, user)).unwrap();
+            fs::write(&real_a, install_bound_target_journal(&target, user, 1)).unwrap();
             fs::write(
                 &real_b,
                 encoded_target_journal(Path::new("/foreign/b.conf"), b"nameserver 192.0.2.2\n"),
@@ -11118,15 +11128,7 @@ options edns0
                 super::guard_content("198.18.0.2".parse().unwrap(), 1),
             )
             .unwrap();
-            fs::write(
-                &sidecar,
-                meow_common::encode_system_dns_backup_journal_for_target(
-                    meow_common::SystemDnsJournalState::Guarded,
-                    target.as_os_str().as_encoded_bytes(),
-                    user,
-                ),
-            )
-            .unwrap();
+            fs::write(&sidecar, install_bound_target_journal(&target, user, 1)).unwrap();
             fail_next_dirsync_for_test(&sidecar);
 
             assert!(
@@ -11274,15 +11276,7 @@ options edns0
                 super::guard_content("198.18.0.2".parse().unwrap(), 1),
             )
             .unwrap();
-            fs::write(
-                &sidecar,
-                meow_common::encode_system_dns_backup_journal_for_target(
-                    meow_common::SystemDnsJournalState::Guarded,
-                    target.as_os_str().as_encoded_bytes(),
-                    user,
-                ),
-            )
-            .unwrap();
+            fs::write(&sidecar, install_bound_target_journal(&target, user, 1)).unwrap();
             let vacated = root.join(format!(
                 "resolv.conf.meow-backup.vacated.{}.0",
                 std::process::id()
