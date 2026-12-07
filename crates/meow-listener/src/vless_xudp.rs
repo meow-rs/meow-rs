@@ -1030,8 +1030,6 @@ async fn run_xudp_flow(
     // outbound under `dns.direct-nameserver` re-resolves and connect()s
     // elsewhere, and keying on it would attribute those replies to a
     // source nothing was sent to.
-    let dialed_ip = conn.local_udp_destination(dst_addr).map(|a| a.ip());
-
     // Reply reader, writer, flush watch and idle deadline — ALL polled
     // as plain futures inside THIS task: whichever ends first retires
     // the flow, and a task abort drops BOTH arms plus the conn guard —
@@ -1063,6 +1061,11 @@ async fn run_xudp_flow(
                 }
                 Err(_) => break,
             };
+            // Read the conn's evidence at attribution time: an unproven
+            // DIRECT candidate can advance on the first write after this
+            // flow was admitted, so an admission-time snapshot would
+            // misattribute replies from the peer that actually succeeded.
+            let dialed_ip = conn.local_udp_destination(dst_addr).map(|a| a.ip());
             let wire_source = reply_source(&target, dialed_ip, src);
             // Reserve exactly the frame's bytes before allocating/copying
             // it; encoding first would pay the allocation while the meter
@@ -1487,7 +1490,7 @@ mod tests {
         closes: AtomicUsize,
         writes: AtomicUsize,
         inject: tokio::sync::broadcast::Sender<(Bytes, SocketAddr)>,
-        local_dest: Option<SocketAddr>,
+        local_dest: std::sync::Mutex<Option<SocketAddr>>,
     }
 
     struct HarnessProbeConn {
@@ -1529,7 +1532,7 @@ mod tests {
 
         fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
             let _ = requested;
-            self.probe.local_dest
+            *self.probe.local_dest.lock().unwrap()
         }
     }
 
@@ -1607,7 +1610,7 @@ mod tests {
             closes: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             inject: tokio::sync::broadcast::channel(64).0,
-            local_dest,
+            local_dest: std::sync::Mutex::new(local_dest),
         });
         let mut trie = meow_trie::DomainTrie::new();
         for (host, ip) in hosts {
@@ -1911,6 +1914,19 @@ mod tests {
                 "10.99.0.1:15353".parse().unwrap(),
             ))
             .unwrap();
+
+        // First-write fallback can move the real peer after flow admission.
+        // Evidence is re-read per reply, so the replacement peer rewrites too;
+        // an admission-time snapshot would leave this as a raw IP forever.
+        *probe.local_dest.lock().unwrap() = Some("10.99.0.3:15353".parse().unwrap());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        probe
+            .inject
+            .send((
+                Bytes::from_static(b"fallback"),
+                "10.99.0.3:15354".parse().unwrap(),
+            ))
+            .unwrap();
         let frames = client.collect_frames(Duration::from_millis(500)).await;
         let by_payload = |want: &[u8]| {
             frames.iter().find_map(|f| match f {
@@ -1935,6 +1951,24 @@ mod tests {
             XudpAddr::Ipv4("10.99.0.1".parse().unwrap()),
             "the pre-dial resolution must NOT rewrite once evidence comes from the conn: {other:?}"
         );
+
+        let fallback = frames
+            .iter()
+            .find_map(|f| match f {
+                XudpFrame::Keep {
+                    target: Some(t),
+                    payload: Some(p),
+                    ..
+                } if p.as_ref() == b"fallback" => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the fallback-peer frame; frames={frames:?}"));
+        assert_eq!(
+            fallback.addr,
+            XudpAddr::Domain("probe.test".into()),
+            "the replacement peer must rewrite at reply-attribution time: {fallback:?}"
+        );
+        assert_eq!(fallback.port, 15354);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

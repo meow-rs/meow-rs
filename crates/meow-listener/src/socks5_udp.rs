@@ -630,18 +630,11 @@ async fn run_session(
     // Otherwise keep the requested IP as the match. A name-bound
     // association with no peer evidence has only a write placeholder;
     // the association itself supplies the reply source attribution.
-    let reply_match_ip = if conn.udp_target_is_delegated() {
-        conn.local_udp_destination(dst_addr)
-            .map(|peer| peer.ip().to_canonical())
-    } else {
-        match conn.local_udp_destination(dst_addr) {
-            Some(peer) => Some(peer.ip().to_canonical()),
-            None if dst_addr.ip().is_unspecified() && metadata.domain_udp_target().is_some() => {
-                None
-            }
-            None => Some(dst_addr.ip().to_canonical()),
-        }
-    };
+    // Peer evidence is read when each reply is attributed, not once at
+    // admission: DIRECT may advance an unproven first-write candidate before
+    // the first response arrives. Only the delegated/literal classification
+    // is stable association state.
+    let target_delegated = conn.udp_target_is_delegated();
     let reply_host = metadata
         .domain_udp_target()
         .filter(|_| claimed.is_none())
@@ -654,6 +647,20 @@ async fn run_session(
             while let Ok((m, src)) = conn.read_packet(&mut rbuf).await {
                 let mut out: UdpFrame = SmallVec::new();
                 let src_ip = src.ip().to_canonical();
+                let reply_match_ip = if target_delegated {
+                    conn.local_udp_destination(dst_addr)
+                        .map(|peer| peer.ip().to_canonical())
+                } else {
+                    match conn.local_udp_destination(dst_addr) {
+                        Some(peer) => Some(peer.ip().to_canonical()),
+                        None if dst_addr.ip().is_unspecified()
+                            && metadata.domain_udp_target().is_some() =>
+                        {
+                            None
+                        }
+                        None => Some(dst_addr.ip().to_canonical()),
+                    }
+                };
                 match (fake_ip, &reply_host) {
                     // With local evidence of the dialed peer, restore the
                     // fake-IP source only for that peer. Without evidence the
@@ -2194,7 +2201,7 @@ dns:
     struct DialedPeerProbe {
         writes: std::sync::Mutex<Vec<(Vec<u8>, SocketAddr)>>,
         inject: tokio::sync::broadcast::Sender<(Vec<u8>, SocketAddr)>,
-        local_dest: SocketAddr,
+        local_dest: std::sync::Mutex<SocketAddr>,
         delegated: bool,
     }
 
@@ -2238,7 +2245,7 @@ dns:
         }
         fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
             let _ = requested;
-            (!self.probe.delegated).then_some(self.probe.local_dest)
+            (!self.probe.delegated).then_some(*self.probe.local_dest.lock().unwrap())
         }
 
         fn udp_target_is_delegated(&self) -> bool {
@@ -2324,7 +2331,7 @@ dns:
         let probe = Arc::new(DialedPeerProbe {
             writes: std::sync::Mutex::new(Vec::new()),
             inject: tokio::sync::broadcast::channel(8).0,
-            local_dest: dialed,
+            local_dest: std::sync::Mutex::new(dialed),
             delegated: false,
         });
         let proxy = Arc::new(DialedPeerProxy {
@@ -2420,6 +2427,18 @@ dns:
         let (from, payload) = recv_via(&relay, &app).await;
         assert_eq!(from, "10.99.0.1:15355".parse().unwrap());
         assert_eq!(payload, b"pre-dial");
+
+        // First-write fallback can move the real peer after admission. The
+        // attribution path must re-read evidence per reply: the replacement
+        // peer is the one entitled to fake-IP restoration.
+        *probe.local_dest.lock().unwrap() = "10.99.0.4:15353".parse().unwrap();
+        probe
+            .inject
+            .send((b"fallback".to_vec(), "10.99.0.4:15356".parse().unwrap()))
+            .unwrap();
+        let (from, payload) = recv_via(&relay, &app).await;
+        assert_eq!(from, SocketAddr::new(fake_ip, 15356));
+        assert_eq!(payload, b"fallback");
     }
 
     /// A rule-scan IP is not peer evidence when the successful association
@@ -2432,7 +2451,7 @@ dns:
         let probe = Arc::new(DialedPeerProbe {
             writes: std::sync::Mutex::new(Vec::new()),
             inject: tokio::sync::broadcast::channel(8).0,
-            local_dest: "10.99.0.2:15353".parse().unwrap(),
+            local_dest: std::sync::Mutex::new("10.99.0.2:15353".parse().unwrap()),
             delegated: true,
         });
         let proxy = Arc::new(DialedPeerProxy {
@@ -2553,7 +2572,7 @@ dns:
         let probe = Arc::new(DialedPeerProbe {
             writes: std::sync::Mutex::new(Vec::new()),
             inject: tokio::sync::broadcast::channel(8).0,
-            local_dest: SocketAddr::new(pre_resolved, 15353),
+            local_dest: std::sync::Mutex::new(SocketAddr::new(pre_resolved, 15353)),
             delegated: false,
         });
         let proxy = Arc::new(DialedPeerProxy {
