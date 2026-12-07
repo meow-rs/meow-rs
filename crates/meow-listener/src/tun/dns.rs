@@ -2113,7 +2113,10 @@ pub(crate) mod linux {
         let directory = fs::File::open(parent).map_err(|error| {
             io::Error::new(
                 error.kind(),
-                format!("open parent directory {} for durability sync: {error}", parent.display()),
+                format!(
+                    "open parent directory {} for durability sync: {error}",
+                    parent.display()
+                ),
             )
         })?;
         directory.sync_all().map_err(|error| {
@@ -2123,7 +2126,6 @@ pub(crate) mod linux {
             )
         })
     }
-
 
     #[cfg(test)]
     static STALL_FILL_TARGET: std::sync::Mutex<Option<(PathBuf, FillStallGate)>> =
@@ -2874,11 +2876,10 @@ pub(crate) mod linux {
             }
         }
         if let Some(first) = found.first() {
-            if found
-                .iter()
-                .all(|candidate| candidate.journal.payload == first.journal.payload
-                    && candidate.journal.state == first.journal.state)
-            {
+            if found.iter().all(|candidate| {
+                candidate.journal.payload == first.journal.payload
+                    && candidate.journal.state == first.journal.state
+            }) {
                 return Ok(Some(first.clone()));
             }
             super::warn!(
@@ -4310,8 +4311,7 @@ pub(crate) mod linux {
                     std::thread::sleep(RESTORE_RETRY_INTERVAL);
                     let attempt: io::Result<bool> = (|| {
                         let _file = lock_resolv_conf_file_for_restore()?;
-                        let _transfer_lock =
-                            ResolvConfTransferLock::acquire_bounded(&backup.path)?;
+                        let _transfer_lock = ResolvConfTransferLock::acquire_bounded(&backup.path)?;
                         if !overwrite_still_owned(&backup)? {
                             return Ok(false);
                         }
@@ -4623,9 +4623,8 @@ pub(crate) mod linux {
         use super::{
             backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
-            cancel_before_fill_for_test, cancel_next_write_to_for_test,
-            fail_next_dirsync_for_test, fail_next_rename_with_ebusy_for_test,
-            fail_next_write_to_for_test, install_guard_at,
+            cancel_before_fill_for_test, cancel_next_write_to_for_test, fail_next_dirsync_for_test,
+            fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
             new_fill_stall_gate, replace_file_if_current_at, restore_owned,
             stall_next_fill_for_test, write_backup_journal, LinuxGuardInstallControl, MARKER,
         };
@@ -5436,7 +5435,6 @@ pub(crate) mod linux {
             let _ = fs::remove_dir_all(root);
         }
 
-
         /// The legacy in-place restore wrote the user payload first and
         /// truncated second. When the payload is only a few bytes shorter
         /// than the guard frame, a crash between those steps leaves a hybrid
@@ -5488,9 +5486,6 @@ pub(crate) mod linux {
             assert_eq!(fs::read(&active).unwrap(), hybrid);
             let _ = fs::remove_dir_all(root);
         }
-
-
-
 
         /// Pre-canonical cleanups deleted the sidecar link itself, stranding
         /// the resolved journal object — and every archive beside it — in a
@@ -6479,7 +6474,6 @@ pub(crate) mod linux {
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
-
 
         /// A network manager can replace a plain resolv.conf by a symlink in
         /// the canonicalize/read race. Even when the linked generated file
@@ -7552,16 +7546,10 @@ options edns0
             )
             .unwrap();
 
-            let backup = backup_and_set_at(
-                "198.18.0.2".parse().unwrap(),
-                2,
-                active.clone(),
-                sidecar.clone(),
-            )
-            .unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar).unwrap();
             assert_ne!(
-                backup.content,
-                payload,
+                backup.content, payload,
                 "a byte shape any legitimate edit can reproduce must never attribute \
                  the targetless journal — the payload is operator evidence, not a baseline"
             );
@@ -7716,7 +7704,6 @@ options edns0
             super::vacate_verify_delete(&path, |bytes| bytes == b"mine");
             assert!(!path.exists(), "owned evidence is deleted");
         }
-
     }
 }
 
