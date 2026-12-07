@@ -308,10 +308,17 @@ impl ProxyConn for DirectConn {
 // UDP wrapper
 struct DirectPacketConn {
     socket: UdpSocket,
-    /// `Some` when a name-resolved target pinned the write destination
-    /// (a chained `UdpTarget::Name`, issue #657). The socket itself stays
+    /// `Some` when a name-resolved target pinned the write destination.
+    /// Until the first payload send succeeds, a definite output failure
+    /// advances to the next resolved candidate; the socket itself stays
     /// unconnected so second-endpoint replies remain readable.
-    bound: Option<SocketAddr>,
+    bound: Option<std::sync::Mutex<DirectUdpBound>>,
+}
+
+struct DirectUdpBound {
+    current: SocketAddr,
+    candidates: std::collections::VecDeque<SocketAddr>,
+    proven: bool,
 }
 
 #[async_trait]
@@ -321,10 +328,26 @@ impl ProxyPacketConn for DirectPacketConn {
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
-        match self.bound {
-            // The write pin is advisory-only: the socket is deliberately
-            // unconnected, so `send_to` preserves unfiltered receive semantics.
-            Some(bound) => self.socket.send_to(buf, bound).await.map_err(MeowError::Io),
+        match &self.bound {
+            Some(bound) => loop {
+                let dest = bound.lock().unwrap().current;
+                match self.socket.send_to(buf, dest).await {
+                    Ok(n) => {
+                        bound.lock().unwrap().proven = true;
+                        return Ok(n);
+                    }
+                    Err(e) => {
+                        let mut state = bound.lock().unwrap();
+                        if state.proven {
+                            return Err(MeowError::Io(e));
+                        }
+                        let Some(next) = state.candidates.pop_front() else {
+                            return Err(MeowError::Io(e));
+                        };
+                        state.current = next;
+                    }
+                }
+            },
             // The socket's family follows the canonical peer
             // (`bind_udp_for_peer`), so a mapped destination is sent as IPv4.
             None => self
@@ -363,8 +386,8 @@ impl ProxyPacketConn for DirectPacketConn {
     /// pinned writes go to the resolved peer; unpinned `send_to` goes exactly
     /// to the canonical requested address.
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
-        Some(match self.bound {
-            Some(bound) => bound,
+        Some(match &self.bound {
+            Some(bound) => bound.lock().unwrap().current,
             None => meow_common::canonical_socket_addr(requested),
         })
     }
@@ -396,11 +419,27 @@ impl PollPacketConn for DirectPacketConn {
         buf: &[u8],
         addr: &SocketAddr,
     ) -> std::task::Poll<Result<usize>> {
-        match self.bound {
-            // Same arms as `write_packet`: pinned writes target the resolved
-            // peer while remaining unconnected; unbound writes use the
-            // canonical caller address.
-            Some(bound) => self.socket.poll_send_to(cx, buf, bound),
+        match &self.bound {
+            Some(bound) => loop {
+                let dest = bound.lock().unwrap().current;
+                match self.socket.poll_send_to(cx, buf, dest) {
+                    std::task::Poll::Ready(Ok(n)) => {
+                        bound.lock().unwrap().proven = true;
+                        return std::task::Poll::Ready(Ok(n));
+                    }
+                    std::task::Poll::Ready(Err(e)) => {
+                        let mut state = bound.lock().unwrap();
+                        if state.proven {
+                            return std::task::Poll::Ready(Err(MeowError::Io(e)));
+                        }
+                        let Some(next) = state.candidates.pop_front() else {
+                            return std::task::Poll::Ready(Err(MeowError::Io(e)));
+                        };
+                        state.current = next;
+                    }
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                }
+            },
             None => self
                 .socket
                 .poll_send_to(cx, buf, meow_common::canonical_socket_addr(*addr)),
@@ -495,8 +534,13 @@ impl ProxyAdapter for DirectAdapter {
         // and the caller's main-resolved write address is ignored.
         if metadata.domain_udp_target().is_some() || self.direct_resolver_applies(metadata) {
             let mut last_err = None;
-            for addr in self.resolve_targets(metadata).await? {
-                let addr = meow_common::canonical_socket_addr(addr);
+            let candidates: Vec<_> = self
+                .resolve_targets(metadata)
+                .await?
+                .into_iter()
+                .map(meow_common::canonical_socket_addr)
+                .collect();
+            for (index, addr) in candidates.iter().copied().enumerate() {
                 let socket = match meow_common::bind_udp_for_peer(addr.ip()).await {
                     Ok(s) => s,
                     Err(e) => {
@@ -526,7 +570,11 @@ impl ProxyAdapter for DirectAdapter {
                 meow_common::enlarge_udp_recv_buffer(&socket);
                 return Ok(Box::new(DirectPacketConn {
                     socket,
-                    bound: Some(addr),
+                    bound: Some(std::sync::Mutex::new(DirectUdpBound {
+                        current: addr,
+                        candidates: candidates[index + 1..].iter().copied().collect(),
+                        proven: false,
+                    })),
                 }));
             }
             return Err(MeowError::Io(last_err.unwrap_or_else(|| {
@@ -1022,6 +1070,41 @@ mod tests {
             .expect("read");
         assert_eq!(&buf[..n], b"ping");
         assert_eq!(src, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        echo_task.await.unwrap();
+    }
+
+    /// The dial-time connect probe cannot prove output viability on every
+    /// platform. The first real payload write on the flow socket is itself
+    /// the final proof: a definite failure advances to the next candidate.
+    #[tokio::test]
+    async fn udp_first_write_failure_advances_candidates_without_connecting() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            let (n, src) = echo.recv_from(&mut buf).await.unwrap();
+            echo.send_to(&buf[..n], src).await.unwrap();
+        });
+        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let conn = DirectPacketConn {
+            socket,
+            bound: Some(std::sync::Mutex::new(DirectUdpBound {
+                current: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), port),
+                candidates: [SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]
+                    .into_iter()
+                    .collect(),
+                proven: false,
+            })),
+        };
+        conn.write_packet(b"ping", &"0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("first-write fallback reaches loopback");
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), conn.read_packet(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping");
         echo_task.await.unwrap();
     }
 
