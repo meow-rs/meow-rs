@@ -2213,12 +2213,12 @@ mod tests {
         assert!(Arc::ptr_eq(&pin.select(Arc::clone(&newer)), &newer));
         let flow_retained = pin.clone();
         drop(pin);
-        drop(flow_retained);
         assert_eq!(
             Arc::strong_count(&predecessor),
             1,
-            "a released setup pin must not keep the predecessor resolver alive"
+            "a flow-retained released setup pin must not keep the predecessor resolver alive"
         );
+        drop(flow_retained);
     }
 
     #[cfg(target_os = "linux")]
