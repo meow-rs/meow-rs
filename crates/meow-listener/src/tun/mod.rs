@@ -374,52 +374,21 @@ fn linux_network_preexisted(
     preexisting.contains(&network)
 }
 
-/// The pre-open address evidence for one device attempt. Ownership of a
-/// network is provable only against this snapshot's shape; the failure modes
-/// are deliberately asymmetric because leaking an address meow added is
-/// recoverable operator work while deleting one the operator owned is not.
-#[cfg(target_os = "linux")]
-enum LinuxNetworkSnapshot {
-    /// The device did not exist before the builder opened it: every network
-    /// the install placed on it is meow-installed teardown work.
-    FreshDevice,
-    /// The persistent device pre-existed. Exact networks (address plus
-    /// prefix) absent from this list are meow-installed; everything else is
-    /// operator state, and a different prefix is a different kernel address
-    /// object rather than ownership evidence.
-    Preexisting(Vec<netconfig_rs::ipnet::IpNet>),
-    /// The snapshot itself failed, so ownership is unprovable and nothing
-    /// may be retired. Reading no snapshot as an empty snapshot — the old
-    /// shape — inverted this asymmetry and treated every operator network
-    /// as meow-installed.
-    Unknown,
-}
-
 /// Decide which device networks this generation may retire, as exact kernel
-/// networks (address plus prefix). Exact-address ownership is deliberately
-/// pessimistic against a proven snapshot: an unobserved or prefix-mismatched
-/// network is treated as meow-installed because the builder is about to
-/// replace the device's address set — but only because the snapshot itself
-/// is known to be complete.
+/// networks (address plus prefix). The evidence list is read from the opened
+/// interface itself before meow mutates it; enumeration failure aborts the
+/// attempt before the first mutation rather than degrading ownership to
+/// either "everything" or "nothing".
 #[cfg(target_os = "linux")]
 fn linux_owned_networks(
-    snapshot: &LinuxNetworkSnapshot,
+    preexisting: &[netconfig_rs::ipnet::IpNet],
     ipv4: netconfig_rs::ipnet::IpNet,
     ipv6: Option<netconfig_rs::ipnet::IpNet>,
 ) -> Vec<netconfig_rs::ipnet::IpNet> {
-    let candidates = std::iter::once(ipv4).chain(ipv6);
-    match snapshot {
-        LinuxNetworkSnapshot::FreshDevice => candidates.collect(),
-        LinuxNetworkSnapshot::Preexisting(preexisting) => candidates
-            .filter(|network| !linux_network_preexisted(preexisting, *network))
-            .collect(),
-        LinuxNetworkSnapshot::Unknown => {
-            warn!(
-                "tun device address snapshot failed before the device opened;                  ownership of its networks is unprovable, so teardown will leave                  them attached rather than risk deleting operator state"
-            );
-            Vec::new()
-        }
-    }
+    std::iter::once(ipv4)
+        .chain(ipv6)
+        .filter(|network| !linux_network_preexisted(preexisting, *network))
+        .collect()
 }
 
 /// Last-field device owner for route teardown. Its Drop runs after the
@@ -736,7 +705,7 @@ impl TunListener {
         let mut if_index: Option<u32> = None;
         let mut system_dns_registration = None;
         #[cfg(target_os = "linux")]
-        let mut preexisting_networks = LinuxNetworkSnapshot::Unknown;
+        let mut preexisting_networks = Vec::new();
 
         for attempt in 0..MAX_TUN_RETRIES {
             let name = device_name_for_attempt(cfg.device.as_deref(), attempt);
@@ -755,27 +724,6 @@ impl TunListener {
             let name_for_closure = name.clone();
             #[cfg(target_os = "windows")]
             let wintun_file = wintun_file.clone();
-
-            // A same-named persistent Linux device is opened rather than
-            // created. Snapshot the networks it already carries before the
-            // builder's address mutation: teardown may retire only networks
-            // absent from this snapshot. Exact network identity (address plus
-            // prefix) is ownership evidence; a different prefix is a distinct
-            // kernel address object.
-            #[cfg(target_os = "linux")]
-            let attempt_preexisting_networks = match name.as_deref() {
-                Some(name) => match netconfig_rs::Interface::try_from_name(name) {
-                    Ok(interface) => match interface.addresses() {
-                        Ok(networks) => LinuxNetworkSnapshot::Preexisting(networks),
-                        Err(_) => LinuxNetworkSnapshot::Unknown,
-                    },
-                    Err(netconfig_rs::Error::InterfaceNotFound) => {
-                        LinuxNetworkSnapshot::FreshDevice
-                    }
-                    Err(_) => LinuxNetworkSnapshot::Unknown,
-                },
-                None => LinuxNetworkSnapshot::FreshDevice,
-            };
 
             // Publish this attempt's exact device addresses and capture
             // ranges before the blocking builder can assign either address.
@@ -828,10 +776,18 @@ impl TunListener {
                 .take()
                 .expect("each attempt registers its exclusions before building");
             match tokio::task::spawn_blocking(move || -> (
-                io::Result<(tun_rs::AsyncDevice, u32)>,
+                io::Result<(
+                    tun_rs::AsyncDevice,
+                    u32,
+                    Vec<netconfig_rs::ipnet::IpNet>,
+                )>,
                 meow_common::SystemDnsRegistration,
             ) {
-                let outcome: io::Result<(tun_rs::AsyncDevice, u32)> = (|| {
+                let outcome: io::Result<(
+                    tun_rs::AsyncDevice,
+                    u32,
+                    Vec<netconfig_rs::ipnet::IpNet>,
+                )> = (|| {
                 let make = |offload: bool| {
                 let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
                 // The system stack takes TSO/GRO aggregates: one NAT
@@ -842,15 +798,20 @@ impl TunListener {
                 }
                 #[cfg(not(target_os = "linux"))]
                 let _ = offload;
-                // On Windows the listener assigns the addresses itself
-                // once the adapter exists: the ones the builder sets
-                // would start out tentative.
-                #[cfg(not(target_os = "windows"))]
+                // Windows assigns addresses after the adapter exists because
+                // builder-assigned ones start out tentative. Linux does the
+                // same for ownership: builder assignment would happen before
+                // the opened interface's exact ifindex could be enumerated.
+                #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
                 {
                     builder = builder.ipv4(addr, prefix, None);
                     if let Some(v6) = inet6 {
                         builder = builder.ipv6(v6.addr(), v6.prefix_len());
                     }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    builder = builder.enable(false);
                 }
                 if let Some(n) = &name_for_closure {
                     builder = builder.name(n);
@@ -901,13 +862,51 @@ impl TunListener {
                     Ipv4Net::new_assert(addr, prefix),
                     inet6,
                 )?;
-                Ok((device, if_index))
+                #[cfg(target_os = "linux")]
+                let opened_networks = {
+                    let interface = netconfig_rs::Interface::try_from_index(if_index)?;
+                    // This is the ownership boundary: the opened ifindex is
+                    // enumerated before meow's first address mutation. Failure
+                    // aborts the attempt rather than degrading to an empty or
+                    // all-owned snapshot.
+                    let opened_networks = interface.addresses()?;
+                    let v4 = netconfig_rs::ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(
+                        addr, prefix,
+                    ));
+                    let mut added = Vec::new();
+                    let configure = (|| {
+                        interface.add_address(v4)?;
+                        added.push(v4);
+                        if let Some(v6net) = inet6 {
+                            let v6 = netconfig_rs::ipnet::IpNet::V6(
+                                ipnet::Ipv6Net::new_assert(v6net.addr(), v6net.prefix_len()),
+                            );
+                            interface.add_address(v6)?;
+                            added.push(v6);
+                        }
+                        device.enabled(true)
+                    })();
+                    if configure.is_err() {
+                        if let Ok(current) = interface.addresses() {
+                            for network in added {
+                                if current.contains(&network) {
+                                    let _ = interface.remove_address(network);
+                                }
+                            }
+                        }
+                    }
+                    configure?;
+                    opened_networks
+                };
+                #[cfg(not(target_os = "linux"))]
+                let opened_networks = Vec::new();
+                Ok((device, if_index, opened_networks))
                 })();
                 (outcome, attempt_registration)
             })
             .await
             {
-                Ok((Ok((d, idx)), registration)) => {
+                Ok((Ok((d, idx, opened_networks)), registration)) => {
                     system_dns_registration = Some(registration);
                     dev_name = d
                         .name()
@@ -918,7 +917,7 @@ impl TunListener {
                     if_index = Some(idx);
                     #[cfg(target_os = "linux")]
                     {
-                        preexisting_networks = attempt_preexisting_networks;
+                        preexisting_networks = opened_networks;
                     }
                     break;
                 }
@@ -2346,43 +2345,25 @@ mod tests {
         let v6: netconfig_rs::ipnet::IpNet = "fd00::1/64".parse().unwrap();
         let v6_other_prefix: netconfig_rs::ipnet::IpNet = "fd00::1/48".parse().unwrap();
         fn owned(
-            snapshot: &super::LinuxNetworkSnapshot,
+            preexisting: &[netconfig_rs::ipnet::IpNet],
             v4: netconfig_rs::ipnet::IpNet,
             v6: netconfig_rs::ipnet::IpNet,
         ) -> Vec<netconfig_rs::ipnet::IpNet> {
-            super::linux_owned_networks(snapshot, v4, Some(v6))
+            super::linux_owned_networks(preexisting, v4, Some(v6))
         }
         assert!(
-            owned(
-                &super::LinuxNetworkSnapshot::Preexisting(vec![v4, v6]),
-                v4,
-                v6
-            )
-            .is_empty(),
-            "exact networks carried before the device opens belong to the operator"
+            owned(&[v4, v6], v4, v6).is_empty(),
+            "exact networks already on the opened interface belong to the operator"
         );
         assert_eq!(
-            owned(
-                &super::LinuxNetworkSnapshot::Preexisting(vec![v4_other_prefix, v6_other_prefix]),
-                v4,
-                v6,
-            ),
+            owned(&[v4_other_prefix, v6_other_prefix], v4, v6),
             vec![v4, v6],
             "a different prefix is a different kernel address object, not ownership evidence"
         );
         assert_eq!(
-            owned(&super::LinuxNetworkSnapshot::Preexisting(vec![]), v4, v6),
+            owned(&[], v4, v6),
             vec![v4, v6],
-            "networks absent from a complete pre-open snapshot are meow-installed teardown work"
-        );
-        assert_eq!(
-            owned(&super::LinuxNetworkSnapshot::FreshDevice, v4, v6),
-            vec![v4, v6],
-            "a device that did not exist before the open owns everything the install placed"
-        );
-        assert!(
-            owned(&super::LinuxNetworkSnapshot::Unknown, v4, v6).is_empty(),
-            "a failed snapshot must never degrade into ownership of operator networks"
+            "networks absent from the opened-interface evidence are meow-installed teardown work"
         );
     }
 
