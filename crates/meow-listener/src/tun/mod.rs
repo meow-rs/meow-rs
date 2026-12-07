@@ -811,7 +811,10 @@ impl TunListener {
                 }
                 #[cfg(target_os = "linux")]
                 {
-                    builder = builder.enable(false);
+                    // Opening a persistent device must not clear IFF_UP: on
+                    // Linux that transition can make the kernel drop every
+                    // static IPv6 address before ownership evidence exists.
+                    builder = builder.inherit_enable_state();
                 }
                 if let Some(n) = &name_for_closure {
                     builder = builder.name(n);
@@ -2181,6 +2184,14 @@ mod tests {
             .is_ok_and(|networks| networks.contains(&network))
     }
 
+    #[cfg(target_os = "linux")]
+    fn interface_is_up_for_test(name: &str) -> bool {
+        std::fs::read_to_string(format!("/sys/class/net/{name}/flags"))
+            .ok()
+            .and_then(|flags| u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).ok())
+            .is_some_and(|flags| flags & 1 != 0)
+    }
+
     /// Linux cannot treat a missing OS-resolver redirect as an active guard:
     /// both the file-algebra error and a cancelled/not-active install must
     /// fail TUN startup rather than let readiness report a silent illusory
@@ -2389,10 +2400,14 @@ mod tests {
             return;
         }
         let name = "meowpersist0";
-        let expected: netconfig_rs::ipnet::IpNet = "172.31.250.1/30".parse().unwrap();
-        if !interface_has_network_for_test(name, expected) {
+        let expected_v4: netconfig_rs::ipnet::IpNet = "172.31.250.1/30".parse().unwrap();
+        let expected_v6: netconfig_rs::ipnet::IpNet = "fd00:250::2/64".parse().unwrap();
+        if !interface_is_up_for_test(name)
+            || !interface_has_network_for_test(name, expected_v4)
+            || !interface_has_network_for_test(name, expected_v6)
+        {
             eprintln!(
-                "SKIP persistent-TUN probe: preconfigure it with:                  ip tuntap add dev {name} mode tun && ip addr add 172.31.250.1/30 dev {name}"
+                "SKIP persistent-TUN probe: preconfigure it with:                  ip tuntap add dev {name} mode tun && ip addr add 172.31.250.1/30 dev {name} && ip -6 addr add fd00:250::2/64 dev {name} && ip link set {name} up"
             );
             return;
         }
@@ -2441,10 +2456,16 @@ mod tests {
         let _ = run.await;
         let _ = timeout(Duration::from_secs(5), core_done.wait_for(|done| *done)).await;
         assert!(
-            interface_has_network_for_test(name, expected),
-            "the operator-preconfigured persistent-device address must survive listener teardown"
+            interface_has_network_for_test(name, expected_v4),
+            "the operator-preconfigured persistent-device IPv4 address must survive listener teardown"
         );
-        eprintln!("PERSISTENT_TUN_PROBE_OK: {expected} on {name} survived listener teardown");
+        assert!(
+            interface_has_network_for_test(name, expected_v6),
+            "opening the persistent device must not clear IFF_UP and sacrifice the operator's static IPv6 address"
+        );
+        eprintln!(
+            "PERSISTENT_TUN_PROBE_OK: {expected_v4} and {expected_v6} on {name} survived listener teardown"
+        );
     }
 
     /// Linux guard ownership is an intent-launch epoch. The sequence number
