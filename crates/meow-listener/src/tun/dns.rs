@@ -498,12 +498,16 @@ mod guard_identity_tests {
         );
         assert_eq!(persisted, vec!["AFTER-COMMIT-UUID".to_string()]);
         let snapshot = meow_common::system_dns_state_snapshot();
-        assert!(!snapshot
-            .guard_covered_services
-            .contains("BEFORE-COMMIT-UUID"));
-        assert!(snapshot
-            .guard_covered_services
-            .contains("AFTER-COMMIT-UUID"));
+        assert!(
+            !snapshot
+                .guard_covered_services
+                .contains("BEFORE-COMMIT-UUID")
+        );
+        assert!(
+            snapshot
+                .guard_covered_services
+                .contains("AFTER-COMMIT-UUID")
+        );
     }
 
     /// Pin the exact P0 interleaving without changing the host's real DNS:
@@ -883,9 +887,9 @@ mod macos {
     use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
     use core_foundation_sys::base::{Boolean, CFGetTypeID, CFRelease, CFTypeRef};
     use core_foundation_sys::dictionary::{
-        kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreateMutable,
-        CFDictionaryCreateMutableCopy, CFDictionaryGetValue, CFDictionaryRemoveValue,
-        CFDictionarySetValue,
+        CFDictionaryCreateMutable, CFDictionaryCreateMutableCopy, CFDictionaryGetValue,
+        CFDictionaryRemoveValue, CFDictionarySetValue, kCFTypeDictionaryKeyCallBacks,
+        kCFTypeDictionaryValueCallBacks,
     };
     use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
     use system_configuration_sys::network_configuration::{
@@ -1372,8 +1376,8 @@ mod macos {
     mod write_api_tests {
         use super::*;
         use std::collections::{HashMap, HashSet};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct FakeService {
             has_protocol: bool,
@@ -1923,13 +1927,15 @@ mod networksetup {
         fn check_exit_accepts_only_exit_zero() {
             assert!(check_exit("-setdnsservers", Some(0), "", "").is_ok());
             assert!(check_exit("-getdnsservers", Some(0), "9.9.9.9\n", "").is_ok());
-            assert!(check_exit(
-                "-getdnsservers",
-                Some(0),
-                "There aren't any DNS Servers set on Ethernet.\n",
-                ""
-            )
-            .is_ok());
+            assert!(
+                check_exit(
+                    "-getdnsservers",
+                    Some(0),
+                    "There aren't any DNS Servers set on Ethernet.\n",
+                    ""
+                )
+                .is_ok()
+            );
         }
 
         #[test]
@@ -2859,32 +2865,31 @@ pub(crate) mod linux {
     /// derive. The only derivation-independent locations are the fixed
     /// sidecar's own parent and the archived target's parent; the canonical
     /// sidecar parent deliberately does not count because it is reachable
-    /// only while the sidecar link still exists. The index write is
-    /// best-effort: failure leaves the archive itself preserved, exactly as
-    /// before, while a stale entry is just a harmless `read_dir` miss.
-    fn remember_archive_dir(sidecar: &Path, archive: &Path, foreign_target: &[u8]) {
+    /// only while the sidecar link still exists. For a directory startup
+    /// cannot otherwise enumerate the index write is part of archive
+    /// durability: without it the copy would be undiscoverable after the
+    /// sidecar link disappears, so the caller must fail before writing it.
+    fn remember_archive_dir(
+        sidecar: &Path,
+        archive: &Path,
+        foreign_target: &[u8],
+    ) -> io::Result<()> {
         let Some(parent) = archive.parent() else {
-            return;
+            return Ok(());
         };
         let parent = canonical_target(parent);
         let foreign_target = PathBuf::from(std::ffi::OsStr::from_bytes(foreign_target));
         let logical_parent = sidecar.parent().map(canonical_target);
         let target_parent = foreign_target.parent().map(canonical_target);
         if Some(&parent) == logical_parent.as_ref() || Some(&parent) == target_parent.as_ref() {
-            return;
+            return Ok(());
         }
         let mut dirs = read_archive_dir_index(sidecar);
         if dirs.contains(&parent) {
-            return;
+            return Ok(());
         }
         dirs.push(parent);
-        if let Err(error) = write_archive_dir_index(sidecar, &dirs) {
-            tracing::warn!(
-                "tun dns-guard: could not record archive directory in {}: {error}; \
-                 the archive itself remains preserved",
-                archive_dir_index_path(sidecar).display()
-            );
-        }
+        write_archive_dir_index(sidecar, &dirs)
     }
 
     #[derive(Clone)]
@@ -3039,7 +3044,7 @@ pub(crate) mod linux {
             // Index before the archive write: an orphan index entry is
             // harmless, while the reverse order has a crash window in which
             // the only copy exists in a directory nothing can enumerate.
-            remember_archive_dir(sidecar, &archive, foreign_target);
+            remember_archive_dir(sidecar, &archive, foreign_target)?;
             return write_file_atomically(
                 &archive,
                 &meow_common::encode_system_dns_backup_journal_for_target(
@@ -4715,12 +4720,13 @@ pub(crate) mod linux {
     #[cfg(test)]
     mod tests {
         use super::{
-            backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
-            cancel_after_fill_for_test, cancel_after_write_begins_for_test,
-            cancel_before_fill_for_test, cancel_next_write_to_for_test, fail_next_dirsync_for_test,
+            LinuxGuardInstallControl, MARKER, backup_and_set_at,
+            cancel_after_fill_and_fail_rollback_for_test, cancel_after_fill_for_test,
+            cancel_after_write_begins_for_test, cancel_before_fill_for_test,
+            cancel_next_write_to_for_test, fail_next_dirsync_for_test,
             fail_next_rename_with_ebusy_for_test, fail_next_write_to_for_test, install_guard_at,
             new_fill_stall_gate, replace_file_if_current_at, restore_owned,
-            stall_next_fill_for_test, write_backup_journal, LinuxGuardInstallControl, MARKER,
+            stall_next_fill_for_test, write_backup_journal,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -4828,10 +4834,12 @@ pub(crate) mod linux {
             let _backup =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
                     .unwrap();
-            assert!(fs::symlink_metadata(&active)
-                .unwrap()
-                .file_type()
-                .is_symlink());
+            assert!(
+                fs::symlink_metadata(&active)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             assert!(fs::read(&target).unwrap().starts_with(MARKER.as_bytes()));
             let _ = fs::remove_dir_all(root);
         }
@@ -4861,9 +4869,11 @@ pub(crate) mod linux {
 
             let _backup =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar).unwrap();
-            assert!(fs::read(&real_target)
-                .unwrap()
-                .starts_with(MARKER.as_bytes()));
+            assert!(
+                fs::read(&real_target)
+                    .unwrap()
+                    .starts_with(MARKER.as_bytes())
+            );
             assert!(
                 !super::witness_path_for(&real_target).exists(),
                 "recovery must consume the witness beside the kernel-resolved target"
@@ -6544,6 +6554,60 @@ pub(crate) mod linux {
             restore_owned(&backup, generation).unwrap();
             assert_eq!(fs::read(&target_x).unwrap(), user_x);
             reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r22 P1-6 red: the companion index is the only post-link-deletion
+        /// discovery path for an archive in an independent filesystem. When
+        /// that index write fails, archiving must fail before the only copy
+        /// is moved somewhere startup cannot enumerate.
+        #[test]
+        fn an_unindexed_independent_archive_aborts_before_the_copy_is_written() {
+            let root = std::env::temp_dir().join(format!(
+                "meow-resolvconf-unindexed-archive-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let link_dir = root.join("linkdir");
+            let backup_dir = root.join("backupdir");
+            let target_dir = root.join("targetdir");
+            fs::create_dir_all(&link_dir).unwrap();
+            fs::create_dir_all(&backup_dir).unwrap();
+            fs::create_dir_all(&target_dir).unwrap();
+            let target_x = target_dir.join("resolv.conf.x");
+            let target_y = target_dir.join("resolv.conf.y");
+            fs::write(&target_x, b"nameserver 192.0.2.1\n").unwrap();
+            fs::write(&target_y, b"nameserver 203.0.113.10\n").unwrap();
+            let logical_sidecar = link_dir.join("resolv.conf.meow-backup");
+            let canonical_sidecar = backup_dir.join("canonical-backup");
+            let target_x_bytes = super::canonical_target(&target_x)
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            fs::write(
+                &canonical_sidecar,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    &target_x_bytes,
+                    b"nameserver 192.0.2.1\n",
+                ),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&canonical_sidecar, &logical_sidecar).unwrap();
+            let fixed = super::read_backup_journal(&logical_sidecar)
+                .unwrap()
+                .expect("the linked fixed journal must decode");
+            fail_next_write_to_for_test(&super::archive_dir_index_path(&logical_sidecar));
+
+            assert!(
+                super::archive_foreign_backup_journal(&logical_sidecar, &target_y, Some(&fixed))
+                    .is_err(),
+                "an archive directory that cannot be indexed must fail loudly"
+            );
+            assert!(
+                !super::target_archive_path(&logical_sidecar, &target_x_bytes).exists(),
+                "no undiscoverable archive copy may be written after the index failure"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
