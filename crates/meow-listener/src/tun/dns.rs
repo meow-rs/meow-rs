@@ -2935,7 +2935,13 @@ pub(crate) mod linux {
     fn read_backup_journal(path: &Path) -> io::Result<Option<BackupJournal>> {
         match read_regular_file_no_follow(path) {
             Ok(bytes) => Ok(meow_common::decode_system_dns_backup_journal(&bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.kind() == io::ErrorKind::InvalidInput
+                    || error.raw_os_error() == Some(libc::ELOOP) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
@@ -5094,7 +5100,7 @@ pub(crate) mod linux {
                     "resolv.conf backup sidecar link retargeted before install completion",
                 ));
             }
-            if stable_regular_file_bytes(&self.sidecar)? != *journal_bytes {
+            if stable_regular_file_bytes(published)? != *journal_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "resolv.conf backup journal changed before install completion",
@@ -7683,7 +7689,7 @@ pub(crate) mod linux {
             )
             .unwrap();
             std::os::unix::fs::symlink(&canonical_sidecar, &logical_sidecar).unwrap();
-            let fixed = super::read_backup_journal(&logical_sidecar)
+            let fixed = super::read_backup_journal(&canonical_sidecar)
                 .unwrap()
                 .expect("the linked fixed journal must decode");
 
@@ -7920,7 +7926,7 @@ pub(crate) mod linux {
             )
             .unwrap();
             std::os::unix::fs::symlink(&canonical_sidecar, &logical_sidecar).unwrap();
-            let fixed = super::read_backup_journal(&logical_sidecar)
+            let fixed = super::read_backup_journal(&canonical_sidecar)
                 .unwrap()
                 .expect("the linked fixed journal must decode");
             fail_next_write_to_for_test(&super::archive_dir_index_path(&logical_sidecar));
