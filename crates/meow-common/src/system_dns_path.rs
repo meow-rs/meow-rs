@@ -234,7 +234,8 @@ mod tests {
 
         let resolved = canonicalize_or_resolve_dangling(&logical);
         assert_ne!(
-            resolved, target,
+            resolved.as_os_str().as_encoded_bytes(),
+            target.as_os_str().as_encoded_bytes(),
             "a trailing slash makes the file-as-final-component path ENOTDIR"
         );
         assert!(
@@ -259,7 +260,8 @@ mod tests {
 
         let resolved = canonicalize_or_resolve_dangling(&logical);
         assert_ne!(
-            resolved, target,
+            resolved.as_os_str().as_encoded_bytes(),
+            target.as_os_str().as_encoded_bytes(),
             "a trailing /. makes the file-as-final-component path ENOTDIR"
         );
         assert!(
