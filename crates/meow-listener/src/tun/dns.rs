@@ -2610,8 +2610,23 @@ pub(crate) mod linux {
     /// Prefix equality alone does not prove that shape; validate the surviving
     /// suffix against the frame grammar so an ordinary complete configuration
     /// that merely reuses the payload as its first lines is not confiscated.
+    ///
+    /// The evidence is only what survives the overlay, never what the overlay
+    /// destroyed. Charset-shaped fragments are not evidence at all: digits,
+    /// dots and hex letters are exactly what resolver configurations are made
+    /// of, and even fixed bytes stop proving anything once only a few of them
+    /// participate — a `search corp-end\n` line ends with the end marker's own
+    /// last five bytes, so a present-day configuration can satisfy a tail
+    /// fragment by pure coincidence of ordinary editing. The single frame
+    /// line no ordinary configuration can contain is the complete end marker;
+    /// it is always the frame's final bytes, so requiring its full survival
+    /// puts every one of its bytes into the comparison regardless of the
+    /// frame's generation, owner or address lengths.
     fn is_payload_overlay_on_guard_frame(current: &[u8], payload_len: usize) -> bool {
         if payload_len == 0 || payload_len >= current.len() {
+            return false;
+        }
+        if payload_len + GENERATION_END.len() > current.len() {
             return false;
         }
 
@@ -5434,10 +5449,14 @@ pub(crate) mod linux {
         /// The legacy in-place restore wrote the user payload first and
         /// truncated second. When the payload is only a few bytes shorter
         /// than the guard frame, a crash between those steps leaves a hybrid
-        /// whose tail fragment is too short to carry any complete guard
-        /// marker — the journal must still win over the byte shape.
+        /// whose surviving tail is too short to carry the complete end
+        /// marker. That fragment proves nothing: ordinary configurations end
+        /// with the same bytes whenever a search domain happens to finish in
+        /// `-end`, so the payload must never be confiscated on this shape.
+        /// The undecidable file is simply the present configuration — the
+        /// journaled payload stays on disk as operator evidence.
         #[test]
-        fn legacy_restoring_journal_beats_a_tail_only_hybrid() {
+        fn legacy_restoring_journal_cannot_prove_a_tail_only_hybrid() {
             let (root, active, sidecar) = fixture("legacy-restoring-tail");
             let guard = super::guard_content("198.18.0.2".parse().unwrap(), 1);
             // Exactly eight bytes shorter than the guard frame: the surviving
@@ -5450,7 +5469,7 @@ pub(crate) mod linux {
             user.extend(std::iter::repeat_n(b'x', padding));
             user.push(b'\n');
             assert_eq!(user.len(), target_len);
-            let mut hybrid = guard;
+            let mut hybrid = guard.clone();
             hybrid[..user.len()].copy_from_slice(&user);
             fs::write(&active, &hybrid).unwrap();
             fs::write(
@@ -5469,16 +5488,17 @@ pub(crate) mod linux {
                 sidecar.clone(),
             )
             .unwrap();
-            assert_eq!(
+            assert_ne!(
                 backup.content, user,
-                "the intact legacy journal outranks a hybrid whose tail carries no complete marker"
+                "a tail fragment too short for the complete end marker must never \
+                 confiscate the journaled payload"
             );
-            let journal = meow_common::read_system_dns_backup_journal(&sidecar)
-                .unwrap()
-                .expect("the upgrade must not overwrite the legacy recovery journal");
-            assert_eq!(journal.payload, user);
+            assert_eq!(
+                backup.content, hybrid,
+                "the undecidable file is the present configuration, garbage tail and all"
+            );
             assert!(super::restore_unlocked(&backup).unwrap());
-            assert_eq!(fs::read(&active).unwrap(), user);
+            assert_eq!(fs::read(&active).unwrap(), hybrid);
             let _ = fs::remove_dir_all(root);
         }
 
@@ -5492,13 +5512,9 @@ pub(crate) mod linux {
             reset_generations();
             let (root, active, sidecar) = fixture("restoring-transition-order");
             let guard = super::guard_content("198.18.0.2".parse().unwrap(), 1);
-            let target_len = guard.len() - 8;
-            let mut user = b"nameserver 192.0.2.1\n".to_vec();
-            let padding = target_len - user.len() - 2;
-            user.push(b'#');
-            user.extend(std::iter::repeat_n(b'x', padding));
-            user.push(b'\n');
-            assert_eq!(user.len(), target_len);
+            // A short payload leaves the complete end marker surviving in the
+            // hybrid tail — the only byte shape that can prove the overlay.
+            let user = b"nameserver 192.0.2.1\n".to_vec();
             let mut hybrid = guard;
             hybrid[..user.len()].copy_from_slice(&user);
             fs::write(&active, &hybrid).unwrap();
@@ -6578,6 +6594,62 @@ pub(crate) mod linux {
                 "a payload that does not byte-bind to the hybrid must not be confiscated"
             );
             assert_eq!(backup.content, super::public_recovery_payload());
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// A complete present-day configuration must never be confiscated as
+        /// a guard-frame overlay, however unlucky its tail bytes are. Here the
+        /// old payload ends in `search corp`; the user then completed the
+        /// domain to `search corp-end`, so the 109-byte present configuration
+        /// shares its last bytes `-end\n` with a 109-byte legacy guard frame.
+        /// With only those few tail bytes participating, grammar matching
+        /// alone cannot tell the edit apart from an interrupted restore.
+        #[test]
+        fn targetless_restoring_journal_rejects_a_config_sharing_only_the_frame_tail() {
+            let (root, active, sidecar) = fixture("targetless-tail-collision");
+            // The legacy ownerless frame shape: no owner line, one-digit
+            // generation, the default guard address.
+            let legacy_frame = b"# Generated by meow-rs TUN dns-guard\n\
+                # meow-rs-guard-generation: 1\n\
+                nameserver 198.18.0.2\n\
+                # meow-rs-guard-end\n"
+                .as_slice();
+            let head = b"nameserver 10.1.1.1\nsearch corp";
+            let padding = legacy_frame.len() - head.len() - b"-end\n".len() - 2;
+            let mut payload = b"#".to_vec();
+            payload.extend(std::iter::repeat_n(b'x', padding));
+            payload.push(b'\n');
+            payload.extend_from_slice(head);
+            let mut current = payload.clone();
+            current.extend_from_slice(b"-end\n");
+            assert_eq!(current.len(), legacy_frame.len());
+            assert_eq!(
+                current[payload.len()..],
+                legacy_frame[payload.len()..],
+                "the fixture must reproduce the exact tail-byte collision"
+            );
+            fs::write(&active, &current).unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal(
+                    meow_common::SystemDnsJournalState::Restoring,
+                    &payload,
+                ),
+            )
+            .unwrap();
+
+            let backup = backup_and_set_at("198.18.0.2".parse().unwrap(), 2, active, sidecar)
+                .unwrap();
+            assert_ne!(
+                backup.content,
+                payload,
+                "a present-day configuration that merely shares tail bytes with a guard \
+                 frame is not evidence of an interrupted restore"
+            );
+            assert_eq!(
+                backup.content, current,
+                "the complete unmarked configuration is the baseline, not the stale payload"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
