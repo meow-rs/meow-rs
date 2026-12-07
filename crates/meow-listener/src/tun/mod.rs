@@ -919,6 +919,8 @@ impl TunListener {
                     {
                         preexisting_networks = opened_networks;
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = opened_networks;
                     break;
                 }
                 Ok((Err(e), registration)) => {
