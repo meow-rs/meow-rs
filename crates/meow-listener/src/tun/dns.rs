@@ -10028,7 +10028,7 @@ options edns0
                 "198.18.0.3".parse().unwrap(),
                 &control_b,
                 meow_common::begin_system_dns_guard_install(BTreeSet::new()),
-                active.clone(),
+                active,
                 sidecar,
             )
             .unwrap()

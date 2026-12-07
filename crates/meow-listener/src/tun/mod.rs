@@ -3368,7 +3368,7 @@ mod tests {
         release_fill_stall_for_test(&gate);
 
         let readiness = tokio::time::timeout(Duration::from_secs(10), ready_rx).await;
-        let readiness = readiness.ok().and_then(|joined| joined.ok());
+        let readiness = readiness.ok().and_then(Result::ok);
         if !run.is_finished() {
             run.abort();
         }
