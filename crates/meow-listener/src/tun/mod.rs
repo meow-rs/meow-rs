@@ -374,6 +374,22 @@ fn linux_network_preexisted(
     preexisting.contains(&network)
 }
 
+/// Decide which device networks this generation may retire. Exact-address
+/// ownership is deliberately pessimistic: an unobserved or prefix-mismatched
+/// network is treated as meow-installed because the builder is about to
+/// replace the device's address set.
+#[cfg(target_os = "linux")]
+fn linux_address_retirement_ownership(
+    preexisting: &[netconfig_rs::ipnet::IpNet],
+    ipv4: netconfig_rs::ipnet::IpNet,
+    ipv6: Option<netconfig_rs::ipnet::IpNet>,
+) -> (bool, bool) {
+    (
+        !linux_network_preexisted(preexisting, ipv4),
+        ipv6.is_some_and(|network| !linux_network_preexisted(preexisting, network)),
+    )
+}
+
 /// Last-field device owner for route teardown. Its Drop runs after the
 /// policy/main-table route guards and outbound binding have already been
 /// dropped, but before its retained adapter clone is released. On Linux the
@@ -1023,10 +1039,7 @@ impl TunListener {
                             ))
                         })
                     });
-                    (
-                        !linux_network_preexisted(&preexisting_networks, v4),
-                        v6.is_some_and(|net| !linux_network_preexisted(&preexisting_networks, net)),
-                    )
+                    linux_address_retirement_ownership(&preexisting_networks, v4, v6)
                 };
                 #[cfg(not(target_os = "linux"))]
                 let (retire_ipv4, retire_ipv6) = (true, true);
@@ -2079,6 +2092,13 @@ mod tests {
         bytes.is_ok_and(|bytes| bytes == original)
     }
 
+    #[cfg(target_os = "linux")]
+    fn interface_has_network_for_test(name: &str, network: netconfig_rs::ipnet::IpNet) -> bool {
+        netconfig_rs::Interface::try_from_name(name)
+            .and_then(|interface| interface.addresses())
+            .is_ok_and(|networks| networks.contains(&network))
+    }
+
     /// Linux cannot treat a missing OS-resolver redirect as an active guard:
     /// both the file-algebra error and a cancelled/not-active install must
     /// fail TUN startup rather than let readiness report a silent illusory
@@ -2235,6 +2255,112 @@ mod tests {
             &preexisting,
             netconfig_rs::ipnet::IpNet::V4("172.19.0.1/24".parse().unwrap())
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_address_retirement_preserves_exact_preexisting_networks() {
+        let v4: netconfig_rs::ipnet::IpNet = "172.19.0.1/30".parse().unwrap();
+        let v4_other_prefix: netconfig_rs::ipnet::IpNet = "172.19.0.1/24".parse().unwrap();
+        let v6: netconfig_rs::ipnet::IpNet = "fd00::1/64".parse().unwrap();
+        let v6_other_prefix: netconfig_rs::ipnet::IpNet = "fd00::1/48".parse().unwrap();
+        assert_eq!(
+            super::linux_address_retirement_ownership(&[v4, v6], v4, Some(v6)),
+            (false, false),
+            "exact networks carried before the device opens belong to the operator"
+        );
+        assert_eq!(
+            super::linux_address_retirement_ownership(
+                &[v4_other_prefix, v6_other_prefix],
+                v4,
+                Some(v6),
+            ),
+            (true, true),
+            "a different prefix is a different kernel address object, not ownership evidence"
+        );
+        assert_eq!(
+            super::linux_address_retirement_ownership(&[], v4, Some(v6)),
+            (true, true),
+            "networks absent from the pre-open snapshot are meow-installed teardown work"
+        );
+    }
+
+    /// End-to-end ownership evidence for the persistent-device case: the
+    /// device and exact address are operator state before meow opens them,
+    /// so aborting the listener may tear down meow's pumps while leaving that
+    /// address — and its kernel-connected route — attached to the persistent
+    /// device for the next owner. The device is intentionally prepared outside
+    /// the test with `ip tuntap`, matching how operators create persistent TUNs.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persistent_preconfigured_device_address_survives_teardown() {
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!(
+                "SKIP persistent-TUN probe: set MEOW_TEST_REAL_TUN=1 to enable                  (opens a preconfigured persistent TUN in this network namespace)"
+            );
+            return;
+        }
+        if !std::path::Path::new("/dev/net/tun").exists() {
+            eprintln!("SKIP persistent-TUN probe: /dev/net/tun unavailable");
+            return;
+        }
+        let name = "meowpersist0";
+        let expected: netconfig_rs::ipnet::IpNet = "172.31.250.1/30".parse().unwrap();
+        if !interface_has_network_for_test(name, expected) {
+            eprintln!(
+                "SKIP persistent-TUN probe: preconfigure it with:                  ip tuntap add dev {name} mode tun && ip addr add 172.31.250.1/30 dev {name}"
+            );
+            return;
+        }
+
+        let tunnel = crate::test_rule_tunnel();
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let listener = super::TunListener::new(
+            tunnel,
+            super::TunListenerConfig {
+                device: Some(name.into()),
+                mtu: 1500,
+                inet4_address: "172.31.250.1/30".parse().unwrap(),
+                inet6_address: None,
+                auto_route: false,
+                route_scope: super::TunRouteScope::Global,
+                outbound_interface: None,
+                dns_hijack: false,
+                udp_timeout: Duration::from_secs(60),
+                max_connections: 0,
+                stack: super::TunStack::Lwip,
+            },
+            "persistent-address-probe".into(),
+        )
+        .with_readiness_signal(ready_tx);
+        let run = tokio::spawn(listener.run());
+        let mut core_done = match timeout(Duration::from_secs(15), ready_rx).await {
+            Ok(Ok(super::TunReady::Ready { core_done, .. })) => core_done,
+            Ok(Ok(super::TunReady::Failed(error))) => {
+                let outcome = run.await;
+                panic!("persistent-device listener startup failed: {error}; join: {outcome:?}");
+            }
+            Ok(Err(error)) => {
+                run.abort();
+                let _ = run.await;
+                panic!("persistent-device listener readiness channel closed: {error}");
+            }
+            Err(error) => {
+                run.abort();
+                let _ = run.await;
+                panic!("persistent-device listener startup timed out: {error}");
+            }
+        };
+
+        run.abort();
+        let _ = run.await;
+        let _ = timeout(Duration::from_secs(5), core_done.wait_for(|done| *done)).await;
+        assert!(
+            interface_has_network_for_test(name, expected),
+            "the operator-preconfigured persistent-device address must survive listener teardown"
+        );
+        eprintln!("PERSISTENT_TUN_PROBE_OK: {expected} on {name} survived listener teardown");
     }
 
     /// Linux guard ownership is an intent-launch epoch. The sequence number
