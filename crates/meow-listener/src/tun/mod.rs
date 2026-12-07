@@ -141,6 +141,54 @@ pub use outbound_binding::OutboundBinding;
 static PREVIOUS_CORE: tokio::sync::Mutex<Option<tokio::sync::watch::Receiver<bool>>> =
     tokio::sync::Mutex::const_new(None);
 
+/// Serialization for uncancellable macOS/Windows DNS installs. The permit is
+/// acquired inside the blocking install worker and travels with its output;
+/// when a timed-out startup abandons that output, the contained guard drops
+/// (and synchronously restores) before the permit releases the next install.
+#[cfg(not(target_os = "linux"))]
+struct DnsGuardStartupPermit;
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for DnsGuardStartupPermit {
+    fn drop(&mut self) {
+        let (lock, changed) = dns_guard_startup_serialization();
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        changed.notify_one();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn dns_guard_startup_serialization() -> &'static (std::sync::Mutex<bool>, std::sync::Condvar) {
+    static STATE: std::sync::OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn acquire_dns_guard_startup_permit() -> DnsGuardStartupPermit {
+    let (lock, changed) = dns_guard_startup_serialization();
+    let mut busy = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *busy {
+        busy = changed
+            .wait(busy)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    *busy = true;
+    DnsGuardStartupPermit
+}
+
+/// Field order is load-bearing: an abandoned output drops `result` — and
+/// therefore an installed guard's synchronous restore — before `_permit`.
+#[cfg(not(target_os = "linux"))]
+struct DnsGuardStartupOutcome {
+    result: Option<dns::DnsGuard>,
+    permit: DnsGuardStartupPermit,
+}
+
 /// Upper bound on waiting for a previous lwIP core's teardown. Teardown is
 /// a synchronous pcb sweep — well under a second — so this only bounds a
 /// wedged-core scenario; proceeding past it logs loudly because two live
@@ -1411,6 +1459,8 @@ impl TunListener {
         // unchanged: the control token still rolls a cancelled install back,
         // and a startup abort still tears the listener down in the usual
         // order.
+        #[cfg(not(target_os = "linux"))]
+        let mut dns_guard_startup_permit = None;
         let _dns_guard = if cfg.dns_hijack && cfg.auto_route {
             let t_dns = Instant::now();
             let guard = match fake_ip_gateway {
@@ -1441,7 +1491,9 @@ impl TunListener {
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
-                            dns::DnsGuard::setup(addrs)
+                            let permit = acquire_dns_guard_startup_permit();
+                            let result = dns::DnsGuard::setup(addrs);
+                            DnsGuardStartupOutcome { result, permit }
                         }
                     });
                     tokio::pin!(install_join);
@@ -1474,6 +1526,15 @@ impl TunListener {
                             "dns-guard spawn_blocking panicked: {join_err}"
                         )))
                     })?;
+                    #[cfg(not(target_os = "linux"))]
+                    let g = {
+                        let DnsGuardStartupOutcome { result, permit } = g;
+                        dns_guard_startup_permit = Some(permit);
+                        // The live async frame has accepted the install result.
+                        // Releasing the startup permit now does not release the
+                        // guard, which remains owned by this listener generation.
+                        result
+                    };
                     #[cfg(target_os = "linux")]
                     let g = match require_linux_dns_guard(g) {
                         Ok(guard) => guard,
@@ -1565,6 +1626,8 @@ impl TunListener {
         // later `stop_tun` can await real teardown (issue #514). An `Err`
         // return from this function sends `TunReady::Failed` (with the
         // real error) from `run` instead.
+        #[cfg(not(target_os = "linux"))]
+        drop(dns_guard_startup_permit.take());
         if let Some(notifier) = notifier.take() {
             notifier.ready(core_done.clone(), udp_flows);
             debug!("TUN listener '{}' readiness signalled", self.name);
