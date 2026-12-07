@@ -332,18 +332,6 @@ impl DirectPacketConn {
         let key = udp_socket_key(peer);
         sockets.iter().position(|(k, _)| *k == key)
     }
-
-    /// Retire every socket except the proven winner's binding class. Until
-    /// the first payload succeeds all classes must stay open so a parked
-    /// reader is registered on the fallback socket; after that proof the
-    /// extras can never carry this association again.
-    fn retain_proven_socket(&self, peer: std::net::IpAddr) {
-        let key = udp_socket_key(peer);
-        self.sockets
-            .lock()
-            .unwrap()
-            .retain(|(existing, _)| *existing == key);
-    }
 }
 
 struct DirectUdpBound {
@@ -445,7 +433,7 @@ impl PollPacketConn for DirectPacketConn {
     ) -> std::task::Poll<Result<usize>> {
         match &self.bound {
             Some(bound) => {
-                let sockets = self.sockets.lock().unwrap();
+                let mut sockets = self.sockets.lock().unwrap();
                 loop {
                     let (dest, socket_index) = {
                         let mut state = bound.lock().unwrap();
@@ -469,9 +457,14 @@ impl PollPacketConn for DirectPacketConn {
                     };
                     match sockets[socket_index].1.poll_send_to(cx, buf, dest) {
                         std::task::Poll::Ready(Ok(n)) => {
-                            drop(sockets);
+                            // Keep the socket lock across the state update and
+                            // retirement. A concurrent failed first write may
+                            // advance `current` before this success resumes;
+                            // retiring inside the same critical section makes
+                            // the proven peer and its socket class atomic.
                             bound.lock().unwrap().proven = true;
-                            self.retain_proven_socket(dest.ip());
+                            let key = udp_socket_key(dest.ip());
+                            sockets.retain(|(existing, _)| *existing == key);
                             return std::task::Poll::Ready(Ok(n));
                         }
                         std::task::Poll::Ready(Err(e)) => {
@@ -1191,14 +1184,26 @@ mod tests {
         // Park the reply reader before the first write: fallback must leave it
         // registered on the replacement family socket, not stranded on v4.
         let reader_conn = Arc::clone(&conn);
+        let (pending_tx, pending_rx) = tokio::sync::oneshot::channel();
         let reader = tokio::spawn(async move {
             let mut buf = [0u8; 16];
-            reader_conn
-                .read_packet(&mut buf)
-                .await
-                .map(|(n, _)| (n, buf))
+            let mut pending_tx = Some(pending_tx);
+            std::future::poll_fn(|cx| match reader_conn.poll_read_packet(cx, &mut buf) {
+                std::task::Poll::Ready(result) => {
+                    std::task::Poll::Ready(result.map(|(n, _)| (n, buf)))
+                }
+                std::task::Poll::Pending => {
+                    if let Some(tx) = pending_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    std::task::Poll::Pending
+                }
+            })
+            .await
         });
-        tokio::task::yield_now().await;
+        pending_rx
+            .await
+            .expect("reader must reach a registered pending read before the first write");
         conn.write_packet(b"ping", &"0.0.0.0:0".parse().unwrap())
             .await
             .expect("cross-family first-write fallback reaches v6 loopback");
@@ -1214,6 +1219,60 @@ mod tests {
             .unwrap();
         assert_eq!(&buf[..n], b"ping");
         echo_task.await.unwrap();
+    }
+
+    /// Concurrent first writes serialize the proven-state/socket retirement
+    /// critical section. Mixed successful and definitely-failing datagrams
+    /// must never leave `proven` set while the socket for `current` is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn udp_concurrent_first_writes_keep_proven_socket_invariant() {
+        for _ in 0..16 {
+            let v4 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let v6 = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+            let conn = Arc::new(DirectPacketConn {
+                sockets: std::sync::Mutex::new(vec![
+                    (udp_socket_key(Ipv4Addr::LOCALHOST.into()), v4),
+                    (udp_socket_key(Ipv6Addr::LOCALHOST.into()), v6),
+                ]),
+                bound: Some(std::sync::Mutex::new(DirectUdpBound {
+                    current: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+                    candidates: [SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9)]
+                        .into_iter()
+                        .collect(),
+                    proven: false,
+                })),
+            });
+            let barrier = Arc::new(tokio::sync::Barrier::new(9));
+            let mut tasks = Vec::new();
+            for large in [false, true, false, true, false, true, false, true] {
+                let conn = Arc::clone(&conn);
+                let barrier = Arc::clone(&barrier);
+                tasks.push(tokio::spawn(async move {
+                    let payload = if large {
+                        vec![0u8; 70_000]
+                    } else {
+                        b"ok".to_vec()
+                    };
+                    barrier.wait().await;
+                    let _ = conn
+                        .write_packet(&payload, &"0.0.0.0:0".parse().unwrap())
+                        .await;
+                }));
+            }
+            barrier.wait().await;
+            for task in tasks {
+                task.await.unwrap();
+            }
+            let bound = conn.bound.as_ref().unwrap().lock().unwrap();
+            if bound.proven {
+                let sockets = conn.sockets.lock().unwrap();
+                assert!(
+                    DirectPacketConn::socket_index_for(&sockets, bound.current.ip()).is_some(),
+                    "proven peer {} lost its socket class; keys={sockets:?}",
+                    bound.current
+                );
+            }
+        }
     }
 
     /// The dial-time connect probe cannot prove output viability on every
