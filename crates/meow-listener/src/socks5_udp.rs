@@ -630,10 +630,17 @@ async fn run_session(
     // Otherwise keep the requested IP as the match. A name-bound
     // association with no peer evidence has only a write placeholder;
     // the association itself supplies the reply source attribution.
-    let reply_match_ip = match conn.local_udp_destination(dst_addr) {
-        Some(peer) => Some(peer.ip().to_canonical()),
-        None if dst_addr.ip().is_unspecified() && metadata.domain_udp_target().is_some() => None,
-        None => Some(dst_addr.ip().to_canonical()),
+    let reply_match_ip = if conn.udp_target_is_delegated() {
+        conn.local_udp_destination(dst_addr)
+            .map(|peer| peer.ip().to_canonical())
+    } else {
+        match conn.local_udp_destination(dst_addr) {
+            Some(peer) => Some(peer.ip().to_canonical()),
+            None if dst_addr.ip().is_unspecified() && metadata.domain_udp_target().is_some() => {
+                None
+            }
+            None => Some(dst_addr.ip().to_canonical()),
+        }
     };
     let reply_host = metadata
         .domain_udp_target()
@@ -1538,6 +1545,65 @@ mod tests {
         assert_no_dns_query(&direct_dns);
     }
 
+    /// A hosts override is authoritative even when DIRECT has a divergent
+    /// `direct-nameserver` view. The original name remains the rule-match
+    /// identity, but the terminal must write to the hosts-derived answer;
+    /// retaining the name here would re-resolve it to blackhole TEST-NET.
+    #[tokio::test]
+    async fn hosts_override_wins_over_divergent_direct_nameserver() {
+        let main_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw = meow_config::parse_raw_yaml(&format!(
+            "ipv6: false
+hosts:
+  {}: backend.example
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  use-system-hosts: false
+  nameserver: ['{}']
+  direct-nameserver: ['{}']
+",
+            HOST,
+            main_dns.local_addr().unwrap(),
+            direct_dns.local_addr().unwrap()
+        ))
+        .unwrap();
+        let dns =
+            meow_config::parse_dns_from_raw(&raw, None, &HashMap::new(), None, None, None, None)
+                .await
+                .unwrap();
+        let tunnel = Tunnel::new(dns.resolver);
+        tunnel.update_rules(vec![Box::new(DomainRule::new(HOST, "DIRECT"))]);
+        let mut assoc = Association::new(tunnel).await;
+        assoc.send(
+            &UdpTarget::named(HOST, target.local_addr().unwrap().port()),
+            b"hosts-direct",
+        );
+
+        // The alias terminal resolves through the main resolver to the live
+        // loopback target. DIRECT's own resolver view is deliberately
+        // divergent (TEST-NET blackhole) and must never be consulted.
+        assert_eq!(
+            dns_answer(&main_dns, [127, 0, 0, 1]).await,
+            "backend.example"
+        );
+        let (payload, source) = udp_reply(&target).await;
+        assert_eq!(payload, b"hosts-direct");
+        target.send_to(&payload, source).await.unwrap();
+        assoc
+            .reply(
+                SocketAddr::new(
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                    target.local_addr().unwrap().port(),
+                ),
+                b"hosts-direct",
+            )
+            .await;
+        assert_no_dns_query(&direct_dns);
+    }
+
     #[tokio::test]
     async fn literal_only_udp_retries_without_rerouting() {
         let (tunnel, dns, mut writes) = route_fixture(false, false).await;
@@ -2053,45 +2119,30 @@ mod tests {
             }
         });
 
-        let pre_resolved: IpAddr = "192.0.2.1".parse().unwrap();
-        let mut hosts: meow_trie::DomainTrie<meow_dns::HostEntry> = meow_trie::DomainTrie::new();
-        hosts.insert(
-            "echo.test",
-            meow_dns::HostEntry::Addresses(vec![pre_resolved]),
-        );
-        let mut resolver = meow_dns::Resolver::new(
-            vec![],
-            vec![],
-            meow_common::DnsMode::FakeIp,
-            hosts,
-            true,
-            true,
-        );
-        let mut direct_hosts: meow_trie::DomainTrie<meow_dns::HostEntry> =
-            meow_trie::DomainTrie::new();
-        direct_hosts.insert(
-            "echo.test",
-            meow_dns::HostEntry::Addresses(vec![echo_addr.ip()]),
-        );
-        resolver.set_direct_resolver(std::sync::Arc::new(meow_dns::Resolver::new(
-            vec![],
-            vec![],
-            meow_common::DnsMode::Normal,
-            direct_hosts,
-            true,
-            true,
-        )));
-        let pool = std::sync::Arc::new(
-            meow_dns::fakeip::Pool::new(
-                "198.18.0.0/16".parse().unwrap(),
-                std::sync::Arc::new(meow_dns::fakeip::MemoryStore::new(1024)),
-            )
-            .unwrap(),
-        );
-        let fake_ip = pool.lookup("echo.test");
-        resolver.set_fakeip_v4(pool);
-        let resolver = std::sync::Arc::new(resolver);
-
+        let main_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // The pre-dial answer must NOT be a hosts override: hosts answers
+        // are authoritative at the terminal dial and deliberately never reach
+        // the direct resolver. Ordinary upstream evidence preserves the
+        // divergent direct-nameserver shape this test exercises.
+        let raw = meow_config::parse_raw_yaml(&format!(
+            "ipv6: false
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: ['{}']
+  direct-nameserver: ['{}']
+",
+            main_dns.local_addr().unwrap(),
+            direct_dns.local_addr().unwrap()
+        ))
+        .unwrap();
+        let dns =
+            meow_config::parse_dns_from_raw(&raw, None, &HashMap::new(), None, None, None, None)
+                .await
+                .unwrap();
+        let resolver = dns.resolver;
+        let fake_ip = resolver.lookup_ipv4("echo.test").await.unwrap();
         let tunnel = meow_tunnel::Tunnel::new(std::sync::Arc::clone(&resolver));
         let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
         let mut proxies = res.proxies;
@@ -2119,7 +2170,18 @@ mod tests {
         let mut packet: SmallVec<[u8; 1500]> = SmallVec::new();
         encode_udp_header(&mut packet, &dst);
         packet.extend_from_slice(b"direct-ns");
-        let (from, payload) = exchange_via(&tunnel, &relay, &app, &mut nat, &packet).await;
+        handle_client_datagram(
+            tunnel.inner(),
+            &relay,
+            &mut nat,
+            &packet,
+            app.local_addr().unwrap(),
+            &Metadata::default(),
+        )
+        .unwrap();
+        dns_answer(&main_dns, [192, 0, 2, 1]).await;
+        dns_answer(&direct_dns, [127, 0, 0, 1]).await;
+        let (from, payload) = recv_via(&relay, &app).await;
         assert_eq!(from, dst);
         assert_eq!(payload, b"direct-ns");
     }
@@ -2133,6 +2195,7 @@ mod tests {
         writes: std::sync::Mutex<Vec<(Vec<u8>, SocketAddr)>>,
         inject: tokio::sync::broadcast::Sender<(Vec<u8>, SocketAddr)>,
         local_dest: SocketAddr,
+        delegated: bool,
     }
 
     struct DialedPeerConn {
@@ -2175,7 +2238,11 @@ mod tests {
         }
         fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
             let _ = requested;
-            Some(self.probe.local_dest)
+            (!self.probe.delegated).then_some(self.probe.local_dest)
+        }
+
+        fn udp_target_is_delegated(&self) -> bool {
+            self.probe.delegated
         }
     }
 
@@ -2258,6 +2325,7 @@ mod tests {
             writes: std::sync::Mutex::new(Vec::new()),
             inject: tokio::sync::broadcast::channel(8).0,
             local_dest: dialed,
+            delegated: false,
         });
         let proxy = Arc::new(DialedPeerProxy {
             probe: Arc::clone(&probe),
@@ -2354,6 +2422,97 @@ mod tests {
         assert_eq!(payload, b"pre-dial");
     }
 
+    /// A rule-scan IP is not peer evidence when the successful association
+    /// delegated the name. The remote resolver's divergent answer is still
+    /// the association peer, so fake-IP restoration must not compare replies
+    /// against the scan artifact.
+    #[tokio::test]
+    async fn fake_ip_delegated_reply_ignores_rule_scan_peer() {
+        let scan_ip: IpAddr = "10.99.0.1".parse().unwrap();
+        let probe = Arc::new(DialedPeerProbe {
+            writes: std::sync::Mutex::new(Vec::new()),
+            inject: tokio::sync::broadcast::channel(8).0,
+            local_dest: "10.99.0.2:15353".parse().unwrap(),
+            delegated: true,
+        });
+        let proxy = Arc::new(DialedPeerProxy {
+            probe: Arc::clone(&probe),
+            dial_gate: None,
+            health: meow_common::ProxyHealth::new(),
+        });
+        let mut hosts: meow_trie::DomainTrie<meow_dns::HostEntry> = meow_trie::DomainTrie::new();
+        hosts.insert("echo.test", meow_dns::HostEntry::Addresses(vec![scan_ip]));
+        let mut resolver = meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            hosts,
+            true,
+            true,
+        );
+        let pool = std::sync::Arc::new(
+            meow_dns::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                std::sync::Arc::new(meow_dns::fakeip::MemoryStore::new(1024)),
+            )
+            .unwrap(),
+        );
+        let fake_ip = pool.lookup("echo.test");
+        resolver.set_fakeip_v4(pool);
+        let tunnel = meow_tunnel::Tunnel::new(std::sync::Arc::new(resolver));
+        let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+        let mut proxies = res.proxies;
+        proxies.insert(
+            "delegated".into(),
+            Arc::clone(&proxy) as Arc<dyn meow_common::Proxy>,
+        );
+        tunnel.update_proxies(proxies, res.dialer_registry);
+        tunnel.update_rules(vec![
+            Box::new(
+                meow_rules::ipcidr::IpCidrRule::new("10.99.0.1/32", "delegated", false, false)
+                    .unwrap(),
+            ),
+            Box::new(meow_rules::final_rule::FinalRule::new("REJECT")),
+        ]);
+
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let app = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut nat: HashMap<SessionKey, Session> = HashMap::new();
+        let client = app.local_addr().unwrap();
+        let dst = SocketAddr::new(fake_ip, 15353);
+        let mut packet: SmallVec<[u8; 1500]> = SmallVec::new();
+        encode_udp_header(&mut packet, &dst);
+        packet.extend_from_slice(b"probe");
+        handle_client_datagram(
+            tunnel.inner(),
+            &relay,
+            &mut nat,
+            &packet,
+            client,
+            &Metadata::default(),
+        )
+        .unwrap();
+        assert!(
+            eventually(Duration::from_secs(2), || {
+                !probe.writes.lock().unwrap().is_empty()
+            })
+            .await,
+            "session never wrote upstream"
+        );
+        assert_eq!(
+            probe.writes.lock().unwrap()[0].1,
+            SocketAddr::new(scan_ip, 15353)
+        );
+
+        probe
+            .inject
+            .send((b"remote".to_vec(), "203.0.113.12:15354".parse().unwrap()))
+            .unwrap();
+        let (from, payload) = recv_via(&relay, &app).await;
+        assert_eq!(from, SocketAddr::new(fake_ip, 15354));
+        assert_eq!(payload, b"remote");
+    }
+
     /// The fake-IP verdict is admission state. Swapping the resolver to a
     /// generation with no fake-IP pool while the session is still dialing
     /// must not strip restoration from a flow the original generation had
@@ -2395,6 +2554,7 @@ mod tests {
             writes: std::sync::Mutex::new(Vec::new()),
             inject: tokio::sync::broadcast::channel(8).0,
             local_dest: SocketAddr::new(pre_resolved, 15353),
+            delegated: false,
         });
         let proxy = Arc::new(DialedPeerProxy {
             probe: Arc::clone(&probe),

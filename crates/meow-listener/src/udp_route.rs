@@ -41,27 +41,15 @@ pub(crate) async fn dial(
     claimed: Option<SocketAddr>,
     hosts_override: bool,
 ) -> meow_common::Result<(Box<dyn ProxyPacketConn>, SocketAddr)> {
-    // A static hosts result is the dial target, not merely rule-scan evidence.
-    // Host-first wire encoders (VMess/VLESS) would otherwise keep sending the
-    // original name and let the remote resolver discard the local override.
-    // The trigger must be this flow's hosts pre-scan: an ordinary resolver or
-    // sniffed answer plus a stale same-name hosts table must not strip the
-    // name. Classification probes BOTH keying shapes: destination-keyed
-    // groups (consistent-hashing) select on `host` while one is present and
-    // on `dst_ip` otherwise, so the two shapes can land on opposite members.
-    // Retention is sound only when both classify local — the retained-host
-    // dial then keys to the pre-probed local member, which uses `dst_ip`
-    // as-is. Any other combination clears the host: the ip-keyed dial then
-    // matches the post-clearing probe by construction, and no host-first
-    // encoder ever sees a name that would override the hosts answer.
+    // A successful hosts override is authoritative at the terminal dial:
+    // the terminal receives the override literal, never the overridden name.
+    // Retaining the name for split-horizon delegation would let a host-first
+    // encoder or direct terminal re-resolve through a different view and put
+    // an address other than the rule scan's hosts answer on the wire. The
+    // trigger remains this flow's hosts pre-scan: resolver/sniffer evidence
+    // for the same name is not override provenance.
     if hosts_override && metadata.dst_ip.is_some() {
-        let mut probe = metadata.clone();
-        probe.host = Default::default();
-        let post_local = meow_tunnel::rules_dialer::terminal_is_local(proxy, &probe);
-        let pre_local = meow_tunnel::rules_dialer::terminal_is_local(proxy, metadata);
-        if !(pre_local && post_local) {
-            metadata.host = Default::default();
-        }
+        metadata.host = Default::default();
     }
     let conn = inner
         .dial_udp_with_literal_retry(proxy.as_ref(), metadata)
@@ -240,6 +228,10 @@ pub(crate) mod test_support {
             self.writes.send((self.proxy, target)).await.unwrap();
             self.tx.send((buf.to_vec(), reply)).await.unwrap();
             Ok(buf.len())
+        }
+
+        fn udp_target_is_delegated(&self) -> bool {
+            self.name.is_some()
         }
 
         fn local_addr(&self) -> meow_common::Result<SocketAddr> {
@@ -439,10 +431,9 @@ mod tests {
         let _conn = super::dial(tunnel.inner(), &resolved.adapter, &mut metadata, None, true)
             .await
             .unwrap();
-        assert_eq!(
-            metadata.host.as_str(),
-            HOST,
-            "a group ending in a local-resolution terminal must retain the name"
+        assert!(
+            metadata.host.is_empty(),
+            "even a local-resolution terminal must dial the authoritative hosts answer"
         );
     }
 
