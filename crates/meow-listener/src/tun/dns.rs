@@ -3768,16 +3768,44 @@ pub(crate) mod linux {
         archive_foreign_backup_journal(sidecar, current_target, fixed)
     }
 
-    /// Returns whether the journal was newly written and the canonical
-    /// object the publication landed on — the slot binding the install must
-    /// re-verify before the resolver-file fill.
+    struct BackupJournalPublication {
+        /// Whether this install newly wrote the fixed sidecar slot.
+        written: bool,
+        /// Canonical fixed-slot object plus the exact journal bytes when a
+        /// regular journal was actually published there. A foreign non-regular
+        /// occupant deliberately yields `None`: the cold archive remains the
+        /// durable evidence and the foreign object is left untouched.
+        fixed_slot: Option<(PathBuf, Vec<u8>)>,
+    }
+
+    /// Publish a consumed journal into the fixed slot when that slot is a
+    /// regular-file transaction object. `fixed_slot_blocked` means the fixed
+    /// pathname is occupied by a non-regular foreign object (for example a
+    /// FIFO): recovery may consume the already-durable cold archive, but no
+    /// write, rename-over, or deletion of that object is permitted.
     fn publish_archived_backup_journal(
         sidecar: &Path,
         target: &Path,
         fixed: Option<&BackupJournal>,
         fixed_bytes: Option<&[u8]>,
+        fixed_slot_blocked: bool,
         candidate: &BackupJournalCandidate,
-    ) -> io::Result<(bool, PathBuf)> {
+    ) -> io::Result<BackupJournalPublication> {
+        if fixed_slot_blocked {
+            if candidate.fixed || candidate.archive_path.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "non-regular backup sidecar cannot be the durable recovery journal",
+                ));
+            }
+            super::warn!(
+                "tun dns-guard: fixed backup sidecar is a foreign non-regular object; using the cold archive without touching that occupant"
+            );
+            return Ok(BackupJournalPublication {
+                written: false,
+                fixed_slot: None,
+            });
+        }
         // A fixed journal already bound to this target needs no write. Every
         // other consumed candidate must be cemented into the fixed slot
         // *before* the target mutation begins — including a targetless legacy
@@ -3801,7 +3829,15 @@ pub(crate) mod linux {
                 target,
                 fixed_bytes,
             )?;
-            return Ok((false, resolved));
+            let journal_bytes = meow_common::encode_system_dns_backup_journal_for_target(
+                candidate.journal.state,
+                target.as_os_str().as_bytes(),
+                &candidate.journal.payload,
+            );
+            return Ok(BackupJournalPublication {
+                written: false,
+                fixed_slot: Some((resolved, journal_bytes)),
+            });
         }
         // When the fixed slot already holds the very frame being consumed,
         // there is no foreign evidence to preserve: the atomic write below
@@ -3816,7 +3852,15 @@ pub(crate) mod linux {
             target,
             fixed_bytes,
         )?;
-        Ok((true, resolved))
+        let journal_bytes = meow_common::encode_system_dns_backup_journal_for_target(
+            candidate.journal.state,
+            target.as_os_str().as_bytes(),
+            &candidate.journal.payload,
+        );
+        Ok(BackupJournalPublication {
+            written: true,
+            fixed_slot: Some((resolved, journal_bytes)),
+        })
     }
 
     fn archive_foreign_backup_journal(
@@ -5226,9 +5270,14 @@ pub(crate) mod linux {
         reconcile_transfer_orphans_except_at(&canonical_target(&sidecar), None, Some(&sidecar))?;
         reconcile_vacated_evidence_at(&sidecar, &target)?;
         let current = fs::read(&target)?;
+        let mut fixed_slot_blocked = false;
         let fixed_bytes = match read_regular_file_nonblocking(&sidecar, 0, "backup journal") {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                fixed_slot_blocked = true;
+                None
+            }
             Err(error) => return Err(error),
         };
         let fixed_journal = fixed_bytes
@@ -5267,24 +5316,19 @@ pub(crate) mod linux {
             } else {
                 candidate.archive_path.clone()
             };
-            let (written, resolved) = publish_archived_backup_journal(
+            let publication = publish_archived_backup_journal(
                 &sidecar,
                 &target,
                 fixed_journal.as_ref(),
                 fixed_bytes.as_deref(),
+                fixed_slot_blocked,
                 &candidate,
             )?;
-            let journal_bytes = meow_common::encode_system_dns_backup_journal_for_target(
-                candidate.journal.state,
-                target.as_os_str().as_bytes(),
-                &candidate.journal.payload,
-            );
-            Ok::<(Vec<u8>, bool, Option<PathBuf>, PathBuf, Vec<u8>), io::Error>((
+            Ok::<(Vec<u8>, bool, Option<PathBuf>, Option<(PathBuf, Vec<u8>)>), io::Error>((
                 candidate.journal.payload,
-                written,
+                publication.written,
                 archive_path,
-                resolved,
-                journal_bytes,
+                publication.fixed_slot,
             ))
         };
         let mut consumed_archive_path = None;
@@ -5301,10 +5345,10 @@ pub(crate) mod linux {
                          shutdown; recovered the original from the sidecar journal"
                     );
                     fixed_journal_preexisted = candidate.fixed;
-                    let (payload, written, archive_path, resolved, journal_bytes) =
+                    let (payload, written, archive_path, publication_slot) =
                         publish_candidate(candidate)?;
                     consumed_archive_path = archive_path;
-                    published_slot = Some((resolved, journal_bytes));
+                    published_slot = publication_slot;
                     (payload, written)
                 }
                 None => {
@@ -5495,7 +5539,9 @@ pub(crate) mod linux {
             // its v2 identity names this exact canonical target; identity-less
             // legacy frames and mismatched frames are recovery data for someone
             // else (or undecidable), so preservation beats cleanup.
-            remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
+            if backup.sidecar_written || backup.fixed_journal_preexisted {
+                remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
+            }
             remove_target_archive(&backup.sidecar, &backup.target, &backup.content);
             if let Some(archive_path) = &backup.consumed_archive_path {
                 remove_consumed_archive(archive_path, &backup.target, &backup.content);
@@ -9852,6 +9898,77 @@ options edns0
                 fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
                 "the foreign FIFO occupant must survive untouched"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r28 P1-2: when a completed guard dies after its fixed sidecar was
+        /// replaced by a FIFO, the next startup must still be able to consume
+        /// the unique target-bound cold archive. The FIFO is foreign evidence
+        /// and remains untouched; recovery does not need to overwrite the
+        /// fixed slot because the cold archive itself is the durable journal.
+        #[test]
+        fn fifo_fixed_slot_recovers_cold_archive_and_preserves_fifo() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("fifo-fixed-cold-archive");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (first_backup, first_registration, _first_generation) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                fs::read(&active)
+                    .unwrap()
+                    .windows(MARKER.len())
+                    .any(|window| window == MARKER.as_bytes()),
+                "the first guard must be visible before the simulated crash"
+            );
+
+            fs::remove_file(&sidecar).unwrap();
+            let path_c = std::ffi::CString::new(sidecar.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
+            // Dropping the backup releases the kernel ownership lease without
+            // performing rollback, reproducing process death in the guard
+            // window. The registration drop only releases process state; the
+            // resolver files are deliberately left in their crashed shape.
+            drop(first_backup);
+            drop(first_registration);
+
+            let control = LinuxGuardInstallControl::new();
+            let installation = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, registration, generation) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                installation,
+                active.clone(),
+                sidecar.clone(),
+            )
+            .expect("the cold archive must make startup recovery possible")
+            .unwrap();
+            restore_owned(&backup, generation).unwrap();
+
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                user,
+                "the unique target-bound cold archive must supply the restored baseline"
+            );
+            assert!(
+                fs::symlink_metadata(&sidecar)
+                    .unwrap()
+                    .file_type()
+                    .is_fifo(),
+                "the foreign FIFO occupant must survive recovery untouched"
+            );
+            drop(registration);
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
