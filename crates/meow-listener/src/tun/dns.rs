@@ -9540,12 +9540,11 @@ options edns0
             fs::write(&active, user).unwrap();
             fs::write(&real_journal, encoded_target_journal(&target, user)).unwrap();
             std::os::unix::fs::symlink(&real_journal, &sidecar).unwrap();
-            let hook_journal = real_journal.clone();
             run_before_fill_for_test(
                 &active,
                 Box::new(move || {
                     fs::write(
-                        &hook_journal,
+                        &real_journal,
                         encoded_target_journal(
                             Path::new("/foreign/b.conf"),
                             b"nameserver 192.0.2.2\n",
