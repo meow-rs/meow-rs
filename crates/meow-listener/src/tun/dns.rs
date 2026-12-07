@@ -2736,15 +2736,33 @@ pub(crate) mod linux {
     /// the platform contract; these target-keyed copies exist solely so the
     /// guard writer never has to destroy another canonical target's baseline
     /// in order to prepare the current target's first overwrite.
-    fn sha256_hex(bytes: &[u8]) -> String {
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes);
+    fn hex_encode(bytes: &[u8]) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut encoded = String::with_capacity(digest.len() * 2);
-        for byte in digest {
+        let mut encoded = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
             encoded.push(HEX[(byte >> 4) as usize] as char);
             encoded.push(HEX[(byte & 0x0f) as usize] as char);
         }
         encoded
+    }
+
+    fn hex_decode(text: &str) -> Option<Vec<u8>> {
+        if text.is_empty() || text.len() % 2 != 0 {
+            return None;
+        }
+        let value = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        };
+        text.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| Some(value(pair[0])? * 16 + value(pair[1])?))
+            .collect()
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        hex_encode(&<sha2::Sha256 as sha2::Digest>::digest(bytes))
     }
 
     fn target_archive_path_at_base(sidecar_base: &Path, target: &[u8]) -> PathBuf {
@@ -2797,6 +2815,91 @@ pub(crate) mod linux {
             .join(name)
     }
 
+    /// Companion index beside the fixed sidecar pathname. The pathname —
+    /// unlike the canonical sidecar it may currently link to — is part of
+    /// the platform contract and remains scannable after that link is
+    /// deleted. Directory bytes are hex-encoded so every valid Linux path,
+    /// including non-UTF-8 names and names containing newline, round-trips.
+    const ARCHIVE_DIR_INDEX_HEADER: &str = "# meow-rs dns-guard archive-dirs v1";
+
+    fn archive_dir_index_path(sidecar: &Path) -> PathBuf {
+        let mut path = sidecar.as_os_str().to_owned();
+        path.push(".archive-dirs");
+        PathBuf::from(path)
+    }
+
+    fn read_archive_dir_index(sidecar: &Path) -> Vec<PathBuf> {
+        let Ok(bytes) = fs::read(archive_dir_index_path(sidecar)) else {
+            return Vec::new();
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Vec::new();
+        };
+        let mut lines = text.lines();
+        if lines.next() != Some(ARCHIVE_DIR_INDEX_HEADER) {
+            return Vec::new();
+        }
+        let mut dirs = Vec::new();
+        for line in lines {
+            let Some(bytes) = hex_decode(line) else {
+                return Vec::new();
+            };
+            if bytes.contains(&0) {
+                return Vec::new();
+            }
+            let dir = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
+            if !dir.is_absolute() {
+                return Vec::new();
+            }
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
+
+    fn write_archive_dir_index(sidecar: &Path, dirs: &[PathBuf]) -> io::Result<()> {
+        let mut text = String::from(ARCHIVE_DIR_INDEX_HEADER);
+        text.push('\n');
+        for dir in dirs {
+            text.push_str(&hex_encode(dir.as_os_str().as_bytes()));
+            text.push('\n');
+        }
+        write_file_atomically(&archive_dir_index_path(sidecar), text.as_bytes())
+    }
+
+    /// Record an archive directory that the post-link-deletion scan cannot
+    /// derive. The only derivation-independent locations are the fixed
+    /// sidecar's own parent and the archived target's parent; the canonical
+    /// sidecar parent deliberately does not count because it is reachable
+    /// only while the sidecar link still exists. The index write is
+    /// best-effort: failure leaves the archive itself preserved, exactly as
+    /// before, while a stale entry is just a harmless `read_dir` miss.
+    fn remember_archive_dir(sidecar: &Path, archive: &Path, foreign_target: &[u8]) {
+        let Some(parent) = archive.parent() else {
+            return;
+        };
+        let parent = canonical_target(parent);
+        let foreign_target = PathBuf::from(std::ffi::OsStr::from_bytes(foreign_target));
+        let logical_parent = sidecar.parent().map(canonical_target);
+        let target_parent = foreign_target.parent().map(canonical_target);
+        if Some(&parent) == logical_parent.as_ref() || Some(&parent) == target_parent.as_ref() {
+            return;
+        }
+        let mut dirs = read_archive_dir_index(sidecar);
+        if dirs.contains(&parent) {
+            return;
+        }
+        dirs.push(parent);
+        if let Err(error) = write_archive_dir_index(sidecar, &dirs) {
+            tracing::warn!(
+                "tun dns-guard: could not record archive directory in {}: {error}; \
+                 the archive itself remains preserved",
+                archive_dir_index_path(sidecar).display()
+            );
+        }
+    }
+
     #[derive(Clone)]
     struct BackupJournalCandidate {
         journal: BackupJournal,
@@ -2827,6 +2930,11 @@ pub(crate) mod linux {
         if let Some(parent) = target.parent().map(Path::to_path_buf) {
             if !dirs.contains(&parent) {
                 dirs.push(parent);
+            }
+        }
+        for dir in read_archive_dir_index(sidecar) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
             }
         }
         let mut found = Vec::new();
@@ -2940,8 +3048,13 @@ pub(crate) mod linux {
             if foreign_target == current_target.as_os_str().as_bytes() {
                 return Ok(());
             }
+            let archive = target_archive_path(sidecar, foreign_target);
+            // Index before the archive write: an orphan index entry is
+            // harmless, while the reverse order has a crash window in which
+            // the only copy exists in a directory nothing can enumerate.
+            remember_archive_dir(sidecar, &archive, foreign_target);
             return write_file_atomically(
-                &target_archive_path(sidecar, foreign_target),
+                &archive,
                 &meow_common::encode_system_dns_backup_journal_for_target(
                     journal.state,
                     foreign_target,
@@ -6368,6 +6481,87 @@ pub(crate) mod linux {
                 user_x,
                 "a target-keyed archive written by the pre-canonical layout must still be found"
             );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Forward recovery for the independent-sidecar layout: when this
+        /// branch archives a journal beside a canonical sidecar reached
+        /// through a link, deleting that link must not make the archive
+        /// undiscoverable. The fixed sidecar's companion index has to lead
+        /// the scan back to the independent directory.
+        #[test]
+        fn indexed_archive_directory_survives_sidecar_link_deletion() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let root = std::env::temp_dir().join(format!(
+                "meow-resolvconf-indexed-archive-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let link_dir = root.join("linkdir");
+            let backup_dir = root.join("backupdir");
+            let target_dir = root.join("targetdir");
+            fs::create_dir_all(&link_dir).unwrap();
+            fs::create_dir_all(&backup_dir).unwrap();
+            fs::create_dir_all(&target_dir).unwrap();
+            let target_x = target_dir.join("resolv.conf.x");
+            let target_y = target_dir.join("resolv.conf.y");
+            let user_x = b"nameserver 192.0.2.1\n";
+            fs::write(
+                &target_x,
+                super::guard_content("198.18.0.2".parse().unwrap(), 1),
+            )
+            .unwrap();
+            fs::write(&target_y, b"nameserver 203.0.113.10\n").unwrap();
+            let active = link_dir.join("resolv.conf");
+            std::os::unix::fs::symlink(&target_x, &active).unwrap();
+            let logical_sidecar = link_dir.join("resolv.conf.meow-backup");
+            let canonical_sidecar = backup_dir.join("canonical-backup");
+            let target_x_bytes = super::canonical_target(&target_x)
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            fs::write(
+                &canonical_sidecar,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    &target_x_bytes,
+                    user_x,
+                ),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&canonical_sidecar, &logical_sidecar).unwrap();
+            let fixed = super::read_backup_journal(&logical_sidecar)
+                .unwrap()
+                .expect("the linked fixed journal must decode");
+
+            super::archive_foreign_backup_journal(&logical_sidecar, &target_y, Some(&fixed))
+                .unwrap();
+            let archive = super::target_archive_path(&logical_sidecar, &target_x_bytes);
+            assert_eq!(archive.parent(), Some(backup_dir.as_path()));
+            assert!(archive.exists());
+
+            fs::remove_file(&logical_sidecar).unwrap();
+            assert!(
+                super::target_archive_scan_paths(&logical_sidecar, &target_x)
+                    .iter()
+                    .any(|path| path == &archive),
+                "the always-scanned index must rediscover the independent archive directory"
+            );
+
+            let control = LinuxGuardInstallControl::new();
+            let (backup, _registration, generation) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                logical_sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            restore_owned(&backup, generation).unwrap();
+            assert_eq!(fs::read(&target_x).unwrap(), user_x);
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }

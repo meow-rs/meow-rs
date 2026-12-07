@@ -337,7 +337,12 @@ Scope and caveats:
   survives too: `/etc/resolv.conf` still names an address in the fake-ip
   range, so name resolution fails until meow starts again (it recovers
   the original from `/etc/resolv.conf.meow-backup`) or you restore that
-  file by hand.
+  file by hand. When the fixed backup is a symlink, current versions also
+  maintain `/etc/resolv.conf.meow-backup.archive-dirs`, a small index of
+  non-derivable archive directories. That index only covers archives written
+  after it exists: an archive already orphaned by an older version before the
+  sidecar link disappeared cannot be rediscovered automatically, because no
+  persistent record of that independent directory survives.
 
 Verification on a Linux host (or VM). Pick targets *off* the local subnet
 (see above), and make sure `curl` is not itself configured to use a proxy
