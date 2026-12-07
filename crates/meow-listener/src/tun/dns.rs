@@ -3122,13 +3122,15 @@ pub(crate) mod linux {
         });
     }
 
-    fn remove_target_archive(sidecar: &Path, target: &Path) {
+    fn remove_target_archive(sidecar: &Path, target: &Path, payload: &[u8]) {
         // Every removal — derived or scanned — goes through the same
         // vacate-verify-delete algebra: the name alone is never proof of
         // ownership, because an external atomic replacement can occupy any
-        // of these paths between discovery and deletion. Only a journal that
-        // verifiably binds this target may be removed; anything else is
-        // foreign evidence and stays on disk for the operator.
+        // of these paths between discovery and deletion. Only the exact
+        // journal generation being consumed may be removed. Multiple copies
+        // can bind the same target with different payloads; target matching
+        // alone would destroy the very manual-recovery evidence the
+        // fail-closed ambiguity path promised to preserve.
         let target_bytes = target.as_os_str().as_bytes();
         let mut archives = target_archive_lookup_paths(sidecar, target_bytes);
         for scanned in target_archive_scan_paths(sidecar, target) {
@@ -3138,8 +3140,9 @@ pub(crate) mod linux {
         }
         for archive in archives {
             vacate_verify_delete(&archive, |bytes| {
-                meow_common::decode_system_dns_backup_journal(bytes)
-                    .is_some_and(|journal| journal.target.as_deref() == Some(target_bytes))
+                meow_common::decode_system_dns_backup_journal(bytes).is_some_and(|journal| {
+                    journal.target.as_deref() == Some(target_bytes) && journal.payload == payload
+                })
             });
         }
     }
@@ -4151,7 +4154,7 @@ pub(crate) mod linux {
             meow_common::retire_residual_system_dns_guard_exclusions_for_target(&target);
             archive_foreign_backup_journal(&sidecar, &target, fixed_journal.as_ref())?;
             write_backup_journal(&sidecar, &current, &target)?;
-            remove_target_archive(&sidecar, &target);
+            remove_target_archive(&sidecar, &target, &current);
             (current.clone(), true)
         };
 
@@ -4181,7 +4184,7 @@ pub(crate) mod linux {
                 {
                     remove_owned_backup_journal(&sidecar, &target, &content);
                     if consumed_archive_path.is_none() {
-                        remove_target_archive(&sidecar, &target);
+                        remove_target_archive(&sidecar, &target, &content);
                     }
                 }
                 return Err(error);
@@ -4251,7 +4254,7 @@ pub(crate) mod linux {
             // legacy frames and mismatched frames are recovery data for someone
             // else (or undecidable), so preservation beats cleanup.
             remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
-            remove_target_archive(&backup.sidecar, &backup.target);
+            remove_target_archive(&backup.sidecar, &backup.target, &backup.content);
             if let Some(archive_path) = &backup.consumed_archive_path {
                 let _ = fs::remove_file(archive_path);
             }
@@ -4287,7 +4290,7 @@ pub(crate) mod linux {
         if backup.sidecar_written && !backup.fixed_journal_preexisted {
             remove_owned_backup_journal(&backup.sidecar, &backup.target, &backup.content);
             if backup.consumed_archive_path.is_none() {
-                remove_target_archive(&backup.sidecar, &backup.target);
+                remove_target_archive(&backup.sidecar, &backup.target, &backup.content);
             }
         }
         Ok(())
@@ -7813,10 +7816,12 @@ options edns0
                 super::public_recovery_payload(),
                 "conflicting same-target evidence fails closed loudly"
             );
+            assert!(super::restore_unlocked(&backup).unwrap());
             for prefix in ["alpha-backup", "zeta-backup"] {
                 assert!(
                     root.join(format!("{prefix}{suffix}")).exists(),
-                    "ambiguous evidence is manual-recovery data and must survive the install"
+                    "ambiguous evidence is manual-recovery data and must survive install \
+                     and shutdown"
                 );
             }
             let _ = fs::remove_dir_all(root);
