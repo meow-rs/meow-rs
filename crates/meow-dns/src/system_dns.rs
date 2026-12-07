@@ -1338,6 +1338,19 @@ pub(crate) mod linux {
         pub(crate) sidecar: PathBuf,
     }
 
+    /// ASCII marker search over raw file bytes, matching what
+    /// `str::contains` did when the whole file was decoded up front. The
+    /// byte form admits no decoding order: a frame with a valid identity
+    /// head is classified before any damage in its tail can matter.
+    fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
     impl LinuxBackend {
         #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
         pub(crate) fn default_paths() -> Self {
@@ -1543,40 +1556,34 @@ pub(crate) mod linux {
             };
             #[cfg(test)]
             run_after_active_read_hook();
-            let active = match String::from_utf8(active_bytes.clone()) {
-                Ok(active) => active,
-                Err(error) => {
-                    if !active_target_bytes_unchanged(&self.active, &target, &active_bytes) {
-                        return Err(SystemDnsError::Stale);
-                    }
-                    return Err(SystemDnsError::io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        error,
-                    )));
-                }
-            };
-            // Two distinct signals: the file marker says the override has
-            // landed on disk; the registry guard says the install has
-            // begun. Between pre-registration and the rewrite the file is
-            // unmarked, but a cached snapshot outlives the rewrite until the
-            // completion invalidate — a loopback stub admitted here would
-            // keep receiving queries pointed at the overridden system view.
-            let guard_active = active.contains(GUARD_MARKER);
-            if !guard_active && active.contains(PUBLIC_RECOVERY_MARKER) {
-                if !active_target_bytes_unchanged(&self.active, &target, active.as_bytes()) {
+            // Marker and identity signals are byte-level: guard frames are
+            // classified before any text decoding, so damage in the tail of
+            // the file cannot preempt the install-identity check the head
+            // still carries. Only the bytes finally selected as the DNS
+            // source are decoded as resolv.conf text — for a marked frame
+            // that is the journal payload, never the visible override.
+            let guard_active = bytes_contain(&active_bytes, GUARD_MARKER.as_bytes());
+            if !guard_active && bytes_contain(&active_bytes, PUBLIC_RECOVERY_MARKER.as_bytes()) {
+                if !active_target_bytes_unchanged(&self.active, &target, &active_bytes) {
                     return Err(SystemDnsError::Stale);
                 }
                 return Err(SystemDnsError::Empty(Arc::from(
                     "active resolv.conf is meow's public-resolver recovery text",
                 )));
             }
+            // Two distinct signals: the file marker says the override has
+            // landed on disk; the registry guard says the install has
+            // begun. Between pre-registration and the rewrite the file is
+            // unmarked, but a cached snapshot outlives the rewrite until the
+            // completion invalidate — a loopback stub admitted here would
+            // keep receiving queries pointed at the overridden system view.
             let selected = if guard_active {
                 let sidecar = read_sidecar_nonblocking(&self.sidecar);
                 // Even a sidecar-level failure is meaningful only for the
                 // target generation whose marker was sampled. Revalidate before
                 // classifying it so a symlink switch cannot turn that failure
                 // into a cacheable ordinary error instead of a stale retry.
-                if !active_target_bytes_unchanged(&self.active, &target, active.as_bytes()) {
+                if !active_target_bytes_unchanged(&self.active, &target, &active_bytes) {
                     return Err(SystemDnsError::Stale);
                 }
                 let bytes = match sidecar {
@@ -1616,7 +1623,7 @@ pub(crate) mod linux {
                         "guard sidecar baseline belongs to another resolv.conf target",
                     )));
                 }
-                let visible_frame = meow_common::classify_system_dns_guard_frame(active.as_bytes());
+                let visible_frame = meow_common::classify_system_dns_guard_frame(&active_bytes);
                 if !matches!(
                     visible_frame,
                     Some(
@@ -1639,7 +1646,7 @@ pub(crate) mod linux {
                         "guard sidecar baseline is not bound to or adopted by the visible guard install",
                     )));
                 }
-                if !active_target_bytes_unchanged(&self.active, &target, active.as_bytes()) {
+                if !active_target_bytes_unchanged(&self.active, &target, &active_bytes) {
                     return Err(SystemDnsError::Stale);
                 }
                 String::from_utf8(journal.payload).map_err(|_| {
@@ -1648,10 +1655,21 @@ pub(crate) mod linux {
                     ))
                 })?
             } else {
-                if !active_target_bytes_unchanged(&self.active, &target, active.as_bytes()) {
+                if !active_target_bytes_unchanged(&self.active, &target, &active_bytes) {
                     return Err(SystemDnsError::Stale);
                 }
-                active
+                // The unmarked active file is itself the selected source —
+                // this is the only decode of its bytes, so damage here
+                // cannot preempt a guard frame's identity classification.
+                match String::from_utf8(active_bytes.clone()) {
+                    Ok(active) => active,
+                    Err(error) => {
+                        return Err(SystemDnsError::io(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            error,
+                        )));
+                    }
+                }
             };
             let mut servers = parse_resolv_conf(&selected);
             if guard_active {
@@ -1721,10 +1739,10 @@ pub(crate) mod linux {
             let target = fs::canonicalize(active.parent().unwrap())
                 .unwrap()
                 .join("resolv.conf");
-            fs::write(&active, complete_guard_frame(2, "owner-b")).unwrap();
+            fs::write(&active, complete_guard_frame(2, "2222-bbbb")).unwrap();
             fs::write(
                 &sidecar,
-                install_bound_journal(&target, b"nameserver 192.0.2.1\n", 1, "owner-a"),
+                install_bound_journal(&target, b"nameserver 192.0.2.1\n", 1, "1111-aaaa"),
             )
             .unwrap();
 
@@ -1749,10 +1767,10 @@ pub(crate) mod linux {
                 .unwrap()
                 .join("resolv.conf");
             let payload = b"nameserver 192.0.2.1\n";
-            fs::write(&active, complete_guard_frame(2, "owner-b")).unwrap();
+            fs::write(&active, complete_guard_frame(2, "2222-bbbb")).unwrap();
             fs::write(
                 &sidecar,
-                install_bound_journal(&target, payload, 1, "owner-a"),
+                install_bound_journal(&target, payload, 1, "1111-aaaa"),
             )
             .unwrap();
             fs::write(
@@ -1761,7 +1779,7 @@ pub(crate) mod linux {
                     "a".repeat(64),
                     "b".repeat(64)
                 )),
-                install_bound_journal(&target, payload, 2, "owner-b"),
+                install_bound_journal(&target, payload, 2, "2222-bbbb"),
             )
             .unwrap();
 
@@ -1943,7 +1961,7 @@ pub(crate) mod linux {
             .unwrap();
             fs::write(
                 &sidecar,
-                install_bound_journal(&target, b"nameserver 192.0.2.1\n", 1, "owner-a"),
+                install_bound_journal(&target, b"nameserver 192.0.2.1\n", 1, "1111-aaaa"),
             )
             .unwrap();
 
@@ -1952,6 +1970,41 @@ pub(crate) mod linux {
             assert!(
                 matches!(result, Err(SystemDnsError::Empty(_))),
                 "an install-bound journal is not compatible with a legacy visible frame: {result:?}"
+            );
+        }
+
+        /// r32 P1-1 red: discovery reads active bytes, not decoded text. A
+        /// frame whose identity head is intact but whose tail corruption
+        /// includes non-UTF8 bytes still carries a parseable install
+        /// identity, so the identity-matching fixed journal must supply the
+        /// baseline. Decoding the whole file before classification would
+        /// reject the frame for damage that never touches the head.
+        #[test]
+        fn valid_identity_head_with_non_utf8_tail_still_validates_the_journal() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            let target = fs::canonicalize(active.parent().unwrap())
+                .unwrap()
+                .join("resolv.conf");
+            let mut frame = format!(
+                "{GUARD_MARKER}\n# meow-rs-guard-generation: 2\n# meow-rs-guard-owner: 2222-bbbb\n"
+            )
+            .into_bytes();
+            frame.extend_from_slice(&[0xff, 0xfe, b'\n']);
+            fs::write(&active, &frame).unwrap();
+            fs::write(
+                &sidecar,
+                install_bound_journal(&target, b"nameserver 192.0.2.1\n", 2, "2222-bbbb"),
+            )
+            .unwrap();
+
+            let read = LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .expect("a valid identity head must validate the journal despite tail damage");
+            assert_eq!(
+                read.servers,
+                vec![SystemDnsServer::new("192.0.2.1".parse().unwrap())]
             );
         }
 
@@ -1970,10 +2023,10 @@ pub(crate) mod linux {
                 .unwrap()
                 .join("resolv.conf");
             let payload = b"nameserver 192.0.2.1\n";
-            fs::write(&active, complete_guard_frame(2, "owner-b")).unwrap();
+            fs::write(&active, complete_guard_frame(2, "2222-bbbb")).unwrap();
             fs::write(
                 &sidecar,
-                install_bound_journal(&target, payload, 1, "owner-a"),
+                install_bound_journal(&target, payload, 1, "1111-aaaa"),
             )
             .unwrap();
             // The proof archive lives in a directory none of the fixed
@@ -1984,7 +2037,7 @@ pub(crate) mod linux {
                     "a".repeat(64),
                     "b".repeat(64)
                 )),
-                install_bound_journal(&target, payload, 2, "owner-b"),
+                install_bound_journal(&target, payload, 2, "2222-bbbb"),
             )
             .unwrap();
             let hex_path: String = archive_dir

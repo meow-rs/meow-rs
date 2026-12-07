@@ -10207,6 +10207,49 @@ options edns0
             let _ = fs::remove_dir_all(root);
         }
 
+        /// r32 P1-1 red: owner corruption need not empty the line. A single
+        /// space is outside the writer's decimal-pid/dash/lowercase-hex
+        /// grammar, so the frame is corrupted identity and takeover must
+        /// stop with the scene preserved — not proceed to a journal-less
+        /// public-resolver restore while the intact backup stays on disk.
+        #[test]
+        fn whitespace_owner_identity_stops_takeover_and_preserves_scene() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("whitespace-owner-stops-takeover");
+            let target = super::canonical_target(&active);
+            let user_a = b"nameserver 192.0.2.1\n";
+            let corrupted = format!(
+                "{MARKER}\n# meow-rs-guard-generation: 7\n# meow-rs-guard-owner:  \nnameserver 198.18.0.3\n# meow-rs-guard-end\n"
+            );
+            fs::write(&active, &corrupted).unwrap();
+            let fixed = install_bound_target_journal(&target, user_a, 3);
+            fs::write(&sidecar, &fixed).unwrap();
+
+            let outcome = backup_and_set_at(
+                "198.18.0.4".parse().unwrap(),
+                9,
+                active.clone(),
+                sidecar.clone(),
+            );
+            assert!(
+                outcome.is_err(),
+                "a whitespace owner must stop the takeover as corrupted identity"
+            );
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                corrupted.as_bytes(),
+                "the corrupted visible frame must remain byte-for-byte untouched"
+            );
+            assert_eq!(
+                fs::read(&sidecar).unwrap(),
+                fixed,
+                "the fixed journal must remain byte-for-byte untouched"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// r30 P1-1 red: a cancelled retakeover must not strip the fixed
         /// sidecar a live predecessor still validates against. A installs,
         /// B takes over and keeps A's fixed frame while its own archive
