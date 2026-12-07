@@ -2130,11 +2130,7 @@ pub(crate) mod linux {
     }
 
     #[cfg(test)]
-    fn rewrite_in_place_during_stable_read_for_test(
-        path: &Path,
-        file: fs::File,
-        bytes: Vec<u8>,
-    ) {
+    fn rewrite_in_place_during_stable_read_for_test(path: &Path, file: fs::File, bytes: Vec<u8>) {
         REWRITE_IN_PLACE_DURING_STABLE_READ
             .with(|target| *target.borrow_mut() = Some((path.to_path_buf(), file, bytes)));
     }
@@ -5972,9 +5968,9 @@ pub(crate) mod linux {
             fail_next_write_to_for_test, install_guard_at, new_fill_stall_gate,
             replace_during_stable_read_for_test, replace_file_if_current_at, restore_owned,
             retarget_link_before_fill_for_test, retarget_next_write_link_for_test,
-            rewrite_in_place_during_stable_read_for_test,
-            run_before_fill_for_test, stall_next_fill_for_test, write_backup_journal,
-            write_backup_journal_state, LinuxGuardInstallControl, MARKER,
+            rewrite_in_place_during_stable_read_for_test, run_before_fill_for_test,
+            stall_next_fill_for_test, write_backup_journal, write_backup_journal_state,
+            LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -9764,7 +9760,8 @@ options edns0
             fs::create_dir(&olddir).unwrap();
             fs::create_dir(&newdir).unwrap();
             let new_sidecar = newdir.join("new-backup");
-            super::write_archive_dir_index(&new_sidecar, std::slice::from_ref(&olddir), None).unwrap();
+            super::write_archive_dir_index(&new_sidecar, std::slice::from_ref(&olddir), None)
+                .unwrap();
             let a = "a".repeat(64);
             let b = "b".repeat(64);
             let temp = olddir.join(format!(".old-backup.target-{a}.payload-{b}.meow-123-4.tmp"));
@@ -9803,6 +9800,65 @@ options edns0
                 fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
                 "the foreign FIFO occupant must survive untouched"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r27 P1-3 red: the fixed slot can be replaced by a FIFO after the
+        /// resolver path has already been vacated. The pre-fill verification
+        /// must reject that object through a nonblocking FD type check rather
+        /// than park the transfer worker behind a writer that may never exist.
+        #[test]
+        fn fifo_sidecar_after_vacate_is_rejected_without_blocking() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("fifo-sidecar-after-vacate");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            let install = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let worker_active = active.clone();
+            let worker_sidecar = sidecar.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let hook_sidecar = worker_sidecar.clone();
+                run_before_fill_for_test(
+                    &worker_active,
+                    Box::new(move || {
+                        let _ = fs::remove_file(&hook_sidecar);
+                        let path_c =
+                            std::ffi::CString::new(hook_sidecar.as_os_str().as_encoded_bytes())
+                                .unwrap();
+                        assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
+                    }),
+                );
+                let result = install_guard_at(
+                    "198.18.0.2".parse().unwrap(),
+                    &control,
+                    install,
+                    worker_active,
+                    worker_sidecar,
+                );
+                let _ = done_tx.send(result.is_err());
+            });
+
+            let rejected = done_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("pre-fill sidecar verification blocked behind the FIFO");
+            assert!(rejected, "a FIFO backup sidecar must fail the install");
+            worker.join().unwrap();
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                user,
+                "the rejected install must roll the vacated resolver file back"
+            );
+            assert!(
+                fs::symlink_metadata(&sidecar)
+                    .unwrap()
+                    .file_type()
+                    .is_fifo(),
+                "the foreign FIFO is evidence and survives rollback cleanup"
+            );
+            reset_generations();
             let _ = fs::remove_dir_all(root);
         }
 
@@ -10117,6 +10173,11 @@ options edns0
                 link_dir.join(".resolv.conf.meow-backup.archive-dirs.meow-witness-99999-0-0");
             fs::rename(&index, &witness).unwrap();
             assert!(!index.exists());
+            let stale_indexed_temp = cold_dir.join(format!(
+                ".old-backup.target-{}.meow-123-0.tmp",
+                "a".repeat(64)
+            ));
+            fs::write(&stale_indexed_temp, b"orphaned archive temp").unwrap();
 
             let control = LinuxGuardInstallControl::new();
             let (backup, _registration, generation) = install_guard_at(
@@ -10141,6 +10202,10 @@ options edns0
             assert!(
                 fs::read(&index).unwrap().len() >= index_bytes.len(),
                 "the merged index must cover the recovered bytes"
+            );
+            assert!(
+                !stale_indexed_temp.exists(),
+                "the indexed sweep must run after index recovery so this round still scans the recovered directory"
             );
             restore_owned(&backup, generation).unwrap();
             reset_generations();
@@ -10743,11 +10808,7 @@ options edns0
             fs::write(&journal, b"old journal").unwrap();
             let before = fs::metadata(&journal).unwrap();
             let writer = fs::OpenOptions::new().write(true).open(&journal).unwrap();
-            rewrite_in_place_during_stable_read_for_test(
-                &journal,
-                writer,
-                b"new journal".to_vec(),
-            );
+            rewrite_in_place_during_stable_read_for_test(&journal, writer, b"new journal".to_vec());
 
             assert!(
                 super::stable_regular_file_bytes(&journal).is_err(),
