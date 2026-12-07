@@ -962,6 +962,16 @@ struct Socks5UdpConn {
 
 #[async_trait]
 impl ProxyPacketConn for Socks5UdpConn {
+    fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
+        // As a front this association sends every datagram to `requested`
+        // inside the SOCKS5 payload; the logical UDP peer evidence is that
+        // requested endpoint. A name-bound association cannot carry a
+        // different caller endpoint and has no such evidence.
+        self.write_target
+            .is_none()
+            .then_some(meow_common::canonical_socket_addr(requested))
+    }
+
     fn udp_target_is_delegated(&self) -> bool {
         self.write_target.is_some()
     }
@@ -989,16 +999,30 @@ impl ProxyPacketConn for Socks5UdpConn {
                     // full IP+port again. The decoded target address inside
                     // the SOCKS5 header is a different layer and remains
                     // unenforced, so cross-port target replies still pass.
-                    let evidence = conn.local_udp_destination(self.relay.write_dst());
+                    let evidence =
+                        conn.local_udp_destination(self.relay.write_dst())
+                            .or(match self.relay {
+                                UdpTarget::Addr(addr) => Some(addr),
+                                UdpTarget::Name { .. } => None,
+                            });
                     let unspecified = outer_src.ip().to_canonical().is_unspecified();
-                    let mismatch = if unspecified && outer_src.port() == 0 {
-                        false
-                    } else if let Some(peer) = evidence {
+                    let mismatch = if let Some(peer) = evidence {
+                        // A point-to-point relay has no cross-port outer
+                        // source. Even an unspecified bookkeeping address is
+                        // not evidence when the front says it wrote a
+                        // concrete peer; validate before synthetic-source
+                        // exemptions.
                         outer_src.ip().to_canonical() != peer.ip().to_canonical()
                             || outer_src.port() != peer.port()
+                    } else if unspecified {
+                        // A genuinely source-less front may only use the
+                        // association's bookkeeping port. A concrete source
+                        // without endpoint evidence is unverifiable and is
+                        // fail-closed: accepting it by port reopens LAN
+                        // spoofing on the relay port.
+                        outer_src.port() != 0 && outer_src.port() != self.relay.port()
                     } else {
-                        (unspecified && outer_src.port() != self.relay.port())
-                            || (!unspecified && !self.relay.src_matches(outer_src))
+                        true
                     };
                     if mismatch {
                         debug!(
@@ -1775,10 +1799,14 @@ mod tests {
         let mut frag = encode_socks5_datagram(target, b"frag");
         frag[2] = 1;
         tx.send((frag, relay)).await.unwrap();
-        // Bound conns report no wire source (`0.0.0.0:0` — e.g. a VLESS
-        // UoT front): the filter must skip the check, not wedge them.
+        // Even a synthetic `0.0.0.0:0` source is not relay evidence when
+        // the endpoint is known: it must not bypass validation. The valid
+        // frame arrives from the relay endpoint itself.
         let unspecified: SocketAddr = "0.0.0.0:0".parse().unwrap();
-        tx.send((encode_socks5_datagram(target, b"ok"), unspecified))
+        tx.send((encode_socks5_datagram(target, b"bad"), unspecified))
+            .await
+            .unwrap();
+        tx.send((encode_socks5_datagram(target, b"ok"), relay))
             .await
             .unwrap();
 
@@ -2102,7 +2130,7 @@ mod tests {
     /// own view, so the relay source IP legitimately differs from any local
     /// resolution (issue #657).
     #[tokio::test]
-    async fn chained_udp_name_relay_src_filter_falls_back_to_port_only() {
+    async fn chained_udp_name_relay_without_evidence_fails_closed() {
         let (srv, _server) = spawn_associate_server_domain("relay.internal", 5300).await;
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         let front = Arc::new(ScriptedFront {
@@ -2147,8 +2175,10 @@ mod tests {
         tx.send((junk.to_vec(), "0.0.0.0:9999".parse().unwrap()))
             .await
             .unwrap();
-        // A datagram arriving from the *front's* resolution of
-        // relay.internal — a different IP than any local answer, same port.
+        // A concrete same-port source cannot be validated when the front
+        // supplies no endpoint evidence. Even if this might be the front's
+        // legitimate resolution, accepting it by port would reopen relay
+        // spoofing; it must fail closed.
         let mut frame: UdpFrame = SmallVec::new();
         encode_udp_header(&mut frame, &inner);
         frame.extend_from_slice(b"reply");
@@ -2160,13 +2190,17 @@ mod tests {
             .unwrap();
 
         let mut buf = [0u8; 128];
-        // The wrong-port datagram may arrive first; the reader must skip it.
+        tx.send((frame.to_vec(), "0.0.0.0:5300".parse().unwrap()))
+            .await
+            .unwrap();
+        // The concrete frames are skipped; only genuinely source-less
+        // bookkeeping on the association port can be accepted.
         let (n, src) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
             conn.read_packet(&mut buf),
         )
         .await
-        .expect("no read timeout")
+        .expect("source-less relay-port frame must remain usable")
         .unwrap();
         assert_eq!(&buf[..n], b"reply");
         assert_eq!(src, inner);
