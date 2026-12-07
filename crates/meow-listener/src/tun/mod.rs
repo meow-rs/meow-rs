@@ -495,7 +495,9 @@ impl TunListener {
     /// on the tunnel's live resolver.
     pub fn with_setup_resolver(mut self, resolver: Option<Arc<meow_dns::Resolver>>) -> Self {
         self.setup_geometry = resolver.as_deref().map(FakeIpGeometry::extract);
-        self.setup_resolver_pin = resolver.map(SetupResolverPin::new);
+        let predecessor = self.tunnel.resolver();
+        self.setup_resolver_pin =
+            resolver.map(|resolver| SetupResolverPin::new(resolver, predecessor));
         self
     }
 
@@ -1610,18 +1612,20 @@ impl FakeIpGeometry {
 
 /// Bounded pin of the resolver whose fake-IP pool a candidate TUN device was
 /// routed for. UDP hijack must allocate in that pool until the commit edge
-/// publishes the same resolver into the tunnel. `Arc::ptr_eq` is the release
-/// condition: the first live read that observes the pinned object drops the
-/// pin, so a committed listener retains no extra resolver generation.
+/// publishes that resolver — or until any newer live generation proves the
+/// commit edge was missed. The predecessor observed when the listener was
+/// assembled is the only live object the pin may temporarily override.
 #[derive(Clone)]
 pub(super) struct SetupResolverPin {
     inner: Arc<parking_lot::Mutex<Option<Arc<meow_dns::Resolver>>>>,
+    predecessor: Arc<meow_dns::Resolver>,
 }
 
 impl SetupResolverPin {
-    fn new(resolver: Arc<meow_dns::Resolver>) -> Self {
+    fn new(resolver: Arc<meow_dns::Resolver>, predecessor: Arc<meow_dns::Resolver>) -> Self {
         Self {
             inner: Arc::new(parking_lot::Mutex::new(Some(resolver))),
+            predecessor,
         }
     }
 
@@ -1630,7 +1634,7 @@ impl SetupResolverPin {
         let Some(pinned) = slot.as_ref() else {
             return live;
         };
-        if Arc::ptr_eq(pinned, &live) {
+        if Arc::ptr_eq(pinned, &live) || !Arc::ptr_eq(&self.predecessor, &live) {
             *slot = None;
             live
         } else {
@@ -2053,6 +2057,33 @@ mod tests {
             1,
             "dropping a never-run listener must release the setup resolver pin"
         );
+    }
+
+    /// r22 P1-4 red: the pin's commit edge is not itself a hijack query.
+    /// If a same-geometry DNS-only reload replaces the committed generation
+    /// before any query observes that commit, the next hijack must follow
+    /// the newer live resolver rather than pinning the superseded one.
+    #[test]
+    fn a_superseded_setup_resolver_pin_releases_to_the_live_generation() {
+        fn resolver() -> Arc<meow_dns::Resolver> {
+            Arc::new(meow_dns::Resolver::new(
+                vec![],
+                vec![],
+                meow_common::DnsMode::FakeIp,
+                meow_trie::DomainTrie::new(),
+                false,
+                true,
+            ))
+        }
+        let candidate = resolver();
+        let next = resolver();
+        let pin = super::SetupResolverPin::new(candidate, resolver());
+        let selected = pin.select(Arc::clone(&next));
+        assert!(
+            Arc::ptr_eq(&selected, &next),
+            "a resolver generation after the pinned candidate must release the pin"
+        );
+        assert!(pin.is_released());
     }
 
     /// Linux guard ownership is an intent-launch epoch. The sequence number

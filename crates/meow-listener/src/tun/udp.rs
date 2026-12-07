@@ -1363,8 +1363,10 @@ mod tests {
     async fn setup_resolver_pin_uses_candidate_pool_until_commit_then_releases() {
         let old = std::sync::Arc::new(fake_pool_resolver("198.18.0.0/16"));
         let candidate = std::sync::Arc::new(fake_pool_resolver("198.19.0.0/16"));
+        let predecessor = std::sync::Arc::clone(&old);
         let tunnel = meow_tunnel::Tunnel::new(old);
-        let pin = super::super::SetupResolverPin::new(std::sync::Arc::clone(&candidate));
+        let pin =
+            super::super::SetupResolverPin::new(std::sync::Arc::clone(&candidate), predecessor);
         let (input_tx, incoming) = tokio::sync::mpsc::channel(8);
         let (replies, mut reply_rx) = tokio::sync::mpsc::channel(8);
         let task = tokio::spawn(super::run_udp_with_setup_resolver(
