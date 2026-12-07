@@ -3007,8 +3007,16 @@ pub(crate) mod linux {
     fn read_regular_file_no_follow(path: &Path) -> io::Result<Vec<u8>> {
         let mut file = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            // A read-only FIFO open blocks for a writer unless O_NONBLOCK is
+            // set. The flag is inert for the regular files this reader accepts.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "archive evidence is not a regular file",
+            ));
+        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(bytes)
@@ -5723,6 +5731,7 @@ pub(crate) mod linux {
         };
         use std::collections::BTreeSet;
         use std::fs;
+        use std::os::unix::fs::FileTypeExt;
         use std::path::{Path, PathBuf};
 
         static GENERATION_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -9488,6 +9497,34 @@ options edns0
             assert!(leaked.is_empty(), "leaked payload temporaries: {leaked:?}");
             let _ = super::restore_owned(&backup, generation);
             reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r26 P1-3 red: a FIFO is foreign evidence, but a blocking read-only
+        /// open must not park the archive publisher behind a writer that may
+        /// never exist. The nonblocking open plus the FD type check rejects it.
+        #[test]
+        fn archive_compare_rejects_a_fifo_without_blocking() {
+            let (root, _, _) = fixture("archive-fifo");
+            let fifo = root.join("fifo-archive");
+            let path_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker_fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let result = super::write_content_addressed_copy(&worker_fifo, b"payload");
+                let _ = done_tx.send(result);
+            });
+
+            let result = done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("archive comparison blocked behind the FIFO occupant");
+            assert!(result.is_err());
+            assert_eq!(
+                fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
+                true,
+                "the foreign FIFO occupant must survive untouched"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
