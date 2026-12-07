@@ -234,6 +234,23 @@ impl Drop for TaskGroup {
     }
 }
 
+/// Windows loopback DNS ownership, held purely for its position in the
+/// frame's drop order. The service answers the system resolver while the
+/// guard points it at loopback, so the task must not be stopped with the
+/// pump/forward group: aborting here happens only when the frame itself
+/// is torn down — after the guard's synchronous restore has run, because
+/// the owner is declared before `_dns_guard`.
+#[cfg(target_os = "windows")]
+struct LoopbackDnsOwner(Option<tokio::task::JoinHandle<()>>);
+
+#[cfg(target_os = "windows")]
+impl Drop for LoopbackDnsOwner {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 /// Ordered teardown for a listener whose pumps and child tasks have already
 /// been spawned. The traffic-import guards are dropped only after no pump or
@@ -1309,13 +1326,25 @@ impl TunListener {
         // (before DnsGuard repointed system DNS at 127.0.0.1 / ::1). The
         // server answers queries using the same DnsServer::handle_query
         // pipeline as the TUN dns-hijack path, returning fake IPs.
+        //
+        // Ownership deliberately stays out of the pump/forward task group:
+        // the group is shut down inside the ordered teardown, but this
+        // service is what the overridden system resolver still points at
+        // until the guard's synchronous restore finishes. Declaration order
+        // is the lifetime contract — this owner is declared before
+        // `_dns_guard`, so on every exit path its abort lands only after
+        // the guard has already restored system DNS.
         #[cfg(target_os = "windows")]
-        if let Some(sockets) = local_dns_sockets {
-            let resolver = self.tunnel.resolver_slot();
-            tasks.spawn(async move {
-                local_dns::run(sockets, resolver).await;
-            });
-        }
+        let _loopback_dns = {
+            let mut owner = LoopbackDnsOwner(None);
+            if let Some(sockets) = local_dns_sockets {
+                let resolver = self.tunnel.resolver_slot();
+                owner.0 = Some(tokio::spawn(async move {
+                    local_dns::run(sockets, resolver).await;
+                }));
+            }
+            owner
+        };
 
         // Nothing past here fails: the listener is up, and its binding is
         // the running one.
