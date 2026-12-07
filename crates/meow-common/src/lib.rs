@@ -125,7 +125,7 @@ pub use system_dns_journal::{
 pub use system_dns_journal::{
     system_dns_archive_dir_index_path, system_dns_guard_evidence_scan_dirs,
     system_dns_parse_archive_dir_index, system_dns_read_archive_dir_index,
-    SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER,
+    system_dns_read_regular_file_nonblocking, SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER,
 };
 pub use system_dns_path::canonicalize_or_resolve_dangling;
 pub use system_dns_state::{
