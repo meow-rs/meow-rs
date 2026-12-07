@@ -11395,7 +11395,7 @@ options edns0
             fs::write(&temp, b"orphaned archive temp").unwrap();
             let vacated = indexed.join(format!(".cold.target-{}.vacated.123.0", "b".repeat(64)));
             fs::write(&vacated, b"stranded vacated evidence").unwrap();
-            super::write_archive_dir_index(&sidecar, &[indexed.clone()], None).unwrap();
+            super::write_archive_dir_index(&sidecar, std::slice::from_ref(&indexed), None).unwrap();
 
             let backup =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
