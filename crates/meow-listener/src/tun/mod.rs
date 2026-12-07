@@ -2335,6 +2335,11 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn interface_exists_for_test(name: &str) -> bool {
+        std::path::Path::new(&format!("/sys/class/net/{name}")).exists()
+    }
+
+    #[cfg(target_os = "linux")]
     fn run_ip_for_test(args: &[&str]) -> io::Result<()> {
         let output = std::process::Command::new("ip")
             .args(args)
@@ -3218,7 +3223,7 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), &mut run).await;
         let original_retired = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if !interface_is_up_for_test("meowold0") {
+                if !interface_exists_for_test("meowold0") {
                     break true;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -3419,12 +3424,13 @@ mod tests {
         // readiness. (Deleting earlier would fail device setup itself and
         // prove nothing about pump liveness.)
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (delete_tx, delete_rx) = std::sync::mpsc::channel();
         let reaper = {
             let stop = std::sync::Arc::clone(&stop);
             std::thread::spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                     if interface_is_up_for_test("meowtest0") {
-                        let _ = run_ip_for_test(&["link", "del", "meowtest0"]);
+                        let _ = delete_tx.send(run_ip_for_test(&["link", "del", "meowtest0"]));
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(1));
@@ -3461,14 +3467,25 @@ mod tests {
         }
         let run_outcome = tokio::time::timeout(Duration::from_secs(10), &mut run).await;
         let readiness = readiness.ok().and_then(Result::ok);
+        let delete_result = delete_rx
+            .try_recv()
+            .expect("the probe must observe the device before deleting it");
+        assert!(
+            delete_result.is_ok(),
+            "the probe's device deletion must succeed for the pump-exit witness to mean anything: {delete_result:?}"
+        );
         let readiness_kind = match &readiness {
             Some(super::TunReady::Ready { .. }) => "ready",
             Some(super::TunReady::Failed(_)) => "failed",
             None => "none",
         };
+        let input_pump_failed = matches!(
+            &readiness,
+            Some(super::TunReady::Failed(message)) if message.contains("device→stack pump")
+        );
         assert!(
-            matches!(readiness, Some(super::TunReady::Failed(_))),
-            "pump death before readiness must fail even a guardless startup; \
+            input_pump_failed,
+            "pump death before readiness must fail even a guardless startup through the input-pump witness; \
              readiness={readiness_kind} run={run_outcome:?}"
         );
     }
