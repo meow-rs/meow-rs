@@ -2686,10 +2686,12 @@ pub(crate) mod linux {
             file.sync_all()?;
             drop(file);
             match rename_logical(&temp, target, logical_path) {
-                Ok(()) => {
-                    let _ = sync_parent_dir(parent, logical_path);
-                    Ok(())
-                }
+                // The rename is committed only when the directory update is
+                // durable. Anything less gambles the sole crash-attribution
+                // evidence on a power loss: the guard fill can reach the disk
+                // while this journal entry never did. Failing loudly before
+                // the fill is the only correct answer.
+                Ok(()) => sync_parent_dir(parent, logical_path),
                 // No in-place fallback exists anywhere in this module: an
                 // overwrite that cannot be atomic fails loudly instead of
                 // gambling user data on a torn write.
@@ -7430,6 +7432,30 @@ options edns0
         /// r21 P0-5 red: two valid archives can bind the same target with
 
         /// r21 P0-4 red: a cancelled install whose rollback write fails
+        /// evidence once the guard frame lands. A parent directory that
+        /// cannot be opened or synced means the rename may never reach the
+        /// disk; treating it as committed would let a power loss strand a
+        /// durable guard frame next to a journal that never persisted.
+        /// The install must fail before touching the target.
+        #[test]
+        fn a_journal_binding_write_that_cannot_be_durable_aborts_before_the_fill() {
+            let (root, active, sidecar) = fixture("dirsync-durability");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            fail_next_dirsync_for_test(&sidecar);
+
+            assert!(
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                    .is_err(),
+                "a journal write whose durability cannot be confirmed must fail the install"
+            );
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                user,
+                "a failed binding write must abort before the guard fill touches the target"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
     }
 }
 
