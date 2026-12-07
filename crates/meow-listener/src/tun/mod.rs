@@ -395,11 +395,14 @@ fn clear_hidden_confirmed_networks_for_test() {
 /// confirmation. Real-device probes use it to model a network manager that
 /// changes operator state after meow captured its initial evidence.
 #[cfg(all(test, target_os = "linux"))]
-static BEFORE_CONFIRM_ACTION_FOR_TEST: std::sync::Mutex<Option<fn() -> io::Result<()>>> =
+type BeforeConfirmAction = fn() -> io::Result<()>;
+
+#[cfg(all(test, target_os = "linux"))]
+static BEFORE_CONFIRM_ACTION_FOR_TEST: std::sync::Mutex<Option<BeforeConfirmAction>> =
     std::sync::Mutex::new(None);
 
 #[cfg(all(test, target_os = "linux"))]
-fn set_before_confirm_action_for_test(action: fn() -> io::Result<()>) {
+fn set_before_confirm_action_for_test(action: BeforeConfirmAction) {
     *BEFORE_CONFIRM_ACTION_FOR_TEST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(action);
