@@ -3393,22 +3393,27 @@ pub(crate) mod linux {
     /// Publish one target-bound journal without ever replacing a different
     /// payload. Identical bytes are already the desired evidence and are
     /// cemented; distinct bytes move to their content-qualified copy.
+    /// Returns the exact pathname the frame was published at. That path is
+    /// the install's only ownership record for the copy: byte-identical
+    /// frames anywhere else are cold evidence this install never published,
+    /// so restore cleanup may consume the recorded path and nothing else.
     fn write_target_archive_copy(
         sidecar: &Path,
         target: &[u8],
         state: JournalState,
         payload: &[u8],
         install: Option<&BackupInstallIdentity>,
-    ) -> io::Result<()> {
+    ) -> io::Result<PathBuf> {
         let bytes = encode_targeted_backup_journal(state, target, payload, install);
         let primary = target_archive_path(sidecar, target);
         remember_archive_dir(sidecar, &primary, target)?;
         match write_content_addressed_copy(&primary, &bytes) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(primary),
             Err(error) if is_exist(&error) => {
                 let conflict = target_archive_conflict_path(sidecar, target, &bytes);
                 remember_archive_dir(sidecar, &conflict, target)?;
-                write_content_addressed_copy(&conflict, &bytes)
+                write_content_addressed_copy(&conflict, &bytes)?;
+                Ok(conflict)
             }
             Err(error) => Err(error),
         }
@@ -3426,6 +3431,7 @@ pub(crate) mod linux {
                 &journal.payload,
                 journal.install.as_ref(),
             )
+            .map(|_| ())
         } else {
             write_targetless_archive_copy(sidecar, &targetless_archive_bytes(journal))
         }
@@ -3969,6 +3975,10 @@ pub(crate) mod linux {
         /// occupant deliberately yields `None`: the cold archive remains the
         /// durable evidence and the foreign object is left untouched.
         fixed_slot: Option<(PathBuf, Vec<u8>)>,
+        /// Exact pathname this install's identity-bound archive frame was
+        /// published at. Restore cleanup consumes only this recorded copy:
+        /// nothing else is this install's publication, however byte-identical.
+        owned_archive_path: PathBuf,
     }
 
     /// Publish a consumed journal into the fixed slot when that slot is a
@@ -3990,7 +4000,7 @@ pub(crate) mod linux {
         // baseline must not rely on B's identity after C's frame becomes
         // visible; this no-overwrite archive is the evidence a later C crash
         // can attribute back to C.
-        write_target_archive_copy(
+        let owned_archive_path = write_target_archive_copy(
             sidecar,
             target.as_os_str().as_bytes(),
             candidate.journal.state,
@@ -4010,6 +4020,7 @@ pub(crate) mod linux {
             return Ok(BackupJournalPublication {
                 written: false,
                 fixed_slot: None,
+                owned_archive_path,
             });
         }
         // A fixed journal already bound to this target needs no write. Every
@@ -4046,6 +4057,7 @@ pub(crate) mod linux {
             return Ok(BackupJournalPublication {
                 written: false,
                 fixed_slot: Some((resolved, original_frame.to_vec())),
+                owned_archive_path,
             });
         }
         // When the fixed slot already holds the very frame being consumed,
@@ -4071,6 +4083,7 @@ pub(crate) mod linux {
         Ok(BackupJournalPublication {
             written: true,
             fixed_slot: Some((resolved, journal_bytes)),
+            owned_archive_path,
         })
     }
 
@@ -4094,7 +4107,8 @@ pub(crate) mod linux {
                 journal.state,
                 &journal.payload,
                 journal.install.as_ref(),
-            );
+            )
+            .map(|_| ());
         }
         // v1 and legacy raw frames have no target to key on. Preserve their
         // canonical bytes under a content identity before the shared fixed
@@ -4172,26 +4186,6 @@ pub(crate) mod linux {
 
     fn remove_consumed_archive(path: &Path, frame_bytes: &[u8]) {
         vacate_verify_delete(path, |bytes| bytes == frame_bytes);
-    }
-
-    fn remove_target_archive(sidecar: &Path, target: &Path, frame_bytes: &[u8]) {
-        // Every removal — derived or scanned — goes through the same
-        // vacate-verify-delete algebra: the name alone is never proof of
-        // ownership, because an external atomic replacement can occupy any
-        // of these paths between discovery and deletion. Only a byte-exact
-        // frame this install published or explicitly adopted may be removed.
-        // Target and payload equality are not ownership: another install can
-        // archive the same resolver bytes as independent recovery evidence.
-        let target_bytes = target.as_os_str().as_bytes();
-        let mut archives = target_archive_lookup_paths(sidecar, target_bytes);
-        for scanned in target_archive_scan_paths(sidecar, target) {
-            if !archives.contains(&scanned) {
-                archives.push(scanned);
-            }
-        }
-        for archive in archives {
-            vacate_verify_delete(&archive, |bytes| bytes == frame_bytes);
-        }
     }
 
     /// `renameat2(RENAME_NOREPLACE)`: the only rename primitive this module
@@ -5385,11 +5379,13 @@ pub(crate) mod linux {
         /// fill; the cold archive remains until the baseline restore consumes
         /// it because a post-fill replacement cannot be made impossible.
         published_journal_slot: Option<(PathBuf, Vec<u8>)>,
-        /// Canonical archive frame this install published for its own crash
-        /// window. Cleanup may remove byte-identical copies of this frame;
-        /// target+payload equality is not ownership because another install
-        /// can legitimately archive the same resolver configuration.
-        owned_archive_frame: Option<Vec<u8>>,
+        /// Exact pathname and frame bytes of the cold archive this install
+        /// published for its own crash window. The recorded path is the only
+        /// copy restore may consume: byte-identical frames anywhere else are
+        /// evidence this install never published, and target+payload equality
+        /// is not ownership because another install can legitimately archive
+        /// the same resolver configuration.
+        owned_archive: Option<(PathBuf, Vec<u8>)>,
         /// Exact archive frame explicitly adopted as this install's baseline.
         consumed_archive_frame: Option<Vec<u8>>,
         ownership_lease: Option<GuardOwnershipLease>,
@@ -5611,7 +5607,7 @@ pub(crate) mod linux {
                     Option<PathBuf>,
                     Option<(PathBuf, Vec<u8>)>,
                     Vec<u8>,
-                    Vec<u8>,
+                    (PathBuf, Vec<u8>),
                 ),
                 io::Error,
             >((
@@ -5620,12 +5616,12 @@ pub(crate) mod linux {
                 archive_path,
                 publication.fixed_slot,
                 consumed_frame,
-                owned_archive_frame,
+                (publication.owned_archive_path, owned_archive_frame),
             ))
         };
         let mut consumed_archive_path = None;
         let mut consumed_archive_frame = None;
-        let mut owned_archive_frame = None;
+        let mut owned_archive = None;
         let mut fixed_journal_preexisted = false;
         let mut published_slot = None;
         let (content, sidecar_written) = if residue || complete_frame {
@@ -5645,11 +5641,11 @@ pub(crate) mod linux {
                         archive_path,
                         publication_slot,
                         consumed_frame,
-                        owned_frame,
+                        owned,
                     ) = publish_candidate(candidate)?;
                     consumed_archive_frame = archive_path.as_ref().map(|_| consumed_frame);
                     consumed_archive_path = archive_path;
-                    owned_archive_frame = Some(owned_frame);
+                    owned_archive = Some(owned);
                     published_slot = publication_slot;
                     (payload, written)
                 }
@@ -5693,7 +5689,7 @@ pub(crate) mod linux {
             // baseline has been restored. `write_target_archive_copy` is
             // content-keyed/no-overwrite, so this cannot destroy evidence for
             // an earlier generation.
-            write_target_archive_copy(
+            let owned_archive_path = write_target_archive_copy(
                 &sidecar,
                 target.as_os_str().as_bytes(),
                 JournalState::Guarded,
@@ -5713,7 +5709,7 @@ pub(crate) mod linux {
                 &current,
                 Some(&install_identity),
             );
-            owned_archive_frame = Some(journal_bytes.clone());
+            owned_archive = Some((owned_archive_path, journal_bytes.clone()));
             published_slot = Some((resolved, journal_bytes));
             (current.clone(), true)
         };
@@ -5801,7 +5797,7 @@ pub(crate) mod linux {
             consumed_archive_path,
             fixed_journal_preexisted,
             published_journal_slot: published_slot,
-            owned_archive_frame,
+            owned_archive,
             consumed_archive_frame,
             ownership_lease: None,
         })
@@ -5856,8 +5852,16 @@ pub(crate) mod linux {
                     remove_owned_backup_journal(&backup.sidecar, frame_bytes);
                 }
             }
-            if let Some(frame_bytes) = &backup.owned_archive_frame {
-                remove_target_archive(&backup.sidecar, &backup.target, frame_bytes);
+            // The owned archive is consumed at exactly the path its
+            // publication recorded — never by scanning the evidence
+            // directories for byte-identical copies. The scan this replaces
+            // was a synchronous `read_dir` over every indexed directory
+            // with the file transaction lock held: one unreachable retired
+            // hard mount wedged every stop and reload behind this restore,
+            // and no copy outside the recorded path is this install's
+            // publication anyway.
+            if let Some((archive_path, frame_bytes)) = &backup.owned_archive {
+                vacate_verify_delete(archive_path, |bytes| bytes == frame_bytes);
             }
             if let (Some(archive_path), Some(frame_bytes)) = (
                 &backup.consumed_archive_path,
@@ -11954,6 +11958,52 @@ options edns0
                 "once the baseline is safely restored the first-install archive may be retired"
             );
             reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r33 P1-3 red: restore must consume exactly the archive paths this
+        /// install recorded at publication, not a fresh scan of every
+        /// indexed evidence directory. The scan was a synchronous `read_dir`
+        /// over retired directories — potentially unreachable hard mounts —
+        /// with the file transaction lock held, so one stalled directory
+        /// wedged every stop and reload behind this restore. The planted
+        /// byte-identical copy inside the indexed directory witnesses the
+        /// scan: finding and deleting it proves restore still enumerates
+        /// directories it has no ownership record for.
+        #[test]
+        fn restore_consumes_only_the_recorded_archive_paths() {
+            let (root, active, sidecar) = fixture("restore-recorded-archive-paths");
+            let target = super::canonical_target(&active);
+            let target_bytes = target.as_os_str().as_encoded_bytes().to_vec();
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar.clone())
+                    .unwrap();
+            let primary = super::target_archive_path(&sidecar, &target_bytes);
+            assert!(
+                primary.exists(),
+                "the first install must publish its cold archive copy"
+            );
+            // A retired directory the index still names, holding a copy of
+            // this install's own frame. Byte identity is not ownership for
+            // a copy this install never published there — only the recorded
+            // publication path is proof.
+            let cold = super::canonical_target(&root.join("retired-cold"));
+            fs::create_dir(&cold).unwrap();
+            let cold_copy = cold.join(primary.file_name().unwrap());
+            fs::write(&cold_copy, fs::read(&primary).unwrap()).unwrap();
+            super::write_archive_dir_index(&sidecar, std::slice::from_ref(&cold), None).unwrap();
+
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert!(
+                !primary.exists(),
+                "the recorded publication path is consumed at restore"
+            );
+            assert!(
+                cold_copy.exists(),
+                "restore must not scan indexed directories for byte-identical copies"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
