@@ -1996,10 +1996,30 @@ impl Resolver {
         let ips: Vec<_> = ips
             .iter()
             .copied()
-            .filter(|ip| self.ipv6 || ip.is_ipv4())
-            .filter(|ip| !self.in_fake_ip_range(*ip))
+            .filter(|&ip| self.is_enabled_ip(ip))
             .collect();
         (!ips.is_empty()).then_some(ips)
+    }
+
+    fn is_enabled_ip(&self, ip: IpAddr) -> bool {
+        (self.ipv6 || ip.is_ipv4()) && !self.in_fake_ip_range(ip)
+    }
+
+    /// Whether `host` has an explicit static `hosts:` entry (an address list
+    /// or the first hop of an alias chain). This is presence information only;
+    /// resolving the entry may still require the ordinary lookup pipeline when
+    /// an alias terminates at a name outside the hosts table.
+    pub fn has_hosts_entry(&self, host: &str) -> bool {
+        self.use_hosts && self.hosts.search(host).is_some()
+    }
+
+    /// Return the first dialable static `hosts:` address, including through
+    /// aliases to another hosts entry. Does not consult the cache or upstreams.
+    pub fn lookup_hosts_ip(&self, host: &str) -> Option<IpAddr> {
+        self.lookup_hosts_all(host)?
+            .iter()
+            .copied()
+            .find(|&ip| self.is_enabled_ip(ip))
     }
 
     /// Returns all IPs for `host` from the hosts trie (respecting `use_hosts`),

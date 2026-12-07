@@ -346,7 +346,11 @@ impl WireGuardAdapter {
         // leave the front permanently "unused" while user traffic flows
         // (issue #555 boundary — the same rule `ProxyDialer`'s kcptun
         // `dial_udp_endpoint` arm documents in dialer.rs).
-        let (conn, endpoint_addr) = match dialer.dial_udp_conn(target.clone(), false).await {
+        let mut selection_lease = crate::group::UdpSelectionLease::default();
+        let (conn, endpoint_addr) = match selection_lease
+            .dial(dialer.dial_udp_conn(target.clone(), false))
+            .await
+        {
             Ok(conn) => {
                 let endpoint_addr = match &target {
                     UdpTarget::Addr(addr) => *addr,
@@ -403,7 +407,10 @@ impl WireGuardAdapter {
                 for addr in endpoints {
                     // `internal` false here too — same association, same
                     // lazy-front accounting rule as the `Name` dial above.
-                    match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
+                    match selection_lease
+                        .dial(dialer.dial_udp_conn(UdpTarget::Addr(addr), false))
+                        .await
+                    {
                         Ok(conn) => {
                             bound = Some((conn, addr));
                             break;

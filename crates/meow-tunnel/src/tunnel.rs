@@ -948,12 +948,9 @@ impl TunnelInner {
     /// enrichment**: DNS pre-resolution and process lookup are performed
     /// only when the rule scan actually reaches a slot that demands them —
     /// a connection matched by an earlier rule (typically a domain rule)
-    /// pays for neither. Replaces the `pre_resolve` + `resolve_proxy` pair
-    /// on TCP paths; may populate `metadata.dst_ip` exactly like
-    /// `pre_resolve` did.
-    ///
-    /// UDP paths must keep calling `pre_resolve`: their NAT session key
-    /// requires a resolved `dst_ip` regardless of what the rules demand.
+    /// pays for neither. This can populate `metadata.dst_ip` when a rule
+    /// needs it. UDP listeners that key flows by the original destination
+    /// can use this path and pass a host-only association to the outbound.
     pub async fn resolve_proxy_lazy(&self, metadata: &mut Metadata) -> Option<ResolvedTarget> {
         let mode = *self.mode.read();
         // A forced `proxy:` overrides every mode upstream — it must win

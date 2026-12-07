@@ -332,6 +332,47 @@ tokio::task_local! {
     /// same-scope retry replays that instance instead of advancing the
     /// group's strategy again.
     static UDP_FRONT_LEASE: std::cell::RefCell<UdpFrontLeaseState>;
+
+    /// Marks a lease created specifically for one DNS-via-proxy dial. The
+    /// marker lets nested frames inherit that independent lease while the
+    /// first DNS dial inside a payload association is kept out of the
+    /// payload's lease.
+    static DNS_UDP_SELECTION: ();
+}
+
+/// True inside a DNS-via-proxy dial that has not yet entered its own
+/// independent UDP selection lease. Such a dial must neither replay nor
+/// contaminate the payload association's picks.
+fn dns_pick_outside_payload_lease() -> bool {
+    meow_common::socket_protect::in_dns_via_proxy_dial()
+        && DNS_UDP_SELECTION.try_with(|()| ()).is_err()
+}
+
+/// Scope a freshly allocated UDP front lease. A DNS-via-proxy association
+/// that has no lease of its own yet must mark the scope before the first
+/// dispatch: otherwise each dispatch would mistake the fresh lease for the
+/// payload association's and shadow it with another one-shot lease.
+async fn scope_fresh_udp_front_lease<T>(
+    state: RefCell<UdpFrontLeaseState>,
+    future: impl Future<Output = T>,
+) -> (T, RefCell<UdpFrontLeaseState>) {
+    if dns_pick_outside_payload_lease() {
+        let scoped = UDP_FRONT_LEASE.scope(state, DNS_UDP_SELECTION.scope((), future));
+        tokio::pin!(scoped);
+        let result = scoped.as_mut().await;
+        let state = scoped
+            .take_value()
+            .expect("UDP dial scope retains its lease");
+        (result, state)
+    } else {
+        let scoped = UDP_FRONT_LEASE.scope(state, future);
+        tokio::pin!(scoped);
+        let result = scoped.as_mut().await;
+        let state = scoped
+            .take_value()
+            .expect("UDP dial scope retains its lease");
+        (result, state)
+    }
 }
 
 #[derive(Default)]
@@ -347,6 +388,28 @@ struct UdpFrontLeaseState {
     /// Live `ProxyDialer` frames, innermost last. A frame boundary is what
     /// lets nested protocol associations in one task account separately.
     frames: Vec<UdpDialFrame>,
+}
+
+/// Keeps the group members picked by one UDP association across dial attempts.
+/// Scope each attempt separately so work between attempts (such as resolving
+/// the destination through a proxied nameserver) can make its own picks.
+#[derive(Default)]
+pub struct UdpSelectionLease(RefCell<UdpFrontLeaseState>);
+
+impl UdpSelectionLease {
+    /// Run a dial with the picks from any earlier attempt on this lease. An
+    /// active outer lease wins — nested protocol preparation belongs to that
+    /// association — unless this is DNS-via-proxy traffic, which receives an
+    /// independent lease rather than replaying the payload's member.
+    pub async fn dial<T>(&mut self, future: impl Future<Output = T>) -> T {
+        if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() && !dns_pick_outside_payload_lease() {
+            return future.await;
+        }
+        let (result, state) =
+            scope_fresh_udp_front_lease(std::mem::take(&mut self.0), future).await;
+        self.0 = state;
+        result
+    }
 }
 
 struct UdpDialFrame {
@@ -501,12 +564,22 @@ pub(crate) fn mark_udp_transparent_delegation(carrier: Arc<dyn Proxy>, path: Vec
 /// The scope is what turns group selection into dispatch evidence; without
 /// it callers would have to re-read mutable round-robin state afterwards.
 pub(crate) async fn inherit_or_scope_udp_front_lease<T>(f: impl Future<Output = T>) -> T {
+    if dns_pick_outside_payload_lease() {
+        // DNS-via-proxy is independent housekeeping traffic. Give its own
+        // chained-UDP preparation a fresh lease even when the query happens
+        // inside another association's name→literal retry dial; otherwise a
+        // consistent-hashing group would replay the payload member rather
+        // than hashing the nameserver destination itself.
+        return scope_fresh_udp_front_lease(RefCell::new(UdpFrontLeaseState::default()), f)
+            .await
+            .0;
+    }
     if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() {
         f.await
     } else {
-        UDP_FRONT_LEASE
-            .scope(RefCell::new(UdpFrontLeaseState::default()), f)
+        scope_fresh_udp_front_lease(RefCell::new(UdpFrontLeaseState::default()), f)
             .await
+            .0
     }
 }
 
@@ -533,16 +606,16 @@ pub(crate) fn replace_udp_front_lease_order_from(len: usize, exit: &Arc<dyn Prox
 /// movement remain available to later rounds.
 #[cfg(feature = "masque")]
 pub(crate) async fn with_udp_front_lease<T>(f: impl Future<Output = T>) -> (T, UdpFrontLeasePath) {
-    UDP_FRONT_LEASE
-        .scope(
-            std::cell::RefCell::new(UdpFrontLeaseState::default()),
-            async {
-                let output = f.await;
-                let events = UDP_FRONT_LEASE.with(|lease| lease.borrow().events.clone());
-                (output, UdpFrontLeasePath { events })
-            },
-        )
-        .await
+    let ((output, events), _) = scope_fresh_udp_front_lease(
+        std::cell::RefCell::new(UdpFrontLeaseState::default()),
+        async {
+            let output = f.await;
+            let events = UDP_FRONT_LEASE.with(|lease| lease.borrow().events.clone());
+            (output, events)
+        },
+    )
+    .await;
+    (output, UdpFrontLeasePath { events })
 }
 
 /// Replay `key`'s leased UDP pick when one exists, otherwise commit and
@@ -554,6 +627,13 @@ pub(crate) fn udp_pick_with_lease(
     key: usize,
     pick: impl FnOnce() -> Option<Arc<dyn Proxy>>,
 ) -> Option<Arc<dyn Proxy>> {
+    if dns_pick_outside_payload_lease() {
+        // The DNS exchange's group selection is keyed by the nameserver and
+        // is not part of the payload association being dialed around it.
+        // Before the independent DNS lease exists, bypass the outer lease
+        // entirely: neither replay its member nor write this pick into it.
+        return pick();
+    }
     let existing = UDP_FRONT_LEASE
         .try_with(|lease| lease.borrow().picks.get(&key).cloned())
         .ok()

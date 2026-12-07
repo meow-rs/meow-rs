@@ -2,7 +2,9 @@ use crate::statistics::{ConnCounters, Statistics};
 use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
 use dashmap::DashMap;
 use meow_common::atomic::{AtomicU, Int};
-use meow_common::{with_dial_timeout, AdapterType, Metadata, ProxyAdapter, ProxyPacketConn};
+use meow_common::{
+    with_dial_timeout, AdapterType, MeowError, Metadata, ProxyAdapter, ProxyPacketConn,
+};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -126,6 +128,32 @@ impl Drop for CountedPacketConn {
 }
 
 impl TunnelInner {
+    /// Dial a committed UDP route and retry a name capability refusal once
+    /// with a resolved address. Both dials use the same group member picks.
+    pub async fn dial_udp_with_literal_retry(
+        &self,
+        proxy: &dyn ProxyAdapter,
+        metadata: &mut Metadata,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        if metadata.domain_udp_target().is_none() {
+            return self.dial_udp(proxy, metadata).await;
+        }
+        let mut lease = meow_proxy::group::UdpSelectionLease::default();
+        match lease.dial(self.dial_udp(proxy, metadata)).await {
+            Err(err) if err.is_capability_error() => {
+                metadata.dst_ip = self.resolver().resolve_ip_real(&metadata.host).await;
+                if metadata.dst_ip.is_none() {
+                    return Err(MeowError::Dns(format!(
+                        "failed to resolve {}",
+                        metadata.host
+                    )));
+                }
+                lease.dial(self.dial_udp(proxy, metadata)).await
+            }
+            result => result,
+        }
+    }
+
     /// Dial a UDP flow through `proxy`, bounded like mihomo's
     /// `C.DefaultUDPTimeout`, and count what it carries toward the totals,
     /// the proxy it ends at (a group's current member, the `chains[0]` a

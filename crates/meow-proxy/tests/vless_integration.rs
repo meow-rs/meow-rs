@@ -971,7 +971,7 @@ mod connect_over_tests {
 #[cfg(all(feature = "vless-vision", feature = "mux"))]
 mod vision_udp_mux {
     use super::vless_tests::{TEST_UUID, TIMEOUT};
-    use meow_common::{Metadata, Network, ProxyAdapter, ProxyPacketConn};
+    use meow_common::{MeowError, Metadata, Network, ProxyAdapter};
     use meow_proxy::dialer::DirectDialer;
     use meow_proxy::{TransportChain, VlessAdapter, VlessFlow};
     use std::collections::VecDeque;
@@ -1320,74 +1320,47 @@ mod vision_udp_mux {
         );
     }
 
-    /// A domain UDP target cannot ride Mux.Cool — its Keep frame stamps
-    /// a `SocketAddr` per datagram — so `dial_udp` falls back to the bare
-    /// `Cmd::Udp` request and warns once.
+    /// A name-only Vision dial declines before writing a bare UDP request.
+    /// The literal retry must open a working Mux.Cool association.
     #[tokio::test]
-    async fn vision_udp_domain_target_falls_back_and_warns_once() {
-        // Lenient listener (a no-flow account): accepts the bare request
-        // the fallback emits and echoes datagrams.
-        let (addr, log, _server) = start_strict_vless_server(None).await;
+    async fn vision_udp_domain_target_can_retry_with_a_literal() {
+        let (addr, log, _server) = start_strict_vless_server(Some(XRV)).await;
         let adapter = vision_adapter(addr.port());
-        let meta = Metadata {
+        let mut meta = Metadata {
             network: Network::Udp,
             host: "dns.example".into(),
             dst_port: 5353,
-            dst_ip: None,
             ..Default::default()
         };
+        assert!(matches!(
+            timeout(TIMEOUT, adapter.dial_udp(&meta)).await.unwrap(),
+            Err(MeowError::NotSupported(_))
+        ));
 
-        let logs = LogSink::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
+        let target = SocketAddr::from(([203, 0, 113, 12], meta.dst_port));
+        meta.dst_ip = Some(target.ip());
+        let conn = timeout(TIMEOUT, adapter.dial_udp(&meta))
+            .await
+            .unwrap()
+            .unwrap();
+        conn.write_packet(b"literal retry", &target).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (n, source) = timeout(TIMEOUT, conn.read_packet(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"literal retry");
+        assert_eq!(source, target);
 
-        let mut conns: Vec<Box<dyn ProxyPacketConn>> = Vec::new();
-        for _ in 0..2 {
-            conns.push(
-                timeout(TIMEOUT, adapter.dial_udp(&meta))
-                    .await
-                    .expect("domain fallback: dial_udp timed out")
-                    .expect("domain fallback: dial_udp failed"),
-            );
-        }
-        drop(guard);
-
-        // The bare conns actually relay on a tolerant listener — one echo
-        // round-trip on each also forces the server to have processed
-        // both requests before the log assert below.
-        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353);
-        for conn in &conns {
-            let payload = b"domain-fallback";
-            conn.write_packet(payload, &target)
-                .await
-                .expect("domain fallback: write_packet failed");
-            let mut buf = [0u8; 512];
-            let (n, _) = timeout(TIMEOUT, conn.read_packet(&mut buf))
-                .await
-                .expect("domain fallback: read_packet timed out")
-                .expect("domain fallback: read_packet failed");
-            assert_eq!(&buf[..n], payload);
-        }
-
-        // Both associations reached the wire as bare `Cmd::Udp` requests
-        // with no flow addon — the fallback Mux.Cool declined.
-        {
-            let seen = log.lock().unwrap();
-            let bare = seen
-                .iter()
-                .filter(|l| *l == "request cmd=0x02 flow=None")
-                .count();
-            assert_eq!(bare, 2, "expected two bare UDP requests, log: {seen:?}");
-        }
-
-        // The strict-server rejection is warned exactly once per adapter.
-        let logs = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
-        let warns = logs.matches("fell back to a bare Cmd::Udp request").count();
-        assert_eq!(warns, 1, "warn-once violated, logs:\n{logs}");
+        let seen = log.lock().unwrap();
+        assert_eq!(
+            seen.iter().filter(|l| l.starts_with("request")).count(),
+            1,
+            "only the literal retry should open a connection: {seen:?}"
+        );
+        assert!(seen
+            .iter()
+            .any(|l| l == r#"request cmd=0x03 flow=Some("xtls-rprx-vision")"#));
     }
 
     /// Regression: a non-vision adapter keeps the plain `Cmd::Udp` path —
@@ -1427,28 +1400,5 @@ mod vision_udp_mux {
             seen.iter().any(|l| *l == "request cmd=0x02 flow=None"),
             "non-vision UDP must stay a bare Cmd::Udp request, log: {seen:?}"
         );
-    }
-
-    /// Test-side capture of the client's `tracing` output, mirrored from
-    /// the xray-server integration tests' `LogSink`.
-    #[derive(Clone, Default)]
-    struct LogSink(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogSink {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
-        type Writer = Self;
-        fn make_writer(&'a self) -> Self {
-            self.clone()
-        }
     }
 }

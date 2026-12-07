@@ -397,7 +397,11 @@ async fn dial_server_association(
     // whole lifetime — marking it internal would leave the front
     // permanently "unused" while user traffic flows (issue #555 boundary,
     // the same rule `ProxyDialer::dial_udp_endpoint` documents).
-    match dialer.dial_udp_conn(target.clone(), false).await {
+    let mut selection_lease = crate::group::UdpSelectionLease::default();
+    match selection_lease
+        .dial(dialer.dial_udp_conn(target.clone(), false))
+        .await
+    {
         Ok(conn) => {
             let peer = match &target {
                 UdpTarget::Addr(addr) => *addr,
@@ -433,7 +437,10 @@ async fn dial_server_association(
             let mut last_err: Option<std::io::Error> = None;
             let mut bound = None;
             for addr in addrs {
-                match dialer.dial_udp_conn(UdpTarget::Addr(addr), false).await {
+                match selection_lease
+                    .dial(dialer.dial_udp_conn(UdpTarget::Addr(addr), false))
+                    .await
+                {
                     Ok(conn) => {
                         bound = Some((conn, addr));
                         break;

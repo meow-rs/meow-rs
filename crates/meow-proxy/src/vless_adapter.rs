@@ -266,8 +266,7 @@ impl VlessAdapter {
     /// `VlessPacketConn` the bare path hands out and keeping UDP off
     /// the TCP stream pool.  `Ok(None)` means the mux path declined —
     /// a `domain_udp_target` (Mux.Cool frames carry an `IpAddr`, not a
-    /// name, per datagram); the caller warns once and falls back to the
-    /// bare `Cmd::Udp` request.
+    /// name, per datagram); the caller can retry with a literal address.
     ///
     /// The caller does not drop the session early: `muxcool::PacketConn`
     /// pins the session for the association's life, and the transient
@@ -575,24 +574,32 @@ impl ProxyAdapter for VlessAdapter {
             }
         }
 
+        // Mux.Cool declined a name-only target for Vision. Ask the caller
+        // for a literal rather than sending a bare UDP request that strict
+        // Vision servers reject. An explicitly TCP-only mux has no UDP
+        // path to retry.
+        #[cfg(all(feature = "mux", feature = "vless-vision"))]
+        if matches!(self.flow, Some(VlessFlow::XtlsRprxVision))
+            && metadata.domain_udp_target().is_some()
+            && self.mux.as_ref().is_none_or(|mux| mux.supports_udp())
+        {
+            return Err(MeowError::NotSupported(
+                "vless vision: Mux.Cool requires a literal UDP target".into(),
+            ));
+        }
+
         // Reaching the bare `Cmd::Udp` request for a flow user means the
-        // Mux.Cool route declined — a domain UDP target it cannot express
-        // (or `only-tcp` on the configured pool).  Strict servers reject
+        // configured mux pool is TCP-only.  Strict servers reject
         // the flow mismatch; warn once, then attempt the request anyway
         // for tolerant listeners rather than silently blackholing.
         #[cfg(all(feature = "mux", feature = "vless-vision"))]
         if matches!(self.flow, Some(VlessFlow::XtlsRprxVision))
             && !self.vision_udp_bare_warned.swap(true, Ordering::Relaxed)
         {
-            let reason = if self.mux.as_ref().is_some_and(|m| !m.supports_udp()) {
-                "the configured mux pool is only-tcp"
-            } else {
-                "Mux.Cool cannot express a domain UDP target"
-            };
             tracing::warn!(
                 proxy = %self.name,
                 "vless: UDP for flow xtls-rprx-vision fell back to a bare Cmd::Udp request \
-                 ({reason}): strict servers \
+                 (the configured mux pool is only-tcp): strict servers \
                  (xray, sing-box >=1.12) reject it as a flow mismatch"
             );
         }

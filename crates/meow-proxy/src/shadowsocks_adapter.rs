@@ -457,10 +457,9 @@ impl ShadowsocksAdapter {
         target: UdpTarget,
         internal: bool,
     ) -> Result<(Arc<dyn ProxyPacketConn>, UdpTarget)> {
-        match self
-            .core
-            .dialer
-            .dial_udp_conn(target.clone(), internal)
+        let mut selection_lease = crate::group::UdpSelectionLease::default();
+        match selection_lease
+            .dial(self.core.dialer.dial_udp_conn(target.clone(), internal))
             .await
         {
             Ok(conn) => Ok((conn, target)),
@@ -482,10 +481,12 @@ impl ShadowsocksAdapter {
                             })?;
                     let mut last_err = None;
                     for remote in candidates {
-                        match self
-                            .core
-                            .dialer
-                            .dial_udp_conn(UdpTarget::Addr(remote), internal)
+                        match selection_lease
+                            .dial(
+                                self.core
+                                    .dialer
+                                    .dial_udp_conn(UdpTarget::Addr(remote), internal),
+                            )
                             .await
                         {
                             Ok(conn) => return Ok((conn, UdpTarget::Addr(remote))),

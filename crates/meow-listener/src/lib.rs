@@ -58,6 +58,8 @@ mod socks5_udp;
 pub mod tproxy;
 #[cfg(feature = "listener-tun")]
 pub mod tun;
+#[cfg(any(feature = "listener-socks5", feature = "listener-tun"))]
+mod udp_route;
 #[cfg(feature = "listener-vless")]
 pub mod vless;
 #[cfg(feature = "listener-vless")]

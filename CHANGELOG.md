@@ -66,6 +66,13 @@ the canonical, in-repo source a release is cut from.
 
 - Resolve cold proxy server hostnames through applicable unproxied DNS
   upstreams before falling back to system DNS during a DNS-via-proxy dial.
+- SOCKS5 and TUN UDP now route by hostname without a local DNS lookup when
+  a rule matches by name and the outbound can carry it. Reached IP rules
+  still resolve, and DIRECT resolves at dial time. Literal retries keep the
+  selected group member and also handle refusals from `dialer-proxy`.
+  SOCKS5 UDP honors static `hosts:` address overrides, restores the admitted
+  FakeIP in replies, and uses the request hostname when a name-bound reply
+  supplies only a wildcard source.
 
 - Accept quoted decimal outbound proxy ports in static nodes and providers, with separate diagnostics for missing, invalid, and out-of-range values.
 
