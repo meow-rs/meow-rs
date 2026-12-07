@@ -2,6 +2,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use meow_common::{AdapterType, Metadata, ProxyAdapter, ProxyPacketConn};
+use meow_proxy::group::{prime_udp_selection_shape, UdpSelectionLease};
 use meow_tunnel::TunnelInner;
 
 /// Resolve an explicit `hosts:` override for a name-carrying flow before the
@@ -43,17 +44,29 @@ pub(crate) async fn dial(
 ) -> meow_common::Result<(Box<dyn ProxyPacketConn>, SocketAddr)> {
     // A successful hosts override is authoritative at the terminal dial:
     // the terminal receives the override literal, never the overridden name.
-    // Retaining the name for split-horizon delegation would let a host-first
-    // encoder or direct terminal re-resolve through a different view and put
-    // an address other than the rule scan's hosts answer on the wire. The
-    // trigger remains this flow's hosts pre-scan: resolver/sniffer evidence
-    // for the same name is not override provenance.
-    if hosts_override && metadata.dst_ip.is_some() {
-        metadata.host = Default::default();
-    }
-    let conn = inner
-        .dial_udp_with_literal_retry(proxy.as_ref(), metadata)
-        .await?;
+    // Selection, however, is not part of the terminal shape. Clearing the
+    // host before a consistent-hashing pick would re-key the flow onto the
+    // override address and can move it to a different egress member. Prime
+    // and pin all nested group picks with the original host-keyed metadata,
+    // then clear the name only for the terminal dial that same lease
+    // performs. Resolver/sniffer evidence for the same name is not override
+    // provenance and never enters this branch.
+    let conn = if hosts_override && metadata.dst_ip.is_some() {
+        let mut lease = UdpSelectionLease::default();
+        lease
+            .dial(async {
+                prime_udp_selection_shape(proxy.as_ref(), metadata).await;
+                metadata.host = Default::default();
+                inner
+                    .dial_udp_with_literal_retry(proxy.as_ref(), metadata)
+                    .await
+            })
+            .await?
+    } else {
+        inner
+            .dial_udp_with_literal_retry(proxy.as_ref(), metadata)
+            .await?
+    };
 
     // The DNS outbound echoes the claimed destination as the reply source.
     // A name-bound conn ignores the wildcard write address.
@@ -454,18 +467,14 @@ mod tests {
     }
 
     /// Consistent-hashing keys on `host` while one is present and on
-    /// `dst_ip` otherwise, so the pre-clearing and post-clearing shapes of
-    /// one flow can select OPPOSITE members. Arrange `[remote, direct]`
-    /// with host→remote and override-IP→direct: a probe of the cleared
-    /// shape alone answers local (the direct member), and retaining the
-    /// host on that verdict keys the real dial to the REMOTE member — a
-    /// host-first wire encoder then sends the original name and the hosts
-    /// override never reaches the wire. Retention is only sound when BOTH
-    /// shapes classify local; here the pre-clearing shape is remote, so
-    /// the name must be cleared and the dial must select the direct member
-    /// with the override address as its target.
+    /// `dst_ip` otherwise. A hosts override must not let the post-clearing
+    /// literal key move the flow to a different egress: selection is fixed
+    /// by the ORIGINAL host-keyed shape, while only the terminal receives
+    /// the authoritative override literal. Arrange host→remote and
+    /// override-IP→direct; the dial must remain on the remote member even
+    /// though its wire datagram carries the literal.
     #[tokio::test]
-    async fn udp_host_clearing_is_consistent_across_keyed_member_shapes() {
+    async fn udp_host_override_selection_stays_host_keyed_while_terminal_uses_literal() {
         use meow_proxy::dialer::UdpTarget;
         use tokio::sync::mpsc;
 
@@ -519,13 +528,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            member, "direct",
-            "the ip-keyed dial must select the direct member"
+            member, "remote",
+            "member selection must stay with the original host-keyed shape"
         );
         assert_eq!(
             target,
             UdpTarget::Addr(std::net::SocketAddr::new(ip, PORT)),
-            "the hosts override address is the wire target, not the original name"
+            "the hosts override address is the terminal wire target, not the original name"
         );
     }
 }

@@ -2,7 +2,7 @@ use meow_common::atomic::AtomicU;
 use meow_common::logbook::{self, Level};
 use meow_common::{
     conn_note, failure_reason, AdapterType, Blame, CarrierChange, ChainHealth, ChainTarget,
-    ChainVerdict, MeowError, Metadata, Proxy, ProxyConn, CLOSED_BEFORE_REPLY,
+    ChainVerdict, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, CLOSED_BEFORE_REPLY,
 };
 use parking_lot::Mutex;
 use smol_str::SmolStr;
@@ -338,6 +338,11 @@ tokio::task_local! {
     /// first DNS dial inside a payload association is kept out of the
     /// payload's lease.
     static DNS_UDP_SELECTION: ();
+
+    /// Selection-shape priming writes convergence picks only. It has not
+    /// dispatched through those members, so it must not append them to the
+    /// lease's chronological dispatch proof.
+    static UDP_SELECTION_PRIME: ();
 }
 
 /// True inside a DNS-via-proxy dial that has not yet entered its own
@@ -346,6 +351,31 @@ tokio::task_local! {
 fn dns_pick_outside_payload_lease() -> bool {
     meow_common::socket_protect::in_dns_via_proxy_dial()
         && DNS_UDP_SELECTION.try_with(|()| ()).is_err()
+}
+
+fn udp_selection_prime_active() -> bool {
+    UDP_SELECTION_PRIME.try_with(|()| ()).is_ok()
+}
+
+/// Prime every group pick on the would-be UDP dial path with the metadata
+/// shape rule matching saw. UDP selection leases are keyed per group, so a
+/// touch probe writes the same pick the subsequent dial replays. Recursing
+/// mirrors terminal-classification walking: selector/fallback/url-test
+/// nesting can hide another consistent-hashing group below the outer
+/// adapter. The marker keeps these probes out of the lease's event proof —
+/// they are convergence state, not successful dispatches.
+pub async fn prime_udp_selection_shape(proxy: &dyn ProxyAdapter, metadata: &Metadata) {
+    UDP_SELECTION_PRIME
+        .scope((), async {
+            let mut member = proxy.unwrap_proxy(metadata, true);
+            for _ in 0..32 {
+                let Some(current) = member else {
+                    return;
+                };
+                member = current.unwrap_proxy(metadata, true);
+            }
+        })
+        .await;
 }
 
 /// Scope a freshly allocated UDP front lease. A DNS-via-proxy association
@@ -639,6 +669,9 @@ pub(crate) fn udp_pick_with_lease(
         .ok()
         .flatten();
     if let Some(existing) = existing {
+        if udp_selection_prime_active() {
+            return Some(existing);
+        }
         let _ = UDP_FRONT_LEASE.try_with(|lease| {
             let mut lease = lease.borrow_mut();
             let (start, end) = lease
@@ -669,7 +702,9 @@ pub(crate) fn udp_pick_with_lease(
     let _ = UDP_FRONT_LEASE.try_with(|lease| {
         let mut lease = lease.borrow_mut();
         lease.picks.insert(key, Arc::clone(&picked));
-        lease.events.push(Arc::clone(&picked));
+        if !udp_selection_prime_active() {
+            lease.events.push(Arc::clone(&picked));
+        }
     });
     Some(picked)
 }
