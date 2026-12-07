@@ -1445,6 +1445,34 @@ pub(crate) mod linux {
         })
     }
 
+    /// The complete frame layout pre-owner writers actually emitted:
+    /// marker, generation line, the resolver line, end marker — with no
+    /// owner line at all. This is a known, closed grammar, not a byte
+    /// heuristic: anything carrying the generation line that does not fit
+    /// either this layout or the current identity-bearing one is corruption
+    /// and stays unusable. In particular an owner line that is present but
+    /// malformed can never satisfy the `nameserver ` prefix required here.
+    fn legacy_complete_guard_frame(text: &str) -> bool {
+        let Some(rest) = text
+            .strip_prefix(GUARD_MARKER)
+            .and_then(|rest| rest.strip_prefix('\n'))
+        else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix(GUARD_GENERATION_LINE) else {
+            return false;
+        };
+        let Some((generation, rest)) = rest.split_once('\n') else {
+            return false;
+        };
+        if generation.parse::<u64>().is_err() {
+            return false;
+        }
+        rest.starts_with("nameserver ")
+            && rest.ends_with("# meow-rs-guard-end\n")
+            && rest.matches('\n').count() == 2
+    }
+
     fn archive_digest(text: &str) -> bool {
         text.len() == 64
             && text
@@ -1647,7 +1675,10 @@ pub(crate) mod linux {
                     )));
                 }
                 let visible_install = guard_frame_identity(&active);
-                if visible_install.is_none() && active.contains(GUARD_GENERATION_LINE) {
+                if visible_install.is_none()
+                    && active.contains(GUARD_GENERATION_LINE)
+                    && !legacy_complete_guard_frame(&active)
+                {
                     return Err(SystemDnsError::Empty(Arc::from(
                         "guard frame install identity is present but not parseable",
                     )));
@@ -1794,6 +1825,82 @@ pub(crate) mod linux {
             assert_eq!(
                 read.servers,
                 vec![SystemDnsServer::new("192.0.2.1".parse().unwrap())]
+            );
+        }
+
+        /// r30 P1-2 red: pre-owner writers emitted `marker -> generation ->
+        /// nameserver -> end` with no owner line, and the listener still
+        /// accepts that complete layout. Upgrading must not demote it to
+        /// corruption: with a legitimate target-matching fixed journal the
+        /// baseline stays dialable. This is a real legacy-format fixture —
+        /// the exact bytes the old writer emitted.
+        #[test]
+        fn legacy_generation_frame_without_owner_keeps_its_target_bound_baseline() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            let target = fs::canonicalize(active.parent().unwrap())
+                .unwrap()
+                .join("resolv.conf");
+            fs::write(
+                &active,
+                format!(
+                    "{GUARD_MARKER}\n# meow-rs-guard-generation: 2\nnameserver 198.18.0.2\n# meow-rs-guard-end\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    target.as_os_str().as_encoded_bytes(),
+                    b"nameserver 192.0.2.1\n",
+                ),
+            )
+            .unwrap();
+
+            let read = LinuxBackend::fixture(active, sidecar)
+                .discover(&SystemDnsStateSnapshot::default())
+                .expect("a complete legacy generation frame keeps its target-bound baseline");
+            assert_eq!(
+                read.servers,
+                vec![SystemDnsServer::new("192.0.2.1".parse().unwrap())]
+            );
+        }
+
+        /// The upgrade tolerance is closed-world: an owner line that exists
+        /// but cannot be parsed is corruption in the current layout, never a
+        /// legacy frame, and stays unusable.
+        #[test]
+        fn guard_frame_with_corrupted_owner_is_still_rejected() {
+            let dir = tempfile::tempdir().unwrap();
+            let active = dir.path().join("resolv.conf");
+            let sidecar = dir.path().join("backup");
+            let target = fs::canonicalize(active.parent().unwrap())
+                .unwrap()
+                .join("resolv.conf");
+            fs::write(
+                &active,
+                format!(
+                    "{GUARD_MARKER}\n# meow-rs-guard-generation: 2\n# meow-rs-guard-owner: \nnameserver 198.18.0.2\n# meow-rs-guard-end\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                &sidecar,
+                meow_common::encode_system_dns_backup_journal_for_target(
+                    meow_common::SystemDnsJournalState::Guarded,
+                    target.as_os_str().as_encoded_bytes(),
+                    b"nameserver 192.0.2.1\n",
+                ),
+            )
+            .unwrap();
+
+            let result =
+                LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default());
+            assert!(
+                matches!(result, Err(SystemDnsError::Empty(_))),
+                "a corrupted owner line is not a legacy frame: {result:?}"
             );
         }
 
