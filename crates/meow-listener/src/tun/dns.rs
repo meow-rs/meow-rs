@@ -2032,6 +2032,8 @@ pub(crate) mod linux {
         > = const { std::cell::RefCell::new(None) };
         static FAIL_RENAME_EBUSY_TARGET: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        static FAIL_ARCHIVE_READ_TARGET: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
         /// Simulates an external writer that lands inside the microseconds
         /// short vacancy: after the target moves aside to the witness, the
         /// hook recreates the target path with these bytes.
@@ -2532,6 +2534,14 @@ pub(crate) mod linux {
         FAIL_RENAME_EBUSY_TARGET.with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
     }
 
+    /// One-shot read failure for the cold-archive scan. Real `EACCES` is
+    /// not reproducible as root in the probe container, so the error is
+    /// injected at the same read the scan performs.
+    #[cfg(test)]
+    fn fail_next_archive_read_for_test(path: &Path) {
+        FAIL_ARCHIVE_READ_TARGET.with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
+    }
+
     #[cfg(test)]
     fn write_into_next_vacancy_for_test(logical_path: &Path, bytes: &[u8]) {
         VACATE_WRITE_TARGET.with(|target| {
@@ -2966,6 +2976,23 @@ pub(crate) mod linux {
     }
 
     fn read_backup_journal_with_bytes(path: &Path) -> io::Result<Option<(BackupJournal, Vec<u8>)>> {
+        #[cfg(test)]
+        {
+            let injected = FAIL_ARCHIVE_READ_TARGET.with(|target| {
+                let mut target = target.borrow_mut();
+                if target.as_deref() == Some(path) {
+                    target.take().is_some()
+                } else {
+                    false
+                }
+            });
+            if injected {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected cold-archive read failure",
+                ));
+            }
+        }
         match read_regular_file_no_follow(path) {
             Ok(bytes) => Ok(meow_common::decode_system_dns_backup_journal(&bytes)
                 .map(|journal| (journal, bytes))),
@@ -5455,12 +5482,21 @@ pub(crate) mod linux {
         } else {
             None
         };
-        let journal = read_archived_backup_journal_for_target(
-            &sidecar,
-            &target,
-            visible_install.as_ref(),
-            fixed_candidate,
-        )?;
+        // Archive candidates are constructed and scanned only when guard
+        // residue actually requires recovery. A clean unmarked file takes its
+        // baseline from the active bytes alone — the fixed-slot preservation
+        // below reads that slot directly — so an unreadable cold archive in
+        // some long-retired directory must not be able to block this install.
+        let journal = if residue || complete_frame {
+            read_archived_backup_journal_for_target(
+                &sidecar,
+                &target,
+                visible_install.as_ref(),
+                fixed_candidate,
+            )?
+        } else {
+            None
+        };
 
         // No byte-content heuristic ever upgrades a journal into evidence
         // here. Attribution questions — "is this active file the interrupted
@@ -6225,7 +6261,8 @@ pub(crate) mod linux {
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
             cancel_before_fill_for_test, cancel_next_write_to_for_test, fail_next_dirsync_for_test,
             fail_next_rename_with_ebusy_for_test, fail_next_transfer_journal_for_test,
-            fail_next_write_to_for_test, install_guard_at, new_fill_stall_gate,
+            fail_next_archive_read_for_test, fail_next_write_to_for_test, install_guard_at,
+            new_fill_stall_gate,
             replace_during_stable_read_for_test, replace_file_if_current_at, restore_owned,
             retarget_link_before_fill_for_test, retarget_next_write_link_for_test,
             rewrite_in_place_during_stable_read_for_test, run_before_fill_for_test,
@@ -11101,6 +11138,34 @@ options edns0
                 dirs.contains(&cold_a) && dirs.contains(&cold_b),
                 "a publication over its exact merge base must succeed: {dirs:?}"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r30 P1-4 red: a clean unmarked resolv.conf takes its baseline
+        /// from the active bytes alone; an unrelated cold archive that
+        /// errors on read must not block that install. The archive entry
+        /// here is a directory at the canonical target-archive pathname —
+        /// reading it fails with `EISDIR` even for root, so the scan error
+        /// is deterministic.
+        #[test]
+        fn clean_install_is_not_blocked_by_an_unreadable_cold_archive() {
+            let (root, active, sidecar) = fixture("clean-install-cold-archive-error");
+            let user = b"nameserver 192.0.2.1\noptions ndots:1\n";
+            fs::write(&active, user).unwrap();
+            let archive =
+                super::target_archive_path(&sidecar, active.as_os_str().as_bytes());
+            fs::write(&archive, b"cold evidence\n").unwrap();
+            fail_next_archive_read_for_test(&archive);
+
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active.clone(), sidecar)
+                    .expect("a clean install must ignore cold archives it never needs");
+            assert_eq!(
+                backup.content, user,
+                "the clean baseline is the active file's own bytes"
+            );
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert_eq!(fs::read(&active).unwrap(), user);
             let _ = fs::remove_dir_all(root);
         }
 
