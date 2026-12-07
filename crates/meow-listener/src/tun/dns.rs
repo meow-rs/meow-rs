@@ -8715,13 +8715,9 @@ options edns0
             fs::write(&sidecar, &journal_c).unwrap();
             fs::write(super::witness_path_for(&sidecar), &journal_b).unwrap();
 
-            let _backup = backup_and_set_at(
-                "198.18.0.2".parse().unwrap(),
-                1,
-                active.clone(),
-                sidecar.clone(),
-            )
-            .unwrap();
+            let _backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar.clone())
+                    .unwrap();
             assert!(
                 flat_file_bytes(&root)
                     .iter()
@@ -8844,7 +8840,7 @@ options edns0
             let cold = root.join("cold");
             fs::create_dir(&cold).unwrap();
             let archive = cold.join("resolv.conf.meow-backup.target-archive");
-            super::write_archive_dir_index(&sidecar, &[cold.clone()]).unwrap();
+            super::write_archive_dir_index(&sidecar, std::slice::from_ref(&cold)).unwrap();
             let index = super::archive_dir_index_path(&sidecar);
             fail_next_dirsync_for_test(&index);
 

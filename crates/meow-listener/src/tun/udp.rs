@@ -2396,7 +2396,7 @@ mod cleanup_tests {
             Some(pin),
         ));
         let src = spec.key.0;
-        let dst = SocketAddr::new(fake.into(), 443);
+        let dst = SocketAddr::new(fake, 443);
         tx.send((vec![1], src, dst)).await.unwrap();
         let admitted = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
