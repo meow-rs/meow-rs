@@ -2925,7 +2925,11 @@ pub(crate) mod linux {
     type BackupJournal = meow_common::SystemDnsBackupJournal;
 
     fn read_backup_journal(path: &Path) -> io::Result<Option<BackupJournal>> {
-        meow_common::read_system_dns_backup_journal(path)
+        match read_regular_file_no_follow(path) {
+            Ok(bytes) => Ok(meow_common::decode_system_dns_backup_journal(&bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Resolve symlinks even when the final target is absent. Crash recovery
@@ -3757,7 +3761,10 @@ pub(crate) mod linux {
                 Err(_) => return,
             }
         };
-        let is_owned = fs::read(&vacated).ok().as_deref().is_some_and(owned);
+        let is_owned = read_regular_file_no_follow(&vacated)
+            .ok()
+            .as_deref()
+            .is_some_and(owned);
         if is_owned {
             let _ = fs::remove_file(&vacated);
         } else if rename_noreplace_at(&vacated, path).is_err() {
@@ -5731,6 +5738,7 @@ pub(crate) mod linux {
         };
         use std::collections::BTreeSet;
         use std::fs;
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::FileTypeExt;
         use std::path::{Path, PathBuf};
 
@@ -9525,6 +9533,35 @@ options edns0
                 true,
                 "the foreign FIFO occupant must survive untouched"
             );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r26 P0-3 red: archive identity is the directory entry being
+        /// reclaimed, never the file a symlink happens to resolve to. Even
+        /// when the symlink target contains a byte-for-byte matching valid
+        /// journal, cleanup must preserve the foreign link rather than
+        /// recycling its entry as meow-owned evidence.
+        #[test]
+        fn symlinked_archive_entry_is_never_reclaimed() {
+            let (root, _active, sidecar) = fixture("symlinked-archive");
+            let target = root.join("resolv.conf");
+            let payload = b"nameserver 192.0.2.1\n";
+            let victim = root.join("operator-journal");
+            write_backup_journal(&victim, payload, &target, None).unwrap();
+            let target_bytes = target.as_os_str().as_bytes();
+            let archive = super::target_archive_path(&sidecar, target_bytes);
+            std::os::unix::fs::symlink(&victim, &archive).unwrap();
+
+            super::remove_consumed_archive(&archive, &target, payload);
+
+            assert!(
+                fs::symlink_metadata(&archive)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "a foreign symlink must survive evidence cleanup"
+            );
+            assert_eq!(fs::read(&victim).unwrap(), fs::read(&archive).unwrap());
             let _ = fs::remove_dir_all(root);
         }
 
