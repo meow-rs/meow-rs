@@ -1432,9 +1432,7 @@ pub(crate) mod linux {
     /// Strictly parse the identity the listener embeds at the head of a
     /// current guard frame. Legacy frames have no such lines and deliberately
     /// yield no identity rather than a failure.
-    fn guard_frame_identity(
-        text: &str,
-    ) -> Option<meow_common::SystemDnsBackupInstallIdentity> {
+    fn guard_frame_identity(text: &str) -> Option<meow_common::SystemDnsBackupInstallIdentity> {
         let rest = text.strip_prefix(GUARD_MARKER)?.strip_prefix('\n')?;
         let rest = rest.strip_prefix(GUARD_GENERATION_LINE)?;
         let (generation, rest) = rest.split_once('\n')?;
@@ -1743,7 +1741,9 @@ pub(crate) mod linux {
             let dir = tempfile::tempdir().unwrap();
             let active = dir.path().join("resolv.conf");
             let sidecar = dir.path().join("backup");
-            let target = fs::canonicalize(&active.parent().unwrap()).unwrap().join("resolv.conf");
+            let target = fs::canonicalize(&active.parent().unwrap())
+                .unwrap()
+                .join("resolv.conf");
             fs::write(&active, complete_guard_frame(2, "owner-b")).unwrap();
             fs::write(
                 &sidecar,
@@ -1751,8 +1751,8 @@ pub(crate) mod linux {
             )
             .unwrap();
 
-            let result = LinuxBackend::fixture(active, sidecar)
-                .discover(&SystemDnsStateSnapshot::default());
+            let result =
+                LinuxBackend::fixture(active, sidecar).discover(&SystemDnsStateSnapshot::default());
             assert!(
                 matches!(result, Err(SystemDnsError::Empty(_))),
                 "another install's fixed journal must not be dialed: {result:?}"
@@ -1768,7 +1768,9 @@ pub(crate) mod linux {
             let dir = tempfile::tempdir().unwrap();
             let active = dir.path().join("resolv.conf");
             let sidecar = dir.path().join("backup");
-            let target = fs::canonicalize(&active.parent().unwrap()).unwrap().join("resolv.conf");
+            let target = fs::canonicalize(&active.parent().unwrap())
+                .unwrap()
+                .join("resolv.conf");
             let payload = b"nameserver 192.0.2.1\n";
             fs::write(&active, complete_guard_frame(2, "owner-b")).unwrap();
             fs::write(

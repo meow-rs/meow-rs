@@ -2965,9 +2965,7 @@ pub(crate) mod linux {
         }
     }
 
-    fn read_backup_journal_with_bytes(
-        path: &Path,
-    ) -> io::Result<Option<(BackupJournal, Vec<u8>)>> {
+    fn read_backup_journal_with_bytes(path: &Path) -> io::Result<Option<(BackupJournal, Vec<u8>)>> {
         match read_regular_file_no_follow(path) {
             Ok(bytes) => Ok(meow_common::decode_system_dns_backup_journal(&bytes)
                 .map(|journal| (journal, bytes))),
@@ -2984,8 +2982,7 @@ pub(crate) mod linux {
 
     #[cfg(test)]
     fn read_backup_journal(path: &Path) -> io::Result<Option<BackupJournal>> {
-        read_backup_journal_with_bytes(path)
-            .map(|found| found.map(|(journal, _bytes)| journal))
+        read_backup_journal_with_bytes(path).map(|found| found.map(|(journal, _bytes)| journal))
     }
 
     /// Resolve symlinks even when the final target is absent. Crash recovery
@@ -9761,7 +9758,13 @@ options edns0
                     let mut parts = line.splitn(2, ": ");
                     out.push_str(parts.next().unwrap());
                     out.push_str(": ");
-                    out.push_str(&parts.next().unwrap().trim_end_matches('\n').to_ascii_uppercase());
+                    out.push_str(
+                        &parts
+                            .next()
+                            .unwrap()
+                            .trim_end_matches('\n')
+                            .to_ascii_uppercase(),
+                    );
                     if line.ends_with('\n') {
                         out.push('\n');
                     }
@@ -9969,11 +9972,7 @@ options edns0
             // The fixed slot is externally moved back to cancelled install
             // A's valid target-bound journal while B's complete guard remains
             // visible and B's identity-bound cold archive survives.
-            fs::write(
-                &sidecar,
-                install_bound_target_journal(&target, user_a, 1),
-            )
-            .unwrap();
+            fs::write(&sidecar, install_bound_target_journal(&target, user_a, 1)).unwrap();
             drop(backup_b);
             drop(registration_b);
 
@@ -11092,8 +11091,9 @@ options edns0
             );
             fs::write(&sidecar, &original).unwrap();
 
-            let backup = backup_and_set_at("198.18.0.3".parse().unwrap(), 2, active, sidecar.clone())
-                .unwrap();
+            let backup =
+                backup_and_set_at("198.18.0.3".parse().unwrap(), 2, active, sidecar.clone())
+                    .unwrap();
 
             assert_eq!(
                 fs::read(&sidecar).unwrap(),
