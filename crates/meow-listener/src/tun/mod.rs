@@ -1435,7 +1435,7 @@ impl TunListener {
                     // async frame and close the import path as soon as it dies.
                     #[cfg(target_os = "linux")]
                     let dns_install_device = Arc::clone(&device);
-                    let joined = tokio::task::spawn_blocking(move || {
+                    let install_join = tokio::task::spawn_blocking(move || {
                         #[cfg(target_os = "linux")]
                         let _device_retained_until_install_returns = dns_install_device;
                         #[cfg(target_os = "linux")]
@@ -1446,8 +1446,25 @@ impl TunListener {
                         {
                             dns::DnsGuard::setup(addrs)
                         }
-                    })
-                    .await;
+                    });
+                    tokio::pin!(install_join);
+                    // Startup is not live while only the blocking install is
+                    // still progressing: a pump exit already means the routes
+                    // import into a black hole. Observe the same liveness
+                    // inputs as the post-ready loop here. If a pump wins, the
+                    // armed cancel token drops with the error return, so a
+                    // not-yet-published install is cancelled and an already
+                    // filling one is rolled back by its ownership checks.
+                    let joined = tokio::select! {
+                        biased;
+                        joined = &mut pump_in => {
+                            return Err(pump_error("device→stack", joined).into());
+                        }
+                        joined = &mut pump_out => {
+                            return Err(pump_error("stack→device", joined).into());
+                        }
+                        joined = &mut install_join => joined,
+                    };
                     #[cfg(target_os = "linux")]
                     cancel_control.disarm();
                     let g = joined.map_err(|join_err| {
@@ -3067,6 +3084,149 @@ mod tests {
                 "only byte-identical restoration is evidence"
             );
         }
+    }
+
+    /// r29 P1-2 red: either pump is part of startup liveness, not merely of
+    /// the post-ready accept loop. If one dies while the blocking dns-guard
+    /// fill is stalled, the listener must cancel/roll back that install and
+    /// report failure rather than publishing `Ready` first.
+    /// Requires the privileged real-TUN probe environment.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pump_exit_during_stalled_guard_install_prevents_ready() {
+        use super::dns::linux::{
+            fill_stall_entered_for_test, new_fill_stall_gate, release_fill_stall_for_test,
+            stall_next_fill_for_test,
+        };
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!("SKIP pump-exit install probe: set MEOW_TEST_REAL_TUN=1");
+            return;
+        }
+        let _probe = real_tun_probe_guard_for_test().await;
+        if !std::path::Path::new("/dev/net/tun").exists() {
+            eprintln!("SKIP pump-exit install probe: /dev/net/tun unavailable");
+            return;
+        }
+        let original_resolv_conf = match std::fs::read("/etc/resolv.conf") {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("SKIP pump-exit install probe: cannot read /etc/resolv.conf: {error}");
+                return;
+            }
+        };
+
+        let mut resolver = meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        );
+        let pool = Arc::new(
+            meow_dns::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(meow_dns::MemoryStore::new(64)),
+            )
+            .unwrap(),
+        );
+        resolver.set_fakeip_v4(pool);
+        let tunnel = meow_tunnel::Tunnel::new(Arc::new(resolver));
+        let res = meow_config::rebuild_from_raw(&Default::default()).unwrap();
+        tunnel.update_proxies(res.proxies, res.dialer_registry);
+        tunnel.update_rules(vec![Box::new(meow_rules::final_rule::FinalRule::new(
+            "REJECT",
+        ))]);
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let listener = super::TunListener::new(
+            tunnel,
+            super::TunListenerConfig {
+                device: Some("meowtest0".into()),
+                mtu: 1500,
+                inet4_address: "172.19.0.1/30".parse().unwrap(),
+                inet6_address: None,
+                auto_route: true,
+                route_scope: super::TunRouteScope::FakeIp,
+                outbound_interface: None,
+                dns_hijack: true,
+                udp_timeout: Duration::from_secs(60),
+                max_connections: 0,
+                stack: super::TunStack::Lwip,
+            },
+            "pump-exit-install-probe".into(),
+        )
+        .with_readiness_signal(ready_tx);
+
+        let gate = new_fill_stall_gate();
+        stall_next_fill_for_test(std::path::Path::new("/etc/resolv.conf"), Arc::clone(&gate));
+        let mut run = tokio::spawn(listener.run());
+        let entered = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if fill_stall_entered_for_test(&gate) {
+                    break true;
+                }
+                if run.is_finished() {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !entered {
+            release_fill_stall_for_test(&gate);
+            let outcome = run.await;
+            eprintln!(
+                "SKIP pump-exit install probe: install never reached the fill stall: {outcome:?}"
+            );
+            return;
+        }
+
+        // Linux accepts writes to an open TUN queue even after IFF_UP is
+        // cleared, so link-down alone is not a reliable pump-exit witness.
+        // Removing the operator-visible device detaches its queues and makes
+        // the input pump fail; the lifecycle bug being exercised is the pump
+        // exit itself, not the specific netlink cause. Keep the fill stalled
+        // briefly afterwards so the pump task has actually been scheduled and
+        // has exited before the install is allowed to complete.
+        run_ip_for_test(&["link", "del", "meowtest0"])
+            .expect("probe must be able to remove its own TUN device");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release_fill_stall_for_test(&gate);
+
+        let readiness = tokio::time::timeout(Duration::from_secs(10), ready_rx).await;
+        let readiness = readiness.ok().and_then(|joined| joined.ok());
+        if !run.is_finished() {
+            run.abort();
+        }
+        let run_outcome = tokio::time::timeout(Duration::from_secs(10), &mut run).await;
+        let restored = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if probe_original_resolver_restored(
+                    std::fs::read("/etc/resolv.conf"),
+                    &original_resolv_conf,
+                ) {
+                    break true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            restored,
+            "the probe must restore /etc/resolv.conf before asserting readiness semantics"
+        );
+        let readiness_kind = match &readiness {
+            Some(super::TunReady::Ready { .. }) => "ready",
+            Some(super::TunReady::Failed(_)) => "failed",
+            None => "none",
+        };
+        assert!(
+            matches!(readiness, Some(super::TunReady::Failed(_))),
+            "pump death during install must not publish Ready; readiness={readiness_kind} run={run_outcome:?}"
+        );
     }
 
     /// The routes go in before the guard install begins, so a stalled
