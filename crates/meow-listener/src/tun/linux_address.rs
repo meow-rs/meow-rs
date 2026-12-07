@@ -129,6 +129,19 @@ impl AddressSocket {
         }
     }
 
+    /// Bring exactly this interface index down. Link teardown must not pass
+    /// through an interface-name ioctl: after an operator rename the same
+    /// name can belong to a replacement device, while the ifindex captured at
+    /// open still identifies the object meow created.
+    pub(super) fn set_link_down(&mut self, if_index: u32) -> io::Result<()> {
+        self.request(
+            RouteNetlinkMessage::SetLink(link_down_message(if_index)),
+            NLM_F_ACK,
+        )
+        .map_err(|failure| failure.error)?;
+        Ok(())
+    }
+
     /// Read the current flags and MTU of exactly this interface index. A
     /// single-ifindex RTM_GETLINK avoids treating an interrupted or failed
     /// whole-table dump as successful evidence.
@@ -316,6 +329,14 @@ fn address_entry(message: AddressMessage) -> Option<AddressEntry> {
     })
 }
 
+fn link_down_message(if_index: u32) -> LinkMessage {
+    let mut message = LinkMessage::default();
+    message.header.index = if_index;
+    message.header.flags = LinkFlags::empty();
+    message.header.change_mask = LinkFlags::Up;
+    message
+}
+
 fn address_message(if_index: u32, network: IpNet) -> AddressMessage {
     let mut message = AddressMessage::default();
     message.header.prefix_len = network.prefix_len();
@@ -358,6 +379,14 @@ mod tests {
         assert_ne!(ADD_ADDRESS_FLAGS & NLM_F_ACK, 0);
         assert_ne!(ADD_ADDRESS_FLAGS & NLM_F_CREATE, 0);
         assert_ne!(ADD_ADDRESS_FLAGS & NLM_F_EXCL, 0);
+    }
+
+    #[test]
+    fn link_down_is_indexed_and_clears_only_up() {
+        let message = link_down_message(4242);
+        assert_eq!(message.header.index, 4242);
+        assert_eq!(message.header.flags, LinkFlags::empty());
+        assert_eq!(message.header.change_mask, LinkFlags::Up);
     }
 
     #[test]

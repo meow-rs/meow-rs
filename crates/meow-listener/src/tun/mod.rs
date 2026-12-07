@@ -437,12 +437,53 @@ fn clear_before_confirm_action_for_test() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+/// Test-only operator interposition at the retirement edge. A lifecycle
+/// probe uses it to rename a device and enable a replacement after teardown
+/// has begun, modelling the operator race without depending on scheduling.
+#[cfg(all(test, target_os = "linux"))]
+type BeforeCreatedRetirementAction = fn();
+
+#[cfg(all(test, target_os = "linux"))]
+static BEFORE_CREATED_RETIREMENT_ACTION_FOR_TEST: std::sync::Mutex<
+    Option<BeforeCreatedRetirementAction>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(all(test, target_os = "linux"))]
+fn set_before_created_retirement_action_for_test(action: BeforeCreatedRetirementAction) {
+    *BEFORE_CREATED_RETIREMENT_ACTION_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(action);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn clear_before_created_retirement_action_for_test() {
+    *BEFORE_CREATED_RETIREMENT_ACTION_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn run_before_created_retirement_action_for_test() {
+    let action = *BEFORE_CREATED_RETIREMENT_ACTION_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(action) = action {
+        action();
+    }
+}
+
 /// Device owner for route teardown. The connected `/30` (or IPv6 prefix) is
 /// an independent route import path: merely keeping the adapter alive for the
 /// blocking resolver-file transaction would otherwise leave that route aimed
 /// at dead pumps.
 struct TunDeviceAddressRetirement {
+    /// Retains the owned fd until this retirement has run; teardown ordering
+    /// is the field's purpose even though rtnetlink rather than the device
+    /// object performs the Linux link-down.
+    #[allow(dead_code)]
     device: Arc<TunDevice>,
+    #[cfg(target_os = "linux")]
+    if_index: u32,
     #[cfg(target_os = "linux")]
     provenance: LinuxTunProvenance,
 }
@@ -457,7 +498,25 @@ impl Drop for TunDeviceAddressRetirement {
             // subnet without deleting any address object whose continuity
             // rtnetlink cannot authenticate. Operator-preexisting devices are
             // deliberately outside this branch.
-            let _ = self.device.device.enabled(false);
+            //
+            // The target is the ifindex captured when that object was opened,
+            // never its current or original name. tun-rs' name-based flag
+            // ioctl has a TUNGETIFF→SIOCSIFFLAGS window in which an operator
+            // rename plus replacement enable would make teardown down the
+            // replacement. If the netlink socket cannot even be opened, fail
+            // safe by leaving the owned fd's eventual close to retire the
+            // transient device rather than falling back to a mutable name.
+            #[cfg(test)]
+            run_before_created_retirement_action_for_test();
+            if let Ok(mut socket) = linux_address::AddressSocket::new() {
+                let _ = socket.set_link_down(self.if_index);
+            } else {
+                warn!(
+                    "could not open rtnetlink to retire created TUN ifindex {}; \
+                     leaving teardown to transient-device close",
+                    self.if_index
+                );
+            }
         }
     }
 }
@@ -1213,6 +1272,8 @@ impl TunListener {
             iface_guard,
             device: TunDeviceAddressRetirement {
                 device: Arc::clone(&device),
+                #[cfg(target_os = "linux")]
+                if_index,
                 #[cfg(target_os = "linux")]
                 provenance: device_provenance,
             },
@@ -2425,6 +2486,7 @@ mod tests {
         fn drop(&mut self) {
             super::clear_hidden_confirmed_networks_for_test();
             super::clear_before_confirm_action_for_test();
+            super::clear_before_created_retirement_action_for_test();
             restore_persistent_probe_device_for_test();
         }
     }
@@ -2434,6 +2496,39 @@ mod tests {
         let permit = REAL_TUN_PROBE_LOCK.lock().await;
         restore_persistent_probe_device_for_test();
         RealTunProbeGuard { _permit: permit }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct CreatedNameProbeCleanup;
+
+    #[cfg(target_os = "linux")]
+    impl CreatedNameProbeCleanup {
+        fn start() -> Self {
+            Self::cleanup();
+            Self
+        }
+
+        fn cleanup() {
+            let _ = run_ip_for_test(&["link", "del", "meowtest0"]);
+            let _ = run_ip_for_test(&["link", "del", "meowold0"]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for CreatedNameProbeCleanup {
+        fn drop(&mut self) {
+            Self::cleanup();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn operator_renames_created_device_and_enables_replacement_for_test() {
+        run_ip_for_test(&["link", "set", "dev", "meowtest0", "name", "meowold0"])
+            .expect("probe must rename the created device at the retirement edge");
+        run_ip_for_test(&["tuntap", "add", "dev", "meowtest0", "mode", "tun"])
+            .expect("probe must create the replacement under the original name");
+        run_ip_for_test(&["link", "set", "dev", "meowtest0", "up"])
+            .expect("probe must enable the replacement");
     }
 
     #[cfg(target_os = "linux")]
@@ -3084,6 +3179,83 @@ mod tests {
                 "only byte-identical restoration is evidence"
             );
         }
+    }
+
+    /// Created-device teardown is ownership of a kernel object, not of a
+    /// string. Rename the object while the listener is live, enable a fresh
+    /// replacement under the original name, then retire the listener: the
+    /// renamed object meow created must go down (or disappear with its fd),
+    /// while the operator-visible replacement must remain up. Requires the
+    /// privileged real-TUN probe environment.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn created_device_retirement_never_downs_name_replacement() {
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!("SKIP rename-retirement probe: set MEOW_TEST_REAL_TUN=1");
+            return;
+        }
+        let _probe = real_tun_probe_guard_for_test().await;
+        if !std::path::Path::new("/dev/net/tun").exists() {
+            eprintln!("SKIP rename-retirement probe: /dev/net/tun unavailable");
+            return;
+        }
+        let _cleanup = CreatedNameProbeCleanup::start();
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let listener = super::TunListener::new(
+            crate::test_rule_tunnel(),
+            super::TunListenerConfig {
+                device: Some("meowtest0".into()),
+                mtu: 1500,
+                inet4_address: "172.19.0.1/30".parse().unwrap(),
+                inet6_address: None,
+                auto_route: false,
+                route_scope: super::TunRouteScope::Global,
+                outbound_interface: None,
+                dns_hijack: false,
+                udp_timeout: Duration::from_secs(60),
+                max_connections: 0,
+                stack: super::TunStack::Lwip,
+            },
+            "rename-retirement-probe".into(),
+        )
+        .with_readiness_signal(ready_tx);
+        let mut run = tokio::spawn(listener.run());
+        let readiness = tokio::time::timeout(Duration::from_secs(20), ready_rx).await;
+        match readiness {
+            Ok(Ok(super::TunReady::Ready { .. })) => {}
+            _other => {
+                if !run.is_finished() {
+                    run.abort();
+                }
+                panic!("rename-retirement probe listener did not become ready");
+            }
+        }
+
+        super::set_before_created_retirement_action_for_test(
+            operator_renames_created_device_and_enables_replacement_for_test,
+        );
+        run.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), &mut run).await;
+        let original_retired = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !interface_is_up_for_test("meowold0") {
+                    break true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        let replacement_up = interface_is_up_for_test("meowtest0");
+        assert!(
+            original_retired,
+            "retirement must down the exact renamed object meow created"
+        );
+        assert!(
+            replacement_up,
+            "retirement must not down the replacement now using the original name"
+        );
     }
 
     /// r29 P1-2 red: either pump is part of startup liveness, not merely of
