@@ -365,6 +365,28 @@ fn udp_selection_prime_active() -> bool {
 /// adapter. The marker keeps these probes out of the lease's event proof —
 /// they are convergence state, not successful dispatches.
 pub(crate) fn prime_udp_selection_shape_sync(proxy: &dyn ProxyAdapter, metadata: &Metadata) {
+    // Relay and transparent dialer-proxy fronts re-enter this walk through
+    // the live registry. Unlike configured groups, that graph can cycle on
+    // provider-supplied members, and each recursive entry would otherwise
+    // restart the iterative walk below before the dial-time chain guard ever
+    // runs. Cap synchronous re-entry; exhausting it simply leaves later picks
+    // unprimed, the conservative answer.
+    const MAX_PRIME_NESTING: usize = 8;
+    std::thread_local! {
+        static PRIME_NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    struct NestingGuard;
+    impl Drop for NestingGuard {
+        fn drop(&mut self) {
+            PRIME_NESTING.with(|n| n.set(n.get().saturating_sub(1)));
+        }
+    }
+    if PRIME_NESTING.with(std::cell::Cell::get) >= MAX_PRIME_NESTING {
+        return;
+    }
+    PRIME_NESTING.with(|n| n.set(n.get() + 1));
+    let _nesting = NestingGuard;
+
     if proxy.prime_udp_selection_shape(metadata) {
         return;
     }

@@ -194,8 +194,13 @@ impl DialerProxyAdapter {
     /// Transparent dialer-proxy dials the front association itself; its
     /// transparent inner unwrap walk does not reach that front path.
     pub(crate) fn prime_udp_selection_shape(&self, metadata: &Metadata) {
-        if let Some(front) = self.dialer.resolve() {
-            super::prime_udp_selection_shape_sync(front.as_ref(), metadata);
+        // Only a transparent inner makes the configured front the UDP path.
+        // A non-transparent wrapper refuses before reaching that front, so
+        // priming it here would commit picks the real dial never replays.
+        if self.transparent {
+            if let Some(front) = self.dialer.resolve() {
+                super::prime_udp_selection_shape_sync(front.as_ref(), metadata);
+            }
         }
     }
 
@@ -759,6 +764,31 @@ mod tests {
     fn publish(p: &Arc<dyn Proxy>) -> (DialerTarget, ProxyRegistry) {
         let registry = registry_of(&[p]);
         (DialerTarget::new(p.name(), &registry), registry)
+    }
+
+    /// A provider can supply a transparent node whose configured front is the
+    /// selector that contains the node itself. Priming must inherit the real
+    /// dial's cycle paranoia: terminate with some picks unprimed rather than
+    /// recursively re-entering the walk until the stack blows.
+    #[test]
+    fn udp_selection_priming_survives_a_front_cycle() {
+        use crate::group::selector::SelectorGroup;
+
+        let registry = ProxyRegistry::default();
+        let adapter: Arc<dyn Proxy> = Arc::new(DialerProxyAdapter::new(
+            MockProxy::new("direct-node"),
+            DialerTarget::new("cycle", &registry),
+        ));
+        let selector: Arc<dyn Proxy> =
+            Arc::new(SelectorGroup::new("cycle", vec![Arc::clone(&adapter)]));
+        registry.publish(Arc::new(HashMap::from([(
+            SmolStr::from("cycle"),
+            selector,
+        )])));
+
+        let metadata = udp_meta("cycle.example", Some("192.0.2.1"), 53);
+        let adapter_ref = registry.resolve_name("cycle").unwrap();
+        crate::group::prime_udp_selection_shape_sync(adapter_ref.as_ref(), &metadata);
     }
 
     /// T-D1-1: a non-transparent inner keeps `UdpNotSupported` — the probe
