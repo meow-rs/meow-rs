@@ -114,18 +114,18 @@ pub use socket_protect::{
     routing_mark_pinned, set_global_interface_name, set_global_ua, set_routing_mark, BrutalCarrier,
     DialerOpts, GlobalDialerOpts, IpVersion, RoutingMarkPin, DEFAULT_USER_AGENT,
 };
-#[cfg(unix)]
-pub use system_dns_journal::{
-    SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER, system_dns_archive_dir_index_path,
-    system_dns_guard_evidence_scan_dirs, system_dns_parse_archive_dir_index,
-    system_dns_read_archive_dir_index,
-};
 pub use system_dns_journal::{
     decode_system_dns_backup_journal, encode_system_dns_backup_journal,
     encode_system_dns_backup_journal_for_install, encode_system_dns_backup_journal_for_target,
     parse_system_dns_backup_sidecar, read_system_dns_backup_journal,
     system_dns_backup_journal_matches_target, system_dns_journal_payload_is_usable,
     SystemDnsBackupInstallIdentity, SystemDnsBackupJournal, SystemDnsJournalState,
+};
+#[cfg(unix)]
+pub use system_dns_journal::{
+    system_dns_archive_dir_index_path, system_dns_guard_evidence_scan_dirs,
+    system_dns_parse_archive_dir_index, system_dns_read_archive_dir_index,
+    SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER,
 };
 pub use system_dns_path::canonicalize_or_resolve_dangling;
 pub use system_dns_state::{

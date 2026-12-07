@@ -709,4 +709,3 @@ pub fn system_dns_guard_evidence_scan_dirs(
     }
     dirs
 }
-

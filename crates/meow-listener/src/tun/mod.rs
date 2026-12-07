@@ -1408,12 +1408,10 @@ impl TunListener {
                     // subnet route — is destroyed at their last close instead
                     // of waiting on uncancellable filesystem I/O.
                     #[cfg(target_os = "linux")]
-                    let dns_install_registration =
-                        Arc::clone(&device.system_dns_registration);
+                    let dns_install_registration = Arc::clone(&device.system_dns_registration);
                     let install_join = tokio::task::spawn_blocking(move || {
                         #[cfg(target_os = "linux")]
-                        let _registration_retained_until_install_returns =
-                            dns_install_registration;
+                        let _registration_retained_until_install_returns = dns_install_registration;
                         #[cfg(target_os = "linux")]
                         {
                             dns::DnsGuard::setup_with_control(addrs, &install_control)

@@ -5444,12 +5444,11 @@ pub(crate) mod linux {
         // answer. Frame completeness and exact-byte equality keep their
         // separate roles in the write-ownership algebra below, where a torn
         // frame must never be rewritten as this install's own publication.
-        let visible_install = guard_frame_identity(&current).map(|(generation, owner)| {
-            BackupInstallIdentity {
+        let visible_install =
+            guard_frame_identity(&current).map(|(generation, owner)| BackupInstallIdentity {
                 generation,
                 owner: owner.into_bytes(),
-            }
-        });
+            });
         let mut fixed_slot_blocked = false;
         let fixed_bytes = match read_regular_file_nonblocking(&sidecar, 0, "backup journal") {
             Ok(bytes) => Some(bytes),
@@ -6259,10 +6258,10 @@ pub(crate) mod linux {
         use super::{
             backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
-            cancel_before_fill_for_test, cancel_next_write_to_for_test, fail_next_dirsync_for_test,
+            cancel_before_fill_for_test, cancel_next_write_to_for_test,
+            fail_next_archive_read_for_test, fail_next_dirsync_for_test,
             fail_next_rename_with_ebusy_for_test, fail_next_transfer_journal_for_test,
-            fail_next_archive_read_for_test, fail_next_write_to_for_test, install_guard_at,
-            new_fill_stall_gate,
+            fail_next_write_to_for_test, install_guard_at, new_fill_stall_gate,
             replace_during_stable_read_for_test, replace_file_if_current_at, restore_owned,
             retarget_link_before_fill_for_test, retarget_next_write_link_for_test,
             rewrite_in_place_during_stable_read_for_test, run_before_fill_for_test,
@@ -10099,7 +10098,9 @@ options edns0
                 active.clone(),
                 sidecar,
             )
-            .expect("a tail-torn frame must keep its identity-bound archive as the baseline evidence")
+            .expect(
+                "a tail-torn frame must keep its identity-bound archive as the baseline evidence",
+            )
             .unwrap();
             restore_owned(&backup_c, generation_c).unwrap();
 
@@ -10176,9 +10177,7 @@ options edns0
             );
 
             let fixed = fs::read(&sidecar).unwrap_or_else(|error| {
-                panic!(
-                    "the fixed sidecar must survive the cancelled retakeover: {error}"
-                )
+                panic!("the fixed sidecar must survive the cancelled retakeover: {error}")
             });
             let journal = meow_common::parse_system_dns_backup_sidecar(&fixed)
                 .expect("the surviving fixed sidecar must decode as a backup journal");
@@ -11152,8 +11151,7 @@ options edns0
             let (root, active, sidecar) = fixture("clean-install-cold-archive-error");
             let user = b"nameserver 192.0.2.1\noptions ndots:1\n";
             fs::write(&active, user).unwrap();
-            let archive =
-                super::target_archive_path(&sidecar, active.as_os_str().as_bytes());
+            let archive = super::target_archive_path(&sidecar, active.as_os_str().as_bytes());
             fs::write(&archive, b"cold evidence\n").unwrap();
             fail_next_archive_read_for_test(&archive);
 
