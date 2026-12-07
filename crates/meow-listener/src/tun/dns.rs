@@ -4905,15 +4905,15 @@ pub(crate) mod linux {
         // would fail with ENOENT and strand the only copy in the witness.
         reconcile_transfer_orphans_at(&target)?;
         reconcile_sidecar_temporaries_at(&sidecar)?;
-        reconcile_transfer_orphans_except_at(&canonical_target(&sidecar), None, Some(&sidecar))?;
         // The archive directory index is a compare-published file like any
         // other: a crash between its vacate and fill leaves the slot empty
         // and the old directory list stranded in a witness. Its transaction
-        // must be reconciled before the first read below — the vacated
-        // evidence scan already consumes the index — or the emptied slot
-        // would be misread as a legitimately empty index and the next
-        // merge would publish over the tombstone of the lost directories.
+        // must be reconciled before fixed-sidecar witness recovery or the
+        // vacated-evidence scan can read the index — either consumer would
+        // otherwise mistake the emptied slot for a legitimately empty index
+        // and publish over the tombstone of the lost directories.
         reconcile_transfer_orphans_at(&canonical_target(&archive_dir_index_path(&sidecar)))?;
+        reconcile_transfer_orphans_except_at(&canonical_target(&sidecar), None, Some(&sidecar))?;
         reconcile_vacated_evidence_at(&sidecar, &target)?;
         let current = fs::read(&target)?;
         let fixed_bytes = match fs::read(&sidecar) {
@@ -9575,6 +9575,77 @@ options edns0
             assert!(
                 fs::read(&index).unwrap().len() >= index_bytes.len(),
                 "the merged index must cover the recovered bytes"
+            );
+            restore_owned(&backup, generation).unwrap();
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r25 P1-2 red: fixed-sidecar witness recovery can itself archive a
+        /// journal and merge its directory into the index. The index's own
+        /// stranded witness must therefore be restored first; otherwise the
+        /// merge manufactures a one-entry index and later recovery deletes the
+        /// witness holding every older directory.
+        #[test]
+        fn archive_index_recovery_precedes_fixed_sidecar_witness_recovery() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let root = std::env::temp_dir().join(format!(
+                "meow-resolvconf-index-before-witness-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let link_dir = root.join("linkdir");
+            let backup_dir = root.join("backupdir");
+            let target_dir = root.join("targetdir");
+            let cold_dir = root.join("colddir");
+            for dir in [&link_dir, &backup_dir, &target_dir, &cold_dir] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let target_x = target_dir.join("resolv.conf.x");
+            let target_y = target_dir.join("resolv.conf.y");
+            let user_x = b"nameserver 192.0.2.1\n";
+            let user_y = b"nameserver 203.0.113.10\n";
+            fs::write(&target_x, user_x).unwrap();
+            fs::write(&target_y, user_y).unwrap();
+            let active = root.join("resolv.conf");
+            std::os::unix::fs::symlink(&target_y, &active).unwrap();
+            let logical_sidecar = link_dir.join("resolv.conf.meow-backup");
+            let canonical_sidecar = backup_dir.join("canonical-backup");
+            fs::write(
+                &canonical_sidecar,
+                encoded_target_journal(&target_y, user_y),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&canonical_sidecar, &logical_sidecar).unwrap();
+            let index = super::archive_dir_index_path(&logical_sidecar);
+            super::write_archive_dir_index(&logical_sidecar, std::slice::from_ref(&cold_dir), None)
+                .unwrap();
+            let index_witness =
+                link_dir.join(".resolv.conf.meow-backup.archive-dirs.meow-witness-99999-0-0");
+            fs::rename(&index, &index_witness).unwrap();
+            let sidecar_witness = backup_dir.join(".canonical-backup.meow-witness-99999-0-0");
+            fs::write(&sidecar_witness, encoded_target_journal(&target_x, user_x)).unwrap();
+
+            let control = LinuxGuardInstallControl::new();
+            let (backup, _registration, generation) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active,
+                logical_sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+
+            let dirs = super::read_archive_dir_index(&logical_sidecar);
+            assert!(
+                dirs.contains(&super::canonical_target(&cold_dir)),
+                "the pre-existing index witness must be restored before the sidecar witness merge: {dirs:?}"
+            );
+            assert!(
+                dirs.contains(&super::canonical_target(&backup_dir)),
+                "the sidecar witness archive directory must still be merged: {dirs:?}"
             );
             restore_owned(&backup, generation).unwrap();
             reset_generations();
