@@ -2211,7 +2211,9 @@ mod tests {
         let pin = super::SetupResolverPin::new(candidate, Arc::clone(&predecessor));
         let newer = resolver();
         assert!(Arc::ptr_eq(&pin.select(Arc::clone(&newer)), &newer));
+        let flow_retained = pin.clone();
         drop(pin);
+        drop(flow_retained);
         assert_eq!(
             Arc::strong_count(&predecessor),
             1,
