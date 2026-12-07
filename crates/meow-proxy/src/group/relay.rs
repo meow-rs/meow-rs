@@ -490,6 +490,17 @@ pub struct RelayGroup {
 }
 
 impl RelayGroup {
+    /// Prime the same flattened UDP exit path the real dial uses. Group
+    /// member resolution lives in `flatten_hops`, not in the deliberately
+    /// non-committing `unwrap_proxy` rematch probe.
+    pub(crate) fn prime_udp_selection_shape(&self, metadata: &Metadata) {
+        if let Ok(hops) = flatten_hops(&self.proxies, metadata, true) {
+            if let Some(exit) = udp_exit(&hops) {
+                super::defer_udp_selection_prime(Arc::clone(exit));
+            }
+        }
+    }
+
     /// Create a new relay group.
     ///
     /// Panics in debug builds if `proxies.len() < 2` — parse-time hard-error
@@ -703,6 +714,11 @@ impl ProxyAdapter for RelayGroup {
     /// relays splice their members inline through the downcast, and the
     /// shared pop budget bounds hand-built cyclic graphs config already
     /// rejects (`resolve_proxy` carries the same assumption).
+    fn prime_udp_selection_shape(&self, metadata: &Metadata) -> bool {
+        self.prime_udp_selection_shape(metadata);
+        true
+    }
+
     fn unwrap_proxy(&self, metadata: &Metadata, _touch: bool) -> Option<Arc<dyn Proxy>> {
         const MAX_PROBE_POPS: usize = 256;
         let mut stack: Vec<Arc<dyn Proxy>> = self.proxies.iter().rev().cloned().collect();

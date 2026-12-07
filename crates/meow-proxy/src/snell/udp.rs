@@ -179,6 +179,10 @@ impl<S> ProxyPacketConn for SnellPacketConn<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.write_target.is_some()
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         // No post-lock re-check needed: the read side cannot tear framing —
         // a cancelled read resumes the same frame via the codec's internal

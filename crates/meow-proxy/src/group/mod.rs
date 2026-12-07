@@ -2,7 +2,7 @@ use meow_common::atomic::AtomicU;
 use meow_common::logbook::{self, Level};
 use meow_common::{
     conn_note, failure_reason, AdapterType, Blame, CarrierChange, ChainHealth, ChainTarget,
-    ChainVerdict, MeowError, Metadata, Proxy, ProxyConn, CLOSED_BEFORE_REPLY,
+    ChainVerdict, MeowError, Metadata, Proxy, ProxyAdapter, ProxyConn, CLOSED_BEFORE_REPLY,
 };
 use parking_lot::Mutex;
 use smol_str::SmolStr;
@@ -338,6 +338,11 @@ tokio::task_local! {
     /// first DNS dial inside a payload association is kept out of the
     /// payload's lease.
     static DNS_UDP_SELECTION: ();
+
+    /// Selection-shape priming writes convergence picks only. It has not
+    /// dispatched through those members, so it must not append them to the
+    /// lease's chronological dispatch proof.
+    static UDP_SELECTION_PRIME: ();
 }
 
 /// True inside a DNS-via-proxy dial that has not yet entered its own
@@ -346,6 +351,79 @@ tokio::task_local! {
 fn dns_pick_outside_payload_lease() -> bool {
     meow_common::socket_protect::in_dns_via_proxy_dial()
         && DNS_UDP_SELECTION.try_with(|()| ()).is_err()
+}
+
+fn udp_selection_prime_active() -> bool {
+    UDP_SELECTION_PRIME.try_with(|()| ()).is_ok()
+}
+
+/// Prime every group pick on the would-be UDP dial path with the metadata
+/// shape rule matching saw. UDP selection leases are keyed per group, so a
+/// touch probe writes the same pick the subsequent dial replays. The marker
+/// keeps these probes out of the lease's event proof — they are convergence
+/// state, not successful dispatches.
+///
+/// The walk is iterative. Registry-resolved relay exits and transparent
+/// dialer fronts are deferred onto an explicit work list instead of invoking
+/// this function recursively: provider configurations can create much deeper
+/// acyclic chains than a tokio worker stack survives. Object identity is
+/// still tracked; visiting the same adapter object twice means the linear
+/// dial path has folded back on itself and is cut conservatively. No dial-hop
+/// cap is applied here because configured transparent wrappers and named UDP
+/// hops are not counted identically by the real dial guard — an approximate
+/// cap could again prime a member the real dial cannot use.
+pub(crate) fn prime_udp_selection_shape_sync(proxy: &dyn ProxyAdapter, metadata: &Metadata) {
+    fn prime_one(
+        proxy: &dyn ProxyAdapter,
+        metadata: &Metadata,
+        visited: &mut std::collections::HashSet<usize>,
+    ) {
+        let identity = proxy as *const dyn ProxyAdapter as *const () as usize;
+        if !visited.insert(identity) {
+            return;
+        }
+        if proxy.prime_udp_selection_shape(metadata) {
+            return;
+        }
+        let mut member = proxy.unwrap_proxy(metadata, true);
+        while let Some(current) = member {
+            let identity = current.as_ref() as *const dyn ProxyAdapter as *const () as usize;
+            if !visited.insert(identity) {
+                return;
+            }
+            if current.prime_udp_selection_shape(metadata) {
+                return;
+            }
+            member = current.unwrap_proxy(metadata, true);
+        }
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    prime_one(proxy, metadata, &mut visited);
+    loop {
+        let next = PRIME_DEFERRED.with(|deferred| deferred.borrow_mut().pop());
+        let Some(next) = next else { break };
+        prime_one(next.as_ref(), metadata, &mut visited);
+    }
+}
+
+std::thread_local! {
+    static PRIME_DEFERRED: RefCell<Vec<Arc<dyn Proxy>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Defer a registry-resolved front/exit while the iterative priming walk
+/// owns control flow. Hooks are synchronous trait methods; returning work to
+/// the caller is what keeps the traversal itself iterative.
+pub(crate) fn defer_udp_selection_prime(proxy: Arc<dyn Proxy>) {
+    PRIME_DEFERRED.with(|deferred| deferred.borrow_mut().push(proxy));
+}
+
+pub async fn prime_udp_selection_shape(proxy: &dyn ProxyAdapter, metadata: &Metadata) {
+    UDP_SELECTION_PRIME
+        .scope((), async {
+            prime_udp_selection_shape_sync(proxy, metadata);
+        })
+        .await;
 }
 
 /// Scope a freshly allocated UDP front lease. A DNS-via-proxy association
@@ -396,19 +474,54 @@ struct UdpFrontLeaseState {
 #[derive(Default)]
 pub struct UdpSelectionLease(RefCell<UdpFrontLeaseState>);
 
+fn use_active_outer_udp_lease() -> bool {
+    UDP_FRONT_LEASE.try_with(|_| ()).is_ok() && !dns_pick_outside_payload_lease()
+}
+
 impl UdpSelectionLease {
     /// Run a dial with the picks from any earlier attempt on this lease. An
     /// active outer lease wins — nested protocol preparation belongs to that
     /// association — unless this is DNS-via-proxy traffic, which receives an
     /// independent lease rather than replaying the payload's member.
     pub async fn dial<T>(&mut self, future: impl Future<Output = T>) -> T {
-        if UDP_FRONT_LEASE.try_with(|_| ()).is_ok() && !dns_pick_outside_payload_lease() {
+        if use_active_outer_udp_lease() {
             return future.await;
         }
         let (result, state) =
             scope_fresh_udp_front_lease(std::mem::take(&mut self.0), future).await;
         self.0 = state;
         result
+    }
+
+    /// Mark the dispatch-event length of the lease `dial` will actually
+    /// use. DNS-via-proxy preparation deliberately receives a private lease
+    /// even when a payload lease is active, so the identity check must use
+    /// the same predicate as [`Self::dial`] rather than merely testing whether
+    /// an outer lease exists.
+    pub(crate) fn dispatch_mark(&self) -> usize {
+        if use_active_outer_udp_lease() {
+            return UDP_FRONT_LEASE.with(|lease| lease.borrow().events.len());
+        }
+        self.0.borrow().events.len()
+    }
+
+    /// Discard committed dispatch events belonging to an association the
+    /// caller abandoned before payload use. Group picks stay pinned for the
+    /// retry; only the dead association's traversal proof is removed.
+    pub(crate) fn discard_dispatch_since(&mut self, mark: usize) {
+        if use_active_outer_udp_lease() {
+            let _ = UDP_FRONT_LEASE.try_with(|lease| {
+                let mut lease = lease.borrow_mut();
+                if lease.events.len() >= mark {
+                    lease.events.truncate(mark);
+                }
+            });
+            return;
+        }
+        let mut state = self.0.borrow_mut();
+        if state.events.len() >= mark {
+            state.events.truncate(mark);
+        }
     }
 }
 
@@ -639,6 +752,9 @@ pub(crate) fn udp_pick_with_lease(
         .ok()
         .flatten();
     if let Some(existing) = existing {
+        if udp_selection_prime_active() {
+            return Some(existing);
+        }
         let _ = UDP_FRONT_LEASE.try_with(|lease| {
             let mut lease = lease.borrow_mut();
             let (start, end) = lease
@@ -669,7 +785,9 @@ pub(crate) fn udp_pick_with_lease(
     let _ = UDP_FRONT_LEASE.try_with(|lease| {
         let mut lease = lease.borrow_mut();
         lease.picks.insert(key, Arc::clone(&picked));
-        lease.events.push(Arc::clone(&picked));
+        if !udp_selection_prime_active() {
+            lease.events.push(Arc::clone(&picked));
+        }
     });
     Some(picked)
 }
@@ -1165,6 +1283,38 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DNS-via-proxy preparation runs on its own lease even inside a payload
+    /// lease. Rollback marks must therefore follow `dial`'s lease-identity
+    /// predicate; truncating the outer payload lease would discard unrelated
+    /// dispatch proof while leaving the abandoned DNS association accounted.
+    #[tokio::test]
+    async fn udp_lease_rollback_targets_private_dns_lease() {
+        use crate::group::test_support::MockProxy;
+
+        let outer_event: Arc<dyn Proxy> = MockProxy::new("outer");
+        let private_event: Arc<dyn Proxy> = MockProxy::new("private");
+        let mut outer_state = UdpFrontLeaseState::default();
+        outer_state.events.push(outer_event);
+        UDP_FRONT_LEASE
+            .scope(
+                RefCell::new(outer_state),
+                meow_common::socket_protect::dns_via_proxy_dial_scope(async move {
+                    let mut lease = UdpSelectionLease::default();
+                    let mark = lease.dispatch_mark();
+                    assert_eq!(mark, 0, "the private DNS lease starts empty");
+                    lease.0.borrow_mut().events.push(private_event);
+                    lease.discard_dispatch_since(mark);
+                    assert!(
+                        lease.0.borrow().events.is_empty(),
+                        "the private lease's abandoned dispatch is rolled back"
+                    );
+                    let outer_len = UDP_FRONT_LEASE.with(|outer| outer.borrow().events.len());
+                    assert_eq!(outer_len, 1, "the outer payload lease is untouched");
+                }),
+            )
+            .await;
+    }
 
     #[test]
     fn explicit_pool_pressure_never_escalates() {

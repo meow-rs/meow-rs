@@ -358,6 +358,7 @@ pub struct VlessPacketConn {
     reader: tokio::sync::Mutex<VlessUdpReader>,
     writer: tokio::sync::Mutex<tokio::io::WriteHalf<Box<dyn Stream>>>,
     poisoned: std::sync::atomic::AtomicBool,
+    delegated: bool,
 }
 
 /// Cancel-safe UDP reader.  The response header, the per-datagram length
@@ -557,17 +558,23 @@ impl VlessPacketConn {
                 dst_port,
             ),
         };
+        let delegated = matches!(addr, VlessAddr::Domain(_));
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self {
             reader: tokio::sync::Mutex::new(VlessUdpReader::new(reader, bound)),
             writer: tokio::sync::Mutex::new(writer),
             poisoned: std::sync::atomic::AtomicBool::new(false),
+            delegated,
         })
     }
 }
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for VlessPacketConn {
+    fn udp_target_is_delegated(&self) -> bool {
+        self.delegated
+    }
+
     /// Write a UDP packet as `u16_be(len) + data`.
     async fn write_packet(&self, buf: &[u8], _addr: &std::net::SocketAddr) -> Result<usize> {
         crate::check_not_desynced(&self.poisoned)?;

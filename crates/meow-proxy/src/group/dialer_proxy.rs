@@ -103,20 +103,22 @@ fn inner_is_transparent(inner: &Arc<dyn Proxy>) -> bool {
 /// association. `dial_udp_conn` returns `Arc` for multi-consumer
 /// transports (kcptun's pump tasks); a `dial_udp` caller needs only the
 /// trait object.
-struct ArcPacketConn(Arc<dyn ProxyPacketConn>);
+struct ArcPacketConn {
+    conn: Arc<dyn ProxyPacketConn>,
+}
 
 #[async_trait]
 impl ProxyPacketConn for ArcPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        self.0.read_packet(buf).await
+        self.conn.read_packet(buf).await
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
-        self.0.write_packet(buf, addr).await
+        self.conn.write_packet(buf, addr).await
     }
 
     fn tracked_write_capability(&self) -> bool {
-        self.0.tracked_write_capability()
+        self.conn.tracked_write_capability()
     }
 
     async fn write_packet_tracked(
@@ -125,29 +127,36 @@ impl ProxyPacketConn for ArcPacketConn {
         addr: &SocketAddr,
         writes: &mut Option<meow_common::WritePermitBatch>,
     ) -> Result<usize> {
-        self.0.write_packet_tracked(buf, addr, writes).await
+        self.conn.write_packet_tracked(buf, addr, writes).await
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
-        self.0.local_addr()
+        self.conn.local_addr()
     }
 
     fn close(&self) -> Result<()> {
-        self.0.close()
+        self.conn.close()
     }
 
     async fn writes_quiesced(&self) {
-        self.0.writes_quiesced().await;
+        self.conn.writes_quiesced().await;
     }
 
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
-        self.0.local_udp_destination(requested)
+        self.conn.local_udp_destination(requested)
+    }
+
+    fn udp_target_is_delegated(&self) -> bool {
+        // The dispatch shape is only intent. The successful front conn knows
+        // whether it really carried a name or resolved/fell back to a
+        // literal; forward that verdict rather than reconstructing it here.
+        self.conn.udp_target_is_delegated()
     }
 
     /// A pure shim — the inner conn's own poll capability, passed
     /// through untouched.
     fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn PollPacketConn>> {
-        Arc::clone(&self.0).poll_packet_conn()
+        Arc::clone(&self.conn).poll_packet_conn()
     }
 }
 
@@ -178,6 +187,20 @@ impl DialerProxyAdapter {
             dialer,
             transparent,
             warned_udp: AtomicBool::new(false),
+        }
+    }
+
+    /// Prime the front group's UDP member picks for the final flow target.
+    /// Transparent dialer-proxy dials the front association itself; its
+    /// transparent inner unwrap walk does not reach that front path.
+    pub(crate) fn prime_udp_selection_shape(&self, _metadata: &Metadata) {
+        // Only a transparent inner makes the configured front the UDP path.
+        // A non-transparent wrapper refuses before reaching that front, so
+        // priming it here would commit picks the real dial never replays.
+        if self.transparent {
+            if let Some(front) = self.dialer.resolve() {
+                super::defer_udp_selection_prime(front);
+            }
         }
     }
 
@@ -371,7 +394,9 @@ impl ProxyAdapter for DialerProxyAdapter {
         if let Some(carrier) = dispatch.carrier.clone() {
             super::mark_udp_transparent_delegation(carrier, dispatch.path.clone());
         }
-        Ok(Box::new(ArcPacketConn(dispatch.conn)))
+        Ok(Box::new(ArcPacketConn {
+            conn: dispatch.conn,
+        }))
     }
 
     /// As a relay hop the chain already defines the path; do not re-apply the
@@ -382,6 +407,11 @@ impl ProxyAdapter for DialerProxyAdapter {
         metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
         self.inner.connect_over(stream, metadata).await
+    }
+
+    fn prime_udp_selection_shape(&self, metadata: &Metadata) -> bool {
+        self.prime_udp_selection_shape(metadata);
+        true
     }
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {
@@ -736,6 +766,97 @@ mod tests {
         (DialerTarget::new(p.name(), &registry), registry)
     }
 
+    /// A provider can supply a transparent node whose configured front is the
+    /// selector that contains the node itself. Priming must inherit the real
+    /// dial's cycle paranoia: terminate with some picks unprimed rather than
+    /// recursively re-entering the walk until the stack blows.
+    #[test]
+    fn udp_selection_priming_survives_a_front_cycle() {
+        use crate::group::selector::SelectorGroup;
+
+        let registry = ProxyRegistry::default();
+        let adapter: Arc<dyn Proxy> = Arc::new(DialerProxyAdapter::new(
+            MockProxy::new("direct-node"),
+            DialerTarget::new("cycle", &registry),
+        ));
+        let selector: Arc<dyn Proxy> =
+            Arc::new(SelectorGroup::new("cycle", vec![Arc::clone(&adapter)]));
+        registry.publish(Arc::new(HashMap::from([(
+            SmolStr::from("cycle"),
+            selector,
+        )])));
+
+        let metadata = udp_meta("cycle.example", Some("192.0.2.1"), 53);
+        let adapter_ref = registry.resolve_name("cycle").unwrap();
+        crate::group::prime_udp_selection_shape_sync(adapter_ref.as_ref(), &metadata);
+    }
+
+    /// Sixty-four valid transparent fronts must not overflow the worker stack: the
+    /// terminal consistent-hash group is primed with the original host shape
+    /// and replays that pick after the listener clears the host.
+    #[tokio::test]
+    async fn udp_selection_priming_walks_deep_acyclic_fronts() {
+        use crate::group::load_balance::{LbStrategy, LoadBalanceGroup};
+        use crate::group::UdpSelectionLease;
+
+        fn pick(group: &LoadBalanceGroup, host: &str, ip: Option<std::net::IpAddr>) -> String {
+            let meta = udp_meta(host, ip.map(|v| v.to_string()).as_deref(), 53);
+            group
+                .unwrap_proxy(&meta, false)
+                .map(|p| p.name().to_string())
+                .unwrap_or_default()
+        }
+
+        let member_a = MockProxy::new_udp("member-a");
+        let member_b = MockProxy::new_udp("member-b");
+        let group = Arc::new(LoadBalanceGroup::new(
+            "terminal-lb",
+            vec![member_a as _, member_b as _],
+            LbStrategy::ConsistentHashing,
+        ));
+        let host = (0..64u8)
+            .map(|i| format!("deep{i}.example{i}.net"))
+            .find(|host| pick(&group, host, None) == "member-a")
+            .unwrap();
+        let ip: std::net::IpAddr = (0..=255u8)
+            .map(|i| std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, i)))
+            .find(|ip| pick(&group, "", Some(*ip)) == "member-b")
+            .unwrap();
+
+        let registry = ProxyRegistry::default();
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(SmolStr::from("terminal-lb"), Arc::clone(&group) as _);
+        for i in (0..64).rev() {
+            let front = if i == 63 {
+                "terminal-lb".to_string()
+            } else {
+                format!("wrap{}", i + 1)
+            };
+            let node: Arc<dyn Proxy> = Arc::new(DialerProxyAdapter::new(
+                MockProxy::new_udp(&format!("inner{i}")),
+                DialerTarget::new(front, &registry),
+            ));
+            proxies.insert(SmolStr::from(format!("wrap{i}")), node);
+        }
+        registry.publish(Arc::new(proxies));
+
+        let mut lease = UdpSelectionLease::default();
+        lease
+            .dial(async {
+                let original = udp_meta(&host, None, 53);
+                let entry = registry.resolve_name("wrap0").unwrap();
+                crate::group::prime_udp_selection_shape_sync(entry.as_ref(), &original);
+                let cleared = udp_meta("", Some(&ip.to_string()), 53);
+                let pick = group.unwrap_proxy(&cleared, true).unwrap();
+                assert_eq!(
+                    pick.name(),
+                    "member-a",
+                    "deep acyclic priming must retain the host-keyed pick"
+                );
+            })
+            .await;
+    }
+
     /// T-D1-1: a non-transparent inner keeps `UdpNotSupported` — the probe
     /// reads `support_udp() == false` on a DPA as `Unusable` (issue #969),
     /// so the match stops on the named rule and the dial refuses rather
@@ -783,6 +904,27 @@ mod tests {
         assert_eq!(seen[0].dst_port, 53);
         assert_eq!(seen[0].network, Network::Udp);
         assert!(!seen[0].internal);
+    }
+
+    /// The delegation verdict is a fact of the successful front conn, not
+    /// of the target shape this wrapper intended to dispatch. A DIRECT-like
+    /// front resolves a host-only target locally even when the dispatch was
+    /// `UdpTarget::Name`; reporting intent here would make downstream reply
+    /// attribution treat local evidence as remote-resolution evidence.
+    #[tokio::test]
+    async fn transparent_udp_verdict_comes_from_the_front_conn() {
+        let udp_front = UdpFront::new(true);
+        let (target, _registry) = publish(&(Arc::clone(&udp_front) as Arc<dyn Proxy>));
+        let adapter = DialerProxyAdapter::new(MockProxy::new("direct-node"), target);
+
+        let conn = adapter
+            .dial_udp(&udp_meta("example.com", None, 443))
+            .await
+            .expect("conn");
+        assert!(
+            !conn.udp_target_is_delegated(),
+            "SinkPacketConn reports local/literal resolution and the wrapper must forward that verdict"
+        );
     }
 
     /// The `internal` housekeeping marker rides the chained association —

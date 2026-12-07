@@ -343,6 +343,16 @@ pub trait ProxyPacketConn: Send + Sync {
         let _ = requested;
         None
     }
+
+    /// Whether the successful association delegated its target as a hostname
+    /// for remote resolution. `true` means a pre-dial local answer is not
+    /// evidence of the peer that will reply: the remote resolver's answer may
+    /// legitimately diverge. The conservative default is literal dispatch;
+    /// name-bound protocol conns override this and transparent wrappers
+    /// forward the successful dispatch's verdict.
+    fn udp_target_is_delegated(&self) -> bool {
+        false
+    }
 }
 
 /// The synchronous-poll counterpart of [`ProxyPacketConn`], obtained

@@ -307,32 +307,52 @@ impl ProxyConn for DirectConn {
 
 // UDP wrapper
 struct DirectPacketConn {
-    socket: UdpSocket,
-    /// `Some` when the socket is `connect()`ed to a name-resolved target
-    /// (a chained `UdpTarget::Name`, issue #657): writes ignore the
-    /// advisory arg and reads report the connected peer.
-    bound: Option<SocketAddr>,
+    /// One socket per outbound-binding class in the candidate set (address
+    /// family plus the loopback exemption). First-send fallback may cross
+    /// families after admission, and a receive pending on the old-family
+    /// socket cannot observe replies to the new one, so reads poll them all.
+    sockets: std::sync::Mutex<Vec<(u8, UdpSocket)>>,
+    /// `Some` when a name-resolved target pinned the write destination.
+    /// Until the first payload send succeeds, a definite output failure
+    /// advances to the next resolved candidate; the sockets themselves stay
+    /// unconnected so second-endpoint replies remain readable.
+    bound: Option<std::sync::Mutex<DirectUdpBound>>,
+    /// Serialize async write futures: each `poll_send_to` direction supports
+    /// only one registered waiter, so concurrent writers must queue before
+    /// entering the poll loop rather than stealing one another's wakeups.
+    write_serializer: tokio::sync::Mutex<()>,
+}
+
+/// Outbound-binding class of a peer: family plus loopback. Interface-bound
+/// sockets must not carry loopback traffic, and a v4 socket can never carry
+/// a v6 candidate (or vice versa).
+fn udp_socket_key(ip: std::net::IpAddr) -> u8 {
+    let canonical = ip.to_canonical();
+    (matches!(canonical, std::net::IpAddr::V6(_)) as u8) << 1 | u8::from(canonical.is_loopback())
+}
+
+impl DirectPacketConn {
+    fn socket_index_for(sockets: &[(u8, UdpSocket)], peer: std::net::IpAddr) -> Option<usize> {
+        let key = udp_socket_key(peer);
+        sockets.iter().position(|(k, _)| *k == key)
+    }
+}
+
+struct DirectUdpBound {
+    current: SocketAddr,
+    candidates: std::collections::VecDeque<SocketAddr>,
+    proven: bool,
 }
 
 #[async_trait]
 impl ProxyPacketConn for DirectPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        self.socket.recv_from(buf).await.map_err(MeowError::Io)
+        std::future::poll_fn(|cx| self.poll_read_packet(cx, buf)).await
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
-        match self.bound {
-            // send_to() with the caller's placeholder arg would fail with
-            // EISCONN on a connected socket.
-            Some(_) => self.socket.send(buf).await.map_err(MeowError::Io),
-            // The socket's family follows the canonical peer
-            // (`bind_udp_for_peer`), so a mapped destination is sent as IPv4.
-            None => self
-                .socket
-                .send_to(buf, meow_common::canonical_socket_addr(*addr))
-                .await
-                .map_err(MeowError::Io),
-        }
+        let _write = self.write_serializer.lock().await;
+        std::future::poll_fn(|cx| self.poll_write_packet(cx, buf, addr)).await
     }
 
     fn tracked_write_capability(&self) -> bool {
@@ -352,7 +372,19 @@ impl ProxyPacketConn for DirectPacketConn {
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {
-        self.socket.local_addr().map_err(MeowError::Io)
+        let sockets = self.sockets.lock().unwrap();
+        let index = match &self.bound {
+            Some(bound) => {
+                let current = bound.lock().unwrap().current;
+                Self::socket_index_for(&sockets, current.ip())
+            }
+            None => (!sockets.is_empty()).then_some(0),
+        };
+        index
+            .map(|index| &sockets[index].1)
+            .ok_or_else(|| MeowError::Proxy("direct udp: no socket for peer".into()))?
+            .local_addr()
+            .map_err(MeowError::Io)
     }
 
     fn close(&self) -> Result<()> {
@@ -360,12 +392,11 @@ impl ProxyPacketConn for DirectPacketConn {
     }
 
     /// A raw direct socket is the one conn whose answer is local fact:
-    /// `connect()`ed, replies can only come from the bound peer (the
-    /// kernel filters the rest); unbound, `send_to` goes exactly to the
-    /// canonical requested address.
+    /// pinned writes go to the resolved peer; unpinned `send_to` goes exactly
+    /// to the canonical requested address.
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
-        Some(match self.bound {
-            Some(bound) => bound,
+        Some(match &self.bound {
+            Some(bound) => bound.lock().unwrap().current,
             None => meow_common::canonical_socket_addr(requested),
         })
     }
@@ -383,12 +414,20 @@ impl PollPacketConn for DirectPacketConn {
         cx: &mut std::task::Context<'_>,
         buf: &mut [u8],
     ) -> std::task::Poll<Result<(usize, SocketAddr)>> {
-        let mut rb = tokio::io::ReadBuf::new(buf);
-        match self.socket.poll_recv_from(cx, &mut rb) {
-            std::task::Poll::Ready(Ok(src)) => std::task::Poll::Ready(Ok((rb.filled().len(), src))),
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(MeowError::Io(e))),
-            std::task::Poll::Pending => std::task::Poll::Pending,
+        let sockets = self.sockets.lock().unwrap();
+        for (_, socket) in sockets.iter() {
+            let mut rb = tokio::io::ReadBuf::new(buf);
+            match socket.poll_recv_from(cx, &mut rb) {
+                std::task::Poll::Ready(Ok(src)) => {
+                    return std::task::Poll::Ready(Ok((rb.filled().len(), src)));
+                }
+                std::task::Poll::Ready(Err(e)) => {
+                    return std::task::Poll::Ready(Err(MeowError::Io(e)));
+                }
+                std::task::Poll::Pending => {}
+            }
         }
+        std::task::Poll::Pending
     }
 
     fn poll_write_packet(
@@ -397,16 +436,70 @@ impl PollPacketConn for DirectPacketConn {
         buf: &[u8],
         addr: &SocketAddr,
     ) -> std::task::Poll<Result<usize>> {
-        match self.bound {
-            // Same arms as `write_packet`: connected sockets `poll_send`
-            // (a `poll_send_to` with the placeholder arg would be
-            // EISCONN), unbound ones `poll_send_to` the canonical addr.
-            Some(_) => self.socket.poll_send(cx, buf),
-            None => self
-                .socket
-                .poll_send_to(cx, buf, meow_common::canonical_socket_addr(*addr)),
+        match &self.bound {
+            Some(bound) => {
+                let mut sockets = self.sockets.lock().unwrap();
+                loop {
+                    let (dest, socket_index) = {
+                        let mut state = bound.lock().unwrap();
+                        let dest = state.current;
+                        if let Some(index) = Self::socket_index_for(&sockets, dest.ip()) {
+                            (dest, index)
+                        } else {
+                            if state.proven {
+                                return std::task::Poll::Ready(Err(MeowError::Proxy(
+                                    "direct udp: no socket for proven peer".into(),
+                                )));
+                            }
+                            let Some(next) = state.candidates.pop_front() else {
+                                return std::task::Poll::Ready(Err(MeowError::Proxy(
+                                    "direct udp: no socket for candidate".into(),
+                                )));
+                            };
+                            state.current = next;
+                            continue;
+                        }
+                    };
+                    match sockets[socket_index].1.poll_send_to(cx, buf, dest) {
+                        std::task::Poll::Ready(Ok(n)) => {
+                            // Keep the socket lock across the state update and
+                            // retirement. A concurrent failed first write may
+                            // advance `current` before this success resumes;
+                            // retiring inside the same critical section makes
+                            // the proven peer and its socket class atomic.
+                            bound.lock().unwrap().proven = true;
+                            let key = udp_socket_key(dest.ip());
+                            sockets.retain(|(existing, _)| *existing == key);
+                            return std::task::Poll::Ready(Ok(n));
+                        }
+                        std::task::Poll::Ready(Err(e)) => {
+                            let mut state = bound.lock().unwrap();
+                            if state.proven {
+                                return std::task::Poll::Ready(Err(MeowError::Io(e)));
+                            }
+                            let Some(next) = state.candidates.pop_front() else {
+                                return std::task::Poll::Ready(Err(MeowError::Io(e)));
+                            };
+                            state.current = next;
+                        }
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                    }
+                }
+            }
+            None => {
+                let dest = meow_common::canonical_socket_addr(*addr);
+                let sockets = self.sockets.lock().unwrap();
+                let Some(index) = Self::socket_index_for(&sockets, dest.ip()) else {
+                    return std::task::Poll::Ready(Err(MeowError::Proxy(
+                        "direct udp: no socket for requested family".into(),
+                    )));
+                };
+                sockets[index]
+                    .1
+                    .poll_send_to(cx, buf, dest)
+                    .map(|r| r.map_err(MeowError::Io))
+            }
         }
-        .map(|r| r.map_err(MeowError::Io))
     }
 }
 
@@ -484,19 +577,25 @@ impl ProxyAdapter for DirectAdapter {
         // host-only metadata (issue #657): direct is the terminal hop —
         // there is no further resolver view to delegate to, so resolve
         // through this adapter's configured resolver (the front's own view)
-        // and *connect* the socket. The conn is bound: the caller holds no
+        // and pin its write destination without connecting the socket. The
+        // conn is bound: the caller holds no
         // literal for a name target and its write arg is only an advisory
         // placeholder.
         //
         // A named destination under `dns.direct-nameserver` takes the same
         // bound path: the listener's `dst_ip` came from the main
         // nameservers (NAT key), while `resolve_targets` re-resolves the
-        // host through the direct resolver, so the socket connects there
+        // host through the direct resolver, so the socket pins writes there
         // and the caller's main-resolved write address is ignored.
         if metadata.domain_udp_target().is_some() || self.direct_resolver_applies(metadata) {
             let mut last_err = None;
-            for addr in self.resolve_targets(metadata).await? {
-                let addr = meow_common::canonical_socket_addr(addr);
+            let candidates: Vec<_> = self
+                .resolve_targets(metadata)
+                .await?
+                .into_iter()
+                .map(meow_common::canonical_socket_addr)
+                .collect();
+            for (index, addr) in candidates.iter().copied().enumerate() {
                 let socket = match meow_common::bind_udp_for_peer(addr.ip()).await {
                     Ok(s) => s,
                     Err(e) => {
@@ -504,19 +603,63 @@ impl ProxyAdapter for DirectAdapter {
                         continue;
                     }
                 };
-                match socket.connect(addr).await {
-                    Ok(()) => {
-                        // A chained QUIC transport can ride this
-                        // association — same receive-buffer headroom as
-                        // the QUIC raw path.
-                        meow_common::enlarge_udp_recv_buffer(&socket);
-                        return Ok(Box::new(DirectPacketConn {
-                            socket,
-                            bound: Some(addr),
-                        }));
+                // Resolve once at dial time, but deliberately do NOT
+                // connect(2) the receive socket: TFTP-style servers answer
+                // from a second endpoint/port and a connected kernel
+                // socket would discard those replies. Probe the candidate
+                // with a short-lived connected socket instead. This keeps
+                // the old no-route/broadcast candidate fallback without
+                // filtering replies on the socket we return.
+                let probe = match meow_common::bind_udp_for_peer(addr.ip()).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        last_err = MeowError::prefer_errno_io(last_err, e);
+                        continue;
                     }
-                    Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
+                };
+                if let Err(e) = probe.connect(addr).await {
+                    last_err = MeowError::prefer_errno_io(last_err, e);
+                    continue;
                 }
+                drop(probe);
+                meow_common::enlarge_udp_recv_buffer(&socket);
+                let mut sockets = vec![(udp_socket_key(addr.ip()), socket)];
+                let mut failed_classes = [false; 4];
+                for candidate in &candidates[index + 1..] {
+                    let key = udp_socket_key(candidate.ip());
+                    if failed_classes[key as usize]
+                        || sockets.iter().any(|(existing, _)| *existing == key)
+                    {
+                        continue;
+                    }
+                    if let Ok(extra) = meow_common::bind_udp_for_peer(candidate.ip()).await {
+                        meow_common::enlarge_udp_recv_buffer(&extra);
+                        sockets.push((key, extra));
+                    } else {
+                        failed_classes[key as usize] = true;
+                    }
+                }
+                // A fallback whose socket class could not be bound is not a
+                // viable candidate at all. Drop it here rather than letting
+                // the first-write path skip it later and mask the original
+                // output error with a bookkeeping failure.
+                let fallback_candidates = candidates[index + 1..]
+                    .iter()
+                    .copied()
+                    .filter(|candidate| {
+                        let key = udp_socket_key(candidate.ip());
+                        sockets.iter().any(|(existing, _)| *existing == key)
+                    })
+                    .collect();
+                return Ok(Box::new(DirectPacketConn {
+                    sockets: std::sync::Mutex::new(sockets),
+                    bound: Some(std::sync::Mutex::new(DirectUdpBound {
+                        current: addr,
+                        candidates: fallback_candidates,
+                        proven: false,
+                    })),
+                    write_serializer: tokio::sync::Mutex::new(()),
+                }));
             }
             return Err(MeowError::Io(last_err.unwrap_or_else(|| {
                 std::io::Error::new(
@@ -541,9 +684,11 @@ impl ProxyAdapter for DirectAdapter {
             .await
             .map_err(MeowError::Io)?;
         meow_common::enlarge_udp_recv_buffer(&socket);
+        let key = udp_socket_key(peer);
         Ok(Box::new(DirectPacketConn {
-            socket,
+            sockets: std::sync::Mutex::new(vec![(key, socket)]),
             bound: None,
+            write_serializer: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -910,17 +1055,18 @@ mod tests {
     }
 
     /// Front role: a chained `UdpTarget::Name` arrives as host-only UDP
-    /// metadata (issue #657). Direct is the terminal hop — it resolves via
-    /// the adapter's configured resolver and returns a *connected* socket
-    /// whose write arg is advisory.
+    /// metadata (issue #657). Direct resolves once and pins writes to that
+    /// answer, but the socket stays unconnected so TFTP-style cross-port
+    /// replies are not filtered by the kernel.
     #[tokio::test]
-    async fn dial_udp_host_only_resolves_and_connects() {
+    async fn dial_udp_host_only_resolves_and_accepts_cross_port_reply() {
         let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = echo.local_addr().unwrap().port();
         let echo_task = tokio::spawn(async move {
             let mut buf = [0u8; 16];
             let (n, src) = echo.recv_from(&mut buf).await.unwrap();
-            echo.send_to(&buf[..n], src).await.unwrap();
+            let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            second.send_to(&buf[..n], src).await.unwrap();
         });
 
         let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
@@ -951,13 +1097,239 @@ mod tests {
         let mut buf = [0u8; 16];
         let (n, src) = conn.read_packet(&mut buf).await.expect("read");
         assert_eq!(&buf[..n], b"ping");
+        assert_eq!(src.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_ne!(
+            src.port(),
+            port,
+            "the fixture must answer from a second endpoint"
+        );
+        echo_task.await.unwrap();
+    }
+
+    /// Candidate iteration did not end with connect(2): a first answer
+    /// whose UDP connect/write probe is nonviable must advance to the next
+    /// resolved address while the accepted socket remains unconnected.
+    /// The limited-broadcast first candidate deterministically fails an
+    /// unprivileged UDP connect on sockets that did not opt in to broadcast.
+    #[tokio::test]
+    async fn dial_udp_host_only_skips_nonviable_first_candidate() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            let (n, src) = echo.recv_from(&mut buf).await.unwrap();
+            echo.send_to(&buf[..n], src).await.unwrap();
+        });
+
+        let mut hosts: DomainTrie<HostEntry> = DomainTrie::new();
+        hosts.insert(
+            "fallback.test",
+            vec![
+                IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ]
+            .into(),
+        );
+        let resolver = Arc::new(Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            true,
+        ));
+        let adapter = DirectAdapter::new().with_resolver(resolver);
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            host: "fallback.test".into(),
+            dst_port: port,
+            ..Default::default()
+        };
+        let conn = adapter.dial_udp(&meta).await.expect("host-only dial_udp");
+        conn.write_packet(b"ping", &"0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("write must use the viable fallback candidate");
+        let mut buf = [0u8; 16];
+        let (n, src) = tokio::time::timeout(Duration::from_secs(2), conn.read_packet(&mut buf))
+            .await
+            .expect("reply from fallback candidate")
+            .expect("read");
+        assert_eq!(&buf[..n], b"ping");
         assert_eq!(src, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        echo_task.await.unwrap();
+    }
+
+    /// A first-write failure may advance across address families after the
+    /// conn was admitted. The fallback write and its reply must use the v6
+    /// socket rather than failing family-mismatched on the admitted v4 one.
+    #[tokio::test]
+    async fn udp_first_write_fallback_crosses_address_family() {
+        let Ok(echo) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            let (n, src) = echo.recv_from(&mut buf).await.unwrap();
+            echo.send_to(&buf[..n], src).await.unwrap();
+        });
+        let v4 = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let v6 = tokio::net::UdpSocket::bind("[::]:0").await.unwrap();
+        let conn = Arc::new(DirectPacketConn {
+            sockets: std::sync::Mutex::new(vec![
+                (udp_socket_key(Ipv4Addr::UNSPECIFIED.into()), v4),
+                (udp_socket_key(Ipv6Addr::LOCALHOST.into()), v6),
+            ]),
+            bound: Some(std::sync::Mutex::new(DirectUdpBound {
+                current: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), port),
+                candidates: [SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)]
+                    .into_iter()
+                    .collect(),
+                proven: false,
+            })),
+            write_serializer: tokio::sync::Mutex::new(()),
+        });
+        // Park the reply reader before the first write: fallback must leave it
+        // registered on the replacement family socket, not stranded on v4.
+        let reader_conn = Arc::clone(&conn);
+        let (pending_tx, pending_rx) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            let mut pending_tx = Some(pending_tx);
+            std::future::poll_fn(|cx| match reader_conn.poll_read_packet(cx, &mut buf) {
+                std::task::Poll::Ready(result) => {
+                    std::task::Poll::Ready(result.map(|(n, _)| (n, buf)))
+                }
+                std::task::Poll::Pending => {
+                    if let Some(tx) = pending_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    std::task::Poll::Pending
+                }
+            })
+            .await
+        });
+        pending_rx
+            .await
+            .expect("reader must reach a registered pending read before the first write");
+        conn.write_packet(b"ping", &"0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("cross-family first-write fallback reaches v6 loopback");
+        assert_eq!(conn.sockets.lock().unwrap().len(), 1);
+        assert_eq!(
+            conn.local_udp_destination("0.0.0.0:0".parse().unwrap()),
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port))
+        );
+        let (n, buf) = tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        echo_task.await.unwrap();
+    }
+
+    /// Concurrent first writes serialize the proven-state/socket retirement
+    /// critical section. Mixed successful and definitely-failing datagrams
+    /// must never leave `proven` set while the socket for `current` is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn udp_concurrent_first_writes_keep_proven_socket_invariant() {
+        let Ok(_v6_probe) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        for _ in 0..16 {
+            let v4 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let v6 = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+            let conn = Arc::new(DirectPacketConn {
+                sockets: std::sync::Mutex::new(vec![
+                    (udp_socket_key(Ipv4Addr::LOCALHOST.into()), v4),
+                    (udp_socket_key(Ipv6Addr::LOCALHOST.into()), v6),
+                ]),
+                bound: Some(std::sync::Mutex::new(DirectUdpBound {
+                    current: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+                    candidates: [SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9)]
+                        .into_iter()
+                        .collect(),
+                    proven: false,
+                })),
+                write_serializer: tokio::sync::Mutex::new(()),
+            });
+            let barrier = Arc::new(tokio::sync::Barrier::new(9));
+            let mut tasks = Vec::new();
+            for large in [false, true, false, true, false, true, false, true] {
+                let conn = Arc::clone(&conn);
+                let barrier = Arc::clone(&barrier);
+                tasks.push(tokio::spawn(async move {
+                    let payload = if large {
+                        vec![0u8; 70_000]
+                    } else {
+                        b"ok".to_vec()
+                    };
+                    barrier.wait().await;
+                    let _ = conn
+                        .write_packet(&payload, &"0.0.0.0:0".parse().unwrap())
+                        .await;
+                }));
+            }
+            barrier.wait().await;
+            for task in tasks {
+                task.await.unwrap();
+            }
+            let bound = conn.bound.as_ref().unwrap().lock().unwrap();
+            if bound.proven {
+                let sockets = conn.sockets.lock().unwrap();
+                assert!(
+                    DirectPacketConn::socket_index_for(&sockets, bound.current.ip()).is_some(),
+                    "proven peer {} lost its socket class; keys={sockets:?}",
+                    bound.current
+                );
+            }
+        }
+    }
+
+    /// The dial-time connect probe cannot prove output viability on every
+    /// platform. The first real payload write on the flow socket is itself
+    /// the final proof: a definite failure advances to the next candidate.
+    #[tokio::test]
+    async fn udp_first_write_failure_advances_candidates_without_connecting() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            let (n, src) = echo.recv_from(&mut buf).await.unwrap();
+            echo.send_to(&buf[..n], src).await.unwrap();
+        });
+        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let loopback_socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let conn = DirectPacketConn {
+            sockets: std::sync::Mutex::new(vec![
+                (udp_socket_key(Ipv4Addr::UNSPECIFIED.into()), socket),
+                (udp_socket_key(Ipv4Addr::LOCALHOST.into()), loopback_socket),
+            ]),
+            bound: Some(std::sync::Mutex::new(DirectUdpBound {
+                current: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), port),
+                candidates: [SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]
+                    .into_iter()
+                    .collect(),
+                proven: false,
+            })),
+            write_serializer: tokio::sync::Mutex::new(()),
+        };
+        conn.write_packet(b"ping", &"0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("first-write fallback reaches loopback");
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), conn.read_packet(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping");
         echo_task.await.unwrap();
     }
 
     /// Ordinary listener UDP carries a main-resolved `dst_ip` (NAT key).
     /// Under `dns.direct-nameserver` the named destination re-resolves
-    /// through the direct resolver and the socket connects there; the
+    /// through the direct resolver and the socket pins writes there; the
     /// caller's main-resolved write address is ignored.
     #[tokio::test]
     async fn dial_udp_named_destination_uses_direct_resolver() {

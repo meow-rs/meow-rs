@@ -1159,8 +1159,12 @@ The following are unsupported or intentionally rejected:
     handed to the front unresolved so its resolver view decides the
     backend (issue #657); fronts that cannot carry a name refuse
     `NotSupported` and the inner node falls back to a locally-resolved
-    literal. UDP carried inside a mux session (`smux`/`yamux`/`h2mux`)
-    traverses the chain as before.
+    literal. Hysteria2 does not attest which concrete endpoint its server
+    resolved, so split-horizon relay names through Hysteria2 are unsupported
+    when local DNS cannot resolve the same name: setup fails rather than
+    trusting a forwarded source label or silently blackholing replies. UDP
+    carried inside a mux session
+    (`smux`/`yamux`/`h2mux`) traverses the chain as before.
 
   `dialer-proxy` on **provider-sourced nodes** is honoured too (issue #489):
   the name resolves against the live route map at dial time — static proxies

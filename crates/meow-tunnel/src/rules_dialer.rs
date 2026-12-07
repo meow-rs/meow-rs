@@ -253,6 +253,10 @@ impl ProxyPacketConn for PeerPinnedPacketConn {
                 .unwrap_or(self.peer),
         )
     }
+
+    fn udp_target_is_delegated(&self) -> bool {
+        self.inner.udp_target_is_delegated()
+    }
 }
 
 /// mihomo's `IsL3Protocol` walk — the implementation lives in
@@ -357,7 +361,7 @@ impl ProxyAdapter for RulesDialer {
         // whose unspecified read sources are single-target bookkeeping to
         // normalize, a cleared-host conn is wire-visible and drops them as
         // garbage.
-        let (local_terminal, normalize_unspecified) = if resolved.dst_ip.is_some() {
+        let local_terminal = if resolved.dst_ip.is_some() {
             // Probe BOTH keying shapes. Consistent-hashing keys on `host`
             // while one is present and on `dst_ip` otherwise, so a verdict
             // read from the post-clearing shape alone describes a member the
@@ -376,19 +380,15 @@ impl ProxyAdapter for RulesDialer {
             probe.host = smol_str::SmolStr::default();
             let post_local = terminal_is_local(&target.adapter, &probe);
             let pre_local = terminal_is_local(&target.adapter, &resolved);
-            // The pin's bookkeeping verdict is the post-clearing one: when
-            // the host is cleared the final conn shape IS the probe shape,
-            // and when both-remote retention kept it the two verdicts agree
-            // (both false) — `post_local` is right either way.
-            (pre_local || post_local, !post_local)
+            pre_local || post_local
         } else {
-            let local = terminal_is_local(&target.adapter, &resolved);
-            (local, !local)
+            terminal_is_local(&target.adapter, &resolved)
         };
         if resolved.dst_ip.is_some() && local_terminal {
             resolved.host = smol_str::SmolStr::default();
         }
         let conn = target.adapter.dial_udp(&resolved).await?;
+        let normalize_unspecified = conn.udp_target_is_delegated();
         // The DNS client dials a UDP upstream with an *advisory* peer (a
         // hostname target has no literal). Pin the address the rule scan saw
         // so the send path uses it: a `DIRECT` match without
@@ -1777,6 +1777,7 @@ mod tests {
     struct ScriptedPacket {
         sources: Vec<SocketAddr>,
         next: Arc<std::sync::atomic::AtomicUsize>,
+        delegated: bool,
     }
     #[async_trait::async_trait]
     impl ProxyPacketConn for ScriptedPacket {
@@ -1795,6 +1796,10 @@ mod tests {
         fn close(&self) -> Result<()> {
             Ok(())
         }
+
+        fn udp_target_is_delegated(&self) -> bool {
+            self.delegated
+        }
     }
 
     fn scripted_pin(
@@ -1806,11 +1811,114 @@ mod tests {
             inner: Box::new(ScriptedPacket {
                 sources: sources.iter().map(|s| s.parse().unwrap()).collect(),
                 next: Arc::clone(&next),
+                delegated: false,
             }),
             peer: "192.0.2.53:853".parse().unwrap(),
             normalize_unspecified,
         };
         (pinned, next)
+    }
+
+    /// The normalization decision is the successful conn's target shape,
+    /// not the remote/local terminal classification. A plain SOCKS5-style
+    /// terminal still classifies remote, but when bootstrap supplied
+    /// `dst_ip` its literal association must filter wire sources strictly.
+    #[tokio::test]
+    async fn udp_pin_normalization_follows_successful_delegation_shape() {
+        struct ShapeUdpProxy {
+            health: ProxyHealth,
+            sources: Vec<SocketAddr>,
+            next: Arc<std::sync::atomic::AtomicUsize>,
+            delegated: bool,
+        }
+        #[async_trait::async_trait]
+        impl ProxyAdapter for ShapeUdpProxy {
+            fn name(&self) -> &str {
+                "shape"
+            }
+            fn addr(&self) -> &str {
+                ""
+            }
+            fn adapter_type(&self) -> AdapterType {
+                AdapterType::Socks5
+            }
+            fn health(&self) -> &ProxyHealth {
+                &self.health
+            }
+            fn support_udp(&self) -> bool {
+                true
+            }
+            async fn dial_tcp(&self, _m: &Metadata) -> Result<Box<dyn ProxyConn>> {
+                Err(MeowError::Proxy("tcp not expected".into()))
+            }
+            async fn dial_udp(&self, _m: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+                Ok(Box::new(ScriptedPacket {
+                    sources: self.sources.clone(),
+                    next: Arc::clone(&self.next),
+                    delegated: self.delegated,
+                }))
+            }
+        }
+        impl Proxy for ShapeUdpProxy {
+            fn alive(&self) -> bool {
+                true
+            }
+            fn alive_for_url(&self, _url: &str) -> bool {
+                true
+            }
+            fn last_delay(&self) -> u16 {
+                0
+            }
+            fn last_delay_for_url(&self, _url: &str) -> u16 {
+                0
+            }
+            fn delay_history(&self) -> Vec<DelayHistory> {
+                Vec::new()
+            }
+        }
+
+        for (delegated, expected_reads) in [(false, 2usize), (true, 1usize)] {
+            let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let proxy = Arc::new(ShapeUdpProxy {
+                health: ProxyHealth::new(),
+                sources: vec![
+                    "0.0.0.0:53".parse().unwrap(),
+                    "192.0.2.53:53".parse().unwrap(),
+                ],
+                next: Arc::clone(&next),
+                delegated,
+            }) as Arc<dyn Proxy>;
+            let tunnel = crate::Tunnel::new(Arc::new(meow_dns::Resolver::new(
+                vec![],
+                vec![],
+                DnsMode::Normal,
+                meow_trie::DomainTrie::new(),
+                true,
+                false,
+            )));
+            tunnel.update_routing(
+                HashMap::from([(smol_str::SmolStr::new("shape"), proxy)]),
+                rules(&["IP-CIDR,192.0.2.0/24,shape"]),
+                Default::default(),
+                Default::default(),
+            );
+            let dialer = RulesDialer::new(
+                tunnel.weak_inner(),
+                Some(hosts_resolver(&[("dns.example.test", "192.0.2.53")])),
+            );
+            let mut meta = upstream_meta("192.0.2.53");
+            meta.host = "dns.example.test".into();
+            meta.dst_ip = None;
+            let conn = dialer.dial_udp(&meta).await.unwrap();
+            let mut buf = [0u8; 8];
+            let (_, from) = conn.read_packet(&mut buf).await.unwrap();
+            assert_eq!(from, "192.0.2.53:53".parse().unwrap());
+            assert_eq!(
+                next.load(std::sync::atomic::Ordering::SeqCst),
+                expected_reads,
+                "delegated={delegated}: literal dispatch must drop the unspecified source"
+            );
+        }
     }
 
     /// Retained-host shape (remote-resolution transport): unspecified read
