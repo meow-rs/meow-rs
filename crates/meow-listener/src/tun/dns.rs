@@ -3848,6 +3848,28 @@ pub(crate) mod linux {
                     candidate.journal.payload == first.journal.payload
                         && candidate.journal.state == first.journal.state
                 }) {
+                    // The baseline is now decided by the visible install's
+                    // identity alone. When the fixed slot already carries that
+                    // exact state and payload for this target — under whatever
+                    // older install identity cemented it — consume the slot's
+                    // frame rather than the identity-matched archive:
+                    // republication then re-cements the original frame instead
+                    // of replacing the slot with this install's own cemented
+                    // copy, so a later cancellation of this install has no new
+                    // fixed frame to delete and a still-live predecessor never
+                    // loses the sidecar its visible guard validates against.
+                    // This install's own identity-bound archive, already
+                    // written before either window opens, remains what proves
+                    // the adoption inheritance.
+                    if !first.fixed {
+                        if let Some(fixed) = fixed_candidate.as_ref() {
+                            if fixed.journal.state == first.journal.state
+                                && fixed.journal.payload == first.journal.payload
+                            {
+                                return Ok(Some(fixed.clone()));
+                            }
+                        }
+                    }
                     return Ok(Some((*first).clone()));
                 }
                 super::warn!(
@@ -10096,6 +10118,85 @@ options edns0
                 "a torn frame tail must not demote the visible install to the fixed slot's older baseline"
             );
             drop(registration_c);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r30 P1-1 red: a cancelled retakeover must not strip the fixed
+        /// sidecar a live predecessor still validates against. A installs,
+        /// B takes over and keeps A's fixed frame while its own archive
+        /// proves the adoption, C takes over and is cancelled after the
+        /// fill while B's ownership lease is still live: the rollback
+        /// correctly restores B's visible frame, but the fixed slot must
+        /// keep the original frame C re-cemented rather than being emptied
+        /// by the deletion of a cemented replacement.
+        #[test]
+        fn cancelled_retakeover_preserves_the_live_predecessors_fixed_sidecar() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("cancelled-retakeover-fixed-sidecar");
+            let user_a = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user_a).unwrap();
+
+            let control_a = LinuxGuardInstallControl::new();
+            let (backup_a, registration_a, _generation_a) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_a,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+
+            let control_b = LinuxGuardInstallControl::new();
+            let (backup_b, registration_b, _generation_b) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_b,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            let frame_b = fs::read(&active).unwrap();
+            assert!(super::has_complete_guard_frame(&frame_b));
+            // A is dead without rollback; its frame is already overwritten.
+            drop(backup_a);
+            drop(registration_a);
+
+            // C takes over and is cancelled after the fill while B's lease
+            // is live: the rollback must restore B's visible frame rather
+            // than the user baseline.
+            let control_c = LinuxGuardInstallControl::new();
+            cancel_after_fill_for_test(&active, control_c.clone());
+            let result_c = install_guard_at(
+                "198.18.0.4".parse().unwrap(),
+                &control_c,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            );
+            assert!(result_c.is_err() || result_c.unwrap().is_none());
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                frame_b,
+                "the live predecessor's visible frame must be restored"
+            );
+
+            let fixed = fs::read(&sidecar).unwrap_or_else(|error| {
+                panic!(
+                    "the fixed sidecar must survive the cancelled retakeover: {error}"
+                )
+            });
+            let journal = meow_common::parse_system_dns_backup_sidecar(&fixed)
+                .expect("the surviving fixed sidecar must decode as a backup journal");
+            assert_eq!(
+                journal.payload, user_a,
+                "the fixed slot must keep the adopted baseline payload"
+            );
+            drop(backup_b);
+            drop(registration_b);
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
