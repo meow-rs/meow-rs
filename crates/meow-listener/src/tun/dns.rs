@@ -3366,22 +3366,6 @@ pub(crate) mod linux {
         encoded
     }
 
-    fn hex_decode(text: &str) -> Option<Vec<u8>> {
-        if text.is_empty() || !text.len().is_multiple_of(2) {
-            return None;
-        }
-        let value = |byte: u8| match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            _ => None,
-        };
-        let (pairs, _) = text.as_bytes().as_chunks::<2>();
-        pairs
-            .iter()
-            .map(|pair| Some(value(pair[0])? * 16 + value(pair[1])?))
-            .collect()
-    }
-
     fn sha256_hex(bytes: &[u8]) -> String {
         hex_encode(&<sha2::Sha256 as sha2::Digest>::digest(bytes))
     }

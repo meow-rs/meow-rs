@@ -1754,7 +1754,7 @@ pub(crate) mod linux {
             let dir = tempfile::tempdir().unwrap();
             let active = dir.path().join("resolv.conf");
             let sidecar = dir.path().join("backup");
-            let target = fs::canonicalize(&active.parent().unwrap())
+            let target = fs::canonicalize(active.parent().unwrap())
                 .unwrap()
                 .join("resolv.conf");
             fs::write(&active, complete_guard_frame(2, "owner-b")).unwrap();
@@ -1781,7 +1781,7 @@ pub(crate) mod linux {
             let dir = tempfile::tempdir().unwrap();
             let active = dir.path().join("resolv.conf");
             let sidecar = dir.path().join("backup");
-            let target = fs::canonicalize(&active.parent().unwrap())
+            let target = fs::canonicalize(active.parent().unwrap())
                 .unwrap()
                 .join("resolv.conf");
             let payload = b"nameserver 192.0.2.1\n";
