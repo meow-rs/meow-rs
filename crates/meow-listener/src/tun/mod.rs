@@ -407,6 +407,10 @@ fn linux_interface_name_present(name: &str) -> bool {
 #[cfg(all(test, target_os = "linux"))]
 static HIDE_CONFIRMED_NETWORKS: AtomicBool = AtomicBool::new(false);
 
+/// Test-only pre-readiness settle gate; see the startup liveness close.
+#[cfg(test)]
+static PRE_READINESS_SETTLE: AtomicBool = AtomicBool::new(false);
+
 #[cfg(all(test, target_os = "linux"))]
 fn hide_confirmed_networks_for_test() {
     HIDE_CONFIRMED_NETWORKS.store(true, Ordering::SeqCst);
@@ -1422,17 +1426,22 @@ impl TunListener {
                     tokio::pin!(install_join);
                     // Startup is not live while only the blocking install is
                     // still progressing: a pump exit already means the routes
-                    // import into a black hole. Observe the same liveness
-                    // inputs as the post-ready loop here. If a pump wins, the
-                    // armed cancel token drops with the error return, so a
-                    // not-yet-published install is cancelled and an already
-                    // filling one is rolled back by its ownership checks.
+                    // import into a black hole. Only Linux takes the early
+                    // return here — its cancellation protocol owns the
+                    // not-yet-published install and rolls an already-filling
+                    // one back through the armed token that drops with this
+                    // error return. macOS and Windows installs cannot be
+                    // cancelled: abandoning their JoinHandle would let a
+                    // still-running override race the next startup's backup,
+                    // so those platforms wait the install out below and
+                    // report the pump death only after the guard is acquired
+                    // and released through the synchronous restore boundary.
                     let joined = tokio::select! {
                         biased;
-                        joined = &mut pump_in => {
+                        joined = &mut pump_in, if cfg!(target_os = "linux") => {
                             return Err(pump_error("device→stack", joined).into());
                         }
-                        joined = &mut pump_out => {
+                        joined = &mut pump_out, if cfg!(target_os = "linux") => {
                             return Err(pump_error("stack→device", joined).into());
                         }
                         joined = &mut install_join => joined,
@@ -1464,6 +1473,38 @@ impl TunListener {
         } else {
             None
         };
+
+        // `biased` only ordered the final poll — it did not make startup
+        // liveness atomic. A pump can exit on another worker after its arm
+        // returned `Pending` in the very select pass whose install arm then
+        // completed, and the same window exists on every startup path that
+        // never entered the install wait. Close it here, once, for all of
+        // them: a pump already finished at the readiness boundary means the
+        // routes import into a black hole, so the listener must fail and
+        // let an installed guard restore through its existing destructor
+        // rather than publish a `Ready` the API would accept.
+        //
+        // Test-only settle hook: the pre-readiness probes delete the device
+        // from another thread, and only the test can know the deletion has
+        // landed. Yielding here when armed lets a same-startup pump death
+        // actually complete before the liveness close below reads it; in
+        // production builds this compiles to nothing.
+        #[cfg(test)]
+        {
+            if PRE_READINESS_SETTLE.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+
+        // Both handles are already finished on the failure branches, so
+        // awaiting them cannot block; a still-running pump is exactly the
+        // live startup this check must not disturb.
+        if pump_in.is_finished() {
+            return Err(pump_error("device→stack", pump_in.await).into());
+        }
+        if pump_out.is_finished() {
+            return Err(pump_error("stack→device", pump_out.await).into());
+        }
 
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let max_conn = cfg.max_connections;
@@ -3263,7 +3304,10 @@ mod tests {
         .unwrap_or(false);
         if !entered {
             release_fill_stall_for_test(&gate);
-            let outcome = run.await;
+            if !run.is_finished() {
+                run.abort();
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(10), &mut run).await;
             eprintln!(
                 "SKIP pump-exit install probe: install never reached the fill stall: {outcome:?}"
             );
@@ -3276,9 +3320,18 @@ mod tests {
         // the input pump fail; the lifecycle bug being exercised is the pump
         // exit itself, not the specific netlink cause. Keep the fill stalled
         // briefly afterwards so the pump task has actually been scheduled and
-        // has exited before the install is allowed to complete.
-        run_ip_for_test(&["link", "del", "meowtest0"])
-            .expect("probe must be able to remove its own TUN device");
+        // has exited before the install is allowed to complete. Every exit
+        // path — including a deletion failure — must release the gate first:
+        // the parked blocking fill otherwise outlives the test and hangs the
+        // process at exit, and the listener join itself stays bounded.
+        if let Err(error) = run_ip_for_test(&["link", "del", "meowtest0"]) {
+            release_fill_stall_for_test(&gate);
+            if !run.is_finished() {
+                run.abort();
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(10), &mut run).await;
+            panic!("probe must be able to remove its own TUN device: {error}");
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
         release_fill_stall_for_test(&gate);
 
@@ -3313,6 +3366,87 @@ mod tests {
         assert!(
             matches!(readiness, Some(super::TunReady::Failed(_))),
             "pump death during install must not publish Ready; readiness={readiness_kind} run={run_outcome:?}"
+        );
+    }
+
+    /// r30 P1-5 red: a startup path without the dns-guard install wait
+    /// never polled the pumps before publishing `Ready` at all. Deleting
+    /// the device the moment it exists makes the input pump die inside the
+    /// startup window; the pre-readiness liveness close must turn that
+    /// into `Failed` instead of admitting the listener. Requires the
+    /// privileged real-TUN probe environment.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pump_exit_before_readiness_fails_the_guardless_startup() {
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!("SKIP pump-exit guardless probe: set MEOW_TEST_REAL_TUN=1");
+            return;
+        }
+        let _probe = real_tun_probe_guard_for_test().await;
+        if !std::path::Path::new("/dev/net/tun").exists() {
+            eprintln!("SKIP pump-exit guardless probe: /dev/net/tun unavailable");
+            return;
+        }
+        let _cleanup = CreatedNameProbeCleanup::start();
+
+        // Delete the device once it is up — the enable write is the last
+        // device-setup step, so the deletion lands inside the route-install
+        // window strictly before the pumps are spawned. The input pump then
+        // fails at birth inside the startup window rather than after
+        // readiness. (Deleting earlier would fail device setup itself and
+        // prove nothing about pump liveness.)
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reaper = {
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if interface_is_up_for_test("meowtest0") {
+                        let _ = run_ip_for_test(&["link", "del", "meowtest0"]);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let listener = super::TunListener::new(
+            crate::test_rule_tunnel(),
+            super::TunListenerConfig {
+                device: Some("meowtest0".into()),
+                mtu: 1500,
+                inet4_address: "172.19.0.1/30".parse().unwrap(),
+                inet6_address: None,
+                auto_route: false,
+                route_scope: super::TunRouteScope::Global,
+                outbound_interface: None,
+                dns_hijack: false,
+                udp_timeout: Duration::from_secs(60),
+                max_connections: 0,
+                stack: super::TunStack::Lwip,
+            },
+            "pump-exit-guardless-probe".into(),
+        )
+        .with_readiness_signal(ready_tx);
+        super::PRE_READINESS_SETTLE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut run = tokio::spawn(listener.run());
+        let readiness = tokio::time::timeout(Duration::from_secs(20), ready_rx).await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = reaper.join();
+        if !run.is_finished() {
+            run.abort();
+        }
+        let run_outcome = tokio::time::timeout(Duration::from_secs(10), &mut run).await;
+        let readiness = readiness.ok().and_then(Result::ok);
+        let readiness_kind = match &readiness {
+            Some(super::TunReady::Ready { .. }) => "ready",
+            Some(super::TunReady::Failed(_)) => "failed",
+            None => "none",
+        };
+        assert!(
+            matches!(readiness, Some(super::TunReady::Failed(_))),
+            "pump death before readiness must fail even a guardless startup; \
+             readiness={readiness_kind} run={run_outcome:?}"
         );
     }
 
@@ -3404,7 +3538,7 @@ mod tests {
 
         let gate = new_fill_stall_gate();
         stall_next_fill_for_test(std::path::Path::new("/etc/resolv.conf"), Arc::clone(&gate));
-        let run = tokio::spawn(listener.run());
+        let mut run = tokio::spawn(listener.run());
 
         // Wait until the install is genuinely parked inside the fill — or
         // bail out as a skip when the device cannot be created here.
@@ -3423,7 +3557,10 @@ mod tests {
         .unwrap_or(false);
         if !entered {
             release_fill_stall_for_test(&gate);
-            let outcome = run.await;
+            if !run.is_finished() {
+                run.abort();
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(10), &mut run).await;
             eprintln!(
                 "SKIP pump-ordering probe: install never reached the fill stall \
                  (device or routes unavailable in this environment): {outcome:?}"
