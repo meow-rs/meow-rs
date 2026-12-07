@@ -71,6 +71,8 @@
 mod device;
 mod direct_udp;
 mod dns;
+#[cfg(target_os = "linux")]
+mod linux_address;
 #[cfg(target_os = "windows")]
 mod local_dns;
 mod outbound_binding;
@@ -366,104 +368,44 @@ struct TunDevice {
     system_dns_registration: meow_common::SystemDnsRegistration,
 }
 
-#[cfg(target_os = "linux")]
-fn linux_network_preexisted(
-    preexisting: &[netconfig_rs::ipnet::IpNet],
-    network: netconfig_rs::ipnet::IpNet,
-) -> bool {
-    preexisting.contains(&network)
-}
-
-/// Decide which device networks this generation may retire, as exact kernel
-/// networks (address plus prefix). The evidence list is read from the opened
-/// interface itself before meow mutates it; enumeration failure aborts the
-/// attempt before the first mutation rather than degrading ownership to
-/// either "everything" or "nothing".
-#[cfg(target_os = "linux")]
-fn linux_owned_networks(
-    preexisting: &[netconfig_rs::ipnet::IpNet],
-    ipv4: netconfig_rs::ipnet::IpNet,
-    ipv6: Option<netconfig_rs::ipnet::IpNet>,
-) -> Vec<netconfig_rs::ipnet::IpNet> {
-    std::iter::once(ipv4)
-        .chain(ipv6)
-        .filter(|network| !linux_network_preexisted(preexisting, *network))
-        .collect()
-}
-
-/// Last-field device owner for route teardown. Its Drop runs after the
-/// policy/main-table route guards and outbound binding have already been
-/// dropped, but before its retained adapter clone is released. On Linux the
-/// kernel-connected `/30` (or IPv6 prefix) is an independent route import
-/// path: merely keeping the adapter alive for the blocking resolver-file
-/// transaction would otherwise leave that route aimed at dead pumps.
-struct TunDeviceAddressRetirement {
-    device: Arc<TunDevice>,
-    /// The kernel index of the interface this install actually opened.
-    /// Removal must bind the opened object, not whatever interface happens
-    /// to bear the device name at teardown time: a persistent device keeps
-    /// its index for as long as it exists, so an index that no longer
-    /// resolves means the opened device is gone entirely and there is
-    /// nothing to retire.
+/// Output of the blocking device builder. On Linux the ownership owner is
+/// declared before the device so even an abandoned worker output retires the
+/// kernel-confirmed addresses before the adapter itself is closed.
+struct OpenedTunDevice {
     #[cfg(target_os = "linux")]
+    address_ownership: linux_address::TunAddressOwnership,
+    device: tun_rs::AsyncDevice,
     if_index: u32,
-    /// The exact kernel networks — address plus prefix — this install owns.
-    /// Prefix is identity, not metadata: an operator reconfiguring
-    /// `172.31.250.1/30` as `/24` has replaced the kernel address object,
-    /// and a bare-address removal would delete operator state this install
-    /// never owned.
-    #[cfg(target_os = "linux")]
-    owned_networks: Vec<netconfig_rs::ipnet::IpNet>,
 }
 
-impl Drop for TunDeviceAddressRetirement {
-    fn drop(&mut self) {
-        #[cfg(not(target_os = "linux"))]
-        let _ = &self.device;
-        #[cfg(target_os = "linux")]
-        {
-            let _ = &self.device;
-            if self.owned_networks.is_empty() {
-                return;
-            }
-            let interface = match netconfig_rs::Interface::try_from_index(self.if_index) {
-                Ok(interface) => interface,
-                Err(error) => {
-                    warn!(
-                        "tun device teardown could not resolve ifindex {}: {error};                          the opened device is gone, so no owned network remains to retire",
-                        self.if_index
-                    );
-                    return;
-                }
-            };
-            let current = match interface.addresses() {
-                Ok(current) => current,
-                Err(error) => {
-                    warn!(
-                        "tun device teardown could not read the addresses of ifindex {}:                          {error}; leaving the owned networks attached rather than risking                          operator state",
-                        self.if_index
-                    );
-                    return;
-                }
-            };
-            for network in &self.owned_networks {
-                // Only a network the interface still carries exactly as this
-                // install left it may be retired. An absent exact network is
-                // already operator-handled — deleted, or reconfigured under
-                // a different prefix — and removing anything further would
-                // cross into someone else's configuration.
-                if !current.contains(network) {
-                    continue;
-                }
-                if let Err(error) = interface.remove_address(*network) {
-                    warn!(
-                        "tun device teardown could not remove network {network} from                          ifindex {}: {error}; the adapter close remains the                          route-teardown backstop",
-                        self.if_index
-                    );
-                }
-            }
-        }
-    }
+#[cfg(all(test, target_os = "linux"))]
+static HIDE_CONFIRMED_NETWORKS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(test, target_os = "linux"))]
+fn hide_confirmed_networks_for_test() {
+    HIDE_CONFIRMED_NETWORKS.store(true, Ordering::SeqCst);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn clear_hidden_confirmed_networks_for_test() {
+    HIDE_CONFIRMED_NETWORKS.store(false, Ordering::SeqCst);
+}
+
+/// Device owner for route teardown. On Linux the ownership owner is declared
+/// before the retained adapter clone, so kernel-confirmed meow-owned address
+/// objects are retired before the adapter itself is released. The connected
+/// `/30` (or IPv6 prefix) is an independent route import path: merely keeping
+/// the adapter alive for the blocking resolver-file transaction would
+/// otherwise leave that route aimed at dead pumps.
+struct TunDeviceAddressRetirement {
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "held only for its Drop side effect")]
+    address_ownership: linux_address::TunAddressOwnership,
+    #[allow(
+        dead_code,
+        reason = "keeps the adapter alive while addresses are retired"
+    )]
+    device: Arc<TunDevice>,
 }
 
 /// Route ownership deliberately outside `Arc<TunDevice>`. A blocking
@@ -705,7 +647,7 @@ impl TunListener {
         let mut if_index: Option<u32> = None;
         let mut system_dns_registration = None;
         #[cfg(target_os = "linux")]
-        let mut preexisting_networks = Vec::new();
+        let mut linux_address_ownership: Option<linux_address::TunAddressOwnership> = None;
 
         for attempt in 0..MAX_TUN_RETRIES {
             let name = device_name_for_attempt(cfg.device.as_deref(), attempt);
@@ -776,18 +718,10 @@ impl TunListener {
                 .take()
                 .expect("each attempt registers its exclusions before building");
             match tokio::task::spawn_blocking(move || -> (
-                io::Result<(
-                    tun_rs::AsyncDevice,
-                    u32,
-                    Vec<netconfig_rs::ipnet::IpNet>,
-                )>,
+                io::Result<OpenedTunDevice>,
                 meow_common::SystemDnsRegistration,
             ) {
-                let outcome: io::Result<(
-                    tun_rs::AsyncDevice,
-                    u32,
-                    Vec<netconfig_rs::ipnet::IpNet>,
-                )> = (|| {
+                let outcome: io::Result<OpenedTunDevice> = (|| {
                 let make = |offload: bool| {
                 let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
                 // The system stack takes TSO/GRO aggregates: one NAT
@@ -866,51 +800,99 @@ impl TunListener {
                     inet6,
                 )?;
                 #[cfg(target_os = "linux")]
-                let opened_networks = {
+                let address_ownership = {
                     let interface = netconfig_rs::Interface::try_from_index(if_index)?;
-                    // This is the ownership boundary: the opened ifindex is
-                    // enumerated before meow's first address mutation. Failure
-                    // aborts the attempt rather than degrading to an empty or
-                    // all-owned snapshot.
+                    let mut socket = linux_address::AddressSocket::new()?;
+                    // State evidence precedes the first mutation. The initial
+                    // enable bit and the initial address enumeration are both
+                    // reads of the exact opened ifindex; failure aborts before
+                    // the kernel is asked to create anything.
+                    let initial_up = socket
+                        .link_flags(if_index)?
+                        .contains(netlink_packet_route::link::LinkFlags::Up);
                     let opened_networks = interface.addresses()?;
-                    let v4 = netconfig_rs::ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(
-                        addr, prefix,
-                    ));
-                    let mut added = Vec::new();
+                    let mut ownership = linux_address::TunAddressOwnership::new(if_index);
+                    let v4 = ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(addr, prefix));
+                    let mut required_networks = vec![v4];
+                    if let Some(v6net) = inet6 {
+                        required_networks.push(ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
+                            v6net.addr(),
+                            v6net.prefix_len(),
+                        )));
+                    }
                     let configure = (|| {
-                        interface.add_address(v4)?;
-                        added.push(v4);
-                        if let Some(v6net) = inet6 {
-                            let v6 = netconfig_rs::ipnet::IpNet::V6(
-                                ipnet::Ipv6Net::new_assert(v6net.addr(), v6net.prefix_len()),
-                            );
-                            interface.add_address(v6)?;
-                            added.push(v6);
+                        for network in required_networks.iter().copied() {
+                            match socket.add_address_exclusive(if_index, network)? {
+                                linux_address::AddressAddOutcome::Created => {
+                                    ownership.record_created(network);
+                                }
+                                linux_address::AddressAddOutcome::AlreadyPresent => {
+                                    if !opened_networks.contains(&network) {
+                                        debug!(
+                                            "tun: required address {network} appeared concurrently; treating it as operator-owned"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        // The ACK is the create/delete result, but readiness
+                        // also needs positive evidence that every required
+                        // address object is present on this exact interface
+                        // before the device is enabled.
+                        #[allow(unused_mut)]
+                        let mut confirmed = interface.addresses()?;
+                        #[cfg(test)]
+                        if HIDE_CONFIRMED_NETWORKS.load(Ordering::SeqCst) {
+                            confirmed.clear();
+                        }
+                        if let Some(missing) = required_networks
+                            .iter()
+                            .find(|network| !confirmed.contains(network))
+                        {
+                            return Err(io::Error::other(format!(
+                                "required TUN address {missing} is absent after configuration"
+                            )));
                         }
                         device.enabled(true)
                     })();
                     if configure.is_err() {
-                        if let Ok(current) = interface.addresses() {
-                            for network in added {
-                                if current.contains(&network) {
-                                    let _ = interface.remove_address(network);
-                                }
-                            }
+                        if let Err(error) = device.enabled(initial_up) {
+                            warn!(
+                                "tun: failed to restore the opened interface enable state after a configuration error: {error}"
+                            );
                         }
                     }
                     configure?;
-                    opened_networks
+                    ownership
                 };
-                #[cfg(not(target_os = "linux"))]
-                let opened_networks = Vec::new();
-                Ok((device, if_index, opened_networks))
+                Ok(OpenedTunDevice {
+                    #[cfg(target_os = "linux")]
+                    address_ownership,
+                    device,
+                    if_index,
+                })
                 })();
                 (outcome, attempt_registration)
             })
             .await
             {
-                Ok((Ok((d, idx, opened_networks)), registration)) => {
+                Ok((Ok(opened), registration)) => {
                     system_dns_registration = Some(registration);
+                    #[cfg(target_os = "linux")]
+                    let OpenedTunDevice {
+                        address_ownership: ownership,
+                        device: d,
+                        if_index: idx,
+                    } = opened;
+                    #[cfg(not(target_os = "linux"))]
+                    let OpenedTunDevice {
+                        device: d,
+                        if_index: idx,
+                    } = opened;
+                    #[cfg(target_os = "linux")]
+                    {
+                        linux_address_ownership = Some(ownership);
+                    }
                     dev_name = d
                         .name()
                         .unwrap_or_else(|_| name.clone().unwrap_or_default());
@@ -918,12 +900,6 @@ impl TunListener {
                     used_addr6 = inet6.map(|net| net.addr());
                     device = Some(d);
                     if_index = Some(idx);
-                    #[cfg(target_os = "linux")]
-                    {
-                        preexisting_networks = opened_networks;
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    let _ = opened_networks;
                     break;
                 }
                 Ok((Err(e), registration)) => {
@@ -1109,29 +1085,12 @@ impl TunListener {
             policy_routes,
             route_guard,
             iface_guard,
-            device: {
+            device: TunDeviceAddressRetirement {
                 #[cfg(target_os = "linux")]
-                let owned_networks = {
-                    let v4 = netconfig_rs::ipnet::IpNet::V4(ipnet::Ipv4Net::new_assert(
-                        used_addr, prefix,
-                    ));
-                    let v6 = used_addr6.and_then(|addr| {
-                        cfg.inet6_address.map(|net| {
-                            netconfig_rs::ipnet::IpNet::V6(ipnet::Ipv6Net::new_assert(
-                                addr,
-                                net.prefix_len(),
-                            ))
-                        })
-                    });
-                    linux_owned_networks(&preexisting_networks, v4, v6)
-                };
-                TunDeviceAddressRetirement {
-                    device: Arc::clone(&device),
-                    #[cfg(target_os = "linux")]
-                    if_index,
-                    #[cfg(target_os = "linux")]
-                    owned_networks,
-                }
+                address_ownership: linux_address_ownership
+                    .take()
+                    .expect("successful device setup carries its address owner"),
+                device: Arc::clone(&device),
             },
         };
 
@@ -2334,52 +2293,6 @@ mod tests {
         drop(flow_retained);
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn preexisting_linux_network_identity_includes_its_prefix() {
-        let preexisting = vec![netconfig_rs::ipnet::IpNet::V4(
-            "172.19.0.1/30".parse().unwrap(),
-        )];
-        assert!(super::linux_network_preexisted(
-            &preexisting,
-            netconfig_rs::ipnet::IpNet::V4("172.19.0.1/30".parse().unwrap())
-        ));
-        assert!(!super::linux_network_preexisted(
-            &preexisting,
-            netconfig_rs::ipnet::IpNet::V4("172.19.0.1/24".parse().unwrap())
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_address_retirement_preserves_exact_preexisting_networks() {
-        let v4: netconfig_rs::ipnet::IpNet = "172.19.0.1/30".parse().unwrap();
-        let v4_other_prefix: netconfig_rs::ipnet::IpNet = "172.19.0.1/24".parse().unwrap();
-        let v6: netconfig_rs::ipnet::IpNet = "fd00::1/64".parse().unwrap();
-        let v6_other_prefix: netconfig_rs::ipnet::IpNet = "fd00::1/48".parse().unwrap();
-        fn owned(
-            preexisting: &[netconfig_rs::ipnet::IpNet],
-            v4: netconfig_rs::ipnet::IpNet,
-            v6: netconfig_rs::ipnet::IpNet,
-        ) -> Vec<netconfig_rs::ipnet::IpNet> {
-            super::linux_owned_networks(preexisting, v4, Some(v6))
-        }
-        assert!(
-            owned(&[v4, v6], v4, v6).is_empty(),
-            "exact networks already on the opened interface belong to the operator"
-        );
-        assert_eq!(
-            owned(&[v4_other_prefix, v6_other_prefix], v4, v6),
-            vec![v4, v6],
-            "a different prefix is a different kernel address object, not ownership evidence"
-        );
-        assert_eq!(
-            owned(&[], v4, v6),
-            vec![v4, v6],
-            "networks absent from the opened-interface evidence are meow-installed teardown work"
-        );
-    }
-
     /// End-to-end ownership evidence for the persistent-device case: the
     /// device and exact address are operator state before meow opens them,
     /// so aborting the listener may tear down meow's pumps while leaving that
@@ -2402,6 +2315,7 @@ mod tests {
         let name = "meowpersist0";
         let expected_v4: netconfig_rs::ipnet::IpNet = "172.31.250.1/30".parse().unwrap();
         let expected_v6: netconfig_rs::ipnet::IpNet = "fd00:250::2/64".parse().unwrap();
+        let meow_v6: netconfig_rs::ipnet::IpNet = "fd00:250::1/64".parse().unwrap();
         if !interface_is_up_for_test(name)
             || !interface_has_network_for_test(name, expected_v4)
             || !interface_has_network_for_test(name, expected_v6)
@@ -2421,7 +2335,7 @@ mod tests {
                 device: Some(name.into()),
                 mtu: 1500,
                 inet4_address: "172.31.250.1/30".parse().unwrap(),
-                inet6_address: None,
+                inet6_address: Some("fd00:250::1/64".parse().unwrap()),
                 auto_route: false,
                 route_scope: super::TunRouteScope::Global,
                 outbound_interface: None,
@@ -2463,9 +2377,93 @@ mod tests {
             interface_has_network_for_test(name, expected_v6),
             "opening the persistent device must not clear IFF_UP and sacrifice the operator's static IPv6 address"
         );
+        assert!(
+            !interface_has_network_for_test(name, meow_v6),
+            "the IPv6 address whose exclusive creation meow committed must be retired with the listener"
+        );
         eprintln!(
             "PERSISTENT_TUN_PROBE_OK: {expected_v4} and {expected_v6} on {name} survived listener teardown"
         );
+    }
+
+    /// r26 P1-1/P1-2 red: a required address missing from the post-write
+    /// interface evidence is a startup failure, not readiness. The failure
+    /// happens after the first kernel-confirmed addition, so the ownership
+    /// owner travelling with the blocking worker result must already retire
+    /// that addition even though no route-teardown object exists yet.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_required_address_confirmation_fails_and_retires_owned_addresses() {
+        if std::env::var_os("MEOW_TEST_REAL_TUN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            eprintln!("SKIP missing-address probe: set MEOW_TEST_REAL_TUN=1");
+            return;
+        }
+        if !std::path::Path::new("/dev/net/tun").exists() {
+            eprintln!("SKIP missing-address probe: /dev/net/tun unavailable");
+            return;
+        }
+        let name = "meowpersist0";
+        let operator_v4: netconfig_rs::ipnet::IpNet = "172.31.250.1/30".parse().unwrap();
+        let operator_v6: netconfig_rs::ipnet::IpNet = "fd00:250::2/64".parse().unwrap();
+        let meow_v6: netconfig_rs::ipnet::IpNet = "fd00:250::1/64".parse().unwrap();
+        if !interface_is_up_for_test(name)
+            || !interface_has_network_for_test(name, operator_v4)
+            || !interface_has_network_for_test(name, operator_v6)
+        {
+            eprintln!(
+                "SKIP missing-address probe: preconfigure meowpersist0 as in the persistent-address probe"
+            );
+            return;
+        }
+        super::hide_confirmed_networks_for_test();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let listener = super::TunListener::new(
+            crate::test_rule_tunnel(),
+            super::TunListenerConfig {
+                device: Some(name.into()),
+                mtu: 1500,
+                inet4_address: "172.31.250.1/30".parse().unwrap(),
+                inet6_address: Some("fd00:250::1/64".parse().unwrap()),
+                auto_route: false,
+                route_scope: super::TunRouteScope::Global,
+                outbound_interface: None,
+                dns_hijack: false,
+                udp_timeout: Duration::from_secs(60),
+                max_connections: 0,
+                stack: super::TunStack::Lwip,
+            },
+            "missing-address-probe".into(),
+        )
+        .with_readiness_signal(ready_tx);
+        let run = tokio::spawn(listener.run());
+        let outcome = timeout(Duration::from_secs(15), ready_rx).await;
+        super::clear_hidden_confirmed_networks_for_test();
+        match outcome {
+            Ok(Ok(super::TunReady::Failed(_))) => {}
+            Ok(Ok(super::TunReady::Ready { .. })) => {
+                run.abort();
+                let _ = run.await;
+                panic!("missing post-write address evidence must not report readiness");
+            }
+            Ok(Err(error)) => {
+                run.abort();
+                let _ = run.await;
+                panic!("missing-address probe readiness channel closed: {error}");
+            }
+            Err(error) => {
+                run.abort();
+                let _ = run.await;
+                panic!("missing-address probe timed out: {error}");
+            }
+        }
+        let _ = run.await;
+        assert!(
+            !interface_has_network_for_test(name, meow_v6),
+            "the kernel-confirmed meow IPv6 addition must be retired when setup fails before route teardown exists"
+        );
+        assert!(interface_has_network_for_test(name, operator_v4));
+        assert!(interface_has_network_for_test(name, operator_v6));
+        eprintln!("MISSING_ADDRESS_PROBE_OK: startup failed and meow-owned IPv6 was retired");
     }
 
     /// Linux guard ownership is an intent-launch epoch. The sequence number
