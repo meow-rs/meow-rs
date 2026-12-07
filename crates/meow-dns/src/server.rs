@@ -222,14 +222,39 @@ impl DnsServer {
         self.bind().await?.run().await
     }
 
+    /// Answer one UDP query, fitted to the client hop's advertised payload.
+    /// TCP callers use [`Self::handle_query_charged`] through the stream
+    /// serving path instead, where the 512-byte/EDNS datagram ceiling does
+    /// not apply.
     pub async fn handle_query(
         data: &[u8],
         resolver: &Resolver,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-        Self::handle_query_charged(data, resolver, None).await
+        Self::handle_query_charged_udp(data, resolver, None).await
     }
 
     pub(crate) async fn handle_query_charged(
+        data: &[u8],
+        resolver: &Resolver,
+        charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        Self::handle_query_inner(data, resolver, charge).await
+    }
+
+    /// [`Self::handle_query_charged`] plus UDP payload fitting. Kept
+    /// separate from the TCP-facing charged entry point: the truncation
+    /// decision is a datagram-transport property, not a property of the
+    /// upstream answer itself.
+    pub(crate) async fn handle_query_charged_udp(
+        data: &[u8],
+        resolver: &Resolver,
+        charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+        let response = Self::handle_query_inner(data, resolver, charge).await?;
+        Ok(fit_udp_response_wire(data, &response))
+    }
+
+    async fn handle_query_inner(
         data: &[u8],
         resolver: &Resolver,
         charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
@@ -414,13 +439,16 @@ impl DnsServer {
                 // per-hop rewriting; this cold error path can afford that
                 // decode. If it fails, keep the pre-existing local SERVFAIL
                 // rather than guessing at the client's question echo.
-                match Message::from_vec(data) {
+                match Self::parse_request(data, question_len) {
                     Ok(req) => {
                         Self::relay_upstream_response(message.as_ref().clone(), &req, resolver)
                             .to_vec()
                             .unwrap_or_else(|_| Self::build_servfail(id, data, flags, question_len))
                     }
-                    Err(_) => Self::build_servfail(id, data, flags, question_len),
+                    // Validation responses (FORMERR/BADVERS) are already
+                    // wire-ready and must not be replaced by the upstream
+                    // error being relayed.
+                    Err(response) => response,
                 }
             }
             AddressLookupResult::Failed => Self::build_servfail(id, data, flags, question_len),
@@ -1443,7 +1471,7 @@ impl BoundDnsServer {
                 let resolver = Arc::clone(&resolver_slot.read().resolver);
                 // Panic guard: a panicked task would drop the query, so keep
                 // the panic scoped to this one request and log it loudly.
-                let outcome = AssertUnwindSafe(DnsServer::handle_query_charged(
+                let outcome = AssertUnwindSafe(DnsServer::handle_query_charged_udp(
                     &data,
                     &resolver,
                     Some(charge),
@@ -1815,9 +1843,19 @@ pub async fn answer_outbound_datagram(
 /// Bound `response` to the payload the query's OPT record advertised
 /// (no OPT → the classic 512 floor), at most `MAX_OUTBOUND_UDP_REPLY`.
 /// Oversize answers drop whole additional, then authority, then answer
-/// records and set TC — the truncation a stub retries over TCP on. A
-/// response that cannot be re-decoded passes through unfit rather than
-/// being silently mauled.
+/// [`fit_udp_response`] for a query still in wire form. Undecodable
+/// requests pass through unchanged: the serving path's ordinary parse
+/// gates own that verdict.
+fn fit_udp_response_wire(query_wire: &[u8], response: &[u8]) -> Vec<u8> {
+    match Message::from_vec(query_wire) {
+        Ok(query) => fit_udp_response(&query, response),
+        Err(_) => response.to_vec(),
+    }
+}
+
+/// Drop whole additional/authority/answer records and set TC — the
+/// truncation a stub retries over TCP on. A response that cannot be
+/// re-decoded passes through unfit rather than being silently mauled.
 fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
     // `Message::max_payload` reads the OPT's advertised size, defaulting
     // to (and flooring at) the classic 512 without one.
@@ -3136,6 +3174,128 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A system upstream that truncates every UDP answer, then serves a
+    /// large REFUSED over TCP. The two query types keep the two listener
+    /// probes below in separate cache buckets.
+    async fn resolver_with_truncating_system_refused() -> crate::resolver::Resolver {
+        use hickory_proto::rr::rdata::TXT;
+        use hickory_proto::rr::{Name, RData};
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(("127.0.0.1", addr.port())).await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..2 {
+                let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+                let request = Message::from_bytes(&buf[..len]).unwrap();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_queries(request.queries.iter().cloned());
+                response.metadata.truncation = true;
+                udp.send_to(&response.to_bytes().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let len = stream.read_u16().await.unwrap() as usize;
+                let mut wire = vec![0u8; len];
+                stream.read_exact(&mut wire).await.unwrap();
+                let request = Message::from_bytes(&wire).unwrap();
+                let mut response =
+                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+                response.add_queries(request.queries.iter().cloned());
+                response.metadata.response_code = ResponseCode::Refused;
+                for i in 0..24u8 {
+                    response.add_additional(Record::from_rdata(
+                        Name::from_ascii(format!("extra{i}.example.")).unwrap(),
+                        60,
+                        RData::TXT(TXT::new(vec!["large-upstream-error-section".into()])),
+                    ));
+                }
+                let wire = response.to_bytes().unwrap();
+                assert!(
+                    wire.len() > 512,
+                    "fixture must exceed the classic UDP bound"
+                );
+                stream.write_u16(wire.len() as u16).await.unwrap();
+                stream.write_all(&wire).await.unwrap();
+            }
+        });
+        crate::system::update_system_nameservers(Some(vec![addr]));
+        crate::resolver::Resolver::new_with_bootstrap(
+            vec![crate::NameServerUrl::System],
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn udp_error_relay_is_truncated_but_tcp_stays_full_sized() {
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+        let resolver = resolver_with_truncating_system_refused().await;
+
+        let udp = DnsServer::handle_query(&sample_query(7, u16::from(RecordType::A)), &resolver)
+            .await
+            .unwrap();
+        assert!(
+            udp.len() <= 512,
+            "plain-UDP relay exceeded the classic bound: {} bytes",
+            udp.len()
+        );
+        assert_ne!(udp[2] & 0x02, 0, "truncated UDP relay must set TC");
+        assert_eq!(udp[3] & 0x0f, ResponseCode::Refused.low());
+
+        // The fitting decision belongs to the datagram hop. The same upstream
+        // error relayed on the TCP serving path remains the full response.
+        let tcp = DnsServer::handle_query_charged(
+            &sample_query(8, u16::from(RecordType::AAAA)),
+            &resolver,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(tcp.len() > 512, "TCP relay must remain full-sized");
+        assert_eq!(tcp[2] & 0x02, 0, "TCP relay must not be marked truncated");
+    }
+
+    #[tokio::test]
+    async fn address_error_relay_preserves_badvers_validation() {
+        let _lock = crate::system::HOST_TEST.lock().await;
+        let _restore = crate::system::RestoreHostServers;
+        let resolver = resolver_with_system_upstream_message(|response| {
+            response.metadata.response_code = ResponseCode::Refused;
+        })
+        .await;
+        let mut query = Message::from_vec(&sample_edns_query(7, RecordType::A, false)).unwrap();
+        query.edns.as_mut().unwrap().set_version(1);
+        let query = query.to_vec().unwrap();
+
+        let response = DnsServer::handle_query(&query, &resolver).await.unwrap();
+        let response = Message::from_vec(&response).unwrap();
+        assert!(
+            matches!(
+                response.metadata.response_code,
+                ResponseCode::BADVERS | ResponseCode::BADSIG
+            ),
+            "EDNS version validation must win over relaying REFUSED, got {:?}",
+            response.metadata.response_code
+        );
+        assert_eq!(response.edns.unwrap().version(), 0);
     }
 
     #[tokio::test]
