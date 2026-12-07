@@ -556,7 +556,7 @@ impl TunListener {
         self.setup_geometry = resolver.as_deref().map(FakeIpGeometry::extract);
         let predecessor = self.tunnel.resolver();
         self.setup_resolver_pin =
-            resolver.map(|resolver| SetupResolverPin::new(resolver, predecessor));
+            resolver.map(|resolver| SetupResolverPin::new(resolver, Arc::downgrade(&predecessor)));
         self
     }
 
@@ -1725,10 +1725,13 @@ pub(super) struct SetupResolverPin {
 }
 
 impl SetupResolverPin {
-    fn new(resolver: Arc<meow_dns::Resolver>, predecessor: Arc<meow_dns::Resolver>) -> Self {
+    fn new(
+        resolver: Arc<meow_dns::Resolver>,
+        predecessor: std::sync::Weak<meow_dns::Resolver>,
+    ) -> Self {
         Self {
             inner: Arc::new(parking_lot::Mutex::new(Some(resolver))),
-            predecessor: Arc::downgrade(&predecessor),
+            predecessor,
         }
     }
 
@@ -2205,7 +2208,7 @@ mod tests {
         }
         let candidate = resolver();
         let next = resolver();
-        let pin = super::SetupResolverPin::new(candidate, resolver());
+        let pin = super::SetupResolverPin::new(candidate, Arc::downgrade(&resolver()));
         let selected = pin.select(Arc::clone(&next));
         assert!(
             Arc::ptr_eq(&selected, &next),
@@ -2228,7 +2231,7 @@ mod tests {
         }
         let predecessor = resolver();
         let candidate = resolver();
-        let pin = super::SetupResolverPin::new(candidate, Arc::clone(&predecessor));
+        let pin = super::SetupResolverPin::new(candidate, Arc::downgrade(&predecessor));
         let newer = resolver();
         assert!(Arc::ptr_eq(&pin.select(Arc::clone(&newer)), &newer));
         let flow_retained = pin.clone();

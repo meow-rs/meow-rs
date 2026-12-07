@@ -1386,7 +1386,7 @@ mod tests {
     async fn setup_resolver_pin_uses_candidate_pool_until_commit_then_releases() {
         let old = std::sync::Arc::new(fake_pool_resolver("198.18.0.0/16"));
         let candidate = std::sync::Arc::new(fake_pool_resolver("198.19.0.0/16"));
-        let predecessor = std::sync::Arc::clone(&old);
+        let predecessor = std::sync::Arc::downgrade(&old);
         let tunnel = meow_tunnel::Tunnel::new(old);
         let pin =
             super::super::SetupResolverPin::new(std::sync::Arc::clone(&candidate), predecessor);
@@ -2375,7 +2375,7 @@ mod cleanup_tests {
         let fake = candidate.lookup_ipv4("flow.example").await.unwrap();
         let (tunnel, spec, _keepalive, probe) = fixture();
         tunnel.set_resolver(Arc::clone(&old), true);
-        let pin = super::super::SetupResolverPin::new(Arc::clone(&candidate), old);
+        let pin = super::super::SetupResolverPin::new(Arc::clone(&candidate), Arc::downgrade(&old));
         let (tx, incoming) = mpsc::channel(1);
         let (replies, _reply_rx) = mpsc::channel(1);
         let gauge = Arc::new(AtomicUsize::new(0));
@@ -2448,7 +2448,7 @@ mod cleanup_tests {
         spec.key.1.set_ip(fake);
         spec.setup_resolver = Some(super::super::SetupResolverPin::new(
             Arc::clone(&candidate),
-            old,
+            Arc::downgrade(&old),
         ));
         let worker_tunnel = tunnel.clone();
         let mut task = tokio::spawn(async move { relay_flow(&worker_tunnel, spec).await });
