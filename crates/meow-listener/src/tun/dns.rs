@@ -11410,7 +11410,9 @@ options edns0
                 "a clean install must not restore vacated evidence in indexed directories"
             );
             assert!(
-                !indexed.join(format!(".cold.target-{}", "b".repeat(64))).exists(),
+                !indexed
+                    .join(format!(".cold.target-{}", "b".repeat(64)))
+                    .exists(),
                 "the vacated object must not be restored by a clean install"
             );
             assert!(super::restore_unlocked(&backup).unwrap());
