@@ -213,6 +213,29 @@ impl Drop for TaskGroup {
     }
 }
 
+/// Ordered teardown for a listener whose pumps and child tasks have already
+/// been spawned. The traffic-import guards are dropped only after no pump or
+/// subtask can still consume imported traffic. Callers keep any DNS guard
+/// outside this helper so its synchronous restore happens after traffic
+/// import has been revoked.
+async fn shutdown_started_listener(
+    pump_in: tokio::task::JoinHandle<io::Result<()>>,
+    pump_out: tokio::task::JoinHandle<io::Result<()>>,
+    mut tasks: TaskGroup,
+    route_teardown: TunRouteTeardown,
+) {
+    pump_in.abort();
+    pump_out.abort();
+    if !pump_in.is_finished() {
+        let _ = pump_in.await;
+    }
+    if !pump_out.is_finished() {
+        let _ = pump_out.await;
+    }
+    tasks.shutdown().await;
+    drop(route_teardown);
+}
+
 /// Listener-facing subset of the `tun:` config section, mapped from
 /// `meow_config::TunConfig` by the app layer (mirrors how the other
 /// listeners take plain ctor args rather than depending on meow-config).
@@ -1494,16 +1517,9 @@ impl TunListener {
             }
         }
 
-        // Both handles are already finished on the failure branches, so
-        // awaiting them cannot block; a still-running pump is exactly the
-        // live startup this check must not disturb.
-        if pump_in.is_finished() {
-            return Err(pump_error("device→stack", pump_in.await).into());
-        }
-        if pump_out.is_finished() {
-            return Err(pump_error("stack→device", pump_out.await).into());
-        }
-
+        // Startup formatting can synchronously wait on a full log pipeline.
+        // Do it before the liveness close so no blocking logging sits in the
+        // check→ready interval below.
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let max_conn = cfg.max_connections;
         info!(
@@ -1525,6 +1541,24 @@ impl TunListener {
                 max_conn.to_string()
             },
         );
+
+        // Both handles are already finished on the failure branches, so
+        // awaiting them cannot block; a still-running pump is exactly the
+        // live startup this check must not disturb. A failure this late runs
+        // the same ordered pump/subtask/traffic-import teardown as runtime;
+        // only then may the DNS guard's synchronous restore begin.
+        if pump_in.is_finished() {
+            let joined = (&mut pump_in).await;
+            let error = pump_error("device→stack", joined);
+            shutdown_started_listener(pump_in, pump_out, tasks, route_teardown).await;
+            return Err(error.into());
+        }
+        if pump_out.is_finished() {
+            let joined = (&mut pump_out).await;
+            let error = pump_error("stack→device", joined);
+            shutdown_started_listener(pump_in, pump_out, tasks, route_teardown).await;
+            return Err(error.into());
+        }
 
         // Signal readiness: device, stack, and child tasks are all up.
         // The payload hands the owner the lwIP core's done signal so a
@@ -1764,18 +1798,9 @@ impl TunListener {
         // the reaping completes.
         //
         // A pump arm that won the select! already consumed that handle's
-        // output — re-polling a consumed JoinHandle panics
-        // ("JoinHandle polled after completion"), so only await a pump
-        // that is still running. abort() on a finished task is a no-op.
-        pump_in.abort();
-        pump_out.abort();
-        if !pump_in.is_finished() {
-            let _ = pump_in.await;
-        }
-        if !pump_out.is_finished() {
-            let _ = pump_out.await;
-        }
-        tasks.shutdown().await;
+        // output — re-polling a consumed JoinHandle panics, so the shared
+        // teardown only awaits a pump that is still running.
+        shutdown_started_listener(pump_in, pump_out, tasks, route_teardown).await;
         drop(lwip_accept_fut);
         result
     }
