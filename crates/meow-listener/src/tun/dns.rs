@@ -2825,6 +2825,7 @@ pub(crate) mod linux {
                 preserve_witness: false,
                 strict_dirsync: true,
                 pre_write_verification: None,
+                pre_fill_verification: None,
                 alt_desired: Some(&backup.content),
                 payload_selector: Some(&|| {
                     !guard_ownership_lease_live(target, &backup.rollback_content)
@@ -4274,6 +4275,10 @@ pub(crate) mod linux {
         /// on, or the guard fill would become visible while `system` reads
         /// a journal bound to a different resolver file.
         pre_write_verification: Option<&'a dyn Fn() -> io::Result<()>>,
+        /// Same invariant re-proved after the vacate and immediately before
+        /// the fill. A failure must restore the vacated object rather than
+        /// publish bytes whose sidecar evidence no longer matches.
+        pre_fill_verification: Option<&'a dyn Fn() -> io::Result<()>>,
         /// Second prepared payload for transfers whose correct bytes depend
         /// on state the kernel cannot re-prove at rename time. The rollback
         /// of a cancelled install uses it to carry the user baseline next to
@@ -4430,10 +4435,6 @@ pub(crate) mod linux {
             }
         }
 
-        #[cfg(test)]
-        maybe_retarget_link_before_fill_for_test(logical_path);
-        #[cfg(test)]
-        maybe_run_before_fill_action_for_test(logical_path);
         // The slot-binding verification shares the placement of the
         // cancellation re-check: it is the last invariant that can still be
         // proven before the first mutation, and everything after it is the
@@ -4448,6 +4449,10 @@ pub(crate) mod linux {
         VACATE_OBSERVED_TARGETS.with(|observed| {
             observed.borrow_mut().push(logical_path.to_path_buf());
         });
+        #[cfg(test)]
+        maybe_retarget_link_before_fill_for_test(logical_path);
+        #[cfg(test)]
+        maybe_run_before_fill_action_for_test(logical_path);
         #[cfg(test)]
         if let Some((_, bytes)) = VACATE_WRITE_TARGET.with(|target| {
             let matches = target
@@ -4597,6 +4602,30 @@ pub(crate) mod linux {
                 "dns-guard install was cancelled before the fill syscall",
             ));
         }
+        // The fixed-slot invariant is re-proved after the vacate too: the
+        // first check cannot cover a link retarget or journal replacement
+        // landing while this thread was parked in the fill stall. Failure
+        // belongs to the same unfilled-vacancy algebra as cancellation —
+        // restore the captured object before reporting it.
+        if let Some(verify) = tx.pre_fill_verification {
+            if let Err(error) = verify() {
+                match rename_noreplace_at(witness, target) {
+                    Ok(()) => {}
+                    Err(restore_error) if is_exist(&restore_error) => {
+                        if !preserve_witness {
+                            let _ = fs::remove_file(witness);
+                        }
+                    }
+                    Err(restore_error) => return Err(restore_error),
+                }
+                if let Some(parent) = target.parent() {
+                    if let Ok(directory) = fs::File::open(parent) {
+                        let _ = directory.sync_all();
+                    }
+                }
+                return Err(error);
+            }
+        }
         // The payload decision belongs to the last provable instant. Every
         // byte payload this transfer can publish is already durable on disk;
         // what remains is the probe whose answer the lease state decides —
@@ -4724,6 +4753,7 @@ pub(crate) mod linux {
             preserve_witness: false,
             strict_dirsync: true,
             pre_write_verification: None,
+            pre_fill_verification: None,
             alt_desired: None,
             payload_selector: None,
         };
@@ -4746,6 +4776,7 @@ pub(crate) mod linux {
             preserve_witness: true,
             strict_dirsync: true,
             pre_write_verification: None,
+            pre_fill_verification: None,
             alt_desired: None,
             payload_selector: None,
         };
@@ -4779,6 +4810,7 @@ pub(crate) mod linux {
             // or rollback instead of erroring over a visible guard.
             strict_dirsync: control.is_none(),
             pre_write_verification: verification,
+            pre_fill_verification: verification,
             alt_desired: None,
             payload_selector: None,
         };
@@ -4964,11 +4996,17 @@ pub(crate) mod linux {
                 fixed_bytes.as_deref(),
                 &candidate,
             )?;
-            Ok::<(Vec<u8>, bool, Option<PathBuf>, PathBuf), io::Error>((
+            let journal_bytes = meow_common::encode_system_dns_backup_journal_for_target(
+                candidate.journal.state,
+                target.as_os_str().as_bytes(),
+                &candidate.journal.payload,
+            );
+            Ok::<(Vec<u8>, bool, Option<PathBuf>, PathBuf, Vec<u8>), io::Error>((
                 candidate.journal.payload,
                 written,
                 archive_path,
                 resolved,
+                journal_bytes,
             ))
         };
         let mut consumed_archive_path = None;
@@ -4985,9 +5023,10 @@ pub(crate) mod linux {
                          shutdown; recovered the original from the sidecar journal"
                     );
                     fixed_journal_preexisted = candidate.fixed;
-                    let (payload, written, archive_path, resolved) = publish_candidate(candidate)?;
+                    let (payload, written, archive_path, resolved, journal_bytes) =
+                        publish_candidate(candidate)?;
                     consumed_archive_path = archive_path;
-                    published_slot = Some(resolved);
+                    published_slot = Some((resolved, journal_bytes));
                     (payload, written)
                 }
                 None => {
@@ -5022,12 +5061,14 @@ pub(crate) mod linux {
                 fixed_journal.as_ref(),
                 fixed_bytes.as_deref(),
             )?;
-            published_slot = Some(write_backup_journal(
-                &sidecar,
+            let resolved =
+                write_backup_journal(&sidecar, &current, &target, fixed_bytes.as_deref())?;
+            let journal_bytes = meow_common::encode_system_dns_backup_journal_for_target(
+                JournalState::Guarded,
+                target.as_os_str().as_bytes(),
                 &current,
-                &target,
-                fixed_bytes.as_deref(),
-            )?);
+            );
+            published_slot = Some((resolved, journal_bytes));
             remove_target_archive(&sidecar, &target, &current);
             (current.clone(), true)
         };
@@ -5042,17 +5083,22 @@ pub(crate) mod linux {
         // different resolver files. The binding travels into the transfer
         // critical section and is re-verified immediately before the vacate;
         // a switch observed there aborts before the first target mutation.
-        let slot_verification = published_slot.map(|published| {
+        let slot_verification = published_slot.map(|(published, journal_bytes)| {
             let sidecar = sidecar.clone();
             move || {
-                if canonical_target(&sidecar) == published {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
+                if canonical_target(&sidecar) != published {
+                    return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         "resolv.conf backup sidecar link retargeted during installation",
-                    ))
+                    ));
                 }
+                if fs::read(&sidecar).ok().as_deref() != Some(journal_bytes.as_slice()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "resolv.conf backup journal changed during installation",
+                    ));
+                }
+                Ok(())
             }
         });
         let verification_ref = slot_verification
@@ -9341,6 +9387,47 @@ options edns0
                 fs::read(&active).unwrap(),
                 user,
                 "an aborted install must never fill the guard over a switched journal slot"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r25 P1-3 red: the post-vacate/fill window can replace the same
+        /// canonical journal object in place even while the sidecar link's
+        /// resolved pathname never changes. The fill-time check must re-prove
+        /// the exact journal bytes and restore the vacated resolver file.
+        #[test]
+        fn install_restores_the_vacancy_when_the_journal_object_changes_before_the_fill() {
+            let (root, active, sidecar) = fixture("journal-object-switch-before-fill");
+            let real_journal = root.join("real-journal");
+            let target = super::canonical_target(&active);
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            fs::write(&real_journal, encoded_target_journal(&target, user)).unwrap();
+            std::os::unix::fs::symlink(&real_journal, &sidecar).unwrap();
+            let hook_journal = real_journal.clone();
+            run_before_fill_for_test(
+                &active,
+                Box::new(move || {
+                    fs::write(
+                        &hook_journal,
+                        encoded_target_journal(
+                            Path::new("/foreign/b.conf"),
+                            b"nameserver 192.0.2.2\n",
+                        ),
+                    )
+                    .unwrap();
+                }),
+            );
+
+            assert!(
+                backup_and_set_at("198.18.0.3".parse().unwrap(), 2, active.clone(), sidecar)
+                    .is_err(),
+                "a journal object replacement after the vacate must abort the fill"
+            );
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                user,
+                "the aborted install must restore the resolver object it vacated"
             );
             let _ = fs::remove_dir_all(root);
         }
