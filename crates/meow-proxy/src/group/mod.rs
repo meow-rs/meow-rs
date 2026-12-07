@@ -369,23 +369,28 @@ pub(crate) fn prime_udp_selection_shape_sync(proxy: &dyn ProxyAdapter, metadata:
     // the live registry. Unlike configured groups, that graph can cycle on
     // provider-supplied members, and each recursive entry would otherwise
     // restart the iterative walk below before the dial-time chain guard ever
-    // runs. Cap synchronous re-entry; exhausting it simply leaves later picks
-    // unprimed, the conservative answer.
-    const MAX_PRIME_NESTING: usize = 8;
+    // runs. Track the active object path rather than capping depth: valid
+    // chains may be deeper than the dialer-hop limit, while only an actual
+    // revisit proves a cycle. A revisit simply leaves later picks unprimed,
+    // the conservative answer.
     std::thread_local! {
-        static PRIME_NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PRIME_PATH: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     }
-    struct NestingGuard;
-    impl Drop for NestingGuard {
+    struct PathGuard;
+    impl Drop for PathGuard {
         fn drop(&mut self) {
-            PRIME_NESTING.with(|n| n.set(n.get().saturating_sub(1)));
+            let _ = PRIME_PATH.try_with(|path| {
+                path.borrow_mut().pop();
+            });
         }
     }
-    if PRIME_NESTING.with(std::cell::Cell::get) >= MAX_PRIME_NESTING {
+    let identity = proxy as *const dyn ProxyAdapter as *const () as usize;
+    let revisits = PRIME_PATH.with(|path| path.borrow().contains(&identity));
+    if revisits {
         return;
     }
-    PRIME_NESTING.with(|n| n.set(n.get() + 1));
-    let _nesting = NestingGuard;
+    PRIME_PATH.with(|path| path.borrow_mut().push(identity));
+    let _path = PathGuard;
 
     if proxy.prime_udp_selection_shape(metadata) {
         return;
@@ -472,6 +477,28 @@ impl UdpSelectionLease {
         self.0 = state;
         result
     }
+
+    /// Discard committed dispatch events belonging to an association the
+    /// caller abandoned before payload use. Group picks stay pinned for the
+    /// retry; only the dead association's traversal proof is removed. An
+    /// active outer lease owns nested protocol preparation, so truncate that
+    /// lease when present and this lease's returned state otherwise.
+    pub(crate) fn discard_dispatch_since(&mut self, mark: usize) {
+        if UDP_FRONT_LEASE
+            .try_with(|lease| {
+                let mut lease = lease.borrow_mut();
+                if lease.events.len() >= mark {
+                    lease.events.truncate(mark);
+                }
+            })
+            .is_err()
+        {
+            let mut state = self.0.borrow_mut();
+            if state.events.len() >= mark {
+                state.events.truncate(mark);
+            }
+        }
+    }
 }
 
 struct UdpDialFrame {
@@ -538,6 +565,13 @@ pub(crate) fn enter_udp_front_dial(root: &Arc<dyn Proxy>) -> UdpFrontDialGuard {
         active,
         committed: false,
     }
+}
+
+/// Current chronological dispatch length for one association preparation.
+pub(crate) fn udp_front_dispatch_mark() -> Option<usize> {
+    UDP_FRONT_LEASE
+        .try_with(|lease| lease.borrow().events.len())
+        .ok()
 }
 
 pub(crate) struct UdpFrontDialGuard {

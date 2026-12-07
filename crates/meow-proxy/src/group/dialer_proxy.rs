@@ -791,6 +791,72 @@ mod tests {
         crate::group::prime_udp_selection_shape_sync(adapter_ref.as_ref(), &metadata);
     }
 
+    /// Eight valid transparent fronts must not trip cycle detection: the
+    /// terminal consistent-hash group is primed with the original host shape
+    /// and replays that pick after the listener clears the host.
+    #[tokio::test]
+    async fn udp_selection_priming_walks_deep_acyclic_fronts() {
+        use crate::group::load_balance::{LbStrategy, LoadBalanceGroup};
+        use crate::group::UdpSelectionLease;
+
+        fn pick(group: &LoadBalanceGroup, host: &str, ip: Option<std::net::IpAddr>) -> String {
+            let meta = udp_meta(host, ip.map(|v| v.to_string()).as_deref(), 53);
+            group
+                .unwrap_proxy(&meta, false)
+                .map(|p| p.name().to_string())
+                .unwrap_or_default()
+        }
+
+        let member_a = MockProxy::new_udp("member-a");
+        let member_b = MockProxy::new_udp("member-b");
+        let group = Arc::new(LoadBalanceGroup::new(
+            "terminal-lb",
+            vec![member_a as _, member_b as _],
+            LbStrategy::ConsistentHashing,
+        ));
+        let host = (0..64u8)
+            .map(|i| format!("deep{i}.example{i}.net"))
+            .find(|host| pick(&group, host, None) == "member-a")
+            .unwrap();
+        let ip: std::net::IpAddr = (0..=255u8)
+            .map(|i| std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, i)))
+            .find(|ip| pick(&group, "", Some(*ip)) == "member-b")
+            .unwrap();
+
+        let registry = ProxyRegistry::default();
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert(SmolStr::from("terminal-lb"), Arc::clone(&group) as _);
+        for i in (0..8).rev() {
+            let front = if i == 7 {
+                "terminal-lb".to_string()
+            } else {
+                format!("wrap{}", i + 1)
+            };
+            let node: Arc<dyn Proxy> = Arc::new(DialerProxyAdapter::new(
+                MockProxy::new_udp(&format!("inner{i}")),
+                DialerTarget::new(front, &registry),
+            ));
+            proxies.insert(SmolStr::from(format!("wrap{i}")), node);
+        }
+        registry.publish(Arc::new(proxies));
+
+        let mut lease = UdpSelectionLease::default();
+        lease
+            .dial(async {
+                let original = udp_meta(&host, None, 53);
+                let entry = registry.resolve_name("wrap0").unwrap();
+                crate::group::prime_udp_selection_shape_sync(entry.as_ref(), &original);
+                let cleared = udp_meta("", Some(&ip.to_string()), 53);
+                let pick = group.unwrap_proxy(&cleared, true).unwrap();
+                assert_eq!(
+                    pick.name(),
+                    "member-a",
+                    "deep acyclic priming must retain the host-keyed pick"
+                );
+            })
+            .await;
+    }
+
     /// T-D1-1: a non-transparent inner keeps `UdpNotSupported` — the probe
     /// reads `support_udp() == false` on a DPA as `Unusable` (issue #969),
     /// so the match stops on the named rule and the dial refuses rather
