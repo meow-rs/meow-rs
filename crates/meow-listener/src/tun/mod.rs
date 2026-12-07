@@ -1971,6 +1971,11 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
+    fn probe_guard_marker_absent(bytes: io::Result<Vec<u8>>) -> bool {
+        let Ok(bytes) = bytes else { return false };
+        !bytes.windows(10).any(|w| w == b"meow-rs-gu")
+    }
+
     /// Linux cannot treat a missing OS-resolver redirect as an active guard:
     /// both the file-algebra error and a cancelled/not-active install must
     /// fail TUN startup rather than let readiness report a silent illusory
@@ -2116,6 +2121,18 @@ mod tests {
         assert!(
             first.linux_guard_control.generation() < second.linux_guard_control.generation(),
             "listener construction order must fix guard generation order"
+        );
+    }
+
+    /// r22 P2 red: ENOENT during the vacate/fill window is not proof that
+    /// restoration completed; it is precisely the unresolved state the real
+    /// probe must keep waiting on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_enoent_is_not_restore_success() {
+        assert!(
+            !probe_guard_marker_absent(io::Result::Err(io::Error::from(io::ErrorKind::NotFound,))),
+            "a missing resolver file must not satisfy the restore check"
         );
     }
 
@@ -2287,8 +2304,7 @@ mod tests {
         // hanging the suite.
         let restored = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                let bytes = std::fs::read("/etc/resolv.conf").unwrap_or_default();
-                if !bytes.windows(10).any(|w| w == b"meow-rs-gu") {
+                if probe_guard_marker_absent(std::fs::read("/etc/resolv.conf")) {
                     break true;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2296,11 +2312,10 @@ mod tests {
         })
         .await
         .unwrap_or(false);
-        if !restored {
-            eprintln!(
-                "WARN pump-ordering probe: guard residue still in /etc/resolv.conf                  after abort; the sidecar journal keeps it recoverable"
-            );
-        }
+        assert!(
+            restored,
+            "the probe must not pass while the resolver file is missing or still guarded"
+        );
         match answered {
             Ok(Ok(len)) if len >= 12 => {
                 eprintln!("PROBE_OK: hijacked DNS answered during stalled fill ({len} bytes)");
