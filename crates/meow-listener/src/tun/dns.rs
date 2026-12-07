@@ -5432,13 +5432,21 @@ pub(crate) mod linux {
         let current = fs::read(&target)?;
         let residue = active_is_guard_residue(&current);
         let complete_frame = has_complete_guard_frame(&current);
-        let visible_install = complete_frame.then(|| {
-            guard_frame_identity(&current).map(|(generation, owner)| BackupInstallIdentity {
+        // Evidence selection uses the same header parse the online discovery
+        // validates against. A tail-torn frame — truncated end marker, lost
+        // nameserver line — still carries its install identity at the head,
+        // and that parseable (generation, owner) pair is strictly better
+        // evidence than anything the fixed slot or cold archives alone can
+        // say; a torn tail cannot make an older install's journal the better
+        // answer. Frame completeness and exact-byte equality keep their
+        // separate roles in the write-ownership algebra below, where a torn
+        // frame must never be rewritten as this install's own publication.
+        let visible_install = guard_frame_identity(&current).map(|(generation, owner)| {
+            BackupInstallIdentity {
                 generation,
                 owner: owner.into_bytes(),
-            })
+            }
         });
-        let visible_install = visible_install.flatten();
         let mut fixed_slot_blocked = false;
         let fixed_bytes = match read_regular_file_nonblocking(&sidecar, 0, "backup journal") {
             Ok(bytes) => Some(bytes),
@@ -9999,6 +10007,93 @@ options edns0
                 fs::read(&active).unwrap(),
                 user_b,
                 "fixed journal target matching must not preempt the visible install's archive"
+            );
+            drop(registration_c);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r30 P0-2 red: a guard frame whose tail is torn off still carries
+        /// its install identity at the head. Recovery must keep preferring
+        /// the archive bound to that parseable (generation, owner) pair over
+        /// the older journal occupying the fixed slot, exactly as the online
+        /// discovery does for the same bytes.
+        #[test]
+        fn tail_torn_guard_frame_keeps_its_install_identity_evidence() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("tail-torn-identity-evidence");
+            let target = super::canonical_target(&active);
+            let user_a = b"nameserver 192.0.2.1\n";
+            let user_b = b"nameserver 192.0.2.2\n";
+            fs::write(&active, user_a).unwrap();
+
+            let control_a = LinuxGuardInstallControl::new();
+            cancel_after_fill_for_test(&active, control_a.clone());
+            let result_a = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control_a,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            );
+            assert!(result_a.is_err() || result_a.unwrap().is_none());
+            assert_eq!(fs::read(&active).unwrap(), user_a);
+
+            fs::write(&active, user_b).unwrap();
+            let control_b = LinuxGuardInstallControl::new();
+            let (backup_b, registration_b, generation_b) = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control_b,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar.clone(),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(control_a.generation() < generation_b);
+            // The stale fixed journal goes back in as in the complete-frame
+            // case, but the visible frame loses only its end marker: every
+            // identity byte survives at the head.
+            fs::write(
+                &sidecar,
+                install_bound_target_journal(&target, user_a, control_a.generation()),
+            )
+            .unwrap();
+            let frame = fs::read(&active).unwrap();
+            assert!(super::has_complete_guard_frame(&frame));
+            let torn = frame
+                .strip_suffix(super::GENERATION_END.as_bytes())
+                .expect("the fixture frame must end with the guard end marker")
+                .to_vec();
+            assert!(
+                !super::has_complete_guard_frame(&torn),
+                "the truncated frame must fail the complete-frame check"
+            );
+            assert!(
+                super::guard_frame_identity(&torn).is_some(),
+                "the truncated frame must keep its parseable identity header"
+            );
+            fs::write(&active, &torn).unwrap();
+            drop(backup_b);
+            drop(registration_b);
+
+            let control_c = LinuxGuardInstallControl::new();
+            let (backup_c, registration_c, generation_c) = install_guard_at(
+                "198.18.0.4".parse().unwrap(),
+                &control_c,
+                meow_common::begin_system_dns_guard_install(BTreeSet::new()),
+                active.clone(),
+                sidecar,
+            )
+            .expect("a tail-torn frame must keep its identity-bound archive as the baseline evidence")
+            .unwrap();
+            restore_owned(&backup_c, generation_c).unwrap();
+
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                user_b,
+                "a torn frame tail must not demote the visible install to the fixed slot's older baseline"
             );
             drop(registration_c);
             reset_generations();
