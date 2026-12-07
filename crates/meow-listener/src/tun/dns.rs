@@ -2096,9 +2096,8 @@ pub(crate) mod linux {
         /// every payload is durable and before the first mutation — the
         /// window in which a predecessor's lease state can still change
         /// underneath a rollback whose probe ran too early.
-        static BEFORE_FILL_ACTION: std::cell::RefCell<
-            Option<(PathBuf, Box<dyn FnOnce()>)>,
-        > = const { std::cell::RefCell::new(None) };
+        static BEFORE_FILL_ACTION: std::cell::RefCell<Option<BeforeFillAction>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     #[cfg(test)]
@@ -2137,6 +2136,9 @@ pub(crate) mod linux {
         std::os::unix::fs::symlink(new_target, &temp).expect("create retarget link");
         fs::rename(&temp, link).expect("publish retarget link");
     }
+
+    #[cfg(test)]
+    type BeforeFillAction = (PathBuf, Box<dyn FnOnce()>);
 
     #[cfg(test)]
     fn run_before_fill_for_test(trigger: &Path, action: Box<dyn FnOnce()>) {
@@ -9510,9 +9512,8 @@ options edns0
                 dirs.contains(&super::canonical_target(&backup_dir)),
                 "the new archive directory must still be merged in: {dirs:?}"
             );
-            assert_eq!(
+            assert!(
                 fs::read(&index).unwrap().len() >= index_bytes.len(),
-                true,
                 "the merged index must cover the recovered bytes"
             );
             restore_owned(&backup, generation).unwrap();
