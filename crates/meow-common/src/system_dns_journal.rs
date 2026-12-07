@@ -853,9 +853,8 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let sidecar_thread = sidecar.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(system_dns_read_archive_dir_index(&sidecar_thread));
+            let _ = tx.send(system_dns_read_archive_dir_index(&sidecar));
         });
         let dirs = rx
             .recv_timeout(std::time::Duration::from_millis(500))
