@@ -1524,19 +1524,17 @@ mod tests {
         writes: AtomicUsize,
         inject: tokio::sync::broadcast::Sender<(Bytes, SocketAddr)>,
         local_dest: std::sync::Mutex<Option<SocketAddr>>,
-        last_payload: std::sync::Mutex<Vec<u8>>,
-        attributed_payloads: std::sync::Mutex<Vec<Vec<u8>>>,
     }
 
     struct HarnessProbeConn {
         probe: Arc<HarnessProbe>,
-        replies: tokio::sync::broadcast::Receiver<(Bytes, SocketAddr)>,
+        replies: tokio::sync::Mutex<tokio::sync::broadcast::Receiver<(Bytes, SocketAddr)>>,
     }
 
     #[async_trait::async_trait]
     impl ProxyPacketConn for HarnessProbeConn {
         async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
-            let mut replies = self.replies.resubscribe();
+            let mut replies = self.replies.lock().await;
             loop {
                 match replies.recv().await {
                     Ok((bytes, src)) => {
@@ -1544,7 +1542,6 @@ mod tests {
                             continue;
                         }
                         buf[..bytes.len()].copy_from_slice(&bytes);
-                        *self.probe.last_payload.lock().unwrap() = bytes.to_vec();
                         return Ok((bytes.len(), src));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1568,8 +1565,6 @@ mod tests {
 
         fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
             let _ = requested;
-            let payload = self.probe.last_payload.lock().unwrap().clone();
-            self.probe.attributed_payloads.lock().unwrap().push(payload);
             *self.probe.local_dest.lock().unwrap()
         }
     }
@@ -1606,7 +1601,7 @@ mod tests {
             self.probe.dials.fetch_add(1, Ordering::Relaxed);
             Ok(Box::new(HarnessProbeConn {
                 probe: Arc::clone(&self.probe),
-                replies: self.probe.inject.subscribe(),
+                replies: tokio::sync::Mutex::new(self.probe.inject.subscribe()),
             }))
         }
         fn health(&self) -> &meow_common::ProxyHealth {
@@ -1649,8 +1644,6 @@ mod tests {
             writes: AtomicUsize::new(0),
             inject: tokio::sync::broadcast::channel(64).0,
             local_dest: std::sync::Mutex::new(local_dest),
-            last_payload: std::sync::Mutex::new(Vec::new()),
-            attributed_payloads: std::sync::Mutex::new(Vec::new()),
         });
         let mut trie = meow_trie::DomainTrie::new();
         for (host, ip) in hosts {
@@ -1701,45 +1694,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("timed out waiting for {what}");
-    }
-
-    /// Inject one UDP reply until attribution records that exact payload.
-    /// Broadcast injection can race the probe conn's resubscribe; retrying is
-    /// deterministic because the success condition is the payload's own
-    /// attribution, not a fixed scheduling delay.
-    async fn inject_until_attributed(
-        probe: &HarnessProbe,
-        payload: &'static [u8],
-        src: SocketAddr,
-    ) {
-        let before = probe
-            .attributed_payloads
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|seen| seen.as_slice() == payload)
-            .count();
-        for _ in 0..40 {
-            probe
-                .inject
-                .send((Bytes::copy_from_slice(payload), src))
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let now = probe
-                .attributed_payloads
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|seen| seen.as_slice() == payload)
-                .count();
-            if now > before {
-                return;
-            }
-        }
-        panic!(
-            "timed out waiting for attribution of {}",
-            String::from_utf8_lossy(payload)
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1976,10 +1930,14 @@ mod tests {
         )
         .await;
 
-        // A reply from the conn-answered peer rewrites to the domain. Await
-        // that exact output frame before injecting the comparison frame; the
-        // payload-keyed attribution log proves the conn actually attributed it.
-        inject_until_attributed(&probe, b"reply", real_peer).await;
+        // A reply from the conn-answered peer rewrites to the domain. The
+        // probe keeps one receiver across reads, so a single injection cannot
+        // be missed or duplicated by a resubscribe race; the decoded output
+        // frame itself is the barrier before the next injection.
+        probe
+            .inject
+            .send((Bytes::from_static(b"reply"), real_peer))
+            .unwrap();
         let frame = client.next_payload_frame("the reply frame").await;
         let XudpFrame::Keep {
             target: Some(rewritten),
@@ -1999,7 +1957,13 @@ mod tests {
 
         // …while one from any other source — including the pre-dial
         // resolution — stays a raw IP.
-        inject_until_attributed(&probe, b"other", "10.99.0.1:15353".parse().unwrap()).await;
+        probe
+            .inject
+            .send((
+                Bytes::from_static(b"other"),
+                "10.99.0.1:15353".parse().unwrap(),
+            ))
+            .unwrap();
         let frame = client.next_payload_frame("the other-source frame").await;
         let XudpFrame::Keep {
             target: Some(other),
@@ -2020,7 +1984,13 @@ mod tests {
         // Change evidence only after both prior replies were attributed and
         // emitted, then synchronize the replacement reply the same way.
         *probe.local_dest.lock().unwrap() = Some("10.99.0.3:15353".parse().unwrap());
-        inject_until_attributed(&probe, b"fallback", "10.99.0.3:15354".parse().unwrap()).await;
+        probe
+            .inject
+            .send((
+                Bytes::from_static(b"fallback"),
+                "10.99.0.3:15354".parse().unwrap(),
+            ))
+            .unwrap();
         let frame = client.next_payload_frame("the fallback-peer frame").await;
         let XudpFrame::Keep {
             target: Some(fallback),
