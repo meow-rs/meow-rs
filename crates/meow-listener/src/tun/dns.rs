@@ -2916,13 +2916,13 @@ pub(crate) mod linux {
         let suffix = format!(".target-{}", sha256_hex(target_bytes));
         let mut dirs: Vec<PathBuf> = Vec::new();
         for base in [sidecar.to_path_buf(), canonical_target(sidecar)] {
-            if let Some(parent) = base.parent().map(|parent| parent.to_path_buf()) {
+            if let Some(parent) = base.parent().map(Path::to_path_buf) {
                 if !dirs.contains(&parent) {
                     dirs.push(parent);
                 }
             }
         }
-        if let Some(parent) = target.parent().map(|parent| parent.to_path_buf()) {
+        if let Some(parent) = target.parent().map(Path::to_path_buf) {
             if !dirs.contains(&parent) {
                 dirs.push(parent);
             }
