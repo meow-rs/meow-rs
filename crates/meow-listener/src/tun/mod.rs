@@ -234,6 +234,7 @@ impl Drop for TaskGroup {
     }
 }
 
+
 /// Ordered teardown for a listener whose pumps and child tasks have already
 /// been spawned. The traffic-import guards are dropped only after no pump or
 /// subtask can still consume imported traffic. Callers keep any DNS guard
@@ -1217,21 +1218,23 @@ impl TunListener {
             }
         };
 
-        // Share only the device through the pump `Arc`. The route guards
-        // stay in this async frame: aborting the frame therefore stops
-        // traffic import immediately, and nothing else retaining the device
-        // means the transient Linux device is destroyed with its last close
-        // even while a blocking dns-guard closure is still in flight.
-        let device = Arc::new(TunDevice {
-            device,
-            system_dns_registration: Arc::new(tun_system_dns_registration),
-        });
+        // The device lives inside the teardown object itself: the pumps
+        // clone their `Arc` out of it and the blocking install clones only
+        // the DNS exclusion registration, so this frame holds no device
+        // reference of its own. The ordered failure teardown consumes the
+        // object — closing the last fd and destroying the transient Linux
+        // device with its connected route — *before* the DNS guard's
+        // synchronous restore begins, instead of leaving the interface up
+        // through whatever the filesystem recovery stalls on.
         let route_teardown = TunRouteTeardown {
             #[cfg(target_os = "linux")]
             policy_routes,
             route_guard,
             iface_guard,
-            device: Arc::clone(&device),
+            device: Arc::new(TunDevice {
+                device,
+                system_dns_registration: Arc::new(tun_system_dns_registration),
+            }),
         };
 
         // Windows: bind the loopback DNS sockets *before* DnsGuard repoints
@@ -1375,7 +1378,7 @@ impl TunListener {
             (udp::UdpIo::Lwip(udp_socket), None)
         };
         let (mut pump_in, mut pump_out) = device::spawn_pumps(
-            Arc::clone(&device),
+            Arc::clone(&route_teardown.device),
             stack,
             system.as_ref().map(|s| Arc::clone(&s.nat)),
             direct_udp,
@@ -1454,7 +1457,8 @@ impl TunListener {
                     // subnet route — is destroyed at their last close instead
                     // of waiting on uncancellable filesystem I/O.
                     #[cfg(target_os = "linux")]
-                    let dns_install_registration = Arc::clone(&device.system_dns_registration);
+                    let dns_install_registration =
+                        Arc::clone(&route_teardown.device.system_dns_registration);
                     // The macOS/Windows install worker cannot be cancelled
                     // once it starts, so the startup permit must be won
                     // *before* that worker exists: this async wait is the
