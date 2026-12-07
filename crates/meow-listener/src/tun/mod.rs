@@ -879,23 +879,20 @@ impl TunListener {
                                     }
                                 }
                                 linux_address::AddressAddOutcome::CommitUnknown(error) => {
-                                    let error_text = error.to_string();
-                                    match socket.address_entry(if_index, network) {
-                                        Ok(Some(entry)) if !opened_networks.contains(&network) => {
-                                            ownership.record_created(entry);
-                                            warn!(
-                                                "tun: address {network} committed but its netlink ACK was lost; recorded the reconciled object for retirement"
-                                            );
-                                        }
-                                        Ok(_) => {}
-                                        Err(reconcile_error) => {
-                                            warn!(
-                                                "tun: could not reconcile address {network} after an unknown netlink commit: {reconcile_error}; it may remain on the interface"
-                                            );
-                                        }
-                                    }
+                                    // A post-send receipt failure is not proof
+                                    // of creation. In particular, an operator
+                                    // can have won the create race with the
+                                    // same address and meow's exclusive request
+                                    // can have been rejected with EEXIST before
+                                    // that rejection was lost; the object visible
+                                    // now carries no creator identity. Recording
+                                    // it would expose that operator object to
+                                    // teardown, so an uncertain commit is only a
+                                    // startup failure. The matching transient
+                                    // device teardown (or operator ownership on
+                                    // a persistent device) is the safe cleanup.
                                     return Err(io::Error::other(format!(
-                                        "commit state of required TUN address {network} is unknown: {error_text}"
+                                        "commit state of required TUN address {network} is unknown: {error}"
                                     )));
                                 }
                             }

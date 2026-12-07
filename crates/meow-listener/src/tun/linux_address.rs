@@ -81,31 +81,60 @@ pub(super) enum AddressAddOutcome {
     Created(AddressEntry),
     AlreadyPresent,
     /// The request reached the socket, but the reply path failed before the
-    /// kernel either acknowledged or rejected the mutation. The operation may
-    /// already be committed; callers must reconcile instead of treating this
-    /// as an ordinary rejected add.
+    /// kernel either acknowledged or rejected the mutation. Presence of the
+    /// address afterward cannot identify its creator, so callers must fail
+    /// closed rather than recording the object as meow-owned.
     CommitUnknown(io::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestFailureKind {
+    /// The request never reached the kernel, so no mutation can exist.
+    BeforeSend,
+    /// The kernel returned an explicit nonzero nlmsgerr result: the mutation
+    /// was rejected and no post-send reconciliation may claim it.
+    Rejected,
+    /// The request was sent, but the receipt path itself failed before a
+    /// definitive acknowledgement or rejection arrived.
+    UnknownCommit,
 }
 
 #[derive(Debug)]
 struct RequestFailure {
     error: io::Error,
-    after_send: bool,
+    kind: RequestFailureKind,
 }
 
 impl RequestFailure {
     fn before_send(error: io::Error) -> Self {
         Self {
             error,
-            after_send: false,
+            kind: RequestFailureKind::BeforeSend,
         }
     }
 
-    fn after_send(error: io::Error) -> Self {
+    fn rejected(error: io::Error) -> Self {
         Self {
             error,
-            after_send: true,
+            kind: RequestFailureKind::Rejected,
         }
+    }
+
+    fn unknown_commit(error: io::Error) -> Self {
+        Self {
+            error,
+            kind: RequestFailureKind::UnknownCommit,
+        }
+    }
+}
+
+fn classify_add_failure(failure: RequestFailure) -> io::Result<AddressAddOutcome> {
+    match failure.kind {
+        RequestFailureKind::Rejected if failure.error.raw_os_error() == Some(libc::EEXIST) => {
+            Ok(AddressAddOutcome::AlreadyPresent)
+        }
+        RequestFailureKind::Rejected | RequestFailureKind::BeforeSend => Err(failure.error),
+        RequestFailureKind::UnknownCommit => Ok(AddressAddOutcome::CommitUnknown(failure.error)),
     }
 }
 
@@ -140,13 +169,11 @@ impl AddressSocket {
                 Ok(None) => Err(io::Error::other(format!(
                     "kernel acknowledged TUN address {network} but it is absent from the confirmation dump"
                 ))),
-                Err(error) => Ok(AddressAddOutcome::CommitUnknown(error)),
+                Err(error) => Err(io::Error::other(format!(
+                    "kernel acknowledged TUN address {network} but its confirmation dump failed: {error}"
+                ))),
             },
-            Err(error) if error.error.raw_os_error() == Some(libc::EEXIST) => {
-                Ok(AddressAddOutcome::AlreadyPresent)
-            }
-            Err(error) if error.after_send => Ok(AddressAddOutcome::CommitUnknown(error.error)),
-            Err(error) => Err(error.error),
+            Err(error) => classify_add_failure(error),
         }
     }
 
@@ -261,9 +288,9 @@ impl AddressSocket {
 
         #[cfg(test)]
         if flags & NLM_F_CREATE != 0 && inject_recv_failure {
-            return Err(RequestFailure::after_send(io::Error::from_raw_os_error(
-                libc::ENOBUFS,
-            )));
+            return Err(RequestFailure::unknown_commit(
+                io::Error::from_raw_os_error(libc::ENOBUFS),
+            ));
         }
 
         let mut replies = Vec::new();
@@ -272,12 +299,14 @@ impl AddressSocket {
             let len = self
                 .socket
                 .recv(&mut &mut buf[..], 0)
-                .map_err(RequestFailure::after_send)?;
+                .map_err(RequestFailure::unknown_commit)?;
             let mut offset = 0;
             while offset < len {
                 let msg = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&buf[offset..len])
                     .map_err(|error| {
-                        RequestFailure::after_send(io::Error::other(format!("netlink: {error}")))
+                        RequestFailure::unknown_commit(io::Error::other(format!(
+                            "netlink: {error}"
+                        )))
                     })?;
                 let msg_len = msg.header.length as usize;
                 if msg_len == 0 {
@@ -291,18 +320,18 @@ impl AddressSocket {
                     NetlinkPayload::Done(done) => {
                         return match validate_dump_done(done.code, msg.header.flags) {
                             Ok(()) => Ok(replies),
-                            Err(error) => Err(RequestFailure::after_send(error)),
+                            Err(error) => Err(RequestFailure::unknown_commit(error)),
                         };
                     }
                     NetlinkPayload::Error(error) => {
                         return match error.code {
                             None => Ok(replies),
-                            Some(_) => Err(RequestFailure::after_send(error.to_io())),
+                            Some(_) => Err(RequestFailure::rejected(error.to_io())),
                         };
                     }
                     NetlinkPayload::InnerMessage(message) => replies.push(message),
                     NetlinkPayload::Overrun(_) => {
-                        return Err(RequestFailure::after_send(io::Error::new(
+                        return Err(RequestFailure::unknown_commit(io::Error::new(
                             io::ErrorKind::OutOfMemory,
                             "netlink socket overran its receive queue",
                         )));
@@ -567,6 +596,40 @@ mod tests {
         ownership.record_created(entry(network, 10));
         ownership.record_created(entry(network, 10));
         assert_eq!(ownership.owned_networks(), vec![network]);
+    }
+
+    #[test]
+    fn explicit_netlink_rejection_is_not_an_unknown_commit() {
+        let rejected = classify_add_failure(RequestFailure::rejected(
+            io::Error::from_raw_os_error(libc::EPERM),
+        ));
+        assert!(
+            matches!(rejected, Err(error) if error.raw_os_error() == Some(libc::EPERM)),
+            "a nonzero nlmsgerr receipt is the kernel's definite rejection, not a missing receipt"
+        );
+
+        let exists = classify_add_failure(RequestFailure::rejected(io::Error::from_raw_os_error(
+            libc::EEXIST,
+        )))
+        .unwrap();
+        assert!(matches!(exists, AddressAddOutcome::AlreadyPresent));
+    }
+
+    #[test]
+    fn only_receipt_loss_is_an_unknown_commit() {
+        let unknown = classify_add_failure(RequestFailure::unknown_commit(
+            io::Error::from_raw_os_error(libc::ENOBUFS),
+        ))
+        .unwrap();
+        assert!(matches!(unknown, AddressAddOutcome::CommitUnknown(_)));
+
+        let before_send = classify_add_failure(RequestFailure::before_send(
+            io::Error::from_raw_os_error(libc::ENETDOWN),
+        ));
+        assert!(
+            matches!(before_send, Err(error) if error.raw_os_error() == Some(libc::ENETDOWN)),
+            "a send failure cannot have committed an address mutation"
+        );
     }
 
     #[test]
