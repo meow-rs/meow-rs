@@ -3092,29 +3092,15 @@ pub(crate) mod linux {
         read_regular_file_nonblocking(path, libc::O_NOFOLLOW, "archive evidence")
     }
 
-    /// Read a logical pathname without ever allowing a FIFO occupant to block
-    /// the worker. Opening a read-only FIFO normally waits for a writer even
-    /// though the subsequent fstat would reject it, so O_NONBLOCK is part of
-    /// the authentication of the object rather than an I/O optimization.
-    /// `extra_flags` lets evidence files additionally exclude symlinks.
+    /// Read a logical pathname through the shared non-blocking regular-file
+    /// primitive. `extra_flags` lets evidence files additionally exclude
+    /// symlinks.
     fn read_regular_file_nonblocking(
         path: &Path,
         extra_flags: libc::c_int,
         object: &str,
     ) -> io::Result<Vec<u8>> {
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(extra_flags | libc::O_NONBLOCK)
-            .open(path)?;
-        if !file.metadata()?.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{object} is not a regular file"),
-            ));
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(bytes)
+        meow_common::system_dns_read_regular_file_nonblocking(path, extra_flags, object)
     }
 
     /// Read a regular file and prove that the pathname still resolves to the

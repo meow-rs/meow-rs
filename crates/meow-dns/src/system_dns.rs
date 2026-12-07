@@ -1271,10 +1271,7 @@ fn zone_index(zone: &str) -> Option<u32> {
     zone.parse::<u32>().ok().filter(|index| *index != 0)
 }
 
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    all(test, unix)
-))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), all(test, unix)))]
 pub(crate) fn parse_resolv_conf(content: &str) -> Vec<SystemDnsServer> {
     content
         .lines()
@@ -1324,10 +1321,7 @@ impl SystemDnsBackend for UnsupportedBackend {
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    all(test, unix)
-))]
+#[cfg(any(all(target_os = "linux", not(target_env = "ohos")), all(test, unix)))]
 pub(crate) mod linux {
     use super::*;
     use std::fs;
