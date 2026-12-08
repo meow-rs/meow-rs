@@ -2034,6 +2034,12 @@ pub(crate) mod linux {
             const { std::cell::RefCell::new(None) };
         static FAIL_ARCHIVE_READ_TARGET: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        /// Fails the final target-archive scan for one indexed directory
+        /// after the earlier evidence sweeps have already enumerated it —
+        /// the transient EIO/ESTALE window a recovery cannot reproduce with
+        /// permissions while running as root.
+        static FAIL_ARCHIVE_SCAN_DIR_TARGET: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
         /// Simulates an external writer that lands inside the microseconds
         /// short vacancy: after the target moves aside to the witness, the
         /// hook recreates the target path with these bytes.
@@ -2540,6 +2546,15 @@ pub(crate) mod linux {
     #[cfg(test)]
     fn fail_next_archive_read_for_test(path: &Path) {
         FAIL_ARCHIVE_READ_TARGET.with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
+    }
+
+    /// One-shot directory-listing failure for the final target-archive scan.
+    /// The hook fires only there, never in the preceding evidence sweeps,
+    /// modelling a directory that becomes unreadable after those sweeps have
+    /// completed successfully.
+    #[cfg(test)]
+    fn fail_next_archive_scan_dir_for_test(path: &Path) {
+        FAIL_ARCHIVE_SCAN_DIR_TARGET.with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
     }
 
     #[cfg(test)]
@@ -3779,6 +3794,23 @@ pub(crate) mod linux {
         })
     }
 
+    fn archive_scan_read_dir(dir: &Path) -> io::Result<fs::ReadDir> {
+        #[cfg(test)]
+        {
+            let injected = FAIL_ARCHIVE_SCAN_DIR_TARGET.with(|target| {
+                let matches = target.borrow().as_ref().is_some_and(|path| path == dir);
+                if matches {
+                    let _ = target.borrow_mut().take();
+                }
+                matches
+            });
+            if injected {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+        }
+        fs::read_dir(dir)
+    }
+
     /// Every directory an archive for this target could plausibly occupy.
     /// The derivation paths cover live and dangling links, but a cleanup
     /// that deleted the sidecar link outright (the pre-canonical releases)
@@ -3799,10 +3831,13 @@ pub(crate) mod linux {
         let target_hash = sha256_hex(target_bytes);
         let mut found = Vec::new();
         for dir in meow_common::system_dns_guard_evidence_scan_dirs_strict(sidecar, target)? {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
+            let entries = match archive_scan_read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = entry?;
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
                 if is_target_archive_name(name, &target_hash) {
@@ -6323,11 +6358,11 @@ pub(crate) mod linux {
             backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
             cancel_before_fill_for_test, cancel_next_write_to_for_test,
-            fail_next_archive_read_for_test, fail_next_dirsync_for_test,
-            fail_next_rename_with_ebusy_for_test, fail_next_transfer_journal_for_test,
-            fail_next_write_to_for_test, install_guard_at, new_fill_stall_gate,
-            replace_during_stable_read_for_test, replace_file_if_current_at, restore_owned,
-            retarget_link_before_fill_for_test, retarget_next_write_link_for_test,
+            fail_next_archive_read_for_test, fail_next_archive_scan_dir_for_test,
+            fail_next_dirsync_for_test, fail_next_rename_with_ebusy_for_test,
+            fail_next_transfer_journal_for_test, fail_next_write_to_for_test, install_guard_at,
+            new_fill_stall_gate, replace_during_stable_read_for_test, replace_file_if_current_at,
+            restore_owned, retarget_link_before_fill_for_test, retarget_next_write_link_for_test,
             rewrite_in_place_during_stable_read_for_test, run_before_fill_for_test,
             stall_next_fill_for_test, write_backup_journal, write_backup_journal_state,
             LinuxGuardInstallControl, MARKER,
@@ -8141,6 +8176,89 @@ pub(crate) mod linux {
             restore_owned(&backup, generation).unwrap();
             assert_eq!(fs::read(&target_x).unwrap(), user_x);
             reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r35 P1-2 red: the final archive scan decides which baseline a
+        /// write-style recovery adopts. A directory listing failure in that
+        /// scan is an incomplete search, not proof that no candidate exists:
+        /// only `NotFound` may be treated as an empty directory.
+        #[test]
+        fn archive_scan_directory_io_error_is_not_an_empty_candidate_set() {
+            let (root, active, sidecar) = fixture("archive-scan-dir-error");
+            // A single over-long component makes `read_dir` fail with
+            // ENAMETOOLONG even though the indexed path does not exist;
+            // unlike ENOENT, the kernel never proved there is no directory
+            // whose archives could be enumerated.
+            let unreadable = root.join("x".repeat(300));
+            super::write_archive_dir_index(&sidecar, std::slice::from_ref(&unreadable), None)
+                .unwrap();
+            let witness = fs::read_dir(&unreadable).unwrap_err();
+            assert_ne!(
+                witness.kind(),
+                std::io::ErrorKind::NotFound,
+                "the fixture must exercise a non-NotFound directory listing error: {witness:?}"
+            );
+
+            let result = super::target_archive_scan_paths(&sidecar, &active);
+            assert!(
+                result.is_err(),
+                "a directory listing error must fail the final archive scan, not report no candidates"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r35 P1-2 recovery red/green: the indexed cold directory is first
+        /// enumerated successfully by the evidence sweeps, then becomes
+        /// unreadable only for the final baseline scan — the transient
+        /// EIO/ESTALE window the separate traversal must not degrade. The
+        /// install has to fail before the first target mutation; skipping
+        /// the directory would adopt the no-journal public-resolver branch
+        /// and strand the real baseline behind a new-generation frame.
+        #[test]
+        fn archive_scan_directory_error_fails_recovery_before_target_mutation() {
+            let (root, active, sidecar) = fixture("recovery-archive-scan-dir-error");
+            let target = super::canonical_target(&active);
+            let target_bytes = target.as_os_str().as_encoded_bytes().to_vec();
+            let user = b"nameserver 192.0.2.1\n";
+            let visible = super::guard_content("198.18.0.2".parse().unwrap(), 5);
+            fs::write(&active, &visible).unwrap();
+            let cold = root.join("cold-indexed");
+            fs::create_dir(&cold).unwrap();
+            let suffix = format!(".target-{}", super::sha256_hex(&target_bytes));
+            let archive = cold.join(format!("resolv.conf.meow-backup{suffix}"));
+            fs::write(&archive, install_bound_target_journal(&target, user, 5)).unwrap();
+            super::write_archive_dir_index(&sidecar, std::slice::from_ref(&cold), None).unwrap();
+            let index = super::archive_dir_index_path(&sidecar);
+            let index_bytes = fs::read(&index).unwrap();
+            fail_next_archive_scan_dir_for_test(&cold);
+
+            let result =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 6, active.clone(), sidecar);
+            let Err(error) = result else {
+                panic!(
+                    "a final archive-scan directory error must fail recovery, not adopt the public-resolver branch"
+                );
+            };
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::EIO),
+                "the scan failure itself must reach the install caller: {error:?}"
+            );
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                visible,
+                "the incomplete archive search must not mutate the active guard frame"
+            );
+            assert_eq!(
+                fs::read(&index).unwrap(),
+                index_bytes,
+                "the archive index must remain byte-identical after the failed recovery"
+            );
+            assert!(
+                archive.exists(),
+                "the stranded baseline archive must survive the failed recovery"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
