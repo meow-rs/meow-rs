@@ -234,6 +234,14 @@ impl SharedSecret {
     }
 }
 
+fn reality_group_name(group: u16) -> &'static str {
+    match group {
+        GROUP_X25519 => "X25519",
+        GROUP_X25519_MLKEM768 => "X25519MLKEM768",
+        _ => "other",
+    }
+}
+
 async fn reality_handshake(
     mut inner: Box<dyn Stream>,
     server_name: &str,
@@ -301,8 +309,9 @@ async fn reality_handshake(
             "Reality TLS: server did not echo ClientHello session_id".into(),
         ));
     }
+    let negotiated_group = parsed_server_hello.group;
     let shared_secret =
-        match parsed_server_hello.group {
+        match negotiated_group {
             GROUP_X25519 => {
                 let mut share = [0u8; 32];
                 share.copy_from_slice(parsed_server_hello.key_share);
@@ -460,7 +469,10 @@ async fn reality_handshake(
     inner.write_all(&encrypted_finished).await?;
     inner.flush().await?;
 
-    tracing::debug!("Reality TLS handshake complete");
+    tracing::debug!(
+        kex = reality_group_name(negotiated_group),
+        "Reality TLS handshake complete"
+    );
     Ok(RealityConnected {
         inner,
         read_key: app.server,
@@ -1094,6 +1106,7 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello<'_>> {
                 }
                 tracing::debug!(
                     group = format_args!("0x{group:04x}"),
+                    kex = reality_group_name(group),
                     key_len = bytes.len(),
                     "Reality TLS ServerHello key_share"
                 );
