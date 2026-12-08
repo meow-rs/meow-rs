@@ -3989,16 +3989,16 @@ pub(crate) mod linux {
 
     fn archive_fixed_sidecar_evidence(
         sidecar: &Path,
-        current_target: &Path,
         fixed: Option<&BackupJournal>,
         fixed_bytes: Option<&[u8]>,
     ) -> io::Result<()> {
-        if fixed.is_none() {
-            if let Some(bytes) = fixed_bytes {
-                archive_unparsed_fixed_sidecar(sidecar, bytes)?;
-            }
+        if let Some(journal) = fixed {
+            return archive_backup_journal_evidence(sidecar, journal);
         }
-        archive_foreign_backup_journal(sidecar, current_target, fixed)
+        if let Some(bytes) = fixed_bytes {
+            archive_unparsed_fixed_sidecar(sidecar, bytes)?;
+        }
+        Ok(())
     }
 
     struct BackupJournalPublication {
@@ -4098,7 +4098,7 @@ pub(crate) mod linux {
         // there is no foreign evidence to preserve: the atomic write below
         // either upgrades it in place or fails leaving it untouched.
         if fixed != Some(&candidate.journal) {
-            archive_fixed_sidecar_evidence(sidecar, target, fixed, fixed_bytes)?;
+            archive_fixed_sidecar_evidence(sidecar, fixed, fixed_bytes)?;
         }
         let resolved = write_backup_journal_state_for_install(
             sidecar,
@@ -4119,37 +4119,6 @@ pub(crate) mod linux {
             fixed_slot: Some((resolved, journal_bytes)),
             owned_archive_path,
         })
-    }
-
-    fn archive_foreign_backup_journal(
-        sidecar: &Path,
-        current_target: &Path,
-        fixed: Option<&BackupJournal>,
-    ) -> io::Result<()> {
-        let Some(journal) = fixed else { return Ok(()) };
-        if let Some(foreign_target) = journal.target.as_deref() {
-            if foreign_target == current_target.as_os_str().as_bytes() {
-                return Ok(());
-            }
-            // Index before the archive write inside the copy publisher: an
-            // orphan index entry is harmless, while the reverse order has a
-            // crash window in which the only copy exists in a directory nothing
-            // can enumerate.
-            return write_target_archive_copy(
-                sidecar,
-                foreign_target,
-                journal.state,
-                &journal.payload,
-                journal.install.as_ref(),
-            )
-            .map(|_| ());
-        }
-        // v1 and legacy raw frames have no target to key on. Preserve their
-        // canonical bytes under a content identity before the shared fixed
-        // slot is repurposed; because that content identity cannot prove the
-        // owning target, the archive is evidence for manual recovery rather
-        // than an automatic baseline source.
-        write_targetless_archive_copy(sidecar, &targetless_archive_bytes(journal))
     }
 
     /// Delete `path` only when its content passes `owned`, without a
@@ -5691,7 +5660,6 @@ pub(crate) mod linux {
             meow_common::retire_residual_system_dns_guard_exclusions_for_target(&target);
             archive_fixed_sidecar_evidence(
                 &sidecar,
-                &target,
                 fixed_journal.as_ref(),
                 fixed_bytes.as_deref(),
             )?;
@@ -8148,7 +8116,7 @@ pub(crate) mod linux {
                 .unwrap()
                 .expect("the linked fixed journal must decode");
 
-            super::archive_foreign_backup_journal(&logical_sidecar, &target_y, Some(&fixed))
+            super::archive_backup_journal_evidence(&logical_sidecar, &fixed)
                 .unwrap();
             let archive = super::target_archive_path(&logical_sidecar, &target_x_bytes);
             assert_eq!(archive.parent(), Some(backup_dir.as_path()));
@@ -8280,11 +8248,7 @@ pub(crate) mod linux {
             let foreign = b"foreign evidence that must survive\n".to_vec();
             fs::write(&primary, &foreign).unwrap();
 
-            super::archive_foreign_backup_journal(
-                &sidecar,
-                Path::new("/etc/resolv.conf"),
-                Some(&journal),
-            )
+            super::archive_backup_journal_evidence(&sidecar, &journal)
             .unwrap();
 
             assert_eq!(
@@ -8474,7 +8438,7 @@ pub(crate) mod linux {
             fail_next_write_to_for_test(&super::archive_dir_index_path(&logical_sidecar));
 
             assert!(
-                super::archive_foreign_backup_journal(&logical_sidecar, &target_y, Some(&fixed))
+                super::archive_backup_journal_evidence(&logical_sidecar, &fixed)
                     .is_err(),
                 "an archive directory that cannot be indexed must fail loudly"
             );
@@ -10158,6 +10122,20 @@ options edns0
             );
             assert!(result_a.is_err() || result_a.unwrap().is_none());
             assert_eq!(fs::read(&active).unwrap(), user_a);
+            // The failure this regression pins down is the loss of A's *only*
+            // copy. Remove the cold copy cancelled install A happens to leave
+            // in the normal fixture; below the externally restored fixed slot
+            // is therefore the sole surviving A journal.
+            let target_bytes = target.as_os_str().as_encoded_bytes();
+            let cancelled_a_archive = super::target_archive_path(&sidecar, target_bytes);
+            assert_eq!(
+                meow_common::read_system_dns_backup_journal(&cancelled_a_archive)
+                    .unwrap()
+                    .map(|journal| journal.payload),
+                Some(user_a.to_vec()),
+                "the fixture must begin with cancelled install A's normal cold archive"
+            );
+            fs::remove_file(&cancelled_a_archive).unwrap();
 
             fs::write(&active, user_b).unwrap();
             let control_b = LinuxGuardInstallControl::new();
@@ -10177,12 +10155,10 @@ options edns0
             assert!(super::has_complete_guard_frame(&fs::read(&active).unwrap()));
             // The fixed slot is externally moved back to cancelled install
             // A's valid target-bound journal while B's complete guard remains
-            // visible and B's identity-bound cold archive survives.
-            fs::write(
-                &sidecar,
-                install_bound_target_journal(&target, user_a, control_a.generation()),
-            )
-            .unwrap();
+            // visible and B's identity-bound cold archive survives. At this
+            // point that fixed occupant is the only copy of A anywhere.
+            let fixed_a = install_bound_target_journal(&target, user_a, control_a.generation());
+            fs::write(&sidecar, &fixed_a).unwrap();
             drop(backup_b);
             drop(registration_b);
 
@@ -10202,6 +10178,12 @@ options edns0
                 fs::read(&active).unwrap(),
                 user_b,
                 "fixed journal target matching must not preempt the visible install's archive"
+            );
+            assert!(
+                flat_file_bytes(&root)
+                    .iter()
+                    .any(|(_path, bytes)| bytes == &fixed_a),
+                "repurposing A's fixed-slot journal must preserve its only copy as cold evidence"
             );
             drop(registration_c);
             reset_generations();
