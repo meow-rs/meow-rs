@@ -258,6 +258,7 @@ impl DnsServer {
                             Arc::into_inner(socket).expect("freshly bound socket is unique"),
                             system_dns_registration,
                             wildcard_dual_stack,
+                            None,
                         )),
                         tcp: Some(tcp),
                         dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1273,10 +1274,19 @@ impl DnsServer {
 /// the same `Arc` the serve loop owns, so neither retirement nor a completed
 /// serve future can deregister the endpoint while a reply path can still
 /// keep the port bound.
+///
+/// Field order is load-bearing: `socket` is declared first so the port is
+/// closed before the registration retires or the lifecycle hold releases.
+/// The hold is an opaque token for embedders whose own gates must open only
+/// after the port is truly free — the Windows TUN loopback servers attach
+/// the DNS-guard startup permit here, so a successor generation queued on
+/// that semaphore cannot even attempt its port-53 bind while an in-flight
+/// reply's upgraded reference still keeps this socket bound.
 pub struct RegisteredUdpSocket {
     socket: UdpSocket,
     wildcard_dual_stack: bool,
     _system_dns_registration: meow_common::SystemDnsRegistration,
+    _lifecycle_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl RegisteredUdpSocket {
@@ -1284,11 +1294,13 @@ impl RegisteredUdpSocket {
         socket: UdpSocket,
         registration: meow_common::SystemDnsRegistration,
         wildcard_dual_stack: bool,
+        lifecycle_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Self {
         Self {
             socket,
             wildcard_dual_stack,
             _system_dns_registration: registration,
+            _lifecycle_hold: lifecycle_hold,
         }
     }
 }
@@ -1339,6 +1351,7 @@ impl BoundDnsServer {
                 socket,
                 registration,
                 wildcard_dual_stack,
+                None,
             )),
             tcp: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1347,7 +1360,18 @@ impl BoundDnsServer {
 
     /// Variant taking a shared slot directly, for callers that hot-swap the
     /// resolver across generations (issue #514).
-    pub fn from_slot(socket: UdpSocket, resolver: ResolverSlot) -> Self {
+    ///
+    /// `lifecycle_hold` is an opaque token moved inside the socket's `Arc`:
+    /// it releases only when the socket's last strong reference — the serve
+    /// loop's own or an in-flight reply's upgrade — is gone, never at serve
+    /// task completion. Embedders whose teardown gates must observe the port
+    /// truly free (the Windows TUN loopback servers hold the DNS-guard
+    /// startup permit this way) attach it here instead of in a task frame.
+    pub fn from_slot(
+        socket: UdpSocket,
+        resolver: ResolverSlot,
+        lifecycle_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
         let listeners = socket
             .local_addr()
             .map(|addr| vec![system_dns_listener(&socket, addr)])
@@ -1363,6 +1387,7 @@ impl BoundDnsServer {
                 socket,
                 registration,
                 wildcard_dual_stack,
+                lifecycle_hold,
             )),
             tcp: None,
             dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -4622,6 +4647,58 @@ mod tests {
             assert_eq!(local[3] & 0x0f, 0, "{label}: NOERROR");
             assert_eq!(local[7], want_ancount, "{label}: ANCOUNT");
         }
+    }
+
+    /// The lifecycle hold inside the socket registration must survive the
+    /// serve task's death exactly as long as any strong socket reference
+    /// does — the property the Windows TUN loopback servers rely on, where
+    /// the hold is the startup permit gating a successor's port-53 bind:
+    /// aborting the service frame must never open that gate while an
+    /// in-flight reply still keeps the port bound.
+    #[tokio::test]
+    async fn lifecycle_hold_releases_only_with_the_last_socket_reference() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let released = Arc::new(AtomicBool::new(false));
+        let token: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new(DropFlag(Arc::clone(&released)));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let slot = new_resolver_slot(Arc::new(empty_resolver()));
+        let bound = BoundDnsServer::from_slot(socket, slot, Some(token));
+        let weak = bound.socket_weak();
+        let serve = tokio::spawn(bound.run());
+        tokio::task::yield_now().await;
+        // Stand in for the reply task's upgrade held across `send_to`.
+        let held = weak.upgrade().expect("serve loop owns the socket");
+        serve.abort();
+        let _ = serve.await;
+        tokio::task::yield_now().await;
+        assert!(
+            !released.load(Ordering::SeqCst),
+            "serve-task death must not release the hold while a reply still owns the socket"
+        );
+        assert!(
+            UdpSocket::bind(addr).await.is_err(),
+            "the port stays bound while the upgraded reference lives"
+        );
+        drop(held);
+        tokio::task::yield_now().await;
+        assert!(
+            released.load(Ordering::SeqCst),
+            "the hold releases with the last socket reference"
+        );
+        assert!(
+            UdpSocket::bind(addr).await.is_ok(),
+            "the port is free once the last reference closes the socket"
+        );
     }
 
     #[tokio::test]

@@ -55,10 +55,28 @@ pub async fn bind() -> io::Result<Sockets> {
 /// resolver swaps reach these servers without restarting the TUN
 /// listener — the OS resolver is pointed at these sockets on Windows, so
 /// a stale generation here would strand system DNS (issue #514).
-pub async fn run(sockets: Sockets, resolver: ResolverSlot) {
+///
+/// `startup_permit` is the DNS-guard startup gate won before these ports
+/// were bound. Its two references move inside the two socket registrations
+/// themselves — never into this task's frame: aborting the service then
+/// cannot release the gate while an in-flight reply still holds an upgraded
+/// socket reference across its `send_to`, so a successor generation queued
+/// on the semaphore cannot hit `AddrInUse` rebinding port 53. This frame
+/// keeps no reference of its own once the servers are built.
+pub async fn run(
+    sockets: Sockets,
+    resolver: ResolverSlot,
+    startup_permit: Arc<tokio::sync::SemaphorePermit<'static>>,
+) {
     let Sockets { v4, v6 } = sockets;
     info!("tun local-dns: serving on 127.0.0.1:53 and [::1]:53");
-    let v4 = BoundDnsServer::from_slot(v4, Arc::clone(&resolver)).run();
-    let v6 = BoundDnsServer::from_slot(v6, resolver).run();
+    // Coerce once at the binding: `Arc::clone` is generic over the exact
+    // pointee type, so cloning first would never apply the unsized
+    // coercion to the trait object.
+    let hold: Arc<dyn std::any::Any + Send + Sync> = startup_permit;
+    let hold_v4 = Some(Arc::clone(&hold));
+    let hold_v6 = Some(hold);
+    let v4 = BoundDnsServer::from_slot(v4, Arc::clone(&resolver), hold_v4).run();
+    let v6 = BoundDnsServer::from_slot(v6, resolver, hold_v6).run();
     let _ = tokio::join!(v4, v6);
 }

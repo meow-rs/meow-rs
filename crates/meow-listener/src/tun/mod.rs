@@ -158,10 +158,11 @@ fn dns_guard_startup_semaphore() -> &'static Semaphore {
 /// therefore an installed guard's synchronous restore — first, then the
 /// windows loopback owner reclaims the service the override was pointed
 /// at, and only then may the startup permit release the next installer.
-/// The permit is shared behind an `Arc` because the loopback service task
-/// holds its own reference until its sockets are released, so a successor
-/// waiting on the same semaphore gate cannot bind port 53 before the
-/// previous generation's service has actually let go of it.
+/// The permit is shared behind an `Arc` because the loopback sockets hold
+/// their own references inside their registrations until the last strong
+/// reference — serve loop or in-flight reply — closes the port, so a
+/// successor waiting on the same semaphore gate cannot bind port 53 before
+/// the previous generation's sockets have actually let go of it.
 #[cfg(not(target_os = "linux"))]
 struct DnsGuardStartupOutcome {
     result: Option<dns::DnsGuard>,
@@ -1309,12 +1310,14 @@ impl TunListener {
         // leaving the whole machine with DNS aimed at a dead address.
         //
         // The startup permit is won before the ports are even bound: the
-        // service task keeps a reference to it until its sockets are
-        // released, so a successor listener queued on the same semaphore
-        // gate cannot bind port 53 while the previous generation's service
-        // still owns it. The bind condition is the same fake-ip-gateway
-        // condition that gates the guarded install below, which is what
-        // makes the pre-acquired permit always available there.
+        // bound sockets keep references to it inside their registrations
+        // until their last strong reference closes the port, so a successor
+        // listener queued on the same semaphore gate cannot bind port 53
+        // while the previous generation's sockets — including any reply
+        // still being sent — still own it. The bind condition is the same
+        // fake-ip-gateway condition that gates the guarded install below,
+        // which is what makes the pre-acquired permit always available
+        // there.
         #[cfg(target_os = "windows")]
         let (local_dns_sockets, mut windows_startup_permit) =
             if cfg.dns_hijack && cfg.auto_route && fake_ip_gateway.is_some() {
@@ -1399,21 +1402,24 @@ impl TunListener {
         // an abandoned startup retires guard restore first, loopback
         // reclaim second, permit release last — never the service while the
         // blocking thread can still point system DNS at it. The service
-        // task itself holds a reference to the same startup permit until
-        // its sockets are released: it is declared before the `run` future
-        // so reverse drop order closes the sockets first and releases the
-        // gate only after them. On the success path the owner returns to
-        // the frame, declared before `_dns_guard`, so a later teardown
-        // still aborts the service only after the guard has restored.
+        // frame itself holds NO reference to the startup permit: the two
+        // references move inside the two socket registrations, so aborting
+        // the service cannot open the successor's bind gate while an
+        // in-flight reply still holds an upgraded socket reference — the
+        // gate opens only when the last strong socket reference closes the
+        // port. On the success path the owner returns to the frame,
+        // declared before `_dns_guard`, so a later teardown still aborts
+        // the service only after the guard has restored.
         #[cfg(target_os = "windows")]
         let loopback_dns = {
             let mut owner = LoopbackDnsOwner(None);
             if let Some(sockets) = local_dns_sockets {
                 let resolver = self.tunnel.resolver_slot();
-                let permit_held_until_sockets_release = windows_startup_permit.clone();
+                let socket_permit = windows_startup_permit
+                    .clone()
+                    .expect("windows loopback permit is acquired with the loopback sockets");
                 owner.0 = Some(tokio::spawn(async move {
-                    let _permit_held_until_sockets_release = permit_held_until_sockets_release;
-                    local_dns::run(sockets, resolver).await;
+                    local_dns::run(sockets, resolver, socket_permit).await;
                 }));
             }
             owner
