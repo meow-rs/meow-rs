@@ -72,6 +72,32 @@ async fn vless_listener_reality_end_to_end() {
     assert_eq!(rc.short_ids[1][..2], [0xab, 0x00]);
     assert_eq!(rc.server_names.len(), 2);
     assert_eq!(rc.max_time_difference_us, 60_000_000);
+    assert!(!rc.require_x25519_mlkem768);
+}
+
+#[tokio::test]
+async fn reality_require_hybrid_is_opt_in() {
+    let on = load_config_from_str(&reality_doc().replace(
+        "      max-time-difference: 60000000\n",
+        "      max-time-difference: 60000000\n      require-x25519mlkem768: true\n",
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("config must load: {e:#}"));
+    let ListenerSpec::Vless(cfg) = &on.listeners.named[0].spec else {
+        panic!("expected vless");
+    };
+    let meow_config::VlessSecurity::Reality(rc) = &cfg.security else {
+        panic!("expected REALITY");
+    };
+    assert!(rc.require_x25519_mlkem768);
+
+    let err = err_of(&reality_doc().replace(
+        "      max-time-difference: 60000000\n",
+        "      max-time-difference: 60000000\n      require-x25519mlkem768: \"yes\"\n",
+    ))
+    .await;
+    assert!(err.contains("require-x25519mlkem768"), "{err}");
+    assert!(err.contains("boolean"), "{err}");
 }
 
 #[tokio::test]

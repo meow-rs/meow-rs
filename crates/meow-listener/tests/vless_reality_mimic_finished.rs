@@ -759,6 +759,7 @@ fn reality_dial_first_spec(dest: SocketAddr) -> VlessListenerSpec {
             limit_fallback_upload: VlessFallbackLimit::default(),
             limit_fallback_download: VlessFallbackLimit::default(),
             mimic: VlessRealityMimicSpec::default(),
+            require_x25519_mlkem768: false,
         }),
         udp: true,
     }

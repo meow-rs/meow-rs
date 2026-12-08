@@ -120,6 +120,7 @@ fn reality_spec(dest: &str, users: Vec<(&str, [u8; 16])>) -> VlessListenerSpec {
             limit_fallback_upload: VlessFallbackLimit::default(),
             limit_fallback_download: VlessFallbackLimit::default(),
             mimic: VlessRealityMimicSpec::off(),
+            require_x25519_mlkem768: false,
         }),
         udp: true,
     }

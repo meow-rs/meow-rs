@@ -219,17 +219,16 @@ fn tls_config_for(cfg: &ShadowTlsConfig, client_fingerprint: Option<&str>) -> Tl
         cert_pin: cfg.cert_pin,
         client_cert: cfg.client_cert.clone(),
         // Upstream removes X25519MLKEM768 from the v2 ClientHello after
-        // uTLS shaping (`BuildRemovedX25519MLKEM768HandshakeState` — a
-        // hybrid-PQ keyshare breaks v2 servers). The strip is surgical:
-        // it must not clobber a resolved profile's own group list
-        // (firefox advertises P-521, android orders P-256 first), and
-        // every shipped profile already excludes ML-KEM — so the classic
-        // pin is needed only when no profile shapes the hello and the
-        // vendored BoringSSL default (which does offer ML-KEM) applies.
-        curves: (cfg.version == 2
-            && client_fingerprint
-                .is_none_or(|fp| !meow_transport::tls::is_supported_fingerprint(fp)))
-        .then(|| "X25519:P-256:P-384".to_string()),
+        // uTLS shaping (`BuildRemovedX25519MLKEM768HandshakeState`). A
+        // hybrid key share breaks v2 servers. The strip runs inside the
+        // TLS backend after the profile is chosen, so Firefox keeps
+        // P-521, Android keeps P-256 first, and `random` is stripped
+        // whichever parrot it drew. No resolved profile means BoringSSL's
+        // default hello, which offers the hybrid group; the flag pins a
+        // classical list in that case. A whole-list `curves` override
+        // would clobber those differences, so v2 leaves `curves` unset.
+        curves: None,
+        strip_hybrid_pq: cfg.version == 2,
         fingerprint,
         min_version: Some(TlsVersion::Tls12),
         max_version: (cfg.version == 1).then_some(TlsVersion::Tls12),
@@ -316,36 +315,28 @@ mod tests {
         }
     }
 
-    /// Upstream removes the hybrid-PQ `X25519MLKEM768` key share from the
-    /// v2 ClientHello after uTLS shaping — the strip never replaces the
-    /// shaped group list. Every shipped profile already excludes ML-KEM,
-    /// so the classic pin applies only when no profile resolves and the
-    /// vendored-BoringSSL default hello (which offers ML-KEM) would run.
+    /// v2 asks the TLS backend to drop hybrid groups after shaping.
+    /// `curves` stays unset so the strip can keep each profile's own
+    /// classical tail (Firefox's P-521, Android's order) instead of
+    /// replacing the list.
     #[test]
-    fn tls_config_for_pins_v2_classic_curves() {
-        for (version, want) in [(1u8, None), (2, Some("X25519:P-256:P-384")), (3, None)] {
+    fn tls_config_for_strips_v2_hybrid_groups() {
+        for (version, strip) in [(1u8, false), (2, true), (3, false)] {
             let cfg = parse_opts(&format!("host=h;version={version};password=p")).unwrap();
             let tls = tls_config_for(&cfg, None);
-            assert_eq!(
-                tls.curves.as_deref(),
-                want,
-                "version {version} curves pin mismatch"
+            assert_eq!(tls.strip_hybrid_pq, strip, "version {version}");
+            assert!(
+                tls.curves.is_none(),
+                "version {version} must not pin a whole list"
             );
         }
-        // A resolved fingerprint lifts the pin — its own group list is
-        // already ML-KEM-free, and overriding it would break the profile
-        // (firefox's P-521, android's P-256-first ordering).
         let cfg = parse_opts("host=h;version=2;password=p").unwrap();
-        for fp in ["chrome", "firefox", "android", "random"] {
+        for fp in ["chrome", "firefox", "android", "random", "randomized"] {
             let tls = tls_config_for(&cfg, Some(fp));
-            assert_eq!(tls.curves.as_deref(), None, "{fp} must keep its own list");
+            assert!(tls.strip_hybrid_pq, "{fp}");
+            assert!(tls.curves.is_none(), "{fp} must keep its own list");
             assert_eq!(tls.fingerprint.as_deref(), Some(fp));
         }
-        // A deferred/unknown fingerprint resolves to nothing — the
-        // default hello offers ML-KEM, so the pin must hold.
-        let tls = tls_config_for(&cfg, Some("randomized"));
-        assert_eq!(tls.curves.as_deref(), Some("X25519:P-256:P-384"));
-        assert_eq!(tls.fingerprint.as_deref(), Some("randomized"));
     }
 
     #[test]
@@ -409,14 +400,19 @@ mod tests {
                 (v == 1).then_some(TlsVersion::Tls12),
                 "v{v} cap"
             );
-            assert_eq!(c.curves.is_some(), v == 2, "v{v} MLKEM drop applies to v2");
+            assert_eq!(
+                c.strip_hybrid_pq,
+                v == 2,
+                "v{v} hybrid-group strip applies to v2"
+            );
+            assert!(c.curves.is_none(), "v{v} must not replace the group list");
         }
-        // A resolved v2 fingerprint keeps its own (ML-KEM-free) group
-        // list — the pin lifts — while v1 drops the fingerprint entirely
+        // A resolved v2 fingerprint keeps its name so the backend can
+        // strip that profile's list. v1 drops the fingerprint entirely
         // (upstream parity).
         let cfg = parse_opts("host=cover.example.com;version=2").unwrap();
         let c = tls_config_for(&cfg, Some("chrome"));
-        assert!(c.curves.is_none() && c.fingerprint.is_some());
+        assert!(c.strip_hybrid_pq && c.curves.is_none() && c.fingerprint.is_some());
         let cfg = parse_opts("host=cover.example.com;version=1").unwrap();
         let c = tls_config_for(&cfg, Some("chrome"));
         assert!(

@@ -439,7 +439,10 @@ with a load-time warning naming them.
 Cloudflare WARP `cf-connect-ip` outbound over QUIC/HTTP/3 DATAGRAM
 (requires the `masque` feature; in `full`, not `minimal`). The key pair
 is WARP registration material: a P-256 client `private-key` and the
-server leaf SPKI `public-key` pin.
+server leaf SPKI `public-key` pin. The P-256 key signs the client
+certificate. The QUIC session uses BoringSSL's default hybrid group.
+WARP WireGuard cannot take a custom pre-shared key, so masque is the
+WARP outbound whose session key is hybrid.
 
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
@@ -546,9 +549,18 @@ is no connection to carry it.
 
 Across the TLS-capable protocols meow-rs supports:
 
-- **BoringSSL** is the TLS backend for every protocol.
+- **BoringSSL** is the TLS backend for every protocol. A completed BoringSSL
+  or REALITY handshake logs the negotiated group at `debug` (`kex`), for
+  example `X25519MLKEM768`. QUIC stacks in this process use the same
+  BoringSSL defaults, but quiche does not expose the group on the connection.
 - **uTLS fingerprinting** via `client-fingerprint` — Chrome, Firefox, Safari, iOS,
-  Android, Edge — to evade TLS fingerprint detection.
+  Android, Edge — to evade TLS fingerprint detection. `chrome` and `firefox`
+  offer `X25519MLKEM768` first, then the classical groups. So do unversioned
+  `safari`, `ios` and `edge`. `chrome120`, `firefox120`, `safari16`, `ios14`
+  and `edge85` keep the older lists that start at X25519. `android` stays the
+  OkHttp parrot (P-256, then X25519). `random` draws chrome, safari, ios and
+  firefox, so every draw offers the hybrid group. shadow-tls v2 still removes
+  that group after the profile is chosen.
 - **REALITY** for VLESS (see above). Its ClientHello follows `client-fingerprint`
   too: `chrome` (Chrome 120), `firefox` (Firefox 120), `safari` (Safari 16),
   `ios` (iOS 14), `edge` (Edge 85) or `random` set the cipher list, extension

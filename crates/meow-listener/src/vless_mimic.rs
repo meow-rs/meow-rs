@@ -1213,6 +1213,7 @@ mod tests {
                 server_names: ["localhost".into()].into(),
                 max_time_difference: Some(Duration::ZERO),
                 now: None,
+                require_x25519_mlkem768: false,
             })
             .unwrap(),
             dest_host: "target.invalid".into(),

@@ -382,17 +382,19 @@ async fn boring_firefox_connects_and_ja3() {
         ja3_str.contains("49199"),
         "firefox: cipher c02f (49199) missing"
     );
-    // Firefox curves include P-521 (25); X25519 (29) is first
+    // X25519MLKEM768 (0x11ec = 4588) leads; X25519 (29) follows; P-521 (25) stays.
+    let groups = ja3_str.split(',').nth(3).unwrap_or("");
     assert!(
-        ja3_str
-            .split(',')
-            .nth(3)
-            .is_some_and(|s| s.starts_with("29")),
-        "firefox: X25519 (29) must be first group"
+        groups.starts_with("4588"),
+        "firefox: X25519MLKEM768 (4588) must be first group, got {groups}"
     );
     assert!(
-        ja3_str.split(',').nth(3).is_some_and(|s| s.contains("25")),
-        "firefox: P-521 (25) must be in groups"
+        groups.contains("29"),
+        "firefox: X25519 (29) must remain, got {groups}"
+    );
+    assert!(
+        groups.contains("25"),
+        "firefox: P-521 (25) must be in groups, got {groups}"
     );
 }
 
@@ -416,10 +418,16 @@ async fn boring_safari_connects_and_ja3() {
         ja3_str.contains("49196"),
         "safari: cipher c02c (49196) missing"
     );
-    // Safari does not include P-521 in its curves
+    // Unversioned safari leads with X25519MLKEM768. GREASE is not used,
+    // so 4588 is the first group. P-521 stays out.
+    let groups = ja3_str.split(',').nth(3).unwrap_or("");
     assert!(
-        !ja3_str.split(',').nth(3).is_some_and(|s| s.contains("25")),
-        "safari: P-521 (25) must NOT be in groups"
+        groups.starts_with("4588"),
+        "safari: X25519MLKEM768 (4588) must be first group, got {groups}"
+    );
+    assert!(
+        !groups.contains("25"),
+        "safari: P-521 (25) must NOT be in groups, got {groups}"
     );
 }
 
@@ -442,6 +450,11 @@ async fn boring_ios_connects_and_ja3() {
     assert!(
         ja3_str.contains("49196"),
         "ios: cipher c02c (49196) missing"
+    );
+    let groups = ja3_str.split(',').nth(3).unwrap_or("");
+    assert!(
+        groups.starts_with("4588"),
+        "ios: X25519MLKEM768 (4588) must be first group, got {groups}"
     );
 }
 
@@ -488,10 +501,14 @@ async fn boring_edge_connects_and_ja3() {
         ja3_str.contains("49199"),
         "edge: cipher c02f (49199) missing"
     );
-    // Edge 85 does not include P-521
+    let groups = ja3_str.split(',').nth(3).unwrap_or("");
     assert!(
-        !ja3_str.split(',').nth(3).is_some_and(|s| s.contains("25")),
-        "edge: P-521 (25) must NOT be in groups"
+        groups.starts_with("4588"),
+        "edge: X25519MLKEM768 (4588) must be first group, got {groups}"
+    );
+    assert!(
+        !groups.contains("25"),
+        "edge: P-521 (25) must NOT be in groups, got {groups}"
     );
 }
 
@@ -511,34 +528,93 @@ async fn boring_chrome_property_check() {
     // Must contain the Chrome 120 cipher suite pair
     assert!(ja3_str.contains("49195"), "chrome: c02b (49195) missing");
     assert!(ja3_str.contains("49199"), "chrome: c02f (49199) missing");
-    // X25519 (29) must be first group
+    // X25519MLKEM768 (0x11ec = 4588) leads the unversioned chrome profile.
+    // GREASE is stripped by the JA3 parser, so 4588 is first.
+    let groups = ja3_str.split(',').nth(3).unwrap_or("");
     assert!(
-        ja3_str
-            .split(',')
-            .nth(3)
-            .is_some_and(|s| s.starts_with("29")),
-        "chrome: X25519 (29) must be first group"
+        groups.starts_with("4588"),
+        "chrome: X25519MLKEM768 (4588) must be first group, got {groups}"
     );
-    // P-521 must NOT be in groups (Chrome 120 only uses X25519 + P-256 + P-384)
     assert!(
-        !ja3_str.split(',').nth(3).is_some_and(|s| s.contains("25")),
-        "chrome: P-521 (25) must NOT be in groups"
+        groups.contains("29"),
+        "chrome: X25519 (29) must remain, got {groups}"
+    );
+    // P-521 must NOT be in groups (Chrome uses X25519MLKEM768 + X25519 + P-256 + P-384)
+    assert!(
+        !groups.contains("25"),
+        "chrome: P-521 (25) must NOT be in groups, got {groups}"
     );
 }
 
-// ─── B7: chrome120 / firefox120 / safari16 aliases ────────────────────────────
+// ─── B7: version-pinned aliases stay classical ────────────────────────────────
 
 #[tokio::test]
 async fn boring_version_pinned_aliases_connect() {
-    for alias in &["chrome120", "firefox120", "safari16"] {
+    for alias in &["chrome120", "firefox120", "safari16", "ios14", "edge85"] {
         let config = TlsConfig {
             skip_cert_verify: true,
             fingerprint: Some((*alias).into()),
             ..TlsConfig::new("localhost")
         };
-        let (connected, _, _, _) = connect_capture_ja3(&config).await;
+        let (connected, ja3_str, _, _) = connect_capture_ja3(&config).await;
         assert!(connected, "alias '{alias}' must connect");
+        let groups = ja3_str
+            .as_deref()
+            .and_then(|s| s.split(',').nth(3))
+            .unwrap_or("");
+        assert!(
+            groups.starts_with("29"),
+            "{alias}: historical parrot must still lead with X25519, got {groups}"
+        );
+        assert!(
+            !groups.contains("4588"),
+            "{alias}: historical parrot must not offer X25519MLKEM768, got {groups}"
+        );
     }
+}
+
+/// shadow-tls v2 removes the hybrid group after shaping. Firefox must
+/// keep P-521; the unshaped default hello must lose `X25519MLKEM768`.
+#[tokio::test]
+async fn boring_strip_hybrid_pq_keeps_the_classical_tail() {
+    let firefox = TlsConfig {
+        skip_cert_verify: true,
+        fingerprint: Some("firefox".into()),
+        strip_hybrid_pq: true,
+        ..TlsConfig::new("localhost")
+    };
+    let (_, ja3_str, _, _) = connect_capture_ja3(&firefox).await;
+    let groups = ja3_str
+        .as_deref()
+        .and_then(|s| s.split(',').nth(3))
+        .unwrap_or("");
+    assert!(
+        groups.starts_with("29"),
+        "stripped firefox must lead with X25519, got {groups}"
+    );
+    assert!(
+        groups.contains("25"),
+        "stripped firefox must keep P-521, got {groups}"
+    );
+    assert!(
+        !groups.contains("4588"),
+        "stripped firefox must not offer X25519MLKEM768, got {groups}"
+    );
+
+    let plain = TlsConfig {
+        skip_cert_verify: true,
+        strip_hybrid_pq: true,
+        ..TlsConfig::new("localhost")
+    };
+    let (_, ja3_str, _, _) = connect_capture_ja3(&plain).await;
+    let groups = ja3_str
+        .as_deref()
+        .and_then(|s| s.split(',').nth(3))
+        .unwrap_or("");
+    assert!(
+        groups.starts_with("29") && !groups.contains("4588"),
+        "stripped default hello must be the classical pin, got {groups}"
+    );
 }
 
 // ─── B8: unknown (deferred) profile falls back to boring defaults ──────────────
@@ -661,7 +737,7 @@ async fn c2_all_profiles_ja3_distinct() {
 
     // Pinned expected hashes for the distinct profiles (from task #8)
     assert_eq!(
-        hashes["firefox"], "dfe508530f13e5ed9cdf7af72dde2c82",
+        hashes["firefox"], "f252ad68bec27d882887c7d695979862",
         "firefox JA3 hash mismatch"
     );
     assert_eq!(
@@ -669,13 +745,17 @@ async fn c2_all_profiles_ja3_distinct() {
         "android JA3 hash mismatch"
     );
     assert_eq!(
-        hashes["edge"], "74970fac61e4a224d200b2458ca4dc51",
+        hashes["edge"], "f025be35bc263df717aa2af44fad4004",
         "edge JA3 hash mismatch"
     );
 
-    // ios is an intentional alias for safari in v1: identical JA3 hash and sigalgs
+    // ios matches safari at the JA3 level (identical ciphers and groups).
     let safari_hash = hashes["safari"].clone();
     let ios_hash = hashes["ios"].clone();
+    assert_eq!(
+        safari_hash, "3868be6596edc19341de2e6026aa8a15",
+        "safari JA3 hash mismatch"
+    );
     assert_eq!(
         safari_hash, ios_hash,
         "ios must alias safari (identical JA3): safari={safari_hash}, ios={ios_hash}"
@@ -712,10 +792,10 @@ async fn c3_random_fingerprint_valid() {
     // Random picks from: chrome(6), safari(3), ios(2), firefox(1)
     // Chrome is property-based (no fixed hash), others have fixed hashes
     let _non_chrome_hashes = [
-        "dfe508530f13e5ed9cdf7af72dde2c82", // firefox
-        "0bc2e15298a68bc7ea5312a84992b51e", // safari/ios
+        "f252ad68bec27d882887c7d695979862", // firefox (X25519MLKEM768 first)
+        "3868be6596edc19341de2e6026aa8a15", // safari/ios (X25519MLKEM768 first)
         "96fc7e74abab428b46cc5f9a556a4b87", // android (not in random set but for reference)
-        "74970fac61e4a224d200b2458ca4dc51", // edge (not in random set but for reference)
+        "f025be35bc263df717aa2af44fad4004", // edge (not in random set but for reference)
     ];
 
     // Run 20 iterations and just verify connections succeed
