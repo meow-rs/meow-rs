@@ -122,7 +122,7 @@ struct DriverUdpLifecycleInner {
 impl DriverUdpLifecycle {
     fn terminate_close(close: &UdpCloseState) {
         close.close();
-        close.finish_driver_writes();
+        close.mark_driver_done();
     }
 
     fn register(&self, session_id: u32, close: &UdpCloseState) -> bool {
@@ -736,7 +736,7 @@ async fn run(
     st.streams.clear();
     for (_, entry) in st.udp_sessions.drain() {
         entry.close.close();
-        finish_driver_close(&entry.close);
+        entry.close.mark_driver_done();
     }
     st.udp_lifecycle.terminate();
     st.closed.store(true, Ordering::Relaxed);
@@ -1053,14 +1053,6 @@ fn purge_udp_session(conn: &mut quiche::Connection, session_id: u32) {
     conn.dgram_purge_outgoing(|frame| frame.starts_with(&prefix));
 }
 
-/// Drop every QUIC DATAGRAM fragment whose association closed after the
-/// command entered the driver. Commands still waiting in the mailbox carry
-/// the same close state and are rejected when consumed; this purge covers
-/// the ones already copied into quiche.
-fn finish_driver_close(close: &UdpCloseState) {
-    close.finish_driver_writes();
-}
-
 /// Release one UDP association through the single teardown path shared by
 /// explicit unregister commands and close scanning. Either event may arrive
 /// first (or, for a full mailbox, never arrive as a command), so each removes
@@ -1070,7 +1062,7 @@ fn cleanup_udp_session(st: &mut State, conn: &mut quiche::Connection, session_id
     st.udp_lifecycle.unregister(session_id);
     purge_udp_session(conn, session_id);
     if let Some(entry) = entry {
-        finish_driver_close(&entry.close);
+        entry.close.mark_driver_done();
     }
 }
 

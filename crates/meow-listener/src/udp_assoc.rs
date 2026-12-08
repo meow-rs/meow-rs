@@ -185,6 +185,7 @@ pub(crate) struct EstablishedUdpFlow {
     pub(crate) conn: Arc<dyn ProxyPacketConn>,
     pub(crate) _conn_guard: ConnGuard,
     pub(crate) dst_addr: SocketAddr,
+    #[cfg(feature = "listener-vless")]
     pub(crate) adapter_type: AdapterType,
 }
 
@@ -246,6 +247,7 @@ pub(crate) async fn establish_udp_flow(
         conn,
         _conn_guard,
         dst_addr,
+        #[cfg(feature = "listener-vless")]
         adapter_type,
     })
 }

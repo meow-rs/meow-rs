@@ -379,23 +379,15 @@ where
                     .await
                 {
                     Ok(conn) => return Ok((conn, candidate, addr)),
-                    Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                        return Err(UdpNameFallbackError::Dial {
-                            target: candidate,
-                            error: e,
-                        });
-                    }
                     Err(e) => {
                         let kept = match last_err {
-                            Some((prev_t, prev_e)) => {
-                                let chosen = MeowError::prefer_errno_io(Some(prev_e), e)
-                                    .expect("prefer_errno_io returns Some when given Some");
-                                // Keep the candidate that corresponds to the preferred error.
-                                let keep_prev = MeowError::io_errno_backed(&chosen)
-                                    && !chosen.to_string().is_empty();
-                                (if keep_prev { prev_t } else { candidate }, chosen)
+                            Some((prev_t, prev_e))
+                                if MeowError::io_errno_backed(&prev_e)
+                                    && !MeowError::io_errno_backed(&e) =>
+                            {
+                                (prev_t, prev_e)
                             }
-                            None => (candidate, e),
+                            _ => (candidate, e),
                         };
                         last_err = Some(kept);
                     }
@@ -6122,5 +6114,121 @@ mod tests {
 
         drop(traffic);
         assert!(target.traffic().is_none());
+    }
+
+    #[cfg(any(
+        feature = "ss",
+        feature = "hysteria2",
+        feature = "wireguard",
+        feature = "trusttunnel-h3"
+    ))]
+    #[tokio::test]
+    async fn udp_name_fallback_retries_past_per_family_unsupported_and_pairs_errno_target() {
+        struct StubPacketConn;
+        #[async_trait]
+        impl ProxyPacketConn for StubPacketConn {
+            async fn read_packet(
+                &self,
+                _buf: &mut [u8],
+            ) -> meow_common::Result<(usize, SocketAddr)> {
+                Err(MeowError::NotSupported("stub".into()))
+            }
+            async fn write_packet(
+                &self,
+                _buf: &[u8],
+                _addr: &SocketAddr,
+            ) -> meow_common::Result<usize> {
+                Ok(0)
+            }
+            fn close(&self) -> meow_common::Result<()> {
+                Ok(())
+            }
+            fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+                Ok("127.0.0.1:0".parse().unwrap())
+            }
+        }
+
+        const SAMPLE_ERRNO: i32 = 111;
+        struct FamilyStubDialer {
+            fail_v4_with_errno: bool,
+        }
+        #[async_trait]
+        impl TcpDialer for FamilyStubDialer {
+            async fn dial(
+                &self,
+                _host: &str,
+                _port: u16,
+                _internal: bool,
+            ) -> io::Result<Box<dyn Stream>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "tcp unused"))
+            }
+            async fn dial_udp_conn(
+                &self,
+                target: UdpTarget,
+                _internal: bool,
+            ) -> io::Result<Arc<dyn ProxyPacketConn>> {
+                match target {
+                    UdpTarget::Name { .. } => {
+                        Err(io::Error::new(io::ErrorKind::Unsupported, "no domain udp"))
+                    }
+                    UdpTarget::Addr(SocketAddr::V6(_)) => {
+                        Err(io::Error::new(io::ErrorKind::Unsupported, "no ipv6"))
+                    }
+                    UdpTarget::Addr(SocketAddr::V4(_)) => {
+                        if self.fail_v4_with_errno {
+                            Err(io::Error::from_raw_os_error(SAMPLE_ERRNO))
+                        } else {
+                            Ok(Arc::new(StubPacketConn))
+                        }
+                    }
+                }
+            }
+        }
+
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v4: SocketAddr = "198.51.100.2:443".parse().unwrap();
+        let name = UdpTarget::Name {
+            host: "dual.example".into(),
+            port: 443,
+        };
+
+        // Per-family Unsupported on IPv6 must fall through to IPv4 and succeed.
+        let ok_dialer = FamilyStubDialer {
+            fail_v4_with_errno: false,
+        };
+        let Ok((_, bound, peer)) = dial_udp_with_name_fallback(
+            &ok_dialer,
+            name.clone(),
+            false,
+            false,
+            "test",
+            || async move { Ok::<_, &str>(vec![v6, v4]) },
+        )
+        .await
+        else {
+            panic!("v4 candidate must succeed after v6 Unsupported");
+        };
+        assert_eq!(bound, UdpTarget::Addr(v4));
+        assert_eq!(peer, v4);
+
+        // When v6 fails without errno and v4 fails with an errno-backed error,
+        // the returned target must match the v4 candidate that produced the errno.
+        let err_dialer = FamilyStubDialer {
+            fail_v4_with_errno: true,
+        };
+        match dial_udp_with_name_fallback(&err_dialer, name, false, false, "test", || async move {
+            Ok::<_, &str>(vec![v6, v4])
+        })
+        .await
+        {
+            Err(UdpNameFallbackError::Dial { target, error }) => {
+                assert_eq!(target, UdpTarget::Addr(v4));
+                assert_eq!(error.raw_os_error(), Some(SAMPLE_ERRNO));
+            }
+            Ok(_) => panic!("expected Dial error when both candidates fail"),
+            Err(UdpNameFallbackError::Resolve(_)) | Err(UdpNameFallbackError::NoCandidates) => {
+                panic!("expected Dial error")
+            }
+        }
     }
 }

@@ -54,10 +54,6 @@ impl UdpCloseState {
         self.set(CLOSE_BIT);
     }
 
-    pub(crate) fn finish_driver_writes(&self) {
-        self.mark_driver_done();
-    }
-
     pub(crate) fn is_closed(&self) -> bool {
         self.bits() & CLOSE_BIT != 0
     }

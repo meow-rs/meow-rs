@@ -95,6 +95,15 @@ enum MtuHintKey {
     },
 }
 
+impl MtuHintKey {
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Direct { .. } => true,
+            Self::Chained { front_path, .. } => front_path.iter().all(|k| k.0.strong_count() > 0),
+        }
+    }
+}
+
 enum RoundClaim {
     Live(Arc<SessionHandle>),
     Owner(Arc<DialRound>),
@@ -1260,6 +1269,7 @@ impl MasqueAdapter {
             return;
         }
         if let (Some(hint), Some(key)) = (handle.verdict.shrink_hint(), handle.mtu_key.clone()) {
+            guard.mtu_hints.retain(|k, _| k.is_live());
             guard
                 .mtu_hints
                 .entry(key)
@@ -1370,6 +1380,7 @@ impl MasqueAdapter {
         if *self.session_gen.borrow() != gen {
             return;
         }
+        guard.mtu_hints.retain(|k, _| k.is_live());
         guard
             .mtu_hints
             .entry(mtu_key)

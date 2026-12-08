@@ -157,7 +157,6 @@ pub(crate) enum DeadlineAdjudication {
 
 #[derive(Default)]
 struct VerdictState {
-    ready: bool,
     ready_at: Option<StdInstant>,
     /// Effective inner families frozen before Ready publication: bit 0 = IPv4, bit 1 = IPv6.
     ready_families: u8,
@@ -218,7 +217,6 @@ impl VerdictState {
         };
         self.terminal = Some(evidence);
         self.expiry_sealed = true;
-        self.ready = false;
         self.stamp_terminal_at(at);
         evidence
     }
@@ -226,6 +224,7 @@ impl VerdictState {
 
 struct ExitVerdictInner {
     id: u64,
+    ready: std::sync::atomic::AtomicBool,
     state: std::sync::Mutex<VerdictState>,
     stop: meow_transport::datagram::SocketIoStop,
     rev: tokio::sync::watch::Sender<u64>,
@@ -233,7 +232,9 @@ struct ExitVerdictInner {
 
 /// Shared cell the adapter reads the exit verdict from — separate from
 /// the `JoinHandle` so a still-shutting-down actor already reports its
-/// class. All verdict state lives behind one mutex and one `Arc`.
+/// class. All verdict state lives behind one mutex and one `Arc`, with
+/// `ready` stored as an inline atomic so the data-plane egress probe stays
+/// lock-free.
 #[derive(Clone)]
 pub(crate) struct ExitVerdict(Arc<ExitVerdictInner>);
 
@@ -242,6 +243,7 @@ impl Default for ExitVerdict {
         let (rev, _) = tokio::sync::watch::channel(0u64);
         Self(Arc::new(ExitVerdictInner {
             id: NEXT_EXIT_VERDICT_ID.fetch_add(1, Ordering::Relaxed),
+            ready: std::sync::atomic::AtomicBool::new(false),
             state: std::sync::Mutex::new(VerdictState::default()),
             stop: meow_transport::datagram::SocketIoStop::default(),
             rev,
@@ -284,7 +286,7 @@ impl ExitVerdict {
                 return;
             }
             state.ready_at.get_or_insert(completed_at);
-            state.ready = true;
+            self.0.ready.store(true, Ordering::Release);
         }
         self.notify_state();
     }
@@ -314,10 +316,11 @@ impl ExitVerdict {
             if deadline.is_none_or(|deadline| completed_at <= deadline) {
                 state.ready_families = mask;
                 state.ready_at = Some(completed_at);
-                state.ready = true;
+                self.0.ready.store(true, Ordering::Release);
                 ReadyCommitOutcome::Ready(completed_at)
             } else {
                 state.seal_expiry(completed_at);
+                self.0.ready.store(false, Ordering::Release);
                 ReadyCommitOutcome::Expired(completed_at)
             }
         };
@@ -336,12 +339,14 @@ impl ExitVerdict {
     /// Generation reset revokes readiness independently of the actor's
     /// teardown schedule.
     pub(crate) fn revoke_ready(&self) {
-        self.lock().ready = false;
+        let _state = self.lock();
+        self.0.ready.store(false, Ordering::Release);
+        drop(_state);
         self.notify_state();
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        self.lock().ready
+        self.0.ready.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -358,7 +363,7 @@ impl ExitVerdict {
             if state.timely_ready(deadline) {
                 if let Some(terminal) = state.terminal {
                     (DeadlineAdjudication::Terminal(terminal.class), false)
-                } else if state.ready {
+                } else if self.0.ready.load(Ordering::Acquire) {
                     (DeadlineAdjudication::Ready, false)
                 } else {
                     (DeadlineAdjudication::Pending, false)
@@ -370,6 +375,7 @@ impl ExitVerdict {
                 (DeadlineAdjudication::Terminal(terminal.class), false)
             } else if now > deadline {
                 state.seal_expiry(now);
+                self.0.ready.store(false, Ordering::Release);
                 state.http_status = None;
                 (DeadlineAdjudication::Expired, true)
             } else {
@@ -447,7 +453,7 @@ impl ExitVerdict {
                     );
                 }
             }
-            state.ready = false;
+            self.0.ready.store(false, Ordering::Release);
             let evidence = state.terminal.expect("terminal evidence installed");
             state.stamp_terminal_at(evidence.at);
             evidence
@@ -499,7 +505,7 @@ impl ExitVerdict {
                 });
                 state.expiry_sealed = expired;
             }
-            state.ready = false;
+            self.0.ready.store(false, Ordering::Release);
             let evidence = state.terminal.expect("terminal evidence installed");
             if let Some(status) = evidence.http_status {
                 state.http_status = Some(status);
@@ -628,7 +634,7 @@ impl ExitVerdict {
                     at,
                 });
             }
-            state.ready = false;
+            self.0.ready.store(false, Ordering::Release);
             let at = state.terminal.expect("terminal evidence installed").at;
             state.stamp_terminal_at(at);
         }
@@ -1017,6 +1023,12 @@ struct MasqueWire {
     /// Wire-side payload bytes for the service-yield budget.
     service_bytes: usize,
     ready_since: Option<StdInstant>,
+    /// Set once `conn.send()` has emitted the client's Handshake flight after
+    /// `conn.is_established()`. Per RFC 9001 §4.9.1 quiche drops `Epoch::Initial`
+    /// keys at that send boundary, so any peer `CRYPTO_ERROR` observed afterward
+    /// came from authenticated Handshake/1-RTT packets rather than a forged
+    /// Initial `CONNECTION_CLOSE`.
+    initial_keys_discarded: bool,
     /// Last moment wire bytes moved in either direction — the absolute
     /// keepalive point measures quiet time from here.
     last_wire_activity: StdInstant,
@@ -1138,6 +1150,13 @@ struct CapsuleDrainContext<'a> {
 }
 
 impl MasqueWire {
+    /// Whether the connection is in the post-handshake, pre-Ready window where
+    /// the client has already emitted its Handshake flight (dropping Initial
+    /// keys) and a server certificate refusal is genuinely authenticated.
+    fn auth_window(&self) -> bool {
+        self.initial_keys_discarded && self.conn.is_established() && self.ready_since.is_none()
+    }
+
     /// Feed one wire datagram into quiche. The pin callback fires
     /// inside the TLS handshake *within* `recv` — the run loop checks
     /// it before any close classification, so a pin failure never
@@ -1155,10 +1174,7 @@ impl MasqueWire {
         }
         if !had_peer_error
             && self.conn.peer_error().is_some()
-            && peer_refused_client_certificate(
-                &self.conn,
-                self.conn.is_established() && self.ready_since.is_none(),
-            )
+            && peer_refused_client_certificate(&self.conn, self.auth_window())
         {
             self.verdict.publish_terminal_evidence(
                 ExitClass::Auth,
@@ -1506,6 +1522,9 @@ impl MasqueWire {
                     break;
                 }
             };
+            if self.conn.is_established() {
+                self.initial_keys_discarded = true;
+            }
             let at = (info.at > StdInstant::now()).then_some(info.at);
             self.outbox
                 .push_back((Bytes::copy_from_slice(&self.send_buf[..write]), at));
@@ -2253,6 +2272,7 @@ impl MasqueDriver {
                 rx_last_service: StdInstant::now(),
                 service_bytes: 0,
                 ready_since: None,
+                initial_keys_discarded: false,
                 dg_unknown_stream: 0,
                 dg_malformed: 0,
                 dg_oversize_tx: 0,
@@ -2689,10 +2709,7 @@ impl MasqueDriver {
                 // frame is processed; it must outrank the candidate deadline,
                 // which otherwise rewrites an explicit certificate refusal
                 // into a network timeout before `is_closed` becomes true.
-                if peer_refused_client_certificate(
-                    &self.wire.conn,
-                    self.wire.conn.is_established() && self.wire.ready_since.is_none(),
-                ) {
+                if peer_refused_client_certificate(&self.wire.conn, self.wire.auth_window()) {
                     debug!(
                         "masque {}: peer refused the client certificate",
                         self.wire.name
@@ -2726,7 +2743,7 @@ impl MasqueDriver {
                         ExitClass::PinMismatch
                     } else if peer_refused_client_certificate(
                         &self.wire.conn,
-                        self.wire.conn.is_established() && self.wire.ready_since.is_none(),
+                        self.wire.auth_window(),
                     ) {
                         // A CRYPTO_ERROR certificate alert is the peer's
                         // explicit refusal of the presented client

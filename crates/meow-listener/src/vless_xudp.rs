@@ -220,6 +220,10 @@ struct XudpAssociation<'a> {
     ctx: XudpFlowCtx<'a>,
     out_tx: mpsc::Sender<EgressFrame>,
     meter: Arc<AtomicUsize>,
+    /// Shared per-connection reply encoder so slab retention stays bounded at
+    /// one encoder (≤ 64 KiB) per connection rather than multiplying across up
+    /// to `MAX_XUDP_FLOWS` (128) concurrent flow tasks.
+    reply_encoder: Arc<parking_lot::Mutex<XudpReplyEncoder>>,
 }
 
 /// Drive one XUDP association — one authenticated Vision Mux connection —
@@ -286,6 +290,7 @@ pub(crate) async fn run_xudp_conn(
         ctx,
         out_tx,
         meter: pending_bytes,
+        reply_encoder: Arc::new(parking_lot::Mutex::new(XudpReplyEncoder::new())),
     };
 
     let mut decoder = XudpDecoder::new();
@@ -559,13 +564,16 @@ impl XudpAssociation<'_> {
         let tx = match existing {
             Some(tx) => tx,
             None => {
-                let evicted: Vec<FlowEntry> = {
+                let (corpse, lru) = {
                     let mut table = self.flows.lock();
                     let corpse = table.remove(&key);
                     let lru = evict_lru_if_full(&mut table, MAX_XUDP_FLOWS);
-                    corpse.into_iter().chain(lru).collect()
+                    (corpse, lru)
                 };
-                for flow in evicted {
+                if let Some(flow) = corpse {
+                    flow.kill();
+                }
+                if let Some(flow) = lru {
                     flow.kill();
                 }
                 let flow = self.spawn_flow(sid, target, gen);
@@ -618,6 +626,7 @@ impl XudpAssociation<'_> {
                 rx,
                 out_tx: self.out_tx.clone(),
                 meter: Arc::clone(&self.meter),
+                reply_encoder: Arc::clone(&self.reply_encoder),
                 sid,
                 target: target.clone(),
                 gen,
@@ -643,6 +652,7 @@ struct XudpFlowIo {
     rx: mpsc::Receiver<QueuedPacket>,
     out_tx: mpsc::Sender<EgressFrame>,
     meter: Arc<AtomicUsize>,
+    reply_encoder: Arc<parking_lot::Mutex<XudpReplyEncoder>>,
     sid: u16,
     /// The flow's own target, kept with the exact wire domain casing for
     /// the reply-source rewrite; the metadata pipeline only ever sees
@@ -667,6 +677,7 @@ async fn run_xudp_flow(
         mut rx,
         out_tx,
         meter,
+        reply_encoder,
         sid,
         target,
         gen,
@@ -709,7 +720,6 @@ async fn run_xudp_flow(
         PAYLOAD_PROBE_LEN
     };
     let mut rbuf = vec![0u8; read_buf_len];
-    let mut reply_encoder = XudpReplyEncoder::new();
     let reply = async {
         loop {
             let (m, src) = match conn.read_packet(&mut rbuf).await {
@@ -734,7 +744,9 @@ async fn run_xudp_flow(
                 continue;
             };
             let Some(frame) =
-                reply_encoder.encode_reply_keep_data(sid, Some(&wire_source), &rbuf[..m])
+                reply_encoder
+                    .lock()
+                    .encode_reply_keep_data(sid, Some(&wire_source), &rbuf[..m])
             else {
                 continue;
             };
@@ -1614,6 +1626,7 @@ mod tests {
             ctx: harness_ctx(),
             out_tx,
             meter: Arc::clone(&meter),
+            reply_encoder: Arc::new(parking_lot::Mutex::new(XudpReplyEncoder::new())),
         };
         let target = XudpTarget {
             addr: XudpAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST),
