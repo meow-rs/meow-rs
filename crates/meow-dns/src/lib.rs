@@ -29,7 +29,7 @@ pub use fakeip::{FileStore, MemoryStore, Pool, PoolError, Skipper, SkipperMode, 
 pub use host_resolver_hook::ResolverHostHook;
 pub use resolver::{
     BootstrapError, FallbackFilter, HostEntry, HostsIps, HostsOverride, NameserverPolicy,
-    PolicyEntry, Resolver,
+    PolicyEntry, Resolver, ReverseLookupHit, ReverseLookupSource,
 };
 pub use respect_rules::{
     new_respect_rules_cell, RespectRulesCell, RespectRulesProxy, RESPECT_RULES_PROXY,
