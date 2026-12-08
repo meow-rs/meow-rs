@@ -222,6 +222,33 @@ mod windows {
     /// Cleaned up on startup to avoid leftover rules.
     const LEGACY_FW_RULE_NAME: &str = "meow-rs TUN IPv6 DNS Block";
 
+    fn crash_backup_path() -> std::path::PathBuf {
+        std::env::temp_dir().join("meow-rs-tun-dns-backup.txt")
+    }
+
+    /// Merge a previous unclean shutdown's saved backup entries (if any) into
+    /// `claimed`, keeping each `(guid, family)` once so a clean exit after a
+    /// crash restores adapters that were still pinned to `127.0.0.1` / `::1`.
+    fn merge_crash_backup(claimed: &str, previous: &str) -> String {
+        let mut seen = std::collections::HashSet::new();
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for entry in install_entries(claimed)
+            .into_iter()
+            .chain(install_entries(previous))
+        {
+            let key = (entry.guid.to_ascii_lowercase(), entry.family);
+            if seen.insert(key) {
+                if entry.family == "IPv4" {
+                    v4.push(entry.line);
+                } else {
+                    v6.push(entry.line);
+                }
+            }
+        }
+        format!("{}\n{IPV6_SEPARATOR}\n{}", v4.join("\n"), v6.join("\n"))
+    }
+
     /// Back up every adapter/address family this run may overwrite. The
     /// stable interface GUID — not the mutable display alias — is the
     /// restore identity. `static` entries carry the registry `NameServer`
@@ -359,20 +386,33 @@ mod windows {
 
         let entries = install_entries(backup);
         let script = build_install_script(&entries);
-        if script.is_empty() {
-            return Ok(String::new());
-        }
-        let output = run_powershell_stdin(&script)?;
-        if !output.status.success() {
+        let newly_claimed = if script.is_empty() {
+            String::new()
+        } else {
+            let output = run_powershell_stdin(&script)?;
+            if !output.status.success() {
+                super::warn!(
+                    "tun dns-guard: adapter DNS install batch exited with {}; claiming only confirmed entries",
+                    output.status
+                );
+            }
+            encode_successful_backup(&entries, &String::from_utf8_lossy(&output.stdout))
+        };
+
+        let backup_file = crash_backup_path();
+        let previous = std::fs::read_to_string(&backup_file).unwrap_or_default();
+        let combined = if previous.trim().is_empty() {
+            newly_claimed
+        } else {
             super::warn!(
-                "tun dns-guard: adapter DNS install batch exited with {}; claiming only confirmed entries",
-                output.status
+                "tun dns-guard: recovered Windows DNS backup from a previous unclean shutdown"
             );
+            merge_crash_backup(&newly_claimed, &previous)
+        };
+        if !combined.trim().is_empty() && combined.trim() != IPV6_SEPARATOR {
+            let _ = std::fs::write(&backup_file, &combined);
         }
-        Ok(encode_successful_backup(
-            &entries,
-            &String::from_utf8_lossy(&output.stdout),
-        ))
+        Ok(combined)
     }
 
     /// Flush the Windows DNS client cache so stale entries don't
@@ -393,11 +433,14 @@ mod windows {
     pub(super) fn restore(backup: &str) -> std::io::Result<()> {
         let script = build_restore_script(backup);
         if script.is_empty() {
+            let _ = std::fs::remove_file(crash_backup_path());
             return Ok(());
         }
 
         let output = run_powershell_stdin(&script)?;
-        check_ps_output(&output)
+        check_ps_output(&output)?;
+        let _ = std::fs::remove_file(crash_backup_path());
+        Ok(())
     }
 
     /// Execute one batch through PowerShell's stdin so multi-adapter scripts
@@ -500,7 +543,7 @@ public static class MeowInterfaceDns {
                     )
                 } else {
                     format!(
-                        "[MeowInterfaceDns]::ClearNameServer('{}', ${})",
+                        "try {{ [MeowInterfaceDns]::ClearNameServer('{}', ${}) }} catch [System.EntryPointNotFoundException] {{ Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop }}",
                         escape_arg(guid),
                         if family == "IPv6" { "true" } else { "false" }
                     )
@@ -593,6 +636,17 @@ public static class MeowInterfaceDns {
             assert!(script.contains("'G''1'"));
             assert!(!script.contains("1.2.3.4"));
             assert!(!script.contains("1.1.1.1"));
+        }
+
+        #[test]
+        fn crash_backup_merges_previous_entries_without_duplicates() {
+            let claimed = format!("G2|Wi-Fi|auto|\n{IPV6_SEPARATOR}\n");
+            let previous = format!("G1|Ethernet|static|8.8.8.8\nG2|Wi-Fi|static|1.1.1.1\n{IPV6_SEPARATOR}\nG1|Ethernet|auto|");
+            let merged = merge_crash_backup(&claimed, &previous);
+            assert!(merged.contains("G2|Wi-Fi|auto|"));
+            assert!(merged.contains("G1|Ethernet|static|8.8.8.8"));
+            assert!(!merged.contains("1.1.1.1"), "current claim wins for G2");
+            assert!(merged.contains("G1|Ethernet|auto|"));
         }
 
         #[test]
@@ -1062,6 +1116,7 @@ mod linux {
         path: PathBuf,
         sidecar: PathBuf,
         content: Vec<u8>,
+        installed: Vec<u8>,
     }
 
     #[cfg(target_os = "linux")]
@@ -1164,28 +1219,34 @@ mod linux {
         };
 
         let new_content = format!("{MARKER}\nnameserver {dns_addr}\n");
-        write_atomic_or_in_place(path, new_content.as_bytes())?;
+        let installed = new_content.into_bytes();
+        write_atomic_or_in_place(path, &installed)?;
         Ok(ResolvConfBackup {
             path: path.to_path_buf(),
             sidecar: sidecar.to_path_buf(),
             content,
+            installed,
         })
     }
 
     pub(super) fn restore(backup: &ResolvConfBackup) -> io::Result<()> {
-        // Compare-and-restore: only overwrite if resolv.conf still carries
-        // meow's marker, so external updates (NetworkManager, systemd-resolved,
-        // or manual user edits) are preserved.
+        // Compare-and-restore: only overwrite if resolv.conf still matches
+        // the exact bytes this guard installed (or was removed). Read errors
+        // propagate without deleting the sidecar backup.
         match fs::read(&backup.path) {
-            Ok(current) if !current.starts_with(MARKER.as_bytes()) => {
+            Ok(current) if current == backup.installed => {
+                write_atomic_or_in_place(&backup.path, &backup.content)?;
+            }
+            Ok(_) => {
                 super::debug!(
                     "tun dns-guard: {} was modified externally; skipping restore",
                     backup.path.display()
                 );
             }
-            _ => {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 write_atomic_or_in_place(&backup.path, &backup.content)?;
             }
+            Err(err) => return Err(err),
         }
         let _ = fs::remove_file(&backup.sidecar);
         Ok(())
@@ -1240,7 +1301,7 @@ mod linux {
         }
 
         #[test]
-        fn restore_preserves_external_edits() {
+        fn restore_preserves_external_edits_even_if_marker_kept() {
             let dir = TempDir::new("external");
             let resolv = dir.0.join("resolv.conf");
             let sidecar = dir.0.join("resolv.conf.meow-backup");
@@ -1248,11 +1309,11 @@ mod linux {
 
             let guard =
                 backup_and_set_at(&resolv, &sidecar, "198.18.0.2".parse().unwrap()).unwrap();
-            let user_edit = b"# written by NetworkManager\nnameserver 9.9.9.9\n";
-            fs::write(&resolv, user_edit).unwrap();
+            let user_edit = format!("{MARKER}\nnameserver 9.9.9.9\n");
+            fs::write(&resolv, user_edit.as_bytes()).unwrap();
 
             restore(&guard).unwrap();
-            assert_eq!(fs::read(&resolv).unwrap(), user_edit);
+            assert_eq!(fs::read_to_string(&resolv).unwrap(), user_edit);
             assert!(!sidecar.exists());
         }
 
