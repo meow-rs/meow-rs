@@ -113,7 +113,7 @@ mod native {
             | GAA_FLAG_SKIP_FRIENDLY_NAME;
 
         let mut buf_len: u32 = 16 * 1024;
-        let mut buf = vec![0u8; buf_len as usize];
+        let mut buf = vec![0u64; (buf_len as usize).div_ceil(8)];
 
         for _ in 0..4 {
             let ret = unsafe {
@@ -126,7 +126,7 @@ mod native {
                 )
             };
             if ret == ERROR_BUFFER_OVERFLOW {
-                buf.resize(buf_len as usize, 0);
+                buf.resize((buf_len as usize).div_ceil(8), 0);
                 continue;
             }
             if ret != ERROR_SUCCESS {
@@ -174,15 +174,15 @@ mod native {
         if sockaddr.is_null() {
             return None;
         }
-        let family = unsafe { (*sockaddr).sa_family };
+        let family = unsafe { std::ptr::read_unaligned(sockaddr).sa_family };
         match family {
             AF_INET => {
-                let sin = unsafe { &*(sockaddr.cast::<SOCKADDR_IN>()) };
+                let sin = unsafe { std::ptr::read_unaligned(sockaddr.cast::<SOCKADDR_IN>()) };
                 let octets = unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes();
                 Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 53))
             }
             AF_INET6 => {
-                let sin6 = unsafe { &*(sockaddr.cast::<SOCKADDR_IN6>()) };
+                let sin6 = unsafe { std::ptr::read_unaligned(sockaddr.cast::<SOCKADDR_IN6>()) };
                 let octets = unsafe { sin6.sin6_addr.u.Byte };
                 let scope = unsafe { sin6.Anonymous.sin6_scope_id };
                 Some(SocketAddr::V6(SocketAddrV6::new(
