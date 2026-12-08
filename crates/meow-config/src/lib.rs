@@ -6581,6 +6581,9 @@ fn parse_bracketed_v6_for_tproxy_validation(listen: &str) -> Option<(std::net::I
     let (inner, tail) = rest.split_once(']')?;
     if !tail.is_empty() {
         let port = tail.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         port.parse::<u16>().ok()?;
     }
     let (addr_part, has_zone) = match inner.split_once('%') {

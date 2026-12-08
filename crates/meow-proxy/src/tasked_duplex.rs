@@ -107,9 +107,10 @@ impl AsyncRead for TaskedDuplex {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let had_capacity = buf.remaining() > 0;
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+        if had_capacity && matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() == before {
             if let Some(slot) = &self.read_error {
                 if let Some(err) = slot.lock().take() {
                     return Poll::Ready(Err(err));
@@ -311,5 +312,28 @@ mod tests {
         assert_eq!(&buf, b"late reply");
         drop(conn);
         let _ = read_task.await;
+    }
+
+    #[cfg(feature = "vmess")]
+    #[tokio::test]
+    async fn zero_capacity_read_does_not_consume_read_error() {
+        let (client, mut peer) = tokio::io::duplex(64);
+        let read_stub = tokio::spawn(std::future::pending::<()>());
+        let write_stub = tokio::spawn(async {});
+        let slot = Arc::new(Mutex::new(Some(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "legacy alterId unsupported",
+        ))));
+        let mut conn =
+            TaskedDuplex::new(client, read_stub.abort_handle(), write_stub).with_read_error(slot);
+
+        // Zero-length read must succeed without consuming the pending read_error.
+        assert_eq!(conn.read(&mut []).await.unwrap(), 0);
+
+        // Once the peer closes, a real non-empty read observes the error.
+        peer.shutdown().await.unwrap();
+        let mut buf = [0u8; 8];
+        let err = conn.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 }
