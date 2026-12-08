@@ -769,6 +769,36 @@ mod windows {
         Ok(output)
     }
 
+    const CLEAR_DNS_HELPER: &str = r#"Add-Type -TypeDefinition '
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class MeowInterfaceDns {
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    private struct DnsInterfaceSettings {
+        public uint Version;
+        public ulong Flags;
+        public IntPtr Domain;
+        [MarshalAs(UnmanagedType.LPWStr)] public string NameServer;
+        public IntPtr SearchList;
+        public uint RegistrationEnabled;
+        public uint RegisterAdapterName;
+        public uint EnableLLMNR;
+        public uint QueryAdapterName;
+        public IntPtr ProfileNameServer;
+    }
+    [DllImport("iphlpapi.dll", ExactSpelling=true)]
+    private static extern uint SetInterfaceDnsSettings(Guid interfaceGuid, ref DnsInterfaceSettings settings);
+    public static void ClearNameServer(string interfaceGuid, bool ipv6) {
+        DnsInterfaceSettings settings = new DnsInterfaceSettings();
+        settings.Version = 1;
+        settings.Flags = 2UL | (ipv6 ? 1UL : 0UL);
+        settings.NameServer = "";
+        uint error = SetInterfaceDnsSettings(new Guid(interfaceGuid), ref settings);
+        if (error != 0) { throw new Win32Exception((int)error); }
+    }
+}' -ErrorAction Stop
+"#;
     /// Translate the backup string into one PowerShell script, with one
     /// GUID-keyed compare-and-restore block per adapter/family entry.
     fn build_restore_script(backup: &str) -> String {
@@ -779,7 +809,9 @@ mod windows {
             None => (backup.trim(), ""),
         };
 
-        let mut script = "$script:meowDnsRestoreFailures = @()\n".to_string();
+        let mut entries = 0usize;
+        let mut script = String::from(CLEAR_DNS_HELPER);
+        script.push_str("$script:meowDnsRestoreFailures = @()\n");
         for (family, loopback, section) in [
             ("IPv4", "127.0.0.1", v4_section),
             ("IPv6", "::1", v6_section),
@@ -815,8 +847,13 @@ mod windows {
                         quoted.join(",")
                     )
                 } else {
-                    "Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop".to_string()
+                    format!(
+                        "[MeowInterfaceDns]::ClearNameServer('{}', ${})",
+                        escape_arg(guid),
+                        if family == "IPv6" { "true" } else { "false" }
+                    )
                 };
+                entries += 1;
                 let _ = writeln!(
                     script,
                     "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ \"$($_.InterfaceGuid)\".Trim('{{','}}') -ieq '{}' }} | Select-Object -First 1; if ($null -ne $a) {{ $cur = @((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily {} -ErrorAction SilentlyContinue).ServerAddresses); if (($cur -join ',') -ceq '{}') {{ try {{ {} }} catch {{ $script:meowDnsRestoreFailures += '{}|{}' }} }} }}",
@@ -832,12 +869,13 @@ mod windows {
                 );
             }
         }
-        if script.lines().count() > 1 {
-            let _ = write!(
-                script,
-                "if ($script:meowDnsRestoreFailures.Count -gt 0) {{ [Console]::Error.WriteLine('failed restore entries: ' + ($script:meowDnsRestoreFailures -join ';')); exit 1 }}"
-            );
+        if entries == 0 {
+            return String::new();
         }
+        let _ = write!(
+            script,
+            "if ($script:meowDnsRestoreFailures.Count -gt 0) {{ [Console]::Error.WriteLine('failed restore entries: ' + ($script:meowDnsRestoreFailures -join ';')); exit 1 }}"
+        );
         script
     }
 
@@ -880,8 +918,12 @@ mod windows {
         #[test]
         fn restore_script_treats_reset_mode_as_malformed_legacy_input() {
             let script = build_restore_script("G1|Ethernet|reset|\nG2|Ethernet|static|::1");
-            assert_eq!(script.lines().count(), 1);
-            assert!(script.contains("-ieq 'G2'"));
+            let commands: Vec<&str> = script
+                .lines()
+                .filter(|line| line.starts_with("$a = Get-NetAdapter"))
+                .collect();
+            assert_eq!(commands.len(), 1);
+            assert!(commands[0].contains("-ieq 'G2'"));
         }
 
         #[test]
@@ -890,7 +932,10 @@ mod windows {
                 "G1|Ethernet|static|8.8.8.8,1.1.1.1\nG2|Auto|auto|\n{IPV6_SEPARATOR}\nG3|Ethernet|static|2400:3200::1"
             );
             let script = build_restore_script(&backup);
-            let lines: Vec<&str> = script.lines().collect();
+            let lines: Vec<&str> = script
+                .lines()
+                .filter(|line| line.starts_with("$a = Get-NetAdapter"))
+                .collect();
             assert_eq!(lines.len(), 3, "one guarded command per entry, one script");
             assert!(lines[0].contains("-ieq 'G1'"));
             assert!(lines[0].contains("-ServerAddresses ('8.8.8.8','1.1.1.1')"));
@@ -913,11 +958,30 @@ mod windows {
         }
 
         #[test]
+        fn automatic_restore_uses_family_scoped_guid_api_in_both_directions() {
+            let v4_auto =
+                format!("G1|Ethernet|auto|\n{IPV6_SEPARATOR}\nG1|Ethernet|static|2400:3200::1");
+            let script = build_restore_script(&v4_auto);
+            assert!(script.contains("[MeowInterfaceDns]::ClearNameServer('G1', $false)"));
+            assert!(!script.contains("-ResetServerAddresses"));
+            assert!(script.contains("SetInterfaceDnsSettings"));
+
+            let v6_auto =
+                format!("G1|Ethernet|static|8.8.8.8\n{IPV6_SEPARATOR}\nG1|Ethernet|auto|");
+            let script = build_restore_script(&v6_auto);
+            assert!(script.contains("[MeowInterfaceDns]::ClearNameServer('G1', $true)"));
+            assert!(!script.contains("-ResetServerAddresses"));
+        }
+
+        #[test]
         fn restore_script_escapes_guids_and_skips_malformed_lines() {
             let script = build_restore_script(
                 "G'1|It's Ethernet|static|9.9.9.9\nno-separator-line\nG2|x|bogus|1.2.3.4\nG3|x|static|",
             );
-            let lines: Vec<&str> = script.lines().collect();
+            let lines: Vec<&str> = script
+                .lines()
+                .filter(|line| line.starts_with("$a = Get-NetAdapter"))
+                .collect();
             assert_eq!(lines.len(), 1);
             assert!(
                 lines[0].contains("-ieq 'G''1'"),
