@@ -115,7 +115,12 @@ Field notes:
   The same field on an inbound `peers:` entry is the same mix. This is
   the WireGuard mechanism for that hedge. Tailscale's ML-KEM handshake
   extension is not implemented: it is not part of the WireGuard
-  specification and is still changing.
+  specification and is still changing. Cloudflare WARP's WireGuard
+  registration does not accept a custom pre-shared key, so
+  `type: wireguard` to WARP stays pure X25519. `type: masque` carries
+  the session in QUIC/TLS 1.3, whose key is BoringSSL's default hybrid
+  group; the P-256 key on that node is the client certificate. Prefer
+  masque when a pre-shared key cannot be set.
 - **`dns`** is parsed for mihomo config compatibility, stored, and
   ignored — Phase-1 resolves tunnel-side names through the injected
   resolver under `remote-dns-resolve`, not a per-node DNS list. A

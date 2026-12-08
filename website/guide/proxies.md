@@ -439,7 +439,10 @@ with a load-time warning naming them.
 Cloudflare WARP `cf-connect-ip` outbound over QUIC/HTTP/3 DATAGRAM
 (requires the `masque` feature; in `full`, not `minimal`). The key pair
 is WARP registration material: a P-256 client `private-key` and the
-server leaf SPKI `public-key` pin.
+server leaf SPKI `public-key` pin. The P-256 key signs the client
+certificate. The QUIC session uses BoringSSL's default hybrid group.
+WARP WireGuard cannot take a custom pre-shared key, so masque is the
+WARP outbound whose session key is hybrid.
 
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
