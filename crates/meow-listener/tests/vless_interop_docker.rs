@@ -1408,6 +1408,7 @@ fn reality_spec_with_mimic(dest: &str, mimic: VlessRealityMimicSpec) -> VlessLis
             limit_fallback_upload: VlessFallbackLimit::default(),
             limit_fallback_download: VlessFallbackLimit::default(),
             mimic,
+            require_x25519_mlkem768: false,
         }),
         udp: true,
     }

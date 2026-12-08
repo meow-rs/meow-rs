@@ -330,6 +330,7 @@ listeners:
       short-id: ["0123456789abcdef"]   # even hex, at most 16 chars
       server-names: ["www.example.com"]
       max-time-difference: 120000000   # microseconds; 0 disables freshness
+      # require-x25519mlkem768: true  # optional; default false keeps X25519 clients
     users:
       - username: alice                # list form, not username: uuid mapping
         uuid: "71884bd4-d6a0-4e19-9895-3e1d8b469317"

@@ -875,6 +875,12 @@ pub struct VlessRealityConfig {
     /// default is dial-first; `off` is the explicit v1 rollback.
     #[serde(default)]
     pub mimic: meow_common::VlessRealityMimicSpec,
+    /// Authenticate only a ClientHello with a usable X25519MLKEM768 share.
+    /// Omitted and `false` keep the X25519 fallback. `true` sends every
+    /// other hello, including a valid classical REALITY client, to the
+    /// cover target instead of completing the session.
+    #[serde(default)]
+    pub require_x25519_mlkem768: bool,
 }
 
 impl std::fmt::Debug for VlessRealityConfig {
@@ -897,6 +903,7 @@ impl std::fmt::Debug for VlessRealityConfig {
             .field("limit_fallback_upload", &self.limit_fallback_upload)
             .field("limit_fallback_download", &self.limit_fallback_download)
             .field("mimic", &self.mimic)
+            .field("require_x25519_mlkem768", &self.require_x25519_mlkem768)
             .finish()
     }
 }
@@ -7970,7 +7977,8 @@ fn parse_vless_reality_mimic(
 /// key rule follows the mihomo `RealityConfig` shape as the spec
 /// adjudicates it: `dest`/`private-key`/`short-id`/`server-names`
 /// required, `max-time-difference` optional microseconds, the
-/// limit-fallback pair optional, everything else a hard error — unknown,
+/// limit-fallback pair optional, `require-x25519mlkem768` optional (default
+/// false), everything else a hard error — unknown,
 /// Xray-only (`xver`, client-version pins, `show`, `masterKeyLog`), the
 /// outbound spelling, or the unsupported nested `proxy`.
 fn build_vless_reality_config(
@@ -8001,7 +8009,8 @@ fn build_vless_reality_config(
             | "max-time-difference"
             | "mimic"
             | "limit-fallback-upload"
-            | "limit-fallback-download" => {}
+            | "limit-fallback-download"
+            | "require-x25519mlkem768" => {}
             "target" => anyhow::bail!(
                 "{ctx}.target: Xray's spelling — meow follows mihomo: rename it to `dest`"
             ),
@@ -8022,12 +8031,13 @@ fn build_vless_reality_config(
             | "server-name" | "short_ids" | "short-ids" => anyhow::bail!(
                 "{ctx}.{key}: not a meow REALITY server key — supported keys are \
                  `dest`, `private-key`, `short-id`, `server-names`, \
-                 `max-time-difference`, `mimic`, `limit-fallback-upload`, `limit-fallback-download`"
+                 `max-time-difference`, `mimic`, `limit-fallback-upload`, \
+                 `limit-fallback-download`, `require-x25519mlkem768`"
             ),
             other => anyhow::bail!(
                 "{ctx}.{other}: unknown key — supported keys are `dest`, `private-key`, \
                  `short-id`, `server-names`, `max-time-difference`, `mimic`, \
-                 `limit-fallback-upload`, `limit-fallback-download`"
+                 `limit-fallback-upload`, `limit-fallback-download`, `require-x25519mlkem768`"
             ),
         }
     }
@@ -8151,6 +8161,17 @@ fn build_vless_reality_config(
         &format!("{ctx}.limit-fallback-download"),
     )?;
     let mimic = parse_vless_reality_mimic(obj, &ctx)?;
+    // Absent or null keeps the X25519 fallback. Only an explicit true
+    // refuses a hello that cannot offer a usable hybrid share.
+    let require_x25519_mlkem768 = match obj.get("require-x25519mlkem768") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(value)) => *value,
+        Some(_) => anyhow::bail!(
+            "{ctx}.require-x25519mlkem768: must be a boolean — true admits only a \
+             usable X25519MLKEM768 share and cover-relays everything else; false \
+             keeps the X25519 fallback"
+        ),
+    };
 
     Ok(VlessRealityConfig {
         dest: dest.to_string(),
@@ -8163,6 +8184,7 @@ fn build_vless_reality_config(
         limit_fallback_upload,
         limit_fallback_download,
         mimic,
+        require_x25519_mlkem768,
     })
 }
 
