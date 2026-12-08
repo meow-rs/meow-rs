@@ -58,11 +58,19 @@ test('DNS hijack off preserves existing DNS and missing DNS is provisioned only 
   assert.equal(parse(transform('rules: []\n', { ...defaults, enabled: '0' })).dns, undefined);
 });
 
-test('IPv6 redirect uses a dual-stack listener; unsupported IPv6 UDP mode is rejected', () => {
-  const config = parse(transform(input, { ...defaults, ipv6: '1' }));
-  assert.equal(config.listeners[0].listen, '::');
-  assert.equal(config.ipv6, true);
-  assert.throws(() => transform(input, { ...defaults, mode: 'tproxy', ipv6: '1' }), /IPv6 capture requires REDIRECT/);
+test('IPv6 uses a dual-stack listener and DNS bind in both redirect and tproxy modes', () => {
+  const redirect = parse(transform(input, { ...defaults, ipv6: '1' }));
+  assert.equal(redirect.listeners[0].listen, '::');
+  assert.equal(redirect.listeners[0].udp, false);
+  assert.equal(redirect.dns.listen, '[::]:1053');
+  assert.equal(redirect.ipv6, true);
+
+  const tproxy = parse(transform(input, { ...defaults, mode: 'tproxy', ipv6: '1' }));
+  assert.equal(tproxy.listeners[0].listen, '::');
+  assert.equal(tproxy.listeners[0].udp, true);
+  assert.equal(tproxy.listeners[0].firewall, false);
+  assert.equal(tproxy.dns.listen, '[::]:1053');
+  assert.equal(tproxy.ipv6, true);
 });
 
 test('legacy tproxy shorthand migrates to the externally managed listener', () => {

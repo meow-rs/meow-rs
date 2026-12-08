@@ -28,8 +28,6 @@ function transform(content, settings) {
 	var udp = settings.mode === 'tproxy';
 	if (enabled && settings.mode !== 'redirect' && !udp)
 		throw new Error(_('Unknown transparent proxy mode.'));
-	if (enabled && ipv6 && udp)
-		throw new Error(_('IPv6 capture requires REDIRECT mode; UDP TPROXY supports IPv4 only.'));
 
 	doc.set('external-controller', (settings.secret ? '0.0.0.0:' : '127.0.0.1:') + panelPort);
 	doc.set('secret', settings.secret || '');
@@ -99,7 +97,7 @@ function transform(content, settings) {
 				});
 			}
 			doc.setIn(['dns', 'enable'], true);
-			doc.setIn(['dns', 'listen'], '0.0.0.0:' + dnsPort);
+			doc.setIn(['dns', 'listen'], (ipv6 ? '[::]:' : '0.0.0.0:') + dnsPort);
 			if (!config.dns || !config.dns.nameserver || !config.dns.nameserver.length)
 				doc.setIn(['dns', 'nameserver'], ['223.5.5.5', '1.1.1.1']);
 		}
