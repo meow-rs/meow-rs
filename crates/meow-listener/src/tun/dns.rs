@@ -61,6 +61,8 @@ pub(super) struct DnsGuard {
     backup: String,
     #[cfg(target_os = "macos")]
     backup: Vec<macos::ServiceBackup>,
+    #[cfg(target_os = "macos")]
+    dns_addr: IpAddr,
     #[cfg(target_os = "linux")]
     backup: Option<linux::ResolvConfBackup>,
     #[cfg(target_os = "linux")]
@@ -239,6 +241,7 @@ impl DnsGuard {
                         .collect();
                     Ok(Some(Self {
                         backup,
+                        dns_addr,
                         system_dns_registration: Some(system_dns_registration),
                     }))
                 }
@@ -345,15 +348,28 @@ impl Drop for DnsGuard {
                             registration.set_covered_service(key.to_string(), false);
                         }
                     };
-                match macos::set_dns_for_service(&entry.service_id, &entry.servers) {
-                    Ok(true) => {
+                match macos::restore_dns_for_service_if_current(
+                    &entry.service_id,
+                    std::slice::from_ref(&self.dns_addr),
+                    &entry.servers,
+                ) {
+                    Ok(macos::RestoreOutcome::Restored) => {
                         if let Some(registration) = &self.system_dns_registration {
                             clear_registration(registration);
                         }
                     }
-                    Ok(false) => {
+                    Ok(macos::RestoreOutcome::Missing) => {
                         debug!(
                             "tun dns-guard: service '{}' no longer exists; nothing to restore",
+                            entry.name
+                        );
+                        if let Some(registration) = &self.system_dns_registration {
+                            clear_registration(registration);
+                        }
+                    }
+                    Ok(macos::RestoreOutcome::ExternallyChanged) => {
+                        debug!(
+                            "tun dns-guard: service '{}' DNS changed externally; leaving it untouched",
                             entry.name
                         );
                         if let Some(registration) = &self.system_dns_registration {
@@ -1103,6 +1119,49 @@ mod macos {
         }
     }
 
+    /// Decode `ServerAddresses` from a DNS protocol configuration. When
+    /// `own` is supplied, meow's own injection addresses are filtered for
+    /// backup discovery; conditional restore passes `None` because exact
+    /// ownership comparison must see those addresses.
+    fn dns_servers_from_configuration(
+        config: core_foundation_sys::dictionary::CFDictionaryRef,
+        own: Option<&[IpAddr]>,
+    ) -> io::Result<Vec<IpAddr>> {
+        unsafe {
+            if config.is_null() {
+                return Ok(Vec::new());
+            }
+            let raw_servers = CFDictionaryGetValue(
+                config,
+                kSCPropNetDNSServerAddresses as *const core::ffi::c_void,
+            );
+            if raw_servers.is_null() {
+                return Ok(Vec::new());
+            }
+            if CFGetTypeID(raw_servers) != CFArrayGetTypeID() {
+                return Err(io::Error::other(
+                    "SystemConfiguration DNS ServerAddresses is not an array",
+                ));
+            }
+            let mut servers = Vec::new();
+            for index in 0..CFArrayGetCount(raw_servers as _) {
+                let raw = CFArrayGetValueAtIndex(raw_servers as _, index);
+                if let Some(text) = cf_string(raw as CFStringRef) {
+                    match text.parse::<IpAddr>() {
+                        Ok(ip) if own.is_some_and(|own| own.contains(&ip)) => {}
+                        Ok(ip) => servers.push(ip),
+                        Err(_) => {
+                            return Err(io::Error::other(format!(
+                                "SystemConfiguration DNS server '{text}' is not an IP address"
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(servers)
+        }
+    }
+
     /// Read the manual DNS override for exactly `service_id`. `Ok(None)`
     /// means that UUID is absent at read time; it is never resolved through
     /// a display-name fallback. Absence of the protocol/configuration key is
@@ -1130,34 +1189,7 @@ mod macos {
                     if config.is_null() {
                         return Ok(Vec::new());
                     }
-                    let raw_servers = CFDictionaryGetValue(
-                        config,
-                        kSCPropNetDNSServerAddresses as *const core::ffi::c_void,
-                    );
-                    if raw_servers.is_null() {
-                        return Ok(Vec::new());
-                    }
-                    if CFGetTypeID(raw_servers) != CFArrayGetTypeID() {
-                        return Err(io::Error::other(
-                            "SystemConfiguration DNS ServerAddresses is not an array",
-                        ));
-                    }
-                    let mut servers = Vec::new();
-                    for index in 0..CFArrayGetCount(raw_servers as _) {
-                        let raw = CFArrayGetValueAtIndex(raw_servers as _, index);
-                        if let Some(text) = cf_string(raw as CFStringRef) {
-                            match text.parse::<IpAddr>() {
-                                Ok(ip) if !own.contains(&ip) => servers.push(ip),
-                                Ok(_) => {}
-                                Err(_) => {
-                                    return Err(io::Error::other(format!(
-                                        "SystemConfiguration DNS server '{text}' is not an IP address"
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                    Ok(servers)
+                    dns_servers_from_configuration(config, Some(own))
                 })();
                 prefs.api.release_object(protocol as CFTypeRef);
                 servers.map(Some)
@@ -1285,11 +1317,59 @@ mod macos {
         set_dns_for_service_with_api(service_id, servers, &REAL_SC_API)
     }
 
+    /// Restore-only ownership decision. `ExternallyChanged` is deliberately
+    /// distinct from a missing service so tests can prove that no write,
+    /// commit, or apply occurred after user DNS replaced this guard's
+    /// injection.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum RestoreOutcome {
+        Restored,
+        Missing,
+        ExternallyChanged,
+    }
+
+    pub(super) fn restore_dns_for_service_if_current(
+        service_id: &str,
+        expected_current: &[IpAddr],
+        servers: &[IpAddr],
+    ) -> Result<RestoreOutcome, ServiceWriteError> {
+        match set_dns_for_service_conditionally_with_api(
+            service_id,
+            Some(expected_current),
+            servers,
+            &REAL_SC_API,
+        )? {
+            ConditionalWriteOutcome::Written => Ok(RestoreOutcome::Restored),
+            ConditionalWriteOutcome::Missing => Ok(RestoreOutcome::Missing),
+            ConditionalWriteOutcome::ExternallyChanged => Ok(RestoreOutcome::ExternallyChanged),
+        }
+    }
+
+    enum ConditionalWriteOutcome {
+        Written,
+        Missing,
+        ExternallyChanged,
+    }
+
     fn set_dns_for_service_with_api(
         service_id: &str,
         servers: &[IpAddr],
         api: &dyn ScApi,
     ) -> Result<bool, ServiceWriteError> {
+        set_dns_for_service_conditionally_with_api(service_id, None, servers, api)
+            .map(|outcome| matches!(outcome, ConditionalWriteOutcome::Written))
+    }
+
+    /// Write one service under the preferences lock. When
+    /// `expected_current` is present, the current persistent
+    /// `ServerAddresses` are read in that same critical section and must
+    /// equal the addresses this guard injected before any mutation is made.
+    fn set_dns_for_service_conditionally_with_api(
+        service_id: &str,
+        expected_current: Option<&[IpAddr]>,
+        servers: &[IpAddr],
+        api: &dyn ScApi,
+    ) -> Result<ConditionalWriteOutcome, ServiceWriteError> {
         use core_foundation::array::CFArray;
 
         unsafe {
@@ -1300,9 +1380,9 @@ mod macos {
             let service_id_cf = CFString::new(service_id);
             let service = api.copy_service(prefs.raw, service_id_cf.as_concrete_TypeRef());
             if service.is_null() {
-                return Ok(false);
+                return Ok(ConditionalWriteOutcome::Missing);
             }
-            let result: Result<(), ServiceWriteError> = (|| {
+            let result: Result<ConditionalWriteOutcome, ServiceWriteError> = (|| {
                 let protocol = copy_dns_protocol(api, service);
                 if protocol.is_null() {
                     return Err(io::Error::other(
@@ -1310,8 +1390,14 @@ mod macos {
                     )
                     .into());
                 }
-                let write_result: Result<(), ServiceWriteError> = (|| {
+                let write_result: Result<ConditionalWriteOutcome, ServiceWriteError> = (|| {
                     let existing = api.protocol_configuration(protocol);
+                    if let Some(expected) = expected_current {
+                        let current = dns_servers_from_configuration(existing, None)?;
+                        if current != expected {
+                            return Ok(ConditionalWriteOutcome::ExternallyChanged);
+                        }
+                    }
                     let config = if existing.is_null() {
                         CFDictionaryCreateMutable(
                             ptr::null(),
@@ -1358,13 +1444,13 @@ mod macos {
                             "SCPreferencesApplyChanges failed after committing the DNS configuration",
                         )));
                     }
-                    Ok(())
+                    Ok(ConditionalWriteOutcome::Written)
                 })();
                 api.release_object(protocol as CFTypeRef);
                 write_result
             })();
             api.release_object(service as CFTypeRef);
-            result.map(|()| true)
+            result
         }
     }
 
@@ -1377,6 +1463,7 @@ mod macos {
 
         struct FakeService {
             has_protocol: bool,
+            servers: Vec<String>,
         }
 
         struct FakeObject {
@@ -1412,7 +1499,15 @@ mod macos {
                     services: Mutex::new(
                         service_ids
                             .iter()
-                            .map(|id| ((*id).to_string(), FakeService { has_protocol: true }))
+                            .map(|id| {
+                            (
+                                (*id).to_string(),
+                                FakeService {
+                                    has_protocol: true,
+                                    servers: Vec::new(),
+                                },
+                            )
+                        })
                             .collect(),
                     ),
                     writes: Mutex::new(Vec::new()),
@@ -1558,10 +1653,36 @@ mod macos {
 
             unsafe fn protocol_configuration(
                 &self,
-                _protocol: SCNetworkProtocolRef,
+                protocol: SCNetworkProtocolRef,
             ) -> core_foundation_sys::dictionary::CFDictionaryRef {
                 self.event("get-configuration");
-                ptr::null()
+                let Some(service_id) = self.object_service_id(protocol as CFTypeRef) else {
+                    return ptr::null();
+                };
+                let servers = self
+                    .services
+                    .lock()
+                    .unwrap()
+                    .get(&service_id)
+                    .map(|service| service.servers.clone())
+                    .unwrap_or_default();
+                if servers.is_empty() {
+                    return ptr::null();
+                }
+                let strings: Vec<CFString> = servers.iter().map(|ip| CFString::new(ip)).collect();
+                let array = core_foundation::array::CFArray::from_CFTypes(&strings);
+                let config = CFDictionaryCreateMutable(
+                    ptr::null(),
+                    0,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                );
+                CFDictionarySetValue(
+                    config,
+                    kSCPropNetDNSServerAddresses as *const core::ffi::c_void,
+                    array.as_concrete_TypeRef() as _,
+                );
+                config
             }
 
             unsafe fn set_protocol_configuration(
@@ -1573,10 +1694,13 @@ mod macos {
                 let service_id = self
                     .object_service_id(protocol as CFTypeRef)
                     .unwrap_or_else(|| "<unknown>".to_string());
-                self.writes
-                    .lock()
-                    .unwrap()
-                    .push((service_id, Self::written_servers(config)));
+                let written = Self::written_servers(config);
+                if self.configure_result != 0 {
+                    if let Some(service) = self.services.lock().unwrap().get_mut(&service_id) {
+                        service.servers = written.clone();
+                    }
+                }
+                self.writes.lock().unwrap().push((service_id, written));
                 self.configure_result
             }
         }
@@ -1655,6 +1779,65 @@ mod macos {
             assert!(!events.contains(&"apply"));
             drop(events);
             assert!(fake.objects.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn conditional_restore_skips_dns_changed_after_guard_install() {
+            let fake = FakeScApi::new(&["SERVICE-UUID"]);
+            fake.services
+                .lock()
+                .unwrap()
+                .get_mut("SERVICE-UUID")
+                .unwrap()
+                .servers = vec!["9.9.9.9".to_string()];
+            let injected = [IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 1))];
+            let backup = [IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1))];
+
+            let outcome = set_dns_for_service_conditionally_with_api(
+                "SERVICE-UUID",
+                Some(&injected),
+                &backup,
+                &fake,
+            )
+            .expect("external replacement is a no-write outcome, not an error");
+            assert!(matches!(
+                outcome,
+                ConditionalWriteOutcome::ExternallyChanged
+            ));
+            assert!(
+                fake.writes.lock().unwrap().is_empty(),
+                "user DNS written after guard installation must never be overwritten"
+            );
+            let events = fake.events.lock().unwrap();
+            assert!(!events.contains(&"set-configuration"));
+            assert!(!events.contains(&"commit"));
+            assert!(!events.contains(&"apply"));
+        }
+
+        #[test]
+        fn conditional_restore_writes_only_when_guard_injection_is_still_current() {
+            let fake = FakeScApi::new(&["SERVICE-UUID"]);
+            fake.services
+                .lock()
+                .unwrap()
+                .get_mut("SERVICE-UUID")
+                .unwrap()
+                .servers = vec!["198.18.0.1".to_string()];
+            let injected = [IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 1))];
+            let backup = [IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1))];
+
+            let outcome = set_dns_for_service_conditionally_with_api(
+                "SERVICE-UUID",
+                Some(&injected),
+                &backup,
+                &fake,
+            )
+            .expect("the unchanged injection remains owned by this guard");
+            assert!(matches!(outcome, ConditionalWriteOutcome::Written));
+            assert_eq!(
+                fake.writes.lock().unwrap().as_slice(),
+                &[("SERVICE-UUID".to_string(), vec!["192.0.2.1".to_string()])]
+            );
         }
 
         #[test]
