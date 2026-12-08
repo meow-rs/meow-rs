@@ -632,7 +632,8 @@ mod guard_identity_tests {
 
 #[cfg(target_os = "windows")]
 mod windows {
-    use std::process::Command;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
 
     const IPV6_SEPARATOR: &str = "---IPV6---";
     /// Firewall rule name from the previous (abandoned) approach.
@@ -740,10 +741,32 @@ mod windows {
             return Ok(());
         }
 
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .output()?;
+        let output = run_powershell_stdin(&script)?;
         check_ps_output(&output)
+    }
+
+    /// Execute one batch through PowerShell's standard input. `-Command -`
+    /// keeps the single-process batching semantics without putting the
+    /// whole script in the CreateProcessW command line, whose 32,767
+    /// UTF-16-code-unit limit a multi-adapter restore can exceed.
+    fn run_powershell_stdin(script: &str) -> std::io::Result<std::process::Output> {
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-Command", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("PowerShell stdin was not piped"))?;
+        let script = script.as_bytes().to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&script));
+        let output = child.wait_with_output()?;
+        writer
+            .join()
+            .map_err(|_| std::io::Error::other("PowerShell stdin writer panicked"))??;
+        Ok(output)
     }
 
     /// Translate the backup string into one PowerShell script, with one
