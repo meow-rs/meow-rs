@@ -1100,9 +1100,7 @@ mod linux {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(target)
-                .map(|m| m.permissions().mode() & 0o777)
-                .unwrap_or(0o644);
+            let mode = fs::metadata(target).map_or(0o644, |m| m.permissions().mode() & 0o777);
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
         }
 
