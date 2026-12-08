@@ -12,11 +12,16 @@ pub(crate) fn parse_cert_pin(s: &str, context: &str) -> Result<[u8; 32]> {
     // uTLS ClientHello profile name.
     const UTLS_NAMES: &[&str] = &[
         "chrome",
+        "chrome120",
         "firefox",
+        "firefox120",
         "safari",
+        "safari16",
         "ios",
+        "ios14",
         "android",
         "edge",
+        "edge85",
         "360",
         "qq",
         "random",

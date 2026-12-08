@@ -102,6 +102,9 @@ pub struct VlessRealitySpec {
     /// REALITY v2 mirror orchestration, normalized and validated by the
     /// shared config/runtime contract in `meow-common`.
     pub mimic: VlessRealityMimicSpec,
+    /// Admit only a usable X25519MLKEM768 share. False keeps the X25519
+    /// fallback; true cover-relays every other hello.
+    pub require_x25519_mlkem768: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -234,6 +237,7 @@ fn build_security_runtime(
                 server_names: spec.server_names.iter().cloned().collect(),
                 max_time_difference: Some(Duration::from_micros(spec.max_time_difference_us)),
                 now: Some(meow_common::protocol_now),
+                require_x25519_mlkem768: spec.require_x25519_mlkem768,
             })
             .map_err(|e| meow_common::MeowError::Config(format!("vless REALITY: {e}")))?;
             // The transport's current relay interface carries one shared
@@ -1188,6 +1192,7 @@ mod tests {
                 limit_fallback_upload: VlessFallbackLimit::default(),
                 limit_fallback_download: VlessFallbackLimit::default(),
                 mimic,
+                require_x25519_mlkem768: false,
             }),
             udp: true,
         };
@@ -1366,6 +1371,7 @@ mod tests {
                 limit_fallback_upload: VlessFallbackLimit::default(),
                 limit_fallback_download: VlessFallbackLimit::default(),
                 mimic: VlessRealityMimicSpec::default(),
+                require_x25519_mlkem768: false,
             }),
             udp: true,
         };

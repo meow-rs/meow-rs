@@ -31,12 +31,13 @@ struct FingerprintParams {
     /// not controlled by this string.
     cipher_list: &'static str,
     /// OpenSSL curve-list string (e.g. `"X25519:P-256:P-384"`).
-    /// Invariant: every shipped profile must stay hybrid-PQ-free — the
-    /// shadow-tls v2 pin lifts for *known* fingerprints on the assumption
-    /// that a resolved profile never offers `X25519MLKEM768` /
-    /// `P256Kyber768Draft00` (upstream strips them surgically; we have no
-    /// per-group strip).  A future ML-KEM-carrying parrot would need the
-    /// pin decision in `tls_config_for` revisited.
+    ///
+    /// Unversioned `chrome` and `firefox` lead with `X25519MLKEM768`.
+    /// The version-pinned aliases (`chrome120`, `firefox120`) and the
+    /// older Safari / iOS / Android / Edge parrots stay on classical
+    /// groups. shadow-tls v2 sets `TlsConfig::strip_hybrid_pq` so the
+    /// hybrid group is removed after this list is applied, without
+    /// replacing the rest of it.
     curves_list: &'static str,
     /// Inject GREASE values in ciphers, extensions, and named groups.
     /// Also enables ECH GREASE automatically.
@@ -54,9 +55,9 @@ struct FingerprintParams {
 // TLS_CHACHA20_POLY1305_SHA256) regardless of what set_cipher_list receives.
 // GREASE placeholders are omitted here; set_grease_enabled(true) handles them.
 
-/// Chrome 120 / chrome120 alias.
+/// Chrome 120 historical parrot (`chrome120`).
 /// Reference: u_parrots.go lines 665–736, HelloChrome_120.
-const CHROME: FingerprintParams = FingerprintParams {
+const CHROME_120: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-RSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-AES256-GCM-SHA384:\
@@ -82,9 +83,16 @@ const CHROME: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha512",
 };
 
-/// Firefox 120 / firefox120 alias.
+/// Unversioned `chrome`: the Chrome 120 parrot with the hybrid key share
+/// current Chrome sends ahead of X25519.
+const CHROME: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..CHROME_120
+};
+
+/// Firefox 120 historical parrot (`firefox120`).
 /// Reference: u_parrots.go lines ~1197, HelloFirefox_120.
-const FIREFOX: FingerprintParams = FingerprintParams {
+const FIREFOX_120: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-RSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-CHACHA20-POLY1305:\
@@ -114,9 +122,16 @@ const FIREFOX: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha512",
 };
 
-/// Safari 16 / safari16 alias.
+/// Unversioned `firefox`: the Firefox 120 parrot with the hybrid key
+/// share current Firefox sends ahead of X25519. P-521 stays.
+const FIREFOX: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384:P-521",
+    ..FIREFOX_120
+};
+
+/// Safari 16 / `safari16`.
 /// Reference: u_parrots.go lines ~1851, HelloSafari_16_0.
-const SAFARI: FingerprintParams = FingerprintParams {
+const SAFARI_16: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES256-GCM-SHA384:\
                   ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-CHACHA20-POLY1305:\
@@ -149,10 +164,17 @@ const SAFARI: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha1",
 };
 
-/// iOS 14.
+/// Unversioned `safari`: the Safari 16 parrot with the hybrid key share
+/// current Safari sends ahead of X25519.
+const SAFARI: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..SAFARI_16
+};
+
+/// iOS 14 / `ios14`.
 /// Reference: u_parrots.go lines ~1510, HelloIOS_14.
 /// Cipher and curve list is identical to Safari 16; sigalg order differs.
-const IOS: FingerprintParams = FingerprintParams {
+const IOS_14: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES256-GCM-SHA384:\
                   ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-CHACHA20-POLY1305:\
@@ -183,6 +205,13 @@ const IOS: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha384:\
                    rsa_pkcs1_sha512:\
                    rsa_pkcs1_sha1",
+};
+
+/// Unversioned `ios`: the iOS 14 parrot with the hybrid key share current
+/// iOS sends ahead of X25519. Cipher and sigalg lists stay the iOS 14 parrot.
+const IOS: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..IOS_14
 };
 
 /// Android 11 OkHttp.
@@ -215,10 +244,10 @@ const ANDROID: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha512",
 };
 
-/// Edge 85 (Chrome 83 base).
+/// Edge 85 / `edge85` (Chrome 83 base).
 /// Reference: u_parrots.go lines ~1641, HelloEdge_85 / HelloChrome_83.
 /// GREASE enabled; extension permutation absent (pre-Chrome-106).
-const EDGE: FingerprintParams = FingerprintParams {
+const EDGE_85: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-RSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-AES256-GCM-SHA384:\
@@ -245,6 +274,37 @@ const EDGE: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha1",
 };
 
+/// Unversioned `edge`: the Edge 85 parrot with the hybrid key share current
+/// Edge sends ahead of X25519. GREASE and the cipher list stay the Edge 85 parrot.
+const EDGE: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..EDGE_85
+};
+
+/// Groups a hello falls back to when hybrid post-quantum groups must
+/// be removed and no profile supplied a list. BoringSSL's own default
+/// includes `X25519MLKEM768`, so leaving the default is not classical.
+const CLASSIC_CURVES_PIN: &str = "X25519:P-256:P-384";
+
+/// Drop `MLKEM` / `KYBER` tokens from a BoringSSL curve list.
+///
+/// An empty result (the list was only hybrid groups) falls back to
+/// [`CLASSIC_CURVES_PIN`] so `set_curves_list` is never handed `""`.
+fn strip_hybrid_pq_groups(list: &str) -> String {
+    let kept: Vec<&str> = list
+        .split(':')
+        .filter(|group| {
+            let upper = group.to_ascii_uppercase();
+            !upper.contains("MLKEM") && !upper.contains("KYBER")
+        })
+        .collect();
+    if kept.is_empty() {
+        CLASSIC_CURVES_PIN.to_string()
+    } else {
+        kept.join(":")
+    }
+}
+
 /// Resolve a fingerprint string to its `FingerprintParams`.
 ///
 /// Returns `None` for deferred/unknown profiles — `build_connector` warns
@@ -266,12 +326,17 @@ fn resolve_fingerprint(fp: &str) -> Option<&'static FingerprintParams> {
 
 fn resolve_named_fingerprint(fp: &str) -> Option<&'static FingerprintParams> {
     match fp {
-        "chrome" | "chrome120" => Some(&CHROME),
-        "firefox" | "firefox120" => Some(&FIREFOX),
-        "safari" | "safari16" => Some(&SAFARI),
+        "chrome" => Some(&CHROME),
+        "chrome120" => Some(&CHROME_120),
+        "firefox" => Some(&FIREFOX),
+        "firefox120" => Some(&FIREFOX_120),
+        "safari" => Some(&SAFARI),
+        "safari16" => Some(&SAFARI_16),
         "ios" => Some(&IOS),
+        "ios14" => Some(&IOS_14),
         "android" => Some(&ANDROID),
         "edge" => Some(&EDGE),
+        "edge85" => Some(&EDGE_85),
         _ => None,
     }
 }
@@ -437,6 +502,10 @@ fn add_native_roots(builder: &mut boring::x509::store::X509StoreBuilder) {
 struct ConnectorKey {
     fingerprint: Option<String>,
     curves: Option<String>,
+    /// shadow-tls v2 removes hybrid groups after the profile list is
+    /// applied. Same fingerprint with and without the strip must not
+    /// share an `SSL_CTX`.
+    strip_hybrid_pq: bool,
     alpn: Vec<String>,
     skip_cert_verify: bool,
     include_system_roots: bool,
@@ -518,6 +587,7 @@ fn shared_connector(
     let key = ConnectorKey {
         fingerprint: config.fingerprint.clone(),
         curves: config.curves.clone(),
+        strip_hybrid_pq: config.strip_hybrid_pq,
         alpn: config.alpn.clone(),
         skip_cert_verify: config.skip_cert_verify,
         include_system_roots,
@@ -683,12 +753,16 @@ impl BoringInner {
             .map_err(|e| TransportError::Config(format!("boring TLS init: {e}")))?;
 
         // ── Fingerprint shaping ──────────────────────────────────────────────
+        // The curve list actually installed, so a later hybrid-group strip
+        // can edit that list instead of guessing BoringSSL's default.
+        let mut applied_curves: Option<&str> = None;
         if let Some(fp_str) = &config.fingerprint {
             if let Some(p) = resolve_fingerprint(fp_str) {
                 b.set_cipher_list(p.cipher_list)
                     .map_err(|e| TransportError::Config(format!("boring: set_cipher_list: {e}")))?;
                 b.set_curves_list(p.curves_list)
                     .map_err(|e| TransportError::Config(format!("boring: set_curves_list: {e}")))?;
+                applied_curves = Some(p.curves_list);
                 b.set_grease_enabled(p.grease);
                 b.set_permute_extensions(p.permute_extensions);
                 b.set_sigalgs_list(p.sigalgs_list).map_err(|e| {
@@ -707,15 +781,27 @@ impl BoringInner {
 
         // ── supported_groups override ────────────────────────────────────────
         // An explicit `curves` list applies after — and therefore overrides —
-        // a resolved fingerprint profile's own list.  shadow-tls v2 uses it
-        // only when no profile resolved (its pin would otherwise clobber
-        // firefox/android's distinct group lists); upstream's
-        // `BuildRemovedX25519MLKEM768HandshakeState` removes the hybrid-PQ
-        // group surgically post-uTLS, which our whole-list override can only
-        // express as a fallback for the unshaped default hello.
+        // a resolved fingerprint profile's own list.
         if let Some(curves) = &config.curves {
             b.set_curves_list(curves)
                 .map_err(|e| TransportError::Config(format!("boring: set_curves_list: {e}")))?;
+            applied_curves = Some(curves.as_str());
+        }
+
+        // shadow-tls v2: drop hybrid groups after the profile (or the
+        // explicit list) is in place. `random` is resolved above, so the
+        // strip follows whichever parrot was drawn and keeps Firefox's
+        // P-521 and Android's P-256-first order. No list at all means
+        // BoringSSL's default hello, which offers `X25519MLKEM768`.
+        if config.strip_hybrid_pq {
+            let stripped = match applied_curves {
+                Some(list) => strip_hybrid_pq_groups(list),
+                None => CLASSIC_CURVES_PIN.to_string(),
+            };
+            if applied_curves != Some(stripped.as_str()) {
+                b.set_curves_list(&stripped)
+                    .map_err(|e| TransportError::Config(format!("boring: set_curves_list: {e}")))?;
+            }
         }
 
         // ── ALPN ────────────────────────────────────────────────────────────
@@ -1522,41 +1608,79 @@ mod tests {
         );
     }
 
-    /// The shadow-tls v2 pin lifts for *known* fingerprints on the
-    /// assumption that every shipped profile is hybrid-PQ-free — upstream
-    /// strips `X25519MLKEM768`/`P256Kyber768Draft00` surgically after uTLS
-    /// shaping, which our whole-list `curves` override cannot express.  If
-    /// a future parrot adds a PQ group, this test fails loudly and the pin
-    /// decision in `meow-proxy`'s `tls_config_for` must be revisited.
+    /// Unversioned Chrome, Firefox, Safari, iOS and Edge lead with the
+    /// hybrid share. Version-pinned parrots and Android stay classical.
+    /// `random` draws chrome, safari, ios and firefox, so every draw is hybrid.
     #[test]
-    fn all_named_profiles_are_hybrid_pq_free() {
-        for name in [
-            "chrome",
-            "chrome120",
-            "firefox",
-            "firefox120",
-            "safari",
-            "safari16",
-            "ios",
-            "android",
-            "edge",
+    fn named_profiles_hybrid_pq_groups() {
+        for (name, hybrid) in [
+            ("chrome", true),
+            ("chrome120", false),
+            ("firefox", true),
+            ("firefox120", false),
+            ("safari", true),
+            ("safari16", false),
+            ("ios", true),
+            ("ios14", false),
+            ("android", false),
+            ("edge", true),
+            ("edge85", false),
         ] {
             let p = resolve_named_fingerprint(name).expect("named profile");
-            assert!(
-                !p.curves_list.contains("MLKEM") && !p.curves_list.contains("KYBER"),
-                "profile {name} carries a hybrid-PQ group ({}) — the \
-                 shadow-tls v2 conditional pin would lift and leak it",
-                p.curves_list
-            );
+            let curves = p.curves_list;
+            let upper = curves.to_ascii_uppercase();
+            let offers = upper.contains("MLKEM") || upper.contains("KYBER");
+            assert_eq!(offers, hybrid, "{name} curves {curves}");
+            if hybrid {
+                assert!(
+                    curves.starts_with("X25519MLKEM768:"),
+                    "{name} must lead with the hybrid group, got {curves}"
+                );
+            }
         }
-        // The `random` pool must be covered by the same invariant.
-        for p in [&CHROME, &SAFARI, &IOS, &FIREFOX] {
-            assert!(
-                !p.curves_list.contains("MLKEM") && !p.curves_list.contains("KYBER"),
-                "random-pool profile carries a hybrid-PQ group ({})",
-                p.curves_list
-            );
-        }
+        assert!(CHROME.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(FIREFOX.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(SAFARI.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(IOS.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(EDGE.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(!ANDROID.curves_list.to_ascii_uppercase().contains("MLKEM"));
+    }
+
+    #[test]
+    fn strip_hybrid_pq_groups_keeps_the_classical_tail() {
+        assert_eq!(
+            strip_hybrid_pq_groups("X25519MLKEM768:X25519:P-256:P-384:P-521"),
+            "X25519:P-256:P-384:P-521"
+        );
+        assert_eq!(
+            strip_hybrid_pq_groups("P-256:X25519"),
+            "P-256:X25519",
+            "a classical list is unchanged, including Android's order"
+        );
+        assert_eq!(
+            strip_hybrid_pq_groups("X25519MLKEM768:P256Kyber768Draft00"),
+            CLASSIC_CURVES_PIN,
+            "a list of only hybrid groups falls back to the classical pin"
+        );
+    }
+
+    #[test]
+    fn strip_hybrid_pq_does_not_share_a_context_with_the_offering_profile() {
+        let offering = TlsConfig {
+            fingerprint: Some("chrome".into()),
+            skip_cert_verify: true,
+            ..TlsConfig::new("example.com")
+        };
+        let stripped = TlsConfig {
+            strip_hybrid_pq: true,
+            ..offering.clone()
+        };
+        let offered = shared_connector(&offering, false).expect("offering chrome");
+        let without = shared_connector(&stripped, false).expect("stripped chrome");
+        assert!(
+            !same_ctx(&offered, &without),
+            "stripping the hybrid group must not reuse the offering SSL_CTX"
+        );
     }
 
     /// Issue #701: `server: "[::1]"` propagated as the default SNI /
