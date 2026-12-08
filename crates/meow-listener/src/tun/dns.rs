@@ -2291,6 +2291,16 @@ pub(crate) mod linux {
         static RETARGET_LINK_BEFORE_FILL: std::cell::RefCell<
             Option<(PathBuf, PathBuf, PathBuf)>,
         > = const { std::cell::RefCell::new(None) };
+        /// Atomically retargets a link immediately after the resolver fill
+        /// commits but before install completion can validate it.
+        static RETARGET_LINK_AFTER_FILL: std::cell::RefCell<
+            Option<(PathBuf, PathBuf, PathBuf)>,
+        > = const { std::cell::RefCell::new(None) };
+        /// Runs a test action after the ownership lease is acquired and
+        /// before the backup transaction is entered — the window in which
+        /// independent target resolution can separate lease and write target.
+        static AFTER_LEASE_ACTION: std::cell::RefCell<Option<BeforeFillAction>> =
+            const { std::cell::RefCell::new(None) };
         /// Runs a test action inside the transfer critical section after
         /// every payload is durable and before the first mutation — the
         /// window in which a predecessor's lease state can still change
@@ -2367,6 +2377,23 @@ pub(crate) mod linux {
     }
 
     #[cfg(test)]
+    fn retarget_link_after_fill_for_test(trigger: &Path, link: &Path, new_target: &Path) {
+        RETARGET_LINK_AFTER_FILL.with(|target| {
+            *target.borrow_mut() = Some((
+                trigger.to_path_buf(),
+                link.to_path_buf(),
+                new_target.to_path_buf(),
+            ));
+        });
+    }
+
+    #[cfg(test)]
+    fn run_after_lease_for_test(trigger: &Path, action: Box<dyn FnOnce()>) {
+        AFTER_LEASE_ACTION
+            .with(|target| *target.borrow_mut() = Some((trigger.to_path_buf(), action)));
+    }
+
+    #[cfg(test)]
     fn retarget_link_now_for_test(link: &Path, new_target: &Path) {
         static RETARGET_TEMP_IDS: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
@@ -2422,6 +2449,42 @@ pub(crate) mod linux {
         });
         if let Some((link, new_target)) = retarget {
             retarget_link_now_for_test(&link, &new_target);
+        }
+    }
+
+    #[cfg(test)]
+    fn maybe_retarget_link_after_fill_for_test(logical_path: &Path) {
+        let retarget = RETARGET_LINK_AFTER_FILL.with(|target| {
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(trigger, _, _)| trigger == logical_path);
+            if matches {
+                target.borrow_mut().take().map(|(_, link, new)| (link, new))
+            } else {
+                None
+            }
+        });
+        if let Some((link, new_target)) = retarget {
+            retarget_link_now_for_test(&link, &new_target);
+        }
+    }
+
+    #[cfg(test)]
+    fn maybe_run_after_lease_action_for_test(logical_path: &Path) {
+        let action = AFTER_LEASE_ACTION.with(|target| {
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(trigger, _)| trigger == logical_path);
+            if matches {
+                target.borrow_mut().take().map(|(_, action)| action)
+            } else {
+                None
+            }
+        });
+        if let Some(action) = action {
+            action();
         }
     }
 
@@ -3230,6 +3293,22 @@ pub(crate) mod linux {
     /// against that link's name.
     fn canonical_target(path: &Path) -> PathBuf {
         meow_common::canonicalize_or_resolve_dangling(path)
+    }
+
+    /// Prove that the operator-visible resolver path still resolves to the
+    /// single target captured for this transaction. The byte CAS protects
+    /// the target object, but only this logical binding proves that the
+    /// system resolver will actually use that object when the guard becomes
+    /// visible.
+    fn verify_logical_resolver_target(logical_path: &Path, target: &Path) -> io::Result<()> {
+        if canonical_target(logical_path) == target {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "resolv.conf link retargeted during dns-guard installation",
+            ))
+        }
     }
 
     /// Create `target` with `bytes` through a write-temp-then-rename
@@ -5361,6 +5440,8 @@ pub(crate) mod linux {
                     }
                 }
                 #[cfg(test)]
+                maybe_retarget_link_after_fill_for_test(logical_path);
+                #[cfg(test)]
                 fire_republish_after_fill_hook(logical_path)?;
                 // The replacement is live; the transfer is decided. Whatever
                 // the witness inode still holds — the superseded expected
@@ -5629,6 +5710,24 @@ pub(crate) mod linux {
             }
             Ok(())
         }
+
+        /// Completion owns a guard only while the logical resolver path,
+        /// the visible installed frame, and the fixed journal all still
+        /// describe the same target decision. The frame read is bracketed
+        /// by logical-link checks; a switch after the final check is the
+        /// irreducible few-instruction window whose post-completion shape is
+        /// still handled by byte-owned rollback/restore logic.
+        fn verify_completion_binding(&self) -> io::Result<()> {
+            self.verify_published_slot()?;
+            verify_logical_resolver_target(&self.path, &self.target)?;
+            if fs::read(&self.path)? != self.installed_content {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "installed resolver guard frame changed before install completion",
+                ));
+            }
+            verify_logical_resolver_target(&self.path, &self.target)
+        }
     }
 
     fn public_recovery_payload() -> Vec<u8> {
@@ -5645,7 +5744,7 @@ pub(crate) mod linux {
         path: PathBuf,
         sidecar: PathBuf,
     ) -> io::Result<ResolvConfBackup> {
-        backup_and_set_impl(dns_addr, generation, path, sidecar, None)
+        backup_and_set_impl(dns_addr, generation, path, sidecar, None, None)
     }
 
     fn backup_and_set_controlled_at(
@@ -5653,9 +5752,17 @@ pub(crate) mod linux {
         generation: u64,
         path: PathBuf,
         sidecar: PathBuf,
+        captured_target: &Path,
         control: &LinuxGuardInstallControl,
     ) -> io::Result<ResolvConfBackup> {
-        backup_and_set_impl(dns_addr, generation, path, sidecar, Some(control))
+        backup_and_set_impl(
+            dns_addr,
+            generation,
+            path,
+            sidecar,
+            Some(captured_target),
+            Some(control),
+        )
     }
 
     fn backup_and_set_impl(
@@ -5663,9 +5770,10 @@ pub(crate) mod linux {
         generation: u64,
         path: PathBuf,
         sidecar: PathBuf,
+        captured_target: Option<&Path>,
         control: Option<&LinuxGuardInstallControl>,
     ) -> io::Result<ResolvConfBackup> {
-        let target = canonical_target(&path);
+        let target = captured_target.map_or_else(|| canonical_target(&path), Path::to_path_buf);
         let install_identity = BackupInstallIdentity {
             generation,
             owner: process_owner_token().as_bytes().to_vec(),
@@ -5921,19 +6029,26 @@ pub(crate) mod linux {
         // still resolves to the object this install published onto: a link
         // retargeted to another object in the meantime would make the new
         // guard frame and the journal it is validated against describe
-        // different resolver files. The binding travels into the transfer
-        // critical section and is re-verified immediately before the vacate;
-        // a switch observed there aborts before the first target mutation.
-        let slot_verification = published_slot.clone().map(|(published, journal_bytes)| {
-            let sidecar = sidecar.clone();
-            move || {
-                if canonical_target(&sidecar) != published {
+        // different resolver files. The resolver symlink is part of the same
+        // binding: the byte CAS protects the captured target object, but only
+        // the logical-path check proves the system resolver still uses that
+        // object. Both bindings travel into the transfer critical section and
+        // are re-verified immediately before the vacate and fill; a switch
+        // observed there aborts before publication.
+        let published_slot_verification = published_slot.clone();
+        let logical_path = path.clone();
+        let expected_target = target.clone();
+        let sidecar_for_verification = sidecar.clone();
+        let install_verification = move || {
+            verify_logical_resolver_target(&logical_path, &expected_target)?;
+            if let Some((published, journal_bytes)) = &published_slot_verification {
+                if canonical_target(&sidecar_for_verification) != *published {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         "resolv.conf backup sidecar link retargeted during installation",
                     ));
                 }
-                if read_regular_file_nonblocking(&sidecar, 0, "backup journal")
+                if read_regular_file_nonblocking(&sidecar_for_verification, 0, "backup journal")
                     .ok()
                     .as_deref()
                     != Some(journal_bytes.as_slice())
@@ -5943,12 +6058,10 @@ pub(crate) mod linux {
                         "resolv.conf backup journal changed during installation",
                     ));
                 }
-                Ok(())
             }
-        });
-        let verification_ref = slot_verification
-            .as_ref()
-            .map(|verify| verify as &dyn Fn() -> io::Result<()>);
+            Ok(())
+        };
+        let verification_ref = Some(&install_verification as &dyn Fn() -> io::Result<()>);
         let replace_result = replace_file_if_current_at_verifying_slot(
             &target,
             &path,
@@ -6153,13 +6266,21 @@ pub(crate) mod linux {
             return Ok(None);
         }
         let prospective_frame = guard_content(dns_addr, control.generation());
-        let ownership_lease =
-            acquire_guard_ownership_lease(&canonical_target(&path), &prospective_frame)?;
+        // Capture the resolver target exactly once for the whole install.
+        // The ownership lease pathname, journal target binding and byte-CAS
+        // transaction must all mean the same resolver object; re-resolving
+        // the logical path in any of those stages would let a symlink switch
+        // split ownership from the file actually written.
+        let captured_target = canonical_target(&path);
+        let ownership_lease = acquire_guard_ownership_lease(&captured_target, &prospective_frame)?;
+        #[cfg(test)]
+        maybe_run_after_lease_action_for_test(&path);
         let mut backup = match backup_and_set_controlled_at(
             dns_addr,
             control.generation(),
             path,
             sidecar,
+            &captured_target,
             control,
         ) {
             Ok(backup) => backup,
@@ -6174,7 +6295,7 @@ pub(crate) mod linux {
         // that changed in this window makes the install fail closed through
         // the same cancellation rollback rather than completing a guard whose
         // baseline evidence no longer binds the visible resolver file.
-        if let Err(error) = backup.verify_published_slot() {
+        if let Err(error) = backup.verify_completion_binding() {
             drop(ownership_lease);
             if let Err(rollback_error) = rollback_cancelled_install(&backup) {
                 installation.preserve_residual_exclusions(backup.target.clone());
@@ -6545,14 +6666,15 @@ pub(crate) mod linux {
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
             cancel_before_fill_for_test, cancel_next_write_to_for_test,
             fail_next_archive_read_for_test, fail_next_archive_read_with_einval_for_test,
-            fail_next_archive_scan_dir_for_test,
-            fail_next_dirsync_for_test, fail_next_rename_with_ebusy_for_test,
-            fail_next_transfer_journal_for_test, fail_next_write_to_for_test, install_guard_at,
-            new_fill_stall_gate, replace_during_stable_read_for_test, replace_file_if_current_at,
-            restore_owned, retarget_link_before_fill_for_test, retarget_next_write_link_for_test,
-            rewrite_in_place_during_stable_read_for_test, run_before_fill_for_test,
-            stall_next_fill_for_test, write_backup_journal, write_backup_journal_state,
-            LinuxGuardInstallControl, MARKER,
+            fail_next_archive_scan_dir_for_test, fail_next_dirsync_for_test,
+            fail_next_rename_with_ebusy_for_test, fail_next_transfer_journal_for_test,
+            fail_next_write_to_for_test, install_guard_at, new_fill_stall_gate,
+            replace_during_stable_read_for_test, replace_file_if_current_at, restore_owned,
+            retarget_link_after_fill_for_test, retarget_link_before_fill_for_test,
+            retarget_link_now_for_test, retarget_next_write_link_for_test,
+            rewrite_in_place_during_stable_read_for_test, run_after_lease_for_test,
+            run_before_fill_for_test, stall_next_fill_for_test, write_backup_journal,
+            write_backup_journal_state, LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -10870,6 +10992,128 @@ options edns0
             let _ = fs::remove_dir_all(root);
         }
 
+        /// r36 P1-1 red: the resolver symlink itself is part of the slot
+        /// binding. If it moves from the sampled target A to B after the
+        /// vacate, filling A and reporting success would leave the system
+        /// resolver on B without DNS protection.
+        #[test]
+        fn install_aborts_when_active_resolver_retargets_before_fill() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("active-retarget-before-fill");
+            let real_a = root.join("real-resolv-a");
+            let real_b = root.join("real-resolv-b");
+            let user_a = b"nameserver 192.0.2.1\n";
+            let user_b = b"nameserver 192.0.2.2\n";
+            fs::write(&real_a, user_a).unwrap();
+            fs::write(&real_b, user_b).unwrap();
+            std::os::unix::fs::symlink(&real_a, &active).unwrap();
+            retarget_link_before_fill_for_test(&active, &active, &real_b);
+
+            let control = LinuxGuardInstallControl::new();
+            let install = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let result = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                install,
+                active.clone(),
+                sidecar,
+            );
+
+            assert!(
+                !matches!(&result, Ok(Some(_))),
+                "a guard whose active resolver moved to another target must never report Ready"
+            );
+            assert_eq!(fs::read(&real_a).unwrap(), user_a);
+            assert_eq!(fs::read(&real_b).unwrap(), user_b);
+            assert_eq!(fs::read(&active).unwrap(), user_b);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r36 P1-1 red: completion is part of the same binding proof. A
+        /// retarget after the fill must fail completion and drive the
+        /// existing conditional rollback rather than completing a guard the
+        /// active resolver no longer uses.
+        #[test]
+        fn install_rolls_back_when_active_resolver_retargets_after_fill() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("active-retarget-after-fill");
+            let real_a = root.join("real-resolv-a");
+            let real_b = root.join("real-resolv-b");
+            let user_a = b"nameserver 192.0.2.1\n";
+            let user_b = b"nameserver 192.0.2.2\n";
+            fs::write(&real_a, user_a).unwrap();
+            fs::write(&real_b, user_b).unwrap();
+            std::os::unix::fs::symlink(&real_a, &active).unwrap();
+            retarget_link_after_fill_for_test(&active, &active, &real_b);
+
+            let control = LinuxGuardInstallControl::new();
+            let install = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let result = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                install,
+                active.clone(),
+                sidecar,
+            );
+
+            assert!(
+                !matches!(&result, Ok(Some(_))),
+                "completion must reject a guard frame the logical resolver no longer reaches"
+            );
+            assert_eq!(fs::read(&real_a).unwrap(), user_a);
+            assert_eq!(fs::read(&real_b).unwrap(), user_b);
+            assert_eq!(fs::read(&active).unwrap(), user_b);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r36 P1-1 red: lease acquisition and backup target capture must be
+        /// the same target decision. A switch in the narrow window between
+        /// them otherwise writes B while the ownership lease beside A is the
+        /// liveness proof later rollback logic probes.
+        #[test]
+        fn install_aborts_when_resolver_retargets_between_lease_and_backup_capture() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("active-retarget-after-lease");
+            let real_a = root.join("real-resolv-a");
+            let real_b = root.join("real-resolv-b");
+            let user_a = b"nameserver 192.0.2.1\n";
+            let user_b = b"nameserver 192.0.2.2\n";
+            fs::write(&real_a, user_a).unwrap();
+            fs::write(&real_b, user_b).unwrap();
+            std::os::unix::fs::symlink(&real_a, &active).unwrap();
+            let hook_active = active.clone();
+            let hook_b = real_b.clone();
+            run_after_lease_for_test(
+                &active,
+                Box::new(move || retarget_link_now_for_test(&hook_active, &hook_b)),
+            );
+
+            let control = LinuxGuardInstallControl::new();
+            let install = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let result = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                install,
+                active.clone(),
+                sidecar,
+            );
+
+            assert!(
+                !matches!(&result, Ok(Some(_))),
+                "lease, journal and write transaction must not split across two resolver targets"
+            );
+            assert_eq!(fs::read(&real_a).unwrap(), user_a);
+            assert_eq!(fs::read(&real_b).unwrap(), user_b);
+            assert_eq!(fs::read(&active).unwrap(), user_b);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// r24 P1-2 red: the journal publication binds the logical fixed
         /// sidecar to one canonical object. When the link switches to another
         /// object after that publication committed but before the resolver-file
@@ -11955,11 +12199,13 @@ options edns0
             fail_next_dirsync_for_test(&active);
 
             let control = LinuxGuardInstallControl::new();
+            let captured_target = super::canonical_target(&active);
             let outcome = super::backup_and_set_controlled_at(
                 "198.18.0.2".parse().unwrap(),
                 1,
                 active.clone(),
                 sidecar,
+                &captured_target,
                 &control,
             );
             match outcome {
