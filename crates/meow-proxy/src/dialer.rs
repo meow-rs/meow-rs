@@ -286,6 +286,130 @@ pub trait TcpDialer: Send + Sync {
     }
 }
 
+#[cfg(any(
+    feature = "ss",
+    feature = "hysteria2",
+    feature = "wireguard",
+    feature = "trusttunnel-h3"
+))]
+pub(crate) enum UdpNameFallbackError<E> {
+    /// Local resolution failed after a `Name` target was refused with `Unsupported`.
+    Resolve(E),
+    /// The dialer returned an I/O error (possibly `Unsupported` on a literal target).
+    Dial {
+        #[cfg_attr(
+            not(feature = "ss"),
+            allow(
+                dead_code,
+                reason = "only shadowsocks formats the attempted target in its dial error"
+            )
+        )]
+        target: UdpTarget,
+        error: io::Error,
+    },
+    /// Local resolution returned an empty address list.
+    NoCandidates,
+}
+
+/// Dial a UDP association through `dialer` under a [`crate::group::UdpSelectionLease`]
+/// so a `Name` → resolved `Addr` fallback replays the exact same front group
+/// picks. When `resolve_cosmetic_peer` is true, a successful `Name` dial
+/// best-effort resolves one non-unspecified peer address for logging/quiche
+/// (falling back to `target.write_dst()` if local resolution fails).
+#[cfg(any(
+    feature = "ss",
+    feature = "hysteria2",
+    feature = "wireguard",
+    feature = "trusttunnel-h3"
+))]
+pub(crate) async fn dial_udp_with_name_fallback<F, Fut, E>(
+    dialer: &dyn TcpDialer,
+    target: UdpTarget,
+    internal: bool,
+    resolve_cosmetic_peer: bool,
+    label: &str,
+    mut resolve: F,
+) -> std::result::Result<(Arc<dyn ProxyPacketConn>, UdpTarget, SocketAddr), UdpNameFallbackError<E>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Vec<SocketAddr>, E>>,
+    E: fmt::Display,
+{
+    let mut selection_lease = crate::group::UdpSelectionLease::default();
+    match selection_lease
+        .dial(dialer.dial_udp_conn(target.clone(), internal))
+        .await
+    {
+        Ok(conn) => {
+            let peer = match &target {
+                UdpTarget::Addr(addr) => *addr,
+                UdpTarget::Name { .. } if resolve_cosmetic_peer => match resolve().await {
+                    Ok(addrs) => match addrs.into_iter().next() {
+                        Some(addr) => addr,
+                        None => {
+                            tracing::warn!(
+                                "{label}: front bound {target} but local resolution returned \
+                                 no address — peer addr stays unspecified (inert on the bound conn)"
+                            );
+                            target.write_dst()
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!(
+                            "{label}: front bound {target} but local resolution failed ({e}) — \
+                             peer addr stays unspecified (inert on the bound conn)"
+                        );
+                        target.write_dst()
+                    }
+                },
+                UdpTarget::Name { .. } => target.write_dst(),
+            };
+            Ok((conn, target, peer))
+        }
+        Err(e)
+            if e.kind() == io::ErrorKind::Unsupported
+                && matches!(target, UdpTarget::Name { .. }) =>
+        {
+            let addrs = resolve().await.map_err(UdpNameFallbackError::Resolve)?;
+            let mut last_err: Option<(UdpTarget, io::Error)> = None;
+            for addr in addrs {
+                let candidate = UdpTarget::Addr(addr);
+                match selection_lease
+                    .dial(dialer.dial_udp_conn(candidate.clone(), internal))
+                    .await
+                {
+                    Ok(conn) => return Ok((conn, candidate, addr)),
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                        return Err(UdpNameFallbackError::Dial {
+                            target: candidate,
+                            error: e,
+                        });
+                    }
+                    Err(e) => {
+                        let kept = match last_err {
+                            Some((prev_t, prev_e)) => {
+                                let chosen = MeowError::prefer_errno_io(Some(prev_e), e)
+                                    .expect("prefer_errno_io returns Some when given Some");
+                                // Keep the candidate that corresponds to the preferred error.
+                                let keep_prev = MeowError::io_errno_backed(&chosen)
+                                    && !chosen.to_string().is_empty();
+                                (if keep_prev { prev_t } else { candidate }, chosen)
+                            }
+                            None => (candidate, e),
+                        };
+                        last_err = Some(kept);
+                    }
+                }
+            }
+            match last_err {
+                Some((target, error)) => Err(UdpNameFallbackError::Dial { target, error }),
+                None => Err(UdpNameFallbackError::NoCandidates),
+            }
+        }
+        Err(error) => Err(UdpNameFallbackError::Dial { target, error }),
+    }
+}
+
 /// Direct TCP dialer — the default, equivalent to mihomo's `dialer.NewDialer()`.
 ///
 /// Uses `meow_common::connect_tcp_host` which is resolver-aware and

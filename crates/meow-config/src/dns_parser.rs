@@ -7,7 +7,7 @@ use meow_dns::resolver::{
     FallbackFilter, HostEntry, NameserverPolicy, NameserverPolicyMatcher, PolicyEntry,
 };
 use meow_dns::upstream::{NameServerEntry, NameServerUrl};
-use meow_dns::{DnsClient, HostOrIp, Resolver, SystemHosts};
+use meow_dns::{DnsClient, Resolver, SystemHosts};
 use meow_rules::{DomainKeyDefect, RuleSet, RuleSetBehavior};
 use meow_trie::DomainTrie;
 use std::collections::HashMap;
@@ -141,6 +141,23 @@ async fn parse_dns_with_system_hosts(
     // is still capability-gated below.
     let effective_proxy_policy = active_node_policy(raw).cloned();
 
+    // Pre-parse policy entries once for all static validation scans below
+    // (H3 capability gate, reserved tag check, respect-rules bootstrap check,
+    // and proxied QUIC hostname check). Unparseable entries fail inside
+    // `build_nameserver_policy`.
+    let parsed_main_policy_entries: Vec<NameServerEntry> = effective_policy
+        .iter()
+        .flat_map(|map| map.values())
+        .flat_map(|v| v.as_urls())
+        .filter_map(|raw| NameServerEntry::parse(raw).ok())
+        .collect();
+    let parsed_proxy_policy_entries: Vec<NameServerEntry> = effective_proxy_policy
+        .iter()
+        .flat_map(|map| map.values())
+        .flat_map(|v| v.as_urls())
+        .filter_map(|raw| NameServerEntry::parse(raw).ok())
+        .collect();
+
     // A `prefer-h3` / `?h3=` entry needs a build that can speak QUIC. Reject
     // the config here — client construction would otherwise panic, which is a
     // process abort rather than a config error (ADR-0002 Class A).
@@ -150,24 +167,13 @@ async fn parse_dns_with_system_hosts(
                 |e| matches!(&e.url, meow_dns::NameServerUrl::Https { h3, .. } if h3.is_enabled()),
             )
         };
-        // Parse the effective values instead of matching substrings: the
-        // parser trims the `h3` value, so a hand-written list drifts (and a
-        // miss here reaches the panic in `build_single_resolver_with_proxy`).
-        let policy_asks_h3 = effective_policy.iter().chain(effective_proxy_policy.iter()).any(|map| {
-            map.values().any(|v| {
-                v.as_urls().iter().any(|s| {
-                    NameServerEntry::parse(s).is_ok_and(|e| {
-                        matches!(&e.url, meow_dns::NameServerUrl::Https { h3, .. } if h3.is_enabled())
-                    })
-                })
-            })
-        });
         if asks_h3(&main_urls)
             || asks_h3(&fallback_urls)
             || asks_h3(&default_ns_urls)
             || asks_h3(&proxy_ns_urls)
             || asks_h3(&direct_ns_urls)
-            || policy_asks_h3
+            || asks_h3(&parsed_main_policy_entries)
+            || asks_h3(&parsed_proxy_policy_entries)
         {
             anyhow::bail!(
                 "dns.prefer-h3 / '?h3=' asks for DNS over HTTP/3, which requires a build \
@@ -219,18 +225,10 @@ async fn parse_dns_with_system_hosts(
             (&default_ns_urls, "dns.default-nameserver"),
             (&proxy_ns_urls, "dns.proxy-server-nameserver"),
             (&direct_ns_urls, "dns.direct-nameserver"),
+            (&parsed_main_policy_entries, "dns.nameserver-policy"),
+            (&parsed_proxy_policy_entries, "dns.nameserver-policy"),
         ] {
             reject_reserved_proxy_tag(entries, key)?;
-        }
-        for map in effective_policy.iter().chain(effective_proxy_policy.iter()) {
-            for value in map.values() {
-                for raw in value.as_urls() {
-                    // Unparseable entries fail the build elsewhere.
-                    if let Ok(entry) = NameServerEntry::parse(raw) {
-                        reject_reserved_proxy_tag(&[entry], "dns.nameserver-policy")?;
-                    }
-                }
-            }
         }
         // Fail closed (mihomo parity — config.go hard-requires
         // default-nameserver for any dns.enable): without a
@@ -274,23 +272,7 @@ async fn parse_dns_with_system_hosts(
             };
             scan(&main_urls, "dns.nameserver");
             scan(&fallback_urls, "dns.fallback");
-            if let Some(policy_map) = effective_policy.as_ref() {
-                'outer: for value in policy_map.values() {
-                    for raw in value.as_urls() {
-                        if offender.is_some() {
-                            break 'outer;
-                        }
-                        // Unparseable entries fail the build elsewhere.
-                        if let Ok(entry) = NameServerEntry::parse(raw) {
-                            if !tag_resolves(&entry) {
-                                if let Some(host) = entry.url.needs_bootstrap() {
-                                    offender = Some(("dns.nameserver-policy", host.to_string()));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            scan(&parsed_main_policy_entries, "dns.nameserver-policy");
             if let Some((key, host)) = offender {
                 anyhow::bail!(
                     "dns.respect-rules is on and '{key}' carries hostname upstream '{host}' \
@@ -355,17 +337,10 @@ async fn parse_dns_with_system_hosts(
         .chain(default_ns_urls.iter())
         .chain(proxy_ns_urls.iter())
         .chain(direct_ns_urls.iter())
+        .chain(parsed_main_policy_entries.iter())
+        .chain(parsed_proxy_policy_entries.iter())
     {
         reject_proxied_quic_hostname(entry)?;
-    }
-    for map in effective_policy.iter().chain(effective_proxy_policy.iter()) {
-        for value in map.values() {
-            for url in value.as_urls() {
-                if let Ok(entry) = NameServerEntry::parse(url) {
-                    reject_proxied_quic_hostname(&entry)?;
-                }
-            }
-        }
     }
 
     let mode = match dns.enhanced_mode.as_deref() {
@@ -382,7 +357,7 @@ async fn parse_dns_with_system_hosts(
     };
 
     let listen_addr = crate::parse_optional_socket_addr("dns.listen", dns.listen.as_deref())?;
-    let hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
+    let hosts = Arc::new(build_hosts_trie(raw.hosts.as_ref(), strict)?);
 
     // One shared runtime system-hosts store for the entire config generation
     // so main, proxy-server, respect-rules bootstrap, and direct resolvers
@@ -396,8 +371,8 @@ async fn parse_dns_with_system_hosts(
     // fallback; its dedicated policy never affects ordinary queries.
     // Hostname URLs bootstrap via default-nameserver exactly
     // like the main list. Hosts entries still apply (mihomo checks its global
-    // hosts table before consulting any resolver), so it gets its own copy of
-    // the hosts trie — DomainTrie is not Clone, hence the rebuild.
+    // hosts table before consulting any resolver), sharing the built hosts trie
+    // via `Arc`.
     let proxy_resolver = if proxy_ns_urls.is_empty() {
         None
     } else {
@@ -435,13 +410,12 @@ async fn parse_dns_with_system_hosts(
         } else {
             None
         };
-        let proxy_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
         let mut proxy_resolver = Resolver::new_with_bootstrap_with_proxies(
             proxy_ns_urls,
             vec![],
             default_ns_urls.clone(),
             DnsMode::Normal,
-            proxy_hosts,
+            Arc::clone(&hosts),
             use_hosts,
             crate::effective_ipv6(raw.ipv6),
             proxy_policy,
@@ -467,13 +441,12 @@ async fn parse_dns_with_system_hosts(
     // need this resolver (a rule-routed hostname upstream), so a missing
     // resolver here can never be reached by one.
     let respect_rules_bootstrap = if respect_rules && !default_ns_urls.is_empty() {
-        let bootstrap_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
         let mut bootstrap = Resolver::new_with_bootstrap_with_proxies(
             default_ns_urls.clone(),
             vec![],
             vec![],
             DnsMode::Normal,
-            bootstrap_hosts,
+            Arc::clone(&hosts),
             use_hosts,
             // Deliberately dual-stack, ignoring the user `ipv6`
             // preference — the repo invariant for DNS-infrastructure
@@ -559,13 +532,12 @@ async fn parse_dns_with_system_hosts(
             }
             _ => None,
         };
-        let direct_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
         let mut direct = Resolver::new_with_bootstrap_with_proxies(
             direct_ns_urls,
             vec![],
             default_ns_urls.clone(),
             DnsMode::Normal,
-            direct_hosts,
+            Arc::clone(&hosts),
             use_hosts,
             crate::effective_ipv6(raw.ipv6),
             direct_policy,
@@ -1604,28 +1576,8 @@ fn offline_policy_url(
     url_str: &str,
     bootstrap_clients: &[Arc<DnsClient>],
 ) -> Option<NameServerUrl> {
-    let host = match &url {
-        NameServerUrl::Udp {
-            addr: HostOrIp::Host(host),
-            ..
-        }
-        | NameServerUrl::Tcp {
-            addr: HostOrIp::Host(host),
-            ..
-        }
-        | NameServerUrl::Tls {
-            addr: HostOrIp::Host(host),
-            ..
-        }
-        | NameServerUrl::Https {
-            addr: HostOrIp::Host(host),
-            ..
-        }
-        | NameServerUrl::Quic {
-            addr: HostOrIp::Host(host),
-            ..
-        } => host.clone(),
-        _ => return Some(url),
+    let Some(host) = url.needs_bootstrap() else {
+        return Some(url);
     };
     if bootstrap_clients.is_empty() {
         warn!(
@@ -1636,40 +1588,7 @@ fn offline_policy_url(
         return None;
     }
     let placeholder = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
-    Some(match url {
-        NameServerUrl::Udp { port, .. } => NameServerUrl::Udp {
-            addr: HostOrIp::Ip(placeholder),
-            port,
-        },
-        NameServerUrl::Tcp { port, .. } => NameServerUrl::Tcp {
-            addr: HostOrIp::Ip(placeholder),
-            port,
-        },
-        NameServerUrl::Tls { port, sni, .. } => NameServerUrl::Tls {
-            addr: HostOrIp::Ip(placeholder),
-            port,
-            sni,
-        },
-        NameServerUrl::Https {
-            port,
-            path,
-            sni,
-            h3,
-            ..
-        } => NameServerUrl::Https {
-            addr: HostOrIp::Ip(placeholder),
-            port,
-            path,
-            sni,
-            h3,
-        },
-        NameServerUrl::Quic { port, sni, .. } => NameServerUrl::Quic {
-            addr: HostOrIp::Ip(placeholder),
-            port,
-            sni,
-        },
-        other => other,
-    })
+    Some(url.with_ip(placeholder))
 }
 
 async fn resolve_policy_hostname_url(
@@ -1678,64 +1597,12 @@ async fn resolve_policy_hostname_url(
     url_str: &str,
     bootstrap_clients: &[Arc<DnsClient>],
 ) -> Option<NameServerUrl> {
-    match url {
-        NameServerUrl::Udp {
-            addr: HostOrIp::Host(host),
-            port,
-        } => resolve_policy_host(key, url_str, &host, bootstrap_clients)
-            .await
-            .map(|ip| NameServerUrl::Udp {
-                addr: HostOrIp::Ip(ip),
-                port,
-            }),
-        NameServerUrl::Tcp {
-            addr: HostOrIp::Host(host),
-            port,
-        } => resolve_policy_host(key, url_str, &host, bootstrap_clients)
-            .await
-            .map(|ip| NameServerUrl::Tcp {
-                addr: HostOrIp::Ip(ip),
-                port,
-            }),
-        NameServerUrl::Tls {
-            addr: HostOrIp::Host(host),
-            port,
-            sni,
-        } => resolve_policy_host(key, url_str, &host, bootstrap_clients)
-            .await
-            .map(|ip| NameServerUrl::Tls {
-                addr: HostOrIp::Ip(ip),
-                port,
-                sni,
-            }),
-        NameServerUrl::Https {
-            addr: HostOrIp::Host(host),
-            port,
-            path,
-            sni,
-            h3,
-        } => resolve_policy_host(key, url_str, &host, bootstrap_clients)
-            .await
-            .map(|ip| NameServerUrl::Https {
-                addr: HostOrIp::Ip(ip),
-                port,
-                path,
-                sni,
-                h3,
-            }),
-        NameServerUrl::Quic {
-            addr: HostOrIp::Host(host),
-            port,
-            sni,
-        } => resolve_policy_host(key, url_str, &host, bootstrap_clients)
-            .await
-            .map(|ip| NameServerUrl::Quic {
-                addr: HostOrIp::Ip(ip),
-                port,
-                sni,
-            }),
-        other => Some(other),
-    }
+    let Some(host) = url.needs_bootstrap().map(str::to_owned) else {
+        return Some(url);
+    };
+    resolve_policy_host(key, url_str, &host, bootstrap_clients)
+        .await
+        .map(|ip| url.with_ip(ip))
 }
 
 async fn resolve_policy_host(

@@ -457,64 +457,44 @@ impl ShadowsocksAdapter {
         target: UdpTarget,
         internal: bool,
     ) -> Result<(Arc<dyn ProxyPacketConn>, UdpTarget)> {
-        let mut selection_lease = crate::group::UdpSelectionLease::default();
-        match selection_lease
-            .dial(self.core.dialer.dial_udp_conn(target.clone(), internal))
-            .await
-        {
-            Ok(conn) => Ok((conn, target)),
-            // The dialer maps front `NotSupported`/`UdpNotSupported` to
-            // `ErrorKind::Unsupported` — a capability refusal, not a
-            // transport failure: `NotSupported` stays exempt from
-            // dead-marking (a UDP-less front must not cost the node its
-            // health), and every candidate would fail the same way.
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => match &target {
-                UdpTarget::Addr(_) => Err(MeowError::NotSupported(format!(
-                    "ss udp via dialer-proxy {target}: {e}"
-                ))),
-                UdpTarget::Name { host, port } => {
-                    let candidates =
-                        meow_common::resolve_host_all(host, *port)
-                            .await
-                            .map_err(|e| {
-                                MeowError::io_with(&format!("ss udp lookup {host}:{port}"), e)
-                            })?;
-                    let mut last_err = None;
-                    for remote in candidates {
-                        match selection_lease
-                            .dial(
-                                self.core
-                                    .dialer
-                                    .dial_udp_conn(UdpTarget::Addr(remote), internal),
-                            )
-                            .await
-                        {
-                            Ok(conn) => return Ok((conn, UdpTarget::Addr(remote))),
-                            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                                return Err(MeowError::NotSupported(format!(
-                                    "ss udp via dialer-proxy {remote}: {e}"
-                                )));
-                            }
-                            Err(e) => {
-                                last_err = MeowError::prefer_errno(
-                                    last_err,
-                                    MeowError::io_with(
-                                        &format!("ss udp via dialer-proxy {remote}"),
-                                        e,
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    Err(last_err.unwrap_or_else(|| {
-                        MeowError::Proxy("ss udp via dialer-proxy: no candidates".into())
-                    }))
+        let target_for_resolve = target.clone();
+        match crate::dialer::dial_udp_with_name_fallback(
+            self.core.dialer.as_ref(),
+            target,
+            internal,
+            false,
+            "ss udp",
+            || {
+                let target = target_for_resolve.clone();
+                async move {
+                    let UdpTarget::Name { host, port } = target else {
+                        unreachable!("resolve only runs for UdpTarget::Name");
+                    };
+                    meow_common::resolve_host_all(&host, port)
+                        .await
+                        .map_err(|e| MeowError::io_with(&format!("ss udp lookup {host}:{port}"), e))
                 }
             },
-            Err(e) => Err(MeowError::io_with(
-                &format!("ss udp via dialer-proxy {target}"),
-                e,
+        )
+        .await
+        {
+            Ok((conn, bound, _)) => Ok((conn, bound)),
+            Err(crate::dialer::UdpNameFallbackError::Resolve(e)) => Err(e),
+            Err(crate::dialer::UdpNameFallbackError::NoCandidates) => Err(MeowError::Proxy(
+                "ss udp via dialer-proxy: no candidates".into(),
             )),
+            Err(crate::dialer::UdpNameFallbackError::Dial { target, error }) => {
+                if error.kind() == std::io::ErrorKind::Unsupported {
+                    Err(MeowError::NotSupported(format!(
+                        "ss udp via dialer-proxy {target}: {error}"
+                    )))
+                } else {
+                    Err(MeowError::io_with(
+                        &format!("ss udp via dialer-proxy {target}"),
+                        error,
+                    ))
+                }
+            }
         }
     }
 }

@@ -392,71 +392,25 @@ async fn dial_server_association(
     dialer: &Arc<dyn TcpDialer>,
 ) -> Result<(Arc<dyn ProxyPacketConn>, SocketAddr)> {
     let target = UdpTarget::named(&server.host, server.port);
-    // `internal` stays false on every dial below: this association is the
-    // only dial signal a lazy front hop sees for the QUIC connection's
-    // whole lifetime — marking it internal would leave the front
-    // permanently "unused" while user traffic flows (issue #555 boundary,
-    // the same rule `ProxyDialer::dial_udp_endpoint` documents).
-    let mut selection_lease = crate::group::UdpSelectionLease::default();
-    match selection_lease
-        .dial(dialer.dial_udp_conn(target.clone(), false))
-        .await
+    // `internal` stays false: this association is the only dial signal a lazy
+    // front hop sees for the QUIC connection's whole lifetime (issue #555).
+    match crate::dialer::dial_udp_with_name_fallback(
+        dialer.as_ref(),
+        target,
+        false,
+        true,
+        "hysteria2",
+        || resolve_server_host(server),
+    )
+    .await
     {
-        Ok(conn) => {
-            let peer = match &target {
-                UdpTarget::Addr(addr) => *addr,
-                UdpTarget::Name { .. } => match resolve_server_host(server).await {
-                    Ok(addrs) => match addrs.into_iter().next() {
-                        Some(addr) => addr,
-                        None => {
-                            warn!(
-                                "hysteria2: front bound {target} but local resolution \
-                                     returned no address — peer addr stays unspecified \
-                                     (inert on the bound conn)"
-                            );
-                            target.write_dst()
-                        }
-                    },
-                    Err(e) => {
-                        warn!(
-                            "hysteria2: front bound {target} but local resolution \
-                                 failed ({e}) — peer addr stays unspecified (inert on \
-                                 the bound conn)"
-                        );
-                        target.write_dst()
-                    }
-                },
-            };
-            Ok((conn, peer))
-        }
-        Err(e)
-            if e.kind() == std::io::ErrorKind::Unsupported
-                && matches!(target, UdpTarget::Name { .. }) =>
-        {
-            let addrs = resolve_server_host(server).await?;
-            let mut last_err: Option<std::io::Error> = None;
-            let mut bound = None;
-            for addr in addrs {
-                match selection_lease
-                    .dial(dialer.dial_udp_conn(UdpTarget::Addr(addr), false))
-                    .await
-                {
-                    Ok(conn) => {
-                        bound = Some((conn, addr));
-                        break;
-                    }
-                    Err(e) => last_err = meow_common::MeowError::prefer_errno_io(last_err, e),
-                }
-            }
-            bound.ok_or_else(|| match last_err {
-                Some(e) => Error::Io(e),
-                None => Error::Resolve(format!(
-                    "hysteria2: {}:{} resolved to no address",
-                    server.host, server.port
-                )),
-            })
-        }
-        Err(e) => Err(Error::Io(e)),
+        Ok((conn, _, peer)) => Ok((conn, peer)),
+        Err(crate::dialer::UdpNameFallbackError::Resolve(e)) => Err(e),
+        Err(crate::dialer::UdpNameFallbackError::Dial { error, .. }) => Err(Error::Io(error)),
+        Err(crate::dialer::UdpNameFallbackError::NoCandidates) => Err(Error::Resolve(format!(
+            "hysteria2: {}:{} resolved to no address",
+            server.host, server.port
+        ))),
     }
 }
 

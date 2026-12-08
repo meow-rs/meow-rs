@@ -373,49 +373,25 @@ fn udp_selection_prime_active() -> bool {
 /// hops are not counted identically by the real dial guard — an approximate
 /// cap could again prime a member the real dial cannot use.
 pub(crate) fn prime_udp_selection_shape_sync(proxy: &dyn ProxyAdapter, metadata: &Metadata) {
-    fn prime_one(
-        proxy: &dyn ProxyAdapter,
-        metadata: &Metadata,
-        visited: &mut std::collections::HashSet<usize>,
-    ) {
-        let identity = proxy as *const dyn ProxyAdapter as *const () as usize;
-        if !visited.insert(identity) {
-            return;
-        }
-        if proxy.prime_udp_selection_shape(metadata) {
-            return;
-        }
-        let mut member = proxy.unwrap_proxy(metadata, true);
-        while let Some(current) = member {
-            let identity = current.as_ref() as *const dyn ProxyAdapter as *const () as usize;
-            if !visited.insert(identity) {
-                return;
-            }
-            if current.prime_udp_selection_shape(metadata) {
-                return;
-            }
-            member = current.unwrap_proxy(metadata, true);
-        }
-    }
-
     let mut visited = std::collections::HashSet::new();
-    prime_one(proxy, metadata, &mut visited);
+    let mut current: Option<Arc<dyn Proxy>> = None;
     loop {
-        let next = PRIME_DEFERRED.with(|deferred| deferred.borrow_mut().pop());
-        let Some(next) = next else { break };
-        prime_one(next.as_ref(), metadata, &mut visited);
+        let adapter: &dyn ProxyAdapter = match current.as_deref() {
+            Some(p) => p,
+            None => proxy,
+        };
+        let identity = adapter as *const dyn ProxyAdapter as *const () as usize;
+        if !visited.insert(identity) {
+            break;
+        }
+        current = match adapter.prime_udp_selection_shape(metadata) {
+            Some(next) => next,
+            None => adapter.unwrap_proxy(metadata, true),
+        };
+        if current.is_none() {
+            break;
+        }
     }
-}
-
-std::thread_local! {
-    static PRIME_DEFERRED: RefCell<Vec<Arc<dyn Proxy>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Defer a registry-resolved front/exit while the iterative priming walk
-/// owns control flow. Hooks are synchronous trait methods; returning work to
-/// the caller is what keeps the traversal itself iterative.
-pub(crate) fn defer_udp_selection_prime(proxy: Arc<dyn Proxy>) {
-    PRIME_DEFERRED.with(|deferred| deferred.borrow_mut().push(proxy));
 }
 
 pub async fn prime_udp_selection_shape(proxy: &dyn ProxyAdapter, metadata: &Metadata) {

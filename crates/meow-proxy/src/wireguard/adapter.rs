@@ -346,92 +346,28 @@ impl WireGuardAdapter {
         // leave the front permanently "unused" while user traffic flows
         // (issue #555 boundary — the same rule `ProxyDialer`'s kcptun
         // `dial_udp_endpoint` arm documents in dialer.rs).
-        let mut selection_lease = crate::group::UdpSelectionLease::default();
-        let (conn, endpoint_addr) = match selection_lease
-            .dial(dialer.dial_udp_conn(target.clone(), false))
-            .await
+        let label = format!("wireguard {}", self.config.name);
+        let (conn, endpoint_addr) = match crate::dialer::dial_udp_with_name_fallback(
+            dialer.as_ref(),
+            target,
+            false,
+            true,
+            &label,
+            || self.resolve_checked(&self.config.server, self.config.port),
+        )
+        .await
         {
-            Ok(conn) => {
-                let endpoint_addr = match &target {
-                    UdpTarget::Addr(addr) => *addr,
-                    UdpTarget::Name { .. } => {
-                        // The front resolved the endpoint with its own
-                        // view and bound the conn to it — its
-                        // `write_packet` ignores the stamped addr, so this
-                        // never reaches the wire. It still feeds the TX
-                        // bridge's defensive arg and the pump's warn logs,
-                        // so stamp a real candidate from a local
-                        // resolution rather than `write_dst`'s unspecified
-                        // placeholder. A failed local lookup must not
-                        // unbind a dial that succeeded — the placeholder
-                        // is inert on a bound conn; warn and keep it.
-                        match self
-                            .resolve_checked(&self.config.server, self.config.port)
-                            .await
-                        {
-                            Ok(addrs) => match addrs.into_iter().next() {
-                                Some(addr) => addr,
-                                None => {
-                                    warn!(
-                                        "wireguard {}: front bound {target} but local \
-                                         resolution returned no address — endpoint_addr \
-                                         stays unspecified (inert on the bound conn)",
-                                        self.config.name
-                                    );
-                                    target.write_dst()
-                                }
-                            },
-                            Err(e) => {
-                                warn!(
-                                    "wireguard {}: front bound {target} but local \
-                                     resolution failed ({e}) — endpoint_addr stays \
-                                     unspecified (inert on the bound conn)",
-                                    self.config.name
-                                );
-                                target.write_dst()
-                            }
-                        }
-                    }
-                };
-                (conn, endpoint_addr)
+            Ok((conn, _, peer)) => (conn, peer),
+            Err(crate::dialer::UdpNameFallbackError::Resolve(e)) => return Err(e),
+            Err(crate::dialer::UdpNameFallbackError::Dial { error, .. }) => {
+                return Err(MeowError::Io(error));
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::Unsupported
-                    && matches!(target, UdpTarget::Name { .. }) =>
-            {
-                let endpoints = self
-                    .resolve_checked(&self.config.server, self.config.port)
-                    .await?;
-                let mut last_err: Option<std::io::Error> = None;
-                let mut bound = None;
-                for addr in endpoints {
-                    // `internal` false here too — same association, same
-                    // lazy-front accounting rule as the `Name` dial above.
-                    match selection_lease
-                        .dial(dialer.dial_udp_conn(UdpTarget::Addr(addr), false))
-                        .await
-                    {
-                        Ok(conn) => {
-                            bound = Some((conn, addr));
-                            break;
-                        }
-                        Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
-                    }
-                }
-                match bound {
-                    Some(v) => v,
-                    None => {
-                        return Err(match last_err {
-                            Some(e) => MeowError::Io(e),
-                            None => MeowError::Proxy(format!(
-                                "wireguard {}: no usable endpoint address",
-                                self.config.name
-                            )),
-                        });
-                    }
-                }
+            Err(crate::dialer::UdpNameFallbackError::NoCandidates) => {
+                return Err(MeowError::Proxy(format!(
+                    "wireguard {}: no usable endpoint address",
+                    self.config.name
+                )));
             }
-            Err(e) => return Err(MeowError::Io(e)),
         };
         let local_addr = conn.local_addr().unwrap_or_else(|_| {
             warn!(

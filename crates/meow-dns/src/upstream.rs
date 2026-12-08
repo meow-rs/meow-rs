@@ -476,6 +476,46 @@ impl NameServerUrl {
         }
     }
 
+    /// Replace the host/IP address slot with a resolved IP literal, preserving
+    /// scheme, port, SNI, path, and H3 policy. `System` and `RCode` are
+    /// returned unchanged.
+    pub fn with_ip(self, ip: IpAddr) -> Self {
+        match self {
+            NameServerUrl::Udp { port, .. } => NameServerUrl::Udp {
+                addr: HostOrIp::Ip(ip),
+                port,
+            },
+            NameServerUrl::Tcp { port, .. } => NameServerUrl::Tcp {
+                addr: HostOrIp::Ip(ip),
+                port,
+            },
+            NameServerUrl::Tls { port, sni, .. } => NameServerUrl::Tls {
+                addr: HostOrIp::Ip(ip),
+                port,
+                sni,
+            },
+            NameServerUrl::Https {
+                port,
+                path,
+                sni,
+                h3,
+                ..
+            } => NameServerUrl::Https {
+                addr: HostOrIp::Ip(ip),
+                port,
+                path,
+                sni,
+                h3,
+            },
+            NameServerUrl::Quic { port, sni, .. } => NameServerUrl::Quic {
+                addr: HostOrIp::Ip(ip),
+                port,
+                sni,
+            },
+            other @ (NameServerUrl::System | NameServerUrl::RCode { .. }) => other,
+        }
+    }
+
     /// Returns true if this is a plain (non-encrypted) nameserver.
     pub fn is_plain(&self) -> bool {
         matches!(
