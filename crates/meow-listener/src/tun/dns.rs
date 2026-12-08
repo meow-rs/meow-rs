@@ -4166,24 +4166,6 @@ pub(crate) mod linux {
         }
     }
 
-    fn remove_owned_backup_journal(path: &Path, frame_bytes: &[u8]) {
-        // Verify and delete must concern the same object. Resolving only
-        // after the read would let an external manager's atomic link switch
-        // retarget the deletion onto a different canonical file — possibly
-        // the only recovery journal of another still-guarded target — and
-        // even on the resolved canonical object a bare read-then-delete can
-        // still be retargeted by an atomic replacement between the two
-        // operations. The vacate algebra above closes both windows. The
-        // atomic writer replaces the canonical object the sidecar path
-        // resolves to, so cleanup removes that object and never the link:
-        // deleting the link would flip archive derivation back to the
-        // logical layout and strand every target-keyed archive written
-        // while the link was alive; a dangling link keeps resolving to the
-        // same canonical pathname.
-        let resolved = canonical_target(path);
-        vacate_verify_delete(&resolved, |bytes| bytes == frame_bytes);
-    }
-
     fn remove_consumed_archive(path: &Path, frame_bytes: &[u8]) {
         vacate_verify_delete(path, |bytes| bytes == frame_bytes);
     }
@@ -5763,8 +5745,8 @@ pub(crate) mod linux {
                     && sidecar_written
                     && !fixed_journal_preexisted
                 {
-                    if let Some((_, frame_bytes)) = &published_slot {
-                        remove_owned_backup_journal(&sidecar, frame_bytes);
+                    if let Some((published, frame_bytes)) = &published_slot {
+                        vacate_verify_delete(published, |bytes| bytes == frame_bytes);
                     }
                     // The first-install archive is deliberately not removed
                     // here: cancellation preserves crash evidence for manual
@@ -5839,11 +5821,16 @@ pub(crate) mod linux {
             // The sidecar pathname is shared across every resolv.conf target
             // the symlink may have pointed at over time. Consume only the
             // byte-exact frame whose publication or adoption this install
-            // carried through the transaction; similarly decodable frames are
-            // recovery data for someone else, so preservation beats cleanup.
+            // carried through the transaction, at exactly the canonical path
+            // its publication recorded: re-resolving the logical link at
+            // cleanup time would retarget the deletion onto whatever object
+            // a later link switch now points at — a copy this install never
+            // published — while the original publication stays behind.
+            // Similarly decodable frames anywhere else are recovery data for
+            // someone else, so preservation beats cleanup.
             if backup.sidecar_written || backup.fixed_journal_preexisted {
-                if let Some((_, frame_bytes)) = &backup.published_journal_slot {
-                    remove_owned_backup_journal(&backup.sidecar, frame_bytes);
+                if let Some((published, frame_bytes)) = &backup.published_journal_slot {
+                    vacate_verify_delete(published, |bytes| bytes == frame_bytes);
                 }
             }
             // The owned archive is consumed at exactly the path its
@@ -5893,8 +5880,8 @@ pub(crate) mod linux {
         // The byte-binding write only re-cemented its attribution; deleting
         // it here would destroy the recovery record it predates.
         if backup.sidecar_written && !backup.fixed_journal_preexisted {
-            if let Some((_, frame_bytes)) = &backup.published_journal_slot {
-                remove_owned_backup_journal(&backup.sidecar, frame_bytes);
+            if let Some((published, frame_bytes)) = &backup.published_journal_slot {
+                vacate_verify_delete(published, |bytes| bytes == frame_bytes);
             }
             // Cold archives are deliberately content-keyed and no-overwrite.
             // Cancellation preserves this install's copy as crash evidence;
@@ -11997,6 +11984,52 @@ options edns0
             assert!(
                 cold_copy.exists(),
                 "restore must not scan indexed directories for byte-identical copies"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r34 P1-3 red: restore cleanup must consume the fixed journal at
+        /// exactly the canonical path this install recorded at publication,
+        /// never by re-resolving the logical sidecar link at cleanup time.
+        /// Once the install has committed, an operator copy of the fixed
+        /// journal in another directory — with the link retargeted onto it —
+        /// is external evidence this install never published: byte identity
+        /// is not ownership. Only the recorded publication object may be
+        /// consumed, and the operator's copy must survive untouched.
+        #[test]
+        fn restore_consumes_the_recorded_fixed_slot_not_the_retargeted_copy() {
+            let (root, active, sidecar) = fixture("restore-recorded-fixed-slot");
+            let real_a = root.join("real-a-journal");
+            let operator_dir = root.join("operator-copies");
+            fs::create_dir(&operator_dir).unwrap();
+            let real_b = operator_dir.join("copied-journal");
+            let user = b"nameserver 192.0.2.1\n";
+            fs::write(&active, user).unwrap();
+            std::os::unix::fs::symlink(&real_a, &sidecar).unwrap();
+
+            let backup =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 1, active, sidecar.clone())
+                    .unwrap();
+            assert!(
+                real_a.exists(),
+                "the journal must be published on the canonical object the link resolved to"
+            );
+            let published = fs::read(&real_a).unwrap();
+            // The operator copies the fixed journal elsewhere and retargets
+            // the sidecar link after the install committed.
+            fs::write(&real_b, &published).unwrap();
+            fs::remove_file(&sidecar).unwrap();
+            std::os::unix::fs::symlink(&real_b, &sidecar).unwrap();
+
+            assert!(super::restore_unlocked(&backup).unwrap());
+            assert!(
+                !real_a.exists(),
+                "the recorded publication object is the only fixed-slot copy restore may consume"
+            );
+            assert_eq!(
+                fs::read(&real_b).unwrap(),
+                published,
+                "the operator copy at the retargeted location is external evidence and must survive"
             );
             let _ = fs::remove_dir_all(root);
         }
