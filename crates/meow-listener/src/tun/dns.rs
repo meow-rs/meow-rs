@@ -826,7 +826,10 @@ mod windows {
                 "G1|Ethernet|static|::1\nG2|Ethernet 2|static|2400:3200::1",
                 "::1",
             );
-            assert_eq!(kept, "G1|Ethernet|reset|\nG2|Ethernet 2|static|2400:3200::1");
+            assert_eq!(
+                kept,
+                "G1|Ethernet|reset|\nG2|Ethernet 2|static|2400:3200::1"
+            );
         }
 
         #[test]
@@ -1451,7 +1454,8 @@ mod macos {
                         )));
                     }
                     Ok(ConditionalWriteOutcome::Written)
-                })();
+                })(
+                );
                 api.release_object(protocol as CFTypeRef);
                 write_result
             })();
@@ -1506,14 +1510,14 @@ mod macos {
                         service_ids
                             .iter()
                             .map(|id| {
-                            (
-                                (*id).to_string(),
-                                FakeService {
-                                    has_protocol: true,
-                                    servers: Vec::new(),
-                                },
-                            )
-                        })
+                                (
+                                    (*id).to_string(),
+                                    FakeService {
+                                        has_protocol: true,
+                                        servers: Vec::new(),
+                                    },
+                                )
+                            })
                             .collect(),
                     ),
                     writes: Mutex::new(Vec::new()),
@@ -8457,8 +8461,7 @@ pub(crate) mod linux {
                 .unwrap()
                 .expect("the linked fixed journal must decode");
 
-            super::archive_backup_journal_evidence(&logical_sidecar, &fixed)
-                .unwrap();
+            super::archive_backup_journal_evidence(&logical_sidecar, &fixed).unwrap();
             let archive = super::target_archive_path(&logical_sidecar, &target_x_bytes);
             assert_eq!(archive.parent(), Some(backup_dir.as_path()));
             assert!(archive.exists());
@@ -8589,8 +8592,7 @@ pub(crate) mod linux {
             let foreign = b"foreign evidence that must survive\n".to_vec();
             fs::write(&primary, &foreign).unwrap();
 
-            super::archive_backup_journal_evidence(&sidecar, &journal)
-            .unwrap();
+            super::archive_backup_journal_evidence(&sidecar, &journal).unwrap();
 
             assert_eq!(
                 fs::read(&primary).unwrap(),
@@ -8779,8 +8781,7 @@ pub(crate) mod linux {
             fail_next_write_to_for_test(&super::archive_dir_index_path(&logical_sidecar));
 
             assert!(
-                super::archive_backup_journal_evidence(&logical_sidecar, &fixed)
-                    .is_err(),
+                super::archive_backup_journal_evidence(&logical_sidecar, &fixed).is_err(),
                 "an archive directory that cannot be indexed must fail loudly"
             );
             assert!(
@@ -11799,8 +11800,12 @@ options edns0
         fn raw_einval_is_not_the_non_regular_file_sentinel() {
             let (root, _active, sidecar) = fixture("archive-read-einval-classification");
             let archive = root.join("resolv.conf.meow-backup.target-archive");
-            fs::write(&archive, b"journal
-").unwrap();
+            fs::write(
+                &archive,
+                b"journal
+",
+            )
+            .unwrap();
             fail_next_archive_read_with_einval_for_test(&archive);
             let error = super::read_backup_journal_with_bytes(&archive)
                 .expect_err("raw EINVAL must not be classified as a non-regular file");
@@ -11871,9 +11876,7 @@ options edns0
             let result =
                 backup_and_set_at("198.18.0.2".parse().unwrap(), 6, active.clone(), sidecar);
             let Err(error) = result else {
-                panic!(
-                    "a truncated archive index must fail recovery, not search a path prefix"
-                );
+                panic!("a truncated archive index must fail recovery, not search a path prefix");
             };
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
             assert_eq!(fs::read(&active).unwrap(), visible);
