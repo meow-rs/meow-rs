@@ -129,9 +129,9 @@ const FIREFOX: FingerprintParams = FingerprintParams {
     ..FIREFOX_120
 };
 
-/// Safari 16 / safari16 alias.
+/// Safari 16 / `safari16`.
 /// Reference: u_parrots.go lines ~1851, HelloSafari_16_0.
-const SAFARI: FingerprintParams = FingerprintParams {
+const SAFARI_16: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES256-GCM-SHA384:\
                   ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-CHACHA20-POLY1305:\
@@ -164,10 +164,17 @@ const SAFARI: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha1",
 };
 
-/// iOS 14.
+/// Unversioned `safari`: the Safari 16 parrot with the hybrid key share
+/// current Safari sends ahead of X25519.
+const SAFARI: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..SAFARI_16
+};
+
+/// iOS 14 / `ios14`.
 /// Reference: u_parrots.go lines ~1510, HelloIOS_14.
 /// Cipher and curve list is identical to Safari 16; sigalg order differs.
-const IOS: FingerprintParams = FingerprintParams {
+const IOS_14: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES256-GCM-SHA384:\
                   ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-CHACHA20-POLY1305:\
@@ -198,6 +205,13 @@ const IOS: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha384:\
                    rsa_pkcs1_sha512:\
                    rsa_pkcs1_sha1",
+};
+
+/// Unversioned `ios`: the iOS 14 parrot with the hybrid key share current
+/// iOS sends ahead of X25519. Cipher and sigalg lists stay the iOS 14 parrot.
+const IOS: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..IOS_14
 };
 
 /// Android 11 OkHttp.
@@ -230,10 +244,10 @@ const ANDROID: FingerprintParams = FingerprintParams {
                    rsa_pkcs1_sha512",
 };
 
-/// Edge 85 (Chrome 83 base).
+/// Edge 85 / `edge85` (Chrome 83 base).
 /// Reference: u_parrots.go lines ~1641, HelloEdge_85 / HelloChrome_83.
 /// GREASE enabled; extension permutation absent (pre-Chrome-106).
-const EDGE: FingerprintParams = FingerprintParams {
+const EDGE_85: FingerprintParams = FingerprintParams {
     cipher_list: "ECDHE-ECDSA-AES128-GCM-SHA256:\
                   ECDHE-RSA-AES128-GCM-SHA256:\
                   ECDHE-ECDSA-AES256-GCM-SHA384:\
@@ -258,6 +272,13 @@ const EDGE: FingerprintParams = FingerprintParams {
                    rsa_pss_rsae_sha512:\
                    rsa_pkcs1_sha512:\
                    rsa_pkcs1_sha1",
+};
+
+/// Unversioned `edge`: the Edge 85 parrot with the hybrid key share current
+/// Edge sends ahead of X25519. GREASE and the cipher list stay the Edge 85 parrot.
+const EDGE: FingerprintParams = FingerprintParams {
+    curves_list: "X25519MLKEM768:X25519:P-256:P-384",
+    ..EDGE_85
 };
 
 /// Groups a hello falls back to when hybrid post-quantum groups must
@@ -309,10 +330,13 @@ fn resolve_named_fingerprint(fp: &str) -> Option<&'static FingerprintParams> {
         "chrome120" => Some(&CHROME_120),
         "firefox" => Some(&FIREFOX),
         "firefox120" => Some(&FIREFOX_120),
-        "safari" | "safari16" => Some(&SAFARI),
+        "safari" => Some(&SAFARI),
+        "safari16" => Some(&SAFARI_16),
         "ios" => Some(&IOS),
+        "ios14" => Some(&IOS_14),
         "android" => Some(&ANDROID),
         "edge" => Some(&EDGE),
+        "edge85" => Some(&EDGE_85),
         _ => None,
     }
 }
@@ -1582,9 +1606,9 @@ mod tests {
         );
     }
 
-    /// Unversioned Chrome and Firefox lead with the hybrid share.
-    /// Version-pinned and older parrots stay classical, and the `random`
-    /// pool only draws from those four profiles.
+    /// Unversioned Chrome, Firefox, Safari, iOS and Edge lead with the
+    /// hybrid share. Version-pinned parrots and Android stay classical.
+    /// `random` draws chrome, safari, ios and firefox, so every draw is hybrid.
     #[test]
     fn named_profiles_hybrid_pq_groups() {
         for (name, hybrid) in [
@@ -1592,11 +1616,13 @@ mod tests {
             ("chrome120", false),
             ("firefox", true),
             ("firefox120", false),
-            ("safari", false),
+            ("safari", true),
             ("safari16", false),
-            ("ios", false),
+            ("ios", true),
+            ("ios14", false),
             ("android", false),
-            ("edge", false),
+            ("edge", true),
+            ("edge85", false),
         ] {
             let p = resolve_named_fingerprint(name).expect("named profile");
             let curves = p.curves_list;
@@ -1612,8 +1638,10 @@ mod tests {
         }
         assert!(CHROME.curves_list.starts_with("X25519MLKEM768:"));
         assert!(FIREFOX.curves_list.starts_with("X25519MLKEM768:"));
-        assert!(!SAFARI.curves_list.to_ascii_uppercase().contains("MLKEM"));
-        assert!(!IOS.curves_list.to_ascii_uppercase().contains("MLKEM"));
+        assert!(SAFARI.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(IOS.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(EDGE.curves_list.starts_with("X25519MLKEM768:"));
+        assert!(!ANDROID.curves_list.to_ascii_uppercase().contains("MLKEM"));
     }
 
     #[test]
