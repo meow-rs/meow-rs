@@ -340,9 +340,34 @@ check "LuCI bridge rejects arbitrary destinations" "REJECTED" rexec 'if /usr/lib
 rexec "/usr/libexec/meow-api PATCH /configs '{\"mode\":\"direct\"}'"
 check "LuCI API bridge changes mode" '"mode":"direct"' rexec '/usr/libexec/meow-api GET /configs'
 rexec "/usr/libexec/meow-api PATCH /configs '{\"mode\":\"rule\"}'"
-rexec 'uci set meow.main.secret=container-test-secret; uci commit meow; /etc/init.d/meow restart'
+restart_meow_and_wait() {
+    local old_pids new_pid
+    old_pids=$(rexec 'pidof meow' 2>/dev/null | tr -d '\r\n' || true)
+    rexec '/etc/init.d/meow restart' || return 1
+    for _ in $(seq 1 30); do
+        new_pid=$(rexec 'pidof meow' 2>/dev/null | tr -d '\r\n' || true)
+        # Require a single numeric PID distinct from all pre-restart PIDs so an
+        # overlapping dying process cannot satisfy the readiness probe.
+        case "$new_pid" in
+            ''|*[!0-9]*) sleep 1; continue ;;
+        esac
+        case " $old_pids " in
+            *" $new_pid "*) sleep 1; continue ;;
+        esac
+        if rexec '/usr/libexec/meow-api GET /version' >/dev/null 2>&1; then
+            echo READY
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+rexec 'uci set meow.main.secret=container-test-secret; uci commit meow'
+check "meow restarted with configured secret" "READY" restart_meow_and_wait
 check "LuCI API bridge uses configured secret" "version" rexec '/usr/libexec/meow-api GET /version'
-rexec 'uci set meow.main.secret=""; uci commit meow; /etc/init.d/meow restart'
+rexec 'uci set meow.main.secret=""; uci commit meow'
+check "meow restarted with empty secret" "READY" restart_meow_and_wait
 check "empty secret restricts API to loopback" "LOOPBACK_ONLY" docker exec "$C1" sh -c "if wget -q -T 2 -O /dev/null http://$ROUTER_LAN:9090/configs; then exit 1; else echo LOOPBACK_ONLY; fi"
 
 # Both Ethernet and ARP targets must be the selected MAC, never broadcast.

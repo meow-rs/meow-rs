@@ -19,6 +19,7 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  actions: write
 
 concurrency:
   group: pages
@@ -51,6 +52,20 @@ jobs:
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
+
+      # Re-running a failed deploy attempt leaves the prior attempt's
+      # `github-pages` artifact attached to the same run; `deploy-pages@v4`
+      # then hard-fails with "Multiple artifacts named 'github-pages'".
+      - name: Remove prior github-pages artifacts on re-run
+        if: github.run_attempt > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ids=$(gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --jq '.artifacts[] | select(.name == "github-pages" and (.expired | not)) | .id')
+          for id in $ids; do
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+          done
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
