@@ -73,7 +73,7 @@ mod direct_udp;
 mod dns;
 #[cfg(target_os = "linux")]
 mod linux_address;
-#[cfg(target_os = "windows")]
+#[cfg(any(test, target_os = "windows"))]
 mod local_dns;
 mod outbound_binding;
 #[cfg(target_os = "linux")]
@@ -1319,7 +1319,7 @@ impl TunListener {
         // which is what makes the pre-acquired permit always available
         // there.
         #[cfg(target_os = "windows")]
-        let (local_dns_sockets, mut windows_startup_permit) =
+        let (local_dns_servers, mut windows_startup_permit) =
             if cfg.dns_hijack && cfg.auto_route && fake_ip_gateway.is_some() {
                 let permit = Arc::new(
                     dns_guard_startup_semaphore()
@@ -1327,10 +1327,15 @@ impl TunListener {
                         .await
                         .expect("dns guard startup semaphore is never closed"),
                 );
+                let resolver = self.tunnel.resolver_slot();
                 (
-                    Some(local_dns::bind().await.map_err(|e| {
-                        io::Error::other(format!("loopback DNS server startup failed: {e}"))
-                    })?),
+                    Some(
+                        local_dns::bind(resolver, Arc::clone(&permit))
+                            .await
+                            .map_err(|e| {
+                                io::Error::other(format!("loopback DNS server startup failed: {e}"))
+                            })?,
+                    ),
                     Some(permit),
                 )
             } else {
@@ -1413,13 +1418,9 @@ impl TunListener {
         #[cfg(target_os = "windows")]
         let loopback_dns = {
             let mut owner = LoopbackDnsOwner(None);
-            if let Some(sockets) = local_dns_sockets {
-                let resolver = self.tunnel.resolver_slot();
-                let socket_permit = windows_startup_permit
-                    .clone()
-                    .expect("windows loopback permit is acquired with the loopback sockets");
+            if let Some(servers) = local_dns_servers {
                 owner.0 = Some(tokio::spawn(async move {
-                    local_dns::run(sockets, resolver, socket_permit).await;
+                    local_dns::run(servers).await;
                 }));
             }
             owner
