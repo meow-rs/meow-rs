@@ -84,11 +84,16 @@ fn install_macos_dns_overrides(
     dns_addr: IpAddr,
     backup: &[macos::ServiceBackup],
     system_dns_registration: &meow_common::SystemDnsGuardRegistration,
-    write: impl Fn(&str, &[IpAddr]) -> Result<bool, macos::ServiceWriteError>,
+    write: impl Fn(
+        &str,
+        &[IpAddr],
+        &[IpAddr],
+    ) -> Result<macos::ConditionalWriteOutcome, macos::ServiceWriteError>,
 ) -> Vec<String> {
     for entry in backup {
         for key in service_identity_keys(entry) {
-            system_dns_registration.set_backup(Some(key.to_string()), entry.servers.clone());
+            system_dns_registration
+                .set_backup(Some(key.to_string()), entry.discovery_servers.clone());
         }
     }
     // Every write is keyed directly by the backed-up SystemConfiguration
@@ -112,21 +117,35 @@ fn install_macos_dns_overrides(
         for key in &keys {
             system_dns_registration.set_covered_service((*key).to_string(), true);
         }
-        match write(&entry.service_id, std::slice::from_ref(&dns_addr)) {
-            Ok(true) => {
+        match write(
+            &entry.service_id,
+            &entry.servers,
+            std::slice::from_ref(&dns_addr),
+        ) {
+            Ok(macos::ConditionalWriteOutcome::Written) => {
                 succeeded.push(entry.name.clone());
                 persisted_ids.push(entry.service_id.clone());
             }
-            Ok(false) => {
+            Ok(
+                outcome @ (macos::ConditionalWriteOutcome::Missing
+                | macos::ConditionalWriteOutcome::ExternallyChanged),
+            ) => {
                 for key in &keys {
                     system_dns_registration.set_covered_service((*key).to_string(), false);
                     system_dns_registration.clear_backup(Some(key));
                 }
-                debug!(
-                    "tun dns-guard: service '{}' no longer exists; leaving any \
-                     same-named replacement untouched",
-                    entry.name
-                );
+                match outcome {
+                    macos::ConditionalWriteOutcome::Missing => debug!(
+                        "tun dns-guard: service '{}' no longer exists; leaving any \
+                         same-named replacement untouched",
+                        entry.name
+                    ),
+                    macos::ConditionalWriteOutcome::ExternallyChanged => debug!(
+                        "tun dns-guard: service '{}' DNS changed after backup; leaving it untouched",
+                        entry.name
+                    ),
+                    macos::ConditionalWriteOutcome::Written => unreachable!(),
+                }
             }
             Err(e) => {
                 if e.persisted() {
@@ -228,7 +247,9 @@ impl DnsGuard {
                         dns_addr,
                         &backup,
                         &system_dns_registration,
-                        macos::set_dns_for_service,
+                        |service_id, expected, servers| {
+                            macos::set_dns_for_service_if_current(service_id, expected, servers)
+                        },
                     );
                     // Teardown owns only services whose override actually
                     // persisted. A backup captured for a BeforeCommit failure
@@ -426,6 +447,7 @@ mod guard_identity_tests {
             name: "Wi-Fi".to_string(),
             service_id: "SERVICE-UUID".to_string(),
             servers: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
+            discovery_servers: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))],
         }
     }
 
@@ -450,7 +472,7 @@ mod guard_identity_tests {
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
             std::slice::from_ref(&entry),
             &registration,
-            |_service_id, _servers| {
+            |_service_id, _expected, _servers| {
                 Err(macos::ServiceWriteError::after_commit(
                     std::io::Error::other(
                         "SCPreferencesApplyChanges failed after committing the DNS configuration",
@@ -467,7 +489,7 @@ mod guard_identity_tests {
             snapshot
                 .guard_backups
                 .get(&Some("APPLY-FAIL-UUID".to_string())),
-            Some(&entry.servers)
+            Some(&entry.discovery_servers)
         );
     }
 
@@ -492,7 +514,7 @@ mod guard_identity_tests {
             IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
             &entries,
             &registration,
-            |service_id, _servers| {
+            |service_id, _expected, _servers| {
                 if service_id == "AFTER-COMMIT-UUID" {
                     Err(macos::ServiceWriteError::after_commit(
                         std::io::Error::other("apply failed after the commit"),
@@ -512,6 +534,34 @@ mod guard_identity_tests {
         assert!(snapshot
             .guard_covered_services
             .contains("AFTER-COMMIT-UUID"));
+    }
+
+    /// A post-backup user edit is the same never-taken-over shape as a
+    /// missing service: no persisted id, no covered-service marker and no
+    /// backup that teardown could later write back over that user edit.
+    #[test]
+    fn externally_changed_install_is_never_claimed_for_restore() {
+        let registration = meow_common::register_system_dns_guard(BTreeSet::new());
+        let entry = macos::ServiceBackup {
+            service_id: "EXTERNALLY-CHANGED-UUID".to_string(),
+            ..uuid_entry()
+        };
+        let persisted = install_macos_dns_overrides(
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            std::slice::from_ref(&entry),
+            &registration,
+            |_service_id, _expected, _servers| {
+                Ok(macos::ConditionalWriteOutcome::ExternallyChanged)
+            },
+        );
+        assert!(persisted.is_empty());
+        let snapshot = meow_common::system_dns_state_snapshot();
+        assert!(!snapshot
+            .guard_covered_services
+            .contains("EXTERNALLY-CHANGED-UUID"));
+        assert!(!snapshot
+            .guard_backups
+            .contains_key(&Some("EXTERNALLY-CHANGED-UUID".to_string())));
     }
 
     /// Pin the exact P0 interleaving without changing the host's real DNS:
@@ -940,10 +990,16 @@ mod macos {
         /// Stable SystemConfiguration service UUID. Unlike a display name it
         /// cannot be inherited by a same-named replacement service.
         pub(super) service_id: String,
-        /// Empty means automatic/DHCP DNS: the override is represented by
-        /// the absence of the manual ServerAddresses key, mirroring
-        /// `networksetup -setdnsservers <svc> Empty` semantics.
+        /// Raw backup-time `ServerAddresses`. Empty means automatic/DHCP DNS:
+        /// the override is represented by the absence of the manual key,
+        /// mirroring `networksetup -setdnsservers <svc> Empty` semantics.
+        /// This exact value is both the install precondition and the restore
+        /// payload; it is never filtered.
         pub(super) servers: Vec<IpAddr>,
+        /// Discovery-only view with this guard's own addresses removed.
+        /// System endpoint discovery must not observe meow itself, while the
+        /// raw value above remains authoritative for compare-and-restore.
+        pub(super) discovery_servers: Vec<IpAddr>,
     }
 
     struct ServiceIdentity {
@@ -1178,7 +1234,6 @@ mod macos {
     fn dns_servers_for_service(
         prefs: &Preferences,
         service_id: &str,
-        own: &[IpAddr],
     ) -> io::Result<Option<Vec<IpAddr>>> {
         unsafe {
             let service_id_cf = CFString::new(service_id);
@@ -1198,7 +1253,7 @@ mod macos {
                     if config.is_null() {
                         return Ok(Vec::new());
                     }
-                    dns_servers_from_configuration(config, Some(own))
+                    dns_servers_from_configuration(config, None)
                 })();
                 prefs.api.release_object(protocol as CFTypeRef);
                 servers.map(Some)
@@ -1249,13 +1304,19 @@ mod macos {
             .into_iter()
             .map(|(name, service_id)| ServiceIdentity { name, service_id })
         {
-            match dns_servers_for_service(&prefs, &service_id, own) {
+            match dns_servers_for_service(&prefs, &service_id) {
                 Ok(Some(servers)) => {
                     super::debug!("tun dns-guard: '{name}' DNS before setup: {servers:?}");
+                    let discovery_servers = servers
+                        .iter()
+                        .copied()
+                        .filter(|server| !own.contains(server))
+                        .collect();
                     result.push(ServiceBackup {
                         name,
                         service_id,
                         servers,
+                        discovery_servers,
                     });
                 }
                 // Deleted between enumeration and the UUID-keyed read: there
@@ -1315,15 +1376,25 @@ mod macos {
         }
     }
 
-    /// Write exactly the service UUID in `service_id`. Returns `Ok(false)`
-    /// when that UUID no longer exists. There is intentionally no display
-    /// name parameter or fallback: `networksetup` is name-keyed, which is
-    /// the same-named-replacement cross-write this backend removes.
-    pub(super) fn set_dns_for_service(
+    /// Write exactly the service UUID in `service_id`. There is intentionally
+    /// no display-name parameter or fallback: `networksetup` is name-keyed,
+    /// which is the same-named-replacement cross-write this backend removes.
+    /// Install the guard only when the persistent value still equals the
+    /// raw backup-time `ServerAddresses`. The comparison and mutation share
+    /// the same preferences lock inside the conditional write primitive, so
+    /// a user change after backup follows the never-taken-over branch rather
+    /// than being overwritten and then lost.
+    pub(super) fn set_dns_for_service_if_current(
         service_id: &str,
+        expected_current: &[IpAddr],
         servers: &[IpAddr],
-    ) -> Result<bool, ServiceWriteError> {
-        set_dns_for_service_with_api(service_id, servers, &REAL_SC_API)
+    ) -> Result<ConditionalWriteOutcome, ServiceWriteError> {
+        set_dns_for_service_conditionally_with_api(
+            service_id,
+            Some(expected_current),
+            servers,
+            &REAL_SC_API,
+        )
     }
 
     /// Restore-only ownership decision. `ExternallyChanged` is deliberately
@@ -1354,7 +1425,7 @@ mod macos {
         }
     }
 
-    enum ConditionalWriteOutcome {
+    pub(super) enum ConditionalWriteOutcome {
         Written,
         Missing,
         ExternallyChanged,
@@ -1749,6 +1820,36 @@ mod macos {
                 "preferences, service and protocol ownership must all be released"
             );
             assert_eq!(fake.null_releases.load(Ordering::SeqCst), 0);
+        }
+
+        /// r37 P0-4 red: the install write is the first place a post-backup
+        /// user edit can be destroyed. With the service now at B, writing the
+        /// guard because the backup was A must be refused before mutation.
+        #[test]
+        fn install_write_must_not_overwrite_dns_changed_after_backup() {
+            let fake = FakeScApi::new(&["SERVICE-UUID"]);
+            fake.services
+                .lock()
+                .unwrap()
+                .get_mut("SERVICE-UUID")
+                .unwrap()
+                .servers = vec!["9.9.9.9".to_string()];
+            let backup = [IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1))];
+            let outcome = set_dns_for_service_conditionally_with_api(
+                "SERVICE-UUID",
+                Some(&backup),
+                &[IpAddr::V4(std::net::Ipv4Addr::new(198, 18, 0, 1))],
+                &fake,
+            )
+            .expect("a post-backup user edit is a no-write outcome, not an error");
+            assert!(
+                matches!(outcome, ConditionalWriteOutcome::ExternallyChanged),
+                "the install write must be conditional on the backed-up raw ServerAddresses"
+            );
+            assert!(
+                fake.writes.lock().unwrap().is_empty(),
+                "user DNS saved after backup must not be overwritten"
+            );
         }
 
         #[test]
