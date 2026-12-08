@@ -358,12 +358,19 @@ check "unselected client keeps gateway MAC" "02:00:00:00:00:fe" docker exec "$C2
 rexec 'uci set meow.arp.interval=bad; uci commit meow'
 check "ARP interval rejected" "REJECTED" rexec 'if /usr/share/meow/arp-hijack.sh once; then exit 1; else echo REJECTED; fi'
 rexec 'uci set meow.arp.interval=2; uci commit meow'
-rexec 'uci set meow.tproxy.ipv6=1; uci commit meow'
-check "raw UCI IPv6 tproxy rejected" "REJECTED" rexec 'if /usr/share/meow/gateway.sh up; then exit 1; else echo REJECTED; fi'
-rexec 'uci set meow.tproxy.ipv6=0; uci set meow.tproxy.tproxy_port="7893; flush ruleset"; uci commit meow'
+rexec 'uci set meow.tproxy.ipv6=1; uci set meow.tproxy.fake_ip_range6=fdfe:dcba:9876::/64; uci commit meow'
+check "IPv6 UDP tproxy rules install cleanly" "tproxy ip6 to :7893" rexec '/usr/share/meow/gateway.sh up && nft list chain inet meow_gateway mangle_tproxy'
+check "IPv6 UDP tproxy omits socket-transparent divert" "NO_DIVERT" rexec 'nft list chain inet meow_gateway mangle_tproxy | grep -q "socket transparent" || echo NO_DIVERT'
+check "IPv6 UDP tproxy installs ip -6 fwmark rule" "lookup 233" rexec 'ip -6 rule show | grep "0x2333"'
+check "IPv6 DNS hijack bypasses link-local/multicast first" "BYPASS_FIRST" rexec 'nft list chain inet meow_gateway dstnat | awk "/fe80::\/10/{b=NR} /nfproto ipv6.*dport 53/{d=NR} END{if (b && d && b < d) print \"BYPASS_FIRST\"}"'
+check "IPv6 ULA fake-ip pool captured before reserved6" "FAKE6_FIRST" rexec 'nft list chain inet meow_gateway mangle_tproxy | awk "/fdfe:dcba:9876::\/64/{f=NR} /@reserved6/{r=NR} END{if (f && r && f < r) print \"FAKE6_FIRST\"}"'
+rexec 'uci set meow.tproxy.fake_ip_range6="not-v6"; uci commit meow'
+check "invalid fake_ip_range6 rejected" "REJECTED" rexec 'if /usr/share/meow/gateway.sh up; then exit 1; else echo REJECTED; fi'
+rexec 'uci delete meow.tproxy.fake_ip_range6; uci set meow.tproxy.ipv6=0; uci set meow.tproxy.tproxy_port="7893; flush ruleset"; uci commit meow'
 check "raw UCI port injection rejected" "REJECTED" rexec 'if /usr/share/meow/gateway.sh up; then exit 1; else echo REJECTED; fi'
 rexec 'uci set meow.tproxy.tproxy_port=7893; uci commit meow'
 check "invalid settings preserve active rules" "meow_gateway" rexec 'nft list table inet meow_gateway'
+rexec '/usr/share/meow/gateway.sh up'
 # Per-client bypass (LuCI Clients tab): MAC set checked before DNS hijack.
 CLIENT_MAC_UC=$(echo "$CLIENT_MAC" | tr 'a-f' 'A-F')
 rexec "uci add_list meow.tproxy.bypass_mac=$CLIENT_MAC_UC; uci commit meow; /usr/share/meow/gateway.sh up"

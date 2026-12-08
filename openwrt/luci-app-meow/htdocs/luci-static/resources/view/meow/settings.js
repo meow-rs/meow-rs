@@ -150,9 +150,8 @@ return view.extend({
 		o.depends('dns_hijack', '1');
 
 		o = s.taboption('advanced', form.Flag, 'ipv6', _('Proxy IPv6'),
-			_('Also proxy IPv6 TCP. Leave off with fake-ip, which hides IPv6 answers.'));
+			_('Also proxy IPv6 traffic (TCP, plus UDP in TPROXY mode). Leave off with IPv4-only fake-ip.'));
 		o.rmempty = false;
-		o.depends('mode', 'redirect');
 
 		o = s.taboption('advanced', form.DynamicList, 'bypass', _('Never proxy these destinations'),
 			_('Extra networks (CIDR, e.g. 203.0.113.0/24) that always go direct, on top of private and reserved ranges.'));

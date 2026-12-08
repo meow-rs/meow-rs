@@ -39,19 +39,27 @@ load_config() {
 	config_get_bool dns_hijack tproxy dns_hijack 1
 	config_get dns_port tproxy dns_port 1053
 	config_get_bool ipv6 tproxy ipv6 0
+	config_get fake_ip_range6 tproxy fake_ip_range6 ''
 	config_get bypass tproxy bypass ''
 	config_get bypass_mac tproxy bypass_mac ''
 	bypass_mac=$(echo "$bypass_mac" | tr 'A-F' 'a-f')
 }
 
 validate_config() {
-    case "$mode:$ipv6" in redirect:0|redirect:1|tproxy:0) ;; *)
-        logger -t meow 'gateway: invalid mode/IPv6 combination; IPv6 requires redirect mode'; return 1 ;; esac
+    case "$mode:$ipv6" in redirect:0|redirect:1|tproxy:0|tproxy:1) ;; *)
+        logger -t meow 'gateway: invalid mode/IPv6 combination'; return 1 ;; esac
     for port in "$tproxy_port" "$dns_port"; do
         case "$port" in ''|*[!0-9]*) return 1 ;; esac
         [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
     done
     case "$interface" in ''|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+    if [ -n "$fake_ip_range6" ]; then
+        case "$fake_ip_range6" in
+            *[!0-9a-fA-F:/]*) return 1 ;;
+            *:*) ;;
+            *) return 1 ;;
+        esac
+    fi
     for cidr in $bypass; do
         case "$cidr" in *[!0-9a-fA-F.:/]*|'') return 1 ;; esac
     done
@@ -116,11 +124,24 @@ gen_rules() {
 			meta mark $ROUTING_MARK return
 			ether saddr @bypass_src return
 	NFT
-	[ "$dns_hijack" -eq 1 ] &&
+	if [ "$ipv6" -eq 1 ]; then
+		# Keep link-local (NDP) and multicast (mDNS/LLMNR) out of DNS hijack and capture.
+		echo "		ip6 daddr fe80::/10 return"
+		echo "		ip6 daddr ff00::/8 return"
+	else
+		echo "		meta nfproto ipv6 return"
+	fi
+	if [ "$dns_hijack" -eq 1 ]; then
 		echo "		meta nfproto ipv4 meta l4proto udp th dport 53 redirect to :$dns_port"
-	[ "$ipv6" -eq 1 ] || echo "		meta nfproto ipv6 return"
+		[ "$ipv6" -eq 1 ] &&
+			echo "		meta nfproto ipv6 meta l4proto udp th dport 53 redirect to :$dns_port"
+	fi
+	echo "		fib daddr type local return"
+	if [ "$ipv6" -eq 1 ] && [ -n "$fake_ip_range6" ]; then
+		# Capture ULA fake-IPv6 pool before the broad fc00::/7 bypass in @reserved6.
+		echo "		ip6 daddr $fake_ip_range6 meta l4proto tcp redirect to :$tproxy_port"
+	fi
 	cat <<-NFT
-			fib daddr type local return
 			ip daddr @reserved4 return
 			ip6 daddr @reserved6 return
 			meta l4proto tcp redirect to :$tproxy_port
@@ -144,12 +165,22 @@ gen_rules() {
 		# :53 (issue #743).
 		echo "		meta l4proto udp th dport 53 return"
 		[ "$ipv6" -eq 1 ] || echo "		meta nfproto ipv6 return"
+		echo "		fib daddr type local return"
+		if [ "$ipv6" -eq 1 ] && [ -n "$fake_ip_range6" ]; then
+			echo "		ip6 daddr $fake_ip_range6 meta l4proto udp tproxy ip6 to :$tproxy_port meta mark set $FWMARK accept"
+		fi
+		# Deliberately omit a `socket transparent 1` shortcut: TCP uses REDIRECT,
+		# and for UDP meow binds write-only transparent reply sockets to each
+		# original destination — a socket-transparent rule matches them on packet 2+
+		# and swallows sustained UDP flows into the unread reply socket (issue #1022).
 		cat <<-NFT
-			fib daddr type local return
 			ip daddr @reserved4 return
 			ip6 daddr @reserved6 return
-			meta l4proto udp socket transparent 1 meta mark set $FWMARK accept
-			meta l4proto udp tproxy to :$tproxy_port meta mark set $FWMARK accept
+			meta nfproto ipv4 meta l4proto udp tproxy ip to :$tproxy_port meta mark set $FWMARK accept
+		NFT
+		[ "$ipv6" -eq 1 ] &&
+			echo "		meta nfproto ipv6 meta l4proto udp tproxy ip6 to :$tproxy_port meta mark set $FWMARK accept"
+		cat <<-NFT
 		}
 		NFT
 	fi
@@ -161,8 +192,8 @@ route_up() {
 	ip rule add fwmark $FWMARK lookup $ROUTE_TABLE || return 1
 	ip route replace local 0.0.0.0/0 dev lo table $ROUTE_TABLE || return 1
 	if [ "$ipv6" -eq 1 ]; then
-		ip -6 rule add fwmark $FWMARK lookup $ROUTE_TABLE
-		ip -6 route replace local ::/0 dev lo table $ROUTE_TABLE
+		ip -6 rule add fwmark $FWMARK lookup $ROUTE_TABLE || return 1
+		ip -6 route replace local ::/0 dev lo table $ROUTE_TABLE || return 1
 	fi
 }
 
@@ -196,7 +227,7 @@ case "$1" in
 		mkdir -p "${RULES%/*}"
 		gen_rules "$device" > "$RULES"
         if ! nft -c -f "$RULES"; then
-            logger -t meow 'gateway: invalid rules or missing kernel support; install kmod-nft-socket kmod-nft-tproxy (opkg install, or apk add on newer OpenWrt)'
+            logger -t meow 'gateway: invalid rules or missing kernel support; install kmod-nft-tproxy (opkg install, or apk add on newer OpenWrt)'
             exit 1
         fi
 		nft delete table $TABLE 2>/dev/null
