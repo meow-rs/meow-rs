@@ -23,6 +23,7 @@ pub struct VmessAdapter {
     cmd_key: [u8; 16],
     security: Security,
     udp: bool,
+    coerced_alter_id: u64,
     transport: Arc<TransportChain>,
     dialer: Arc<dyn crate::dialer::TcpDialer>,
     health: ProxyHealth,
@@ -54,12 +55,21 @@ impl VmessAdapter {
             cmd_key: header::cmd_key(&uuid_bytes),
             security,
             udp,
+            coerced_alter_id: 0,
             transport: Arc::new(transport),
             dialer,
             health: ProxyHealth::new(),
             #[cfg(feature = "mux")]
             mux: None,
         }
+    }
+
+    /// Record the non-zero legacy `alterId` that config parsing coerced to 0
+    /// so response-header decode failures can explicitly tell the caller that
+    /// legacy VMess (`alterId > 0`) is unsupported (issue #1044).
+    pub fn with_coerced_alter_id(mut self, alter_id: u64) -> Self {
+        self.coerced_alter_id = alter_id;
+        self
     }
 
     /// Enable connection multiplexing.  Two wire protocols share one
@@ -85,6 +95,7 @@ impl VmessAdapter {
         let port = self.port;
         let protocol = options.protocol;
         let dialer = Arc::clone(&self.dialer);
+        let coerced_alter_id = self.coerced_alter_id;
 
         let dial: crate::mux::DialFn = StdArc::new(move || {
             let transport = Arc::clone(&transport);
@@ -116,6 +127,7 @@ impl VmessAdapter {
                     sealed,
                     security,
                     false,
+                    coerced_alter_id,
                 )
                 .await
             })
@@ -138,6 +150,7 @@ impl VmessAdapter {
             sealed,
             self.security,
             metadata.is_internal(),
+            self.coerced_alter_id,
         )
         .await
     }
@@ -147,6 +160,10 @@ impl VmessAdapter {
 /// VMess request header exchange for the given destination, and return the
 /// encrypted duplex.  Shared by the plain dial path and the sing-mux
 /// session dialer (which targets the reserved mux destination).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared dial helper threading transport, dialer, header, and coerced alterId diagnostic"
+)]
 async fn dial_vmess(
     transport: &TransportChain,
     server: &str,
@@ -155,6 +172,7 @@ async fn dial_vmess(
     sealed: header::SealedHeader,
     security: Security,
     internal: bool,
+    coerced_alter_id: u64,
 ) -> Result<Box<dyn ProxyConn>> {
     // A user dial straight to the server shares a multiplexed (gRPC/xhttp)
     // connection; probes and `dialer-proxy` chains keep their own.
@@ -162,14 +180,22 @@ async fn dial_vmess(
     if shared {
         if let Some(stream) = transport.reuse().await {
             let stream = write_header(stream, &sealed).await?;
-            return Ok(relay(stream, &sealed, security));
+            return Ok(relay(stream, &sealed, security, coerced_alter_id));
         }
     }
     let stream = dialer
         .dial(server, port, internal)
         .await
         .map_err(MeowError::Io)?;
-    vmess_over(transport, stream, sealed, security, shared).await
+    vmess_over(
+        transport,
+        stream,
+        sealed,
+        security,
+        shared,
+        coerced_alter_id,
+    )
+    .await
 }
 
 /// Apply the transport chain and run the VMess request exchange on
@@ -182,9 +208,10 @@ async fn vmess_over(
     sealed: header::SealedHeader,
     security: Security,
     shared: bool,
+    coerced_alter_id: u64,
 ) -> Result<Box<dyn ProxyConn>> {
     let stream = send_request(transport, stream, &sealed, shared).await?;
-    Ok(relay(stream, &sealed, security))
+    Ok(relay(stream, &sealed, security, coerced_alter_id))
 }
 
 /// The encrypted duplex over a stream the request header went out on.
@@ -192,6 +219,7 @@ fn relay(
     stream: Box<dyn meow_transport::Stream>,
     sealed: &header::SealedHeader,
     security: Security,
+    coerced_alter_id: u64,
 ) -> Box<dyn ProxyConn> {
     // The relay builds each half's body cipher internally — one AEAD key
     // schedule per direction, and a swapped pairing is unrepresentable
@@ -202,6 +230,7 @@ fn relay(
         sealed.req_key,
         sealed.req_iv,
         sealed.resp_v,
+        coerced_alter_id,
     );
     Box::new(crate::stream_conn::StreamConn(Box::new(duplex)))
 }
@@ -306,6 +335,7 @@ impl ProxyAdapter for VmessAdapter {
             sealed,
             self.security,
             false,
+            self.coerced_alter_id,
         )
         .await
     }
@@ -359,6 +389,7 @@ impl ProxyAdapter for VmessAdapter {
                     self.security,
                     remote,
                     delegated,
+                    self.coerced_alter_id,
                 )));
             }
         }
@@ -374,6 +405,7 @@ impl ProxyAdapter for VmessAdapter {
             self.security,
             remote,
             delegated,
+            self.coerced_alter_id,
         )))
     }
 

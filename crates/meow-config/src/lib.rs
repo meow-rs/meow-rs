@@ -6486,6 +6486,7 @@ fn resource_cache_dir_for_config_path_with_home(path: &str, home_dir: Option<Pat
 ///
 /// `listen` may be:
 /// - an IP literal (`127.0.0.1`, `::`, `0.0.0.0`) — combined with `port`
+/// - a bracketed no-port IPv6 literal (`[::]`, `[fd00::1]`) — combined with `port`
 /// - a socket address (`127.0.0.1:0`, `[::1]:7890`) — port taken from the
 ///   address unless it is `0` and an explicit `port` was also given
 ///
@@ -6498,6 +6499,12 @@ pub(crate) fn resolve_listener_bind(
 
     if listen.parse::<IpAddr>().is_ok() {
         return Ok((listen.to_string(), explicit_port));
+    }
+
+    if let Some(inner) = listen.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Ok((inner.to_string(), explicit_port));
+        }
     }
 
     if let Ok(addr) = listen.parse::<SocketAddr>() {
@@ -6528,6 +6535,8 @@ fn validate_tproxy_udp_listen(listen: &str, name: &str) -> Result<(), anyhow::Er
             SocketAddr::V4(_) => 0,
         };
         (addr.ip(), scope)
+    } else if let Some((v6, has_zone)) = parse_bracketed_v6_for_tproxy_validation(listen) {
+        (IpAddr::V6(v6), u32::from(has_zone))
     } else {
         // Not a bind literal at all — `resolve_listener_bind` produces the
         // canonical invalid-address diagnostic just below.
@@ -6560,6 +6569,27 @@ fn validate_tproxy_udp_listen(listen: &str, name: &str) -> Result<(), anyhow::Er
         );
     }
     Ok(())
+}
+
+/// Extract an IPv6 literal (and whether it carried a `%zone` suffix) from
+/// bracketed forms that `SocketAddr::from_str` rejects: bracketed no-port
+/// literals (`[::]`, `[fe80::1]`, `[fe80::1%eth0]`) and named-zone socket
+/// forms (`[fe80::1%eth0]:7893`). Ensures UDP TPROXY shape-specific
+/// diagnostics fire before `resolve_listener_bind` (issue #1024).
+fn parse_bracketed_v6_for_tproxy_validation(listen: &str) -> Option<(std::net::Ipv6Addr, bool)> {
+    let rest = listen.strip_prefix('[')?;
+    let (inner, tail) = rest.split_once(']')?;
+    if !tail.is_empty() {
+        let port = tail.strip_prefix(':')?;
+        port.parse::<u16>().ok()?;
+    }
+    let (addr_part, has_zone) = match inner.split_once('%') {
+        Some((addr, zone)) if !zone.is_empty() => (addr, true),
+        Some(_) => return None,
+        None => (inner, false),
+    };
+    let v6 = addr_part.parse::<std::net::Ipv6Addr>().ok()?;
+    Some((v6, has_zone))
 }
 
 /// Parse `type:` string from a `listeners:` entry into a `ListenerSpec`.
@@ -14091,6 +14121,48 @@ mod listener_bind_tests {
         let err = resolve_listener_bind("localhost:0", None).unwrap_err();
         let msg = format!("{err}");
         assert!(msg.contains("invalid bind address"), "msg: {msg}");
+    }
+
+    #[test]
+    fn bracketed_no_port_ipv6_accepted() {
+        assert_eq!(
+            resolve_listener_bind("[::]", Some(7893)).unwrap(),
+            ("::".into(), 7893)
+        );
+        assert_eq!(
+            resolve_listener_bind("[fd00::1]", None).unwrap(),
+            ("fd00::1".into(), 0)
+        );
+        // Brackets are IPv6-only per RFC 3986.
+        assert!(resolve_listener_bind("[127.0.0.1]", Some(7893)).is_err());
+    }
+
+    #[test]
+    fn tproxy_udp_bracketed_v6_diagnostics() {
+        use super::validate_tproxy_udp_listen;
+
+        validate_tproxy_udp_listen("[::]", "gw").expect("[::] is valid dual-stack");
+        validate_tproxy_udp_listen("[fd00::1]", "gw").expect("[fd00::1] is valid ULA");
+
+        let mapped = validate_tproxy_udp_listen("[::ffff:1.2.3.4]", "gw").unwrap_err();
+        assert!(
+            mapped.to_string().contains("IPv4-mapped"),
+            "unexpected diagnostic: {mapped}"
+        );
+
+        let link_local = validate_tproxy_udp_listen("[fe80::1]", "gw").unwrap_err();
+        assert!(
+            link_local.to_string().contains("link-local"),
+            "unexpected diagnostic: {link_local}"
+        );
+
+        for scoped in ["[fe80::1%2]", "[fe80::1%eth0]", "[fe80::1%eth0]:7893"] {
+            let err = validate_tproxy_udp_listen(scoped, "gw").unwrap_err();
+            assert!(
+                err.to_string().contains("scoped IPv6"),
+                "expected scoped IPv6 diagnostic for '{scoped}', got: {err}"
+            );
+        }
     }
 }
 

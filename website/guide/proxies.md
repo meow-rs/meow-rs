@@ -278,7 +278,7 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
 | `reality-opts` | map | | — | REALITY config (see below) |
 | `ech-opts` | map | | — | Encrypted Client Hello (see below) |
 
-`mux` is parsed but not implemented (warn + ignore). The deprecated flows
+`mux` (`smux` / `yamux` / `h2mux` / `muxcool`) is supported on VLESS outbounds. The deprecated flows
 `xtls-rprx-direct` / `xtls-rprx-splice` are a hard error.
 
 **REALITY** (`reality-opts`):

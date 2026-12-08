@@ -24,9 +24,11 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::task::{AbortHandle, JoinHandle};
 
@@ -67,6 +69,11 @@ pub(crate) struct TaskedDuplex {
     write_abort: AbortHandle,
     /// Lazily armed on the first pending drain poll.
     drain_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Optional fatal read-side error recorded by the background read task
+    /// before shutting down its duplex write half, surfaced once the reader
+    /// reaches EOF instead of turning a handshake/decode failure into a
+    /// silent clean EOF.
+    read_error: Option<Arc<Mutex<Option<io::Error>>>>,
 }
 
 impl TaskedDuplex {
@@ -81,7 +88,16 @@ impl TaskedDuplex {
             write_done: Some(write_task),
             write_abort,
             drain_deadline: None,
+            read_error: None,
         }
+    }
+
+    /// Attach a shared error slot that [`AsyncRead`] surfaces when the duplex
+    /// reaches EOF after a fatal read-side error.
+    #[cfg(feature = "vmess")]
+    pub fn with_read_error(mut self, read_error: Arc<Mutex<Option<io::Error>>>) -> Self {
+        self.read_error = Some(read_error);
+        self
     }
 }
 
@@ -91,7 +107,16 @@ impl AsyncRead for TaskedDuplex {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            if let Some(slot) = &self.read_error {
+                if let Some(err) = slot.lock().take() {
+                    return Poll::Ready(Err(err));
+                }
+            }
+        }
+        poll
     }
 }
 
