@@ -3653,6 +3653,47 @@ pub(crate) mod linux {
         )
     }
 
+    /// Best-effort inverse of a fixed-slot publication owned by this
+    /// install. The compare target is the exact frame this install wrote:
+    /// a foreign replacement never matches and survives untouched. When the
+    /// sampled occupant existed, restore it through the same vacate-verify-
+    /// fill algebra rather than deleting the new frame first; when the slot
+    /// was empty, byte-verified removal is the only inverse that does not
+    /// fabricate evidence.
+    fn undo_fixed_slot_publication(
+        fixed_slot: Option<&(PathBuf, Vec<u8>)>,
+        original_occupant: Option<&[u8]>,
+    ) {
+        let Some((published, published_bytes)) = fixed_slot else {
+            return;
+        };
+        if original_occupant == Some(published_bytes.as_slice()) {
+            return;
+        }
+        match original_occupant {
+            Some(original) => {
+                match replace_file_if_current_at_preserving_witness(
+                    published,
+                    published,
+                    original,
+                    published_bytes,
+                    0,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => super::warn!(
+                        "tun dns-guard: fixed backup journal at {} changed before a failed install could rewind it",
+                        published.display()
+                    ),
+                    Err(error) => super::warn!(
+                        "tun dns-guard: failed to rewind fixed backup journal at {} after install failure: {error}",
+                        published.display()
+                    ),
+                }
+            }
+            None => vacate_verify_delete(published, |bytes| bytes == published_bytes),
+        }
+    }
+
     /// Cold recovery copy for a journal displaced from the shared sidecar.
     /// Discovery deliberately keeps reading only the fixed sidecar required by
     /// the platform contract; these target-keyed copies exist solely so the
@@ -4302,6 +4343,17 @@ pub(crate) mod linux {
         Ok(())
     }
 
+    /// The fixed slot exactly as the recovery scan sampled it. Keeping the
+    /// journal, raw occupant and foreign-object classification together
+    /// prevents the publication path from accidentally mixing views of two
+    /// different occupants.
+    #[derive(Clone, Copy)]
+    struct FixedSlotSample<'a> {
+        journal: Option<&'a BackupJournal>,
+        bytes: Option<&'a [u8]>,
+        blocked: bool,
+    }
+
     struct BackupJournalPublication {
         /// Whether this install newly wrote the fixed sidecar slot.
         written: bool,
@@ -4323,10 +4375,9 @@ pub(crate) mod linux {
     /// write, rename-over, or deletion of that object is permitted.
     fn publish_archived_backup_journal(
         sidecar: &Path,
+        logical_resolver_path: &Path,
         target: &Path,
-        fixed: Option<&BackupJournal>,
-        fixed_bytes: Option<&[u8]>,
-        fixed_slot_blocked: bool,
+        fixed_sample: FixedSlotSample<'_>,
         install_identity: &BackupInstallIdentity,
         candidate: &BackupJournalCandidate,
     ) -> io::Result<BackupJournalPublication> {
@@ -4342,7 +4393,7 @@ pub(crate) mod linux {
             &candidate.journal.payload,
             Some(install_identity),
         )?;
-        if fixed_slot_blocked {
+        if fixed_sample.blocked {
             if candidate.fixed || candidate.archive_path.is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -4358,6 +4409,12 @@ pub(crate) mod linux {
                 owned_archive_path,
             });
         }
+        // The resolver link is part of the fixed-slot binding. Revalidate it
+        // immediately before the first fixed-slot mutation: otherwise a link
+        // that already returned to the still-active target would have its
+        // journal evicted before the resolver-file transaction could reject
+        // this stale capture.
+        verify_logical_resolver_target(logical_resolver_path, target)?;
         // A fixed journal already bound to this target needs no write. Every
         // other consumed candidate must be cemented into the fixed slot
         // *before* the target mutation begins — including a targetless legacy
@@ -4381,14 +4438,15 @@ pub(crate) mod linux {
             // residue remains visible, that evidence must still describe the
             // visible episode. The current install's identity-bound cold
             // archive was already published above for its own crash window.
-            if fixed_bytes != Some(candidate.frame_bytes.as_slice()) {
+            if fixed_sample.bytes != Some(candidate.frame_bytes.as_slice()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "fixed backup journal candidate lost its sampled frame bytes",
                 ));
             }
             let original_frame = candidate.frame_bytes.as_slice();
-            let resolved = write_backup_journal_frame_impl(sidecar, original_frame, fixed_bytes)?;
+            let resolved =
+                write_backup_journal_frame_impl(sidecar, original_frame, fixed_sample.bytes)?;
             return Ok(BackupJournalPublication {
                 written: false,
                 fixed_slot: Some((resolved, original_frame.to_vec())),
@@ -4398,15 +4456,15 @@ pub(crate) mod linux {
         // When the fixed slot already holds the very frame being consumed,
         // there is no foreign evidence to preserve: the atomic write below
         // either upgrades it in place or fails leaving it untouched.
-        if fixed != Some(&candidate.journal) {
-            archive_fixed_sidecar_evidence(sidecar, fixed, fixed_bytes)?;
+        if fixed_sample.journal != Some(&candidate.journal) {
+            archive_fixed_sidecar_evidence(sidecar, fixed_sample.journal, fixed_sample.bytes)?;
         }
         let resolved = write_backup_journal_state_for_install(
             sidecar,
             candidate.journal.state,
             &candidate.journal.payload,
             target,
-            fixed_bytes,
+            fixed_sample.bytes,
             install_identity,
         )?;
         let journal_bytes = encode_targeted_backup_journal(
@@ -5671,6 +5729,11 @@ pub(crate) mod linux {
         /// fill; the cold archive remains until the baseline restore consumes
         /// it because a post-fill replacement cannot be made impossible.
         published_journal_slot: Option<(PathBuf, Vec<u8>)>,
+        /// Fixed-slot occupant sampled before this install published there.
+        /// `None` is the empty slot. Cancellation and target-invalidation
+        /// rollback use it as the inverse payload, guarded by a byte compare
+        /// against this install's published frame.
+        fixed_slot_original: Option<Vec<u8>>,
         /// Exact pathname and frame bytes of the cold archive this install
         /// published for its own crash window. The recorded path is the only
         /// copy restore may consume: byte-identical frames anywhere else are
@@ -5912,10 +5975,13 @@ pub(crate) mod linux {
             );
             let publication = publish_archived_backup_journal(
                 &sidecar,
+                &path,
                 &target,
-                fixed_journal.as_ref(),
-                fixed_bytes.as_deref(),
-                fixed_slot_blocked,
+                FixedSlotSample {
+                    journal: fixed_journal.as_ref(),
+                    bytes: fixed_bytes.as_deref(),
+                    blocked: fixed_slot_blocked,
+                },
                 &install_identity,
                 &candidate,
             )?;
@@ -6008,6 +6074,7 @@ pub(crate) mod linux {
                 &current,
                 Some(&install_identity),
             )?;
+            verify_logical_resolver_target(&path, &target)?;
             let resolved = write_backup_journal_for_install(
                 &sidecar,
                 &current,
@@ -6078,6 +6145,9 @@ pub(crate) mod linux {
         let replaced = match replace_result {
             Ok(replaced) => replaced,
             Err(error) => {
+                if sidecar_written {
+                    undo_fixed_slot_publication(published_slot.as_ref(), fixed_bytes.as_deref());
+                }
                 // A pre-write cancellation is clean abandonment, not a failed
                 // restore: the target still carries exactly the sampled bytes,
                 // so a sidecar written by this install can be removed again.
@@ -6098,6 +6168,9 @@ pub(crate) mod linux {
             }
         };
         if !replaced {
+            if sidecar_written {
+                undo_fixed_slot_publication(published_slot.as_ref(), fixed_bytes.as_deref());
+            }
             return Err(io::Error::other(
                 "resolv.conf changed externally during dns-guard installation",
             ));
@@ -6114,6 +6187,7 @@ pub(crate) mod linux {
             consumed_archive_path,
             fixed_journal_preexisted,
             published_journal_slot: published_slot,
+            fixed_slot_original: fixed_bytes.clone(),
             owned_archive,
             consumed_archive_frame,
             ownership_lease: None,
@@ -6215,6 +6289,12 @@ pub(crate) mod linux {
         // exits in the small window after the positive probe.
         if overwrite_still_owned(backup)? {
             rollback_write_if_still_owned(backup)?;
+        }
+        if backup.sidecar_written {
+            undo_fixed_slot_publication(
+                backup.published_journal_slot.as_ref(),
+                backup.fixed_slot_original.as_deref(),
+            );
         }
         // A journal that already occupied the fixed slot before this install
         // is pre-existing crash evidence, not a sidecar this install wrote.
@@ -10257,6 +10337,46 @@ options edns0
             )
         }
 
+        /// The fixed slot and the visible guard are a pair only when both
+        /// the resolver-target binding and the install identity agree. This
+        /// is the same ownership boundary system-DNS discovery uses, without
+        /// depending on absolute generation numbers.
+        fn assert_fixed_journal_pairs_with_active_guard(active_link: &Path, sidecar: &Path) {
+            let target = super::canonical_target(active_link);
+            let active_bytes = fs::read(&target).expect("read active guard frame");
+            let visible = meow_common::classify_system_dns_guard_frame(&active_bytes)
+                .expect("active bytes must be a guard frame");
+            let fixed_bytes = fs::read(sidecar).expect("read fixed backup journal");
+            let journal = meow_common::parse_system_dns_backup_sidecar(&fixed_bytes)
+                .expect("fixed slot must contain a decodable backup journal");
+            assert!(
+                meow_common::system_dns_backup_journal_matches_target(
+                    &journal,
+                    target.as_os_str().as_bytes(),
+                ),
+                "fixed journal target must be the active resolver target {}",
+                target.display()
+            );
+            match visible {
+                meow_common::SystemDnsGuardFrameClassification::Current(identity) => {
+                    assert_eq!(
+                        journal.install.as_ref(),
+                        Some(&identity),
+                        "fixed journal install identity must match the visible guard"
+                    );
+                }
+                meow_common::SystemDnsGuardFrameClassification::Legacy => {
+                    assert!(
+                        journal.install.is_none(),
+                        "a legacy guard can pair only with an identity-less journal"
+                    );
+                }
+                meow_common::SystemDnsGuardFrameClassification::CorruptedIdentity => {
+                    panic!("active guard identity must remain parseable")
+                }
+            }
+        }
+
         fn uppercase_journal_hex_for_test(frame: &[u8]) -> Vec<u8> {
             let text = String::from_utf8(frame.to_vec()).unwrap();
             let mut out = String::new();
@@ -11111,6 +11231,152 @@ options edns0
             assert_eq!(fs::read(&real_a).unwrap(), user_a);
             assert_eq!(fs::read(&real_b).unwrap(), user_b);
             assert_eq!(fs::read(&active).unwrap(), user_b);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r37 P1-1 red: a target captured while the link points at B is
+        /// already stale if the link has returned to A before fixed-slot
+        /// publication. The install must revalidate before writing that slot
+        /// rather than evict A's journal and only then discover the stale
+        /// target in the resolver-file transaction.
+        #[test]
+        fn install_revalidates_target_before_fixed_slot_publication() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("fixed-slot-prepublication-revalidate");
+            let real_a = root.join("real-resolv-a");
+            let real_b = root.join("real-resolv-b");
+            let user_a = b"nameserver 192.0.2.1\n";
+            let user_b = b"nameserver 192.0.2.2\n";
+            let old_guard = super::guard_content("198.18.0.2".parse().unwrap(), 1701);
+            fs::write(&real_a, &old_guard).unwrap();
+            fs::write(&real_b, user_b).unwrap();
+            std::os::unix::fs::symlink(&real_b, &active).unwrap();
+            let fixed_a = install_bound_target_journal(&real_a, user_a, 1701);
+            fs::write(&sidecar, &fixed_a).unwrap();
+            let hook_active = active.clone();
+            let hook_a = real_a.clone();
+            run_after_lease_for_test(
+                &active,
+                Box::new(move || retarget_link_now_for_test(&hook_active, &hook_a)),
+            );
+
+            let control = LinuxGuardInstallControl::new();
+            let install = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let result = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                install,
+                active.clone(),
+                sidecar.clone(),
+            );
+
+            assert!(
+                !matches!(&result, Ok(Some(_))),
+                "a captured target that is already stale must never complete"
+            );
+            assert_eq!(fs::read(&real_a).unwrap(), old_guard);
+            assert_eq!(fs::read(&real_b).unwrap(), user_b);
+            assert_eq!(
+                fs::read(&sidecar).unwrap(),
+                fixed_a,
+                "the stale install must not evict the still-active target's fixed journal"
+            );
+            assert_fixed_journal_pairs_with_active_guard(&active, &sidecar);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r37 P1-1 red: the switch can still land after a successful fixed
+        /// slot publication. Once the resolver-file transaction rejects the
+        /// stale target, the install must byte-CAS its own fixed-slot frame
+        /// back to the sampled occupant so the guard still active at A keeps
+        /// the journal system-DNS discovery can pair with it.
+        #[test]
+        fn failed_install_rewinds_fixed_slot_after_target_reverts_before_fill() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("fixed-slot-rewind-before-fill");
+            let real_a = root.join("real-resolv-a");
+            let real_b = root.join("real-resolv-b");
+            let user_a = b"nameserver 192.0.2.1\n";
+            let user_b = b"nameserver 192.0.2.2\n";
+            let old_guard = super::guard_content("198.18.0.2".parse().unwrap(), 1702);
+            fs::write(&real_a, &old_guard).unwrap();
+            fs::write(&real_b, user_b).unwrap();
+            std::os::unix::fs::symlink(&real_b, &active).unwrap();
+            let fixed_a = install_bound_target_journal(&real_a, user_a, 1702);
+            fs::write(&sidecar, &fixed_a).unwrap();
+            retarget_link_before_fill_for_test(&active, &active, &real_a);
+
+            let control = LinuxGuardInstallControl::new();
+            let install = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let result = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                install,
+                active.clone(),
+                sidecar.clone(),
+            );
+
+            assert!(
+                !matches!(&result, Ok(Some(_))),
+                "a target that reverts before the fill must never complete"
+            );
+            assert_eq!(fs::read(&real_a).unwrap(), old_guard);
+            assert_eq!(fs::read(&real_b).unwrap(), user_b);
+            assert_fixed_journal_pairs_with_active_guard(&active, &sidecar);
+            assert_eq!(
+                fs::read(&sidecar).unwrap(),
+                fixed_a,
+                "the failed install must restore the exact fixed journal it displaced"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r37 P1-1 red: when the sampled fixed slot was empty, rewinding the
+        /// failed publication means byte-verified removal of exactly this
+        /// install's frame — never creation of a synthetic journal and never
+        /// deletion of a foreign replacement.
+        #[test]
+        fn failed_install_clears_fixed_slot_when_the_sampled_slot_was_empty() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("fixed-slot-rewind-empty");
+            let real_a = root.join("real-resolv-a");
+            let real_b = root.join("real-resolv-b");
+            let user_b = b"nameserver 192.0.2.2\n";
+            let old_guard = super::guard_content("198.18.0.2".parse().unwrap(), 1703);
+            fs::write(&real_a, &old_guard).unwrap();
+            fs::write(&real_b, user_b).unwrap();
+            std::os::unix::fs::symlink(&real_b, &active).unwrap();
+            retarget_link_before_fill_for_test(&active, &active, &real_a);
+
+            let control = LinuxGuardInstallControl::new();
+            let install = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let result = install_guard_at(
+                "198.18.0.3".parse().unwrap(),
+                &control,
+                install,
+                active.clone(),
+                sidecar.clone(),
+            );
+
+            assert!(
+                !matches!(&result, Ok(Some(_))),
+                "a target that reverts before the fill must never complete"
+            );
+            assert_eq!(fs::read(&real_a).unwrap(), old_guard);
+            assert_eq!(fs::read(&real_b).unwrap(), user_b);
+            assert!(
+                matches!(
+                    fs::symlink_metadata(&sidecar),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                ),
+                "the fixed-slot frame published by the failed install must be byte-verified away"
+            );
             reset_generations();
             let _ = fs::remove_dir_all(root);
         }
