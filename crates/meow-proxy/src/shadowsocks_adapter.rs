@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use meow_common::atomic::{checked_increment, AtomicU};
 use meow_common::{
     AdapterType, MeowError, Metadata, Network, PollPacketConn, ProxyAdapter, ProxyConn,
-    ProxyHealth, ProxyPacketConn, Result, WritePermitBatch,
+    ProxyHealth, ProxyPacketConn, Result,
 };
 #[cfg(feature = "ss-obfs")]
 use meow_transport::simple_obfs::client::{HttpObfs, TlsObfs};
@@ -1439,14 +1439,7 @@ impl SsPacketConn {
             write_target,
         }
     }
-    async fn write_packet_inner(
-        &self,
-        buf: &[u8],
-        addr: &SocketAddr,
-        writes: &mut Option<WritePermitBatch>,
-        tracked: bool,
-    ) -> Result<usize> {
-        let writes = writes.take().unwrap_or_default();
+    async fn write_packet_inner(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         // A front-side domain association stamps its bound name as the
         // decrypted target; otherwise the caller's per-packet addr rules.
         let arg_target;
@@ -1515,14 +1508,7 @@ impl SsPacketConn {
                 // `write_dst` is the literal for `Addr` targets and an
                 // advisory placeholder for a name-bound front conn (it
                 // stamps its own resolved target).
-                let mut inherited = Some(writes);
-                let sent = if tracked {
-                    conn.write_packet_tracked(&send_buf, &remote.write_dst(), &mut inherited)
-                        .await?
-                } else {
-                    conn.write_packet(&send_buf, &remote.write_dst()).await?
-                };
-                drop(inherited);
+                let sent = conn.write_packet(&send_buf, &remote.write_dst()).await?;
                 if sent != send_buf.len() {
                     return Err(MeowError::Proxy(format!(
                         "ss udp: front conn truncated datagram ({sent}/{} B)",
@@ -1630,29 +1616,7 @@ impl ProxyPacketConn for SsPacketConn {
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
-        let mut writes = Some(WritePermitBatch::new());
-        self.write_packet_inner(buf, addr, &mut writes, false).await
-    }
-
-    fn tracked_write_capability(&self) -> bool {
-        match &self.io {
-            SsUdpIo::Raw(_) => true,
-            SsUdpIo::Chained { conn, .. } => conn.tracked_write_capability(),
-        }
-    }
-
-    async fn write_packet_tracked(
-        &self,
-        buf: &[u8],
-        addr: &SocketAddr,
-        writes: &mut Option<WritePermitBatch>,
-    ) -> Result<usize> {
-        if !self.tracked_write_capability() {
-            return Err(MeowError::NotSupported(
-                "ss udp front cannot track asynchronous writes".into(),
-            ));
-        }
-        self.write_packet_inner(buf, addr, writes, true).await
+        self.write_packet_inner(buf, addr).await
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {

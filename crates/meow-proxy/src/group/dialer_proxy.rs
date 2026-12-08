@@ -117,19 +117,6 @@ impl ProxyPacketConn for ArcPacketConn {
         self.conn.write_packet(buf, addr).await
     }
 
-    fn tracked_write_capability(&self) -> bool {
-        self.conn.tracked_write_capability()
-    }
-
-    async fn write_packet_tracked(
-        &self,
-        buf: &[u8],
-        addr: &SocketAddr,
-        writes: &mut Option<meow_common::WritePermitBatch>,
-    ) -> Result<usize> {
-        self.conn.write_packet_tracked(buf, addr, writes).await
-    }
-
     fn local_addr(&self) -> Result<SocketAddr> {
         self.conn.local_addr()
     }

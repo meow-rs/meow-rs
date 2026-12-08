@@ -1430,20 +1430,6 @@ async fn chained_async_front_reuses_shrink_hint_on_the_same_path() {
             }
             Ok(self.socket.send(buf).await?)
         }
-        fn tracked_write_capability(&self) -> bool {
-            true
-        }
-        async fn write_packet_tracked(
-            &self,
-            buf: &[u8],
-            addr: &SocketAddr,
-            writes: &mut Option<meow_common::WritePermitBatch>,
-        ) -> meow_common::Result<usize> {
-            let writes = writes.take().unwrap_or_default();
-            let result = self.write_packet(buf, addr).await;
-            drop(writes);
-            result
-        }
         fn local_addr(&self) -> meow_common::Result<SocketAddr> {
             Ok(self.socket.local_addr()?)
         }
@@ -1821,20 +1807,6 @@ async fn pre_install_write_pump_death_preserves_errno_for_both_dialers() {
                 return Err(std::io::Error::from_raw_os_error(libc::EPERM).into());
             }
             Ok(self.socket.send(buf).await?)
-        }
-        fn tracked_write_capability(&self) -> bool {
-            true
-        }
-        async fn write_packet_tracked(
-            &self,
-            buf: &[u8],
-            addr: &SocketAddr,
-            writes: &mut Option<meow_common::WritePermitBatch>,
-        ) -> meow_common::Result<usize> {
-            let writes = writes.take().unwrap_or_default();
-            let result = self.write_packet(buf, addr).await;
-            drop(writes);
-            result
         }
         fn local_addr(&self) -> meow_common::Result<SocketAddr> {
             Ok(self.socket.local_addr()?)
@@ -3155,11 +3127,6 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
             self.inner.local_addr().ok()
         }
     }
-    impl crate::dialer::TrackedSocketIo for ProbeRejectingIo {
-        fn tracked_write_capability(&self) -> bool {
-            true
-        }
-    }
 
     let fixture = start_fixture().await;
     let reject = Arc::new(AtomicBool::new(true));
@@ -3266,20 +3233,6 @@ async fn async_bridge_probe_rejection_uses_exact_rejected_length() {
                 .send(buf)
                 .await
                 .map_err(meow_common::MeowError::Io)
-        }
-        fn tracked_write_capability(&self) -> bool {
-            true
-        }
-        async fn write_packet_tracked(
-            &self,
-            buf: &[u8],
-            addr: &SocketAddr,
-            writes: &mut Option<meow_common::WritePermitBatch>,
-        ) -> meow_common::Result<usize> {
-            let writes = writes.take().unwrap_or_default();
-            let result = self.write_packet(buf, addr).await;
-            drop(writes);
-            result
         }
         fn local_addr(&self) -> meow_common::Result<SocketAddr> {
             self.inner.local_addr().map_err(meow_common::MeowError::Io)
@@ -3841,21 +3794,3 @@ async fn concurrent_same_generation_dials_share_typed_round_result() {
     );
     fixture.server.abort();
 }
-
-macro_rules! test_tracked_socket_io {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl crate::dialer::TrackedSocketIo for $ty {
-                fn tracked_write_capability(&self) -> bool { true }
-            }
-        )+
-    };
-}
-
-test_tracked_socket_io!(ThrottledIo);
-
-#[cfg(unix)]
-test_tracked_socket_io!(StoppedWriteSocket, StoppedWriteReadErrorSocket);
-
-#[cfg(any(unix, windows))]
-test_tracked_socket_io!(SizeRejectingIo);

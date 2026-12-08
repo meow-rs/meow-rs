@@ -454,22 +454,6 @@ impl ProxyPacketConn for DirectPacketConn {
         }
     }
 
-    fn tracked_write_capability(&self) -> bool {
-        true
-    }
-
-    async fn write_packet_tracked(
-        &self,
-        buf: &[u8],
-        addr: &SocketAddr,
-        writes: &mut Option<meow_common::WritePermitBatch>,
-    ) -> Result<usize> {
-        let writes = writes.take().unwrap_or_default();
-        let result = self.write_packet(buf, addr).await;
-        drop(writes);
-        result
-    }
-
     fn local_addr(&self) -> Result<SocketAddr> {
         match self {
             Self::Single { socket, .. } => socket.local_addr().map_err(MeowError::Io),

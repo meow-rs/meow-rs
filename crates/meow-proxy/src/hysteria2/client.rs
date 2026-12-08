@@ -11,9 +11,10 @@ use super::proto;
 use super::tcp::DuplexStream;
 use super::udp::{UdpCloseState, UdpSession};
 use super::{Error, Result};
-use crate::dialer::{PacketConnSocket, TcpDialer, TrackedSocketIo, UdpTarget};
+use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
 use meow_common::atomic::{AtomicU, Uint};
 use meow_common::ProxyPacketConn;
+use meow_transport::datagram::SocketIo;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -191,7 +192,6 @@ impl ReconnectableClient {
             handle.cmd_tx.clone(),
             rx,
             close,
-            handle.tracked_writes,
         ))
     }
 
@@ -519,7 +519,7 @@ pub(super) async fn connect_addr(
 /// `connect_addr` generalized: `Some(io)` runs the connection over an
 /// injected connected endpoint (a `dialer-proxy` front association), `None`
 /// binds a `UdpSocket` for `server_addr` exactly as the direct path always
-/// has. For `Io`, `local` comes from the endpoint's [`TrackedSocketIo::local_addr_hint`]
+/// has. For `Io`, `local` comes from the endpoint's [`SocketIo::local_addr_hint`]
 /// — the association may report none, in which case quiche gets an
 /// unspecified `to` of the peer's family (cosmetic: a bound association
 /// owns no dialable local tuple).
@@ -528,7 +528,7 @@ pub(super) async fn connect_addr_with_io(
     server_addr: SocketAddr,
     server_name: &str,
     coalesce: driver::AckCoalesce,
-    socket_io: Option<Box<dyn TrackedSocketIo>>,
+    socket_io: Option<Box<dyn SocketIo>>,
 ) -> Result<ConnHandle> {
     // The socket's family follows the canonical server address.
     let server_addr = meow_common::canonical_socket_addr(server_addr);
@@ -547,7 +547,7 @@ pub(super) async fn connect_addr_with_io(
             // An injected endpoint knows its path's safe payload size:
             // a front proxy's per-packet encapsulation on top of the
             // stock 1452 send cap fragments the wire datagram (see
-            // [`TrackedSocketIo::mtu_hint`]), and a lost fragment drops the
+            // [`SocketIo::mtu_hint`]), and a lost fragment drops the
             // whole QUIC packet.
             let mtu_hint = io.mtu_hint();
             (
