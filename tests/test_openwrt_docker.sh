@@ -340,9 +340,26 @@ check "LuCI bridge rejects arbitrary destinations" "REJECTED" rexec 'if /usr/lib
 rexec "/usr/libexec/meow-api PATCH /configs '{\"mode\":\"direct\"}'"
 check "LuCI API bridge changes mode" '"mode":"direct"' rexec '/usr/libexec/meow-api GET /configs'
 rexec "/usr/libexec/meow-api PATCH /configs '{\"mode\":\"rule\"}'"
-rexec 'uci set meow.main.secret=container-test-secret; uci commit meow; /etc/init.d/meow restart'
+restart_meow_and_wait() {
+    local old_pid new_pid
+    old_pid=$(rexec 'pidof meow' 2>/dev/null | tr -d '\r\n' || true)
+    rexec '/etc/init.d/meow restart'
+    for _ in $(seq 1 30); do
+        new_pid=$(rexec 'pidof meow' 2>/dev/null | tr -d '\r\n' || true)
+        if [ -n "$new_pid" ] && [ "$new_pid" != "$old_pid" ] \
+            && rexec '/usr/libexec/meow-api GET /version' >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+rexec 'uci set meow.main.secret=container-test-secret; uci commit meow'
+restart_meow_and_wait || true
 check "LuCI API bridge uses configured secret" "version" rexec '/usr/libexec/meow-api GET /version'
-rexec 'uci set meow.main.secret=""; uci commit meow; /etc/init.d/meow restart'
+rexec 'uci set meow.main.secret=""; uci commit meow'
+restart_meow_and_wait || true
 check "empty secret restricts API to loopback" "LOOPBACK_ONLY" docker exec "$C1" sh -c "if wget -q -T 2 -O /dev/null http://$ROUTER_LAN:9090/configs; then exit 1; else echo LOOPBACK_ONLY; fi"
 
 # Both Ethernet and ARP targets must be the selected MAC, never broadcast.

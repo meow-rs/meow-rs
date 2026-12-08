@@ -81,15 +81,21 @@ async fn a_matched_rule_with_a_missing_target_is_skipped_to_the_tail() {
 #[tokio::test]
 async fn a_skipped_match_does_not_count_as_a_rule_hit() {
     let tunnel = tunnel_with_ghost_target();
-    tunnel
+    let ResolvedTarget { route, .. } = tunnel
         .inner()
         .resolve_proxy(&metadata())
         .await
         .expect("the no-match tail always resolves");
 
-    assert!(
-        tunnel.statistics().rule_match.snapshot().is_empty(),
-        "a skipped rule must not be counted as a match — the DIRECT dial is the no-match tail"
+    assert_eq!(
+        route.rule_stats.view(0).hits,
+        0,
+        "a skipped rule slot must not record a per-rule hit"
+    );
+    assert_eq!(
+        tunnel.statistics().rule_match.snapshot(),
+        vec![(("Final", "DIRECT"), 1)],
+        "a skipped MATCH rule must not be counted under MATCH — only the implicit Final tail is recorded"
     );
 }
 
@@ -135,7 +141,7 @@ async fn the_lazy_resolve_path_skips_the_same_way() {
         adapter: proxy,
         rule_name: rule,
         rule_payload: _payload,
-        route: _route,
+        route,
     } = tunnel
         .inner()
         .resolve_proxy_lazy(&mut md)
@@ -144,9 +150,15 @@ async fn the_lazy_resolve_path_skips_the_same_way() {
 
     assert_eq!(rule, "Final");
     assert_eq!(proxy.adapter_type(), AdapterType::Direct);
-    assert!(
-        tunnel.statistics().rule_match.snapshot().is_empty(),
-        "both resolve paths share the skipping scan, so both report no match"
+    assert_eq!(
+        route.rule_stats.view(0).hits,
+        0,
+        "both resolve paths share the skipping scan, so the skipped rule slot records no hit"
+    );
+    assert_eq!(
+        tunnel.statistics().rule_match.snapshot(),
+        vec![(("Final", "DIRECT"), 1)],
+        "both resolve paths record only the implicit Final tail, never the skipped MATCH rule"
     );
 }
 
@@ -205,8 +217,8 @@ async fn a_rule_naming_direct_needs_no_registry_entry() {
 
 #[tokio::test]
 async fn no_rule_matching_still_falls_through_to_direct() {
-    // Nothing matching at all is the ordinary end of the rule list, which has
-    // never touched the match counters.
+    // Nothing matching at all is the ordinary end of the rule list: no rule
+    // slot fires, and the aggregate records the implicit Final DIRECT tail.
     let tunnel = tunnel_with_builtin_registry();
     let rules: Vec<Box<dyn Rule>> = vec![];
     tunnel.update_rules(rules);
@@ -224,9 +236,10 @@ async fn no_rule_matching_still_falls_through_to_direct() {
 
     assert_eq!(rule, "Final");
     assert_eq!(proxy.adapter_type(), AdapterType::Direct);
-    assert!(
-        tunnel.statistics().rule_match.snapshot().is_empty(),
-        "the fall-through is not a rule match and must not be counted as one"
+    assert_eq!(
+        tunnel.statistics().rule_match.snapshot(),
+        vec![(("Final", "DIRECT"), 1)],
+        "the fall-through commits under the implicit Final tail, not any rule type"
     );
 }
 
