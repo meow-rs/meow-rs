@@ -5635,14 +5635,8 @@ pub(crate) mod linux {
                          shutdown; recovered the original from the sidecar journal"
                     );
                     fixed_journal_preexisted = candidate.fixed;
-                    let (
-                        payload,
-                        written,
-                        archive_path,
-                        publication_slot,
-                        consumed_frame,
-                        owned,
-                    ) = publish_candidate(candidate)?;
+                    let (payload, written, archive_path, publication_slot, consumed_frame, owned) =
+                        publish_candidate(candidate)?;
                     consumed_archive_frame = archive_path.as_ref().map(|_| consumed_frame);
                     consumed_archive_path = archive_path;
                     owned_archive = Some(owned);
