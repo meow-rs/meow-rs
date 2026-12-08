@@ -722,7 +722,7 @@ async fn c2_all_profiles_ja3_distinct() {
 
     // Pinned expected hashes for the distinct profiles (from task #8)
     assert_eq!(
-        hashes["firefox"], "dfe508530f13e5ed9cdf7af72dde2c82",
+        hashes["firefox"], "f252ad68bec27d882887c7d695979862",
         "firefox JA3 hash mismatch"
     );
     assert_eq!(
@@ -773,7 +773,7 @@ async fn c3_random_fingerprint_valid() {
     // Random picks from: chrome(6), safari(3), ios(2), firefox(1)
     // Chrome is property-based (no fixed hash), others have fixed hashes
     let _non_chrome_hashes = [
-        "dfe508530f13e5ed9cdf7af72dde2c82", // firefox
+        "f252ad68bec27d882887c7d695979862", // firefox (X25519MLKEM768 first)
         "0bc2e15298a68bc7ea5312a84992b51e", // safari/ios
         "96fc7e74abab428b46cc5f9a556a4b87", // android (not in random set but for reference)
         "74970fac61e4a224d200b2458ca4dc51", // edge (not in random set but for reference)
