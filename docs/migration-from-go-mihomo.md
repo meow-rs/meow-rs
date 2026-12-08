@@ -305,6 +305,7 @@ proxies:
 | `smux: {enabled: true}` | Multiplexes | Implemented as sing-mux (smux/yamux/h2mux; default h2mux) for sing-box/mihomo servers, plus Xray Mux.Cool (`protocol: muxcool`, VLESS/VMess) for Xray servers. Legacy `mux:` remains accepted. |
 | `tls: false` with no outer encryption | Accepted silently | Warn-once at load — traffic is plaintext. |
 | `flow: xtls-rprx-vision` over `network: ws`/`grpc`/`h2`/`httpupgrade`/`xhttp` (no `encryption`) | Loads; every dial fails ("failed to use vision") | Hard parse error — Vision needs `network: tcp` with `tls: true` or REALITY. |
+| `reality-opts.support-x25519mlkem768` omitted | Off | On. Current Xray REALITY requires the hybrid share; an older server that understands the group still selects X25519. Set `false` to restore the previous hello. A non-boolean value stays off. |
 
 #### VLESS Vision server inbound (`listeners: type: vless`)
 
