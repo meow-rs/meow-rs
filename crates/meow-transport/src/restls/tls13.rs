@@ -42,6 +42,40 @@ pub(crate) const TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 pub(crate) const GROUP_X25519: u16 = 0x001d;
 pub(crate) const GROUP_P256: u16 = 0x0017;
 pub(crate) const GROUP_P384: u16 = 0x0018;
+/// IANA X25519MLKEM768. Client share is the ML-KEM-768 encapsulation key
+/// concatenated with an X25519 public key. Server share is the ciphertext
+/// concatenated with an X25519 public key.
+pub(crate) const GROUP_X25519_MLKEM768: u16 = 0x11ec;
+
+fn x25519_keypair() -> ([u8; 32], [u8; 32]) {
+    let mut private = rand::random::<[u8; 32]>();
+    private[0] &= 248;
+    private[31] &= 127;
+    private[31] |= 64;
+    let public = x25519_dalek::x25519(private, x25519_dalek::X25519_BASEPOINT_BYTES);
+    (private, public)
+}
+
+fn x25519_shared(private: [u8; 32], peer: [u8; 32]) -> Result<[u8; 32]> {
+    let out = x25519_dalek::x25519(private, peer);
+    if out == [0u8; 32] {
+        return Err(TransportError::Tls("tls13: X25519 low-order".into()));
+    }
+    Ok(out)
+}
+
+/// Shares offered by restls and jls. The hybrid group is first so a peer
+/// that implements X25519MLKEM768 can select it. X25519, P-256 and P-384
+/// stay, so a peer that does not know the hybrid group still completes
+/// without a HelloRetryRequest.
+pub(crate) fn hybrid_client_shares() -> Result<Vec<KeyShare>> {
+    Ok(vec![
+        KeyShare::generate(GROUP_X25519_MLKEM768)?,
+        KeyShare::generate(GROUP_X25519)?,
+        KeyShare::generate(GROUP_P256)?,
+        KeyShare::generate(GROUP_P384)?,
+    ])
+}
 
 /// RFC 8446 §4.1.3 — `SHA-256("HelloRetryRequest")`.
 const HRR_RANDOM_MAGIC: [u8; 32] = [
@@ -93,6 +127,13 @@ pub(crate) enum Ecdhe {
     X25519([u8; 32]),
     P256(boring::ec::EcKey<boring::pkey::Private>),
     P384(boring::ec::EcKey<boring::pkey::Private>),
+    /// ML-KEM-768 decapsulation key plus the hybrid's own X25519 scalar.
+    /// The two halves stay separate so a server that selects X25519 does
+    /// not reuse this scalar.
+    Hybrid {
+        mlkem: boring::mlkem::MlKemPrivateKey,
+        x25519: [u8; 32],
+    },
 }
 
 pub(crate) struct KeyShare {
@@ -106,15 +147,30 @@ impl KeyShare {
     pub(crate) fn generate(group: u16) -> Result<Self> {
         match group {
             GROUP_X25519 => {
-                let mut private = rand::random::<[u8; 32]>();
-                private[0] &= 248;
-                private[31] &= 127;
-                private[31] |= 64;
-                let public = x25519_dalek::x25519(private, x25519_dalek::X25519_BASEPOINT_BYTES);
+                let (private, public) = x25519_keypair();
                 Ok(Self {
                     group,
                     key: Ecdhe::X25519(private),
                     public: public.to_vec(),
+                })
+            }
+            GROUP_X25519_MLKEM768 => {
+                let (pq_public, pq_private) =
+                    boring::mlkem::MlKemPrivateKey::generate(boring::mlkem::Algorithm::MlKem768)
+                        .map_err(|e| {
+                            TransportError::Tls(format!("tls13: ML-KEM-768 keygen: {e}"))
+                        })?;
+                let (x_private, x_public) = x25519_keypair();
+                let mut public = Vec::with_capacity(pq_public.as_bytes().len() + 32);
+                public.extend_from_slice(pq_public.as_bytes());
+                public.extend_from_slice(&x_public);
+                Ok(Self {
+                    group,
+                    key: Ecdhe::Hybrid {
+                        mlkem: pq_private,
+                        x25519: x_private,
+                    },
+                    public,
                 })
             }
             GROUP_P256 | GROUP_P384 => {
@@ -158,11 +214,24 @@ impl KeyShare {
                 let peer: [u8; 32] = peer_public
                     .try_into()
                     .map_err(|_| TransportError::Tls("tls13: bad X25519 share".into()))?;
-                let out = x25519_dalek::x25519(*private, peer);
-                if out == [0u8; 32] {
-                    return Err(TransportError::Tls("tls13: X25519 low-order".into()));
-                }
-                Ok(out.to_vec())
+                Ok(x25519_shared(*private, peer)?.to_vec())
+            }
+            Ecdhe::Hybrid { mlkem, x25519 } => {
+                let ct_len = boring::mlkem::Algorithm::MlKem768.ciphertext_bytes();
+                let (ciphertext, peer_x) = peer_public
+                    .split_at_checked(ct_len)
+                    .ok_or_else(|| TransportError::Tls("tls13: bad X25519MLKEM768 share".into()))?;
+                let peer: [u8; 32] = peer_x
+                    .try_into()
+                    .map_err(|_| TransportError::Tls("tls13: bad X25519MLKEM768 share".into()))?;
+                let pq = mlkem.decapsulate(ciphertext).map_err(|e| {
+                    TransportError::Tls(format!("tls13: ML-KEM-768 decapsulate: {e}"))
+                })?;
+                let x_shared = x25519_shared(*x25519, peer)?;
+                let mut secret = Vec::with_capacity(pq.len() + x_shared.len());
+                secret.extend_from_slice(&pq);
+                secret.extend_from_slice(&x_shared);
+                Ok(secret)
             }
             Ecdhe::P256(key) | Ecdhe::P384(key) => {
                 let group = key.group();
@@ -1615,11 +1684,7 @@ pub(crate) async fn dial<S>(
 where
     S: Stream,
 {
-    let shares = [
-        KeyShare::generate(GROUP_X25519)?,
-        KeyShare::generate(GROUP_P256)?,
-        KeyShare::generate(GROUP_P384)?,
-    ];
+    let shares = hybrid_client_shares()?;
     let client_random: [u8; 32] = rand::random();
     let sent = build_restls_client_hello(cfg, &client_random, &shares, secret)?;
 
@@ -1654,6 +1719,33 @@ mod tests {
     /// The 1.3 CV gate is exactly the offered list minus the PKCS#1
     /// v1.5 schemes — stricter than upstream's default-list check, and
     /// RFC 8446 §4.4.3-correct (CV must be a scheme we offered).
+    #[test]
+    fn hybrid_share_agrees_with_boringssl_encapsulation() {
+        let share = KeyShare::generate(GROUP_X25519_MLKEM768).expect("hybrid share");
+        let ek_len = boring::mlkem::Algorithm::MlKem768.public_key_bytes();
+        assert_eq!(share.group, GROUP_X25519_MLKEM768);
+        assert_eq!(share.public.len(), ek_len + 32);
+        let encapsulated = boring::mlkem::MlKemPublicKey::from_slice(
+            boring::mlkem::Algorithm::MlKem768,
+            &share.public[..ek_len],
+        )
+        .expect("encapsulation key")
+        .encapsulate()
+        .expect("encapsulate");
+        let (ciphertext, mlkem_secret) = encapsulated;
+        let (server_private, server_public) = x25519_keypair();
+        let mut peer = ciphertext;
+        peer.extend_from_slice(&server_public);
+        let agreed = share.agree(&peer).expect("hybrid agree");
+        assert_eq!(&agreed[..mlkem_secret.len()], &mlkem_secret);
+        let client_x: [u8; 32] = share.public[ek_len..].try_into().expect("x25519 suffix");
+        assert_eq!(
+            &agreed[mlkem_secret.len()..],
+            &x25519_shared(server_private, client_x).expect("x25519")
+        );
+        assert!(share.agree(&peer[..peer.len() - 1]).is_err());
+    }
+
     #[test]
     fn cv_schemes_are_offered_minus_v15() {
         for s in TLS13_CV_SCHEMES {

@@ -6,15 +6,17 @@
 //! the same construction in `ServerHello.random`. We build the CH with a
 //! zeroed random, compute `authData` over those exact bytes, then splice
 //! the fake random in — the transcript hashes the patched bytes, matching
-//! what the server sees.
+//! what the server sees. The hello offers X25519MLKEM768 ahead of X25519,
+//! P-256 and P-384; a peer that does not implement the hybrid group still
+//! selects one of the classical shares.
 
 use super::auth;
 use super::conn::JlsStream;
 use super::JlsConfig;
 use crate::restls::tls13::{
-    build_client_hello, drive_tls13, CertPolicy, KeyShare, SentClientHello, Tls13Config,
-    GROUP_P256, GROUP_P384, GROUP_X25519, HELLO_RANDOM_LEN, HELLO_RANDOM_OFFSET,
-    TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
+    build_client_hello, drive_tls13, hybrid_client_shares, CertPolicy, KeyShare, SentClientHello,
+    Tls13Config, HELLO_RANDOM_LEN, HELLO_RANDOM_OFFSET, TLS_AES_128_GCM_SHA256,
+    TLS_AES_256_GCM_SHA384,
 };
 use crate::{Result, Stream, TransportError};
 
@@ -68,11 +70,7 @@ pub(crate) async fn dial<S>(inner: S, cfg: &JlsConfig) -> Result<JlsStream<S>>
 where
     S: Stream,
 {
-    let shares = [
-        KeyShare::generate(GROUP_X25519)?,
-        KeyShare::generate(GROUP_P256)?,
-        KeyShare::generate(GROUP_P384)?,
-    ];
+    let shares = hybrid_client_shares()?;
     let sent = build_jls_client_hello(cfg, &shares)?;
 
     let tls_cfg = Tls13Config {

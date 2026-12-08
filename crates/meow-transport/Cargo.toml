@@ -93,6 +93,7 @@ shadow-tls = ["tls", "dep:subtle"]
 # primitives; blake3/x25519-dalek/rand are its deps alone.
 restls = [
     "tls",
+    "boring/mlkem",
     "dep:subtle",
     "dep:blake3",
     "dep:x25519-dalek",
