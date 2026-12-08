@@ -117,19 +117,6 @@ impl ProxyPacketConn for ArcPacketConn {
         self.conn.write_packet(buf, addr).await
     }
 
-    fn tracked_write_capability(&self) -> bool {
-        self.conn.tracked_write_capability()
-    }
-
-    async fn write_packet_tracked(
-        &self,
-        buf: &[u8],
-        addr: &SocketAddr,
-        writes: &mut Option<meow_common::WritePermitBatch>,
-    ) -> Result<usize> {
-        self.conn.write_packet_tracked(buf, addr, writes).await
-    }
-
     fn local_addr(&self) -> Result<SocketAddr> {
         self.conn.local_addr()
     }
@@ -193,15 +180,8 @@ impl DialerProxyAdapter {
     /// Prime the front group's UDP member picks for the final flow target.
     /// Transparent dialer-proxy dials the front association itself; its
     /// transparent inner unwrap walk does not reach that front path.
-    pub(crate) fn prime_udp_selection_shape(&self, _metadata: &Metadata) {
-        // Only a transparent inner makes the configured front the UDP path.
-        // A non-transparent wrapper refuses before reaching that front, so
-        // priming it here would commit picks the real dial never replays.
-        if self.transparent {
-            if let Some(front) = self.dialer.resolve() {
-                super::defer_udp_selection_prime(front);
-            }
-        }
+    pub(crate) fn prime_udp_selection_shape(&self, _metadata: &Metadata) -> Option<Arc<dyn Proxy>> {
+        self.transparent.then(|| self.dialer.resolve()).flatten()
     }
 
     /// Name of the front dialer proxy/group (for diagnostics/tests).
@@ -409,9 +389,8 @@ impl ProxyAdapter for DialerProxyAdapter {
         self.inner.connect_over(stream, metadata).await
     }
 
-    fn prime_udp_selection_shape(&self, metadata: &Metadata) -> bool {
-        self.prime_udp_selection_shape(metadata);
-        true
+    fn prime_udp_selection_shape(&self, metadata: &Metadata) -> Option<Option<Arc<dyn Proxy>>> {
+        Some(self.prime_udp_selection_shape(metadata))
     }
 
     fn unwrap_proxy(&self, metadata: &Metadata, touch: bool) -> Option<Arc<dyn Proxy>> {

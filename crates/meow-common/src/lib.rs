@@ -69,10 +69,7 @@ pub use chain_health::{
     failure_reason, Blame, CarrierChange, ChainHealth, ChainTarget, ChainVerdict,
     CLOSED_BEFORE_REPLY,
 };
-pub use conn::{
-    PollPacketConn, ProxyConn, ProxyPacketConn, UdpPacket, WriteBytes, WritePermit,
-    WritePermitBatch, WriteTracker,
-};
+pub use conn::{PollPacketConn, ProxyConn, ProxyPacketConn, UdpPacket, WriteBytes};
 pub use dial::{with_dial_timeout, DIAL_TIMEOUT};
 pub use dns_mode::DnsMode;
 pub use error::{

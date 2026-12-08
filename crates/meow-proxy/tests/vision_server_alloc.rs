@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 
 #[cfg(feature = "mux")]
 use meow_proxy::mux::xudp::{
-    encode_reply_keep_data, XudpAction, XudpAddr, XudpDecoder, XudpFrame, XudpNetwork, XudpServer,
+    XudpAction, XudpAddr, XudpDecoder, XudpFrame, XudpNetwork, XudpReplyEncoder, XudpServer,
     XudpTarget,
 };
 use meow_proxy::vless_inbound::{VisionServerConn, VisionServerMode};
@@ -288,7 +288,7 @@ fn xudp_steady_state_codec_paths_allocate_nothing() {
     let wire = xudp_keep_data_wire(&payload);
 
     let mut decoder = XudpDecoder::new();
-    let mut server = XudpServer::new(true);
+    let mut server = XudpServer::new();
     server
         .handle_frame(XudpFrame::New {
             session_id: 0,
@@ -331,21 +331,28 @@ fn xudp_steady_state_codec_paths_allocate_nothing() {
 
     let reply_payload = vec![0xa5u8; 1024];
     const REPLY_WIRE_LEN: usize = 2 + 4 + 8 + 2 + 1024;
+    let mut encoder = XudpReplyEncoder::new();
     let mut egress_in_flight = Vec::with_capacity(DEPTH);
-    let mut warmup_hold = Vec::new();
-    for index in 0..320 {
-        let frame = encode_reply_keep_data(0, Some(&target), &reply_payload).unwrap();
+    for index in 0..64 {
+        let frame = encoder
+            .encode_reply_keep_data(0, Some(&target), &reply_payload)
+            .unwrap();
         if index == 0 {
             assert_eq!(frame.len(), REPLY_WIRE_LEN);
         }
-        warmup_hold.push(frame);
+        egress_in_flight.push(frame);
+        if egress_in_flight.len() == DEPTH {
+            egress_in_flight.clear();
+        }
     }
-    drop(warmup_hold);
+    egress_in_flight.clear();
 
     let (egress_allocs, egress_bytes) = allocation_count(|| {
         let mut bytes = 0usize;
         for _ in 0..ITERATIONS {
-            let frame = encode_reply_keep_data(0, Some(&target), &reply_payload).unwrap();
+            let frame = encoder
+                .encode_reply_keep_data(0, Some(&target), &reply_payload)
+                .unwrap();
             bytes += frame.len();
             egress_in_flight.push(frame);
             if egress_in_flight.len() == DEPTH {

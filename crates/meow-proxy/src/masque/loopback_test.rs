@@ -6,9 +6,8 @@
 //! the assert side.
 
 use super::driver::{
-    expire_close_deadline_for_test, pace_close_outbox_for_test, raw_socket_for,
-    set_close_commit_test_hook, set_close_egress_test_hook, spawn_driver, spawn_driver_with_cancel,
-    DriverInput, ExitClass, MasqueMsg, TestUdpSnapshot,
+    raw_socket_for, spawn_driver, spawn_driver_with_cancel, DriverInput, ExitClass, MasqueMsg,
+    TestUdpSnapshot,
 };
 use super::wire::{decode_ip_datagram, encode_ip_datagram_into, encode_varint};
 use super::{ClientIdentity, ServerPin};
@@ -1431,20 +1430,6 @@ async fn chained_async_front_reuses_shrink_hint_on_the_same_path() {
             }
             Ok(self.socket.send(buf).await?)
         }
-        fn tracked_write_capability(&self) -> bool {
-            true
-        }
-        async fn write_packet_tracked(
-            &self,
-            buf: &[u8],
-            addr: &SocketAddr,
-            writes: &mut Option<meow_common::WritePermitBatch>,
-        ) -> meow_common::Result<usize> {
-            let writes = writes.take().unwrap_or_default();
-            let result = self.write_packet(buf, addr).await;
-            drop(writes);
-            result
-        }
         fn local_addr(&self) -> meow_common::Result<SocketAddr> {
             Ok(self.socket.local_addr()?)
         }
@@ -1822,20 +1807,6 @@ async fn pre_install_write_pump_death_preserves_errno_for_both_dialers() {
                 return Err(std::io::Error::from_raw_os_error(libc::EPERM).into());
             }
             Ok(self.socket.send(buf).await?)
-        }
-        fn tracked_write_capability(&self) -> bool {
-            true
-        }
-        async fn write_packet_tracked(
-            &self,
-            buf: &[u8],
-            addr: &SocketAddr,
-            writes: &mut Option<meow_common::WritePermitBatch>,
-        ) -> meow_common::Result<usize> {
-            let writes = writes.take().unwrap_or_default();
-            let result = self.write_packet(buf, addr).await;
-            drop(writes);
-            result
         }
         fn local_addr(&self) -> meow_common::Result<SocketAddr> {
             Ok(self.socket.local_addr()?)
@@ -2828,18 +2799,15 @@ async fn await_peer_close(capture: &Arc<Mutex<Capture>>) -> (bool, u64) {
     .expect("peer must observe the H3 close")
 }
 
-/// The terminal close is independent ciphertext: a stale paced data-plane
-/// head must neither go out first nor prevent the peer from receiving
-/// H3_FRAME_UNEXPECTED, even after the original establishment deadline.
+/// Post-ready unexpected H3 HEADERS emit `H3_FRAME_UNEXPECTED` and exit
+/// with `ExitClass::Incompatible`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn post_ready_headers_send_close_past_paced_outbox() {
+async fn post_ready_headers_send_h3_frame_unexpected_close() {
     let fixture = start_fixture_with(Behavior {
         post_ready_rejecting_headers: true,
         ..Behavior::default()
     })
     .await;
-    pace_close_outbox_for_test(fixture.endpoint);
-    expire_close_deadline_for_test(fixture.endpoint);
     let (tx, verdict) = spawn_test_driver_verdict(&fixture).await;
     let _conn = trigger_post_ready_headers(&tx).await;
 
@@ -2847,159 +2815,6 @@ async fn post_ready_headers_send_close_past_paced_outbox() {
     assert_eq!(
         await_peer_close(&fixture.capture).await,
         (true, h3::WireErrorCode::FrameUnexpected as u64)
-    );
-    fixture.server.abort();
-}
-
-async fn spawn_cancellable_driver(
-    fixture: &Fixture,
-    cancel: tokio::sync::watch::Receiver<u64>,
-) -> (
-    mpsc::Sender<MasqueMsg>,
-    tokio::task::JoinHandle<()>,
-    super::driver::ExitVerdict,
-) {
-    let socket = raw_socket_for(fixture.endpoint).await.unwrap();
-    spawn_driver_with_cancel(
-        DriverInput {
-            name: "close-cancel-test".into(),
-            sni: "consumer-masque.cloudflareclient.com".into(),
-            identity: fixture.client_identity.clone(),
-            pin: fixture.pin(),
-            socket,
-            peer: fixture.endpoint,
-            src_v4: Some(CLIENT_INNER),
-            src_v6: None,
-            inner_mtu: 1280,
-            handshake_deadline: StdInstant::now() + Duration::from_secs(8),
-            tcp_socket_buf: 64 * 1024,
-            congestion_control: None,
-        },
-        Some(cancel),
-        None,
-    )
-    .expect("driver construction")
-}
-
-/// A generation advance observed at the close-egress boundary revokes
-/// even the terminal close itself: the old candidate must go silent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unexpected_headers_close_is_suppressed_by_reset() {
-    let fixture = start_fixture_with(Behavior {
-        post_ready_rejecting_headers: true,
-        ..Behavior::default()
-    })
-    .await;
-    let (generation, generation_rx) = tokio::sync::watch::channel(0u64);
-    set_close_egress_test_hook(
-        fixture.endpoint,
-        Box::new(move || {
-            generation.send_modify(|value| *value += 1);
-        }),
-    );
-    let (tx, task, verdict) = spawn_cancellable_driver(&fixture, generation_rx).await;
-    let _conn = trigger_post_ready_headers(&tx).await;
-
-    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
-    tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .expect("driver joins")
-        .expect("driver task");
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(
-        only_peer_close(&fixture.capture),
-        None,
-        "a reset candidate emitted its H3 close after revocation"
-    );
-    fixture.server.abort();
-}
-
-/// A reset landing after the close decision but inside the commit itself
-/// is indistinguishable from one landing just before it: the generation
-/// advance interposed at the serialized commit point must still suppress
-/// the emission, because verification and the socket commit share one
-/// revocation read span.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unexpected_headers_close_is_suppressed_by_reset_at_commit() {
-    let fixture = start_fixture_with(Behavior {
-        post_ready_rejecting_headers: true,
-        ..Behavior::default()
-    })
-    .await;
-    let (generation, generation_rx) = tokio::sync::watch::channel(0u64);
-    set_close_commit_test_hook(
-        fixture.endpoint,
-        Box::new(move || {
-            generation.send_modify(|value| *value += 1);
-        }),
-    );
-    let (tx, task, verdict) = spawn_cancellable_driver(&fixture, generation_rx).await;
-    let _conn = trigger_post_ready_headers(&tx).await;
-
-    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
-    tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .expect("driver joins")
-        .expect("driver task");
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(
-        only_peer_close(&fixture.capture),
-        None,
-        "a reset completing inside the commit window still emitted the H3 close"
-    );
-    fixture.server.abort();
-}
-
-/// The emission budget is anchored at protocol recognition, so a wake
-/// that reaches the send branch after the budget expired must not emit:
-/// the commit re-verifies the deadline inside its serialized span. The
-/// hook consuming the budget stands for any scheduling delay between the
-/// pacing decision and the actual commit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unexpected_headers_close_is_suppressed_when_budget_expires_at_commit() {
-    let fixture = start_fixture_with(Behavior {
-        post_ready_rejecting_headers: true,
-        ..Behavior::default()
-    })
-    .await;
-    set_close_commit_test_hook(
-        fixture.endpoint,
-        Box::new(|| {
-            std::thread::sleep(Duration::from_millis(30));
-        }),
-    );
-    let (tx, verdict) = spawn_test_driver_verdict(&fixture).await;
-    let _conn = trigger_post_ready_headers(&tx).await;
-
-    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(
-        only_peer_close(&fixture.capture),
-        None,
-        "a wake past the recognition-anchored budget still emitted the H3 close"
-    );
-    fixture.server.abort();
-}
-
-/// For a candidate that never committed Ready, the establishment deadline
-/// remains the final wire-emission cutoff even after timely publication of
-/// the protocol evidence.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unexpected_headers_close_is_suppressed_by_expiry() {
-    let fixture = start_fixture_with(Behavior {
-        trailing_headers_after_response: true,
-        ..Behavior::default()
-    })
-    .await;
-    expire_close_deadline_for_test(fixture.endpoint);
-    let (_tx, verdict) = spawn_test_driver_verdict(&fixture).await;
-
-    assert_eq!(await_terminal(&verdict).await, ExitClass::Incompatible);
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(
-        only_peer_close(&fixture.capture),
-        None,
-        "an expired never-Ready candidate emitted its H3 close"
     );
     fixture.server.abort();
 }
@@ -3312,11 +3127,6 @@ async fn emsgsize_probe_inflated_rejection_lets_session_survive() {
             self.inner.local_addr().ok()
         }
     }
-    impl crate::dialer::TrackedSocketIo for ProbeRejectingIo {
-        fn tracked_write_capability(&self) -> bool {
-            true
-        }
-    }
 
     let fixture = start_fixture().await;
     let reject = Arc::new(AtomicBool::new(true));
@@ -3423,20 +3233,6 @@ async fn async_bridge_probe_rejection_uses_exact_rejected_length() {
                 .send(buf)
                 .await
                 .map_err(meow_common::MeowError::Io)
-        }
-        fn tracked_write_capability(&self) -> bool {
-            true
-        }
-        async fn write_packet_tracked(
-            &self,
-            buf: &[u8],
-            addr: &SocketAddr,
-            writes: &mut Option<meow_common::WritePermitBatch>,
-        ) -> meow_common::Result<usize> {
-            let writes = writes.take().unwrap_or_default();
-            let result = self.write_packet(buf, addr).await;
-            drop(writes);
-            result
         }
         fn local_addr(&self) -> meow_common::Result<SocketAddr> {
             self.inner.local_addr().map_err(meow_common::MeowError::Io)
@@ -3998,21 +3794,3 @@ async fn concurrent_same_generation_dials_share_typed_round_result() {
     );
     fixture.server.abort();
 }
-
-macro_rules! test_tracked_socket_io {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl crate::dialer::TrackedSocketIo for $ty {
-                fn tracked_write_capability(&self) -> bool { true }
-            }
-        )+
-    };
-}
-
-test_tracked_socket_io!(ThrottledIo);
-
-#[cfg(unix)]
-test_tracked_socket_io!(StoppedWriteSocket, StoppedWriteReadErrorSocket);
-
-#[cfg(any(unix, windows))]
-test_tracked_socket_io!(SizeRejectingIo);

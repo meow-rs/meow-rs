@@ -20,7 +20,7 @@ use crate::reality_server::{
 };
 use crate::reality_tls::{
     finished_verify_data_with_hash, put_u16, read_u24, ApplicationKeys, CipherSuite, HandshakeKeys,
-    HashAlg, RecordKey, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
+    HashAlg, RecordKey, HRR_RANDOM, HS_CERTIFICATE_VERIFY, HS_ENCRYPTED_EXTENSIONS, HS_FINISHED,
     TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256,
     TLS_RECORD_APPLICATION_DATA, TLS_RECORD_CHANGE_CIPHER_SPEC, TLS_RECORD_HANDSHAKE,
 };
@@ -118,10 +118,6 @@ const EXT_RECORD_SIZE_LIMIT_VALUE: u16 = 16385;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const EXT_KEY_SHARE: u16 = 0x0033;
 const TLS13_VERSION_BYTES: [u8; 2] = [0x03, 0x04];
-const HRR_RANDOM: [u8; 32] = [
-    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
-    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
-];
 const DOWNGRADE_TLS12: &[u8; 8] = b"DOWNGRD\x01";
 const DOWNGRADE_PRE_TLS12: &[u8; 8] = b"DOWNGRD\x00";
 #[cfg(test)]
@@ -1065,34 +1061,47 @@ fn valid_server_random(random: [u8; 32]) -> bool {
         && !random.ends_with(DOWNGRADE_PRE_TLS12)
 }
 
-#[cfg(test)]
-fn mirror_server_random(fixed: Option<&MirrorCryptoInput>) -> TransportResult<[u8; 32]> {
-    if let Some(fixed) = fixed {
-        if !valid_server_random(fixed.server_random) {
-            return Err(TransportError::Crypto(
-                "fixed REALITY mirror ServerHello random is a sentinel".into(),
-            ));
-        }
-        return Ok(fixed.server_random);
-    }
-    random_mirror_server_random()
-}
-
-#[cfg(not(test))]
-fn mirror_server_random() -> TransportResult<[u8; 32]> {
-    random_mirror_server_random()
-}
-
-fn random_mirror_server_random() -> TransportResult<[u8; 32]> {
-    for _ in 0..64 {
+fn random_mirror_server_random() -> [u8; 32] {
+    loop {
         let random = rand::random::<[u8; 32]>();
         if valid_server_random(random) {
-            return Ok(random);
+            return random;
         }
     }
-    Err(TransportError::Crypto(
-        "REALITY mirror ServerHello random rejection sampling exhausted".into(),
-    ))
+}
+
+#[cfg(test)]
+struct ResolvedTestCrypto {
+    random: [u8; 32],
+    server_share: Vec<u8>,
+    tls_dh: Zeroizing<Vec<u8>>,
+}
+
+#[cfg(test)]
+fn resolve_test_crypto(
+    verified: &AuthenticatedMirrorContext,
+    group: u16,
+    fixed: Option<&MirrorCryptoInput>,
+) -> TransportResult<ResolvedTestCrypto> {
+    let Some(fixed) = fixed else {
+        let (server_share, tls_dh) = random_ephemeral_exchange(verified, group)?;
+        return Ok(ResolvedTestCrypto {
+            random: random_mirror_server_random(),
+            server_share,
+            tls_dh,
+        });
+    };
+    if !valid_server_random(fixed.server_random) {
+        return Err(TransportError::Crypto(
+            "fixed REALITY mirror ServerHello random is a sentinel".into(),
+        ));
+    }
+    let (server_share, tls_dh) = fixed_ephemeral_exchange(verified, group, fixed)?;
+    Ok(ResolvedTestCrypto {
+        random: fixed.server_random,
+        server_share,
+        tls_dh,
+    })
 }
 
 #[cfg(test)]
@@ -1142,26 +1151,6 @@ fn fixed_ephemeral_exchange(
     tls_dh.extend_from_slice(&mlkem_secret[..]);
     tls_dh.extend_from_slice(&x_secret[..]);
     Ok((server_share, tls_dh))
-}
-
-#[cfg(test)]
-fn ephemeral_exchange(
-    verified: &AuthenticatedMirrorContext,
-    group: u16,
-    fixed: Option<&MirrorCryptoInput>,
-) -> TransportResult<(Vec<u8>, Zeroizing<Vec<u8>>)> {
-    if let Some(fixed) = fixed {
-        return fixed_ephemeral_exchange(verified, group, fixed);
-    }
-    random_ephemeral_exchange(verified, group)
-}
-
-#[cfg(not(test))]
-fn ephemeral_exchange(
-    verified: &AuthenticatedMirrorContext,
-    group: u16,
-) -> TransportResult<(Vec<u8>, Zeroizing<Vec<u8>>)> {
-    random_ephemeral_exchange(verified, group)
 }
 
 fn random_ephemeral_exchange(
@@ -1243,14 +1232,6 @@ pub struct PreparedFlight {
     target_prefix: Vec<u8>,
 }
 
-/// Irreversibly committed mirror flight.  Constructing this type drops the
-/// target-prefix fallback allocation; even a zero-length or failed first
-/// client write cannot regain cover ownership.
-pub struct CommittedMirrorFlight {
-    wire: Vec<u8>,
-    completion: MirroredHandshakeCompletion,
-}
-
 impl fmt::Debug for PreparedFlight {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreparedFlight")
@@ -1271,19 +1252,11 @@ impl PreparedFlight {
         self.target_prefix
     }
 
-    /// Explicit pre-commit barrier: drop the fallback prefix and return the
-    /// sealed flight plus post-emit handshake state.
-    pub fn commit(self) -> CommittedMirrorFlight {
+    /// Irreversibly commit to emitting this flight: drops the fallback
+    /// target-prefix allocation and returns the sealed wire plus post-emit
+    /// handshake completion state.
+    pub fn into_committed(self) -> (Vec<u8>, MirroredHandshakeCompletion) {
         drop(self.target_prefix);
-        CommittedMirrorFlight {
-            wire: self.wire,
-            completion: self.completion,
-        }
-    }
-}
-
-impl CommittedMirrorFlight {
-    pub fn into_wire_and_completion(self) -> (Vec<u8>, MirroredHandshakeCompletion) {
         (self.wire, self.completion)
     }
 }
@@ -1374,20 +1347,9 @@ async fn read_mirrored_client_finished(
                 TransportError::Io(e)
             }
         })?;
-        total_wire = total_wire.checked_add(5).ok_or_else(|| {
-            TransportError::ResourceLimit("REALITY Finished wire overflow".into())
-        })?;
-        if total_wire > 65_536 {
-            return Err(TransportError::ResourceLimit(
-                "REALITY mirrored client Finished exceeds 64 KiB".into(),
-            ));
-        }
+        total_wire += 5;
         let record_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
-        if total_wire
-            .checked_add(record_len)
-            .ok_or_else(|| TransportError::ResourceLimit("REALITY Finished wire overflow".into()))?
-            > 65_536
-        {
+        if total_wire + record_len > 65_536 {
             return Err(TransportError::ResourceLimit(
                 "REALITY mirrored client Finished exceeds 64 KiB".into(),
             ));
@@ -1397,7 +1359,7 @@ async fn read_mirrored_client_finished(
         // or copied.  In particular, a second CCS and an over-budget length
         // are rejected without reading their payload bytes.
         if header[0] == TLS_RECORD_CHANGE_CIPHER_SPEC {
-            if ignored_ccs || header != [0x14, 0x03, 0x03, 0x00, 0x01] || record_len != 1 {
+            if ignored_ccs || header != [0x14, 0x03, 0x03, 0x00, 0x01] {
                 return Err(TransportError::Tls(
                     "REALITY mirrored client Finished carries a non-canonical CCS".into(),
                 ));
@@ -1473,53 +1435,11 @@ async fn read_mirrored_client_finished(
     ))
 }
 
-/// Failure before commit.  The template — including the original target
-/// prefix allocation — is returned to the caller, so a validation/planning
-/// rejection can still move byte-for-byte into cover instead of forcing a
-/// copy or losing already-read bytes.
-pub struct MirrorPrepareError {
-    error: TransportError,
-    template: MirrorTemplate,
-}
-
-impl MirrorPrepareError {
-    pub(crate) fn cross_instance(template: MirrorTemplate) -> Self {
-        Self {
-            error: TransportError::Tls(
-                "REALITY verified ClientHello belongs to a different server instance".into(),
-            ),
-            template,
-        }
-    }
-
-    pub fn error(&self) -> &TransportError {
-        &self.error
-    }
-    pub fn into_template(self) -> MirrorTemplate {
-        self.template
-    }
-    pub fn into_target_prefix(self) -> Vec<u8> {
-        self.template.target_prefix
-    }
-}
-
-impl fmt::Debug for MirrorPrepareError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MirrorPrepareError")
-            .field("error", &self.error)
-            .finish_non_exhaustive()
-    }
-}
-
-impl fmt::Display for MirrorPrepareError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.error)
-    }
-}
-impl std::error::Error for MirrorPrepareError {}
-
 #[cfg(test)]
-#[allow(clippy::needless_pass_by_value)] // ownership is an explicit pre-commit barrier
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "ownership transfer consumes the template into the prepared flight"
+)]
 pub(crate) fn prepare_mirrored_flight(
     certificate: &RealityCertificate,
     verified: &VerifiedHello,
@@ -1527,68 +1447,76 @@ pub(crate) fn prepare_mirrored_flight(
     fixed_crypto: Option<&MirrorCryptoInput>,
 ) -> TransportResult<PreparedFlight> {
     let context = mirror_context_for_test(verified);
-    prepare_mirrored_flight_impl(certificate, &context, &template, fixed_crypto)
-        .map(|prepared| prepared.with_target_prefix(template))
+    let crypto = resolve_test_crypto(&context, template.group, fixed_crypto)?;
+    prepare_mirrored_flight_with_crypto(
+        certificate,
+        &context,
+        &template,
+        crypto.random,
+        &crypto.server_share,
+        &crypto.tls_dh,
+    )
+    .map(|prepared| prepared.with_target_prefix(template))
 }
 
 #[cfg(test)]
-#[allow(clippy::needless_pass_by_value)] // test vectors follow the same consuming chain
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "ownership transfer consumes context and template across the pre-commit boundary"
+)]
 pub(crate) fn prepare_mirrored_flight_context_fixed(
     certificate: &RealityCertificate,
     verified: AuthenticatedMirrorContext,
     template: MirrorTemplate,
     fixed_crypto: Option<&MirrorCryptoInput>,
 ) -> TransportResult<PreparedFlight> {
-    prepare_mirrored_flight_impl(certificate, &verified, &template, fixed_crypto)
-        .map(|prepared| prepared.with_target_prefix(template))
+    let crypto = resolve_test_crypto(&verified, template.group, fixed_crypto)?;
+    prepare_mirrored_flight_with_crypto(
+        certificate,
+        &verified,
+        &template,
+        crypto.random,
+        &crypto.server_share,
+        &crypto.tls_dh,
+    )
+    .map(|prepared| prepared.with_target_prefix(template))
 }
 
-#[cfg(not(test))]
-#[allow(clippy::needless_pass_by_value)] // consumption is the public pre-commit ownership contract
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "consuming context and template releases the ClientHello share before post-commit emit"
+)]
 pub(crate) fn prepare_mirrored_flight_context(
     certificate: &RealityCertificate,
     verified: AuthenticatedMirrorContext,
     template: MirrorTemplate,
-) -> std::result::Result<PreparedFlight, Box<MirrorPrepareError>> {
-    match prepare_mirrored_flight_impl(certificate, &verified, &template) {
-        Ok(prepared) => Ok(prepared.with_target_prefix(template)),
-        Err(error) => Err(Box::new(MirrorPrepareError { error, template })),
-    }
+) -> TransportResult<PreparedFlight> {
+    let random = random_mirror_server_random();
+    let (server_share, tls_dh) = random_ephemeral_exchange(&verified, template.group)?;
+    prepare_mirrored_flight_with_crypto(
+        certificate,
+        &verified,
+        &template,
+        random,
+        &server_share,
+        &tls_dh,
+    )
+    .map(|prepared| prepared.with_target_prefix(template))
 }
 
-#[cfg(test)]
-#[allow(dead_code, clippy::needless_pass_by_value)]
-pub(crate) fn prepare_mirrored_flight_context(
-    certificate: &RealityCertificate,
-    verified: AuthenticatedMirrorContext,
-    template: MirrorTemplate,
-) -> std::result::Result<PreparedFlight, Box<MirrorPrepareError>> {
-    match prepare_mirrored_flight_impl(certificate, &verified, &template, None) {
-        Ok(prepared) => Ok(prepared.with_target_prefix(template)),
-        Err(error) => Err(Box::new(MirrorPrepareError { error, template })),
-    }
-}
-
-#[allow(clippy::needless_pass_by_value)] // ownership is an explicit pre-commit barrier
-fn prepare_mirrored_flight_impl(
+fn prepare_mirrored_flight_with_crypto(
     certificate: &RealityCertificate,
     verified: &AuthenticatedMirrorContext,
     template: &MirrorTemplate,
-    #[cfg(test)] fixed_crypto: Option<&MirrorCryptoInput>,
+    random: [u8; 32],
+    server_share: &[u8],
+    tls_dh: &[u8],
 ) -> TransportResult<PreparedFlight> {
     if verified.session_id != template.client_session_id {
         return Err(TransportError::Tls(
             "REALITY mirror template is bound to a different ClientHello".into(),
         ));
     }
-    #[cfg(test)]
-    let random = mirror_server_random(fixed_crypto)?;
-    #[cfg(not(test))]
-    let random = mirror_server_random()?;
-    #[cfg(test)]
-    let (server_share, tls_dh) = ephemeral_exchange(verified, template.group, fixed_crypto)?;
-    #[cfg(not(test))]
-    let (server_share, tls_dh) = ephemeral_exchange(verified, template.group)?;
     if server_share.len() != template.share_range.len() {
         return Err(TransportError::Tls(
             "REALITY mirror server share length does not match template".into(),
@@ -1617,7 +1545,7 @@ fn prepare_mirrored_flight_impl(
     wire.extend_from_slice(template.server_hello());
     wire[5 + 6..5 + 38].copy_from_slice(&random);
     let share_out = 5 + template.share_range.start..5 + template.share_range.end;
-    wire[share_out].copy_from_slice(&server_share);
+    wire[share_out].copy_from_slice(server_share);
     let built = {
         let patched_server_hello = &wire[5..5 + template_sh_len];
         build_mirror_flight(
@@ -1625,7 +1553,7 @@ fn prepare_mirrored_flight_impl(
             verified,
             patched_server_hello,
             template.cipher,
-            &tls_dh,
+            tls_dh,
         )?
     };
     let plans =
@@ -1681,12 +1609,6 @@ mod tests {
     use crate::reality_tls::{x25519_public_from_private, CipherSuite};
     use boring::mlkem::{Algorithm as MlKemAlgorithm, MlKemPrivateKey};
     use tokio::io::AsyncWriteExt;
-
-    const HRR_RANDOM: [u8; 32] = [
-        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
-        0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
-        0x33, 0x9c,
-    ];
 
     fn x25519_public(seed: u8) -> Vec<u8> {
         x25519_public_from_private(&[seed; 32]).to_vec()
@@ -3367,8 +3289,17 @@ mod tests {
                 TARGET_SCAN_PREFIX_CAPACITY,
                 "{name}: the scanner's W+1 allocation moves into the template"
             );
-            let prepared = prepare_mirrored_flight_impl(&certificate, &context, &template, None)
-                .expect("W-shaped template prepares");
+            let crypto =
+                resolve_test_crypto(&context, template.group, None).expect("ephemeral crypto");
+            let prepared = prepare_mirrored_flight_with_crypto(
+                &certificate,
+                &context,
+                &template,
+                crypto.random,
+                &crypto.server_share,
+                &crypto.tls_dh,
+            )
+            .expect("W-shaped template prepares");
             let (prepare_live, prepare_peak) = crate::test_alloc::measurement();
             assert!(
                 prepare_live >= TARGET_SCAN_WIRE_LIMIT as i64,
@@ -3384,8 +3315,7 @@ mod tests {
                 "bprobe-measured {name}: peak={measured_peak} raw_peak={prepare_peak} live_at_prepare_return={prepare_live} G={retained_shares} records=16 Bprobe=136417"
             );
 
-            let committed = prepared.commit();
-            let (wire, _completion) = committed.into_wire_and_completion();
+            let (wire, _completion) = prepared.into_committed();
             assert_eq!(
                 wire.len(),
                 TARGET_SCAN_WIRE_LIMIT,

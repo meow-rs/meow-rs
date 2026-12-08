@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use meow_common::atomic::{checked_increment, AtomicU};
 use meow_common::{
     AdapterType, MeowError, Metadata, Network, PollPacketConn, ProxyAdapter, ProxyConn,
-    ProxyHealth, ProxyPacketConn, Result, WritePermitBatch,
+    ProxyHealth, ProxyPacketConn, Result,
 };
 #[cfg(feature = "ss-obfs")]
 use meow_transport::simple_obfs::client::{HttpObfs, TlsObfs};
@@ -457,64 +457,44 @@ impl ShadowsocksAdapter {
         target: UdpTarget,
         internal: bool,
     ) -> Result<(Arc<dyn ProxyPacketConn>, UdpTarget)> {
-        let mut selection_lease = crate::group::UdpSelectionLease::default();
-        match selection_lease
-            .dial(self.core.dialer.dial_udp_conn(target.clone(), internal))
-            .await
-        {
-            Ok(conn) => Ok((conn, target)),
-            // The dialer maps front `NotSupported`/`UdpNotSupported` to
-            // `ErrorKind::Unsupported` — a capability refusal, not a
-            // transport failure: `NotSupported` stays exempt from
-            // dead-marking (a UDP-less front must not cost the node its
-            // health), and every candidate would fail the same way.
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => match &target {
-                UdpTarget::Addr(_) => Err(MeowError::NotSupported(format!(
-                    "ss udp via dialer-proxy {target}: {e}"
-                ))),
-                UdpTarget::Name { host, port } => {
-                    let candidates =
-                        meow_common::resolve_host_all(host, *port)
-                            .await
-                            .map_err(|e| {
-                                MeowError::io_with(&format!("ss udp lookup {host}:{port}"), e)
-                            })?;
-                    let mut last_err = None;
-                    for remote in candidates {
-                        match selection_lease
-                            .dial(
-                                self.core
-                                    .dialer
-                                    .dial_udp_conn(UdpTarget::Addr(remote), internal),
-                            )
-                            .await
-                        {
-                            Ok(conn) => return Ok((conn, UdpTarget::Addr(remote))),
-                            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                                return Err(MeowError::NotSupported(format!(
-                                    "ss udp via dialer-proxy {remote}: {e}"
-                                )));
-                            }
-                            Err(e) => {
-                                last_err = MeowError::prefer_errno(
-                                    last_err,
-                                    MeowError::io_with(
-                                        &format!("ss udp via dialer-proxy {remote}"),
-                                        e,
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                    Err(last_err.unwrap_or_else(|| {
-                        MeowError::Proxy("ss udp via dialer-proxy: no candidates".into())
-                    }))
+        let target_for_resolve = target.clone();
+        match crate::dialer::dial_udp_with_name_fallback(
+            self.core.dialer.as_ref(),
+            target,
+            internal,
+            false,
+            "ss udp",
+            || {
+                let target = target_for_resolve.clone();
+                async move {
+                    let UdpTarget::Name { host, port } = target else {
+                        unreachable!("resolve only runs for UdpTarget::Name");
+                    };
+                    meow_common::resolve_host_all(&host, port)
+                        .await
+                        .map_err(|e| MeowError::io_with(&format!("ss udp lookup {host}:{port}"), e))
                 }
             },
-            Err(e) => Err(MeowError::io_with(
-                &format!("ss udp via dialer-proxy {target}"),
-                e,
+        )
+        .await
+        {
+            Ok((conn, bound, _)) => Ok((conn, bound)),
+            Err(crate::dialer::UdpNameFallbackError::Resolve(e)) => Err(e),
+            Err(crate::dialer::UdpNameFallbackError::NoCandidates) => Err(MeowError::Proxy(
+                "ss udp via dialer-proxy: no candidates".into(),
             )),
+            Err(crate::dialer::UdpNameFallbackError::Dial { target, error }) => {
+                if error.kind() == std::io::ErrorKind::Unsupported {
+                    Err(MeowError::NotSupported(format!(
+                        "ss udp via dialer-proxy {target}: {error}"
+                    )))
+                } else {
+                    Err(MeowError::io_with(
+                        &format!("ss udp via dialer-proxy {target}"),
+                        error,
+                    ))
+                }
+            }
         }
     }
 }
@@ -1439,14 +1419,7 @@ impl SsPacketConn {
             write_target,
         }
     }
-    async fn write_packet_inner(
-        &self,
-        buf: &[u8],
-        addr: &SocketAddr,
-        writes: &mut Option<WritePermitBatch>,
-        tracked: bool,
-    ) -> Result<usize> {
-        let writes = writes.take().unwrap_or_default();
+    async fn write_packet_inner(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         // A front-side domain association stamps its bound name as the
         // decrypted target; otherwise the caller's per-packet addr rules.
         let arg_target;
@@ -1515,14 +1488,7 @@ impl SsPacketConn {
                 // `write_dst` is the literal for `Addr` targets and an
                 // advisory placeholder for a name-bound front conn (it
                 // stamps its own resolved target).
-                let mut inherited = Some(writes);
-                let sent = if tracked {
-                    conn.write_packet_tracked(&send_buf, &remote.write_dst(), &mut inherited)
-                        .await?
-                } else {
-                    conn.write_packet(&send_buf, &remote.write_dst()).await?
-                };
-                drop(inherited);
+                let sent = conn.write_packet(&send_buf, &remote.write_dst()).await?;
                 if sent != send_buf.len() {
                     return Err(MeowError::Proxy(format!(
                         "ss udp: front conn truncated datagram ({sent}/{} B)",
@@ -1630,29 +1596,7 @@ impl ProxyPacketConn for SsPacketConn {
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
-        let mut writes = Some(WritePermitBatch::new());
-        self.write_packet_inner(buf, addr, &mut writes, false).await
-    }
-
-    fn tracked_write_capability(&self) -> bool {
-        match &self.io {
-            SsUdpIo::Raw(_) => true,
-            SsUdpIo::Chained { conn, .. } => conn.tracked_write_capability(),
-        }
-    }
-
-    async fn write_packet_tracked(
-        &self,
-        buf: &[u8],
-        addr: &SocketAddr,
-        writes: &mut Option<WritePermitBatch>,
-    ) -> Result<usize> {
-        if !self.tracked_write_capability() {
-            return Err(MeowError::NotSupported(
-                "ss udp front cannot track asynchronous writes".into(),
-            ));
-        }
-        self.write_packet_inner(buf, addr, writes, true).await
+        self.write_packet_inner(buf, addr).await
     }
 
     fn local_addr(&self) -> Result<SocketAddr> {

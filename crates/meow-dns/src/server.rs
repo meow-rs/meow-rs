@@ -251,7 +251,7 @@ impl DnsServer {
         charge: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
         let response = Self::handle_query_inner(data, resolver, charge).await?;
-        Ok(fit_udp_response_wire(data, &response))
+        Ok(fit_udp_response_wire(data, response))
     }
 
     async fn handle_query_inner(
@@ -1870,40 +1870,42 @@ pub async fn answer_outbound_datagram(
             }
         },
     };
-    Some(fit_udp_response(&query, &response))
+    Some(fit_udp_response(&query, response))
 }
 
 /// Bound `response` to the payload the query's OPT record advertised
 /// (no OPT → the classic 512 floor), at most `MAX_OUTBOUND_UDP_REPLY`.
-/// Oversize answers drop whole additional, then authority, then answer
-/// [`fit_udp_response`] for a query still in wire form. Undecodable
-/// requests pass through unchanged: the serving path's ordinary parse
-/// gates own that verdict.
-fn fit_udp_response_wire(query_wire: &[u8], response: &[u8]) -> Vec<u8> {
+/// Responses at or under the 512-byte classic UDP floor bypass query
+/// decoding and cloning altogether; undecodable requests pass through
+/// unchanged because the serving path's ordinary parse gates own that verdict.
+fn fit_udp_response_wire(query_wire: &[u8], response: Vec<u8>) -> Vec<u8> {
+    if response.len() <= 512 {
+        return response;
+    }
     match Message::from_vec(query_wire) {
         Ok(query) => fit_udp_response(&query, response),
-        Err(_) => response.to_vec(),
+        Err(_) => response,
     }
 }
 
 /// Drop whole additional/authority/answer records and set TC — the
 /// truncation a stub retries over TCP on. A response that cannot be
 /// re-decoded passes through unfit rather than being silently mauled.
-fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
+fn fit_udp_response(query: &Message, response: Vec<u8>) -> Vec<u8> {
     // `Message::max_payload` reads the OPT's advertised size, defaulting
     // to (and flooring at) the classic 512 without one.
     let bound = usize::from(query.max_payload()).min(MAX_OUTBOUND_UDP_REPLY);
     if response.len() <= bound {
-        return response.to_vec();
+        return response;
     }
-    let Ok(mut msg) = Message::from_vec(response) else {
-        return response.to_vec();
+    let Ok(mut msg) = Message::from_vec(&response) else {
+        return response;
     };
     let answer_total = msg.answers.len();
     let authority_total = msg.authorities.len();
     let additional_total = msg.additionals.len();
     if answer_total + authority_total + additional_total == 0 {
-        return msg.to_vec().unwrap_or_else(|_| response.to_vec());
+        return msg.to_vec().unwrap_or(response);
     }
     msg.metadata.truncation = true;
 
@@ -1921,7 +1923,10 @@ fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
         trial.additionals.truncate(additionals);
         trial.to_vec().ok().map(|bytes| bytes.len())
     };
-    let max_fitting = |total: usize, fits: &mut dyn FnMut(usize) -> bool| {
+    let max_fitting = |total: usize, fits: &mut dyn FnMut(usize) -> bool| -> Option<usize> {
+        if !fits(0) {
+            return None;
+        }
         let mut lo = 0usize;
         let mut hi = total;
         while lo < hi {
@@ -1932,7 +1937,7 @@ fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
                 hi = mid - 1;
             }
         }
-        lo
+        Some(lo)
     };
 
     // The legacy pop loop always removed the final record of a non-empty
@@ -1946,34 +1951,38 @@ fn fit_udp_response(query: &Message, response: &[u8]) -> Vec<u8> {
     let mut fitted = false;
 
     if additional_total > 0 {
-        additional_keep = max_fitting(additional_total - 1, &mut |keep| {
+        match max_fitting(additional_total - 1, &mut |keep| {
             encoded_len(answer_keep, authority_keep, keep).is_some_and(|len| len <= bound)
-        });
-        fitted = encoded_len(answer_keep, authority_keep, additional_keep)
-            .is_some_and(|len| len <= bound);
-        if !fitted {
-            additional_keep = 0;
+        }) {
+            Some(keep) => {
+                additional_keep = keep;
+                fitted = true;
+            }
+            None => additional_keep = 0,
         }
     }
     if !fitted && authority_total > 0 {
-        authority_keep = max_fitting(authority_total - 1, &mut |keep| {
+        match max_fitting(authority_total - 1, &mut |keep| {
             encoded_len(answer_keep, keep, 0).is_some_and(|len| len <= bound)
-        });
-        fitted = encoded_len(answer_keep, authority_keep, 0).is_some_and(|len| len <= bound);
-        if !fitted {
-            authority_keep = 0;
+        }) {
+            Some(keep) => {
+                authority_keep = keep;
+                fitted = true;
+            }
+            None => authority_keep = 0,
         }
     }
     if !fitted && answer_total > 0 {
         answer_keep = max_fitting(answer_total - 1, &mut |keep| {
             encoded_len(keep, 0, 0).is_some_and(|len| len <= bound)
-        });
+        })
+        .unwrap_or(0);
     }
 
     msg.answers.truncate(answer_keep);
     msg.authorities.truncate(authority_keep);
     msg.additionals.truncate(additional_keep);
-    msg.to_vec().unwrap_or_else(|_| response.to_vec())
+    msg.to_vec().unwrap_or(response)
 }
 
 /// `try_send_to`, not `send_to().await`: a transient full send buffer
@@ -5579,7 +5588,7 @@ mod tests {
         assert!(response.len() > 512);
         let query = Message::from_vec(&sample_query(42, 1)).unwrap();
         let start = std::time::Instant::now();
-        let fitted = fit_udp_response(&query, &response);
+        let fitted = fit_udp_response(&query, response);
         let elapsed = start.elapsed();
         eprintln!("fit 1200-additional response in {elapsed:?}");
         let msg = Message::from_vec(&fitted).unwrap();
@@ -5616,7 +5625,7 @@ mod tests {
         assert!(response.len() > 512);
         // No OPT on the query → 512 bound, TC set, still decodable.
         let plain_query = Message::from_vec(&sample_query(1, 1)).unwrap();
-        let fitted = fit_udp_response(&plain_query, &response);
+        let fitted = fit_udp_response(&plain_query, response.clone());
         assert!(fitted.len() <= 512);
         let msg = Message::from_vec(&fitted).unwrap();
         assert!(msg.metadata.truncation);
@@ -5625,7 +5634,7 @@ mod tests {
         let mut edns = hickory_proto::op::Edns::new();
         edns.set_max_payload(2048);
         edns_query.set_edns(edns);
-        let fitted = fit_udp_response(&edns_query, &response);
+        let fitted = fit_udp_response(&edns_query, response.clone());
         assert_eq!(fitted, response);
     }
 
@@ -5756,6 +5765,19 @@ mod tests {
         assert!(resolver.fake_ip_active_for("app.test"));
         std::fs::write(&path, "10.5.0.3 app.test\n").unwrap();
         assert!(!resolver.fake_ip_active_for("app.test"));
+    }
+
+    #[test]
+    fn fit_udp_response_wire_short_circuits_at_classic_512_floor() {
+        let payload = vec![0xAB; 512];
+        let ptr_before = payload.as_ptr();
+        let fitted = fit_udp_response_wire(b"not-a-dns-query", payload);
+        assert_eq!(fitted.len(), 512);
+        assert_eq!(
+            fitted.as_ptr(),
+            ptr_before,
+            "<= 512 B responses must return the owned buffer untouched without cloning"
+        );
     }
 }
 

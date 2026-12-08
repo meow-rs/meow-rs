@@ -11,9 +11,10 @@ use super::proto;
 use super::tcp::DuplexStream;
 use super::udp::{UdpCloseState, UdpSession};
 use super::{Error, Result};
-use crate::dialer::{PacketConnSocket, TcpDialer, TrackedSocketIo, UdpTarget};
+use crate::dialer::{PacketConnSocket, TcpDialer, UdpTarget};
 use meow_common::atomic::{AtomicU, Uint};
 use meow_common::ProxyPacketConn;
+use meow_transport::datagram::SocketIo;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -191,7 +192,6 @@ impl ReconnectableClient {
             handle.cmd_tx.clone(),
             rx,
             close,
-            handle.tracked_writes,
         ))
     }
 
@@ -392,71 +392,25 @@ async fn dial_server_association(
     dialer: &Arc<dyn TcpDialer>,
 ) -> Result<(Arc<dyn ProxyPacketConn>, SocketAddr)> {
     let target = UdpTarget::named(&server.host, server.port);
-    // `internal` stays false on every dial below: this association is the
-    // only dial signal a lazy front hop sees for the QUIC connection's
-    // whole lifetime — marking it internal would leave the front
-    // permanently "unused" while user traffic flows (issue #555 boundary,
-    // the same rule `ProxyDialer::dial_udp_endpoint` documents).
-    let mut selection_lease = crate::group::UdpSelectionLease::default();
-    match selection_lease
-        .dial(dialer.dial_udp_conn(target.clone(), false))
-        .await
+    // `internal` stays false: this association is the only dial signal a lazy
+    // front hop sees for the QUIC connection's whole lifetime (issue #555).
+    match crate::dialer::dial_udp_with_name_fallback(
+        dialer.as_ref(),
+        target,
+        false,
+        true,
+        "hysteria2",
+        || resolve_server_host(server),
+    )
+    .await
     {
-        Ok(conn) => {
-            let peer = match &target {
-                UdpTarget::Addr(addr) => *addr,
-                UdpTarget::Name { .. } => match resolve_server_host(server).await {
-                    Ok(addrs) => match addrs.into_iter().next() {
-                        Some(addr) => addr,
-                        None => {
-                            warn!(
-                                "hysteria2: front bound {target} but local resolution \
-                                     returned no address — peer addr stays unspecified \
-                                     (inert on the bound conn)"
-                            );
-                            target.write_dst()
-                        }
-                    },
-                    Err(e) => {
-                        warn!(
-                            "hysteria2: front bound {target} but local resolution \
-                                 failed ({e}) — peer addr stays unspecified (inert on \
-                                 the bound conn)"
-                        );
-                        target.write_dst()
-                    }
-                },
-            };
-            Ok((conn, peer))
-        }
-        Err(e)
-            if e.kind() == std::io::ErrorKind::Unsupported
-                && matches!(target, UdpTarget::Name { .. }) =>
-        {
-            let addrs = resolve_server_host(server).await?;
-            let mut last_err: Option<std::io::Error> = None;
-            let mut bound = None;
-            for addr in addrs {
-                match selection_lease
-                    .dial(dialer.dial_udp_conn(UdpTarget::Addr(addr), false))
-                    .await
-                {
-                    Ok(conn) => {
-                        bound = Some((conn, addr));
-                        break;
-                    }
-                    Err(e) => last_err = meow_common::MeowError::prefer_errno_io(last_err, e),
-                }
-            }
-            bound.ok_or_else(|| match last_err {
-                Some(e) => Error::Io(e),
-                None => Error::Resolve(format!(
-                    "hysteria2: {}:{} resolved to no address",
-                    server.host, server.port
-                )),
-            })
-        }
-        Err(e) => Err(Error::Io(e)),
+        Ok((conn, _, peer)) => Ok((conn, peer)),
+        Err(crate::dialer::UdpNameFallbackError::Resolve(e)) => Err(e),
+        Err(crate::dialer::UdpNameFallbackError::Dial { error, .. }) => Err(Error::Io(error)),
+        Err(crate::dialer::UdpNameFallbackError::NoCandidates) => Err(Error::Resolve(format!(
+            "hysteria2: {}:{} resolved to no address",
+            server.host, server.port
+        ))),
     }
 }
 
@@ -519,7 +473,7 @@ pub(super) async fn connect_addr(
 /// `connect_addr` generalized: `Some(io)` runs the connection over an
 /// injected connected endpoint (a `dialer-proxy` front association), `None`
 /// binds a `UdpSocket` for `server_addr` exactly as the direct path always
-/// has. For `Io`, `local` comes from the endpoint's [`TrackedSocketIo::local_addr_hint`]
+/// has. For `Io`, `local` comes from the endpoint's [`SocketIo::local_addr_hint`]
 /// — the association may report none, in which case quiche gets an
 /// unspecified `to` of the peer's family (cosmetic: a bound association
 /// owns no dialable local tuple).
@@ -528,7 +482,7 @@ pub(super) async fn connect_addr_with_io(
     server_addr: SocketAddr,
     server_name: &str,
     coalesce: driver::AckCoalesce,
-    socket_io: Option<Box<dyn TrackedSocketIo>>,
+    socket_io: Option<Box<dyn SocketIo>>,
 ) -> Result<ConnHandle> {
     // The socket's family follows the canonical server address.
     let server_addr = meow_common::canonical_socket_addr(server_addr);
@@ -547,7 +501,7 @@ pub(super) async fn connect_addr_with_io(
             // An injected endpoint knows its path's safe payload size:
             // a front proxy's per-packet encapsulation on top of the
             // stock 1452 send cap fragments the wire datagram (see
-            // [`TrackedSocketIo::mtu_hint`]), and a lost fragment drops the
+            // [`SocketIo::mtu_hint`]), and a lost fragment drops the
             // whole QUIC packet.
             let mtu_hint = io.mtu_hint();
             (

@@ -8,8 +8,7 @@ use crate::hysteria2::{gecko_packet_sizes, ObfsConfig};
 use async_trait::async_trait;
 use bytes::Bytes;
 use meow_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
-    Result, WritePermitBatch,
+    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
 };
 use smol_str::SmolStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -295,7 +294,6 @@ enum UdpCommand {
     Send {
         data: Bytes,
         addr: String,
-        writes: WritePermitBatch,
         done: oneshot::Sender<Result<usize>>,
     },
     Close,
@@ -310,7 +308,6 @@ pub struct Hy2PacketConn {
     /// datagram's address field carries `host:port` verbatim and the
     /// server resolves it (issue #657). `None` keeps per-packet stamping.
     write_target: Option<String>,
-    tracked_writes: bool,
 }
 
 impl Hy2PacketConn {
@@ -319,7 +316,6 @@ impl Hy2PacketConn {
         let (packet_tx, packet_rx) = mpsc::channel(UDP_PACKET_QUEUE);
         let closer = session.closer();
         let close_state = closer.state().clone();
-        let tracked_writes = session.tracked_write_capability();
         let session_done = close_state.clone();
         tokio::spawn(async move {
             // Own the completion marker before the first poll: cancellation
@@ -340,7 +336,6 @@ impl Hy2PacketConn {
             close_state,
             packets: Mutex::new(packet_rx),
             write_target,
-            tracked_writes,
         }
     }
 }
@@ -358,10 +353,10 @@ async fn run_udp_session(
         tokio::select! {
             command = commands.recv() => {
                 match command {
-                    Some(UdpCommand::Send { data, addr, writes, done }) if !close.is_closed() => {
+                    Some(UdpCommand::Send { data, addr, done }) if !close.is_closed() => {
                         let len = data.len();
                         let result = session
-                            .send_tracked(&data, &addr, writes)
+                            .send(&data, &addr)
                             .map(|()| len)
                             .map_err(|e| hy2_error("udp send", e));
                         let _ = done.send(result);
@@ -446,45 +441,6 @@ impl ProxyPacketConn for Hy2PacketConn {
             .send(UdpCommand::Send {
                 data: Bytes::copy_from_slice(buf),
                 addr,
-                writes: WritePermitBatch::new(),
-                done: done_tx,
-            })
-            .await
-            .map_err(|_| MeowError::Proxy("hysteria2 udp: session closed".into()))?;
-        done_rx
-            .await
-            .map_err(|_| MeowError::Proxy("hysteria2 udp: send task stopped".into()))?
-    }
-
-    fn tracked_write_capability(&self) -> bool {
-        self.tracked_writes
-    }
-
-    async fn write_packet_tracked(
-        &self,
-        buf: &[u8],
-        addr: &SocketAddr,
-        writes: &mut Option<WritePermitBatch>,
-    ) -> Result<usize> {
-        if !self.tracked_writes {
-            return Err(MeowError::NotSupported(
-                "hysteria2 udp front cannot track asynchronous writes".into(),
-            ));
-        }
-        if self.close_state.is_closed() {
-            return Err(MeowError::Proxy("hysteria2 udp: session closed".into()));
-        }
-        let (done_tx, done_rx) = oneshot::channel();
-        let addr = match &self.write_target {
-            Some(t) => t.clone(),
-            None => addr.to_string(),
-        };
-        let batch = writes.take().unwrap_or_default();
-        self.commands
-            .send(UdpCommand::Send {
-                data: Bytes::copy_from_slice(buf),
-                addr,
-                writes: batch,
                 done: done_tx,
             })
             .await
@@ -796,7 +752,7 @@ mod tests {
         let (_packet_tx, packet_rx) = mpsc::channel(1);
         let close = UdpCloseState::new();
         let driver_close = close.clone();
-        let session = UdpSession::new(3, cmd_tx, packet_rx, close, true);
+        let session = UdpSession::new(3, cmd_tx, packet_rx, close);
         let conn = Hy2PacketConn::new(session, None);
 
         conn.close().unwrap();
@@ -837,7 +793,7 @@ mod tests {
         let (driver_packet_tx, driver_packet_rx) = mpsc::channel(1);
         let close = UdpCloseState::new();
         let session_close = close.clone();
-        let session = UdpSession::new(9, driver_cmd_tx, driver_packet_rx, close.clone(), true);
+        let session = UdpSession::new(9, driver_cmd_tx, driver_packet_rx, close.clone());
         let (packet_tx, packet_rx) = mpsc::channel(1);
         packet_tx
             .try_send(Ok((

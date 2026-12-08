@@ -20,41 +20,27 @@
 use anytls_rs::session::StreamIo;
 use anytls_rs::uot::{self, UotAddr};
 use bytes::Bytes;
-use meow_common::atomic::{AtomicU, Uint};
-use meow_common::{Metadata, ProxyPacketConn};
-use meow_tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
+use meow_common::atomic::AtomicU;
+use meow_common::Metadata;
+use meow_tunnel::TunnelInner;
 use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::debug;
 
-/// Bounded session table per UoT stream — a Bind association may name a
-/// fresh destination per packet, so the table must not grow without
-/// limit (saturating targets evict the least-recently-active session,
-/// the same policy the SOCKS5 NAT applies globally).
-const MAX_UOT_SESSIONS: usize = 128;
-/// Packets queued per session while its outbound conn is still
-/// establishing (resolve + route + `dial_udp`); overflow drops the
-/// datagram — the same `SESSION_QUEUE` bound SOCKS5-UDP uses.
-const SESSION_QUEUE: usize = 64;
-/// Shared byte ceiling across every session's ingress queue on one UoT
-/// stream. The per-queue count alone bounds 128 × 64 datagrams of up to
-/// 64 KiB — ~512 MiB parked against a stalled writer; the byte meter
-/// keeps the association's whole backlog proportional.
-const SESSION_QUEUE_BYTES: usize = 4 * 1024 * 1024;
-/// Session-idle sweep period (the SOCKS5 sweeper's cadence). Idle
-/// eviction runs ONLY on this timer — an O(table) scan per packet is
-/// needless work on every datagram (F14).
-const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+use crate::udp_assoc::{
+    abort_all_flows, build_udp_metadata, establish_udp_flow, evict_lru_if_full, now_ms,
+    pump_upstream_writes, sweep_idle_flows, touch_activity, DeadOnExit, EstablishedUdpFlow,
+    FlowEntry, FlowMetaCtx, MeterCharge, QueuedPacket, FLOW_QUEUE, MAX_ASSOC_FLOWS, SWEEP_INTERVAL,
+};
 
-/// Session-table key: canonicalized `ip:port` for address-form targets,
-/// `host:port` for domain-form (lowercased — `Metadata::lower_host`
-/// already ran), so a target named two ways never merges flows.
+const MAX_UOT_SESSIONS: usize = MAX_ASSOC_FLOWS;
+const SESSION_QUEUE: usize = FLOW_QUEUE;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum UotKey {
     Addr(SocketAddr),
@@ -70,101 +56,10 @@ impl UotKey {
     }
 }
 
-/// How this association encodes a reply onto the logical stream —
-/// Connect replies carry only `len | payload`; Bind replies prepend the
-/// real source in uot address form.
 #[derive(Debug, Clone, Copy)]
 enum ReplyForm {
     Connect,
     Bind,
-}
-
-/// One queued datagram: the payload plus its share of the association's
-/// byte meter, released on Drop whatever path consumed it.
-struct QueuedPacket {
-    bytes: Bytes,
-    meter: Arc<AtomicUsize>,
-}
-
-impl Drop for QueuedPacket {
-    fn drop(&mut self) {
-        self.meter.fetch_sub(self.bytes.len(), Ordering::Relaxed);
-    }
-}
-
-/// Millisecond timestamps stored in the platform atomic — truncates to
-/// `Uint`'s width, and every comparison uses `wrapping_sub` so the 32-bit
-/// fallback's ~49.7-day wrap stays correct (see `meow_common::atomic`).
-fn now_ms() -> Uint {
-    crate::monotonic_ms() as Uint
-}
-
-fn idle_ms() -> Uint {
-    meow_tunnel::udp::DEFAULT_UDP_IDLE.as_millis() as Uint
-}
-
-fn touch_activity(stamp: &AtomicU) {
-    stamp.store(now_ms(), Ordering::Release);
-}
-
-/// Sample `stamp` BEFORE reading the monotonic clock so a concurrent
-/// `touch_activity` can never make `last` newer than `now` and wrap the
-/// subtraction into `Uint::MAX` (N03).
-fn elapsed_since(stamp: &AtomicU) -> Uint {
-    let last = stamp.load(Ordering::Acquire);
-    now_ms().wrapping_sub(last)
-}
-
-/// One live outbound UDP session: the bounded ingress queue plus the
-/// activity/deadness bookkeeping the sweeper and teardown need.
-struct UotSession {
-    tx: mpsc::Sender<QueuedPacket>,
-    last_activity: Arc<AtomicU>,
-    /// Set by eviction/teardown so the session task's flush-watch
-    /// select exits even between datagrams.
-    dead: Arc<AtomicBool>,
-    /// Session task abort — teardown must not wait for the idle bound.
-    task: tokio::task::AbortHandle,
-}
-
-/// The listener-side context stamped onto every session's `Metadata` —
-/// grouped so the spawn path isn't a positional-argument list (F15).
-struct UotFlowCtx<'a> {
-    peer: SocketAddr,
-    in_name: &'a str,
-    in_port: u16,
-    user: &'a SmolStr,
-    route_override: Option<&'a meow_common::InboundRouteOverride>,
-}
-
-/// `Metadata` for one UoT target — `Network::Udp`, the authenticated
-/// user and the route override stamped exactly like the TCP path.
-fn build_udp_metadata(
-    dst_ip: Option<std::net::IpAddr>,
-    host: SmolStr,
-    dst_port: u16,
-    ctx: &UotFlowCtx<'_>,
-) -> (Metadata, Option<SocketAddr>) {
-    let claimed = dst_ip
-        .or_else(|| meow_common::metadata_ip_literal(&host))
-        .map(|ip| SocketAddr::new(ip.to_canonical(), dst_port));
-    let mut metadata = Metadata {
-        network: meow_common::Network::Udp,
-        conn_type: meow_common::ConnType::Anytls,
-        src_ip: Some(ctx.peer.ip()),
-        src_port: ctx.peer.port(),
-        dst_ip,
-        dst_port,
-        host,
-        in_name: ctx.in_name.into(),
-        in_port: ctx.in_port,
-        in_user: Some(ctx.user.clone()),
-        ..Default::default()
-    };
-    if let Some(ov) = ctx.route_override {
-        ov.apply(&mut metadata);
-    }
-    (metadata, claimed)
 }
 
 /// Drive one UoT v2 association until the stream ends. `io` has already
@@ -224,10 +119,8 @@ pub(crate) async fn run_uot_stream(
         })
     };
 
-    let sessions: Arc<parking_lot::Mutex<HashMap<UotKey, UotSession>>> =
+    let sessions: Arc<parking_lot::Mutex<HashMap<UotKey, FlowEntry>>> =
         Arc::new(parking_lot::Mutex::new(HashMap::new()));
-    // Association-wide datagram-byte meter — every session ingress
-    // queue's `QueuedPacket` charges and releases here.
     let pending_bytes = Arc::new(AtomicUsize::new(0));
     let sweeper = tokio::spawn({
         let sessions = Arc::clone(&sessions);
@@ -236,40 +129,23 @@ pub(crate) async fn run_uot_stream(
             tick.tick().await; // first tick fires immediately — skip it
             loop {
                 tick.tick().await;
-                let idle = idle_ms();
-                let mut table = sessions.lock();
-                table.retain(|_, s| {
-                    if elapsed_since(&s.last_activity) < idle {
-                        return true;
-                    }
-                    s.dead.store(true, Ordering::Relaxed);
-                    s.task.abort();
-                    false
-                });
+                sweep_idle_flows(&mut sessions.lock());
             }
         }
     });
-    // The association OWNS its spawned tasks (N04): dropping this guard
-    // — the normal tail below OR a cancelled `run_uot_stream` — kills
-    // every session task (which in turn drops their in-scope reply arms
-    // and conn guards), the sweeper, and the ordered writer. Nothing
-    // may outlive the association detached.
     let mut guard = AssociationGuard {
         sessions: Arc::clone(&sessions),
         writer,
         sweeper,
     };
 
-    // Connect format fixes the association's one destination up front —
-    // every datagram goes to it; its own request address is the only
-    // target ever created. Bind's request address is a layout-only
-    // placeholder (already consumed) — no destination exists to key.
     let connect_key = if is_connect {
         request_dest.as_ref().map(UotKey::of)
     } else {
         None
     };
-    let ctx = UotFlowCtx {
+    let ctx = FlowMetaCtx {
+        conn_type: meow_common::ConnType::Anytls,
         peer: flow.peer,
         in_name: &flow.in_name,
         in_port: flow.in_port,
@@ -340,24 +216,9 @@ pub(crate) async fn run_uot_stream(
             let tx = match deliver {
                 Some(tx) => tx,
                 None => {
-                    // Cap: evict the least-recently-active session before
-                    // spawning a new one — same LRU policy the sweeper
-                    // applies on a timer. Find and remove under one lock.
-                    let evicted = {
-                        let mut table = sessions.lock();
-                        if table.len() >= MAX_UOT_SESSIONS {
-                            let oldest = table
-                                .iter()
-                                .max_by_key(|(_, s)| elapsed_since(&s.last_activity))
-                                .map(|(k, _)| k.clone());
-                            oldest.and_then(|k| table.remove(&k))
-                        } else {
-                            None
-                        }
-                    };
+                    let evicted = evict_lru_if_full(&mut sessions.lock(), MAX_UOT_SESSIONS);
                     if let Some(old) = evicted {
-                        old.dead.store(true, Ordering::Relaxed);
-                        old.task.abort();
+                        old.kill();
                     }
                     let session = spawn_uot_session(
                         Arc::clone(&inner),
@@ -372,22 +233,16 @@ pub(crate) async fn run_uot_stream(
                 }
             };
 
-            // Charge the shared byte meter BEFORE enqueueing. Only this
-            // read loop mutates it upward, so check-then-add is
-            // race-free; `QueuedPacket::Drop` releases it on pop,
-            // eviction, or teardown.
-            let new_pending = pending_bytes.load(Ordering::Relaxed) + payload.len();
-            if new_pending > SESSION_QUEUE_BYTES {
+            let Some(charge) = MeterCharge::acquire(&pending_bytes, payload.len()) else {
                 debug!(
                     "anytls uot stream {}: queued byte budget exhausted, dropping datagram",
                     io.id()
                 );
                 continue;
-            }
-            pending_bytes.fetch_add(payload.len(), Ordering::Relaxed);
+            };
             match tx.try_send(QueuedPacket {
                 bytes: payload,
-                meter: Arc::clone(&pending_bytes),
+                _charge: charge,
             }) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(queued)) => {
@@ -415,13 +270,7 @@ pub(crate) async fn run_uot_stream(
     // the writer so the last replies still reach the wire before the
     // stream's FIN. The guard's Drop repeats the aborts — cheap and
     // idempotent — and covers the cancelled/cancel arm with no code path.
-    {
-        let mut table = guard.sessions.lock();
-        for (_, s) in table.drain() {
-            s.dead.store(true, Ordering::Relaxed);
-            s.task.abort();
-        }
-    }
+    abort_all_flows(&mut guard.sessions.lock());
     guard.sweeper.abort();
     drop(out_tx);
     if let Ok(w) = (&mut guard.writer).await {
@@ -429,40 +278,27 @@ pub(crate) async fn run_uot_stream(
     }
 }
 
-/// The association's owned tasks — ordered writer, idle sweeper and the
-/// session table (N04). `run_uot_stream`'s cleanup tail used to do this
-/// only on the normal path; a cancelled association would detach the
-/// writer and leave the sweeper scanning an emptied table forever.
-/// Dropping the guard aborts every owned task — the session tasks'
-/// in-scope reply arms and conn guards die with them.
 struct AssociationGuard {
-    sessions: Arc<parking_lot::Mutex<HashMap<UotKey, UotSession>>>,
+    sessions: Arc<parking_lot::Mutex<HashMap<UotKey, FlowEntry>>>,
     writer: tokio::task::JoinHandle<StreamIo>,
     sweeper: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for AssociationGuard {
     fn drop(&mut self) {
-        for (_, s) in self.sessions.lock().drain() {
-            s.dead.store(true, Ordering::Relaxed);
-            s.task.abort();
-        }
+        abort_all_flows(&mut self.sessions.lock());
         self.sweeper.abort();
         self.writer.abort();
     }
 }
 
-/// Spawn one destination's outbound session: resolve → route →
-/// `dial_udp`, then the packet writer and the reply reader. Mirrors
-/// `socks5_udp::run_session` — same metadata pipeline, same flush watch,
-/// same `dial_udp` counting path.
 fn spawn_uot_session(
     inner: Arc<TunnelInner>,
     dest: &UotAddr,
-    ctx: &UotFlowCtx<'_>,
+    ctx: &FlowMetaCtx<'_>,
     out_tx: mpsc::Sender<Bytes>,
     reply_form: ReplyForm,
-) -> UotSession {
+) -> FlowEntry {
     let (tx, rx) = mpsc::channel::<QueuedPacket>(SESSION_QUEUE);
     let last_activity = Arc::new(AtomicU::new(now_ms()));
     let dead = Arc::new(AtomicBool::new(false));
@@ -486,7 +322,7 @@ fn spawn_uot_session(
         },
     ));
 
-    UotSession {
+    FlowEntry {
         tx,
         last_activity,
         dead,
@@ -494,9 +330,6 @@ fn spawn_uot_session(
     }
 }
 
-/// The halves a UoT session task owns — its datagram queue, the
-/// association's ordered writer, its liveness stamps — grouped so the
-/// task signature isn't a positional-argument list.
 struct UotSessionIo {
     rx: mpsc::Receiver<QueuedPacket>,
     out_tx: mpsc::Sender<Bytes>,
@@ -505,9 +338,6 @@ struct UotSessionIo {
     dead: Arc<AtomicBool>,
 }
 
-/// The session task itself: metadata pipeline (pre-handle, pre-resolve,
-/// route) → `dial_udp` → writer + reply loops with the outbound-binding
-/// flush watch — the SOCKS5-UDP session task's shape on a UoT stream.
 async fn run_uot_session(
     inner: Arc<TunnelInner>,
     mut metadata: Metadata,
@@ -521,69 +351,15 @@ async fn run_uot_session(
         last_activity,
         dead,
     } = io;
-    struct DeadOnExit(Arc<AtomicBool>);
-    impl Drop for DeadOnExit {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
     let _dead_guard = DeadOnExit(Arc::clone(&dead));
     let mut flush = inner.udp_flush_watch();
 
-    let outcome = async {
-        if matches!(
-            inner.pre_handle_metadata(&mut metadata),
-            meow_tunnel::PreHandleVerdict::Drop
-        ) {
-            return Err("unmapped fake-ip destination".into());
-        }
-        inner.pre_resolve(&mut metadata).await;
-        let probed = inner.resolve_udp_dst(&mut metadata).await;
-        let resolved = match probed {
-            Some(target) => Some(target),
-            None => inner.resolve_proxy_flow(&mut metadata).await,
-        };
-        let Some(ResolvedTarget {
-            adapter: proxy,
-            rule_name,
-            rule_payload,
-            route: _route,
-        }) = resolved
-        else {
-            return Err(format!(
-                "no matching rule for {}",
-                metadata.remote_address()
-            ));
-        };
-        let dst_addr = if proxy.adapter_type() == meow_common::AdapterType::Dns {
-            metadata.dns_udp_dst(claimed)
-        } else {
-            let Some(dst_ip) = metadata.dst_ip else {
-                return Err(format!(
-                    "dst_ip not resolved for {}",
-                    metadata.remote_address()
-                ));
-            };
-            SocketAddr::new(dst_ip, metadata.dst_port)
-        };
-        info!(
-            "UDP {} --> {} match {} using {}",
-            metadata.source_address(),
-            metadata.remote_address(),
-            MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
-            UsingProxy::new(proxy.as_ref(), &metadata)
-        );
-        let conn: Arc<dyn ProxyPacketConn> = Arc::from(
-            inner
-                .dial_udp(proxy.as_ref(), &metadata)
-                .await
-                .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
-        );
-        Ok((conn, dst_addr))
-    }
-    .await;
-
-    let (conn, dst_addr) = match outcome {
+    let EstablishedUdpFlow {
+        conn,
+        _conn_guard,
+        dst_addr,
+        ..
+    } = match establish_udp_flow(&inner, &mut metadata, claimed).await {
         Ok(v) => v,
         Err(e) => {
             debug!("anytls uot session to {}: {e}", metadata.remote_address());
@@ -591,12 +367,6 @@ async fn run_uot_session(
         }
     };
 
-    // Reply reader, writer, flush watch and idle deadline — ALL polled
-    // as plain futures inside THIS task (N01/F08): whichever ends first
-    // retires the session, and a task abort drops BOTH arms plus the
-    // conn guard — no JoinHandle survives to double-await or detach
-    // holding the UDP conn (N04).
-    let _conn_guard = ConnGuard(Arc::clone(&conn));
     let mut rbuf = vec![0u8; 65535];
     let reply = async {
         while let Ok((m, src)) = conn.read_packet(&mut rbuf).await {
@@ -612,85 +382,27 @@ async fn run_uot_session(
         }
     };
     tokio::pin!(reply);
-    let writer = async {
-        loop {
-            // The idle arm derives from the SHARED activity stamp — a
-            // receive-only-but-active target's replies refresh it the
-            // same as sends do (N03).
-            let elapsed = elapsed_since(&last_activity);
-            let idle_left = idle_ms().saturating_sub(elapsed);
-            tokio::select! {
-                biased;
-                _ = flush.flushed() => {
-                    debug!("anytls uot session to {dst_addr}: outbound binding flushed; session retires");
-                    break;
-                }
-                msg = rx.recv() => match msg {
-                    None => break,
-                    Some(packet) => {
-                        let payload = &packet.bytes;
-                        // The write itself races the flush watch — a
-                        // suspended `write_packet` must not starve a
-                        // binding teardown (F08).
-                        let res = tokio::select! {
-                            biased;
-                            _ = flush.flushed() => {
-                                debug!("anytls uot session to {dst_addr}: flushed mid-write; session retires");
-                                break;
-                            }
-                            res = conn.write_packet(payload, &dst_addr) => res,
-                        };
-                        match res {
-                            Ok(n) if n == payload.len() => {
-                                touch_activity(&last_activity);
-                            }
-                            Ok(n) => {
-                                debug!(
-                                    "anytls uot session to {dst_addr}: short upstream write {n}/{}; session retires",
-                                    payload.len()
-                                );
-                                break;
-                            }
-                            Err(e) => {
-                                debug!("anytls uot session to {dst_addr}: upstream write: {e}; session retires");
-                                break;
-                            }
-                        }
-                    }
-                },
-                _ = tokio::time::sleep(Duration::from_millis(idle_left as u64)) => {
-                    if elapsed_since(&last_activity) < idle_ms() {
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-    };
+    let writer = pump_upstream_writes(
+        "anytls uot session",
+        conn.as_ref(),
+        dst_addr,
+        &mut rx,
+        &mut flush,
+        &last_activity,
+    );
     tokio::pin!(writer);
     tokio::select! {
         _ = &mut reply => {}
         _ = &mut writer => {}
-    }
-    // `_conn_guard` drops here — or earlier on abort — closing the UDP
-    // conn; both direction futures drop with their `rx`/`out_tx` refs.
-}
-
-/// RAII owner for a UoT session's `ProxyPacketConn`: session teardown —
-/// normal return or task abort — closes the conn exactly once, never
-/// leaving a dialed UDP socket parked on a dead task (N04/F08).
-struct ConnGuard(Arc<dyn ProxyPacketConn>);
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        let _ = self.0.close();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize as StdAtomicUsize;
+    use meow_common::ProxyPacketConn;
+    use std::sync::atomic::{AtomicUsize as StdAtomicUsize, Ordering};
+    use std::time::Duration;
 
     /// Packet conn reporting `close()` through a shared probe; each
     /// direction's behavior is chosen at construction:

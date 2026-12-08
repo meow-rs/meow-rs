@@ -55,7 +55,6 @@ async fn registration_test_state(next_udp_session_id: u32) -> (State, quiche::Co
             next_stream_id: FIRST_PROXY_STREAM_ID,
             udp_sessions: HashMap::new(),
             udp_lifecycle: DriverUdpLifecycle::default(),
-            queued_udp_writes: VecDeque::new(),
             next_udp_session_id: Some(next_udp_session_id),
             next_packet_id: 0,
             dropped_udp: AtomicU64::new(0),
@@ -1084,20 +1083,6 @@ impl meow_common::ProxyPacketConn for BridgedConn {
             .await
             .map_err(meow_common::MeowError::Io)
     }
-    fn tracked_write_capability(&self) -> bool {
-        true
-    }
-    async fn write_packet_tracked(
-        &self,
-        buf: &[u8],
-        addr: &SocketAddr,
-        writes: &mut Option<meow_common::WritePermitBatch>,
-    ) -> meow_common::Result<usize> {
-        let writes = writes.take().unwrap_or_default();
-        let result = self.write_packet(buf, addr).await;
-        drop(writes);
-        result
-    }
     fn local_addr(&self) -> meow_common::Result<SocketAddr> {
         self.socket.local_addr().map_err(meow_common::MeowError::Io)
     }
@@ -1335,69 +1320,9 @@ async fn udp_close_revokes_unsettled_fragments_before_they_complete() {
     );
 }
 
-/// Once a QUIC ciphertext has crossed into the asynchronous front, close can
-/// no longer revoke it. The association barrier must instead wait for the
-/// front's write path to prove final local acceptance; the write pump being
-/// parked inside the lower conn is exactly the state that must not complete.
-#[tokio::test]
-async fn udp_close_waits_for_front_write_already_in_flight() {
-    let peer = peer(true, Some(0), 16).await;
-    let gate = Arc::new(tokio::sync::Mutex::new(()));
-    let dialer = Arc::new(BridgingDialer {
-        dials: std::sync::Mutex::new(Vec::new()),
-        write_gate: Some(Arc::clone(&gate)),
-        write_calls: Arc::new(AtomicUsize::new(0)),
-        conns: std::sync::Mutex::new(Vec::new()),
-    });
-    #[allow(
-        clippy::clone_on_ref_ptr,
-        reason = "the Arc<BridgingDialer> → Arc<dyn TcpDialer> unsize cannot ride Arc::clone(&_)"
-    )]
-    let dialer_dyn: Arc<dyn crate::dialer::TcpDialer> = dialer.clone();
-    let client = ReconnectableClient::with_dialer(
-        Config {
-            server_addr: peer.addr.to_string(),
-            server_name: "localhost".into(),
-            insecure: true,
-            fast_open: true,
-            ..Config::default()
-        },
-        dialer_dyn,
-        1,
-    );
-    let udp = timeout(TEST_TIMEOUT, client.udp()).await.unwrap().unwrap();
-    let close_state = udp.close_state();
-    let closer = udp.closer();
-
-    let before = dialer.write_calls.load(Ordering::Relaxed);
-    let block = gate.lock().await;
-    udp.send(&vec![0x44; 1024], TARGET).unwrap();
-    timeout(TEST_TIMEOUT, async {
-        while dialer.write_calls.load(Ordering::Relaxed) == before {
-            sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the UDP ciphertext must reach the front conn write");
-
-    closer.close();
-    close_state.mark_session_done();
-    assert!(
-        timeout(Duration::from_millis(80), close_state.quiesced())
-            .await
-            .is_err(),
-        "the barrier completed while the front write was still in flight"
-    );
-    drop(block);
-    timeout(TEST_TIMEOUT, close_state.quiesced())
-        .await
-        .expect("the barrier completes after final front write acceptance");
-}
-
 /// Reset drops the cached `ConnHandle`, which aborts the driver without
 /// running its graceful unregister path. The UDP close barrier must still
-/// observe the driver half: local send authority ended with the driver,
-/// while settlement of already transferred permits remains independent.
+/// observe the driver half.
 #[tokio::test]
 async fn reset_aborted_driver_releases_udp_close_barrier() {
     let peer = peer(true, Some(0), 16).await;
@@ -1413,55 +1338,6 @@ async fn reset_aborted_driver_releases_udp_close_barrier() {
     timeout(Duration::from_millis(200), close_state.quiesced())
         .await
         .expect("an aborted driver must publish driver-side close completion");
-}
-
-/// A front that cannot prove tracked asynchronous writes still carries an
-/// ordinary hysteria2 connection through the legacy send entry. The strict
-/// capability bit remains false for an outer MASQUE consumer; only the
-/// hysteria2 driver's own ciphertext emission falls back to `poll_send`.
-#[tokio::test]
-async fn untracked_front_uses_legacy_send_entry_without_claiming_strict_writes() {
-    use meow_transport::datagram::SocketIo;
-    use std::task::{Context, Poll};
-    use tokio::io::ReadBuf;
-
-    struct LegacyOnlyIo {
-        sent: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-    }
-    impl SocketIo for LegacyOnlyIo {
-        fn poll_send(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-            self.sent.lock().unwrap().push(buf.to_vec());
-            Poll::Ready(Ok(buf.len()))
-        }
-        fn poll_recv(
-            &mut self,
-            _cx: &mut Context<'_>,
-            _buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Poll::Pending
-        }
-    }
-    impl crate::dialer::TrackedSocketIo for LegacyOnlyIo {}
-
-    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let io = LegacyOnlyIo {
-        sent: Arc::clone(&sent),
-    };
-    assert!(
-        !crate::dialer::TrackedSocketIo::tracked_write_capability(&io),
-        "the fixture is deliberately not strict-settlement capable"
-    );
-    let peer_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
-    let mut socket = DriverSocket::Io {
-        io: Box::new(io),
-        peer: peer_addr,
-    };
-    let mut writes = Some(WritePermitBatch::new());
-    socket
-        .send_to_tracked(b"initial", peer_addr, &mut writes)
-        .await
-        .expect("ordinary hysteria2 must keep the legacy send entry");
-    assert_eq!(sent.lock().unwrap().as_slice(), &[b"initial"]);
 }
 
 /// `DriverSocket::Io` semantics at the seam: `send_to` ignores `dest` on a

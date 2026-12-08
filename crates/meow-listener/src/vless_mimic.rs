@@ -31,6 +31,7 @@ const COVER_REASON_COUNT: usize = 15;
 const CLOSE_PHASE_COUNT: usize = 8;
 const CLOSE_REASON_COUNT: usize = 14;
 
+#[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoverReason {
     AuthFailed,
@@ -51,6 +52,24 @@ pub(crate) enum CoverReason {
 }
 
 impl CoverReason {
+    const ALL: [Self; COVER_REASON_COUNT] = [
+        Self::AuthFailed,
+        Self::ProbeSaturated,
+        Self::ClientProfile,
+        Self::DestProfile,
+        Self::Hrr,
+        Self::UnsupportedCipher,
+        Self::UnsupportedGroup,
+        Self::UnsupportedExt,
+        Self::RecordLimit,
+        Self::Capacity,
+        Self::ProbeTimeout,
+        Self::DestAlert,
+        Self::DestEof,
+        Self::LateDestBytes,
+        Self::UploadShaping,
+    ];
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::AuthFailed => "auth_failed",
@@ -72,43 +91,11 @@ impl CoverReason {
     }
 
     fn index(self) -> usize {
-        match self {
-            Self::AuthFailed => 0,
-            Self::ProbeSaturated => 1,
-            Self::ClientProfile => 2,
-            Self::DestProfile => 3,
-            Self::Hrr => 4,
-            Self::UnsupportedCipher => 5,
-            Self::UnsupportedGroup => 6,
-            Self::UnsupportedExt => 7,
-            Self::RecordLimit => 8,
-            Self::Capacity => 9,
-            Self::ProbeTimeout => 10,
-            Self::DestAlert => 11,
-            Self::DestEof => 12,
-            Self::LateDestBytes => 13,
-            Self::UploadShaping => 14,
-        }
+        self as usize
     }
 
     fn from_index(index: usize) -> Self {
-        match index {
-            0 => Self::AuthFailed,
-            1 => Self::ProbeSaturated,
-            2 => Self::ClientProfile,
-            3 => Self::DestProfile,
-            4 => Self::Hrr,
-            5 => Self::UnsupportedCipher,
-            6 => Self::UnsupportedGroup,
-            7 => Self::UnsupportedExt,
-            8 => Self::RecordLimit,
-            9 => Self::Capacity,
-            10 => Self::ProbeTimeout,
-            11 => Self::DestAlert,
-            12 => Self::DestEof,
-            13 => Self::LateDestBytes,
-            _ => Self::UploadShaping,
-        }
+        Self::ALL[index]
     }
 }
 
@@ -127,6 +114,7 @@ impl From<MirrorCoverReason> for CoverReason {
     }
 }
 
+#[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClosePhase {
     Admission,
@@ -140,6 +128,17 @@ pub(crate) enum ClosePhase {
 }
 
 impl ClosePhase {
+    const ALL: [Self; CLOSE_PHASE_COUNT] = [
+        Self::Admission,
+        Self::ReadAndDial,
+        Self::Upload,
+        Self::Probe,
+        Self::Prepare,
+        Self::Emit,
+        Self::WaitFinished,
+        Self::Cover,
+    ];
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Admission => "admission",
@@ -154,32 +153,15 @@ impl ClosePhase {
     }
 
     fn index(self) -> usize {
-        match self {
-            Self::Admission => 0,
-            Self::ReadAndDial => 1,
-            Self::Upload => 2,
-            Self::Probe => 3,
-            Self::Prepare => 4,
-            Self::Emit => 5,
-            Self::WaitFinished => 6,
-            Self::Cover => 7,
-        }
+        self as usize
     }
 
     fn from_index(index: usize) -> Self {
-        match index {
-            0 => Self::Admission,
-            1 => Self::ReadAndDial,
-            2 => Self::Upload,
-            3 => Self::Probe,
-            4 => Self::Prepare,
-            5 => Self::Emit,
-            6 => Self::WaitFinished,
-            _ => Self::Cover,
-        }
+        Self::ALL[index]
     }
 }
 
+#[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CloseReason {
     HandshakeSaturated,
@@ -199,6 +181,23 @@ pub(crate) enum CloseReason {
 }
 
 impl CloseReason {
+    const ALL: [Self; CLOSE_REASON_COUNT] = [
+        Self::HandshakeSaturated,
+        Self::CoverSaturated,
+        Self::Resolve,
+        Self::Connect,
+        Self::ClientLimit,
+        Self::ClientIo,
+        Self::DestIo,
+        Self::Deadline,
+        Self::LocalCrypto,
+        Self::EmitIo,
+        Self::FinishedInvalid,
+        Self::DestTail,
+        Self::DestEof,
+        Self::Canceled,
+    ];
+
     fn as_str(self) -> &'static str {
         match self {
             Self::HandshakeSaturated => "handshake_saturated",
@@ -219,41 +218,11 @@ impl CloseReason {
     }
 
     fn index(self) -> usize {
-        match self {
-            Self::HandshakeSaturated => 0,
-            Self::CoverSaturated => 1,
-            Self::Resolve => 2,
-            Self::Connect => 3,
-            Self::ClientLimit => 4,
-            Self::ClientIo => 5,
-            Self::DestIo => 6,
-            Self::Deadline => 7,
-            Self::LocalCrypto => 8,
-            Self::EmitIo => 9,
-            Self::FinishedInvalid => 10,
-            Self::DestTail => 11,
-            Self::DestEof => 12,
-            Self::Canceled => 13,
-        }
+        self as usize
     }
 
     fn from_index(index: usize) -> Self {
-        match index {
-            0 => Self::HandshakeSaturated,
-            1 => Self::CoverSaturated,
-            2 => Self::Resolve,
-            3 => Self::Connect,
-            4 => Self::ClientLimit,
-            5 => Self::ClientIo,
-            6 => Self::DestIo,
-            7 => Self::Deadline,
-            8 => Self::LocalCrypto,
-            9 => Self::EmitIo,
-            10 => Self::FinishedInvalid,
-            11 => Self::DestTail,
-            12 => Self::DestEof,
-            _ => Self::Canceled,
-        }
+        Self::ALL[index]
     }
 }
 
@@ -490,7 +459,6 @@ async fn handoff_cover<T: TargetIo>(
     // cover permit is intentionally retained for the relay lifetime below.
     drop(probe_permit);
     drop(handshake_permit);
-    accountant.set_phase(ClosePhase::Cover);
 
     // Boxed for the same reason as the v1 cover branch: the shared relay owns
     // two 16 KiB direction scratches and must not inflate every dial-first
@@ -517,22 +485,19 @@ async fn handoff_cover<T: TargetIo>(
 
 enum UploadWriteOutcome {
     Written,
-    HandshakeDeadline,
-    ProbeDeadline,
+    Deadline,
     Io,
 }
 
 async fn upload_ch_once(
     target: &mut impl Stream,
     bytes: &[u8],
-    probe_deadline: Instant,
-    handshake_deadline: Instant,
+    deadline: Instant,
 ) -> UploadWriteOutcome {
     let mut write = Box::pin(target.write_all(bytes));
     tokio::select! {
         biased;
-        _ = tokio::time::sleep_until(handshake_deadline) => UploadWriteOutcome::HandshakeDeadline,
-        _ = tokio::time::sleep_until(probe_deadline) => UploadWriteOutcome::ProbeDeadline,
+        _ = tokio::time::sleep_until(deadline) => UploadWriteOutcome::Deadline,
         result = &mut write => {
             match result {
                 Ok(()) => UploadWriteOutcome::Written,
@@ -706,9 +671,6 @@ async fn drive_post_commit<T: TargetIo>(
 
     tokio::select! {
         biased;
-        _ = tokio::time::sleep_until(handshake_deadline) => {
-            return PostCommitOutcome::Close { phase: ClosePhase::Emit, reason: CloseReason::Deadline };
-        }
         _ = tokio::time::sleep_until(emit_deadline) => {
             return PostCommitOutcome::Close { phase: ClosePhase::Emit, reason: CloseReason::Deadline };
         }
@@ -729,9 +691,6 @@ async fn drive_post_commit<T: TargetIo>(
     let mut finish = Box::pin(completion.finish(client));
     tokio::select! {
         biased;
-        _ = tokio::time::sleep_until(handshake_deadline) => {
-            PostCommitOutcome::Close { phase: ClosePhase::WaitFinished, reason: CloseReason::Deadline }
-        }
         _ = tokio::time::sleep_until(finish_deadline) => {
             PostCommitOutcome::Close { phase: ClosePhase::WaitFinished, reason: CloseReason::Deadline }
         }
@@ -770,26 +729,34 @@ fn preflight_close_reason(error: &TransportError) -> CloseReason {
     }
 }
 
-/// Drive the complete dial-first admission state machine.  On success the
-/// returned stream is the transport's original client stream wrapped in the
-/// mirrored REALITY application keys; every other terminal path either
-/// enters the shared cover relay or closes without emitting local TLS.
-pub(crate) async fn run_dial_first<D, T>(
+enum PreCommitOutcome<T> {
+    Commit {
+        target: T,
+        client: Box<dyn Stream>,
+        wire: Vec<u8>,
+        completion: MirroredHandshakeCompletion,
+        probe_permit: OwnedSemaphorePermit,
+    },
+    Cover {
+        handoff: CoverHandoff<T>,
+        probe_permit: Option<OwnedSemaphorePermit>,
+    },
+    Close(CloseReason),
+}
+
+async fn run_pre_commit<D, T>(
     reality: &RealityRuntime,
     client: Box<dyn Stream>,
     handshake_deadline: Instant,
-    handshake_permit: Option<OwnedSemaphorePermit>,
+    accountant: &mut CloseAccountant,
     dial: D,
-) -> Option<Box<dyn Stream>>
+) -> PreCommitOutcome<T>
 where
     D: Future<Output = Result<DialedTarget<T>, DialFirstDialError>>,
     T: TargetIo,
 {
-    let metrics = Arc::clone(&reality.metrics);
-    let mut accountant = CloseAccountant::new(metrics);
     if Instant::now() >= handshake_deadline {
-        accountant.close(CloseReason::Deadline);
-        return None;
+        return PreCommitOutcome::Close(CloseReason::Deadline);
     }
     let dial_begin = Instant::now();
     let dial_deadline = handshake_deadline.min(dial_begin + Duration::from_secs(3));
@@ -803,23 +770,19 @@ where
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(handshake_deadline) => {
-                accountant.close(CloseReason::Deadline);
-                return None;
+                return PreCommitOutcome::Close(CloseReason::Deadline);
             }
             _ = tokio::time::sleep_until(dial_deadline), if dial_result.is_none() => {
-                accountant.close(CloseReason::Deadline);
-                return None;
+                return PreCommitOutcome::Close(CloseReason::Deadline);
             }
             result = &mut dial, if dial_result.is_none() => {
                 match result {
                     Ok(target) => dial_result = Some(target),
                     Err(DialFirstDialError::Resolve) => {
-                        accountant.close(CloseReason::Resolve);
-                        return None;
+                        return PreCommitOutcome::Close(CloseReason::Resolve);
                     }
                     Err(DialFirstDialError::Connect) => {
-                        accountant.close(CloseReason::Connect);
-                        return None;
+                        return PreCommitOutcome::Close(CloseReason::Connect);
                     }
                 }
             }
@@ -827,8 +790,7 @@ where
                 match result {
                     Ok(classified) => preflight_result = Some(classified),
                     Err(error) => {
-                        accountant.close(preflight_close_reason(&error));
-                        return None;
+                        return PreCommitOutcome::Close(preflight_close_reason(&error));
                     }
                 }
             }
@@ -849,9 +811,8 @@ where
     let (client, hello) = match classified {
         RealityClientHello::Cover(relay) => {
             let (client, upload_prefix) = relay.into_parts();
-            handoff_cover(
-                reality,
-                CoverHandoff {
+            return PreCommitOutcome::Cover {
+                handoff: CoverHandoff {
                     client,
                     target: target.stream,
                     upload_prefix,
@@ -860,13 +821,8 @@ where
                     target_eof: false,
                     reason: CoverReason::AuthFailed,
                 },
-                handshake_deadline,
-                handshake_permit,
-                None,
-                &mut accountant,
-            )
-            .await;
-            return None;
+                probe_permit: None,
+            };
         }
         RealityClientHello::Verified { stream, hello } => (stream, hello),
     };
@@ -884,9 +840,8 @@ where
         };
         let (context, wire) = upload.finish_upload();
         drop(context);
-        handoff_cover(
-            reality,
-            CoverHandoff {
+        return PreCommitOutcome::Cover {
+            handoff: CoverHandoff {
                 client,
                 target: target.stream,
                 upload_prefix: wire,
@@ -895,21 +850,15 @@ where
                 target_eof: false,
                 reason,
             },
-            handshake_deadline,
-            handshake_permit,
-            None,
-            &mut accountant,
-        )
-        .await;
-        return None;
+            probe_permit: None,
+        };
     }
 
     let Ok(probe_permit) = Arc::clone(&reality.probe_slots).try_acquire_owned() else {
         let (context, wire) = upload.finish_upload();
         drop(context);
-        handoff_cover(
-            reality,
-            CoverHandoff {
+        return PreCommitOutcome::Cover {
+            handoff: CoverHandoff {
                 client,
                 target: target.stream,
                 upload_prefix: wire,
@@ -918,43 +867,25 @@ where
                 target_eof: false,
                 reason: CoverReason::ProbeSaturated,
             },
-            handshake_deadline,
-            handshake_permit,
-            None,
-            &mut accountant,
-        )
-        .await;
-        return None;
+            probe_permit: None,
+        };
     };
 
     accountant.set_phase(ClosePhase::Upload);
     let probe_start = Instant::now();
     reality.metrics.inc_probe_started();
     let probe_deadline = handshake_deadline.min(probe_start + reality.mimic.probe_timeout());
-    let write_outcome = upload_ch_once(
-        &mut target.stream,
-        upload.ch_wire(),
-        probe_deadline,
-        handshake_deadline,
-    )
-    .await;
-    match write_outcome {
+    match upload_ch_once(&mut target.stream, upload.ch_wire(), probe_deadline).await {
         UploadWriteOutcome::Written => {}
-        UploadWriteOutcome::HandshakeDeadline | UploadWriteOutcome::ProbeDeadline => {
-            accountant.close(CloseReason::Deadline);
-            return None;
-        }
-        UploadWriteOutcome::Io => {
-            accountant.close(CloseReason::DestIo);
-            return None;
-        }
+        UploadWriteOutcome::Deadline => return PreCommitOutcome::Close(CloseReason::Deadline),
+        UploadWriteOutcome::Io => return PreCommitOutcome::Close(CloseReason::DestIo),
     }
     let uploaded = u64::try_from(ch_len).unwrap_or(u64::MAX);
     let (context, wire) = upload.finish_upload();
     drop(wire);
 
     accountant.set_phase(ClosePhase::Probe);
-    let scan = scan_target_flight(
+    let template = match scan_target_flight(
         reality,
         &context,
         &mut target.stream,
@@ -962,17 +893,16 @@ where
         probe_deadline,
         handshake_deadline,
     )
-    .await;
-    let template = match scan {
+    .await
+    {
         ProbeScan::Template(template) => template,
         ProbeScan::Cover {
             prefix,
             reason,
             target_eof,
         } => {
-            handoff_cover(
-                reality,
-                CoverHandoff {
+            return PreCommitOutcome::Cover {
+                handoff: CoverHandoff {
                     client,
                     target: target.stream,
                     upload_prefix: Vec::new(),
@@ -981,42 +911,24 @@ where
                     target_eof,
                     reason,
                 },
-                handshake_deadline,
-                handshake_permit,
-                Some(probe_permit),
-                &mut accountant,
-            )
-            .await;
-            return None;
+                probe_permit: Some(probe_permit),
+            };
         }
-        ProbeScan::Close(reason) => {
-            accountant.close(reason);
-            return None;
-        }
+        ProbeScan::Close(reason) => return PreCommitOutcome::Close(reason),
     };
 
     accountant.set_phase(ClosePhase::Prepare);
-    let prepared = match reality.server.prepare_mirrored_upload(context, template) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            // The error object owns the same prefix allocation.  Recover it
-            // before closing so ownership remains explicit even though local
-            // invariant/crypto failure is never a peer-incompatibility cover.
-            drop(error.into_target_prefix());
-            accountant.close(CloseReason::LocalCrypto);
-            return None;
-        }
+    let Ok(prepared) = reality.server.prepare_mirrored_upload(context, template) else {
+        return PreCommitOutcome::Close(CloseReason::LocalCrypto);
     };
 
     let now = Instant::now();
     if now >= handshake_deadline {
-        accountant.close(CloseReason::Deadline);
-        return None;
+        return PreCommitOutcome::Close(CloseReason::Deadline);
     }
     if now >= probe_deadline {
-        handoff_cover(
-            reality,
-            CoverHandoff {
+        return PreCommitOutcome::Cover {
+            handoff: CoverHandoff {
                 client,
                 target: target.stream,
                 upload_prefix: Vec::new(),
@@ -1025,13 +937,8 @@ where
                 target_eof: false,
                 reason: CoverReason::ProbeTimeout,
             },
-            handshake_deadline,
-            handshake_permit,
-            Some(probe_permit),
-            &mut accountant,
-        )
-        .await;
-        return None;
+            probe_permit: Some(probe_permit),
+        };
     }
 
     #[cfg(test)]
@@ -1040,9 +947,8 @@ where
     let mut tail = [0u8; 1];
     match target.stream.try_read(&mut tail) {
         Ok(0) => {
-            handoff_cover(
-                reality,
-                CoverHandoff {
+            return PreCommitOutcome::Cover {
+                handoff: CoverHandoff {
                     client,
                     target: target.stream,
                     upload_prefix: Vec::new(),
@@ -1051,20 +957,14 @@ where
                     target_eof: true,
                     reason: CoverReason::DestEof,
                 },
-                handshake_deadline,
-                handshake_permit,
-                Some(probe_permit),
-                &mut accountant,
-            )
-            .await;
-            return None;
+                probe_permit: Some(probe_permit),
+            };
         }
         Ok(_) => {
             let mut prefix = prepared.into_cover_prefix();
             prefix.push(tail[0]);
-            handoff_cover(
-                reality,
-                CoverHandoff {
+            return PreCommitOutcome::Cover {
+                handoff: CoverHandoff {
                     client,
                     target: target.stream,
                     upload_prefix: Vec::new(),
@@ -1073,28 +973,74 @@ where
                     target_eof: false,
                     reason: CoverReason::LateDestBytes,
                 },
-                handshake_deadline,
-                handshake_permit,
-                Some(probe_permit),
-                &mut accountant,
-            )
-            .await;
-            return None;
+                probe_permit: Some(probe_permit),
+            };
         }
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-        Err(_) => {
-            accountant.close(CloseReason::DestIo);
-            return None;
-        }
+        Err(_) => return PreCommitOutcome::Close(CloseReason::DestIo),
     }
 
-    let committed = prepared.commit();
+    let (wire, completion) = prepared.into_committed();
+    PreCommitOutcome::Commit {
+        target: target.stream,
+        client,
+        wire,
+        completion,
+        probe_permit,
+    }
+}
+
+/// Drive the complete dial-first admission state machine.  On success the
+/// returned stream is the transport's original client stream wrapped in the
+/// mirrored REALITY application keys; every other terminal path either
+/// enters the shared cover relay or closes without emitting local TLS.
+pub(crate) async fn run_dial_first<D, T>(
+    reality: &RealityRuntime,
+    client: Box<dyn Stream>,
+    handshake_deadline: Instant,
+    handshake_permit: Option<OwnedSemaphorePermit>,
+    dial: D,
+) -> Option<Box<dyn Stream>>
+where
+    D: Future<Output = Result<DialedTarget<T>, DialFirstDialError>>,
+    T: TargetIo,
+{
+    let mut accountant = CloseAccountant::new(Arc::clone(&reality.metrics));
+    let (target, client, wire, completion, probe_permit) =
+        match run_pre_commit(reality, client, handshake_deadline, &mut accountant, dial).await {
+            PreCommitOutcome::Commit {
+                target,
+                client,
+                wire,
+                completion,
+                probe_permit,
+            } => (target, client, wire, completion, probe_permit),
+            PreCommitOutcome::Cover {
+                handoff,
+                probe_permit,
+            } => {
+                handoff_cover(
+                    reality,
+                    handoff,
+                    handshake_deadline,
+                    handshake_permit,
+                    probe_permit,
+                    &mut accountant,
+                )
+                .await;
+                return None;
+            }
+            PreCommitOutcome::Close(reason) => {
+                accountant.close(reason);
+                return None;
+            }
+        };
+
     reality.metrics.inc_committed();
     let commit_at = Instant::now();
-    let (wire, completion) = committed.into_wire_and_completion();
     accountant.set_phase(ClosePhase::Emit);
     let outcome = drive_post_commit(
-        target.stream,
+        target,
         client,
         wire,
         completion,

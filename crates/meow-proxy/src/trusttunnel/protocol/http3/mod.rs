@@ -33,7 +33,6 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 
 /// Dials QUIC connections to one TrustTunnel endpoint.
 pub struct QuicConnector {
@@ -126,72 +125,25 @@ impl QuicConnector {
             .as_ref()
             .expect("bind_association is only called with a dialer");
         let target = UdpTarget::named(&self.host, self.port);
-        // `internal` stays false on every dial below: this association is
-        // the dial signal a lazy front hop sees for the pooled connection's
-        // whole lifetime — marking it internal would leave the front
-        // permanently "unused" while user traffic flows (issue #555
-        // boundary, the same rule hysteria2's association dial documents).
-        let mut selection_lease = crate::group::UdpSelectionLease::default();
-        match selection_lease
-            .dial(dialer.dial_udp_conn(target.clone(), false))
-            .await
+        // `internal` stays false: this association is the dial signal a lazy
+        // front hop sees for the pooled connection's whole lifetime (issue #555).
+        match crate::dialer::dial_udp_with_name_fallback(
+            dialer.as_ref(),
+            target,
+            false,
+            true,
+            "trusttunnel-h3",
+            || self.resolve_peers(),
+        )
+        .await
         {
-            Ok(conn) => {
-                let peer = match &target {
-                    UdpTarget::Addr(addr) => *addr,
-                    UdpTarget::Name { .. } => match self.resolve_peers().await {
-                        Ok(peers) => match peers.into_iter().next() {
-                            Some(addr) => addr,
-                            None => {
-                                warn!(
-                                    "trusttunnel-h3: front bound {target} but local \
-                                     resolution returned no address — peer addr stays \
-                                     unspecified (inert on the bound conn)"
-                                );
-                                target.write_dst()
-                            }
-                        },
-                        Err(e) => {
-                            warn!(
-                                "trusttunnel-h3: front bound {target} but local \
-                                 resolution failed ({e}) — peer addr stays unspecified \
-                                 (inert on the bound conn)"
-                            );
-                            target.write_dst()
-                        }
-                    },
-                };
-                Ok((conn, peer))
-            }
-            Err(e)
-                if e.kind() == io::ErrorKind::Unsupported
-                    && matches!(target, UdpTarget::Name { .. }) =>
-            {
-                let peers = self.resolve_peers().await?;
-                let mut last: Option<io::Error> = None;
-                let mut bound = None;
-                for peer in peers {
-                    match selection_lease
-                        .dial(dialer.dial_udp_conn(UdpTarget::Addr(peer), false))
-                        .await
-                    {
-                        Ok(conn) => {
-                            bound = Some((conn, peer));
-                            break;
-                        }
-                        Err(e) => last = meow_common::MeowError::prefer_errno_io(last, e),
-                    }
-                }
-                bound.ok_or_else(|| {
-                    last.unwrap_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "TrustTunnel endpoint resolved to no address",
-                        )
-                    })
-                })
-            }
-            Err(e) => Err(e),
+            Ok((conn, _, peer)) => Ok((conn, peer)),
+            Err(crate::dialer::UdpNameFallbackError::Resolve(e)) => Err(e),
+            Err(crate::dialer::UdpNameFallbackError::Dial { error, .. }) => Err(error),
+            Err(crate::dialer::UdpNameFallbackError::NoCandidates) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "TrustTunnel endpoint resolved to no address",
+            )),
         }
     }
 

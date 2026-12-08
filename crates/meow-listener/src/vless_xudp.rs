@@ -76,43 +76,35 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use meow_common::atomic::{AtomicU, Uint};
-use meow_common::{Metadata, ProxyPacketConn};
+use meow_common::atomic::AtomicU;
+use meow_common::Metadata;
 use meow_proxy::mux::xudp::{
-    encode_end, encode_reply_keep_data, encoded_reply_keep_data_len, reply_source, XudpAction,
-    XudpAddr, XudpDecoder, XudpServer, XudpTarget, MAX_PAYLOAD_LEN,
+    encode_end, encoded_reply_keep_data_len, reply_source, XudpAction, XudpAddr, XudpDecoder,
+    XudpReplyEncoder, XudpServer, XudpTarget, MAX_PAYLOAD_LEN,
 };
 use meow_proxy::vless_inbound::VisionServerConn;
-use meow_tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
+use meow_tunnel::TunnelInner;
 use smol_str::SmolStr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
-use tracing::{debug, info};
+use tracing::debug;
 
-/// `(sid, target)` flow cap per physical connection — spec §2.3. The
-/// codec independently refuses a 129th session id; this cap bounds the
-/// flow table under target spraying within a single sid (a fullcone
-/// client may name a fresh target per packet). At the cap the
-/// least-recently-active flow is evicted, the same LRU policy the
-/// sweeper applies on a timer.
-const MAX_XUDP_FLOWS: usize = 128;
-/// Datagrams queued per flow while its outbound conn is establishing or
-/// its upstream write arm is busy; overflow drops the datagram (UDP
-/// semantics — the client retries), same bound SOCKS5-UDP/UoT use.
-const FLOW_QUEUE: usize = 64;
-/// Connection-wide byte ceiling across BOTH directions' queues (spec
-/// §2.3's 4 MiB both-ways budget): ingress datagrams parked in flow
-/// queues plus egress frames parked in the writer queue. Without it the
-/// count bounds alone park 128 × 64 datagrams plus 128 reply frames of
-/// up to 8 KiB against a stalled peer.
-const CONN_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(test)]
+use crate::udp_assoc::CONN_QUEUE_BYTES;
+use crate::udp_assoc::{
+    abort_all_flows, build_udp_metadata, elapsed_since, establish_udp_flow, evict_lru_if_full,
+    idle_ms, now_ms, pump_upstream_writes, sweep_idle_flows, touch_activity, DeadOnExit,
+    EstablishedUdpFlow, FlowEntry, FlowMetaCtx, MeterCharge, QueuedPacket, FLOW_QUEUE,
+    MAX_ASSOC_FLOWS, SWEEP_INTERVAL,
+};
+
+/// `(sid, target)` flow cap per physical connection — spec §2.3.
+const MAX_XUDP_FLOWS: usize = MAX_ASSOC_FLOWS;
 /// Egress writer queue depth in frames. Replies are small and the byte
 /// meter is the real budget; the count bound keeps a writer-stalled
 /// connection from queueing without end even under a flood of tiny
 /// datagrams the meter would otherwise admit.
 const EGRESS_QUEUE: usize = 128;
-/// Idle-eviction sweep cadence — the SOCKS5/UoT sweeper's.
-const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// Vision content read chunk. XUDP frames cross chunk boundaries freely
 /// (the decoder is incremental); the size only bounds per-read copies.
 const READ_BUF: usize = 16 * 1024;
@@ -122,45 +114,13 @@ const READ_BUF: usize = 16 * 1024;
 /// that means "drop" rather than "truncate and forward".
 const PAYLOAD_PROBE_LEN: usize = MAX_PAYLOAD_LEN + 1;
 /// Conservative allowance for UDP encapsulation headers when the selected
-/// outbound is a raw-datagram transport. SOCKS5 adds at most 22 bytes and
-/// Shadowsocks UDP at most roughly 110 bytes for its AEAD-2022 header,
-/// nonce/tag and socket-address prefix; chained dialers can repeat such a
-/// hop up to the engine's 16-hop chain bound. 4 KiB is comfortably above
-/// that worst-case sum, while still an order of magnitude below the old
-/// 64 KiB per-flow allocation. Stream-framed transports do not consume
-/// this allowance because they reassemble a complete datagram before
-/// copying it into the caller buffer.
+/// outbound is a raw-datagram transport.
 const RAW_ENCAPSULATION_HEADROOM: usize = 4 * 1024;
 const RAW_ENCAPSULATED_REPLY_READ_BUF: usize = PAYLOAD_PROBE_LEN + RAW_ENCAPSULATION_HEADROOM;
 const _: () = assert!(PAYLOAD_PROBE_LEN > MAX_PAYLOAD_LEN);
 const _: () = assert!(RAW_ENCAPSULATED_REPLY_READ_BUF <= 13 * 1024);
 
-/// Millisecond timestamps in the platform atomic — see anytls_uot.
-fn now_ms() -> Uint {
-    crate::monotonic_ms() as Uint
-}
-
-fn idle_ms() -> Uint {
-    meow_tunnel::udp::DEFAULT_UDP_IDLE.as_millis() as Uint
-}
-
-fn touch_activity(stamp: &AtomicU) {
-    stamp.store(now_ms(), Ordering::Release);
-}
-
-/// Sample `stamp` BEFORE reading the clock so a concurrent touch can
-/// never wrap the subtraction (N03 in anytls_uot).
-fn elapsed_since(stamp: &AtomicU) -> Uint {
-    let last = stamp.load(Ordering::Acquire);
-    now_ms().wrapping_sub(last)
-}
-
-/// Flow-table key: the session id plus the target in canonical form —
-/// `ip:port` for address-form targets, lowercased `host:port` for
-/// domain-form, so a target named two ways never merges flows while the
-/// two casings of one name do. Domain keys are lowercased exactly once
-/// at key construction; `Metadata::lower_host` is idempotent on the
-/// already-lowercase copy the metadata build applies independently.
+/// Flow-table key: the session id plus the target in canonical form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TargetKey {
     Addr(SocketAddr),
@@ -176,9 +136,6 @@ impl TargetKey {
                 let XudpAddr::Domain(original) = &target.addr else {
                     unreachable!("ip-less XUDP target is always domain-form")
                 };
-                // The per-packet key lookup must not reallocate long domain
-                // names: the decoder already owns them in a SmolStr, so an
-                // already-lowercase key is only an Arc refcount bump.
                 let host = if host.bytes().any(|b| b.is_ascii_uppercase()) {
                     Metadata::lower_host(host)
                 } else {
@@ -192,59 +149,16 @@ impl TargetKey {
 
 type FlowKey = (u16, TargetKey);
 
-/// A byte reservation against the association-wide queue meter. The
-/// reservation is atomic — concurrent ingress and egress charges can never
-/// slip a check-then-add pair past one another — and is released on Drop
-/// whichever queueing path owns it by then.
-struct MeterCharge {
-    bytes: usize,
-    meter: Arc<AtomicUsize>,
-}
-
-impl MeterCharge {
-    fn acquire(meter: &Arc<AtomicUsize>, bytes: usize) -> Option<Self> {
-        meter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
-                let charged = pending.checked_add(bytes)?;
-                (charged <= CONN_QUEUE_BYTES).then_some(charged)
-            })
-            .ok()?;
-        Some(Self {
-            bytes,
-            meter: Arc::clone(meter),
-        })
-    }
-}
-
-impl Drop for MeterCharge {
-    fn drop(&mut self) {
-        self.meter.fetch_sub(self.bytes, Ordering::Relaxed);
-    }
-}
-
-/// One queued ingress datagram: the payload plus its share of the
-/// association's byte meter, released on Drop whatever path consumed it.
-struct QueuedPacket {
-    bytes: Bytes,
-    _charge: MeterCharge,
-}
-
 /// One accepted XUDP session generation. Every `New` the codec accepts
 /// installs a fresh token for the sid; the matching `End` invalidates it
-/// BEFORE the session's flows are reaped. Queued downlink frames carry
-/// the token so a sid reused by a later `New` never inherits replies the
-/// dead generation produced — the writer re-checks it until the frame's
-/// first byte has been accepted onto the wire.
+/// BEFORE the session's flows are reaped.
 struct SessionGen(AtomicBool);
 
 type SessionGens = Arc<parking_lot::Mutex<HashMap<u16, Arc<SessionGen>>>>;
 
 /// What the writer must validate before committing a frame to the wire.
 enum EgressKind {
-    /// Session data: valid only while its generation is live.
     Data { gen: Arc<SessionGen> },
-    /// The unknown-sid End answer: valid only while the sid is still
-    /// unopened — a `New` arriving before the write makes it stale.
     End { sid: u16 },
 }
 
@@ -257,9 +171,6 @@ struct EgressFrame {
 }
 
 impl EgressFrame {
-    /// Charge the shared meter and bundle the frame, or refuse when the
-    /// budget is exhausted — the caller drops the datagram (and counts
-    /// it) rather than letting a stalled writer park unbounded memory.
     fn charged(bytes: Bytes, kind: EgressKind, meter: &Arc<AtomicUsize>) -> Option<Self> {
         let charge = MeterCharge::acquire(meter, bytes.len())?;
         Some(Self::precharged(bytes, kind, charge))
@@ -273,27 +184,12 @@ impl EgressFrame {
         }
     }
 
-    /// Send-time validity. Checked on every writer poll until the frame's
-    /// first byte is accepted; a frame already mid-write always completes
-    /// so the wire never sees a truncated frame boundary.
     fn live(&self, gens: &SessionGens) -> bool {
         match &self.kind {
             EgressKind::Data { gen } => gen.0.load(Ordering::Acquire),
             EgressKind::End { sid } => !gens.lock().contains_key(sid),
         }
     }
-}
-
-/// One live outbound UDP flow: the bounded ingress queue plus the
-/// activity/deadness bookkeeping the sweeper and teardown need.
-struct XudpFlow {
-    tx: mpsc::Sender<QueuedPacket>,
-    last_activity: Arc<AtomicU>,
-    /// Set by eviction/teardown AND by the flow task itself on exit —
-    /// the next datagram for this key respawns rather than queueing
-    /// behind a corpse.
-    dead: Arc<AtomicBool>,
-    task: tokio::task::AbortHandle,
 }
 
 /// The listener-side context stamped onto every flow's `Metadata`.
@@ -305,36 +201,29 @@ pub(crate) struct XudpFlowCtx<'a> {
     pub route_override: Option<&'a meow_common::InboundRouteOverride>,
 }
 
-/// `Metadata` for one XUDP flow target — `Network::Udp`, `ConnType::Vless`,
-/// the authenticated user and the route override stamped exactly like the
-/// TCP path. The domain stays as the wire carried it (modulo
-/// `lower_host`); resolution is the tunnel's business downstream.
-fn build_udp_metadata(
-    dst_ip: Option<std::net::IpAddr>,
-    host: SmolStr,
-    dst_port: u16,
-    ctx: &XudpFlowCtx<'_>,
-) -> (Metadata, Option<SocketAddr>) {
-    let claimed = dst_ip
-        .or_else(|| meow_common::metadata_ip_literal(&host))
-        .map(|ip| SocketAddr::new(ip.to_canonical(), dst_port));
-    let mut metadata = Metadata {
-        network: meow_common::Network::Udp,
-        conn_type: meow_common::ConnType::Vless,
-        src_ip: Some(ctx.peer.ip()),
-        src_port: ctx.peer.port(),
-        dst_ip,
-        dst_port,
-        host,
-        in_name: ctx.in_name.into(),
-        in_port: ctx.in_port,
-        in_user: Some(ctx.user.clone()),
-        ..Default::default()
-    };
-    if let Some(ov) = ctx.route_override {
-        ov.apply(&mut metadata);
+impl XudpFlowCtx<'_> {
+    fn as_meta_ctx(&self) -> FlowMetaCtx<'_> {
+        FlowMetaCtx {
+            conn_type: meow_common::ConnType::Vless,
+            peer: self.peer,
+            in_name: self.in_name,
+            in_port: self.in_port,
+            user: self.user,
+            route_override: self.route_override,
+        }
     }
-    (metadata, claimed)
+}
+
+struct XudpAssociation<'a> {
+    flows: Arc<parking_lot::Mutex<HashMap<FlowKey, FlowEntry>>>,
+    inner: Arc<TunnelInner>,
+    ctx: XudpFlowCtx<'a>,
+    out_tx: mpsc::Sender<EgressFrame>,
+    meter: Arc<AtomicUsize>,
+    /// Shared per-connection reply encoder so slab retention stays bounded at
+    /// one encoder (≤ 64 KiB) per connection rather than multiplying across up
+    /// to `MAX_XUDP_FLOWS` (128) concurrent flow tasks.
+    reply_encoder: Arc<parking_lot::Mutex<XudpReplyEncoder>>,
 }
 
 /// Drive one XUDP association — one authenticated Vision Mux connection —
@@ -365,17 +254,10 @@ pub(crate) async fn run_xudp_conn(
     let mut writer = tokio::spawn(writer_loop(writer, out_rx, Arc::clone(&gens)));
     let writer_abort = writer.abort_handle();
 
-    let flows: Arc<parking_lot::Mutex<HashMap<FlowKey, XudpFlow>>> =
+    let flows: Arc<parking_lot::Mutex<HashMap<FlowKey, FlowEntry>>> =
         Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let pending_bytes = Arc::new(AtomicUsize::new(0));
 
-    // Connection-level idle close (xray `CloseIfNoSessionAndIdle`
-    // parity): with no live flows and no frames for the UDP idle window
-    // the association has nothing left to serve — an authenticated peer
-    // holding silence must not occupy a listener slot forever. Frame
-    // arrival touches the stamp; the flow table staying non-empty
-    // suppresses the close regardless (receive-only flows count as
-    // activity through their own stamps).
     let conn_activity = Arc::new(AtomicU::new(now_ms()));
     let close_notify = Arc::new(Notify::new());
     let sweeper = tokio::spawn({
@@ -387,19 +269,8 @@ pub(crate) async fn run_xudp_conn(
             tick.tick().await; // first tick fires immediately — skip it
             loop {
                 tick.tick().await;
-                let idle = idle_ms();
-                let mut table = flows.lock();
-                table.retain(|_, f| {
-                    if elapsed_since(&f.last_activity) < idle {
-                        return true;
-                    }
-                    f.dead.store(true, Ordering::Relaxed);
-                    f.task.abort();
-                    false
-                });
-                let empty = table.is_empty();
-                drop(table);
-                if empty && elapsed_since(&conn_activity) >= idle {
+                let empty = sweep_idle_flows(&mut flows.lock());
+                if empty && elapsed_since(&conn_activity) >= idle_ms() {
                     close_notify.notify_one();
                     return;
                 }
@@ -407,19 +278,23 @@ pub(crate) async fn run_xudp_conn(
         }
     });
 
-    // The association OWNS its spawned tasks: dropping this guard — the
-    // normal tail below OR a cancelled `run_xudp_conn` — kills every
-    // flow task (whose in-scope conn guards close the UDP sockets), the
-    // sweeper and the writer. Nothing may outlive the association
-    // detached.
     let guard = AssociationGuard {
         flows: Arc::clone(&flows),
         writer: writer_abort,
         sweeper,
     };
 
+    let assoc = XudpAssociation {
+        flows,
+        inner,
+        ctx,
+        out_tx,
+        meter: pending_bytes,
+        reply_encoder: Arc::new(parking_lot::Mutex::new(XudpReplyEncoder::new())),
+    };
+
     let mut decoder = XudpDecoder::new();
-    let mut server = XudpServer::new(true);
+    let mut server = XudpServer::new();
     let mut buf = vec![0u8; READ_BUF];
     let mut seen_first_frame = false;
     // Set once the writer task finishes — its completion is a teardown
@@ -522,25 +397,10 @@ pub(crate) async fn run_xudp_conn(
                     first_datagram,
                     ..
                 }) => {
-                    // Every accepted New installs a fresh generation: the
-                    // codec rejects duplicate New for a live sid, so this
-                    // sid is by construction opening anew — any replies a
-                    // previous incarnation still has queued are now stale.
                     let gen = Arc::new(SessionGen(AtomicBool::new(true)));
                     gens.lock().insert(session_id, Arc::clone(&gen));
                     if let Some(payload) = first_datagram {
-                        deliver_or_spawn(
-                            &flows,
-                            &inner,
-                            session_id,
-                            &target,
-                            payload,
-                            &ctx,
-                            &out_tx,
-                            &pending_bytes,
-                            gen,
-                            peer,
-                        );
+                        assoc.deliver_or_spawn(session_id, &target, payload, gen);
                     }
                 }
                 Some(XudpAction::Datagram {
@@ -548,62 +408,31 @@ pub(crate) async fn run_xudp_conn(
                     target,
                     payload,
                 }) => {
-                    // The codec only emits this for a live session, so the
-                    // generation must exist; a missing one means the End
-                    // already landed and the datagram is as stale as the
-                    // replies it could produce.
                     if let Some(gen) = gens.lock().get(&session_id).cloned() {
-                        deliver_or_spawn(
-                            &flows,
-                            &inner,
-                            session_id,
-                            &target,
-                            payload,
-                            &ctx,
-                            &out_tx,
-                            &pending_bytes,
-                            gen,
-                            peer,
-                        );
+                        assoc.deliver_or_spawn(session_id, &target, payload, gen);
                     }
                 }
                 Some(XudpAction::SessionEnd { session_id, .. }) => {
-                    // Peer-initiated teardown. Invalidate the generation
-                    // FIRST: every reply this session still has queued —
-                    // in any flow task or in the writer — becomes stale
-                    // before the flows are reaped, so a reused sid never
-                    // inherits them. The peer-initiated teardown itself
-                    // stays silent — the peer already knows.
                     if let Some(gen) = gens.lock().remove(&session_id) {
                         gen.0.store(false, Ordering::Release);
                     }
-                    let mut table = flows.lock();
-                    let keys: Vec<FlowKey> = table
-                        .keys()
-                        .filter(|(sid, _)| *sid == session_id)
-                        .cloned()
-                        .collect();
-                    for key in keys {
-                        if let Some(flow) = table.remove(&key) {
-                            flow.dead.store(true, Ordering::Relaxed);
-                            flow.task.abort();
+                    let mut table = assoc.flows.lock();
+                    table.retain(|(sid, _), flow| {
+                        if *sid != session_id {
+                            return true;
                         }
-                    }
+                        flow.kill();
+                        false
+                    });
                 }
                 Some(XudpAction::ReplyEnd { session_id }) => {
-                    // xray's unknown-sid answer: an End frame for the
-                    // session, the datagram already dropped. Best-effort —
-                    // a saturated writer must not block the read loop. The
-                    // writer re-validates the still-unknown sid at send
-                    // time so a New that already landed never receives a
-                    // stale End.
                     let frame = encode_end(session_id, false);
                     if let Some(charged) = EgressFrame::charged(
                         frame,
                         EgressKind::End { sid: session_id },
-                        &pending_bytes,
+                        &assoc.meter,
                     ) {
-                        let _ = out_tx.try_send(charged);
+                        let _ = assoc.out_tx.try_send(charged);
                     }
                 }
                 None => {}
@@ -619,15 +448,9 @@ pub(crate) async fn run_xudp_conn(
     // writer so the last replies still reach the wire before close. The
     // guard's Drop repeats the aborts — cheap and idempotent — and covers
     // the cancel path with no extra code.
-    {
-        let mut table = guard.flows.lock();
-        for (_, flow) in table.drain() {
-            flow.dead.store(true, Ordering::Relaxed);
-            flow.task.abort();
-        }
-    }
+    abort_all_flows(&mut guard.flows.lock());
     guard.sweeper.abort();
-    drop(out_tx);
+    drop(assoc);
     // The writer drains what is already queued before it exits, but a peer
     // that stopped reading can park that drain in write/flush forever.
     // Bound the JOIN, not just the closeNotify below; on timeout the guard
@@ -701,190 +524,124 @@ async fn writer_loop(
     Ok(writer)
 }
 
-/// The association's owned tasks — ordered writer, idle sweeper and the
-/// flow table. Dropping the guard aborts every owned task; the flow
-/// tasks' in-scope conn guards close their UDP conns with them.
 struct AssociationGuard {
-    flows: Arc<parking_lot::Mutex<HashMap<FlowKey, XudpFlow>>>,
+    flows: Arc<parking_lot::Mutex<HashMap<FlowKey, FlowEntry>>>,
     writer: tokio::task::AbortHandle,
     sweeper: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for AssociationGuard {
     fn drop(&mut self) {
-        for (_, flow) in self.flows.lock().drain() {
-            flow.dead.store(true, Ordering::Relaxed);
-            flow.task.abort();
-        }
+        abort_all_flows(&mut self.flows.lock());
         self.sweeper.abort();
         self.writer.abort();
     }
 }
 
-/// Deliver one datagram to the flow for `(sid, target)`, spawning the
-/// flow when none exists or the previous one died. Never blocks the read
-/// loop: resolution, routing and the dial all happen inside the flow
-/// task.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the dispatch context is one logical unit"
-)]
-fn deliver_or_spawn(
-    flows: &Arc<parking_lot::Mutex<HashMap<FlowKey, XudpFlow>>>,
-    inner: &Arc<TunnelInner>,
-    sid: u16,
-    target: &XudpTarget,
-    payload: Bytes,
-    ctx: &XudpFlowCtx<'_>,
-    out_tx: &mpsc::Sender<EgressFrame>,
-    meter: &Arc<AtomicUsize>,
-    gen: Arc<SessionGen>,
-    peer: SocketAddr,
-) {
-    // Charge the shared byte meter atomically BEFORE anything else.
-    // Ingress is serialized on this read loop, but egress flow tasks
-    // charge the same meter concurrently — a load/check/add sequence
-    // here would let the two directions overrun the 4 MiB budget
-    // together. A datagram the budget refuses must not mutate the flow
-    // table at all: no LRU eviction, no resolve/dial side effects, no
-    // activity refresh for a packet that can never be queued.
-    let payload_len = payload.len();
-    let Some(charge) = MeterCharge::acquire(meter, payload_len) else {
-        debug!("vless xudp {peer}: queued byte budget exhausted, dropping datagram");
-        return;
-    };
+impl XudpAssociation<'_> {
+    /// Deliver one datagram to the flow for `(sid, target)`, spawning the
+    /// flow when none exists or the previous one died.
+    fn deliver_or_spawn(
+        &self,
+        sid: u16,
+        target: &XudpTarget,
+        payload: Bytes,
+        gen: Arc<SessionGen>,
+    ) {
+        let peer = self.ctx.peer;
+        let Some(charge) = MeterCharge::acquire(&self.meter, payload.len()) else {
+            debug!("vless xudp {peer}: queued byte budget exhausted, dropping datagram");
+            return;
+        };
 
-    let key: FlowKey = (sid, TargetKey::of(target));
-    let existing = {
-        let table = flows.lock();
-        table.get(&key).and_then(|f| {
-            if f.dead.load(Ordering::Relaxed) {
-                None
-            } else {
-                Some(f.tx.clone())
-            }
-        })
-    };
-    let tx = match existing {
-        Some(tx) => tx,
-        None => {
-            // Drop the corpse (if any) and enforce the flow cap with
-            // LRU eviction — find and remove under one lock, abort
-            // outside it.
-            let evicted = {
-                let mut table = flows.lock();
-                let corpse = table.remove(&key);
-                let lru = if table.len() >= MAX_XUDP_FLOWS {
-                    table
-                        .iter()
-                        .max_by_key(|(_, f)| elapsed_since(&f.last_activity))
-                        .map(|(k, _)| k.clone())
-                        .and_then(|k| table.remove(&k))
-                } else {
-                    None
+        let key: FlowKey = (sid, TargetKey::of(target));
+        let existing = {
+            let table = self.flows.lock();
+            table
+                .get(&key)
+                .and_then(|f| (!f.dead.load(Ordering::Relaxed)).then(|| f.tx.clone()))
+        };
+        let tx = match existing {
+            Some(tx) => tx,
+            None => {
+                let (corpse, lru) = {
+                    let mut table = self.flows.lock();
+                    let corpse = table.remove(&key);
+                    let lru = evict_lru_if_full(&mut table, MAX_XUDP_FLOWS);
+                    (corpse, lru)
                 };
-                corpse.into_iter().chain(lru).collect::<Vec<_>>()
-            };
-            for flow in evicted {
-                flow.dead.store(true, Ordering::Relaxed);
-                flow.task.abort();
+                if let Some(flow) = corpse {
+                    flow.kill();
+                }
+                if let Some(flow) = lru {
+                    flow.kill();
+                }
+                let flow = self.spawn_flow(sid, target, gen);
+                let tx = flow.tx.clone();
+                self.flows.lock().insert(key.clone(), flow);
+                tx
             }
-            // The outbound-binding flush watch is taken synchronously
-            // BEFORE the spawn: a flush landing between the spawn and
-            // the task's first poll must still be observed.
-            let flush = inner.udp_flush_watch();
-            let flow = spawn_xudp_flow(
-                Arc::clone(inner),
-                sid,
-                target,
-                ctx,
-                out_tx.clone(),
-                Arc::clone(meter),
-                gen,
-                flush,
-            );
-            let tx = flow.tx.clone();
-            flows.lock().insert(key.clone(), flow);
-            tx
-        }
-    };
+        };
 
-    match tx.try_send(QueuedPacket {
-        bytes: payload,
-        _charge: charge,
-    }) {
-        Ok(()) => {
-            // Activity is admission, not arrival: only a datagram that
-            // actually made the queue refreshes the flow's idle stamp.
-            let table = flows.lock();
-            if let Some(f) = table.get(&key) {
-                touch_activity(&f.last_activity);
+        match tx.try_send(QueuedPacket {
+            bytes: payload,
+            _charge: charge,
+        }) {
+            Ok(()) => {
+                let table = self.flows.lock();
+                if let Some(f) = table.get(&key) {
+                    touch_activity(&f.last_activity);
+                }
             }
-        }
-        Err(mpsc::error::TrySendError::Full(queued)) => {
-            drop(queued);
-            debug!("vless xudp {peer}: flow queue full, dropping datagram");
-        }
-        Err(mpsc::error::TrySendError::Closed(queued)) => {
-            // The flow died between lookup and send — rare since the
-            // dead-flag check just ran, but aborts race. The datagram
-            // drops; the next one respawns the flow.
-            drop(queued);
+            Err(mpsc::error::TrySendError::Full(queued)) => {
+                drop(queued);
+                debug!("vless xudp {peer}: flow queue full, dropping datagram");
+            }
+            Err(mpsc::error::TrySendError::Closed(queued)) => {
+                drop(queued);
+            }
         }
     }
-}
 
-/// Spawn one target's outbound flow: resolve → route → `dial_udp`, then
-/// the packet writer and the reply reader. Mirrors `run_uot_session` —
-/// same metadata pipeline, same flush watch, same counted dial path.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the dispatch context is one logical unit"
-)]
-fn spawn_xudp_flow(
-    inner: Arc<TunnelInner>,
-    sid: u16,
-    target: &XudpTarget,
-    ctx: &XudpFlowCtx<'_>,
-    out_tx: mpsc::Sender<EgressFrame>,
-    meter: Arc<AtomicUsize>,
-    gen: Arc<SessionGen>,
-    flush: meow_tunnel::udp::UdpFlushWatch,
-) -> XudpFlow {
-    let (tx, rx) = mpsc::channel::<QueuedPacket>(FLOW_QUEUE);
-    let last_activity = Arc::new(AtomicU::new(now_ms()));
-    let dead = Arc::new(AtomicBool::new(false));
+    fn spawn_flow(&self, sid: u16, target: &XudpTarget, gen: Arc<SessionGen>) -> FlowEntry {
+        let (tx, rx) = mpsc::channel::<QueuedPacket>(FLOW_QUEUE);
+        let last_activity = Arc::new(AtomicU::new(now_ms()));
+        let dead = Arc::new(AtomicBool::new(false));
+        let flush = self.inner.udp_flush_watch();
 
-    let (dst_ip, host, dst_port) = target.metadata_parts();
-    let host = if host.is_empty() {
-        SmolStr::default()
-    } else {
-        Metadata::lower_host(host)
-    };
-    let (metadata, claimed) = build_udp_metadata(dst_ip, host, dst_port, ctx);
+        let (dst_ip, host, dst_port) = target.metadata_parts();
+        let host = if host.is_empty() {
+            SmolStr::default()
+        } else {
+            Metadata::lower_host(host)
+        };
+        let meta_ctx = self.ctx.as_meta_ctx();
+        let (metadata, claimed) = build_udp_metadata(dst_ip, host, dst_port, &meta_ctx);
 
-    let task = tokio::spawn(run_xudp_flow(
-        inner,
-        metadata,
-        claimed,
-        XudpFlowIo {
-            rx,
-            out_tx,
-            meter,
-            sid,
-            target: target.clone(),
-            gen,
-            flush,
-            last_activity: Arc::clone(&last_activity),
-            dead: Arc::clone(&dead),
-        },
-    ));
+        let task = tokio::spawn(run_xudp_flow(
+            Arc::clone(&self.inner),
+            metadata,
+            claimed,
+            XudpFlowIo {
+                rx,
+                out_tx: self.out_tx.clone(),
+                meter: Arc::clone(&self.meter),
+                reply_encoder: Arc::clone(&self.reply_encoder),
+                sid,
+                target: target.clone(),
+                gen,
+                flush,
+                last_activity: Arc::clone(&last_activity),
+                dead: Arc::clone(&dead),
+            },
+        ));
 
-    XudpFlow {
-        tx,
-        last_activity,
-        dead,
-        task: task.abort_handle(),
+        FlowEntry {
+            tx,
+            last_activity,
+            dead,
+            task: task.abort_handle(),
+        }
     }
 }
 
@@ -895,6 +652,7 @@ struct XudpFlowIo {
     rx: mpsc::Receiver<QueuedPacket>,
     out_tx: mpsc::Sender<EgressFrame>,
     meter: Arc<AtomicUsize>,
+    reply_encoder: Arc<parking_lot::Mutex<XudpReplyEncoder>>,
     sid: u16,
     /// The flow's own target, kept with the exact wire domain casing for
     /// the reply-source rewrite; the metadata pipeline only ever sees
@@ -919,6 +677,7 @@ async fn run_xudp_flow(
         mut rx,
         out_tx,
         meter,
+        reply_encoder,
         sid,
         target,
         gen,
@@ -926,120 +685,35 @@ async fn run_xudp_flow(
         last_activity,
         dead,
     } = io;
-    struct DeadOnExit(Arc<AtomicBool>);
-    impl Drop for DeadOnExit {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
     let _dead_guard = DeadOnExit(Arc::clone(&dead));
 
-    let establish = async {
-        if matches!(
-            inner.pre_handle_metadata(&mut metadata),
-            meow_tunnel::PreHandleVerdict::Drop
-        ) {
-            return Err("unmapped fake-ip destination".into());
-        }
-        inner.pre_resolve(&mut metadata).await;
-        let probed = inner.resolve_udp_dst(&mut metadata).await;
-        let resolved = match probed {
-            Some(target) => Some(target),
-            None => inner.resolve_proxy_flow(&mut metadata).await,
-        };
-        let Some(ResolvedTarget {
-            adapter: proxy,
-            rule_name,
-            rule_payload,
-            route: _route,
-        }) = resolved
-        else {
-            return Err(format!(
-                "no matching rule for {}",
-                metadata.remote_address()
-            ));
-        };
-        let dst_addr = if proxy.adapter_type() == meow_common::AdapterType::Dns {
-            metadata.dns_udp_dst(claimed)
-        } else {
-            let Some(dst_ip) = metadata.dst_ip else {
-                return Err(format!(
-                    "dst_ip not resolved for {}",
-                    metadata.remote_address()
-                ));
-            };
-            SocketAddr::new(dst_ip, metadata.dst_port)
-        };
-        info!(
-            "UDP {} --> {} match {} using {}",
-            metadata.source_address(),
-            metadata.remote_address(),
-            MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
-            UsingProxy::new(proxy.as_ref(), &metadata)
-        );
-        // Direct and the in-process DNS responder hand back complete
-        // payload datagrams. Every other outbound may be (or sit above) a
-        // raw UDP encapsulation whose wire header shares this same caller
-        // buffer, so reserve the bounded headroom for those paths.
-        let raw_encapsulated = !matches!(
-            proxy.adapter_type(),
-            meow_common::AdapterType::Direct
-                | meow_common::AdapterType::Compatible
-                | meow_common::AdapterType::Dns
-        );
-        let conn: Arc<dyn ProxyPacketConn> = Arc::from(
-            inner
-                .dial_udp(proxy.as_ref(), &metadata)
-                .await
-                .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
-        );
-        // The conn is guarded the instant it exists: if the flush race
-        // below discards this completed establishment — or any later
-        // teardown path fires — the socket closes exactly once rather
-        // than leaking inside a dropped future output.
-        let guard = ConnGuard(Arc::clone(&conn));
-        Ok((conn, guard, dst_addr, raw_encapsulated))
-    };
-    // The flush watch — taken synchronously before this task was spawned —
-    // pre-empts the WHOLE establishment, biased so a flush observed at any
-    // point retires the flow before its first packet I/O, even when the
-    // dial completed in the same instant.
     let outcome = tokio::select! {
         biased;
         _ = flush.flushed() => {
             debug!("vless xudp flow to {}: outbound binding flushed during establishment", metadata.remote_address());
             return;
         }
-        outcome = establish => outcome,
+        outcome = establish_udp_flow(&inner, &mut metadata, claimed) => outcome,
     };
 
-    let (conn, _conn_guard, dst_addr, raw_encapsulated) = match outcome {
+    let EstablishedUdpFlow {
+        conn,
+        _conn_guard,
+        dst_addr,
+        adapter_type,
+    } = match outcome {
         Ok(v) => v,
         Err(e) => {
             debug!("vless xudp flow to {}: {e}", metadata.remote_address());
             return;
         }
     };
-    // Reply-source rewrite evidence comes from the conn itself: a
-    // connect()ed raw socket answers its bound peer (the kernel only
-    // passes replies from there, so a match IS the dial), an unbound one
-    // the canonical write destination, and every proxied or synthetic
-    // conn answers None — no local evidence ties its replies to the dial,
-    // so their real sources go on the wire unchanged. The pre-dial
-    // resolution in `metadata.dst_ip` is never consulted: a DIRECT
-    // outbound under `dns.direct-nameserver` re-resolves and connect()s
-    // elsewhere, and keying on it would attribute those replies to a
-    // source nothing was sent to.
-    // Reply reader, writer, flush watch and idle deadline — ALL polled
-    // as plain futures inside THIS task: whichever ends first retires
-    // the flow, and a task abort drops BOTH arms plus the conn guard —
-    // nothing survives to double-await or detach holding the UDP conn.
-    // One byte past the wire cap is the oversize probe. Raw UDP
-    // encapsulations receive their wire headers in this same buffer, so
-    // those paths add bounded headroom: a cap-sized payload still fits
-    // complete and a kernel-truncated oversize one cannot re-enter below
-    // the cap. Stream-framed conns reassemble complete datagrams and use
-    // only the probe size.
+    let raw_encapsulated = !matches!(
+        adapter_type,
+        meow_common::AdapterType::Direct
+            | meow_common::AdapterType::Compatible
+            | meow_common::AdapterType::Dns
+    );
     let read_buf_len = if raw_encapsulated {
         RAW_ENCAPSULATED_REPLY_READ_BUF
     } else {
@@ -1050,26 +724,14 @@ async fn run_xudp_flow(
         loop {
             let (m, src) = match conn.read_packet(&mut rbuf).await {
                 Ok(v) => v,
-                // Stream-framed conns (plain VLESS, mux) consume an
-                // oversized datagram WHOLE before reporting it — the
-                // framing is intact, so only this packet drops and the
-                // flow survives. EOF, half-frame and transport errors
-                // retire the flow; the next uplink datagram respawns it.
                 Err(meow_common::MeowError::UdpPacketTooLarge { .. }) => {
                     debug!("vless xudp flow to {dst_addr}: dropping oversized upstream reply");
                     continue;
                 }
                 Err(_) => break,
             };
-            // Read the conn's evidence at attribution time: an unproven
-            // DIRECT candidate can advance on the first write after this
-            // flow was admitted, so an admission-time snapshot would
-            // misattribute replies from the peer that actually succeeded.
             let dialed_ip = conn.local_udp_destination(dst_addr).map(|a| a.ip());
             let wire_source = reply_source(&target, dialed_ip, src);
-            // Reserve exactly the frame's bytes before allocating/copying
-            // it; encoding first would pay the allocation while the meter
-            // is already full.
             let Some(frame_len) = encoded_reply_keep_data_len(Some(&wire_source), m) else {
                 debug!(
                     "vless xudp flow to {dst_addr}: dropping unencodable reply ({} bytes)",
@@ -1081,13 +743,14 @@ async fn run_xudp_flow(
                 debug!("vless xudp flow to {dst_addr}: byte budget exhausted, dropping reply");
                 continue;
             };
-            let Some(frame) = encode_reply_keep_data(sid, Some(&wire_source), &rbuf[..m]) else {
+            let Some(frame) =
+                reply_encoder
+                    .lock()
+                    .encode_reply_keep_data(sid, Some(&wire_source), &rbuf[..m])
+            else {
                 continue;
             };
             debug_assert_eq!(frame.len(), frame_len);
-            // Blocking send — bounded by EGRESS_QUEUE frames — applies
-            // per-flow backpressure when the client stalls reading; the
-            // write arm parking with it is the UoT cascade by design.
             if out_tx
                 .send(EgressFrame::precharged(
                     frame,
@@ -1105,84 +768,25 @@ async fn run_xudp_flow(
         }
     };
     tokio::pin!(reply);
-    let writer = async {
-        loop {
-            // The idle arm derives from the SHARED activity stamp — a
-            // receive-only-but-active target's replies refresh it the
-            // same as sends do.
-            let elapsed = elapsed_since(&last_activity);
-            let idle_left = idle_ms().saturating_sub(elapsed);
-            tokio::select! {
-                biased;
-                _ = flush.flushed() => {
-                    debug!("vless xudp flow to {dst_addr}: outbound binding flushed; flow retires");
-                    break;
-                }
-                msg = rx.recv() => match msg {
-                    None => break,
-                    Some(packet) => {
-                        let payload = &packet.bytes;
-                        // The write itself races the flush watch — a
-                        // suspended `write_packet` must not starve a
-                        // binding teardown.
-                        let res = tokio::select! {
-                            biased;
-                            _ = flush.flushed() => {
-                                debug!("vless xudp flow to {dst_addr}: flushed mid-write; flow retires");
-                                break;
-                            }
-                            res = conn.write_packet(payload, &dst_addr) => res,
-                        };
-                        match res {
-                            Ok(n) if n == payload.len() => {
-                                touch_activity(&last_activity);
-                            }
-                            Ok(n) => {
-                                debug!(
-                                    "vless xudp flow to {dst_addr}: short upstream write {n}/{}; flow retires",
-                                    payload.len()
-                                );
-                                break;
-                            }
-                            Err(e) => {
-                                debug!("vless xudp flow to {dst_addr}: upstream write: {e}; flow retires");
-                                break;
-                            }
-                        }
-                    }
-                },
-                _ = tokio::time::sleep(Duration::from_millis(idle_left as u64)) => {
-                    if elapsed_since(&last_activity) < idle_ms() {
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-    };
+    let writer = pump_upstream_writes(
+        "vless xudp flow",
+        conn.as_ref(),
+        dst_addr,
+        &mut rx,
+        &mut flush,
+        &last_activity,
+    );
     tokio::pin!(writer);
     tokio::select! {
         _ = &mut reply => {}
         _ = &mut writer => {}
-    }
-    // `_conn_guard` drops here — or earlier on abort — closing the UDP
-    // conn; both direction futures drop with their `rx`/`out_tx` refs.
-}
-
-/// RAII owner for a flow's `ProxyPacketConn`: flow teardown — normal
-/// return or task abort — closes the conn exactly once, never leaving a
-/// dialed UDP socket parked on a dead task.
-struct ConnGuard(Arc<dyn ProxyPacketConn>);
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        let _ = self.0.close();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meow_common::ProxyPacketConn;
     use meow_proxy::mux::xudp::XudpFrame;
     use meow_proxy::vless_inbound::VisionServerMode;
 
@@ -2012,12 +1616,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn byte_budget_refusal_neither_spawns_nor_dials() {
         let (probe, tunnel) = harness_probe();
-        let flows: Arc<parking_lot::Mutex<HashMap<FlowKey, XudpFlow>>> =
+        let flows: Arc<parking_lot::Mutex<HashMap<FlowKey, FlowEntry>>> =
             Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let meter = Arc::new(AtomicUsize::new(0));
         let (out_tx, _out_rx) = mpsc::channel::<EgressFrame>(EGRESS_QUEUE);
-        let ctx = harness_ctx();
-        let peer = ctx.peer;
+        let assoc = XudpAssociation {
+            flows: Arc::clone(&flows),
+            inner: Arc::clone(tunnel.inner()),
+            ctx: harness_ctx(),
+            out_tx,
+            meter: Arc::clone(&meter),
+            reply_encoder: Arc::new(parking_lot::Mutex::new(XudpReplyEncoder::new())),
+        };
         let target = XudpTarget {
             addr: XudpAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST),
             port: 15353,
@@ -2027,18 +1637,7 @@ mod tests {
         // With the shared meter fully charged, a datagram for a brand-new
         // (sid, target) must drop without touching the flow table at all.
         let filler = MeterCharge::acquire(&meter, CONN_QUEUE_BYTES).unwrap();
-        deliver_or_spawn(
-            &flows,
-            tunnel.inner(),
-            7,
-            &target,
-            Bytes::from_static(b"x"),
-            &ctx,
-            &out_tx,
-            &meter,
-            Arc::clone(&gen),
-            peer,
-        );
+        assoc.deliver_or_spawn(7, &target, Bytes::from_static(b"x"), Arc::clone(&gen));
         assert!(
             flows.lock().is_empty(),
             "a datagram the byte budget refused still spawned a flow"
@@ -2052,18 +1651,7 @@ mod tests {
 
         // Releasing the budget admits the same delivery: one spawn, one dial.
         drop(filler);
-        deliver_or_spawn(
-            &flows,
-            tunnel.inner(),
-            7,
-            &target,
-            Bytes::from_static(b"x"),
-            &ctx,
-            &out_tx,
-            &meter,
-            gen,
-            peer,
-        );
+        assoc.deliver_or_spawn(7, &target, Bytes::from_static(b"x"), gen);
         assert_eq!(flows.lock().len(), 1);
         wait_for(
             || probe.dials.load(Ordering::Relaxed) == 1,

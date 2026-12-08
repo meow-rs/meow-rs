@@ -1,9 +1,9 @@
-//! Incremental inner-TLS recognition shared by Vision server roles.
+//! Incremental inner-TLS recognition for Vision server roles.
 //!
-//! The scanner follows TLS record boundaries across arbitrary chunking and
-//! parses the ServerHello handshake fields instead of looking for a magic
-//! byte substring.  All state is fixed-size: long handshake messages are
-//! streamed through the parser, never reassembled into an allocation.
+//! Uplink scanning only needs to recognize a TLS ClientHello prefix. Downlink
+//! scanning follows TLS record and handshake boundaries across arbitrary
+//! chunking, buffers the ServerHello body into a fixed stack scratch (zero
+//! heap allocation), and parses the exact ServerHello wire layout.
 
 use super::codec::{
     TlsRecordVersion, TLS13_CIPHER_SUITES, TLS_CLIENT_HELLO, TLS_FILTER_PACKETS, TLS_HANDSHAKE,
@@ -14,6 +14,10 @@ const TLS_VERSION_1_2: u16 = 0x0303;
 const TLS_VERSION_1_3: u16 = 0x0304;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const SERVER_HELLO_MIN_LEN: usize = 2 + 32 + 1 + 2 + 1;
+/// Largest ServerHello body buffered on the stack — comfortably covers TLS 1.3
+/// ServerHellos including ML-KEM-768 hybrid key shares (~1.3 KiB) without
+/// allocating.
+const MAX_SERVER_HELLO_BODY: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ServerHelloOutcome {
@@ -22,498 +26,320 @@ struct ServerHelloOutcome {
     cipher: Option<u16>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ServerHelloStage {
-    ServerVersion,
-    Random,
-    SessionIdLen,
-    SessionId,
-    CipherSuite,
-    Compression,
-    ExtensionsLen,
-    ExtensionHeader,
-    ExtensionBody,
-    Complete,
-    Invalid,
+const INVALID_SERVER_HELLO: ServerHelloOutcome = ServerHelloOutcome {
+    tls13_supported: false,
+    record_version: None,
+    cipher: None,
+};
+
+/// Parse a complete ServerHello handshake body slice and validate the exact
+/// extensions-vector layout (no raw substring scans).
+fn parse_server_hello_body(body: &[u8]) -> ServerHelloOutcome {
+    if body.len() < SERVER_HELLO_MIN_LEN {
+        return INVALID_SERVER_HELLO;
+    }
+    let server_version = u16::from_be_bytes([body[0], body[1]]);
+    let session_id_len = usize::from(body[34]);
+    if session_id_len > 32 {
+        return INVALID_SERVER_HELLO;
+    }
+    let after_sid = 35 + session_id_len;
+    if body.len() < after_sid + 3 {
+        return INVALID_SERVER_HELLO;
+    }
+    let cipher = u16::from_be_bytes([body[after_sid], body[after_sid + 1]]);
+    let compression = body[after_sid + 2];
+    let mut pos = after_sid + 3;
+
+    let mut supported_versions_seen = false;
+    let mut supported_versions_tls13 = false;
+    let mut supported_versions_duplicate = false;
+
+    if pos != body.len() {
+        if body.len() - pos < 2 {
+            return INVALID_SERVER_HELLO;
+        }
+        let ext_len = usize::from(u16::from_be_bytes([body[pos], body[pos + 1]]));
+        pos += 2;
+        if pos + ext_len != body.len() {
+            return INVALID_SERVER_HELLO;
+        }
+        while pos < body.len() {
+            if body.len() - pos < 4 {
+                return INVALID_SERVER_HELLO;
+            }
+            let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+            let val_len = usize::from(u16::from_be_bytes([body[pos + 2], body[pos + 3]]));
+            pos += 4;
+            if body.len() - pos < val_len {
+                return INVALID_SERVER_HELLO;
+            }
+            if ext_type == EXT_SUPPORTED_VERSIONS {
+                if supported_versions_seen {
+                    supported_versions_duplicate = true;
+                }
+                supported_versions_seen = true;
+                // RFC 8446 §4.2.1: in ServerHello the payload is the 2-byte
+                // selected_version directly, not the ClientHello vector.
+                if val_len == 2 && u16::from_be_bytes([body[pos], body[pos + 1]]) == TLS_VERSION_1_3
+                {
+                    supported_versions_tls13 = true;
+                }
+            }
+            pos += val_len;
+        }
+    }
+
+    let structurally_valid = server_version == TLS_VERSION_1_2 && compression == 0;
+    let tls13_supported = structurally_valid
+        && supported_versions_seen
+        && supported_versions_tls13
+        && !supported_versions_duplicate;
+    let record_version = if tls13_supported {
+        Some(TlsRecordVersion::Tls13)
+    } else if structurally_valid && !supported_versions_seen {
+        Some(TlsRecordVersion::Tls12)
+    } else {
+        None
+    };
+    ServerHelloOutcome {
+        tls13_supported,
+        record_version,
+        cipher: Some(cipher),
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParserFeed {
-    Running,
-    Complete,
-    Invalid,
+/// Fixed-size prefix recognizer for client uplink TLS ClientHello records
+/// (`16 03 ?? ?? ?? 01`).
+struct ClientHelloSniffer {
+    prefix: [u8; 6],
+    len: usize,
+    found: bool,
 }
 
-/// Streaming parser for the body of one ServerHello handshake message.  It
-/// validates the exact extensions-vector layout and remembers only the few
-/// bytes needed for the cipher and supported_versions decision.
-struct ServerHelloParser {
-    body_len: usize,
-    pos: usize,
-    stage: ServerHelloStage,
-    scratch: [u8; 4],
-    scratch_len: usize,
-    skip_remaining: usize,
-    server_version: Option<u16>,
-    cipher: Option<u16>,
-    compression: Option<u8>,
-    extensions_remaining: usize,
-    ext_type: u16,
-    ext_len: usize,
-    ext_pos: usize,
-    ext_value_prefix: [u8; 4],
-    supported_versions_seen: bool,
-    supported_versions_tls13: bool,
-    supported_versions_duplicate: bool,
-}
-
-impl ServerHelloParser {
-    fn new(body_len: usize) -> Self {
+impl ClientHelloSniffer {
+    fn new() -> Self {
         Self {
-            body_len,
-            pos: 0,
-            stage: if body_len < SERVER_HELLO_MIN_LEN {
-                ServerHelloStage::Invalid
-            } else {
-                ServerHelloStage::ServerVersion
-            },
-            scratch: [0; 4],
-            scratch_len: 0,
-            skip_remaining: 0,
-            server_version: None,
-            cipher: None,
-            compression: None,
-            extensions_remaining: 0,
-            ext_type: 0,
-            ext_len: 0,
-            ext_pos: 0,
-            ext_value_prefix: [0; 4],
-            supported_versions_seen: false,
-            supported_versions_tls13: false,
-            supported_versions_duplicate: false,
+            prefix: [0; 6],
+            len: 0,
+            found: false,
         }
     }
 
-    fn fail(&mut self) -> ParserFeed {
-        self.stage = ServerHelloStage::Invalid;
-        ParserFeed::Invalid
-    }
-
-    fn complete(&mut self) -> ParserFeed {
-        self.stage = ServerHelloStage::Complete;
-        ParserFeed::Complete
-    }
-
-    fn push_scratch(&mut self, byte: u8) {
-        self.scratch[self.scratch_len] = byte;
-        self.scratch_len += 1;
-    }
-
-    fn finish_extension(&mut self) -> ParserFeed {
-        if self.ext_type == EXT_SUPPORTED_VERSIONS {
-            if self.supported_versions_seen {
-                self.supported_versions_duplicate = true;
-            }
-            self.supported_versions_seen = true;
-            // RFC 8446 §4.2.1: in ServerHello the extension payload is the
-            // two-byte selected_version itself, not the ClientHello vector.
-            if self.ext_len == 2
-                && u16::from_be_bytes([self.ext_value_prefix[0], self.ext_value_prefix[1]])
-                    == TLS_VERSION_1_3
-            {
-                self.supported_versions_tls13 = true;
-            }
+    fn feed(&mut self, chunk: &[u8]) {
+        if self.found || self.len == self.prefix.len() {
+            return;
         }
-
-        if self.extensions_remaining == 0 {
-            return self.complete();
-        }
-        if self.extensions_remaining < 4 {
-            return self.fail();
-        }
-        self.stage = ServerHelloStage::ExtensionHeader;
-        self.scratch_len = 0;
-        ParserFeed::Running
-    }
-
-    fn feed_byte(&mut self, byte: u8) -> ParserFeed {
-        if matches!(
-            self.stage,
-            ServerHelloStage::Complete | ServerHelloStage::Invalid
-        ) {
-            return if self.stage == ServerHelloStage::Complete {
-                ParserFeed::Complete
-            } else {
-                ParserFeed::Invalid
-            };
-        }
-        if self.pos >= self.body_len {
-            return self.fail();
-        }
-        self.pos += 1;
-
-        match self.stage {
-            ServerHelloStage::ServerVersion => {
-                self.push_scratch(byte);
-                if self.scratch_len == 2 {
-                    self.server_version =
-                        Some(u16::from_be_bytes([self.scratch[0], self.scratch[1]]));
-                    self.scratch_len = 0;
-                    self.skip_remaining = 32;
-                    self.stage = ServerHelloStage::Random;
-                }
-            }
-            ServerHelloStage::Random => {
-                self.skip_remaining -= 1;
-                if self.skip_remaining == 0 {
-                    self.stage = ServerHelloStage::SessionIdLen;
-                }
-            }
-            ServerHelloStage::SessionIdLen => {
-                if byte > 32 {
-                    return self.fail();
-                }
-                self.skip_remaining = byte as usize;
-                self.stage = if byte == 0 {
-                    ServerHelloStage::CipherSuite
-                } else {
-                    ServerHelloStage::SessionId
-                };
-            }
-            ServerHelloStage::SessionId => {
-                self.skip_remaining -= 1;
-                if self.skip_remaining == 0 {
-                    self.stage = ServerHelloStage::CipherSuite;
-                }
-            }
-            ServerHelloStage::CipherSuite => {
-                self.push_scratch(byte);
-                if self.scratch_len == 2 {
-                    self.cipher = Some(u16::from_be_bytes([self.scratch[0], self.scratch[1]]));
-                    self.scratch_len = 0;
-                    self.stage = ServerHelloStage::Compression;
-                }
-            }
-            ServerHelloStage::Compression => {
-                self.compression = Some(byte);
-                if self.pos == self.body_len {
-                    return self.complete();
-                }
-                if self.body_len - self.pos < 2 {
-                    return self.fail();
-                }
-                self.stage = ServerHelloStage::ExtensionsLen;
-            }
-            ServerHelloStage::ExtensionsLen => {
-                self.push_scratch(byte);
-                if self.scratch_len == 2 {
-                    let extensions_len =
-                        usize::from(u16::from_be_bytes([self.scratch[0], self.scratch[1]]));
-                    if self.pos + extensions_len != self.body_len {
-                        return self.fail();
-                    }
-                    self.extensions_remaining = extensions_len;
-                    self.scratch_len = 0;
-                    if extensions_len == 0 {
-                        return self.complete();
-                    }
-                    if extensions_len < 4 {
-                        return self.fail();
-                    }
-                    self.stage = ServerHelloStage::ExtensionHeader;
-                }
-            }
-            ServerHelloStage::ExtensionHeader => {
-                self.push_scratch(byte);
-                if self.scratch_len == 4 {
-                    self.ext_type = u16::from_be_bytes([self.scratch[0], self.scratch[1]]);
-                    self.ext_len =
-                        usize::from(u16::from_be_bytes([self.scratch[2], self.scratch[3]]));
-                    self.extensions_remaining -= 4;
-                    if self.ext_len > self.extensions_remaining {
-                        return self.fail();
-                    }
-                    self.ext_pos = 0;
-                    self.ext_value_prefix = [0; 4];
-                    self.scratch_len = 0;
-                    if self.ext_len == 0 {
-                        return self.finish_extension();
-                    }
-                    self.stage = ServerHelloStage::ExtensionBody;
-                }
-            }
-            ServerHelloStage::ExtensionBody => {
-                if self.ext_pos < self.ext_value_prefix.len() {
-                    self.ext_value_prefix[self.ext_pos] = byte;
-                }
-                self.ext_pos += 1;
-                self.extensions_remaining -= 1;
-                if self.ext_pos == self.ext_len {
-                    return self.finish_extension();
-                }
-            }
-            ServerHelloStage::Complete | ServerHelloStage::Invalid => unreachable!(),
-        }
-
-        if self.pos == self.body_len
-            && !matches!(
-                self.stage,
-                ServerHelloStage::Complete | ServerHelloStage::Invalid
-            )
+        let take = (self.prefix.len() - self.len).min(chunk.len());
+        self.prefix[self.len..self.len + take].copy_from_slice(&chunk[..take]);
+        self.len += take;
+        if self.len == self.prefix.len()
+            && self.prefix[0] == TLS_HANDSHAKE
+            && self.prefix[1] == TLS_MAJOR
+            && self.prefix[5] == TLS_CLIENT_HELLO
         {
-            return self.fail();
-        }
-        match self.stage {
-            ServerHelloStage::Complete => ParserFeed::Complete,
-            ServerHelloStage::Invalid => ParserFeed::Invalid,
-            _ => ParserFeed::Running,
-        }
-    }
-
-    fn outcome(&self) -> ServerHelloOutcome {
-        let structurally_valid = self.stage == ServerHelloStage::Complete
-            && self.server_version == Some(TLS_VERSION_1_2)
-            && self.compression == Some(0);
-        let tls13_supported = structurally_valid
-            && self.supported_versions_seen
-            && self.supported_versions_tls13
-            && !self.supported_versions_duplicate;
-        let record_version = if tls13_supported {
-            Some(TlsRecordVersion::Tls13)
-        } else if structurally_valid && !self.supported_versions_seen {
-            Some(TlsRecordVersion::Tls12)
-        } else {
-            None
-        };
-        ServerHelloOutcome {
-            tls13_supported,
-            record_version,
-            cipher: self.cipher,
+            self.found = true;
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HandshakePhase {
+enum RecordStep {
     Header,
     Body,
 }
 
-/// Incremental handshake-message stream layered over handshake records.
-/// Message fragments may span records; non-handshake records interleaved in
-/// the middle of a message make that message inconclusive.
-struct HandshakeScanner {
-    phase: HandshakePhase,
-    header: [u8; 4],
-    header_len: usize,
-    msg_len: usize,
-    msg_pos: usize,
-    parser: Option<ServerHelloParser>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandshakeStep {
+    Header,
+    ServerHelloBody,
+    SkipBody,
+}
+
+/// Record-aligned downlink scanner that follows TLS record and handshake
+/// message boundaries across arbitrary fragmentation and parses the first
+/// ServerHello using a fixed stack buffer.
+struct ServerStreamScanner {
+    rec_step: RecordStep,
+    rec_header: [u8; 5],
+    rec_header_len: usize,
+    rec_remaining: usize,
+
+    hs_step: HandshakeStep,
+    hs_header: [u8; 4],
+    hs_header_len: usize,
+    hs_msg_len: usize,
+    hs_msg_pos: usize,
+
+    sh_body: [u8; MAX_SERVER_HELLO_BODY],
+    sh_overflow: bool,
     serverhello_seen: bool,
     serverhello_decided: bool,
-    outcome: Option<ServerHelloOutcome>,
-    found_client_hello: bool,
+    pending_outcome: Option<ServerHelloOutcome>,
+    emitted_outcome: Option<ServerHelloOutcome>,
 }
 
-impl HandshakeScanner {
+impl ServerStreamScanner {
     fn new() -> Self {
         Self {
-            phase: HandshakePhase::Header,
-            header: [0; 4],
-            header_len: 0,
-            msg_len: 0,
-            msg_pos: 0,
-            parser: None,
+            rec_step: RecordStep::Header,
+            rec_header: [0; 5],
+            rec_header_len: 0,
+            rec_remaining: 0,
+            hs_step: HandshakeStep::Header,
+            hs_header: [0; 4],
+            hs_header_len: 0,
+            hs_msg_len: 0,
+            hs_msg_pos: 0,
+            sh_body: [0; MAX_SERVER_HELLO_BODY],
+            sh_overflow: false,
             serverhello_seen: false,
             serverhello_decided: false,
-            outcome: None,
-            found_client_hello: false,
+            pending_outcome: None,
+            emitted_outcome: None,
         }
-    }
-
-    fn decide_serverhello(&mut self, parser: &ServerHelloParser) {
-        if self.serverhello_decided {
-            return;
-        }
-        self.serverhello_decided = true;
-        self.outcome = Some(parser.outcome());
-    }
-
-    fn finish_message(&mut self) {
-        if let Some(parser) = self.parser.take() {
-            self.decide_serverhello(&parser);
-        }
-        self.phase = HandshakePhase::Header;
-        self.header_len = 0;
-        self.msg_len = 0;
-        self.msg_pos = 0;
-    }
-
-    fn abort_open_message(&mut self) {
-        if self.serverhello_decided {
-            return;
-        }
-        if self.phase == HandshakePhase::Body {
-            if let Some(parser) = self.parser.take() {
-                self.decide_serverhello(&parser);
-            }
-        }
-        self.phase = HandshakePhase::Header;
-        self.header_len = 0;
-        self.msg_len = 0;
-        self.msg_pos = 0;
-    }
-
-    fn feed_byte(&mut self, byte: u8) {
-        if self.serverhello_decided {
-            return;
-        }
-        match self.phase {
-            HandshakePhase::Header => {
-                if self.header_len == 0 && byte == TLS_CLIENT_HELLO {
-                    self.found_client_hello = true;
-                }
-                self.header[self.header_len] = byte;
-                self.header_len += 1;
-                if self.header_len < self.header.len() {
-                    return;
-                }
-                let msg_type = self.header[0];
-                self.msg_len = ((self.header[1] as usize) << 16)
-                    | ((self.header[2] as usize) << 8)
-                    | self.header[3] as usize;
-                self.msg_pos = 0;
-                if msg_type == TLS_CLIENT_HELLO {
-                    self.found_client_hello = true;
-                }
-                if msg_type == TLS_SERVER_HELLO {
-                    self.serverhello_seen = true;
-                    self.parser = Some(ServerHelloParser::new(self.msg_len));
-                }
-                if self.msg_len == 0 {
-                    self.finish_message();
-                } else {
-                    self.phase = HandshakePhase::Body;
-                }
-            }
-            HandshakePhase::Body => {
-                if let Some(parser) = &mut self.parser {
-                    match parser.feed_byte(byte) {
-                        ParserFeed::Running => {}
-                        ParserFeed::Complete | ParserFeed::Invalid => {
-                            let parser = self.parser.take().expect("parser checked above");
-                            self.decide_serverhello(&parser);
-                        }
-                    }
-                }
-                self.msg_pos += 1;
-                if self.msg_pos == self.msg_len {
-                    self.finish_message();
-                }
-            }
-        }
-    }
-
-    fn take_outcome(&mut self) -> Option<ServerHelloOutcome> {
-        self.outcome.take()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScannerStep {
-    Header,
-    Body,
-}
-
-/// Record-aligned scanner for one direction of the inner byte stream.
-struct TlsRecordScanner {
-    step: ScannerStep,
-    header: [u8; 5],
-    header_len: usize,
-    body_remaining: usize,
-    handshake: HandshakeScanner,
-    outcome: Option<ServerHelloOutcome>,
-}
-
-impl TlsRecordScanner {
-    fn new() -> Self {
-        Self {
-            step: ScannerStep::Header,
-            header: [0; 5],
-            header_len: 0,
-            body_remaining: 0,
-            handshake: HandshakeScanner::new(),
-            outcome: None,
-        }
-    }
-
-    fn reset_record(&mut self) {
-        self.step = ScannerStep::Header;
-        self.header_len = 0;
-        self.body_remaining = 0;
     }
 
     fn record_is_handshake(&self) -> bool {
-        self.header[0] == TLS_HANDSHAKE && self.header[1] == TLS_MAJOR
+        self.rec_header[0] == TLS_HANDSHAKE && self.rec_header[1] == TLS_MAJOR
     }
 
-    fn begin_record(&mut self) -> bool {
-        self.body_remaining = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
-        if !self.record_is_handshake() {
-            self.handshake.abort_open_message();
-        }
-        if self.body_remaining == 0 {
-            return self.finish_record();
-        }
-        self.step = ScannerStep::Body;
-        false
+    fn reset_handshake_msg(&mut self) {
+        self.hs_step = HandshakeStep::Header;
+        self.hs_header_len = 0;
+        self.hs_msg_len = 0;
+        self.hs_msg_pos = 0;
+        self.sh_overflow = false;
     }
 
-    /// Finish the record.  Returns whether doing so emitted the first
-    /// ServerHello decision; the caller uses the position as the exact record
-    /// boundary after that ServerHello.
+    fn decide(&mut self, outcome: ServerHelloOutcome) {
+        if !self.serverhello_decided {
+            self.serverhello_decided = true;
+            self.pending_outcome = Some(outcome);
+        }
+    }
+
+    fn abort_open_handshake(&mut self) {
+        if !self.serverhello_decided && self.hs_step == HandshakeStep::ServerHelloBody {
+            self.decide(INVALID_SERVER_HELLO);
+        }
+        self.reset_handshake_msg();
+    }
+
+    fn feed_handshake_slice(&mut self, mut slice: &[u8]) {
+        while !slice.is_empty() && !self.serverhello_decided {
+            match self.hs_step {
+                HandshakeStep::Header => {
+                    let take = (4 - self.hs_header_len).min(slice.len());
+                    self.hs_header[self.hs_header_len..self.hs_header_len + take]
+                        .copy_from_slice(&slice[..take]);
+                    self.hs_header_len += take;
+                    slice = &slice[take..];
+                    if self.hs_header_len < 4 {
+                        break;
+                    }
+                    let msg_type = self.hs_header[0];
+                    self.hs_msg_len = ((self.hs_header[1] as usize) << 16)
+                        | ((self.hs_header[2] as usize) << 8)
+                        | self.hs_header[3] as usize;
+                    self.hs_msg_pos = 0;
+                    if msg_type == TLS_SERVER_HELLO {
+                        self.serverhello_seen = true;
+                        if self.hs_msg_len == 0 {
+                            self.decide(INVALID_SERVER_HELLO);
+                            self.reset_handshake_msg();
+                        } else {
+                            self.sh_overflow = self.hs_msg_len > MAX_SERVER_HELLO_BODY;
+                            self.hs_step = HandshakeStep::ServerHelloBody;
+                        }
+                    } else if self.hs_msg_len == 0 {
+                        self.reset_handshake_msg();
+                    } else {
+                        self.hs_step = HandshakeStep::SkipBody;
+                    }
+                }
+                HandshakeStep::ServerHelloBody => {
+                    let take = (self.hs_msg_len - self.hs_msg_pos).min(slice.len());
+                    if !self.sh_overflow {
+                        self.sh_body[self.hs_msg_pos..self.hs_msg_pos + take]
+                            .copy_from_slice(&slice[..take]);
+                    }
+                    self.hs_msg_pos += take;
+                    slice = &slice[take..];
+                    if self.hs_msg_pos == self.hs_msg_len {
+                        let outcome = if self.sh_overflow {
+                            INVALID_SERVER_HELLO
+                        } else {
+                            parse_server_hello_body(&self.sh_body[..self.hs_msg_len])
+                        };
+                        self.decide(outcome);
+                        self.reset_handshake_msg();
+                    }
+                }
+                HandshakeStep::SkipBody => {
+                    let take = (self.hs_msg_len - self.hs_msg_pos).min(slice.len());
+                    self.hs_msg_pos += take;
+                    slice = &slice[take..];
+                    if self.hs_msg_pos == self.hs_msg_len {
+                        self.reset_handshake_msg();
+                    }
+                }
+            }
+        }
+    }
+
     fn finish_record(&mut self) -> bool {
-        let emitted = if let Some(outcome) = self.handshake.take_outcome() {
-            self.outcome = Some(outcome);
+        self.rec_step = RecordStep::Header;
+        self.rec_header_len = 0;
+        self.rec_remaining = 0;
+        if let Some(outcome) = self.pending_outcome.take() {
+            self.emitted_outcome = Some(outcome);
             true
         } else {
             false
-        };
-        self.reset_record();
-        emitted
+        }
     }
 
     fn feed(&mut self, chunk: &[u8]) -> Option<usize> {
         let mut serverhello_end = None;
-        for (index, &byte) in chunk.iter().enumerate() {
-            match self.step {
-                ScannerStep::Header => {
-                    self.header[self.header_len] = byte;
-                    self.header_len += 1;
-                    if self.header_len == self.header.len() && self.begin_record() {
-                        serverhello_end = Some(index + 1);
+        let mut pos = 0;
+        while pos < chunk.len() {
+            match self.rec_step {
+                RecordStep::Header => {
+                    let take = (5 - self.rec_header_len).min(chunk.len() - pos);
+                    self.rec_header[self.rec_header_len..self.rec_header_len + take]
+                        .copy_from_slice(&chunk[pos..pos + take]);
+                    self.rec_header_len += take;
+                    pos += take;
+                    if self.rec_header_len == 5 {
+                        self.rec_remaining =
+                            u16::from_be_bytes([self.rec_header[3], self.rec_header[4]]) as usize;
+                        if !self.record_is_handshake() {
+                            self.abort_open_handshake();
+                        }
+                        if self.rec_remaining == 0 {
+                            if self.finish_record() {
+                                serverhello_end = Some(pos);
+                            }
+                        } else {
+                            self.rec_step = RecordStep::Body;
+                        }
                     }
                 }
-                ScannerStep::Body => {
+                RecordStep::Body => {
+                    let take = self.rec_remaining.min(chunk.len() - pos);
                     if self.record_is_handshake() {
-                        self.handshake.feed_byte(byte);
+                        self.feed_handshake_slice(&chunk[pos..pos + take]);
                     }
-                    self.body_remaining -= 1;
-                    if self.body_remaining == 0 && self.finish_record() {
-                        serverhello_end = Some(index + 1);
+                    self.rec_remaining -= take;
+                    pos += take;
+                    if self.rec_remaining == 0 && self.finish_record() {
+                        serverhello_end = Some(pos);
                     }
                 }
             }
         }
         serverhello_end
-    }
-
-    fn found_client_hello(&self) -> bool {
-        self.handshake.found_client_hello
-    }
-
-    fn serverhello_seen(&self) -> bool {
-        self.handshake.serverhello_seen
     }
 }
 
@@ -533,9 +359,10 @@ pub(crate) struct TlsInspector {
     is_tls: bool,
     is_tls12_or_above: bool,
     enable_xtls: bool,
+    #[cfg(test)]
     cipher: u16,
-    client_stream: TlsRecordScanner,
-    server_stream: TlsRecordScanner,
+    client_sniffer: ClientHelloSniffer,
+    server_stream: ServerStreamScanner,
 }
 
 impl TlsInspector {
@@ -545,9 +372,10 @@ impl TlsInspector {
             is_tls: false,
             is_tls12_or_above: false,
             enable_xtls: false,
+            #[cfg(test)]
             cipher: 0,
-            client_stream: TlsRecordScanner::new(),
-            server_stream: TlsRecordScanner::new(),
+            client_sniffer: ClientHelloSniffer::new(),
+            server_stream: ServerStreamScanner::new(),
         }
     }
 
@@ -581,8 +409,10 @@ impl TlsInspector {
             return;
         }
         self.packets_left -= 1;
-        self.client_stream.feed(chunk);
-        self.apply_scanner_flags();
+        self.client_sniffer.feed(chunk);
+        if self.client_sniffer.found {
+            self.is_tls = true;
+        }
     }
 
     /// Observe downlink bytes.  A returned observation carries the end of the
@@ -594,8 +424,25 @@ impl TlsInspector {
         }
         self.packets_left -= 1;
         let serverhello_end = self.server_stream.feed(chunk);
-        let outcome = self.server_stream.outcome;
-        self.apply_scanner_flags();
+        if self.server_stream.serverhello_seen {
+            self.is_tls = true;
+            self.is_tls12_or_above = true;
+        }
+        let outcome = self.server_stream.emitted_outcome.take();
+        if let Some(outcome) = outcome {
+            #[cfg(test)]
+            {
+                self.cipher = outcome.cipher.unwrap_or(0);
+            }
+            if outcome.tls13_supported
+                && outcome
+                    .cipher
+                    .is_some_and(|cipher| TLS13_CIPHER_SUITES.contains(&cipher))
+            {
+                self.enable_xtls = true;
+            }
+            self.packets_left = 0;
+        }
         serverhello_end.map(|end| {
             let (version, direct_cipher) = outcome.map_or((None, false), |outcome| {
                 (
@@ -612,34 +459,6 @@ impl TlsInspector {
                 direct_cipher,
             }
         })
-    }
-
-    fn apply_scanner_flags(&mut self) {
-        if self.client_stream.found_client_hello() || self.server_stream.found_client_hello() {
-            self.is_tls = true;
-        }
-        if self.client_stream.serverhello_seen() || self.server_stream.serverhello_seen() {
-            self.is_tls = true;
-            self.is_tls12_or_above = true;
-        }
-
-        for scanner in [&mut self.client_stream, &mut self.server_stream] {
-            let Some(outcome) = scanner.outcome.take() else {
-                continue;
-            };
-            self.cipher = outcome.cipher.unwrap_or(0);
-            if outcome.tls13_supported
-                && outcome
-                    .cipher
-                    .is_some_and(|cipher| TLS13_CIPHER_SUITES.contains(&cipher))
-            {
-                self.enable_xtls = true;
-            }
-            // A completed ServerHello decision is conclusive either way:
-            // TLS 1.2-or-older, malformed evidence, or an excluded suite all
-            // end filtering rather than consuming the rest of the budget.
-            self.packets_left = 0;
-        }
     }
 }
 

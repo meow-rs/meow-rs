@@ -225,21 +225,6 @@ pub trait SocketIo: Send + Sync {
     fn send_error_evidence(&self) -> Option<SocketSendErrorEvidence> {
         None
     }
-    /// Commit one datagram only when the endpoint can move it
-    /// synchronously, inside this call. Terminal control traffic whose
-    /// permission to leave is revoked asynchronously (a connection close
-    /// racing a generation reset) may never be parked in an endpoint-side
-    /// queue a write pump could flush after the revocation edge: either the
-    /// datagram moves inline now, or the endpoint reports failure and the
-    /// caller drops the attempt. The default is the conservative answer —
-    /// an endpoint that cannot prove synchronous delivery refuses.
-    fn try_send_sync(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let _ = buf;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "endpoint has no synchronous send path",
-        ))
-    }
     /// Stop asynchronous pump work and close the underlying association.
     /// The default raw-socket endpoint needs no separate close phase.
     fn close(&mut self) {}
@@ -299,12 +284,6 @@ impl SocketIo for UdpSocket {
     }
     fn poll_recv(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         UdpSocket::poll_recv(self, cx, buf)
-    }
-    fn try_send_sync(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // A kernel datagram socket is the synchronous boundary itself:
-        // the datagram either enters the kernel buffer now or the kernel
-        // refuses, and no task of ours can flush it later.
-        UdpSocket::try_send(self, buf)
     }
     fn apply_socket_options(&self, sock_buf: usize, dscp: u8) {
         let sock = socket2::SockRef::from(self);
