@@ -71,6 +71,9 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- Direct UDP and `system` DNS queries now keep the socket factory selected
+  for the UDP exchange when a truncated response triggers a TCP retry.
+
 - Resolve cold proxy server hostnames through applicable unproxied DNS
   upstreams before falling back to system DNS during a DNS-via-proxy dial.
 - SOCKS5 and TUN UDP now route by hostname without a local DNS lookup when

@@ -272,7 +272,8 @@ static DEFAULT_FACTORY: DefaultSocketFactory = DefaultSocketFactory;
 
 /// Install a custom [`SocketFactory`]. Can only be called once; subsequent
 /// calls return the supplied factory unchanged so the caller can detect the
-/// programming error.
+/// programming error. A UDP exchange already in flight keeps its original
+/// factory for any TCP fallback.
 pub fn set_socket_factory(factory: Arc<dyn SocketFactory>) -> Result<(), Arc<dyn SocketFactory>> {
     SOCKET_FACTORY.set(factory)
 }
@@ -2870,6 +2871,7 @@ async fn udp_exchange(
     wire: &[u8],
     expected: &ExpectedResponse,
 ) -> Result<Message, ClientError> {
+    let factory = factory();
     // A loopback upstream (e.g. the resolver's own `dns.listen` socket,
     // which some subscriptions name in `proxy-server-nameserver`) must be
     // dialed from a loopback-bound socket, not the wildcard the factory
@@ -2888,7 +2890,7 @@ async fn udp_exchange(
         };
         UdpSocket::bind(local).await?
     } else {
-        factory().bind_udp_for_peer(addr.ip()).await?
+        factory.bind_udp_for_peer(addr.ip()).await?
     };
     sock.connect(addr).await?;
     sock.send(wire).await?;
@@ -2905,7 +2907,7 @@ async fn udp_exchange(
             // RFC 7766 §0: retry a truncated UDP answer over TCP with a
             // one-off connection (the truncation fallback is intentionally
             // not pooled).
-            let mut stream = factory().connect_tcp(addr).await?;
+            let mut stream = factory.connect_tcp(addr).await?;
             return tcp_message_exchange(&mut stream, wire, expected).await;
         }
         return Ok(response);
