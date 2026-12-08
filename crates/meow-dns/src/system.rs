@@ -1,7 +1,6 @@
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 #[cfg(unix)]
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,8 +37,7 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 const TUN_GUARD_BACKUP: &str = "/etc/resolv.conf.meow-backup";
 
 static HOST: RwLock<Option<ServerList>> = RwLock::new(None);
-static TUN_GUARD_EXCLUSIONS: RwLock<Vec<IpAddr>> = RwLock::new(Vec::new());
-static GUARD_EXCLUSIONS_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TUN_GUARD_EXCLUSIONS: RwLock<(u64, Vec<IpAddr>)> = RwLock::new((0, Vec::new()));
 static PLATFORM: tokio::sync::Mutex<Option<PlatformCacheEntry>> =
     tokio::sync::Mutex::const_new(None);
 
@@ -74,14 +72,13 @@ pub fn update_system_nameservers(servers: Option<Vec<SocketAddr>>) {
 /// back into meow's own TUN DNS hijack listener, and any cached platform scan
 /// is immediately invalidated.
 pub fn set_tun_dns_guard_exclusions(addrs: Vec<IpAddr>) {
-    *TUN_GUARD_EXCLUSIONS.write() = addrs;
-    GUARD_EXCLUSIONS_EPOCH.fetch_add(1, Ordering::Release);
+    let mut guard = TUN_GUARD_EXCLUSIONS.write();
+    guard.0 = guard.0.wrapping_add(1);
+    guard.1 = addrs;
 }
 
 fn current_exclusions() -> (u64, Vec<IpAddr>) {
-    let epoch = GUARD_EXCLUSIONS_EPOCH.load(Ordering::Acquire);
-    let addrs = TUN_GUARD_EXCLUSIONS.read().clone();
-    (epoch, addrs)
+    TUN_GUARD_EXCLUSIONS.read().clone()
 }
 
 pub(crate) async fn nameservers() -> ServerList {
@@ -100,7 +97,15 @@ pub(crate) async fn nameservers() -> ServerList {
         }
     }
     let scan = discover(&excluded).await;
-    let servers = cache_platform_scan(&mut platform, now, epoch, scan);
+    let current_epoch = TUN_GUARD_EXCLUSIONS.read().0;
+    let servers = if current_epoch == epoch {
+        cache_platform_scan(&mut platform, now, epoch, scan)
+    } else {
+        // Exclusions changed while discovery was in flight; return the result
+        // without caching it under a stale epoch.
+        *platform = None;
+        scan.servers.into()
+    };
     HOST.read().clone().unwrap_or(servers)
 }
 
@@ -422,8 +427,16 @@ fn filter_excluded(servers: Vec<SocketAddr>, excluded_ips: &[IpAddr]) -> Vec<Soc
 async fn discover(excluded_ips: &[IpAddr]) -> PlatformScan {
     #[cfg(target_os = "macos")]
     {
-        if let Some(scan) = crate::system_macos::discover(excluded_ips) {
-            return scan;
+        match crate::system_macos::discover(excluded_ips) {
+            crate::system_macos::MacosDiscovery::Found(scan) => return scan,
+            crate::system_macos::MacosDiscovery::Transient => {
+                return PlatformScan {
+                    servers: Vec::new(),
+                    fail_closed: true,
+                    ttl: crate::system_macos::MACOS_CACHE_TTL,
+                };
+            }
+            crate::system_macos::MacosDiscovery::Empty => {}
         }
         let resolv = scan_resolv_conf().await;
         PlatformScan {

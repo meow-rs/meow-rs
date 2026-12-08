@@ -34,6 +34,19 @@ pub(crate) fn is_windows_site_local_placeholder(ip: IpAddr) -> bool {
     }
 }
 
+/// Compute an adapter's effective routing metric from its IPv4 and IPv6
+/// metrics, ignoring `0` (which Windows reports when a family is absent or
+/// unassigned) so a disabled family does not sort ahead of active interfaces.
+#[cfg(any(windows, test))]
+pub(crate) fn effective_adapter_metric(ipv4_metric: u32, ipv6_metric: u32) -> u32 {
+    match (ipv4_metric, ipv6_metric) {
+        (0, 0) => u32::MAX,
+        (0, v6) => v6,
+        (v4, 0) => v4,
+        (v4, v6) => v4.min(v6),
+    }
+}
+
 /// Sort adapters (physical/non-tunnel first, then ascending metric) and
 /// collect unique usable DNS servers while filtering out unspecified,
 /// Windows site-local placeholders, and TUN DNS guard addresses.
@@ -76,7 +89,9 @@ mod native {
         AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
     };
 
-    use super::{select_windows_dns_servers, WindowsAdapterDns, WINDOWS_CACHE_TTL};
+    use super::{
+        effective_adapter_metric, select_windows_dns_servers, WindowsAdapterDns, WINDOWS_CACHE_TTL,
+    };
     use crate::system::PlatformScan;
 
     pub(crate) fn discover(excluded_ips: &[IpAddr]) -> PlatformScan {
@@ -138,7 +153,7 @@ mod native {
                     dns_ptr = dns.Next;
                 }
                 if !servers.is_empty() {
-                    let metric = adapter.Ipv4Metric.min(adapter.Ipv6Metric);
+                    let metric = effective_adapter_metric(adapter.Ipv4Metric, adapter.Ipv6Metric);
                     adapters.push(WindowsAdapterDns {
                         is_tunnel: adapter.IfType == IF_TYPE_TUNNEL,
                         metric,
@@ -238,5 +253,25 @@ mod tests {
         assert!(!is_windows_site_local_placeholder(
             "1.1.1.1".parse().unwrap()
         ));
+    }
+
+    #[test]
+    fn effective_adapter_metric_ignores_zero_for_absent_family() {
+        assert_eq!(effective_adapter_metric(25, 0), 25);
+        assert_eq!(effective_adapter_metric(0, 15), 15);
+        assert_eq!(effective_adapter_metric(25, 10), 10);
+        assert_eq!(effective_adapter_metric(0, 0), u32::MAX);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_discovery_runs_and_returns_valid_servers() {
+        let scan = discover(&[]);
+        assert!(!scan.fail_closed);
+        for addr in &scan.servers {
+            assert_eq!(addr.port(), 53);
+            assert!(!addr.ip().is_unspecified());
+            assert!(!is_windows_site_local_placeholder(addr.ip()));
+        }
     }
 }

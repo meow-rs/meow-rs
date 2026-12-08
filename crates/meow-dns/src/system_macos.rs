@@ -80,6 +80,15 @@ pub(crate) fn choose_macos_servers(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) enum MacosDiscovery {
+    Found(crate::system::PlatformScan),
+    /// Primary service changed mid-scan; fail closed without caching.
+    Transient,
+    /// No primary-service DNS found; caller may fall back to `/etc/resolv.conf`.
+    Empty,
+}
+
+#[cfg(target_os = "macos")]
 mod native {
     use std::ptr;
     use std::time::Duration;
@@ -107,7 +116,7 @@ mod native {
         kSCDynamicStorePropNetPrimaryService, kSCPropNetDNSServerAddresses,
     };
 
-    use super::{choose_macos_servers, decode_dhcp_option6, MACOS_CACHE_TTL};
+    use super::{choose_macos_servers, decode_dhcp_option6, MacosDiscovery, MACOS_CACHE_TTL};
     use crate::system::{parse_nameserver_token, PlatformScan};
 
     #[allow(non_snake_case)]
@@ -129,14 +138,14 @@ mod native {
         }
     }
 
-    pub(crate) fn discover(excluded_ips: &[std::net::IpAddr]) -> Option<PlatformScan> {
+    pub(crate) fn discover(excluded_ips: &[std::net::IpAddr]) -> MacosDiscovery {
         // SAFETY: CoreFoundation / SystemConfiguration objects are checked for
         // null and runtime type ID before dereferencing, and released before
         // returning.
         unsafe { discover_inner(excluded_ips) }
     }
 
-    unsafe fn discover_inner(excluded_ips: &[std::net::IpAddr]) -> Option<PlatformScan> {
+    unsafe fn discover_inner(excluded_ips: &[std::net::IpAddr]) -> MacosDiscovery {
         let name = CFString::new("meow-system-dns");
         let store = unsafe {
             SCDynamicStoreCreate(
@@ -147,11 +156,13 @@ mod native {
             )
         };
         if store.is_null() {
-            return None;
+            return MacosDiscovery::Empty;
         }
         let _owner = OwnedStore(store);
 
-        let service_id = unsafe { primary_service_id(store) }?;
+        let Some(service_id) = (unsafe { primary_service_id(store) }) else {
+            return MacosDiscovery::Empty;
+        };
         let setup = unsafe { service_dns_servers(store, &service_id, "Setup") };
         let state = unsafe { service_dns_servers(store, &service_id, "State") };
         let (dhcp, lease_ttl) = unsafe { dhcp_option6(store, &service_id) };
@@ -159,19 +170,19 @@ mod native {
         // Re-check primary service to avoid mixing two networks across a
         // handoff mid-discovery.
         if unsafe { primary_service_id(store) }.as_deref() != Some(service_id.as_str()) {
-            return None;
+            return MacosDiscovery::Transient;
         }
 
         let (servers, from_dhcp) = choose_macos_servers(setup, state, dhcp, excluded_ips);
         if servers.is_empty() {
-            return None;
+            return MacosDiscovery::Empty;
         }
         let ttl = if from_dhcp {
             lease_ttl.map_or(MACOS_CACHE_TTL, |rem| rem.min(MACOS_CACHE_TTL))
         } else {
             MACOS_CACHE_TTL
         };
-        Some(PlatformScan {
+        MacosDiscovery::Found(PlatformScan {
             servers,
             fail_closed: false,
             ttl,
