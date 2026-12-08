@@ -779,7 +779,7 @@ mod windows {
             None => (backup.trim(), ""),
         };
 
-        let mut script = String::new();
+        let mut script = "$script:meowDnsRestoreFailures = @()\n".to_string();
         for (family, loopback, section) in [
             ("IPv4", "127.0.0.1", v4_section),
             ("IPv6", "::1", v6_section),
@@ -811,24 +811,32 @@ mod windows {
                         .map(|s| format!("'{}'", escape_arg(s)))
                         .collect();
                     format!(
-                        "Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses ({}) -ErrorAction SilentlyContinue",
+                        "Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses ({}) -ErrorAction Stop",
                         quoted.join(",")
                     )
                 } else {
-                    "Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction SilentlyContinue".to_string()
+                    "Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop".to_string()
                 };
                 let _ = writeln!(
                     script,
-                    "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ \"$($_.InterfaceGuid)\".Trim('{{','}}') -ieq '{}' }} | Select-Object -First 1; if ($null -ne $a) {{ $cur = @((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily {} -ErrorAction SilentlyContinue).ServerAddresses); if (($cur -join ',') -ceq '{}') {{ {} }} }}",
+                    "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ \"$($_.InterfaceGuid)\".Trim('{{','}}') -ieq '{}' }} | Select-Object -First 1; if ($null -ne $a) {{ $cur = @((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily {} -ErrorAction SilentlyContinue).ServerAddresses); if (($cur -join ',') -ceq '{}') {{ try {{ {} }} catch {{ $script:meowDnsRestoreFailures += '{}|{}' }} }} }}",
                     escape_arg(guid),
                     family,
                     loopback,
                     action,
+                    escape_arg(guid),
+                    family,
                 );
                 tracing::info!(
                     "tun dns-guard: restoring {family} DNS on adapter '{alias}' ({guid}) if it still holds {loopback}"
                 );
             }
+        }
+        if script.lines().count() > 1 {
+            let _ = write!(
+                script,
+                "if ($script:meowDnsRestoreFailures.Count -gt 0) {{ [Console]::Error.WriteLine('failed restore entries: ' + ($script:meowDnsRestoreFailures -join ';')); exit 1 }}"
+            );
         }
         script
     }
@@ -837,9 +845,12 @@ mod windows {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let trimmed = stderr.trim();
-            if !trimmed.is_empty() {
-                return Err(std::io::Error::other(trimmed.to_string()));
-            }
+            let detail = if trimmed.is_empty() {
+                format!("PowerShell exited with {} and no stderr", output.status)
+            } else {
+                trimmed.to_string()
+            };
+            return Err(std::io::Error::other(detail));
         }
         Ok(())
     }
@@ -890,6 +901,14 @@ mod windows {
             assert!(
                 lines.iter().all(|line| line.contains("$cur -join ','")),
                 "every restore or reset must be conditional on this run's loopback value"
+            );
+            assert!(
+                script.contains("-ErrorAction Stop") && script.contains("catch"),
+                "entry write failures must be caught per entry rather than silently continued"
+            );
+            assert!(
+                script.contains("exit 1") && script.contains("failed restore entries"),
+                "the batch must exit nonzero with the failed GUID/family details"
             );
         }
 
