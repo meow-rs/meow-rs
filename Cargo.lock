@@ -2695,6 +2695,8 @@ dependencies = [
  "async-trait",
  "boring",
  "bytes",
+ "core-foundation",
+ "core-foundation-sys",
  "dashmap",
  "futures",
  "h2",
@@ -2716,11 +2718,13 @@ dependencies = [
  "smallvec",
  "smol_str",
  "sysinfo",
+ "system-configuration-sys",
  "thiserror 2.0.21",
  "tokio",
  "tokio-boring",
  "tracing",
  "webpki-root-certs",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
