@@ -2300,6 +2300,12 @@ pub(crate) mod linux {
         static RETARGET_LINK_AFTER_FILL: std::cell::RefCell<
             Option<(PathBuf, PathBuf, PathBuf)>,
         > = const { std::cell::RefCell::new(None) };
+        /// Runs a test action immediately after the resolver fill commits.
+        /// The action mutates the real filesystem inside the same post-fill
+        /// window completion validation inspects; it never stubs the
+        /// classification result itself.
+        static AFTER_FILL_ACTION: std::cell::RefCell<Option<BeforeFillAction>> =
+            const { std::cell::RefCell::new(None) };
         /// Runs a test action after the ownership lease is acquired and
         /// before the backup transaction is entered — the window in which
         /// independent target resolution can separate lease and write target.
@@ -2389,6 +2395,30 @@ pub(crate) mod linux {
                 new_target.to_path_buf(),
             ));
         });
+    }
+
+    #[cfg(test)]
+    fn run_after_fill_for_test(trigger: &Path, action: Box<dyn FnOnce()>) {
+        AFTER_FILL_ACTION
+            .with(|target| *target.borrow_mut() = Some((trigger.to_path_buf(), action)));
+    }
+
+    #[cfg(test)]
+    fn maybe_run_after_fill_action_for_test(logical_path: &Path) {
+        let action = AFTER_FILL_ACTION.with(|target| {
+            let matches = target
+                .borrow()
+                .as_ref()
+                .is_some_and(|(trigger, _)| trigger == logical_path);
+            if matches {
+                target.borrow_mut().take().map(|(_, action)| action)
+            } else {
+                None
+            }
+        });
+        if let Some(action) = action {
+            action();
+        }
     }
 
     #[cfg(test)]
@@ -5504,6 +5534,8 @@ pub(crate) mod linux {
                 #[cfg(test)]
                 maybe_retarget_link_after_fill_for_test(logical_path);
                 #[cfg(test)]
+                maybe_run_after_fill_action_for_test(logical_path);
+                #[cfg(test)]
                 fire_republish_after_fill_hook(logical_path)?;
                 // The replacement is live; the transfer is decided. Whatever
                 // the witness inode still holds — the superseded expected
@@ -5787,7 +5819,28 @@ pub(crate) mod linux {
         fn verify_completion_binding(&self) -> io::Result<()> {
             self.verify_published_slot()?;
             verify_logical_resolver_target(&self.path, &self.target)?;
-            if fs::read(&self.path)? != self.installed_content {
+            // The logical path has just been proven to resolve to this
+            // captured object. Authenticate that object directly: opening
+            // the logical pathname can block on a writerless FIFO even
+            // though fstat would immediately classify it as foreign.
+            let installed_bytes = match read_regular_file_nonblocking(
+                &self.target,
+                libc::O_NOFOLLOW,
+                "installed resolver guard frame",
+            ) {
+                Ok(bytes) => bytes,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || is_non_regular_file_sentinel(&error) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "installed resolver guard frame changed before install completion",
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            if installed_bytes != self.installed_content {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "installed resolver guard frame changed before install completion",
@@ -6200,9 +6253,14 @@ pub(crate) mod linux {
     /// rollback can be byte-identical to the predecessor override without
     /// sharing any filesystem identity with it.
     fn overwrite_still_owned(backup: &ResolvConfBackup) -> io::Result<bool> {
-        match fs::read(&backup.target) {
+        match read_regular_file_nonblocking(
+            &backup.target,
+            libc::O_NOFOLLOW,
+            "rollback resolver guard frame",
+        ) {
             Ok(bytes) => Ok(bytes == backup.installed_content),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) if is_non_regular_file_sentinel(&error) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -6456,10 +6514,17 @@ pub(crate) mod linux {
                                     backup.target.display()
                                 );
                             }
-                            if target_free_of_guard_residue(&backup.target) {
-                                meow_common::retire_residual_system_dns_guard_exclusions_for_target(
-                                    &backup.target,
-                                );
+                            match target_free_of_guard_residue(&backup.target) {
+                                Ok(true) => {
+                                    meow_common::retire_residual_system_dns_guard_exclusions_for_target(
+                                        &backup.target,
+                                    );
+                                }
+                                Ok(false) => {}
+                                Err(error) => super::warn!(
+                                    "tun dns-guard: could not classify rollback residue at {}: {error}; keeping residual exclusions",
+                                    backup.target.display()
+                                ),
                             }
                             return;
                         }
@@ -6534,14 +6599,17 @@ pub(crate) mod linux {
     /// gone; it does not distinguish an unmarked external winner from a newer
     /// guard frame (including one left behind by a failed rollback). Only an
     /// absent target or bytes that are not meow guard residue prove that the
-    /// injected override is no longer visible. A read error is conservative:
-    /// keeping the conditional exclusions is safer than declaring ownership
-    /// over a file whose contents cannot be inspected.
-    fn target_free_of_guard_residue(target: &Path) -> bool {
-        match fs::read(target) {
-            Ok(bytes) => !active_is_guard_residue(&bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Err(_) => false,
+    /// injected override is no longer visible. A confirmed non-regular object
+    /// is external occupancy; a genuine read error propagates so ownership
+    /// state is not invented from an uninspectable file.
+    fn target_free_of_guard_residue(target: &Path) -> io::Result<bool> {
+        match read_regular_file_nonblocking(target, libc::O_NOFOLLOW, "resolver residue probe") {
+            Ok(bytes) => Ok(!active_is_guard_residue(&bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            // A confirmed non-regular object cannot be a meow guard frame:
+            // it is external occupancy, so the override is not visible.
+            Err(error) if is_non_regular_file_sentinel(&error) => Ok(true),
+            Err(error) => Err(error),
         }
     }
 
@@ -6737,7 +6805,7 @@ pub(crate) mod linux {
         // the sidecar baseline from resolving through meow. Retire them only
         // after observing a target that is absent or no longer meow residue.
         let _ = restored;
-        if target_free_of_guard_residue(&backup.target) {
+        if target_free_of_guard_residue(&backup.target)? {
             meow_common::retire_residual_system_dns_guard_exclusions_for_target(&backup.target);
         }
         Ok(())
@@ -6756,9 +6824,9 @@ pub(crate) mod linux {
             replace_during_stable_read_for_test, replace_file_if_current_at, restore_owned,
             retarget_link_after_fill_for_test, retarget_link_before_fill_for_test,
             retarget_link_now_for_test, retarget_next_write_link_for_test,
-            rewrite_in_place_during_stable_read_for_test, run_after_lease_for_test,
-            run_before_fill_for_test, stall_next_fill_for_test, write_backup_journal,
-            write_backup_journal_state, LinuxGuardInstallControl, MARKER,
+            rewrite_in_place_during_stable_read_for_test, run_after_fill_for_test,
+            run_after_lease_for_test, run_before_fill_for_test, stall_next_fill_for_test,
+            write_backup_journal, write_backup_journal_state, LinuxGuardInstallControl, MARKER,
         };
         use std::collections::BTreeSet;
         use std::fs;
@@ -11592,6 +11660,134 @@ options edns0
             );
             drop(registration);
             reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        fn replace_with_fifo_for_test(path: &Path) {
+            fs::remove_file(path).expect("remove regular file before FIFO replacement");
+            let path_c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
+        }
+
+        /// r37 P1-2 red: completion must authenticate the captured target
+        /// object through the nonblocking regular-file reader. A writerless
+        /// FIFO replacing that object after the fill is external occupancy,
+        /// not a pathname whose blocking `fs::read` may park the install
+        /// while both file locks are still held.
+        #[test]
+        fn fifo_replacing_target_after_fill_cannot_wedge_completion() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("fifo-completion-probe");
+            let real = root.join("real-resolv");
+            fs::write(&real, b"nameserver 192.0.2.1\n").unwrap();
+            std::os::unix::fs::symlink(&real, &active).unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker_active = active.clone();
+            let worker_sidecar = sidecar.clone();
+            let worker_real = real.clone();
+            let worker = std::thread::spawn(move || {
+                let hook_real = worker_real.clone();
+                run_after_fill_for_test(
+                    &worker_active,
+                    Box::new(move || replace_with_fifo_for_test(&hook_real)),
+                );
+                let control = LinuxGuardInstallControl::new();
+                let install = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+                let result = install_guard_at(
+                    "198.18.0.2".parse().unwrap(),
+                    &control,
+                    install,
+                    worker_active,
+                    worker_sidecar,
+                );
+                let _ = done_tx.send(result);
+            });
+
+            let result = done_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("completion validation blocked behind the writerless FIFO");
+            worker.join().unwrap();
+            assert!(
+                !matches!(&result, Ok(Some(_))),
+                "a FIFO replacement is external occupancy and must never complete"
+            );
+            assert!(
+                fs::symlink_metadata(&real).unwrap().file_type().is_fifo(),
+                "the foreign FIFO occupant must survive rollback untouched"
+            );
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r37 P1-2 red: rollback ownership uses the same object
+        /// classification. A FIFO at the captured target is not this guard's
+        /// frame; probing it must return that negative answer rather than
+        /// blocking before fstat can classify the object.
+        #[test]
+        fn fifo_owned_target_is_external_without_blocking_rollback_probe() {
+            let _serial = GENERATION_TEST_LOCK.lock();
+            reset_generations();
+            let (root, active, sidecar) = fixture("fifo-ownership-probe");
+            let real = root.join("real-resolv");
+            fs::write(&real, b"nameserver 192.0.2.1\n").unwrap();
+            std::os::unix::fs::symlink(&real, &active).unwrap();
+            let control = LinuxGuardInstallControl::new();
+            let install = meow_common::begin_system_dns_guard_install(BTreeSet::new());
+            let (backup, registration, _generation) = install_guard_at(
+                "198.18.0.2".parse().unwrap(),
+                &control,
+                install,
+                active,
+                sidecar,
+            )
+            .unwrap()
+            .unwrap();
+            replace_with_fifo_for_test(&real);
+            let probe_backup = backup.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = done_tx.send(super::overwrite_still_owned(&probe_backup));
+            });
+
+            let result = done_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("rollback ownership probing blocked behind the writerless FIFO");
+            worker.join().unwrap();
+            assert!(
+                matches!(result, Ok(false)),
+                "a confirmed FIFO is external occupancy, not this install's guard frame"
+            );
+            drop(backup);
+            drop(registration);
+            reset_generations();
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r37 P1-2 green boundary: residue detection classifies the same
+        /// FIFO as external occupancy. It therefore cannot keep rollback
+        /// residue exclusions pinned as if an unread meow frame were still
+        /// visible, while genuine read errors remain conservative.
+        #[test]
+        fn fifo_residue_probe_is_external_without_blocking() {
+            let (root, _active, _sidecar) = fixture("fifo-residue-probe");
+            let fifo = root.join("resolv.conf");
+            let path_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
+            let probe = fifo.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = done_tx.send(super::target_free_of_guard_residue(&probe));
+            });
+
+            let free = done_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("residue probing blocked behind the writerless FIFO");
+            worker.join().unwrap();
+            assert!(
+                matches!(free, Ok(true)),
+                "a confirmed FIFO is external occupancy, not meow residue"
+            );
             let _ = fs::remove_dir_all(root);
         }
 
