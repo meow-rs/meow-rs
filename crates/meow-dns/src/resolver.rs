@@ -1876,27 +1876,29 @@ impl Resolver {
     /// a concurrent runtime system-hosts refresh cannot split override presence
     /// from address resolution.
     pub async fn resolve_hosts_override(&self, host: &str) -> HostsOverride {
-        let alias = match self.lookup_hosts_entry(host) {
+        let lookup_host = match self.lookup_hosts_entry(host) {
             None => return HostsOverride::None,
             Some(HostsLookup::Addresses(ips)) => {
-                return match ips.iter().copied().find(|&ip| self.is_enabled_ip(ip)) {
-                    Some(ip) => {
-                        conn_note!(Dns, "hosts: {host} → {}", IpList(&[ip]));
-                        HostsOverride::Resolved(ip)
-                    }
-                    None => HostsOverride::NoEnabledAddress,
-                };
+                if let Some(ip) = ips.iter().copied().find(|&ip| self.is_enabled_ip(ip)) {
+                    conn_note!(Dns, "hosts: {host} → {}", IpList(&[ip]));
+                    return HostsOverride::Resolved(ip);
+                }
+                // Matches `resolve_ips_unfenced` (Review issue E): a hosts
+                // entry carrying only disabled-family IPs (e.g. IPv6-only under
+                // `ipv6: false`) falls through to cache/upstream for `host`
+                // without re-entering hosts.
+                host
             }
             Some(HostsLookup::Alias(alias)) => alias,
         };
-        match self.resolve_ips_after_hosts(alias).await {
+        match self.resolve_ips_after_hosts(lookup_host).await {
             Ok(Some(ips)) => match ips.into_iter().next() {
                 Some(ip) => HostsOverride::Resolved(ip),
                 None => HostsOverride::NoEnabledAddress,
             },
             Ok(None) => HostsOverride::NoEnabledAddress,
             Err(e) => {
-                debug!("hosts override alias {host} -> {alias} dropped upstream error: {e}");
+                debug!("hosts override {host} -> {lookup_host} dropped upstream error: {e}");
                 HostsOverride::NoEnabledAddress
             }
         }
@@ -5048,6 +5050,12 @@ mod tests {
                         60,
                         RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
                     ));
+                } else if name == "v6only-with-a.test" && q.query_type == RecordType::A {
+                    resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                        q.name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(203, 0, 113, 10))),
+                    ));
                 } else {
                     resp.metadata.response_code = ResponseCode::NXDomain;
                 }
@@ -5055,7 +5063,9 @@ mod tests {
             }
         });
 
-        let file = TempSystemHostsFile::new("10.0.1.5 sys.test\n2001:db8::9 v6only.test\n");
+        let file = TempSystemHostsFile::new(
+            "10.0.1.5 sys.test\n2001:db8::9 v6only-no-a.test\n2001:db8::10 v6only-with-a.test\n",
+        );
         let store =
             Arc::new(SystemHosts::from_path(&file.path).with_refresh_interval(Duration::ZERO));
         let mut hosts = DomainTrie::new();
@@ -5093,28 +5103,38 @@ mod tests {
         assert_eq!(store.lookup_count(), 2);
         assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-        // 3. Disabled-family system hosts entry -> NoEnabledAddress (no upstream query).
+        // 3a. Disabled-family system hosts entry + upstream A record -> falls
+        // through to upstream A record with a single hosts lookup.
         assert_eq!(
-            resolver.resolve_hosts_override("v6only.test").await,
-            HostsOverride::NoEnabledAddress
+            resolver.resolve_hosts_override("v6only-with-a.test").await,
+            HostsOverride::Resolved(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
         );
         assert_eq!(store.lookup_count(), 3);
-        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3b. Disabled-family system hosts entry + no upstream A record ->
+        // NoEnabledAddress (single hosts lookup).
+        assert_eq!(
+            resolver.resolve_hosts_override("v6only-no-a.test").await,
+            HostsOverride::NoEnabledAddress
+        );
+        assert_eq!(store.lookup_count(), 4);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // 4. YAML alias -> upstream target -> Resolved (single hosts lookup).
         assert_eq!(
             resolver.resolve_hosts_override("alias-ok.test").await,
             HostsOverride::Resolved(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
         );
-        assert_eq!(store.lookup_count(), 4);
-        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(store.lookup_count(), 5);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 3);
 
         // 5. YAML alias -> NXDOMAIN target -> NoEnabledAddress (single hosts lookup).
         assert_eq!(
             resolver.resolve_hosts_override("alias-dead.test").await,
             HostsOverride::NoEnabledAddress
         );
-        assert_eq!(store.lookup_count(), 5);
+        assert_eq!(store.lookup_count(), 6);
 
         // 6. Runtime removal -> None (no upstream query).
         file.write("");

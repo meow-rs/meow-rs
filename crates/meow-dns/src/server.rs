@@ -961,7 +961,7 @@ impl DnsServer {
     /// emitted (for the `dns.nftset` answer hook; `answer_hook::pending`
     /// drops fake-IP addresses by design). A family-mismatched `address`
     /// action answers NODATA and reports nothing. `action` comes from the
-    /// caller's `response_action` scan so a matching query pays one rule
+    /// caller's `match_response_rule` scan so a matching query pays one rule
     /// walk, not two.
     fn build_rule_response(
         req: &Message,

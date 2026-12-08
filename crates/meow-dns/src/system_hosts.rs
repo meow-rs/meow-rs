@@ -185,7 +185,7 @@ impl SystemHosts {
             state.read_count += 1;
         }
 
-        let mut bytes = Vec::with_capacity(usize::try_from(meta.len).unwrap_or(0));
+        let mut bytes = Vec::new();
         if let Err(err) = file.read_to_end(&mut bytes) {
             self.handle_read_error(state, &err);
             return;
@@ -196,13 +196,13 @@ impl SystemHosts {
         // hosts file.
         let content = String::from_utf8(bytes)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-        let trie = parse_hosts_content(&content);
+        let next = Arc::new(parse_hosts_content(&content));
 
         // Snapshot lock is acquired only for the single Arc swap, and the
         // previous trie is dropped outside the write lock.
         let old = {
             let mut guard = self.snapshot.write();
-            std::mem::replace(&mut *guard, Arc::new(trie))
+            std::mem::replace(&mut *guard, next)
         };
         drop(old);
         // Only save the fingerprint when the bytes read match fstat's length;
@@ -232,9 +232,10 @@ impl SystemHosts {
         // removed/unreadable files do not leave stale entries behind.
         state.fingerprint = None;
         if !self.snapshot.read().is_empty() {
+            let next = Arc::new(DomainTrie::new());
             let old = {
                 let mut guard = self.snapshot.write();
-                std::mem::replace(&mut *guard, Arc::new(DomainTrie::new()))
+                std::mem::replace(&mut *guard, next)
             };
             drop(old);
         }
