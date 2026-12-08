@@ -300,8 +300,8 @@ impl HelloProfile {
             Some("chrome" | "chrome120") | None => Self::Chrome,
             Some("firefox" | "firefox120") => Self::Firefox,
             Some("safari" | "safari16") => Self::Safari,
-            Some("ios") => Self::Ios,
-            Some("edge") => Self::Edge,
+            Some("ios" | "ios14") => Self::Ios,
+            Some("edge" | "edge85") => Self::Edge,
             Some("random") => match rand::random::<u8>() % 12 {
                 0..=5 => Self::Chrome,
                 6..=8 => Self::Safari,
@@ -1052,8 +1052,14 @@ mod tests {
             HelloProfile::Firefox
         );
         assert_eq!(HelloProfile::resolve(Some("safari")), HelloProfile::Safari);
+        assert_eq!(
+            HelloProfile::resolve(Some("safari16")),
+            HelloProfile::Safari
+        );
         assert_eq!(HelloProfile::resolve(Some("ios")), HelloProfile::Ios);
+        assert_eq!(HelloProfile::resolve(Some("ios14")), HelloProfile::Ios);
         assert_eq!(HelloProfile::resolve(Some("edge")), HelloProfile::Edge);
+        assert_eq!(HelloProfile::resolve(Some("edge85")), HelloProfile::Edge);
         // OkHttp's hello is TLS 1.2-only; REALITY needs TLS 1.3.
         assert_eq!(HelloProfile::resolve(Some("android")), HelloProfile::Chrome);
         assert_eq!(HelloProfile::resolve(Some("qq")), HelloProfile::Chrome);

@@ -60,6 +60,7 @@ the canonical, in-repo source a release is cut from.
 
 ### Changed
 
+- Unversioned `client-fingerprint` values `safari`, `ios` and `edge` also lead with `X25519MLKEM768`. `safari16`, `ios14` and `edge85` keep the historical lists. `android` stays the OkHttp parrot. `random` draws only chrome, safari, ios and firefox, so every draw offers the hybrid group. shadow-tls v2 still strips it afterwards. REALITY's own ClientHello encoder is unchanged: the hybrid share there is still `support-x25519mlkem768`.
 - `client-fingerprint: chrome` and `firefox` offer `X25519MLKEM768` ahead of the classical groups. `chrome120` and `firefox120` keep the historical lists. shadow-tls v2 still removes the hybrid group after the profile is chosen, including `random`, and keeps the rest of that profile's group list.
 - REALITY `support-x25519mlkem768` now defaults to on when the key is omitted or null. Current Xray servers divert a hello that lacks the hybrid share; set `false` for a server that rejects it. A non-boolean value stays off.
 
