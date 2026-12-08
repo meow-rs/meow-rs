@@ -209,23 +209,29 @@ Reference profile: `HelloChrome_120` (`u_parrots.go` lines 665–736). That prof
 
 | YAML value | boring cipher list | curves | grease | permute | sigalgs |
 |-----------|-------------------|--------|--------|---------|---------|
-| `chrome` / `chrome120` | Chrome 120 list (above) | `X25519:P-256:P-384` | yes | yes | P256+SHA256, RSA-PSS+SHA256/384/512, RSA+SHA256/384/512, P384+SHA384 |
-| `firefox` / `firefox120` | Firefox 120 list (u_parrots.go:1197) | `X25519:P-256:P-384:P-521` | no | no | ECDSA-P256, RSA-PSS, RSA legacy order |
-| `safari` / `safari16` | Safari 16 list (u_parrots.go:1851) | `X25519:P-256:P-384` | no | no | Safari sig alg order |
-| `ios` | iOS 14 list (u_parrots.go:1510) | `X25519:P-256:P-384` | no | no | iOS sig alg order |
+| `chrome` | Chrome 120 list (above) | `X25519MLKEM768:X25519:P-256:P-384` | yes | yes | P256+SHA256, RSA-PSS+SHA256/384/512, RSA+SHA256/384/512, P384+SHA384 |
+| `chrome120` | Chrome 120 list (above) | `X25519:P-256:P-384` | yes | yes | same as `chrome` |
+| `firefox` | Firefox 120 list (u_parrots.go:1197) | `X25519MLKEM768:X25519:P-256:P-384:P-521` | no | no | ECDSA-P256, RSA-PSS, RSA legacy order |
+| `firefox120` | Firefox 120 list | `X25519:P-256:P-384:P-521` | no | no | same as `firefox` |
+| `safari` | Safari 16 list (u_parrots.go:1851) | `X25519MLKEM768:X25519:P-256:P-384` | no | no | Safari sig alg order |
+| `safari16` | Safari 16 list | `X25519:P-256:P-384` | no | no | same as `safari` |
+| `ios` | iOS 14 list (u_parrots.go:1510) | `X25519MLKEM768:X25519:P-256:P-384` | no | no | iOS sig alg order |
+| `ios14` | iOS 14 list | `X25519:P-256:P-384` | no | no | same as `ios` |
 | `android` | Android 11 OkHttp list (u_parrots.go:1595) | `P-256:X25519` | no | no | OkHttp order |
-| `edge` | Edge 85 = Chrome 83 base (u_parrots.go:1641) | `X25519:P-256:P-384` | yes | no | Chrome 83 order |
-| `random` | pick chrome/safari/ios/firefox with weights 6:3:2:1 at construction time | per pick | per pick | per pick | per pick |
+| `edge` | Edge 85 = Chrome 83 base (u_parrots.go:1641) | `X25519MLKEM768:X25519:P-256:P-384` | yes | no | Chrome 83 order |
+| `edge85` | Edge 85 list | `X25519:P-256:P-384` | yes | no | same as `edge` |
+| `random` | pick chrome/safari/ios/firefox with weights 6:3:2:1 at construction time | per pick (all four lead with `X25519MLKEM768`) | per pick | per pick | per pick |
 
 The exact cipher string, sigalgs string, and curve string per profile must be finalized during
 implementation by reading the corresponding `UTLSIdToSpec` case in `u_parrots.go` and
 translating to OpenSSL cipher-list syntax.
 
-### Version-pinned aliases (v1 supported)
+### Version-pinned aliases
 
-`chrome120` → chrome profile, `firefox120` → firefox profile, `safari16` → safari profile.
-These are aliases for user convenience to pin to a specific version. Treated identically to
-their `_Auto` equivalents in v1 (same boring parameters).
+`chrome120`, `firefox120`, `safari16`, `ios14` and `edge85` keep the historical
+group lists (no `X25519MLKEM768`). The unversioned names use the same cipher,
+GREASE, permutation and signature-algorithm parrots, with the hybrid group
+prepended. `android` has no hybrid alias: OkHttp 11 leads with P-256.
 
 ### Deferred fingerprints
 

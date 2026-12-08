@@ -277,6 +277,11 @@ pub struct RealityServerConfig {
     /// Test clock hook; production uses `None`.  Sub-second precision is
     /// significant to the freshness-window comparison.
     pub now: Option<fn() -> SystemTime>,
+    /// When set, a ClientHello is authenticated only if it carries a usable
+    /// X25519MLKEM768 share. A classical X25519 share, or an unusable hybrid
+    /// share, falls through to the cover relay instead of completing REALITY.
+    /// Absent or false keeps the X25519 fallback so older clients still connect.
+    pub require_x25519_mlkem768: bool,
 }
 
 impl fmt::Debug for RealityServerConfig {
@@ -289,6 +294,7 @@ impl fmt::Debug for RealityServerConfig {
                 &format_args!("[{} entries]", self.server_names.len()),
             )
             .field("max_time_difference", &self.max_time_difference)
+            .field("require_x25519_mlkem768", &self.require_x25519_mlkem768)
             .finish_non_exhaustive()
     }
 }
@@ -310,6 +316,7 @@ struct RealityServerInner {
     max_time_difference: Duration,
     certificate: RealityCertificate,
     now: fn() -> SystemTime,
+    require_x25519_mlkem768: bool,
     #[cfg(test)]
     corrupt_certificate_verify: bool,
 }
@@ -521,6 +528,7 @@ impl RealityServer {
                 max_time_difference,
                 certificate: certificate()?,
                 now: config.now.unwrap_or(default_now),
+                require_x25519_mlkem768: config.require_x25519_mlkem768,
                 #[cfg(test)]
                 corrupt_certificate_verify: false,
             }),
@@ -763,7 +771,7 @@ impl RealityServer {
         }
 
         let cipher = select_cipher(&hello.cipher_suites)?;
-        let key_group = select_key_group(hello)?;
+        let key_group = select_key_group(hello, self.inner.require_x25519_mlkem768)?;
         Some((auth_key, cipher, key_group))
     }
 
@@ -1379,13 +1387,19 @@ pub(crate) fn hybrid_key_share_usable(bytes: &[u8]) -> bool {
         && x25519_public_key_usable(x25519_public)
 }
 
-fn select_key_group(hello: &ClientHello) -> Option<u16> {
+fn select_key_group(hello: &ClientHello, require_hybrid: bool) -> Option<u16> {
     if hello.supported_groups.allows_v1(GROUP_X25519_MLKEM768) {
         if let Some(bytes) = hello.key_shares.bytes(GROUP_X25519_MLKEM768) {
             if hybrid_key_share_usable(bytes) {
                 return Some(GROUP_X25519_MLKEM768);
             }
         }
+    }
+    // A required hybrid share that is missing or unusable is not a
+    // classical session. Returning None makes validate_hello fail, and
+    // the listener relays that hello to the cover target.
+    if require_hybrid {
+        return None;
     }
     if hello.supported_groups.allows_v1(GROUP_X25519) {
         if let Some(bytes) = hello.key_shares.bytes(GROUP_X25519) {
@@ -2222,6 +2236,7 @@ mod tests {
             server_names: HashSet::from([SERVER_NAME.to_string()]),
             max_time_difference: None,
             now: Some(fixed_system_time),
+            require_x25519_mlkem768: false,
         }
     }
 
@@ -3080,10 +3095,23 @@ mod tests {
         hello.key_shares.insert(GROUP_X25519_MLKEM768, &hybrid);
         hello.key_shares.insert(GROUP_X25519, &classical);
 
-        let key_group = select_key_group(&hello).expect("classical fallback remains usable");
+        let key_group = select_key_group(&hello, false).expect("classical fallback remains usable");
         let chosen = chosen_key_share_for(&hello, key_group).expect("classical share copy");
         assert_eq!(chosen.group, GROUP_X25519);
         assert_eq!(chosen.client_share, classical);
+        assert!(
+            select_key_group(&hello, true).is_none(),
+            "an unusable hybrid share must not fall back to X25519 when hybrid is required"
+        );
+        let mut classical_only = ClientHello::test_empty();
+        classical_only.supported_groups.mark_nonempty();
+        classical_only.supported_groups.insert(GROUP_X25519);
+        classical_only.key_shares.insert(GROUP_X25519, &classical);
+        assert_eq!(select_key_group(&classical_only, false), Some(GROUP_X25519));
+        assert!(
+            select_key_group(&classical_only, true).is_none(),
+            "a classical-only hello is cover traffic when hybrid is required"
+        );
 
         let (pq_public, _pq_private) =
             boring::mlkem::MlKemPrivateKey::generate(boring::mlkem::Algorithm::MlKem768)
@@ -3094,7 +3122,12 @@ mod tests {
             .key_shares
             .insert(GROUP_X25519_MLKEM768, &usable_hybrid);
         hello.key_shares.insert(GROUP_X25519, &classical);
-        let key_group = select_key_group(&hello).expect("usable hybrid remains selectable");
+        let key_group = select_key_group(&hello, false).expect("usable hybrid remains selectable");
+        assert_eq!(
+            select_key_group(&hello, true),
+            Some(GROUP_X25519_MLKEM768),
+            "a usable hybrid share still authenticates when the hybrid share is required"
+        );
         let chosen = chosen_key_share_for(&hello, key_group).expect("hybrid share copy");
         assert_eq!(chosen.group, GROUP_X25519_MLKEM768);
         assert_eq!(chosen.client_share, usable_hybrid);
@@ -4238,6 +4271,7 @@ mod independent_wire_vectors {
             server_names: HashSet::from([SERVER_NAME.to_string()]),
             max_time_difference: None,
             now: Some(vector_now),
+            require_x25519_mlkem768: false,
         }
     }
 

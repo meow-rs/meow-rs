@@ -925,6 +925,7 @@ fn vless_security_spec(security: &meow_config::VlessSecurity) -> meow_listener::
                     burst_bytes_per_sec: reality.limit_fallback_download.burst_bytes_per_sec,
                 },
                 mimic: reality.mimic,
+                require_x25519_mlkem768: reality.require_x25519_mlkem768,
             })
         }
     }

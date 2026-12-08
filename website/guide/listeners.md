@@ -161,6 +161,9 @@ own OS-assigned port.
   required and the two modes are mutually exclusive. Wrong UUIDs close
   without a response or target dial; unauthenticated REALITY-looking or
   ordinary TLS traffic is transparently relayed to the fixed cover `dest`.
+  `reality-config.require-x25519mlkem768: true` also cover-relays a hello that
+  has no usable X25519MLKEM768 share, including an otherwise valid classical
+  REALITY client. The default is off, so older clients still complete.
   REALITY v2 defaults to `mimic.mode: dial-first`: accepting a connection may
   start one bounded cover-target dial before the ClientHello is complete, and
   authenticated compatible connections reuse that connection to mirror the
