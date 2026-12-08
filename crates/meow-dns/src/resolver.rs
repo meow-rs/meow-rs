@@ -4900,38 +4900,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_tier_budget_ignores_a_fully_proxied_fallback_tier() {
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = socket.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
-            let request = Message::from_bytes(&buf[..len]).unwrap();
-            // Later than the incorrectly halved 833 ms tier share, but well
-            // inside the single eligible tier's 1.66 s share of a 5 s query.
-            tokio::time::sleep(Duration::from_millis(950)).await;
-            let query = request.queries[0].clone();
-            let mut response =
-                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
-            response.add_query(query.clone());
-            response.add_answer(Record::from_rdata(
-                query.name,
-                60,
-                RData::A(A(Ipv4Addr::new(192, 0, 2, 13))),
-            ));
-            socket
-                .send_to(&response.to_bytes().unwrap(), peer)
-                .await
-                .unwrap();
-        });
-
         let mut resolver = Resolver::new(
-            vec![addr],
+            vec![],
             vec![],
             DnsMode::Normal,
             DomainTrie::new(),
             false,
             false,
         );
+        // The valid share is 1.66 s. Counting the proxied fallback would allow only 833 ms.
+        resolver.main = vec![Arc::new(DnsClient::timed_a(
+            [192, 0, 2, 13].into(),
+            Duration::from_millis(950),
+        ))];
         resolver.fallback = Some(vec![Arc::new(
             DnsClient::udp("203.0.113.53:53".parse().unwrap()).with_proxy(Arc::new(ErrnoProxy {
                 health: meow_common::ProxyHealth::new(),
@@ -5936,7 +5917,7 @@ mod bootstrap_transport_tests {
     async fn doh_bootstrap_preserves_transport_and_port() {
         assert_tls_bootstrap("https", "/dns-query#bootstrap.test").await;
     }
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn bootstrap_exact_ipv4_treats_an_aaaa_only_answer_as_a_miss() {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
@@ -6034,39 +6015,18 @@ mod bootstrap_transport_tests {
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_tier_deadline_returns_a_completed_family_answer() {
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = socket.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            for _ in 0..2 {
-                let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
-                let request = Message::from_bytes(&buf[..len]).unwrap();
-                if request.queries[0].query_type != RecordType::A {
-                    continue; // AAAA stays silent past the tier deadline.
-                }
-                let query = request.queries[0].clone();
-                let mut response =
-                    Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
-                response.add_query(query.clone());
-                response.add_answer(Record::from_rdata(
-                    query.name,
-                    60,
-                    RData::A(A(Ipv4Addr::new(192, 0, 2, 11))),
-                ));
-                socket
-                    .send_to(&response.to_bytes().unwrap(), peer)
-                    .await
-                    .unwrap();
-            }
-        });
-        let resolver = Resolver::new(
-            vec![addr],
+        let mut resolver = Resolver::new(
+            vec![],
             vec![],
             DnsMode::Normal,
             DomainTrie::new(),
             false,
             true,
         );
+        resolver.main = vec![Arc::new(DnsClient::timed_a(
+            [192, 0, 2, 11].into(),
+            Duration::ZERO,
+        ))];
 
         let answer = crate::client::query_deadline_scope(Duration::from_millis(900), async {
             resolver
