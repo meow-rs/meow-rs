@@ -381,6 +381,7 @@ async fn scan_resolv_conf_paths_with_hook(
     scan
 }
 
+#[cfg(not(unix))]
 fn empty_platform_scan() -> ResolvConfScan {
     ResolvConfScan {
         servers: Vec::new(),

@@ -5,10 +5,12 @@
 //! (`fec0:0:0:ffff::1`..`3`) and any addresses owned by meow's TUN DNS guard,
 //! and returns unique port-53 servers ordered by adapter metric.
 
+#[cfg(any(windows, test))]
 use std::net::{IpAddr, SocketAddr};
+#[cfg(windows)]
 use std::time::Duration;
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) const WINDOWS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// One active adapter's DNS candidate list for pure sorting/filtering.
