@@ -3706,9 +3706,14 @@ pub(crate) mod linux {
         // The base sweep receives its directory list directly rather than
         // filtering the full scan enumeration: even reading the index to
         // discard it would make a clean install synchronously dependent on
-        // evidence directories it never needs.
+        // evidence directories it never needs. The indexed sweep belongs to
+        // the write-style recovery, so its enumeration is the strict one:
+        // an index that cannot be read or parsed means the evidence search
+        // is incomplete, and the install must fail before the first target
+        // mutation rather than sweep — and later recover — across a partial
+        // directory set.
         let dirs = if sweep_indexed {
-            evidence_scan_dirs(sidecar, target)
+            meow_common::system_dns_guard_evidence_scan_dirs_strict(sidecar, target)?
         } else {
             evidence_base_dirs(sidecar, target)
         };
@@ -3764,23 +3769,6 @@ pub(crate) mod linux {
         archive_path: Option<PathBuf>,
     }
 
-    /// Every directory an archive for this target could plausibly occupy.
-    /// The derivation paths cover live and dangling links, but a cleanup
-    /// that deleted the sidecar link outright (the pre-canonical releases)
-    /// leaves the resolved object — and every archive beside it — behind in
-    /// a directory no derivation can name anymore. In every layout meow has
-    /// ever written, though, the archive still sits either beside one of
-    /// the sidecar derivations or beside the canonical target itself, and
-    /// its name always ends with the target-key hash. Scanning those
-    /// directories for the suffix recovers what derivation cannot.
-    /// The writer and online discovery scan exactly the same directories:
-    /// this is the shared read-only enumeration rather than a local copy,
-    /// so an archive registered in the index cannot be visible to one side
-    /// and invisible to the other.
-    fn evidence_scan_dirs(sidecar: &Path, target: &Path) -> Vec<PathBuf> {
-        meow_common::system_dns_guard_evidence_scan_dirs(sidecar, target)
-    }
-
     fn is_target_archive_name(name: &str, target_hash: &str) -> bool {
         let exact_suffix = format!(".target-{target_hash}");
         if name.ends_with(&exact_suffix) {
@@ -3795,11 +3783,26 @@ pub(crate) mod linux {
         })
     }
 
-    fn target_archive_scan_paths(sidecar: &Path, target: &Path) -> Vec<PathBuf> {
+    /// Every directory an archive for this target could plausibly occupy.
+    /// The derivation paths cover live and dangling links, but a cleanup
+    /// that deleted the sidecar link outright (the pre-canonical releases)
+    /// leaves the resolved object — and every archive beside it — behind in
+    /// a directory no derivation can name anymore. In every layout meow has
+    /// ever written, though, the archive still sits either beside one of
+    /// the sidecar derivations or beside the canonical target itself, and
+    /// its name always ends with the target-key hash. Scanning those
+    /// directories for the suffix recovers what derivation cannot.
+    /// The writer and online discovery scan exactly the same directory
+    /// layout through the shared enumeration; only the index contribution
+    /// differs, because the scan backs the write-style recovery's baseline
+    /// search: a damaged or unreadable index makes the search incomplete,
+    /// and the recovery must fail rather than adopt "no usable journal"
+    /// over baselines only the index can reach.
+    fn target_archive_scan_paths(sidecar: &Path, target: &Path) -> io::Result<Vec<PathBuf>> {
         let target_bytes = target.as_os_str().as_bytes();
         let target_hash = sha256_hex(target_bytes);
         let mut found = Vec::new();
-        for dir in evidence_scan_dirs(sidecar, target) {
+        for dir in meow_common::system_dns_guard_evidence_scan_dirs_strict(sidecar, target)? {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
@@ -3811,7 +3814,7 @@ pub(crate) mod linux {
                 }
             }
         }
-        found
+        Ok(found)
     }
 
     fn read_archived_backup_journal_for_target(
@@ -3822,7 +3825,7 @@ pub(crate) mod linux {
     ) -> io::Result<Option<BackupJournalCandidate>> {
         let target_bytes = target.as_os_str().as_bytes();
         let mut candidates = target_archive_lookup_paths(sidecar, target_bytes);
-        for scanned in target_archive_scan_paths(sidecar, target) {
+        for scanned in target_archive_scan_paths(sidecar, target)? {
             if !candidates.contains(&scanned) {
                 candidates.push(scanned);
             }
@@ -4681,7 +4684,11 @@ pub(crate) mod linux {
             }
         }
         if sweep_indexed {
-            for dir in read_archive_dir_index(sidecar) {
+            // Same strictness as the evidence sweep above: this pass belongs
+            // to the write-style recovery, where an index that cannot be
+            // read or parsed means the search space is unknown and the
+            // install must fail rather than operate on a partial set.
+            for dir in meow_common::system_dns_read_archive_dir_index_strict(sidecar)? {
                 let entries = match fs::read_dir(&dir) {
                     Ok(entries) => entries,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -8119,6 +8126,7 @@ pub(crate) mod linux {
             fs::remove_file(&logical_sidecar).unwrap();
             assert!(
                 super::target_archive_scan_paths(&logical_sidecar, &target_x)
+                    .unwrap()
                     .iter()
                     .any(|path| path == &archive),
                 "the always-scanned index must rediscover the independent archive directory"
@@ -11152,6 +11160,73 @@ options edns0
                 fs::read(&index).unwrap(),
                 corrupted.as_bytes(),
                 "the corrupted index bytes must be preserved for manual recovery"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r34 P1-4 red: a write-style recovery facing guard residue must
+        /// propagate an unreadable or malformed archive index instead of
+        /// degrading it to an empty directory list. The crash generation's
+        /// only matching archive here sits in a directory derivation cannot
+        /// name — only the index references it — and the fixed slot carries
+        /// no candidate, so the degraded enumeration finds nothing and the
+        /// install would write a new-generation guard whose baseline is the
+        /// public-resolver payload: on exit the system resolver is rewritten
+        /// with public DNS while the real baseline archive is stranded,
+        /// because the active file lost the old generation identity needed
+        /// to claim it. Only a true `NotFound` is a missing index; every
+        /// other failure to complete the search must fail the install before
+        /// the first target mutation and leave the active frame untouched.
+        #[test]
+        fn corrupt_archive_index_fails_recovery_instead_of_skipping_the_indexed_baseline() {
+            let (root, active, sidecar) = fixture("recovery-corrupt-archive-index");
+            let target = super::canonical_target(&active);
+            let target_bytes = target.as_os_str().as_encoded_bytes().to_vec();
+            let user = b"nameserver 192.0.2.1\n";
+            let visible = super::guard_content("198.18.0.2".parse().unwrap(), 5);
+            fs::write(&active, &visible).unwrap();
+            // The crash generation's matching archive is reachable only
+            // through the index: it binds this target with the visible
+            // frame's own install identity, so a complete search would
+            // adopt it as the baseline.
+            let cold = root.join("cold-indexed");
+            fs::create_dir(&cold).unwrap();
+            let suffix = format!(".target-{}", super::sha256_hex(&target_bytes));
+            let archive = cold.join(format!("resolv.conf.meow-backup{suffix}"));
+            fs::write(&archive, install_bound_target_journal(&target, user, 5)).unwrap();
+            let index = super::archive_dir_index_path(&sidecar);
+            let mut corrupted = String::from(meow_common::SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER);
+            corrupted.push('\n');
+            corrupted.push_str(&super::hex_encode(cold.as_os_str().as_bytes()));
+            corrupted.push('\n');
+            // The torn tail: odd-length hex can never be a directory line.
+            corrupted.push_str("abc\n");
+            fs::write(&index, &corrupted).unwrap();
+
+            let result = backup_and_set_at("198.18.0.2".parse().unwrap(), 6, active.clone(), sidecar);
+            let Err(error) = result else {
+                panic!(
+                    "a corrupted archive index must fail the recovery, not skip the indexed baseline"
+                );
+            };
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData,
+                "a malformed index is corruption evidence: {error:?}"
+            );
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                visible,
+                "an incomplete search must preserve the active guard frame"
+            );
+            assert_eq!(
+                fs::read(&index).unwrap(),
+                corrupted.as_bytes(),
+                "the corrupted index bytes must be preserved for manual recovery"
+            );
+            assert!(
+                archive.exists(),
+                "the stranded baseline archive must survive the failed recovery"
             );
             let _ = fs::remove_dir_all(root);
         }

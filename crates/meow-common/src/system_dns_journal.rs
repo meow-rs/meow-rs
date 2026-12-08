@@ -602,6 +602,33 @@ pub fn system_dns_read_archive_dir_index(sidecar: &Path) -> Vec<std::path::PathB
     system_dns_parse_archive_dir_index(&bytes).unwrap_or_default()
 }
 
+/// The write-side recovery reading of the same index. A recovery that
+/// rewrites system DNS may only treat a true `NotFound` as "no index":
+/// every other read failure — and any malformed content — means the
+/// archive search cannot be completed, and degrading it to an empty list
+/// would skip baselines reachable only through the index. The install
+/// must then fail before the first target mutation rather than strand
+/// those baselines behind a new-generation guard frame.
+#[cfg(unix)]
+pub fn system_dns_read_archive_dir_index_strict(
+    sidecar: &Path,
+) -> io::Result<Vec<std::path::PathBuf>> {
+    match system_dns_read_regular_file_nonblocking(
+        &system_dns_archive_dir_index_path(sidecar),
+        0,
+        "archive directory index",
+    ) {
+        Ok(bytes) => system_dns_parse_archive_dir_index(&bytes).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "archive directory index is malformed; the recovery search cannot complete",
+            )
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Directories in which target-bound guard evidence can exist in every
 /// sidecar layout the writer has ever used: the logical sidecar's parent,
 /// the canonical sidecar object's parent, the target's own parent, and
@@ -613,6 +640,36 @@ pub fn system_dns_read_archive_dir_index(sidecar: &Path) -> Vec<std::path::PathB
 pub fn system_dns_guard_evidence_scan_dirs(
     sidecar: &Path,
     target: &Path,
+) -> Vec<std::path::PathBuf> {
+    system_dns_guard_evidence_scan_dirs_with_index(
+        sidecar,
+        target,
+        system_dns_read_archive_dir_index(sidecar),
+    )
+}
+
+/// The write-side recovery enumeration of the same directory set. The
+/// derivation shares its layout with the read-only scan exactly; only the
+/// index contribution differs — it is the strict reading, so a recovery
+/// that cannot complete the archive search fails instead of skipping
+/// baselines reachable exclusively through a damaged index.
+#[cfg(unix)]
+pub fn system_dns_guard_evidence_scan_dirs_strict(
+    sidecar: &Path,
+    target: &Path,
+) -> io::Result<Vec<std::path::PathBuf>> {
+    Ok(system_dns_guard_evidence_scan_dirs_with_index(
+        sidecar,
+        target,
+        system_dns_read_archive_dir_index_strict(sidecar)?,
+    ))
+}
+
+#[cfg(unix)]
+fn system_dns_guard_evidence_scan_dirs_with_index(
+    sidecar: &Path,
+    target: &Path,
+    indexed: Vec<std::path::PathBuf>,
 ) -> Vec<std::path::PathBuf> {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     for base in [
@@ -630,7 +687,7 @@ pub fn system_dns_guard_evidence_scan_dirs(
             dirs.push(parent);
         }
     }
-    for dir in system_dns_read_archive_dir_index(sidecar) {
+    for dir in indexed {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
