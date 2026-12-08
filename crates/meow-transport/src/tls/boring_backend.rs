@@ -1139,11 +1139,13 @@ impl BoringInner {
             Ok(tls_stream) => {
                 let ech_accepted = tls_stream.ssl().ech_accepted();
                 let version = tls_stream.ssl().version_str();
+                let kex = tls_stream.ssl().curve_name().unwrap_or("unknown");
                 tracing::debug!(
                     sni = %self.server_name,
                     ech_requested = ech_requested,
                     ech_accepted = ech_accepted,
                     tls_version = %version,
+                    kex = kex,
                     session_reused = tls_stream.ssl().session_reused(),
                     "boring TLS handshake complete"
                 );
@@ -1944,6 +1946,63 @@ mod tests {
     async fn handshake(layer: &TlsLayer, addr: std::net::SocketAddr) -> Result<()> {
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         layer.connect(Box::new(tcp)).await.map(|_| ())
+    }
+
+    /// An unfingerprinted client must negotiate BoringSSL's default hybrid
+    /// group, and the handshake debug line must name it. `current_thread`
+    /// keeps the subscriber on the task that emits the log.
+    #[tokio::test(flavor = "current_thread")]
+    async fn default_handshake_logs_x25519mlkem768() {
+        let (leaf, leaf_key) = make_cert(
+            "localhost",
+            &CertOpts {
+                dns: &["localhost"],
+                ..CertOpts::DEFAULT
+            },
+            None,
+        );
+        let addr = spawn_tls_once(leaf, leaf_key).await;
+        let layer = TlsLayer::new(&TlsConfig {
+            skip_cert_verify: true,
+            ..TlsConfig::new("localhost")
+        })
+        .expect("default client");
+
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || LogBuf(Arc::clone(&captured)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        handshake(&layer, addr)
+            .await
+            .expect("default groups must complete against mozilla_intermediate_v5");
+        drop(_guard);
+
+        let text = String::from_utf8(buf.lock().expect("log buf").clone()).expect("utf-8 log");
+        assert!(
+            text.contains("boring TLS handshake complete"),
+            "handshake log missing: {text}"
+        );
+        assert!(
+            text.contains("X25519MLKEM768"),
+            "negotiated group was not the hybrid default: {text}"
+        );
+    }
+
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buf").extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     /// Private-CA leaf: Mozilla-only rejects; system-roots (with the CA

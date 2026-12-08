@@ -546,7 +546,10 @@ is no connection to carry it.
 
 Across the TLS-capable protocols meow-rs supports:
 
-- **BoringSSL** is the TLS backend for every protocol.
+- **BoringSSL** is the TLS backend for every protocol. A completed BoringSSL
+  or REALITY handshake logs the negotiated group at `debug` (`kex`), for
+  example `X25519MLKEM768`. QUIC stacks in this process use the same
+  BoringSSL defaults, but quiche does not expose the group on the connection.
 - **uTLS fingerprinting** via `client-fingerprint` — Chrome, Firefox, Safari, iOS,
   Android, Edge — to evade TLS fingerprint detection. `chrome` and `firefox`
   offer `X25519MLKEM768` first, then the classical groups. So do unversioned
