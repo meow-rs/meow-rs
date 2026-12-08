@@ -584,33 +584,30 @@ impl DriverTask {
         backlog: &mut VecDeque<Cmd>,
         pending: &mut HashMap<u64, Pending>,
     ) -> Result<(), ClientError> {
-        // Pull any commands already queued in the channel into `backlog` before
-        // computing the generation's deadline and re-entry fence, so concurrent
-        // callers queued alongside `first` contribute their fence to
-        // `open_socket_for_generation` (issue #1077). Commands arriving *after*
+        // Keep `first` at the head of `backlog` in FIFO order, then pull any
+        // already-queued commands from `rx` behind it so concurrent callers
+        // contribute their deadline and re-entry fence to
+        // `open_socket_for_generation` (issue #1077), a trailing `Cmd::Reset`
+        // cannot jump ahead of `first`, and `fail_commands` delivers dial/TLS
+        // errors to `first` as well as queued peers. Commands arriving *after*
         // socket open begins still wait in `rx` until handshake completion; any
         // cyclic dial window there remains bounded by `establishment_deadline`.
+        backlog.push_front(first);
         while let Ok(cmd) = rx.try_recv() {
             backlog.push_back(cmd);
         }
         prune_closed_commands(backlog);
-        let establishment_deadline = std::iter::once(&first)
-            .chain(backlog.iter())
-            .filter_map(Cmd::establishment_deadline)
-            .min();
-        let resolver_fence = std::iter::once(&first)
-            .chain(backlog.iter())
-            .filter_map(Cmd::resolver_fence)
-            .fold(
-                meow_common::socket_protect::ResolutionFence::default(),
-                meow_common::socket_protect::ResolutionFence::union,
-            );
+        let establishment_deadline = backlog.iter().filter_map(Cmd::establishment_deadline).min();
+        let resolver_fence = backlog.iter().filter_map(Cmd::resolver_fence).fold(
+            meow_common::socket_protect::ResolutionFence::default(),
+            meow_common::socket_protect::ResolutionFence::union,
+        );
         // Unlike deadlines, family constraints cannot be unioned: an ipv4
         // and an ipv6 requirement admit disjoint bootstrap answers. Use the
         // first live query's captured context — the query that owns this
         // connection generation — rather than inventing a combined one.
-        let resolution_family = std::iter::once(&first)
-            .chain(backlog.iter())
+        let resolution_family = backlog
+            .iter()
             .find(|cmd| matches!(cmd, Cmd::Query { .. }) && !cmd.is_closed_query())
             .and_then(Cmd::resolution_family);
         let io = self
@@ -634,7 +631,6 @@ impl DriverTask {
         // Shared read scratch for stream bodies: the driver's hot loop must
         // not allocate per datagram batch.
         let mut tmp = vec![0u8; 4096];
-        backlog.push_back(first);
 
         loop {
             // Dispatch queued commands once the handshake is complete.
@@ -1615,5 +1611,60 @@ mod tests {
             *proxy.families.lock(),
             vec![Some(meow_common::IpVersion::Ipv6)]
         );
+    }
+
+    #[tokio::test]
+    async fn queued_commands_contribute_fence_and_keep_first_on_dial_error() {
+        let proxy = Arc::new(DeadlineCaptureProxy {
+            health: meow_common::ProxyHealth::new(),
+            seen: SyncMutex::new(Vec::new()),
+            fences: SyncMutex::new(Vec::new()),
+            families: SyncMutex::new(Vec::new()),
+            pending_conn: false,
+            dialed: None,
+        });
+        let task = capture_task(Arc::clone(&proxy) as DnsProxy);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (reply1, rx1) = oneshot::channel();
+        let (reply2, rx2) = oneshot::channel();
+        let fence2 = meow_common::socket_protect::ResolutionFence {
+            in_host_resolver: true,
+            in_proxy_server_resolution: true,
+        };
+        tx.send(Cmd::Query {
+            wire: Vec::new(),
+            reply: reply1,
+            establishment_deadline: None,
+            resolver_fence: Default::default(),
+            resolution_family: None,
+        })
+        .unwrap();
+        tx.send(Cmd::Query {
+            wire: Vec::new(),
+            reply: reply2,
+            establishment_deadline: None,
+            resolver_fence: fence2,
+            resolution_family: None,
+        })
+        .unwrap();
+        drop(tx);
+
+        task.run(rx).await;
+
+        assert_eq!(
+            *proxy.fences.lock(),
+            vec![fence2],
+            "queued peer command must contribute its re-entry fence to socket open"
+        );
+        let err1 = rx1
+            .await
+            .expect("first command must receive the real dial error, not a dropped channel")
+            .unwrap_err();
+        let err2 = rx2
+            .await
+            .expect("queued peer command must receive the real dial error")
+            .unwrap_err();
+        assert!(err1.to_string().contains("stop after capture"), "{err1}");
+        assert!(err2.to_string().contains("stop after capture"), "{err2}");
     }
 }
