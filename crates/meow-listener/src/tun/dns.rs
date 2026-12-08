@@ -6348,12 +6348,6 @@ pub(crate) mod linux {
         if overwrite_still_owned(backup)? {
             rollback_write_if_still_owned(backup)?;
         }
-        if backup.sidecar_written {
-            undo_fixed_slot_publication(
-                backup.published_journal_slot.as_ref(),
-                backup.fixed_slot_original.as_deref(),
-            );
-        }
         // A journal that already occupied the fixed slot before this install
         // is pre-existing crash evidence, not a sidecar this install wrote.
         // The byte-binding write only re-cemented its attribution; deleting
@@ -6439,6 +6433,12 @@ pub(crate) mod linux {
         // baseline evidence no longer binds the visible resolver file.
         if let Err(error) = backup.verify_completion_binding() {
             drop(ownership_lease);
+            if backup.sidecar_written {
+                undo_fixed_slot_publication(
+                    backup.published_journal_slot.as_ref(),
+                    backup.fixed_slot_original.as_deref(),
+                );
+            }
             if let Err(rollback_error) = rollback_cancelled_install(&backup) {
                 installation.preserve_residual_exclusions(backup.target.clone());
                 spawn_cancelled_rollback_retry(backup);
@@ -11428,7 +11428,7 @@ options edns0
                 "198.18.0.3".parse().unwrap(),
                 &control,
                 install,
-                active.clone(),
+                active,
                 sidecar.clone(),
             );
 
@@ -11683,8 +11683,8 @@ options edns0
             fs::write(&real, b"nameserver 192.0.2.1\n").unwrap();
             std::os::unix::fs::symlink(&real, &active).unwrap();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let worker_active = active.clone();
-            let worker_sidecar = sidecar.clone();
+            let worker_active = active;
+            let worker_sidecar = sidecar;
             let worker_real = real.clone();
             let worker = std::thread::spawn(move || {
                 let hook_real = worker_real.clone();
@@ -11774,10 +11774,9 @@ options edns0
             let fifo = root.join("resolv.conf");
             let path_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
-            let probe = fifo.clone();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
-                let _ = done_tx.send(super::target_free_of_guard_residue(&probe));
+                let _ = done_tx.send(super::target_free_of_guard_residue(&fifo));
             });
 
             let free = done_rx
