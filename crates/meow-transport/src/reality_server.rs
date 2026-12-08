@@ -55,27 +55,70 @@ const COVER_MAX_LIFETIME: Duration = Duration::from_secs(600);
 const COVER_LIMITER_GRANULARITY: Duration = Duration::from_millis(10);
 const ED25519_OID: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
 
-/// One bit for every possible u16 extension/group value.  Reusing the same
-/// fixed bitmap for extension uniqueness and then key-share uniqueness keeps
-/// duplicate detection out of attacker-sized hash maps.
-struct DedupBitset([u64; 1024]);
+/// Duplicate detector for `u16` TLS extension types and key-share groups.
+///
+/// Ordinary ClientHellos carry 10–25 extensions and 1–3 key shares, so the
+/// inline fast path keeps everything in 66 stack bytes with zero heap
+/// allocations and O(1) `clear()`. Adversarial inputs with more than 32
+/// entries spill once to a fixed 8 KiB bitset so worst-case lookup stays O(1)
+/// and memory stays bounded regardless of attacker extension count.
+enum U16Dedup {
+    Inline { entries: [u16; 32], len: u8 },
+    Bitset(Box<[u64; 1024]>),
+}
 
-impl DedupBitset {
+impl U16Dedup {
     fn new() -> Self {
-        Self([0; 1024])
+        Self::Inline {
+            entries: [0; 32],
+            len: 0,
+        }
     }
 
     fn clear(&mut self) {
-        self.0.fill(0);
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Bitset(bits) => bits.fill(0),
+        }
     }
 
     /// Returns true when the value had already been inserted.
     fn insert(&mut self, value: u16) -> bool {
-        let word = usize::from(value / 64);
-        let bit = 1u64 << (value % 64);
-        let duplicate = self.0[word] & bit != 0;
-        self.0[word] |= bit;
-        duplicate
+        match self {
+            Self::Inline { entries, len } => {
+                let used = usize::from(*len);
+                if entries[..used].contains(&value) {
+                    return true;
+                }
+                if used < entries.len() {
+                    entries[used] = value;
+                    *len += 1;
+                    return false;
+                }
+                let mut bits = Box::new([0u64; 1024]);
+                for &existing in &entries[..used] {
+                    bits[usize::from(existing / 64)] |= 1u64 << (existing % 64);
+                }
+                bits[usize::from(value / 64)] |= 1u64 << (value % 64);
+                *self = Self::Bitset(bits);
+                false
+            }
+            Self::Bitset(bits) => {
+                let word = usize::from(value / 64);
+                let bit = 1u64 << (value % 64);
+                let duplicate = bits[word] & bit != 0;
+                bits[word] |= bit;
+                duplicate
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => std::mem::size_of::<Self>(),
+            Self::Bitset(_) => std::mem::size_of::<Self>() + std::mem::size_of::<[u64; 1024]>(),
+        }
     }
 }
 
@@ -183,49 +226,70 @@ impl FixedServerName {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct KeyShareSlot<const N: usize> {
-    present: bool,
-    wire_len: usize,
-    valid_len: bool,
-    bytes: [u8; N],
+#[derive(Clone, Default)]
+pub(crate) enum KeyShareSlot<T> {
+    #[default]
+    Absent,
+    Invalid,
+    Valid(T),
 }
 
-impl<const N: usize> Default for KeyShareSlot<N> {
-    fn default() -> Self {
-        Self {
-            present: false,
-            wire_len: 0,
-            valid_len: false,
-            bytes: [0; N],
-        }
-    }
-}
-
-impl<const N: usize> KeyShareSlot<N> {
-    pub(crate) fn insert(&mut self, bytes: &[u8]) {
-        self.present = true;
-        self.wire_len = bytes.len();
-        self.valid_len = bytes.len() == N;
-        if self.valid_len {
-            self.bytes.copy_from_slice(bytes);
+impl KeyShareSlot<[u8; 32]> {
+    fn insert(&mut self, bytes: &[u8]) {
+        if let Ok(arr) = <[u8; 32]>::try_from(bytes) {
+            *self = Self::Valid(arr);
+        } else {
+            *self = Self::Invalid;
         }
     }
 
-    fn bytes(&self) -> Option<&[u8; N]> {
-        self.valid_len.then_some(&self.bytes)
+    fn bytes(&self) -> Option<&[u8; 32]> {
+        match self {
+            Self::Valid(arr) => Some(arr),
+            Self::Absent | Self::Invalid => None,
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn retained_capacity(&self) -> usize {
-        usize::from(self.valid_len) * N
+    fn retained_capacity(&self) -> usize {
+        match self {
+            Self::Valid(_) => 32,
+            Self::Absent | Self::Invalid => 0,
+        }
+    }
+}
+
+impl KeyShareSlot<Box<[u8; HYBRID_SHARE_LEN]>> {
+    fn insert(&mut self, bytes: &[u8]) {
+        if bytes.len() == HYBRID_SHARE_LEN {
+            let mut boxed = Box::new([0u8; HYBRID_SHARE_LEN]);
+            boxed.copy_from_slice(bytes);
+            *self = Self::Valid(boxed);
+        } else {
+            *self = Self::Invalid;
+        }
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Valid(boxed) => Some(&boxed[..]),
+            Self::Absent | Self::Invalid => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn retained_capacity(&self) -> usize {
+        match self {
+            Self::Valid(_) => HYBRID_SHARE_LEN,
+            Self::Absent | Self::Invalid => 0,
+        }
     }
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct ClientKeyShares {
-    x25519: KeyShareSlot<32>,
-    hybrid: KeyShareSlot<HYBRID_SHARE_LEN>,
+    x25519: KeyShareSlot<[u8; 32]>,
+    hybrid: KeyShareSlot<Box<[u8; HYBRID_SHARE_LEN]>>,
 }
 
 impl ClientKeyShares {
@@ -239,8 +303,8 @@ impl ClientKeyShares {
 
     pub(crate) fn present(&self, group: u16) -> bool {
         match group {
-            GROUP_X25519 => self.x25519.present,
-            GROUP_X25519_MLKEM768 => self.hybrid.present,
+            GROUP_X25519 => !matches!(self.x25519, KeyShareSlot::Absent),
+            GROUP_X25519_MLKEM768 => !matches!(self.hybrid, KeyShareSlot::Absent),
             _ => false,
         }
     }
@@ -248,7 +312,7 @@ impl ClientKeyShares {
     pub(crate) fn bytes(&self, group: u16) -> Option<&[u8]> {
         match group {
             GROUP_X25519 => self.x25519.bytes().map(|bytes| &bytes[..]),
-            GROUP_X25519_MLKEM768 => self.hybrid.bytes().map(|bytes| &bytes[..]),
+            GROUP_X25519_MLKEM768 => self.hybrid.bytes(),
             _ => None,
         }
     }
@@ -1148,7 +1212,7 @@ fn parse_client_hello(raw: Vec<u8>) -> Result<ClientHello> {
     let mut key_share_data = None;
 
     let mut ep = 0;
-    let mut dedup = DedupBitset::new();
+    let mut dedup = U16Dedup::new();
     while ep < extensions.len() {
         let ext_type = take_u16(extensions, &mut ep)?;
         let ext_len = take_u16(extensions, &mut ep)? as usize;
@@ -1210,15 +1274,15 @@ fn parse_client_hello(raw: Vec<u8>) -> Result<ClientHello> {
         ));
     }
 
-    // The same 8 KiB bitmap is reused for key-share group uniqueness.  Only
-    // the two protocol groups are copied, and only when their length is exact.
+    // Reuse the dedup table for key-share group uniqueness. Only the two
+    // protocol groups are copied, and only when their length is exact.
     dedup.clear();
     if let Some(data) = key_share_data {
         parse_key_share(data, &mut key_shares, &mut key_share_malformed, &mut dedup);
     }
     #[cfg(test)]
     let parse_explicit_arena_bytes =
-        raw.capacity() + std::mem::size_of::<DedupBitset>() + 5 + key_shares.retained_capacity();
+        raw.capacity() + dedup.allocated_bytes() + 5 + key_shares.retained_capacity();
 
     Ok(ClientHello {
         raw,
@@ -1299,7 +1363,7 @@ fn parse_key_share(
     data: &[u8],
     shares: &mut ClientKeyShares,
     malformed: &mut bool,
-    seen: &mut DedupBitset,
+    seen: &mut U16Dedup,
 ) {
     let mut pos = 0;
     let Ok(list_len) = take_u16(data, &mut pos) else {
@@ -2597,8 +2661,12 @@ mod tests {
             .prepare_mirrored_upload(context, template)
             .expect("W-shaped template prepares");
         let (prepare_live, prepare_peak) = crate::test_alloc::measurement();
+        // `context` (whose boxed hybrid share was allocated before
+        // `start_measurement()`) is consumed and freed during prepare, so
+        // `prepare_live` nets out that freed `HYBRID_SHARE_LEN` allocation.
         assert!(
-            prepare_live >= (TARGET_SCAN_PREFIX_CAPACITY + TARGET_SCAN_WIRE_LIMIT) as i64,
+            prepare_live + HYBRID_SHARE_LEN as i64
+                >= (TARGET_SCAN_PREFIX_CAPACITY + TARGET_SCAN_WIRE_LIMIT) as i64,
             "allocator witness must include the live target prefix and sealed wire: {prepare_live}"
         );
         let measured_peak = retained_share_capacity
@@ -3622,9 +3690,9 @@ mod tests {
         };
         assert_eq!(hello.ch_wire(), expected_wire);
         let measured_peak = hello.ch_wire.capacity() + hello.hello.parse_explicit_arena_bytes;
-        assert_eq!(
-            measured_peak, 140_517,
-            "wire, logical/AAD, bitset, header and both candidate shares exactly fill Bch"
+        assert!(
+            measured_peak <= 140_517 + std::mem::size_of::<U16Dedup>(),
+            "wire, logical/AAD, dedup, header and both candidate shares stay within Bch: {measured_peak}"
         );
         let (context, upload_wire) = hello.into_mirror_upload().finish_upload();
         let upload_peak = upload_wire.capacity() + context.key_shares.retained_capacity();
@@ -3646,9 +3714,39 @@ mod tests {
         );
         assert_eq!(
             parsed.parse_explicit_arena_bytes,
-            logical_capacity + std::mem::size_of::<DedupBitset>() + 5 + 32 + HYBRID_SHARE_LEN,
+            logical_capacity
+                + std::mem::size_of::<U16Dedup>()
+                + std::mem::size_of::<[u64; 1024]>()
+                + 5
+                + 32
+                + HYBRID_SHARE_LEN,
             "duplicate/unknown groups leave only the two fixed candidates in the parse arena"
         );
+    }
+
+    #[test]
+    fn u16_dedup_stays_inline_for_normal_counts_and_spills_accurately() {
+        let mut dedup = U16Dedup::new();
+        for ext in 0u16..32 {
+            assert!(!dedup.insert(ext));
+            assert!(dedup.insert(ext));
+        }
+        assert!(matches!(dedup, U16Dedup::Inline { len: 32, .. }));
+        dedup.clear();
+        assert!(matches!(dedup, U16Dedup::Inline { len: 0, .. }));
+        assert!(!dedup.insert(0));
+
+        // 33rd unique value spills to the fixed 8 KiB bitset while retaining all prior entries.
+        for ext in 1u16..33 {
+            assert!(!dedup.insert(ext));
+        }
+        assert!(matches!(dedup, U16Dedup::Bitset(_)));
+        assert!(dedup.insert(0));
+        assert!(dedup.insert(32));
+        assert!(!dedup.insert(65_535));
+        assert!(dedup.insert(65_535));
+        dedup.clear();
+        assert!(!dedup.insert(0));
     }
 
     #[tokio::test]

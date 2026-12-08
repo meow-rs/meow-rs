@@ -425,7 +425,15 @@ impl AsyncRead for VisionServerConn {
                         control_frame_bytes += n;
                     }
 
-                    let header = this.reader.finish_header();
+                    let header = match this.reader.finish_header() {
+                        Ok(header) => header,
+                        Err(other) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("vision server: unknown padding command {other}"),
+                            )));
+                        }
+                    };
                     if let Some(uuid) = header.uuid {
                         // Deliberate hardening over xray v26.3.27: upstream
                         // degrades a wrong first-frame UUID into pass-through
@@ -438,12 +446,6 @@ impl AsyncRead for VisionServerConn {
                                 "vision server: padding UUID mismatch",
                             )));
                         }
-                    }
-                    if PaddingCommand::try_from(header.command).is_err() {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("vision server: unknown padding command {}", header.command),
-                        )));
                     }
                 }
                 PaddingReadPhase::Content {
@@ -458,43 +460,11 @@ impl AsyncRead for VisionServerConn {
                     }
                     let filled_before = buf.filled().len();
                     let n = {
-                        let seed = buf
-                            .initialized()
-                            .len()
-                            .saturating_sub(filled_before)
-                            .min(want);
-                        let mut bounded = buf.take(want);
-                        if seed != 0 {
-                            // The child starts at the parent's unfilled cursor;
-                            // the seed prefix is exactly the region the parent
-                            // already knows to be initialized.
-                            unsafe { bounded.assume_init(seed) };
-                        }
-                        let start = bounded.filled().as_ptr();
-                        let capacity = bounded.capacity();
+                        let mut bounded = ReadBuf::new(buf.initialize_unfilled_to(want));
                         match Pin::new(&mut *this.inner).poll_read(cx, &mut bounded) {
                             Poll::Pending => return Poll::Pending,
                             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                            Poll::Ready(Ok(())) => {
-                                assert_eq!(
-                                    bounded.filled().as_ptr(),
-                                    start,
-                                    "AsyncRead implementation replaced the bounded ReadBuf"
-                                );
-                                assert!(
-                                    bounded.capacity() <= capacity,
-                                    "bounded ReadBuf grew beyond the parent's unfilled region"
-                                );
-                                let initialized = bounded.initialized().len();
-                                let filled = bounded.filled().len();
-                                if initialized != 0 {
-                                    // The checked child cursors describe a
-                                    // contiguous prefix of the parent's current
-                                    // unfilled region.
-                                    unsafe { buf.assume_init(initialized) };
-                                }
-                                filled
-                            }
+                            Poll::Ready(Ok(())) => bounded.filled().len(),
                         }
                     };
                     if n == 0 {
@@ -538,19 +508,11 @@ impl AsyncRead for VisionServerConn {
                         continue;
                     }
 
-                    let parsed = match this.reader.complete_frame(command) {
-                        Ok(parsed) => parsed,
-                        Err(other) => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("vision server: unknown padding command {other}"),
-                            )));
-                        }
-                    };
-                    if let Err(error) = this.finish_inbound_frame(parsed) {
+                    this.reader.complete_frame(command);
+                    if let Err(error) = this.finish_inbound_frame(command) {
                         return Poll::Ready(Err(error));
                     }
-                    if parsed == PaddingCommand::Continue {
+                    if command == PaddingCommand::Continue {
                         empty_control_frames += 1;
                         if empty_control_frames >= 8
                             || control_frame_bytes >= EMPTY_CONTROL_FRAME_BYTE_BUDGET

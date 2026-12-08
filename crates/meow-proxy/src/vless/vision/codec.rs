@@ -78,7 +78,7 @@ impl TryFrom<u8> for PaddingCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaddingFrameHeader {
     pub(crate) uuid: Option<[u8; UUID_LEN]>,
-    pub(crate) command: u8,
+    pub(crate) command: PaddingCommand,
     pub(crate) content_len: usize,
     pub(crate) padding_len: usize,
 }
@@ -89,12 +89,12 @@ pub(crate) enum PaddingReadPhase {
         need_uuid: bool,
     },
     Content {
-        command: u8,
+        command: PaddingCommand,
         remaining_content: usize,
         remaining_padding: usize,
     },
     Padding {
-        command: u8,
+        command: PaddingCommand,
         remaining_padding: usize,
     },
     Through,
@@ -166,10 +166,10 @@ impl PaddingReader {
         }
     }
 
-    /// Consume the completed fixed-size header and enter the content/padding
-    /// phase described by it.  UUID verification is role policy and is left
-    /// to the caller.
-    pub(crate) fn finish_header(&mut self) -> PaddingFrameHeader {
+    /// Consume the completed fixed-size header, validate the padding command,
+    /// and enter the content/padding phase described by it.  UUID verification
+    /// is role policy and is left to the caller.
+    pub(crate) fn finish_header(&mut self) -> Result<PaddingFrameHeader, u8> {
         let PaddingReadPhase::Header { need_uuid } = self.phase else {
             unreachable!("finish_header outside header phase");
         };
@@ -182,7 +182,7 @@ impl PaddingReader {
         } else {
             (None, 0)
         };
-        let command = self.header[offset];
+        let command = PaddingCommand::try_from(self.header[offset])?;
         let content_len =
             u16::from_be_bytes([self.header[offset + 1], self.header[offset + 2]]) as usize;
         let padding_len =
@@ -202,12 +202,12 @@ impl PaddingReader {
             }
         };
 
-        PaddingFrameHeader {
+        Ok(PaddingFrameHeader {
             uuid,
             command,
             content_len,
             padding_len,
-        }
+        })
     }
 
     pub(crate) fn consume_content(&mut self, n: usize) {
@@ -253,15 +253,12 @@ impl PaddingReader {
     }
 
     /// Finish a frame after its declared content and padding have both been
-    /// consumed.  Unknown commands are reported without changing state; the
-    /// role-specific caller closes the connection in that case.
-    pub(crate) fn complete_frame(&mut self, command: u8) -> Result<PaddingCommand, u8> {
-        let parsed = PaddingCommand::try_from(command)?;
-        self.phase = match parsed {
+    /// consumed.
+    pub(crate) fn complete_frame(&mut self, command: PaddingCommand) {
+        self.phase = match command {
             PaddingCommand::Continue => PaddingReadPhase::Header { need_uuid: false },
             PaddingCommand::End | PaddingCommand::Direct => PaddingReadPhase::Through,
         };
-        Ok(parsed)
     }
 }
 

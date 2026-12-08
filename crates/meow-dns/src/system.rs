@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 
 type ServerList = Arc<[SocketAddr]>;
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "macos")), test))]
 const RESOLV_CONF_CACHE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
