@@ -67,10 +67,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use parking_lot::Mutex;
 use smol_str::SmolStr;
 
 use super::muxcool::{
@@ -96,63 +94,71 @@ pub const MAX_PAYLOAD_LEN: usize = MAX_UDP_PAYLOAD;
 /// Real XUDP clients only ever use sid 0.
 pub const MAX_SESSIONS: usize = 128;
 
-const XUDP_POOL_SHARDS: usize = 4;
-const XUDP_POOL_SLABS_PER_SHARD: usize = 4;
-const XUDP_POOL_SLAB_LEN: usize = 16 * 1024;
+const XUDP_SLAB_SLOTS: usize = 4;
+const XUDP_SLAB_LEN: usize = 16 * 1024;
 
-struct XudpSlabShard {
-    slots: [Option<BytesMut>; XUDP_POOL_SLABS_PER_SHARD],
+/// Lock-free per-connection slab ring for steady-state zero-allocation `Bytes`
+/// framing. Slots stay zero-length tails; freezing a split-off prefix hands
+/// ownership to the queued datagram, and `try_reclaim` recycles the slab once
+/// in-flight datagrams drop.
+struct SlabPool {
+    slots: [Option<BytesMut>; XUDP_SLAB_SLOTS],
     next: usize,
 }
 
-impl XudpSlabShard {
+impl SlabPool {
     const fn new() -> Self {
         Self {
-            slots: [const { None }; XUDP_POOL_SLABS_PER_SHARD],
+            slots: [const { None }; XUDP_SLAB_SLOTS],
             next: 0,
         }
     }
 
-    fn checkout(&mut self, len: usize) -> Option<BytesMut> {
-        for offset in 0..XUDP_POOL_SLABS_PER_SHARD {
-            let index = (self.next + offset) % XUDP_POOL_SLABS_PER_SHARD;
-            if self.slots[index].is_none() {
-                self.slots[index] = Some(BytesMut::with_capacity(XUDP_POOL_SLAB_LEN));
+    fn checkout(&mut self, len: usize) -> BytesMut {
+        if len <= XUDP_SLAB_LEN {
+            for offset in 0..XUDP_SLAB_SLOTS {
+                let index = (self.next + offset) % XUDP_SLAB_SLOTS;
+                let tail =
+                    self.slots[index].get_or_insert_with(|| BytesMut::with_capacity(XUDP_SLAB_LEN));
+                debug_assert_eq!(tail.len(), 0);
+                if tail.capacity() < len && !tail.try_reclaim(len) {
+                    continue;
+                }
+                let rest = tail.split_off(len);
+                let out = std::mem::replace(tail, rest);
+                self.next = index;
+                return out;
             }
-            let tail = self.slots[index].as_mut()?;
-            debug_assert_eq!(tail.len(), 0);
-            if tail.capacity() < len && !tail.try_reclaim(len) {
-                continue;
-            }
-            let rest = tail.split_off(len);
-            let out = std::mem::replace(tail, rest);
-            self.next = index;
-            return Some(out);
         }
-        None
+        BytesMut::with_capacity(len)
     }
 }
 
-static XUDP_SLAB_POOL: [Mutex<XudpSlabShard>; XUDP_POOL_SHARDS] =
-    [const { Mutex::new(XudpSlabShard::new()) }; XUDP_POOL_SHARDS];
-static XUDP_POOL_NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+/// Reusable per-flow reply encoder sharing a lock-free slab ring so steady-state
+/// reply framing allocates nothing without a global mutex.
+pub struct XudpReplyEncoder(SlabPool);
 
-/// Exact-size writable backing for one XUDP datagram/frame. Pool slots stay
-/// zero-length tails: splitting first makes the returned prefix independently
-/// owned, while frozen `Bytes` in queues pin only their own slab region. When
-/// every fixed slot is pinned, exact allocation is the correct fallback —
-/// backpressure and queue limits belong to the listener, not the codec.
-fn xudp_frame_buffer(len: usize) -> BytesMut {
-    if len <= XUDP_POOL_SLAB_LEN {
-        let start = XUDP_POOL_NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % XUDP_POOL_SHARDS;
-        for offset in 0..XUDP_POOL_SHARDS {
-            let index = (start + offset) % XUDP_POOL_SHARDS;
-            if let Some(buf) = XUDP_SLAB_POOL[index].lock().checkout(len) {
-                return buf;
-            }
-        }
+impl Default for XudpReplyEncoder {
+    fn default() -> Self {
+        Self::new()
     }
-    BytesMut::with_capacity(len)
+}
+
+impl XudpReplyEncoder {
+    pub const fn new() -> Self {
+        Self(SlabPool::new())
+    }
+
+    pub fn encode_reply_keep_data(
+        &mut self,
+        session_id: u16,
+        source: Option<&XudpTarget>,
+        payload: &[u8],
+    ) -> Option<Bytes> {
+        let capacity = encoded_reply_keep_data_len(source, payload.len())?;
+        let out = self.0.checkout(capacity);
+        encode_reply_keep_data_into(out, session_id, source, payload)
+    }
 }
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -249,55 +255,22 @@ pub enum XudpFrame {
 // ─── Errors ─────────────────────────────────────────────────────────────────
 
 /// Every violation the codec or the session machine can hit. All of them
-/// are connection-fatal by contract: once one is observed the physical
-/// connection is garbage (or hostile) and must be closed — there is no
-/// frame-level recovery in Mux.Cool.
+/// are connection-fatal by contract: there is no frame-level recovery in
+/// Mux.Cool.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum XudpError {
-    #[error("xudp: meta_len {0} smaller than the 4-byte fixed header")]
-    MetaLenTooSmall(u16),
-    #[error("xudp: meta_len {0} exceeds the 512-byte cap")]
-    MetaLenTooLarge(u16),
-    #[error("xudp: payload_len {0} exceeds the 8192-byte cap")]
+    #[error("xudp: invalid meta_len {0} (must be in 4..={MAX_META_LEN})")]
+    InvalidMetaLen(u16),
+    #[error("xudp: payload_len {0} exceeds the {MAX_PAYLOAD_LEN}-byte cap")]
     PayloadTooLarge(u16),
-    #[error("xudp: unknown status {0:#04x}")]
-    UnknownStatus(u8),
-    #[error("xudp: unknown option bits {0:#04x}")]
-    UnknownOptionBits(u8),
-    #[error("xudp: Error bit on a {0} frame — defined only for End")]
-    MisplacedErrorBit(&'static str),
-    #[error("xudp: End frame carrying the Data bit desyncs the stream")]
-    EndWithData,
-    #[error("xudp: End/KeepAlive frame meta_len must be exactly 4, got {0}")]
-    BloatedControlFrame(u16),
-    #[error("xudp: New frame without room for network+address (meta_len {0})")]
-    TruncatedNewTarget(u16),
-    #[error("xudp: unknown network byte {0:#04x}")]
-    UnknownNetwork(u8),
-    #[error("xudp: TCP network on Keep frame target — XUDP serves UDP only")]
-    TcpKeepTarget,
-    #[error("xudp: truncated port/address block")]
-    TruncatedAddress,
-    #[error("xudp: unknown address type {0:#04x}")]
-    UnknownAddressType(u8),
-    #[error("xudp: empty domain address")]
-    EmptyDomain,
-    #[error("xudp: domain address is not valid UTF-8")]
-    InvalidDomainUtf8,
-    #[error(
-        "xudp: {0} trailing meta bytes after New target — only exactly 8 (GlobalID) are defined"
-    )]
-    BadNewTrailing(usize),
-    #[error("xudp: {0} trailing meta bytes after Keep target — none are defined")]
-    BadKeepTrailing(usize),
+    #[error("xudp: invalid frame: {0}")]
+    InvalidFrame(&'static str),
     #[error("xudp: TCP New on a UDP-only vision mux — the connection must die")]
     TcpNewNotPermitted,
     #[error("xudp: New for already-active session id {0}")]
     DuplicateSession(u16),
     #[error("xudp: active session count exceeds {MAX_SESSIONS}")]
     SessionLimitExceeded,
-    #[error("xudp: UDP is not permitted on this inbound")]
-    UdpNotPermitted,
 }
 
 // ─── Meta parsing (pure) ────────────────────────────────────────────────────
@@ -321,13 +294,13 @@ struct FrameHead {
 /// caller strict-checks the trailing remainder.
 fn parse_addr_port(b: &[u8]) -> Result<(XudpTarget, usize), XudpError> {
     if b.len() < 3 {
-        return Err(XudpError::TruncatedAddress);
+        return Err(XudpError::InvalidFrame("truncated port/address block"));
     }
     let port = u16::from_be_bytes([b[0], b[1]]);
     match b[2] {
         ATYPE_IPV4 => {
             if b.len() < 7 {
-                return Err(XudpError::TruncatedAddress);
+                return Err(XudpError::InvalidFrame("truncated IPv4 address"));
             }
             Ok((
                 XudpTarget {
@@ -339,7 +312,7 @@ fn parse_addr_port(b: &[u8]) -> Result<(XudpTarget, usize), XudpError> {
         }
         ATYPE_IPV6 => {
             if b.len() < 19 {
-                return Err(XudpError::TruncatedAddress);
+                return Err(XudpError::InvalidFrame("truncated IPv6 address"));
             }
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&b[3..19]);
@@ -353,18 +326,17 @@ fn parse_addr_port(b: &[u8]) -> Result<(XudpTarget, usize), XudpError> {
         }
         ATYPE_DOMAIN => {
             if b.len() < 4 {
-                return Err(XudpError::TruncatedAddress);
+                return Err(XudpError::InvalidFrame("truncated domain length"));
             }
             let len = b[3] as usize;
             if len == 0 {
-                return Err(XudpError::EmptyDomain);
+                return Err(XudpError::InvalidFrame("empty domain address"));
             }
             if b.len() < 4 + len {
-                return Err(XudpError::TruncatedAddress);
+                return Err(XudpError::InvalidFrame("truncated domain address"));
             }
-            let bytes = &b[4..4 + len];
-            let Ok(domain) = std::str::from_utf8(bytes) else {
-                return Err(XudpError::InvalidDomainUtf8);
+            let Ok(domain) = std::str::from_utf8(&b[4..4 + len]) else {
+                return Err(XudpError::InvalidFrame("domain address is not valid UTF-8"));
             };
             Ok((
                 XudpTarget {
@@ -374,7 +346,7 @@ fn parse_addr_port(b: &[u8]) -> Result<(XudpTarget, usize), XudpError> {
                 4 + len,
             ))
         }
-        other => Err(XudpError::UnknownAddressType(other)),
+        _ => Err(XudpError::InvalidFrame("unknown address type")),
     }
 }
 
@@ -390,10 +362,10 @@ fn parse_frame_meta(meta: &[u8]) -> Result<FrameHead, XudpError> {
         status,
         STATUS_NEW | STATUS_KEEP | STATUS_END | STATUS_KEEPALIVE
     ) {
-        return Err(XudpError::UnknownStatus(status));
+        return Err(XudpError::InvalidFrame("unknown status"));
     }
     if option & !(OPTION_DATA | OPTION_ERROR) != 0 {
-        return Err(XudpError::UnknownOptionBits(option));
+        return Err(XudpError::InvalidFrame("unknown option bits"));
     }
     let has_data = option & OPTION_DATA != 0;
     let error_bit = option & OPTION_ERROR != 0;
@@ -402,16 +374,16 @@ fn parse_frame_meta(meta: &[u8]) -> Result<FrameHead, XudpError> {
     match status {
         STATUS_NEW => {
             if error_bit {
-                return Err(XudpError::MisplacedErrorBit("New"));
+                return Err(XudpError::InvalidFrame("Error bit on New frame"));
             }
             // network byte + minimum port/atype/IPv4 address = 1+2+1+4.
             if rest.len() < 8 {
-                return Err(XudpError::TruncatedNewTarget(meta.len() as u16));
+                return Err(XudpError::InvalidFrame("truncated New target"));
             }
             let network = match rest[0] {
                 NETWORK_TCP => XudpNetwork::Tcp,
                 NETWORK_UDP => XudpNetwork::Udp,
-                other => return Err(XudpError::UnknownNetwork(other)),
+                _ => return Err(XudpError::InvalidFrame("unknown network byte")),
             };
             let (target, consumed) = parse_addr_port(&rest[1..])?;
             let trailing = &rest[1 + consumed..];
@@ -422,7 +394,11 @@ fn parse_frame_meta(meta: &[u8]) -> Result<FrameHead, XudpError> {
                     id.copy_from_slice(trailing);
                     Some(id)
                 }
-                n => return Err(XudpError::BadNewTrailing(n)),
+                _ => {
+                    return Err(XudpError::InvalidFrame(
+                        "unexpected trailing bytes after New target",
+                    ))
+                }
             };
             Ok(FrameHead {
                 session_id,
@@ -436,24 +412,23 @@ fn parse_frame_meta(meta: &[u8]) -> Result<FrameHead, XudpError> {
         }
         STATUS_KEEP => {
             if error_bit {
-                return Err(XudpError::MisplacedErrorBit("Keep"));
+                return Err(XudpError::InvalidFrame("Error bit on Keep frame"));
             }
             let (network, target) = if rest.is_empty() {
                 (None, None)
             } else {
-                // xray parses a Keep target only when byte4 == UDP; this
-                // server is UDP-only, so anything else in that position —
-                // TCP included — is a protocol violation, not a hint to
-                // ignore the bytes.
                 match rest[0] {
                     NETWORK_UDP => {}
-                    NETWORK_TCP => return Err(XudpError::TcpKeepTarget),
-                    other => return Err(XudpError::UnknownNetwork(other)),
+                    NETWORK_TCP => {
+                        return Err(XudpError::InvalidFrame("TCP network on Keep target"))
+                    }
+                    _ => return Err(XudpError::InvalidFrame("unknown network byte")),
                 }
                 let (target, consumed) = parse_addr_port(&rest[1..])?;
-                let trailing = &rest[1 + consumed..];
-                if !trailing.is_empty() {
-                    return Err(XudpError::BadKeepTrailing(trailing.len()));
+                if 1 + consumed != rest.len() {
+                    return Err(XudpError::InvalidFrame(
+                        "unexpected trailing bytes after Keep target",
+                    ));
                 }
                 (Some(XudpNetwork::Udp), Some(target))
             };
@@ -469,10 +444,10 @@ fn parse_frame_meta(meta: &[u8]) -> Result<FrameHead, XudpError> {
         }
         STATUS_END => {
             if has_data {
-                return Err(XudpError::EndWithData);
+                return Err(XudpError::InvalidFrame("End frame with Data bit"));
             }
             if !rest.is_empty() {
-                return Err(XudpError::BloatedControlFrame(meta.len() as u16));
+                return Err(XudpError::InvalidFrame("End frame with trailing meta"));
             }
             Ok(FrameHead {
                 session_id,
@@ -486,10 +461,12 @@ fn parse_frame_meta(meta: &[u8]) -> Result<FrameHead, XudpError> {
         }
         STATUS_KEEPALIVE => {
             if error_bit {
-                return Err(XudpError::MisplacedErrorBit("KeepAlive"));
+                return Err(XudpError::InvalidFrame("Error bit on KeepAlive frame"));
             }
             if !rest.is_empty() {
-                return Err(XudpError::BloatedControlFrame(meta.len() as u16));
+                return Err(XudpError::InvalidFrame(
+                    "KeepAlive frame with trailing meta",
+                ));
             }
             Ok(FrameHead {
                 session_id,
@@ -541,6 +518,7 @@ pub struct XudpDecoder {
     head: Option<FrameHead>,
     payload_len: usize,
     payload: Option<BytesMut>,
+    slab: SlabPool,
     ready: VecDeque<XudpFrame>,
 }
 
@@ -562,6 +540,7 @@ impl XudpDecoder {
             head: None,
             payload_len: 0,
             payload: None,
+            slab: SlabPool::new(),
             ready: VecDeque::new(),
         }
     }
@@ -599,11 +578,8 @@ impl XudpDecoder {
                     let len = u16::from_be_bytes(self.len_scratch) as usize;
                     match self.state {
                         DecodeState::MetaLen => {
-                            if len < 4 {
-                                return Err(XudpError::MetaLenTooSmall(len as u16));
-                            }
-                            if len > MAX_META_LEN {
-                                return Err(XudpError::MetaLenTooLarge(len as u16));
+                            if !(4..=MAX_META_LEN).contains(&len) {
+                                return Err(XudpError::InvalidMetaLen(len as u16));
                             }
                             self.meta_len = len;
                             self.meta_pos = 0;
@@ -614,7 +590,7 @@ impl XudpDecoder {
                                 return Err(XudpError::PayloadTooLarge(len as u16));
                             }
                             self.payload_len = len;
-                            self.payload = (len != 0).then(|| xudp_frame_buffer(len));
+                            self.payload = (len != 0).then(|| self.slab.checkout(len));
                             if len == 0 {
                                 self.emit_frame();
                                 self.state = DecodeState::MetaLen;
@@ -764,24 +740,12 @@ pub fn encoded_reply_keep_data_len(
     Some(2 + 4 + target_len + 2 + payload_len)
 }
 
-/// Encode a reply frame: Keep+Data on the session the client opened —
-/// the server never sends New (xray `NewResponseWriter` is born with
-/// `followup=true`). `source` is the reply's real source address as the
-/// tunnel observed it; supplying it matters on sessions whose per-packet
-/// targets change, where a bare reply is ambiguous to the client. `None`
-/// encodes the bare meta_len=4 form, which clients read as "from the
-/// session default target".
-///
-/// Returns `None` — the wiring drops and counts the datagram, per spec —
-/// when the payload exceeds the 8192 cap or the source address cannot be
-/// represented. Oversize datagrams are never split across frames.
-pub fn encode_reply_keep_data(
+fn encode_reply_keep_data_into(
+    mut out: BytesMut,
     session_id: u16,
     source: Option<&XudpTarget>,
     payload: &[u8],
 ) -> Option<Bytes> {
-    let capacity = encoded_reply_keep_data_len(source, payload.len())?;
-    let mut out = xudp_frame_buffer(capacity);
     out.put_u16(0); // meta_len placeholder, patched below
     out.put_u16(session_id);
     out.put_u8(STATUS_KEEP);
@@ -794,6 +758,25 @@ pub fn encode_reply_keep_data(
     out.put_u16(payload.len() as u16);
     out.put_slice(payload);
     Some(out.freeze())
+}
+
+/// Encode a reply frame: Keep+Data on the session the client opened.
+///
+/// Returns `None` when the payload exceeds the 8192 cap or the source address
+/// cannot be represented. For steady-state zero-allocation encoding on a hot
+/// flow, prefer [`XudpReplyEncoder::encode_reply_keep_data`].
+pub fn encode_reply_keep_data(
+    session_id: u16,
+    source: Option<&XudpTarget>,
+    payload: &[u8],
+) -> Option<Bytes> {
+    let capacity = encoded_reply_keep_data_len(source, payload.len())?;
+    encode_reply_keep_data_into(
+        BytesMut::with_capacity(capacity),
+        session_id,
+        source,
+        payload,
+    )
 }
 
 /// Encode an End frame — how the server tears a session down: after the
@@ -893,44 +876,33 @@ struct SessionState {
 /// wiring layer. Session ids are never validated against 0 — xray clients
 /// only use sid 0, but generic Mux.Cool clients allocate freely and both
 /// shapes are legal.
+#[derive(Default)]
 pub struct XudpServer {
-    udp_permitted: bool,
     sessions: HashMap<u16, SessionState>,
 }
 
 impl XudpServer {
-    /// `udp_permitted` is the `udp: false` judgement primitive: with the
-    /// listener configured to refuse UDP, every frame — whatever its
-    /// shape — is connection-fatal. The primary enforcement point is the
-    /// VLESS request layer (a `udp: false` inbound rejects command 0x03
-    /// before any XUDP byte arrives); this is the codec-level backstop.
-    pub fn new(udp_permitted: bool) -> Self {
-        Self {
-            udp_permitted,
-            sessions: HashMap::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn active_session_count(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn active_session_count(&self) -> usize {
         self.sessions.len()
     }
 
-    /// Whether a session id is currently open — exposed for wiring-side
-    /// flow bookkeeping.
-    pub fn has_session(&self, session_id: u16) -> bool {
+    #[cfg(test)]
+    pub(crate) fn has_session(&self, session_id: u16) -> bool {
         self.sessions.contains_key(&session_id)
     }
 
-    /// The session's default target, for wiring that keys flows by it.
-    pub fn default_target(&self, session_id: u16) -> Option<&XudpTarget> {
+    #[cfg(test)]
+    pub(crate) fn default_target(&self, session_id: u16) -> Option<&XudpTarget> {
         self.sessions.get(&session_id).map(|s| &s.default_target)
     }
 
     /// Consume one decoded frame. Errors are connection-fatal.
     pub fn handle_frame(&mut self, frame: XudpFrame) -> Result<Option<XudpAction>, XudpError> {
-        if !self.udp_permitted {
-            return Err(XudpError::UdpNotPermitted);
-        }
         match frame {
             XudpFrame::New {
                 session_id,
@@ -1283,15 +1255,12 @@ mod tests {
 
     #[test]
     fn meta_len_over_512_is_rejected_before_allocation() {
-        // 0x0201 = 513: the cap fires at the length field itself.
-        assert_eq!(feed_err(&[0x02, 0x01]), XudpError::MetaLenTooLarge(513));
-        // 512 exactly passes the cap — the bytes then fail strict parsing,
-        // proving the boundary is inclusive.
+        assert_eq!(feed_err(&[0x02, 0x01]), XudpError::InvalidMetaLen(513));
         let mut junk = vec![0x02, 0x00];
         junk.extend_from_slice(&[0u8; 512]);
         let err = feed_err(&junk);
         assert!(
-            !matches!(err, XudpError::MetaLenTooLarge(_)),
+            !matches!(err, XudpError::InvalidMetaLen(_)),
             "512 must pass the cap: {err}"
         );
     }
@@ -1300,56 +1269,48 @@ mod tests {
     fn meta_len_below_4_is_rejected() {
         assert_eq!(
             feed_err(&[0x00, 0x03, 0, 0, 0]),
-            XudpError::MetaLenTooSmall(3)
+            XudpError::InvalidMetaLen(3)
         );
-        assert_eq!(feed_err(&[0x00, 0x00]), XudpError::MetaLenTooSmall(0));
+        assert_eq!(feed_err(&[0x00, 0x00]), XudpError::InvalidMetaLen(0));
     }
 
     #[test]
     fn payload_len_over_8192_is_rejected() {
-        // Valid bare Keep+Data meta, then an oversized payload length.
         let mut bytes = client_encode::frame(0, 0x02, 0x01, &[], None);
         bytes.extend_from_slice(&8193u16.to_be_bytes());
         assert_eq!(feed_err(&bytes), XudpError::PayloadTooLarge(8193));
 
-        // 8192 exactly is the inclusive boundary — accepted.
         let payload = vec![0u8; 8192];
         let bytes = client_encode::keep_data(0, None, &payload);
         let frames = decode_all(&bytes);
         assert_eq!(frames.len(), 1);
     }
 
-    // ─── Decoder strictness: shape violations ───────────────────────────
-
     #[test]
     fn unknown_status_is_rejected() {
         let bytes = client_encode::frame(0, 0x05, 0x00, &[], None);
-        assert_eq!(feed_err(&bytes), XudpError::UnknownStatus(0x05));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
         let bytes = client_encode::frame(0, 0x00, 0x00, &[], None);
-        assert_eq!(feed_err(&bytes), XudpError::UnknownStatus(0x00));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
     }
 
     #[test]
     fn unknown_option_bits_are_rejected() {
         let bytes = client_encode::frame(0, 0x02, 0x04, &[], None);
-        assert_eq!(feed_err(&bytes), XudpError::UnknownOptionBits(0x04));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
         let bytes = client_encode::frame(0, 0x02, 0x83, &[], None);
-        assert_eq!(feed_err(&bytes), XudpError::UnknownOptionBits(0x83));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
     }
 
     #[test]
     fn error_bit_outside_end_is_rejected() {
-        // Keep + Error
         let target = client_encode::udp_target_meta(53, 0x01, &[1, 1, 1, 1]);
         let bytes = client_encode::frame(0, 0x02, 0x02, &[], None);
-        assert_eq!(feed_err(&bytes), XudpError::MisplacedErrorBit("Keep"));
-        // New + Error
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
         let bytes = client_encode::frame(0, 0x01, 0x02, &target, None);
-        assert_eq!(feed_err(&bytes), XudpError::MisplacedErrorBit("New"));
-        // KeepAlive + Error
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
         let bytes = client_encode::frame(0, 0x04, 0x02, &[], None);
-        assert_eq!(feed_err(&bytes), XudpError::MisplacedErrorBit("KeepAlive"));
-        // End + Error is the one legal position.
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
         let frames = decode_all(&client_encode::end(7, true));
         assert_eq!(
             frames,
@@ -1363,44 +1324,38 @@ mod tests {
     #[test]
     fn end_with_data_bit_is_rejected() {
         let bytes = client_encode::frame(0, 0x03, 0x01, &[], Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::EndWithData);
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
     }
 
     #[test]
     fn control_frames_with_extra_meta_are_rejected() {
-        // End with trailing meta bytes.
         let bytes = client_encode::frame(0, 0x03, 0x00, &[0xff], None);
-        assert_eq!(feed_err(&bytes), XudpError::BloatedControlFrame(5));
-        // KeepAlive ditto.
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
         let bytes = client_encode::frame(0, 0x04, 0x00, &[0xff, 0xff], None);
-        assert_eq!(feed_err(&bytes), XudpError::BloatedControlFrame(6));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
     }
 
     #[test]
     fn new_frame_strictness() {
         let target = client_encode::udp_target_meta(53, 0x01, &[8, 8, 8, 8]);
 
-        // Trailing bytes other than exactly 8 (GlobalID) are rejected.
         let mut extra = target.clone();
         extra.extend_from_slice(&[0u8; 7]);
         let bytes = client_encode::frame(0, 0x01, 0x01, &extra, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::BadNewTrailing(7));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
         let mut extra = target.clone();
         extra.extend_from_slice(&[0u8; 9]);
         let bytes = client_encode::frame(0, 0x01, 0x01, &extra, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::BadNewTrailing(9));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
 
-        // Unknown network byte.
         let mut bad_net = vec![0x03u8];
         bad_net.extend_from_slice(&target[1..]);
         let bytes = client_encode::frame(0, 0x01, 0x01, &bad_net, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::UnknownNetwork(0x03));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
 
-        // New without room for the target.
         let bytes = client_encode::frame(0, 0x01, 0x01, &[0x02, 0x00], Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::TruncatedNewTarget(6));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
 
-        // TCP network parses fine — the session layer owns the kill.
         let mut tcp = vec![0x01u8];
         tcp.extend_from_slice(&target[1..]);
         let bytes = client_encode::frame(0, 0x01, 0x01, &tcp, Some(b"x"));
@@ -1413,72 +1368,64 @@ mod tests {
 
     #[test]
     fn keep_frame_strictness() {
-        // TCP network byte in target position is a violation, not silently ignored.
         let mut extra = vec![0x01u8];
         extra.extend_from_slice(&53u16.to_be_bytes());
         extra.push(0x01);
         extra.extend_from_slice(&[1, 1, 1, 1]);
         let bytes = client_encode::frame(0, 0x02, 0x01, &extra, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::TcpKeepTarget);
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
 
-        // Garbage network byte.
         let mut extra = vec![0x07u8];
         extra.extend_from_slice(&53u16.to_be_bytes());
         extra.push(0x01);
         extra.extend_from_slice(&[1, 1, 1, 1]);
         let bytes = client_encode::frame(0, 0x02, 0x01, &extra, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::UnknownNetwork(0x07));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
 
-        // Trailing bytes after a valid Keep target.
         let mut extra = client_encode::udp_target_meta(53, 0x01, &[1, 1, 1, 1]);
         extra.push(0x00);
         let bytes = client_encode::frame(0, 0x02, 0x01, &extra, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::BadKeepTrailing(1));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
     }
 
     #[test]
     fn address_strictness() {
-        // Unknown atype.
         let mut extra = vec![0x02u8];
         extra.extend_from_slice(&53u16.to_be_bytes());
         extra.push(0x09);
         extra.extend_from_slice(&[1, 2, 3, 4]);
         let bytes = client_encode::frame(0, 0x02, 0x01, &extra, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::UnknownAddressType(0x09));
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
 
-        // Truncated IPv4.
         let mut extra = vec![0x02u8];
         extra.extend_from_slice(&53u16.to_be_bytes());
         extra.push(0x01);
         extra.extend_from_slice(&[1, 2, 3]);
         let bytes = client_encode::frame(0, 0x02, 0x01, &extra, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::TruncatedAddress);
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
 
-        // Empty domain.
         let mut extra = vec![0x02u8];
         extra.extend_from_slice(&53u16.to_be_bytes());
         extra.push(0x02);
         extra.push(0x00);
         let bytes = client_encode::frame(0, 0x02, 0x01, &extra, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::EmptyDomain);
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
 
-        // Truncated domain.
         let mut extra = vec![0x02u8];
         extra.extend_from_slice(&53u16.to_be_bytes());
         extra.push(0x02);
         extra.push(10);
         extra.extend_from_slice(b"abc");
         let bytes = client_encode::frame(0, 0x02, 0x01, &extra, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::TruncatedAddress);
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
 
-        // Non-UTF-8 domain.
         let mut extra = vec![0x02u8];
         extra.extend_from_slice(&53u16.to_be_bytes());
         extra.push(0x02);
         extra.push(2);
         extra.extend_from_slice(&[0xff, 0xfe]);
         let bytes = client_encode::frame(0, 0x02, 0x01, &extra, Some(b"x"));
-        assert_eq!(feed_err(&bytes), XudpError::InvalidDomainUtf8);
+        assert!(matches!(feed_err(&bytes), XudpError::InvalidFrame(_)));
     }
 
     #[test]
@@ -1537,7 +1484,7 @@ mod tests {
         let err = decoder
             .feed(&bytes)
             .expect_err("the trailing garbage is fatal");
-        assert_eq!(err, XudpError::MetaLenTooLarge(513));
+        assert_eq!(err, XudpError::InvalidMetaLen(513));
         let frame = decoder.next_frame().expect("the valid frame survives");
         assert!(matches!(frame, XudpFrame::New { .. }));
         assert!(decoder.next_frame().is_none());
@@ -1610,7 +1557,7 @@ mod tests {
 
     #[test]
     fn session_lifecycle_new_keep_end() {
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
 
         // xray style: New+Data — the first datagram rides the New frame.
         let action = server
@@ -1683,7 +1630,7 @@ mod tests {
 
     #[test]
     fn keep_target_override_does_not_change_the_default() {
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
         server
             .handle_frame(new_ipv4_frame(0, [8, 8, 8, 8], 53, None))
             .unwrap();
@@ -1728,7 +1675,7 @@ mod tests {
 
     #[test]
     fn tcp_new_kills_the_connection() {
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
         let err = server
             .handle_frame(XudpFrame::New {
                 session_id: 0,
@@ -1748,7 +1695,7 @@ mod tests {
 
     #[test]
     fn duplicate_active_new_is_rejected_but_new_after_end_is_fine() {
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
         server
             .handle_frame(new_ipv4_frame(0, [8, 8, 8, 8], 53, None))
             .unwrap();
@@ -1770,7 +1717,7 @@ mod tests {
 
     #[test]
     fn unknown_sid_keep_data_gets_an_end_reply_and_drops() {
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
         let action = server
             .handle_frame(XudpFrame::Keep {
                 session_id: 42,
@@ -1804,7 +1751,7 @@ mod tests {
 
     #[test]
     fn keepalive_never_produces_an_action() {
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
         assert_eq!(
             server
                 .handle_frame(XudpFrame::KeepAlive {
@@ -1827,7 +1774,7 @@ mod tests {
 
     #[test]
     fn multi_session_interleaving_stays_isolated() {
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
         server
             .handle_frame(new_ipv4_frame(1, [8, 8, 8, 8], 53, None))
             .unwrap();
@@ -1873,7 +1820,7 @@ mod tests {
 
     #[test]
     fn session_cap_is_enforced() {
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
         for sid in 0..MAX_SESSIONS as u16 {
             server
                 .handle_frame(new_ipv4_frame(sid, [10, 0, 0, 1], 53, None))
@@ -1887,18 +1834,8 @@ mod tests {
     }
 
     #[test]
-    fn udp_not_permitted_rejects_everything() {
-        // Constructed with udp: false, even a perfect New frame is fatal.
-        let mut server = XudpServer::new(false);
-        let err = server
-            .handle_frame(new_ipv4_frame(0, [8, 8, 8, 8], 53, None))
-            .expect_err("udp:false must reject");
-        assert_eq!(err, XudpError::UdpNotPermitted);
-    }
-
-    #[test]
     fn global_id_parsed_but_migration_ignored() {
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
         // Two sequential sessions (via End) with the same GlobalID do not
         // migrate anything: the first session is simply gone.
         let gid = [7u8; 8];
@@ -1947,7 +1884,7 @@ mod tests {
 
         let mut decoder = XudpDecoder::new();
         decoder.feed(&bytes).unwrap();
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
         let mut actions = Vec::new();
         while let Some(frame) = decoder.next_frame() {
             if let Some(action) = server.handle_frame(frame).unwrap() {
@@ -2232,7 +2169,7 @@ mod tests {
 
         let mut decoder = XudpDecoder::new();
         decoder.feed(&stream).unwrap();
-        let mut server = XudpServer::new(true);
+        let mut server = XudpServer::new();
         let mut actions = Vec::new();
         while let Some(frame) = decoder.next_frame() {
             if let Some(action) = server.handle_frame(frame).unwrap() {

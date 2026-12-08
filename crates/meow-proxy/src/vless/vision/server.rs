@@ -12,7 +12,9 @@ use std::task::{Context, Poll};
 
 use meow_common::ProxyConn;
 use meow_transport::Stream;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::codec::{
     capped_padding_len, encode_padding_frame_with_padding_len, PaddingCommand, PaddingReadPhase,
@@ -113,7 +115,8 @@ impl VisionServerConn {
         self.write_raw
     }
 
-    pub fn padding_write_active(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn padding_write_active(&self) -> bool {
         self.write_padding
     }
 
@@ -321,6 +324,7 @@ impl VisionServerConn {
         take
     }
 
+    #[cfg(test)]
     fn build_camouflage_frame(&mut self) -> bool {
         if !self.write_padding || self.pending_write.is_some() || self.write_terminated {
             return false;
@@ -334,7 +338,8 @@ impl VisionServerConn {
     /// Emit one empty-content camouflage frame while padding is active.
     /// Normal server traffic never needs this; it exists for codec-level
     /// interoperability with peers and tests that exercise the xray form.
-    pub async fn write_camouflage_frame(&mut self) -> io::Result<()> {
+    #[cfg(test)]
+    pub(crate) async fn write_camouflage_frame(&mut self) -> io::Result<()> {
         if !self.build_camouflage_frame() {
             return Ok(());
         }

@@ -15,30 +15,11 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::super::conn::VlessConn;
 use super::codec::{
-    build_padding_frame, COMMAND_PADDING_CONTINUE, COMMAND_PADDING_DIRECT, COMMAND_PADDING_END,
-    PADDING_HEADER_LEN, TLS13_CIPHER_SUITES, TLS13_SUPPORTED_VERSIONS_EXT, TLS_APPLICATION_DATA,
-    TLS_CLIENT_HELLO, TLS_FILTER_PACKETS, TLS_HANDSHAKE, TLS_MAJOR, TLS_SERVER_HELLO, UUID_LEN,
+    build_padding_frame, PaddingCommand, PaddingReadPhase, PaddingReader, COMMAND_PADDING_CONTINUE,
+    COMMAND_PADDING_DIRECT, COMMAND_PADDING_END, PADDING_SCRATCH_LEN, TLS13_CIPHER_SUITES,
+    TLS13_SUPPORTED_VERSIONS_EXT, TLS_APPLICATION_DATA, TLS_CLIENT_HELLO, TLS_FILTER_PACKETS,
+    TLS_HANDSHAKE, TLS_MAJOR, TLS_SERVER_HELLO, UUID_LEN,
 };
-
-enum ReadState {
-    Header {
-        buf: Vec<u8>,
-        need_uuid: bool,
-    },
-    /// Terminal clean EOF — latched so repeated `poll_read`s stay cheap and
-    /// do not re-emit the mid-frame debug notes.
-    Eof,
-    Content {
-        command: u8,
-        remaining_content: usize,
-        remaining_padding: usize,
-    },
-    Padding {
-        command: u8,
-        remaining_padding: usize,
-    },
-    Through,
-}
 
 struct PendingWrite {
     frame: Vec<u8>,
@@ -51,7 +32,8 @@ struct PendingWrite {
 pub struct VisionConn {
     inner: VlessConn,
     user_uuid: [u8; UUID_LEN],
-    read_state: ReadState,
+    reader: PaddingReader,
+    padding_scratch: [u8; PADDING_SCRATCH_LEN],
     write_pending: Option<PendingWrite>,
     write_padding: bool,
     write_sent_uuid: bool,
@@ -62,7 +44,6 @@ pub struct VisionConn {
     /// Vision server accepts, instead of DIRECT (issue #495).
     raw_write_capable: bool,
     read_tls_filter: ServerHelloFilter,
-    vision_entered: bool,
     /// First-packet markers: the construction timestamp plus one-shot
     /// latches.  The first completed payload write and the first delivered
     /// read log the ms since construction, so a churn run can split the
@@ -79,10 +60,8 @@ impl VisionConn {
         Self {
             inner,
             user_uuid,
-            read_state: ReadState::Header {
-                buf: Vec::with_capacity(PADDING_HEADER_LEN),
-                need_uuid: true,
-            },
+            reader: PaddingReader::new(),
+            padding_scratch: [0u8; PADDING_SCRATCH_LEN],
             write_pending: None,
             write_padding: true,
             write_sent_uuid: false,
@@ -90,16 +69,10 @@ impl VisionConn {
             write_direct_enabled: false,
             raw_write_capable,
             read_tls_filter: ServerHelloFilter::new(),
-            vision_entered: false,
             created_at: Instant::now(),
             logged_first_write: false,
             logged_first_read: false,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn vision_entered(&self) -> bool {
-        self.vision_entered
     }
 
     fn drain_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<usize>>> {
@@ -142,7 +115,6 @@ impl VisionConn {
             buf.len() >= 3 && buf[0] == TLS_APPLICATION_DATA && buf[1] == TLS_MAJOR;
         if contains_tls_handshake {
             self.write_seen_tls = true;
-            self.vision_entered = true;
         }
 
         let padding_tls = self.write_seen_tls;
@@ -305,245 +277,146 @@ fn tls_server_hello_cipher_suite(record: &[u8]) -> Option<u16> {
 
 impl AsyncRead for VisionConn {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
         loop {
-            let state = std::mem::replace(&mut self.read_state, ReadState::Through);
-            match state {
-                ReadState::Eof => {
-                    self.read_state = ReadState::Eof;
-                    return Poll::Ready(Ok(()));
-                }
-                ReadState::Through => {
-                    self.read_state = ReadState::Through;
+            match this.reader.phase() {
+                PaddingReadPhase::Eof => return Poll::Ready(Ok(())),
+                PaddingReadPhase::Through => {
                     let filled_before = buf.filled().len();
-                    let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+                    let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
                     if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > filled_before {
-                        self.note_first_read();
+                        this.note_first_read();
                     }
                     return poll;
                 }
-                ReadState::Header {
-                    buf: mut h,
-                    need_uuid,
-                } => {
-                    let need = if need_uuid {
-                        PADDING_HEADER_LEN
-                    } else {
-                        PADDING_HEADER_LEN - UUID_LEN
-                    };
-                    while h.len() < need {
-                        let mut tmp = [0u8; PADDING_HEADER_LEN];
-                        let want = (need - h.len()).min(tmp.len());
-                        let mut rb = ReadBuf::new(&mut tmp[..want]);
-                        match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
-                            Poll::Pending => {
-                                self.read_state = ReadState::Header { buf: h, need_uuid };
-                                return Poll::Pending;
+                PaddingReadPhase::Header { need_uuid } => {
+                    while !this.reader.header_complete() {
+                        let n = {
+                            let mut rb = ReadBuf::new(this.reader.header_write_buf());
+                            match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                                Poll::Pending => return Poll::Pending,
+                                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                                Poll::Ready(Ok(())) => rb.filled().len(),
                             }
-                            Poll::Ready(Err(e)) => {
-                                self.read_state = ReadState::Header { buf: h, need_uuid };
-                                return Poll::Ready(Err(e));
-                            }
-                            Poll::Ready(Ok(())) => {
-                                let n = rb.filled().len();
-                                if n == 0 {
-                                    // Vision has no end-of-stream marker: a
-                                    // peer finishes by simply closing the
-                                    // transport, possibly mid-padding. Xray
-                                    // and mihomo surface this as io.EOF, so
-                                    // report a clean EOF and let the relay
-                                    // take the graceful shutdown path.
-                                    if h.is_empty() && need_uuid {
-                                        tracing::debug!(
-                                            "vision: EOF before first padding \
-                                             frame (server closed without data)"
-                                        );
-                                    } else if !h.is_empty() {
-                                        tracing::debug!(
-                                            partial = h.len(),
-                                            need,
-                                            "vision: EOF mid padding header \
-                                             (treated as clean close)"
-                                        );
-                                    }
-                                    self.read_state = ReadState::Eof;
-                                    return Poll::Ready(Ok(()));
-                                }
-                                h.extend_from_slice(rb.filled());
-                            }
-                        }
-                    }
-
-                    let offset = if need_uuid {
-                        if h[..UUID_LEN] != self.user_uuid {
-                            self.read_state = ReadState::Header { buf: h, need_uuid };
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "vision: server responded with unknown UUID",
-                            )));
-                        }
-                        UUID_LEN
-                    } else {
-                        0
-                    };
-                    let command = h[offset];
-                    let content_len = u16::from_be_bytes([h[offset + 1], h[offset + 2]]) as usize;
-                    let padding_len = u16::from_be_bytes([h[offset + 3], h[offset + 4]]) as usize;
-                    tracing::debug!(
-                        command,
-                        content_len,
-                        padding_len,
-                        need_uuid,
-                        "XTLS Vision read padding"
-                    );
-                    self.read_state = ReadState::Content {
-                        command,
-                        remaining_content: content_len,
-                        remaining_padding: padding_len,
-                    };
-                }
-                ReadState::Content {
-                    command,
-                    mut remaining_content,
-                    remaining_padding,
-                } => {
-                    if remaining_content == 0 {
-                        self.read_state = ReadState::Padding {
-                            command,
-                            remaining_padding,
                         };
-                        continue;
-                    }
-                    if buf.remaining() == 0 {
-                        self.read_state = ReadState::Content {
-                            command,
-                            remaining_content,
-                            remaining_padding,
-                        };
-                        return Poll::Ready(Ok(()));
-                    }
-
-                    let mut tmp = vec![0u8; remaining_content.min(buf.remaining()).min(8192)];
-                    let mut rb = ReadBuf::new(&mut tmp);
-                    match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
-                        Poll::Pending => {
-                            self.read_state = ReadState::Content {
-                                command,
-                                remaining_content,
-                                remaining_padding,
-                            };
-                            return Poll::Pending;
-                        }
-                        Poll::Ready(Err(e)) => {
-                            self.read_state = ReadState::Content {
-                                command,
-                                remaining_content,
-                                remaining_padding,
-                            };
-                            return Poll::Ready(Err(e));
-                        }
-                        Poll::Ready(Ok(())) => {
-                            let n = rb.filled().len();
-                            if n == 0 {
-                                // See the Header-state EOF arm: a mid-frame
-                                // FIN is still a clean close — the bytes
-                                // already delivered remain valid.
+                        if n == 0 {
+                            // Vision has no end-of-stream marker: a peer finishes
+                            // by closing the transport, possibly mid-padding.
+                            if this.reader.header_filled() == 0 && need_uuid {
                                 tracing::debug!(
-                                    command,
-                                    remaining_content,
-                                    "vision: EOF mid padded content \
-                                     (treated as clean close)"
+                                    "vision: EOF before first padding frame \
+                                     (server closed without data)"
                                 );
-                                self.read_state = ReadState::Eof;
-                                return Poll::Ready(Ok(()));
+                            } else if this.reader.header_filled() > 0 {
+                                tracing::debug!(
+                                    partial = this.reader.header_filled(),
+                                    "vision: EOF mid padding header (treated as clean close)"
+                                );
                             }
-                            remaining_content -= n;
-                            self.filter_server_tls(rb.filled());
-                            buf.put_slice(rb.filled());
-                            self.note_first_read();
-                            self.read_state = if remaining_content == 0 {
-                                ReadState::Padding {
-                                    command,
-                                    remaining_padding,
-                                }
-                            } else {
-                                ReadState::Content {
-                                    command,
-                                    remaining_content,
-                                    remaining_padding,
-                                }
-                            };
+                            this.reader.set_eof();
                             return Poll::Ready(Ok(()));
                         }
-                    }
-                }
-                ReadState::Padding {
-                    command,
-                    mut remaining_padding,
-                } => {
-                    while remaining_padding > 0 {
-                        let mut tmp = [0u8; 1024];
-                        let want = remaining_padding.min(tmp.len());
-                        let mut rb = ReadBuf::new(&mut tmp[..want]);
-                        match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
-                            Poll::Pending => {
-                                self.read_state = ReadState::Padding {
-                                    command,
-                                    remaining_padding,
-                                };
-                                return Poll::Pending;
-                            }
-                            Poll::Ready(Err(e)) => {
-                                self.read_state = ReadState::Padding {
-                                    command,
-                                    remaining_padding,
-                                };
-                                return Poll::Ready(Err(e));
-                            }
-                            Poll::Ready(Ok(())) => {
-                                let n = rb.filled().len();
-                                if n == 0 {
-                                    tracing::debug!(
-                                        command,
-                                        remaining_padding,
-                                        "vision: EOF mid padding \
-                                         (treated as clean close)"
-                                    );
-                                    self.read_state = ReadState::Eof;
-                                    return Poll::Ready(Ok(()));
-                                }
-                                remaining_padding -= n;
-                            }
-                        }
+                        this.reader.note_header_bytes(n);
                     }
 
-                    self.read_state = match command {
-                        COMMAND_PADDING_CONTINUE => ReadState::Header {
-                            buf: Vec::with_capacity(PADDING_HEADER_LEN - UUID_LEN),
-                            need_uuid: false,
-                        },
-                        COMMAND_PADDING_END => ReadState::Through,
-                        COMMAND_PADDING_DIRECT => {
-                            if !self.enable_inner_raw_read_passthrough() {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::Unsupported,
-                                    "vision: server sent DIRECT but this transport cannot switch \
-                                     reads to raw (Vision needs raw TCP with tls or REALITY)",
-                                )));
-                            }
-                            tracing::debug!("XTLS Vision direct passthrough enabled");
-                            ReadState::Through
-                        }
-                        other => {
+                    let header = match this.reader.finish_header() {
+                        Ok(header) => header,
+                        Err(other) => {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 format!("vision: unknown padding command {other}"),
                             )));
                         }
                     };
+                    if let Some(uuid) = header.uuid {
+                        if uuid != this.user_uuid {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "vision: server responded with unknown UUID",
+                            )));
+                        }
+                    }
+                    tracing::debug!(
+                        command = ?header.command,
+                        content_len = header.content_len,
+                        padding_len = header.padding_len,
+                        need_uuid,
+                        "XTLS Vision read padding"
+                    );
+                }
+                PaddingReadPhase::Content {
+                    remaining_content, ..
+                } => {
+                    if buf.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let want = remaining_content.min(buf.remaining());
+                    let filled_len = {
+                        let dst = buf.initialize_unfilled_to(want);
+                        let mut rb = ReadBuf::new(dst);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => rb.filled().len(),
+                        }
+                    };
+                    if filled_len == 0 {
+                        tracing::debug!(
+                            remaining_content,
+                            "vision: EOF mid padded content (treated as clean close)"
+                        );
+                        this.reader.set_eof();
+                        return Poll::Ready(Ok(()));
+                    }
+                    let start = buf.filled().len();
+                    buf.advance(filled_len);
+                    this.reader.consume_content(filled_len);
+                    this.filter_server_tls(&buf.filled()[start..start + filled_len]);
+                    this.note_first_read();
+                    return Poll::Ready(Ok(()));
+                }
+                PaddingReadPhase::Padding {
+                    command,
+                    mut remaining_padding,
+                } => {
+                    while remaining_padding > 0 {
+                        let want = remaining_padding.min(this.padding_scratch.len());
+                        let mut rb = ReadBuf::new(&mut this.padding_scratch[..want]);
+                        match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Ready(Ok(())) => {
+                                let n = rb.filled().len();
+                                if n == 0 {
+                                    tracing::debug!(
+                                        command = ?command,
+                                        remaining_padding,
+                                        "vision: EOF mid padding (treated as clean close)"
+                                    );
+                                    this.reader.set_eof();
+                                    return Poll::Ready(Ok(()));
+                                }
+                                this.reader.consume_padding(n);
+                                remaining_padding -= n;
+                            }
+                        }
+                    }
+
+                    if command == PaddingCommand::Direct {
+                        if !this.enable_inner_raw_read_passthrough() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "vision: server sent DIRECT but this transport cannot switch \
+                                 reads to raw (Vision needs raw TCP with tls or REALITY)",
+                            )));
+                        }
+                        tracing::debug!("XTLS Vision direct passthrough enabled");
+                    }
+                    this.reader.complete_frame(command);
                 }
             }
         }
@@ -621,6 +494,7 @@ impl ProxyConn for VisionConn {}
 
 #[cfg(test)]
 mod tests {
+    use super::super::codec::PADDING_HEADER_LEN;
     use super::*;
     use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
