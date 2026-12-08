@@ -2842,7 +2842,7 @@ fn parse_hysteria2(
         .get("server")
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("hysteria2[{name}]: missing server"))?;
-    let ports = optional_nonempty_str(config, "ports");
+    let ports = parse_hy2_ports(name, config.get("ports"))?;
     if let Some(ports) = &ports {
         validate_hy2_ports(name, ports)?;
     }
@@ -3112,6 +3112,36 @@ fn hy2_dial_port(
     ports.and_then(first_hy2_port).ok_or_else(|| {
         format!("hysteria2[{name}]: missing port — set 'port' or a concrete 'ports' range")
     })
+}
+
+/// Parse hysteria2 `ports` — accepts a port/range string or a bare unsigned
+/// integer scalar (matching mihomo's weak decoder, e.g. `ports: 443`), treats
+/// absent/null/whitespace-only string as unset, and rejects any other type
+/// explicitly instead of silently disabling port hopping (issue #1068).
+#[cfg(feature = "hysteria2")]
+fn parse_hy2_ports(
+    name: &str,
+    value: Option<&serde_json::Value>,
+) -> std::result::Result<Option<String>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    match value {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Some(u.to_string()))
+            } else {
+                Err(format!("hysteria2[{name}]: invalid ports"))
+            }
+        }
+        _ => Err(format!(
+            "hysteria2[{name}]: 'ports' must be a port string or integer"
+        )),
+    }
 }
 
 /// First concrete port in a validated `ports` spec; `None` for the `*`/`all`
@@ -5630,16 +5660,34 @@ fn parse_vmess(
         ));
     }
 
-    // alterId: warn-and-coerce to 0
-    let alter_id = config
-        .get("alterId")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+    // alterId: accept non-negative integer or numeric string (e.g. vmess:// URIs);
+    // warn-and-coerce > 0 to 0 per ADR-0002, and carry the configured value onto
+    // the adapter so a legacy-only server failing AEAD header decode surfaces an
+    // explicit unsupported-alterId error at runtime (issue #1044).
+    let alter_id = match config.get("alterId").filter(|v| !v.is_null()) {
+        None => 0,
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| "vmess: alterId must be a non-negative integer".to_string())?,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                0
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map_err(|_| "vmess: alterId must be a non-negative integer".to_string())?
+            }
+        }
+        Some(_) => {
+            return Err("vmess: alterId must be a non-negative integer".to_string());
+        }
+    };
     if alter_id > 0 {
         tracing::warn!(
             proxy = %name,
             "vmess: alterId={alter_id} is deprecated and coerced to 0; \
-             AEAD header mode is always used"
+             AEAD header mode is always used (legacy-only alterId > 0 servers are unsupported)"
         );
     }
 
@@ -5750,8 +5798,7 @@ fn parse_vmess(
         }
     }
 
-    #[cfg_attr(not(feature = "mux"), allow(unused_mut))]
-    let mut adapter = meow_proxy::VmessAdapter::new(
+    let adapter = meow_proxy::VmessAdapter::new(
         name,
         server,
         port,
@@ -5760,11 +5807,13 @@ fn parse_vmess(
         udp,
         chain,
         Arc::clone(dialer),
-    );
+    )
+    .with_coerced_alter_id(alter_id);
     #[cfg(feature = "mux")]
-    if let Some(mux_options) = parse_mux_options(name, config)? {
-        adapter = adapter.with_mux(mux_options);
-    }
+    let adapter = match parse_mux_options(name, config)? {
+        Some(mux_options) => adapter.with_mux(mux_options),
+        None => adapter,
+    };
     #[cfg(not(feature = "mux"))]
     parse_mux_options(name, config)?;
 
@@ -10491,5 +10540,83 @@ tls: true
             .err()
             .expect("connect_over on a dns leaf must fail");
         assert!(err.to_string().contains("dns"), "{err}");
+    }
+
+    #[cfg(feature = "hysteria2")]
+    #[test]
+    fn hy2_ports_bare_integer_accepted_and_invalid_types_rejected() {
+        // Bare integer scalar `ports: 443` must enable hopping (and even satisfy
+        // dial port derivation when `port:` is omitted — issue #1068).
+        let int_only = proxy_config(
+            "name: hy2-int-ports\n\
+             type: hysteria2\n\
+             server: 1.2.3.4\n\
+             ports: 443\n\
+             password: secret",
+        );
+        let parsed = parse_proxy(&int_only).expect("bare integer ports: 443 must parse");
+        assert_eq!(parsed.addr(), "1.2.3.4:443");
+
+        let both = proxy_config(
+            "name: hy2-both\n\
+             type: hysteria2\n\
+             server: 1.2.3.4\n\
+             port: 9443\n\
+             ports: 443\n\
+             password: secret",
+        );
+        let parsed_both = parse_proxy(&both).expect("port + integer ports must parse");
+        assert_eq!(parsed_both.addr(), "1.2.3.4:9443");
+
+        for bad in ["0", "70000", "-1", "443.5", "true", "[443, 8443]", "{a: 1}"] {
+            let yaml = format!(
+                "name: hy2-bad\n\
+                 type: hysteria2\n\
+                 server: 1.2.3.4\n\
+                 port: 9443\n\
+                 ports: {bad}\n\
+                 password: secret"
+            );
+            let node = proxy_config(&yaml);
+            assert!(
+                parse_proxy(&node).is_err(),
+                "invalid hysteria2 ports '{bad}' must error instead of silently disabling hopping"
+            );
+        }
+    }
+
+    #[cfg(feature = "vmess")]
+    #[test]
+    fn vmess_alter_id_parses_non_negative_and_rejects_invalid() {
+        for ok in ["0", "1", "\"1\"", "\"\""] {
+            let yaml = format!(
+                "name: vm-ok\n\
+                 type: vmess\n\
+                 server: 1.2.3.4\n\
+                 port: 443\n\
+                 uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n\
+                 alterId: {ok}\n\
+                 cipher: auto"
+            );
+            assert!(
+                parse_proxy(&proxy_config(&yaml)).is_ok(),
+                "alterId: {ok} must parse"
+            );
+        }
+        for bad in ["-1", "\"bad\"", "true", "[1]"] {
+            let yaml = format!(
+                "name: vm-bad\n\
+                 type: vmess\n\
+                 server: 1.2.3.4\n\
+                 port: 443\n\
+                 uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n\
+                 alterId: {bad}\n\
+                 cipher: auto"
+            );
+            assert!(
+                parse_proxy(&proxy_config(&yaml)).is_err(),
+                "alterId: {bad} must fail"
+            );
+        }
     }
 }

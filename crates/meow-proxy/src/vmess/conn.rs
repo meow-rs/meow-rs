@@ -1,8 +1,33 @@
+use std::io;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::body::BodyCipher;
 use super::header::{read_aead_response_header, response_body_keys, Security};
 use crate::tasked_duplex::TaskedDuplex;
+
+/// Format a VMess AEAD response-header decode failure, adding an explicit
+/// unsupported-protocol explanation when the node was configured with a
+/// deprecated `alterId > 0` that meow-rs coerced to 0 (issue #1044).
+pub(super) fn format_response_header_error(e: &io::Error, coerced_alter_id: u64) -> io::Error {
+    if coerced_alter_id > 0 {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "vmess: response header decode failed ({e}); legacy VMess \
+                 (alterId={coerced_alter_id}) is unsupported — meow-rs only \
+                 supports AEAD (alterId=0)"
+            ),
+        )
+    } else {
+        io::Error::new(
+            e.kind(),
+            format!("vmess: response header decode failed: {e}"),
+        )
+    }
+}
 
 /// Spawn a VMess relay task that handles AEAD body record framing.
 ///
@@ -28,6 +53,7 @@ pub fn spawn_vmess_relay(
     req_key: [u8; 16],
     req_iv: [u8; 16],
     resp_v: u8,
+    coerced_alter_id: u64,
 ) -> TaskedDuplex {
     let (resp_body_key, resp_body_iv) = response_body_keys(&req_key, &req_iv);
     let mut read_cipher = BodyCipher::from_response_keys(security, &resp_body_key, &resp_body_iv);
@@ -35,6 +61,8 @@ pub fn spawn_vmess_relay(
     let (client, proxy) = tokio::io::duplex(32768);
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (mut proxy_rd, mut proxy_wr) = tokio::io::split(proxy);
+    let read_error: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
+    let read_error_tx = Arc::clone(&read_error);
 
     // Upstream: consume the response header, then stream → decrypt →
     // proxy_wr. This runs concurrently with the write side: a conformant
@@ -52,7 +80,9 @@ pub fn spawn_vmess_relay(
         if let Err(e) =
             read_aead_response_header(&mut rd, &resp_body_key, &resp_body_iv, resp_v).await
         {
-            tracing::warn!("vmess: response header decode failed: {e}");
+            let err = format_response_header_error(&e, coerced_alter_id);
+            tracing::warn!("{err}");
+            *read_error_tx.lock() = Some(err);
             let _ = proxy_wr.shutdown().await;
             return false;
         }
@@ -124,7 +154,7 @@ pub fn spawn_vmess_relay(
         }
     });
 
-    TaskedDuplex::new(client, read_abort, write_task)
+    TaskedDuplex::new(client, read_abort, write_task).with_read_error(read_error)
 }
 
 #[cfg(test)]
@@ -146,6 +176,7 @@ mod tests {
             req_key,
             req_iv,
             resp_v,
+            0,
         );
 
         app.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
@@ -185,6 +216,7 @@ mod tests {
             req_key,
             req_iv,
             0x5a,
+            0,
         );
         drop(app);
 
@@ -218,8 +250,14 @@ mod tests {
         let req_iv = [0x22; 16];
         let resp_v = 0x5a;
         let (transport, mut server) = tokio::io::duplex(4096);
-        let mut app =
-            spawn_vmess_relay(Box::new(transport), Security::None, req_key, req_iv, resp_v);
+        let mut app = spawn_vmess_relay(
+            Box::new(transport),
+            Security::None,
+            req_key,
+            req_iv,
+            resp_v,
+            0,
+        );
 
         // Client half-closes its write direction (e.g. request fully sent).
         app.shutdown().await.unwrap();
@@ -262,8 +300,14 @@ mod tests {
         let req_iv = [0x22; 16];
         let resp_v = 0x5a;
         let (transport, mut server) = tokio::io::duplex(4096);
-        let mut app =
-            spawn_vmess_relay(Box::new(transport), Security::None, req_key, req_iv, resp_v);
+        let mut app = spawn_vmess_relay(
+            Box::new(transport),
+            Security::None,
+            req_key,
+            req_iv,
+            resp_v,
+            0,
+        );
 
         // Server answers the response header, then half-closes its send
         // direction while continuing to read uploads.
@@ -319,8 +363,14 @@ mod tests {
             let req_iv = [0x22; 16];
             let resp_v = 0x5a;
             let (transport, mut server) = tokio::io::duplex(4096);
-            let mut app =
-                spawn_vmess_relay(Box::new(transport), Security::None, req_key, req_iv, resp_v);
+            let mut app = spawn_vmess_relay(
+                Box::new(transport),
+                Security::None,
+                req_key,
+                req_iv,
+                resp_v,
+                0,
+            );
 
             server
                 .write_all(&seal_response_header(&req_key, &req_iv, resp_v))
@@ -356,5 +406,61 @@ mod tests {
                 .await
                 .expect_err("writes must fail once the session is dead");
         }
+    }
+
+    /// Issue #1044: when a VMess node configured with legacy `alterId > 0`
+    /// fails AEAD response-header decode (e.g. legacy-only server resets or
+    /// closes the connection), the read side surfaces an explicit
+    /// `ErrorKind::Unsupported` error instead of a silent EOF.
+    #[tokio::test]
+    async fn response_header_decode_failure_surfaces_legacy_alter_id_error() {
+        let req_key = [0x11; 16];
+        let req_iv = [0x22; 16];
+        let (transport, mut server) = tokio::io::duplex(4096);
+        let mut app = spawn_vmess_relay(
+            Box::new(transport),
+            Security::Aes128Gcm,
+            req_key,
+            req_iv,
+            0x5a,
+            1,
+        );
+
+        server.shutdown().await.unwrap();
+        let mut buf = [0u8; 16];
+        let err = app
+            .read(&mut buf)
+            .await
+            .expect_err("header decode failure must surface an error, not clean EOF");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        let msg = err.to_string();
+        assert!(msg.contains("alterId=1"), "missing alterId in: {msg}");
+        assert!(msg.contains("AEAD"), "missing AEAD note in: {msg}");
+    }
+
+    #[tokio::test]
+    async fn response_header_decode_failure_without_legacy_alter_id_surfaces_io_error() {
+        let req_key = [0x11; 16];
+        let req_iv = [0x22; 16];
+        let (transport, mut server) = tokio::io::duplex(4096);
+        let mut app = spawn_vmess_relay(
+            Box::new(transport),
+            Security::Aes128Gcm,
+            req_key,
+            req_iv,
+            0x5a,
+            0,
+        );
+
+        server.shutdown().await.unwrap();
+        let mut buf = [0u8; 16];
+        let err = app
+            .read(&mut buf)
+            .await
+            .expect_err("header decode failure must surface an error, not clean EOF");
+        assert_ne!(err.kind(), io::ErrorKind::Unsupported);
+        let msg = err.to_string();
+        assert!(msg.contains("response header decode failed"), "msg: {msg}");
+        assert!(!msg.contains("alterId"), "unexpected alterId in: {msg}");
     }
 }

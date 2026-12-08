@@ -151,7 +151,7 @@ Upstream rules in `rules/common/` plus `logic/` and `provider/`. Rust rules in `
 | IN-NAME         | Yes      | No          | No            | **Gap** — requires named listeners |
 | IN-USER         | Yes      | No          | No            | **Gap** |
 | DSCP            | Yes      | Yes (enum)  | No            | **Gap** — parser |
-| PROCESS-NAME    | Yes      | Yes         | Yes           | **Partial** — `RuleMatchHelper.find_process` is a no-op `Box<dyn Fn()>`; platform lookup not wired |
+| PROCESS-NAME    | Yes      | Yes         | Yes           | OK — platform lookup wired (procfs / libproc / IPHlpAPI) with `find-process-mode` (`strict`/`always`/`off`) |
 | PROCESS-PATH    | Yes      | Yes (enum)  | No            | **Gap** |
 | NETWORK         | Yes      | Yes         | Yes           | OK |
 | UID             | Yes      | Yes (enum)  | No            | **Gap** — Linux only |
@@ -353,7 +353,7 @@ These surfaced during the audit and warrant engineer follow-up even before new f
 
 1. **`routes.rs` debug print (line 115)**: `get_proxies` emits a `DEBUG from_proxy ...` via `eprintln!` on every request. Hot-path log spam; replace with `tracing::debug!` or remove.
 2. **API auth bypass**: `AppState.secret` carries `#[allow(dead_code)]` — the REST API is unauthenticated even when `secret` is configured. Security regression vs upstream.
-3. **`RuleMatchHelper.find_process`**: `Box<dyn Fn()>` with no arguments, no return value. Process-name matching silently does nothing. Either wire up real platform lookup (netlink on Linux, `libproc` on macOS) or surface an error for `PROCESS-NAME` rules.
+3. **`RuleMatchHelper.find_process`**: *(resolved)* Wired to platform socket-table lookup (procfs on Linux, `libproc` on macOS, `IPHlpAPI` on Windows) and governed by `find-process-mode` (`strict` / `always` / `off`).
 4. **GEOIP parser gap**: `parse_rule` returns an error for `GEOIP`. Users who put GEOIP rules in YAML will get config-load failures. Shared `Arc<MaxMindDB>` needs to be threaded through the parser, not bolted on separately.
 5. **Rule-providers `interval`**: implemented for HTTP providers since M1.D-5 (background refresh task); ignored with a warning for `file` providers and rejected for `inline`.
 6. **Hosts trie**: allocated in `Resolver::new` but never populated from config.
