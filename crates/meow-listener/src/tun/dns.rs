@@ -222,9 +222,13 @@ impl DnsGuard {
             let _ = (addrs.dns, addrs.own);
             match windows::backup() {
                 Ok(backup) => {
-                    if let Err(e) = windows::set_all() {
-                        warn!("tun dns-guard: failed to set DNS: {e}");
-                    }
+                    let backup = match windows::set_all(&backup) {
+                        Ok(owned) => owned,
+                        Err(e) => {
+                            warn!("tun dns-guard: failed to set DNS: {e}");
+                            String::new()
+                        }
+                    };
                     windows::clear_dns_cache();
                     debug!("tun dns-guard: DNS set to 127.0.0.1 / ::1 (loopback)");
                     Ok(Some(Self {
@@ -672,12 +676,113 @@ mod windows {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    /// Set IPv4 DNS to `127.0.0.1` and IPv6 DNS to `::1` on all adapters.
-    ///
-    /// `Set-DnsClientServerAddress` auto-detects the address family from
-    /// the IP format, so `127.0.0.1` only touches IPv4 and `::1` only
-    /// touches IPv6.
-    pub(super) fn set_all() -> std::io::Result<()> {
+    /// A backup entry is the sole install scope. The line is preserved
+    /// verbatim so a confirmed write can be encoded back into exactly the
+    /// backup shape restore already consumes.
+    struct InstallEntry<'a> {
+        line: &'a str,
+        guid: &'a str,
+        family: &'static str,
+        loopback: &'static str,
+        mode: &'a str,
+        servers: &'a str,
+    }
+
+    fn install_entries(backup: &str) -> Vec<InstallEntry<'_>> {
+        let (v4, v6) = match backup.split_once(IPV6_SEPARATOR) {
+            Some((v4, v6)) => (v4, v6),
+            None => (backup, ""),
+        };
+        let mut entries = Vec::new();
+        for (family, loopback, section) in [("IPv4", "127.0.0.1", v4), ("IPv6", "::1", v6)] {
+            for line in section
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                let mut parts = line.splitn(4, '|');
+                let (Some(guid), Some(_alias), Some(mode), Some(servers)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let guid = guid.trim().trim_matches(|c| c == '{' || c == '}');
+                if guid.is_empty() || !matches!(mode, "static" | "auto") {
+                    continue;
+                }
+                entries.push(InstallEntry {
+                    line,
+                    guid,
+                    family,
+                    loopback,
+                    mode,
+                    servers,
+                });
+            }
+        }
+        entries
+    }
+
+    /// Exact loopback static configuration predates this run and is user
+    /// configuration. It needs no write and, crucially, must not be claimed
+    /// as a successful takeover merely because its bytes already match.
+    fn needs_injection(entry: &InstallEntry<'_>) -> bool {
+        let servers: Vec<&str> = entry
+            .servers
+            .split(',')
+            .map(str::trim)
+            .filter(|server| !server.is_empty())
+            .collect();
+        !(entry.mode == "static" && servers.len() == 1 && servers[0] == entry.loopback)
+    }
+
+    /// One GUID-keyed write block per sampled adapter/family. The block
+    /// resolves the current index from the stable GUID immediately before
+    /// writing; it never re-enumerates aliases as a way to expand scope.
+    /// Each entry reports exactly one machine-readable outcome so failed
+    /// writes are filtered out of the restore set in place.
+    fn build_install_script(entries: &[InstallEntry<'_>]) -> String {
+        use std::fmt::Write as _;
+        let mut script = String::new();
+        for entry in entries.iter().filter(|entry| needs_injection(entry)) {
+            let _ = writeln!(
+                script,
+                "$a = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ \"$($_.InterfaceGuid)\".Trim('{{','}}') -ieq '{}' }} | Select-Object -First 1; if ($null -eq $a) {{ Write-Output 'MEOW-DNS-INSTALL|MISS|{}|{}' }} else {{ try {{ Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses ('{}') -ErrorAction Stop; Write-Output 'MEOW-DNS-INSTALL|OK|{}|{}' }} catch {{ Write-Output 'MEOW-DNS-INSTALL|FAIL|{}|{}' }} }}",
+                escape_arg(entry.guid),
+                escape_arg(entry.guid),
+                entry.family,
+                entry.loopback,
+                escape_arg(entry.guid),
+                entry.family,
+                escape_arg(entry.guid),
+                entry.family,
+            );
+        }
+        script
+    }
+
+    fn encode_successful_backup(entries: &[InstallEntry<'_>], stdout: &str) -> String {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for entry in entries.iter().filter(|entry| needs_injection(entry)) {
+            let marker = format!("MEOW-DNS-INSTALL|OK|{}|{}", entry.guid, entry.family);
+            if stdout.lines().any(|line| line.trim() == marker) {
+                if entry.family == "IPv4" {
+                    v4.push(entry.line);
+                } else {
+                    v6.push(entry.line);
+                }
+            }
+        }
+        format!("{}\n{IPV6_SEPARATOR}\n{}", v4.join("\n"), v6.join("\n"))
+    }
+
+    /// Set IPv4 DNS to `127.0.0.1` and IPv6 DNS to `::1`, but only on the
+    /// GUID/family entries present in the backup. The returned string is the
+    /// original backup filtered in place to entries whose writes confirmed
+    /// success; unwritten, missing and failed entries are never claimed by
+    /// teardown.
+    pub(super) fn set_all(backup: &str) -> std::io::Result<String> {
         // Clean up any leftover firewall rule from the previous approach.
         let _ = Command::new("powershell")
             .args([
@@ -689,29 +794,22 @@ mod windows {
             ])
             .output();
 
-        // Step 1: set IPv4 DNS to 127.0.0.1 on all adapters that have DNS.
-        set_dns_on_all("127.0.0.1", "IPv4")?;
-
-        // Step 2: set IPv6 DNS to ::1 on all adapters that have DNS.
-        set_dns_on_all("::1", "IPv6")?;
-
-        Ok(())
-    }
-
-    fn set_dns_on_all(addr: &str, family: &str) -> std::io::Result<()> {
-        let cmd = format!(
-            r#"Get-DnsClientServerAddress -AddressFamily {family} -ErrorAction SilentlyContinue | Where-Object {{$_.ServerAddresses.Count -gt 0}} | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ServerAddresses ('{addr}') -ErrorAction SilentlyContinue }}"#
-        );
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &cmd])
-            .output()?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if !stderr.is_empty() {
-                return Err(std::io::Error::other(stderr));
-            }
+        let entries = install_entries(backup);
+        let script = build_install_script(&entries);
+        if script.is_empty() {
+            return Ok(String::new());
         }
-        Ok(())
+        let output = run_powershell_stdin(&script)?;
+        if !output.status.success() {
+            super::warn!(
+                "tun dns-guard: adapter DNS install batch exited with {}; claiming only confirmed entries",
+                output.status
+            );
+        }
+        Ok(encode_successful_backup(
+            &entries,
+            &String::from_utf8_lossy(&output.stdout),
+        ))
     }
 
     /// Flush the Windows DNS client cache so stale entries don't
@@ -924,6 +1022,41 @@ public static class MeowInterfaceDns {
                 .collect();
             assert_eq!(commands.len(), 1);
             assert!(commands[0].contains("-ieq 'G2'"));
+        }
+
+        #[test]
+        fn install_script_is_bound_to_backup_guid_entries() {
+            let backup = format!(
+                "G1|Ethernet|static|8.8.8.8\nG2|Wi-Fi|auto|\n{IPV6_SEPARATOR}\nG1|Ethernet|auto|"
+            );
+            let entries = install_entries(&backup);
+            let script = build_install_script(&entries);
+            assert_eq!(script.matches("MEOW-DNS-INSTALL|OK|").count(), 3);
+            assert!(script.contains("-ieq 'G1'"));
+            assert!(script.contains("-ieq 'G2'"));
+            assert!(script.contains("('127.0.0.1')"));
+            assert!(script.contains("('::1')"));
+            assert!(
+                !script.contains("Get-DnsClientServerAddress -AddressFamily"),
+                "install must not re-enumerate the live DNS interface set"
+            );
+        }
+
+        #[test]
+        fn successful_backup_filters_failed_and_preexisting_loopback_entries() {
+            let backup = format!(
+                "G1|Ethernet|static|8.8.8.8\nG2|Wi-Fi|static|127.0.0.1\nG3|USB|auto|\n{IPV6_SEPARATOR}\nG1|Ethernet|auto|"
+            );
+            let entries = install_entries(&backup);
+            // G2 already equals the injection and is not written, so even a
+            // forged marker must not claim it. G3 failed; only the confirmed
+            // G1 writes remain restorable.
+            let stdout = "MEOW-DNS-INSTALL|OK|G1|IPv4\nMEOW-DNS-INSTALL|FAIL|G3|IPv4\nMEOW-DNS-INSTALL|OK|G2|IPv4\nMEOW-DNS-INSTALL|OK|G1|IPv6\n";
+            let owned = encode_successful_backup(&entries, stdout);
+            assert_eq!(
+                owned,
+                format!("G1|Ethernet|static|8.8.8.8\n{IPV6_SEPARATOR}\nG1|Ethernet|auto|")
+            );
         }
 
         #[test]
