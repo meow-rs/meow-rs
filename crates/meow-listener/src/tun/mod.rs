@@ -427,32 +427,53 @@ impl Drop for ReadyNotifier {
     }
 }
 
+/// Linux only: the dns guard write-once slot and its exclusion
+/// registration in one shared object. The blocking install deposits the
+/// guard here directly, so its join output is only the install status and
+/// a completed-but-unreceived output can never drop a bare guard inside
+/// the async frame — ahead of the route teardown and the device fd — when
+/// a same-pass pump death or the startup timeout abandons the JoinHandle.
+/// The blocking thread holds this object alone, never the device: the fd
+/// still closes at the async frame's last close regardless of how long the
+/// uncancellable file transaction takes, while the registration stays
+/// active for exactly as long as the install can still publish or restore
+/// a resolv.conf pointing at these addresses. Field order is load-bearing:
+/// the guard's synchronous restore runs first and only then may the
+/// exclusion registration retire.
+#[cfg(target_os = "linux")]
+struct LinuxDnsGuardSlot {
+    /// Write-once because one guard install exists per listener generation.
+    /// It stays empty when the install is cancelled before its fill, so
+    /// every pre-install failure teardown restores nothing; an install
+    /// completing after the frame died deposits here anyway, and the
+    /// closure's own last reference then runs the restore in the blocking
+    /// thread — still after the device fd is gone.
+    guard: std::sync::OnceLock<dns::DnsGuard>,
+    /// Kept after the guard slot so the exclusion outlives the restore:
+    /// a resolv.conf still pointing at these addresses must never become
+    /// discoverable as a System upstream.
+    #[allow(dead_code)]
+    registration: meow_common::SystemDnsRegistration,
+}
+
 /// The reference-counted device half shared by the pumps and the route
 /// teardown frame — deliberately nothing else, so the transient Linux
 /// device is destroyed at teardown's last close. Routes are intentionally
 /// not in this object; see [`TunRouteTeardown`].
 struct TunDevice {
     pub(super) device: tun_rs::AsyncDevice,
-    /// Linux only: the dns guard, moved here exactly once when the live
-    /// startup receives it — the frame never keeps a guard reference of its
-    /// own. Field order is load-bearing: the device fd closes first, then
-    /// the guard's synchronous restore runs, and only then may the exclusion
-    /// registration retire. Because the pumps and the teardown frame share
-    /// this object through `Arc`, all three steps happen at the last close
-    /// — after every pump is dead and the kernel-connected subnet route is
-    /// already gone — instead of inside the listener frame while the
-    /// ownerless device keeps importing traffic into a black hole. The
-    /// write-once slot is empty until the install completes, so every
-    /// pre-install failure teardown restores nothing.
+    /// Linux only: the shared guard slot, released after the device fd so
+    /// the restore and the exclusion retirement it contains can never begin
+    /// while this fd is still open. Because the pumps and the teardown
+    /// frame share the device through `Arc`, those steps happen at the last
+    /// close — after every pump is dead and the kernel-connected subnet
+    /// route is already gone — instead of inside the listener frame while
+    /// the ownerless device keeps importing traffic into a black hole.
     #[cfg(target_os = "linux")]
-    linux_dns_guard: std::sync::OnceLock<dns::DnsGuard>,
+    linux_dns_guard_slot: Arc<LinuxDnsGuardSlot>,
     /// Kept after the device so the exclusion outlives every pump-held route
-    /// owner; dropping the parent task must not retire it first. Shared
-    /// behind an `Arc` because the blocking dns-guard install retains the
-    /// exclusion — not the device — until its file transaction has either
-    /// been cancelled unfilled or rolled back: a resolv.conf still pointing
-    /// at these addresses must never become discoverable as a System
-    /// upstream, while the transient device itself may already be gone.
+    /// owner; dropping the parent task must not retire it first.
+    #[cfg(not(target_os = "linux"))]
     #[allow(dead_code)]
     system_dns_registration: Arc<meow_common::SystemDnsRegistration>,
 }
@@ -560,14 +581,15 @@ struct TunRouteTeardown {
 /// Linux promised an OS-resolver redirect whenever fake-ip `dns-hijack` is
 /// active. A guard that failed — or one that was cancelled before becoming
 /// active — therefore cannot be just another optional startup decoration:
-/// readiness without it would be silent false success.
+/// readiness without it would be silent false success. The blocking install
+/// deposits the guard itself into the device's shared slot, so the join
+/// output is only the activation status: the guard object never travels
+/// through the async frame.
 #[cfg(target_os = "linux")]
-fn require_linux_dns_guard(
-    outcome: io::Result<Option<dns::DnsGuard>>,
-) -> io::Result<Option<dns::DnsGuard>> {
+fn require_linux_dns_guard(outcome: io::Result<bool>) -> io::Result<()> {
     match outcome {
-        Ok(Some(guard)) => Ok(Some(guard)),
-        Ok(None) => Err(io::Error::other(
+        Ok(true) => Ok(()),
+        Ok(false) => Err(io::Error::other(
             "linux dns-guard install did not become active",
         )),
         Err(error) => Err(error),
@@ -1272,7 +1294,11 @@ impl TunListener {
             device: Arc::new(TunDevice {
                 device,
                 #[cfg(target_os = "linux")]
-                linux_dns_guard: std::sync::OnceLock::new(),
+                linux_dns_guard_slot: Arc::new(LinuxDnsGuardSlot {
+                    guard: std::sync::OnceLock::new(),
+                    registration: tun_system_dns_registration,
+                }),
+                #[cfg(not(target_os = "linux"))]
                 system_dns_registration: Arc::new(tun_system_dns_registration),
             }),
         };
@@ -1532,17 +1558,17 @@ impl TunListener {
                     let cancel_control = install_control.cancel_on_drop();
                     // A startup timeout can abandon the outer JoinHandle, but
                     // not this already-running blocking closure. The closure
-                    // retains only the DNS exclusion registration — never the
-                    // device fd: a resolv.conf the late fill/rollback pair can
-                    // still publish or restore must keep these addresses
+                    // retains only the shared guard slot — never the device
+                    // fd: a resolv.conf the late fill/rollback pair can still
+                    // publish or restore must keep these addresses
                     // undiscoverable as System upstreams, while the transient
                     // device itself is owned by the async frame and the pumps
                     // alone, so its kernel object — and with it the connected
                     // subnet route — is destroyed at their last close instead
                     // of waiting on uncancellable filesystem I/O.
                     #[cfg(target_os = "linux")]
-                    let dns_install_registration =
-                        Arc::clone(&route_teardown.device.system_dns_registration);
+                    let dns_install_slot =
+                        Arc::clone(&route_teardown.device.linux_dns_guard_slot);
                     // The macOS/Windows install worker cannot be cancelled
                     // once it starts, so the startup permit must be won
                     // *before* that worker exists: this async wait is the
@@ -1573,10 +1599,24 @@ impl TunListener {
                     );
                     let install_join = tokio::task::spawn_blocking(move || {
                         #[cfg(target_os = "linux")]
-                        let _registration_retained_until_install_returns = dns_install_registration;
-                        #[cfg(target_os = "linux")]
                         {
-                            dns::DnsGuard::setup_with_control(addrs, &install_control)
+                            // The guard moves into the shared slot the moment
+                            // the install produces it, so the join output is
+                            // only the activation status. A completed output
+                            // the async frame never receives — a same-pass
+                            // pump death or the startup timeout dropping the
+                            // JoinHandle — now destroys nothing but a boolean:
+                            // the restore can only run where the slot dies,
+                            // after the device fd, never inside the frame
+                            // ahead of the route teardown. The slot reference
+                            // this closure holds until it returns is also what
+                            // keeps the exclusion registration active for the
+                            // whole file transaction.
+                            match dns::DnsGuard::setup_with_control(addrs, &install_control) {
+                                Ok(Some(guard)) => Ok(dns_install_slot.guard.set(guard).is_ok()),
+                                Ok(None) => Ok(false),
+                                Err(error) => Err(error),
+                            }
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
@@ -1639,9 +1679,19 @@ impl TunListener {
                         // guard, which remains owned by this listener generation.
                         result
                     };
+                    // Linux: the guard never travels through this frame —
+                    // the blocking install deposited it into the device's
+                    // shared slot itself, so the only question the join
+                    // output answers is whether the install became active.
+                    // An abort, a late startup failure, or the ordered
+                    // teardown now all reach the restore only through the
+                    // last `Arc<TunDevice>` close — device fd first,
+                    // synchronous restore second, exclusion retirement
+                    // last — or through the install closure's own final
+                    // slot reference when the frame is already gone.
                     #[cfg(target_os = "linux")]
-                    let g = match require_linux_dns_guard(g) {
-                        Ok(guard) => guard,
+                    let g: Option<dns::DnsGuard> = match require_linux_dns_guard(g) {
+                        Ok(()) => None,
                         Err(error) => {
                             return Err(Box::new(io::Error::other(format!(
                                 "dns-guard setup failed: {error}"
@@ -1649,28 +1699,11 @@ impl TunListener {
                         }
                     };
                     let dns_ms = t_dns.elapsed().as_secs_f64() * 1000.0;
+                    #[cfg(target_os = "linux")]
+                    let dns_active = true;
+                    #[cfg(not(target_os = "linux"))]
                     let dns_active = g.is_some();
                     info!("dns-guard setup took {dns_ms:.0}ms (active: {dns_active})");
-                    // Linux: the live startup has accepted the guard, so its
-                    // ownership moves into the device object exactly once and
-                    // the frame keeps nothing. An abort, a late startup
-                    // failure, or the ordered teardown now all reach the
-                    // restore only through the last `Arc<TunDevice>` close —
-                    // device fd first, synchronous restore second, exclusion
-                    // retirement last — instead of dropping the guard in the
-                    // frame while routes and the ownerless device still
-                    // import traffic. Insertion cannot fail because one
-                    // guard install exists per listener generation; if that
-                    // invariant ever broke, dropping the duplicate still
-                    // restores through its own destructor rather than
-                    // leaking the override.
-                    #[cfg(target_os = "linux")]
-                    let g: Option<dns::DnsGuard> = {
-                        if let Some(guard) = g {
-                            drop(route_teardown.device.linux_dns_guard.set(guard));
-                        }
-                        None
-                    };
                     g
                 }
                 None => None,
@@ -2723,11 +2756,15 @@ mod tests {
     fn linux_dns_guard_failure_is_a_startup_error() {
         assert!(
             super::require_linux_dns_guard(Err(io::Error::other("injected EBUSY"))).is_err(),
-            "replacement failure must propagate instead of degrading to None"
+            "replacement failure must propagate instead of degrading to inactive"
         );
         assert!(
-            super::require_linux_dns_guard(Ok(None)).is_err(),
+            super::require_linux_dns_guard(Ok(false)).is_err(),
             "an install that never became active must not be reported as a ready guard"
+        );
+        assert!(
+            super::require_linux_dns_guard(Ok(true)).is_ok(),
+            "an active install passes the readiness boundary"
         );
     }
 
