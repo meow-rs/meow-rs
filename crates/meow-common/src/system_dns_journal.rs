@@ -542,9 +542,7 @@ pub fn system_dns_parse_archive_dir_index(bytes: &[u8]) -> Option<Vec<std::path:
     }
     let mut dirs = Vec::new();
     for line in lines {
-        let Some(bytes) = hex_decode(line) else {
-            return None;
-        };
+        let bytes = hex_decode(line)?;
         if bytes.contains(&0) {
             return None;
         }
@@ -958,7 +956,7 @@ mod tests {
         let mut relative = empty.clone();
         relative.push_str(&hex_lower(b"relative/dir"));
         relative.push('\n');
-        let mut nul_dir = empty.clone();
+        let mut nul_dir = empty;
         nul_dir.push_str(&hex_lower(b"/with\0nul"));
         nul_dir.push('\n');
         for malformed in [odd_hex, no_header, relative, nul_dir] {
