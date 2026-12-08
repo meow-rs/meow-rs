@@ -287,7 +287,7 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
 | --- | --- | --- | --- |
 | `public-key` | string | ✓ | Base64url X25519 public key (32 bytes) |
 | `short-id` | string | | Hex, ≤ 8 bytes (zero-padded) |
-| `support-x25519mlkem768` | bool | | Default `false`. Offer an X25519MLKEM768 key share ahead of X25519. **Required by Xray REALITY servers ≥ 26.9.8** (they divert a hello without it to `dest`) |
+| `support-x25519mlkem768` | bool | | Default `true`. Offer an X25519MLKEM768 key share ahead of X25519. **Required by Xray REALITY servers ≥ 26.9.8** (they divert a hello without it to `dest`). Set `false` for a server that rejects the hybrid share; an older server that understands the group still selects X25519. A non-boolean value is off. |
 
 ```yaml
 - name: vless-reality
