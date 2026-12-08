@@ -7,7 +7,7 @@ use meow_dns::resolver::{
     FallbackFilter, HostEntry, NameserverPolicy, NameserverPolicyMatcher, PolicyEntry,
 };
 use meow_dns::upstream::{NameServerEntry, NameServerUrl};
-use meow_dns::{DnsClient, HostOrIp, Resolver};
+use meow_dns::{DnsClient, HostOrIp, Resolver, SystemHosts};
 use meow_rules::{DomainKeyDefect, RuleSet, RuleSetBehavior};
 use meow_trie::DomainTrie;
 use std::collections::HashMap;
@@ -33,6 +33,32 @@ pub async fn parse_dns(
     geosite: Option<Arc<meow_rules::geosite::GeositeDB>>,
     rule_providers: &HashMap<String, Arc<RuleProvider>>,
     prior: Option<&Resolver>,
+) -> Result<DnsConfig, anyhow::Error> {
+    // Box the inner future so `parse_dns` does not embed a second full copy
+    // of `parse_dns_with_system_hosts`'s state machine on the caller's stack.
+    Box::pin(parse_dns_with_system_hosts(
+        raw,
+        mmdb_path,
+        cache_dir,
+        proxy_registry,
+        geosite,
+        rule_providers,
+        prior,
+        None,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn parse_dns_with_system_hosts(
+    raw: &RawConfig,
+    mmdb_path: Option<&std::path::Path>,
+    cache_dir: Option<&std::path::Path>,
+    proxy_registry: &HashMap<smol_str::SmolStr, Arc<dyn meow_common::Proxy>>,
+    geosite: Option<Arc<meow_rules::geosite::GeositeDB>>,
+    rule_providers: &HashMap<String, Arc<RuleProvider>>,
+    prior: Option<&Resolver>,
+    system_hosts_override: Option<Arc<SystemHosts>>,
 ) -> Result<DnsConfig, anyhow::Error> {
     validate_node_policy_sources(raw)?;
     // `strict` (top-level `strict: true`, issue #533): static config defects
@@ -356,11 +382,13 @@ pub async fn parse_dns(
     };
 
     let listen_addr = crate::parse_optional_socket_addr("dns.listen", dns.listen.as_deref())?;
-    let mut hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
+    let hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
 
-    if use_hosts && use_system_hosts {
-        merge_system_hosts(&mut hosts).await;
-    }
+    // One shared runtime system-hosts store for the entire config generation
+    // so main, proxy-server, respect-rules bootstrap, and direct resolvers
+    // share the 5-second refresh throttle and observe updates together.
+    let system_hosts = (use_hosts && use_system_hosts)
+        .then(|| system_hosts_override.unwrap_or_else(|| Arc::new(SystemHosts::new())));
 
     // mihomo `proxy-server-nameserver`: a dedicated resolver used only for
     // proxy server hostnames (dns.Config.ProxyServer → ProxyServerHostResolver).
@@ -407,27 +435,24 @@ pub async fn parse_dns(
         } else {
             None
         };
-        let mut proxy_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
-        if use_hosts && use_system_hosts {
-            merge_system_hosts(&mut proxy_hosts).await;
-        }
-        Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
-                proxy_ns_urls,
-                vec![],
-                default_ns_urls.clone(),
-                DnsMode::Normal,
-                proxy_hosts,
-                use_hosts,
-                crate::effective_ipv6(raw.ipv6),
-                proxy_policy,
-                None,
-                proxy_registry,
-                crate::is_offline_validate(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?,
-        ))
+        let proxy_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
+        let mut proxy_resolver = Resolver::new_with_bootstrap_with_proxies(
+            proxy_ns_urls,
+            vec![],
+            default_ns_urls.clone(),
+            DnsMode::Normal,
+            proxy_hosts,
+            use_hosts,
+            crate::effective_ipv6(raw.ipv6),
+            proxy_policy,
+            None,
+            proxy_registry,
+            crate::is_offline_validate(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?;
+        proxy_resolver.set_system_hosts(system_hosts.clone());
+        Some(Arc::new(proxy_resolver))
     };
 
     // mihomo `respect-rules` bootstrap parity: the dial-time resolution of a
@@ -442,34 +467,31 @@ pub async fn parse_dns(
     // need this resolver (a rule-routed hostname upstream), so a missing
     // resolver here can never be reached by one.
     let respect_rules_bootstrap = if respect_rules && !default_ns_urls.is_empty() {
-        let mut bootstrap_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
-        if use_hosts && use_system_hosts {
-            merge_system_hosts(&mut bootstrap_hosts).await;
-        }
-        Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
-                default_ns_urls.clone(),
-                vec![],
-                vec![],
-                DnsMode::Normal,
-                bootstrap_hosts,
-                use_hosts,
-                // Deliberately dual-stack, ignoring the user `ipv6`
-                // preference — the repo invariant for DNS-infrastructure
-                // bootstrap (resolver.rs): a hostname upstream whose name
-                // only has AAAA records must stay dialable. The `ipv6` flag
-                // governs resolution for proxied/direct traffic, not DNS
-                // infrastructure connectivity, and this resolver only ever
-                // serves upstream bootstrap.
-                true,
-                None,
-                None,
-                proxy_registry,
-                crate::is_offline_validate(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("default-nameserver: {e}"))?,
-        ))
+        let bootstrap_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
+        let mut bootstrap = Resolver::new_with_bootstrap_with_proxies(
+            default_ns_urls.clone(),
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            bootstrap_hosts,
+            use_hosts,
+            // Deliberately dual-stack, ignoring the user `ipv6`
+            // preference — the repo invariant for DNS-infrastructure
+            // bootstrap (resolver.rs): a hostname upstream whose name
+            // only has AAAA records must stay dialable. The `ipv6` flag
+            // governs resolution for proxied/direct traffic, not DNS
+            // infrastructure connectivity, and this resolver only ever
+            // serves upstream bootstrap.
+            true,
+            None,
+            None,
+            proxy_registry,
+            crate::is_offline_validate(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("default-nameserver: {e}"))?;
+        bootstrap.set_system_hosts(system_hosts.clone());
+        Some(Arc::new(bootstrap))
     } else {
         None
     };
@@ -537,27 +559,24 @@ pub async fn parse_dns(
             }
             _ => None,
         };
-        let mut direct_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
-        if use_hosts && use_system_hosts {
-            merge_system_hosts(&mut direct_hosts).await;
-        }
-        Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
-                direct_ns_urls,
-                vec![],
-                default_ns_urls.clone(),
-                DnsMode::Normal,
-                direct_hosts,
-                use_hosts,
-                crate::effective_ipv6(raw.ipv6),
-                direct_policy,
-                None,
-                proxy_registry,
-                crate::is_offline_validate(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("direct-nameserver: {e}"))?,
-        ))
+        let direct_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
+        let mut direct = Resolver::new_with_bootstrap_with_proxies(
+            direct_ns_urls,
+            vec![],
+            default_ns_urls.clone(),
+            DnsMode::Normal,
+            direct_hosts,
+            use_hosts,
+            crate::effective_ipv6(raw.ipv6),
+            direct_policy,
+            None,
+            proxy_registry,
+            crate::is_offline_validate(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("direct-nameserver: {e}"))?;
+        direct.set_system_hosts(system_hosts.clone());
+        Some(Arc::new(direct))
     };
 
     // Build fallback-filter only when fallback nameservers are configured.
@@ -590,6 +609,7 @@ pub async fn parse_dns(
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    resolver.set_system_hosts(system_hosts);
 
     // Fake-IP wiring: only when enhanced-mode == fake-ip. Errors here are
     // fatal (Class A per ADR-0002) — a misconfigured fake-IP range would
@@ -2032,68 +2052,6 @@ fn reject_host_alias_cycles(
     Ok(())
 }
 
-/// Merge system hosts entries into the trie at lower priority than config entries.
-async fn merge_system_hosts(trie: &mut DomainTrie<HostEntry>) {
-    let entries = parse_system_hosts().await;
-    for (domain, ips) in entries {
-        if trie.search(&domain).is_none() {
-            trie.insert(&domain, HostEntry::Addresses(ips));
-        }
-    }
-}
-
-/// Parse system hosts file and return (domain, ips) pairs.
-/// On Unix reads `/etc/hosts`; on Windows reads `C:\Windows\System32\drivers\etc\hosts`.
-async fn parse_system_hosts() -> Vec<(String, Vec<IpAddr>)> {
-    let hosts_path = if cfg!(target_os = "windows") {
-        std::env::var("SystemRoot").map_or_else(
-            |_| std::path::PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts"),
-            |sr| {
-                std::path::PathBuf::from(sr)
-                    .join("System32")
-                    .join("drivers")
-                    .join("etc")
-                    .join("hosts")
-            },
-        )
-    } else {
-        std::path::PathBuf::from("/etc/hosts")
-    };
-    let content = match tokio::fs::read_to_string(&hosts_path).await {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(
-                "use-system-hosts: cannot read {}: {}",
-                hosts_path.display(),
-                e
-            );
-            return vec![];
-        }
-    };
-    let mut out: HashMap<String, Vec<IpAddr>> = HashMap::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(ip_str) = parts.next() else {
-            continue;
-        };
-        let Ok(ip) = ip_str.parse::<IpAddr>() else {
-            continue;
-        };
-        for hostname in parts {
-            let domain = hostname.trim_end_matches('.').to_lowercase();
-            if domain.is_empty() {
-                continue;
-            }
-            out.entry(domain).or_default().push(ip);
-        }
-    }
-    out.into_iter().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3396,22 +3354,336 @@ mod tests {
         // `+.` written first keeps its Dot slot while the bare key takes
         // Exact…
         assert_eq!(
-            cfg.resolver.lookup_hosts_all("parity.test"),
-            Some(&vec![ip("10.0.0.2")])
+            cfg.resolver.lookup_hosts_all("parity.test").as_deref(),
+            Some(&[ip("10.0.0.2")][..])
         );
         assert_eq!(
-            cfg.resolver.lookup_hosts_all("deep.parity.test"),
-            Some(&vec![ip("10.0.0.1")])
+            cfg.resolver.lookup_hosts_all("deep.parity.test").as_deref(),
+            Some(&[ip("10.0.0.1")][..])
         );
         // …and `+.` written *last* wins both slots (reversed direction).
         assert_eq!(
-            cfg.resolver.lookup_hosts_all("parity2.test"),
-            Some(&vec![ip("10.0.0.4")])
+            cfg.resolver.lookup_hosts_all("parity2.test").as_deref(),
+            Some(&[ip("10.0.0.4")][..])
         );
         assert_eq!(
-            cfg.resolver.lookup_hosts_all("deep.parity2.test"),
-            Some(&vec![ip("10.0.0.4")])
+            cfg.resolver
+                .lookup_hosts_all("deep.parity2.test")
+                .as_deref(),
+            Some(&[ip("10.0.0.4")][..])
         );
+    }
+
+    #[tokio::test]
+    async fn issue_1083_system_hosts_runtime_refresh() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hosts_path = dir.path().join("hosts");
+        std::fs::write(&hosts_path, "10.0.0.1 initial.test # inline comment\n").unwrap();
+
+        let store =
+            Arc::new(SystemHosts::from_path(&hosts_path).with_refresh_interval(Duration::ZERO));
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  use-hosts: true\n  use-system-hosts: true\n  nameserver:\n    - 1.1.1.1\n",
+        )
+        .unwrap();
+        let cfg = parse_dns_with_system_hosts(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+            Some(store),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            cfg.resolver.lookup_hosts_all("initial.test").as_deref(),
+            Some(&[ip("10.0.0.1")][..]),
+            "initial entry must resolve"
+        );
+
+        // Runtime edit to the hosts file after config load.
+        std::fs::write(
+            &hosts_path,
+            "10.0.0.2 initial.test\n10.0.0.3 runtime-added.test\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            cfg.resolver
+                .lookup_hosts_all("runtime-added.test")
+                .as_deref(),
+            Some(&[ip("10.0.0.3")][..]),
+            "runtime addition to system hosts must be detected without reload"
+        );
+        assert_eq!(
+            cfg.resolver.lookup_hosts_all("initial.test").as_deref(),
+            Some(&[ip("10.0.0.2")][..]),
+            "runtime edit to system hosts must be detected without reload"
+        );
+
+        // Runtime removal.
+        std::fs::write(&hosts_path, "10.0.0.3 runtime-added.test\n").unwrap();
+        assert_eq!(cfg.resolver.lookup_hosts_all("initial.test"), None);
+    }
+
+    #[tokio::test]
+    async fn system_hosts_shared_across_all_four_resolver_roles_and_honors_yaml_precedence() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hosts_path = dir.path().join("hosts");
+        std::fs::write(
+            &hosts_path,
+            "10.10.0.1 sys-only.test\n\
+             10.10.0.2 yaml-exact.test\n\
+             10.10.0.3 api.yaml-wild.test\n\
+             10.10.0.4 redirect-src.test\n\
+             10.10.0.5 redirect-dst.test\n",
+        )
+        .unwrap();
+
+        let store =
+            Arc::new(SystemHosts::from_path(&hosts_path).with_refresh_interval(Duration::ZERO));
+        let raw: RawConfig = serde_saphyr::from_str(concat!(
+            "dns:\n",
+            "  enable: true\n",
+            "  respect-rules: true\n",
+            "  default-nameserver:\n",
+            "    - 1.1.1.1\n",
+            "  nameserver:\n",
+            "    - 1.0.0.1\n",
+            "  proxy-server-nameserver:\n",
+            "    - 8.8.8.8\n",
+            "  direct-nameserver:\n",
+            "    - 9.9.9.9\n",
+            "hosts:\n",
+            "  yaml-exact.test: 192.0.2.10\n",
+            "  '*.yaml-wild.test': 192.0.2.20\n",
+            "  redirect-src.test: redirect-dst.test\n",
+        ))
+        .unwrap();
+
+        let cfg = parse_dns_with_system_hosts(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+            Some(store),
+        )
+        .await
+        .unwrap();
+
+        let roles: [(&str, &Arc<Resolver>); 4] = [
+            ("main", &cfg.resolver),
+            (
+                "proxy",
+                cfg.proxy_resolver
+                    .as_ref()
+                    .expect("proxy resolver must build"),
+            ),
+            (
+                "respect-rules-bootstrap",
+                cfg.respect_rules_bootstrap
+                    .as_ref()
+                    .expect("respect-rules bootstrap resolver must build"),
+            ),
+            (
+                "direct",
+                cfg.resolver
+                    .direct_resolver()
+                    .expect("direct resolver must build"),
+            ),
+        ];
+
+        for (role, r) in roles {
+            assert_eq!(
+                r.lookup_hosts_all("sys-only.test").as_deref(),
+                Some(&[ip("10.10.0.1")][..]),
+                "{role} must see system hosts"
+            );
+            assert_eq!(
+                r.lookup_hosts_all("yaml-exact.test").as_deref(),
+                Some(&[ip("192.0.2.10")][..]),
+                "{role}: YAML exact must beat system hosts"
+            );
+            assert_eq!(
+                r.lookup_hosts_all("api.yaml-wild.test").as_deref(),
+                Some(&[ip("192.0.2.20")][..]),
+                "{role}: YAML wildcard must beat exact system entry"
+            );
+            assert_eq!(
+                r.lookup_hosts_all("redirect-src.test").as_deref(),
+                Some(&[ip("10.10.0.5")][..]),
+                "{role}: YAML redirect must follow to system hosts target"
+            );
+        }
+
+        // Runtime edit is visible across all four roles without reload.
+        std::fs::write(
+            &hosts_path,
+            "10.20.0.1 sys-only.test\n10.20.0.9 new-role.test\n",
+        )
+        .unwrap();
+        for (role, r) in roles {
+            assert_eq!(
+                r.lookup_hosts_all("sys-only.test").as_deref(),
+                Some(&[ip("10.20.0.1")][..]),
+                "{role} must see updated system entry"
+            );
+            assert_eq!(
+                r.lookup_hosts_all("new-role.test").as_deref(),
+                Some(&[ip("10.20.0.9")][..]),
+                "{role} must see added system entry"
+            );
+        }
+
+        // Non-zero throttle verification: load via one role, edit on disk
+        // inside the 60s throttle window, and verify the other three roles
+        // observe the first role's cached snapshot rather than re-reading
+        // independently (proving all 4 roles share one `Arc<SystemHosts>`).
+        let throttled_path = dir.path().join("hosts-throttled");
+        std::fs::write(&throttled_path, "10.99.0.1 shared-throttle.test\n").unwrap();
+        let throttled_store = Arc::new(
+            SystemHosts::from_path(&throttled_path).with_refresh_interval(Duration::from_secs(60)),
+        );
+        let cfg_throttled = parse_dns_with_system_hosts(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+            Some(throttled_store),
+        )
+        .await
+        .unwrap();
+
+        // Trigger the initial load through the main resolver only.
+        assert_eq!(
+            cfg_throttled
+                .resolver
+                .lookup_hosts_all("shared-throttle.test")
+                .as_deref(),
+            Some(&[ip("10.99.0.1")][..])
+        );
+
+        // Mutate the file while inside the 60s throttle window.
+        std::fs::write(&throttled_path, "10.99.0.2 shared-throttle.test\n").unwrap();
+
+        // All other roles must see the cached snapshot (10.99.0.1) rather than
+        // performing an independent first load of 10.99.0.2.
+        for (role, r) in [
+            (
+                "proxy",
+                cfg_throttled
+                    .proxy_resolver
+                    .as_ref()
+                    .expect("proxy resolver must build"),
+            ),
+            (
+                "respect-rules-bootstrap",
+                cfg_throttled
+                    .respect_rules_bootstrap
+                    .as_ref()
+                    .expect("respect-rules bootstrap must build"),
+            ),
+            (
+                "direct",
+                cfg_throttled
+                    .resolver
+                    .direct_resolver()
+                    .expect("direct resolver must build"),
+            ),
+        ] {
+            assert_eq!(
+                r.lookup_hosts_all("shared-throttle.test").as_deref(),
+                Some(&[ip("10.99.0.1")][..]),
+                "{role} must share the same SystemHosts throttle state and snapshot as main"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn system_hosts_respects_use_hosts_use_system_hosts_and_dns_disabled() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hosts_path = dir.path().join("hosts");
+        std::fs::write(&hosts_path, "10.30.0.1 sys.test\n").unwrap();
+
+        // 1. use-hosts: false disables both YAML and system hosts.
+        let raw_no_hosts: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  use-hosts: false\n  use-system-hosts: true\n  nameserver:\n    - 1.1.1.1\nhosts:\n  yaml.test: 192.0.2.1\n",
+        )
+        .unwrap();
+        let cfg = parse_dns_with_system_hosts(
+            &raw_no_hosts,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+            Some(Arc::new(SystemHosts::from_path(&hosts_path))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cfg.resolver.lookup_hosts_all("yaml.test"), None);
+        assert_eq!(cfg.resolver.lookup_hosts_all("sys.test"), None);
+
+        // 2. use-system-hosts: false disables only system hosts.
+        let raw_no_sys: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  use-hosts: true\n  use-system-hosts: false\n  nameserver:\n    - 1.1.1.1\nhosts:\n  yaml.test: 192.0.2.1\n",
+        )
+        .unwrap();
+        let cfg = parse_dns_with_system_hosts(
+            &raw_no_sys,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+            Some(Arc::new(SystemHosts::from_path(&hosts_path))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cfg.resolver.lookup_hosts_all("yaml.test").as_deref(),
+            Some(&[ip("192.0.2.1")][..])
+        );
+        assert_eq!(cfg.resolver.lookup_hosts_all("sys.test"), None);
+
+        // 3. dns.enable: false stays YAML-only.
+        let raw_disabled: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: false\n  use-hosts: true\n  use-system-hosts: true\nhosts:\n  yaml.test: 192.0.2.1\n",
+        )
+        .unwrap();
+        let cfg = parse_dns_with_system_hosts(
+            &raw_disabled,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+            Some(Arc::new(SystemHosts::from_path(&hosts_path))),
+        )
+        .await
+        .unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(
+            cfg.resolver.lookup_hosts_all("yaml.test").as_deref(),
+            Some(&[ip("192.0.2.1")][..])
+        );
+        assert_eq!(cfg.resolver.lookup_hosts_all("sys.test"), None);
     }
 
     // C4: quic:// is accepted with the `dns-quic` feature and refused (naming

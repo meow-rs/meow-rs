@@ -18,15 +18,21 @@ pub(crate) async fn resolve_hosts_override(
     inner: &TunnelInner,
     metadata: &mut Metadata,
 ) -> meow_common::Result<bool> {
-    if metadata.domain_udp_target().is_none() || !inner.resolver().has_hosts_entry(&metadata.host) {
+    if metadata.domain_udp_target().is_none() {
         return Ok(false);
     }
-    match inner.resolver().resolve_ip_real(&metadata.host).await {
-        Some(ip) => {
+    match inner
+        .resolver()
+        .resolve_hosts_override(&metadata.host)
+        .await
+        .into_option()
+    {
+        None => Ok(false),
+        Some(Some(ip)) => {
             metadata.dst_ip = Some(ip);
             Ok(true)
         }
-        None => Err(meow_common::MeowError::Dns(format!(
+        Some(None) => Err(meow_common::MeowError::Dns(format!(
             "hosts override for {} resolved no enabled address",
             metadata.host
         ))),
@@ -603,5 +609,83 @@ mod tests {
             UdpTarget::Addr(std::net::SocketAddr::new(ip, PORT)),
             "the terminal still receives the authoritative hosts override literal"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_hosts_override_uses_single_decision_with_runtime_system_hosts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "meow-listener-udp-route-hosts-{}-{id}.hosts",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "10.77.0.1 sys.example\n2001:db8::77 v6only.example\n",
+        )
+        .unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+
+        let store = Arc::new(
+            meow_dns::SystemHosts::from_path(&path)
+                .with_refresh_interval(std::time::Duration::ZERO),
+        );
+        let resolver = Arc::new(
+            meow_dns::Resolver::new(
+                vec![],
+                vec![],
+                meow_common::DnsMode::Normal,
+                meow_trie::DomainTrie::new(),
+                true,
+                /* ipv6 = */ false,
+            )
+            .with_system_hosts(Some(store)),
+        );
+        let tunnel = meow_tunnel::Tunnel::new(resolver);
+
+        // Enabled system hosts entry sets dst_ip and returns Ok(true).
+        let mut meta = Metadata {
+            network: Network::Udp,
+            host: "sys.example".into(),
+            dst_port: PORT,
+            ..Default::default()
+        };
+        assert!(super::resolve_hosts_override(tunnel.inner(), &mut meta)
+            .await
+            .unwrap());
+        assert_eq!(meta.dst_ip, Some(Ipv4Addr::new(10, 77, 0, 1).into()));
+
+        // Disabled-family system hosts override fails closed.
+        let mut meta_v6 = Metadata {
+            network: Network::Udp,
+            host: "v6only.example".into(),
+            dst_port: PORT,
+            ..Default::default()
+        };
+        assert!(super::resolve_hosts_override(tunnel.inner(), &mut meta_v6)
+            .await
+            .is_err());
+
+        // Removing the system hosts entry returns Ok(false) without touching dst_ip.
+        std::fs::write(&path, "").unwrap();
+        let mut meta_removed = Metadata {
+            network: Network::Udp,
+            host: "sys.example".into(),
+            dst_port: PORT,
+            ..Default::default()
+        };
+        assert!(
+            !super::resolve_hosts_override(tunnel.inner(), &mut meta_removed)
+                .await
+                .unwrap()
+        );
+        assert_eq!(meta_removed.dst_ip, None);
     }
 }

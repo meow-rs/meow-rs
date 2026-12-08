@@ -5,6 +5,7 @@ use crate::client::{
 };
 use crate::fakeip::{Pool, Skipper};
 use crate::response_policy::{ResponseAction, ResponseRule};
+use crate::system_hosts::SystemHosts;
 use crate::upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerUrl};
 use dashmap::DashMap;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -18,6 +19,7 @@ use smol_str::SmolStr;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
@@ -38,6 +40,87 @@ pub enum HostEntry {
 impl From<Vec<IpAddr>> for HostEntry {
     fn from(value: Vec<IpAddr>) -> Self {
         Self::Addresses(value)
+    }
+}
+
+/// Read-only view of a matched hosts entry's IP addresses.
+///
+/// Borrows directly from the static YAML `hosts:` trie or holds a shared slice
+/// from [`SystemHosts`] without copying the address list on lookup.
+#[derive(Clone, Debug)]
+pub enum HostsIps<'a> {
+    /// Borrowed from the static YAML `hosts:` trie.
+    Borrowed(&'a [IpAddr]),
+    /// Shared from the current runtime [`SystemHosts`] snapshot.
+    Shared(Arc<[IpAddr]>),
+}
+
+impl Deref for HostsIps<'_> {
+    type Target = [IpAddr];
+
+    fn deref(&self) -> &[IpAddr] {
+        match self {
+            Self::Borrowed(ips) => ips,
+            Self::Shared(ips) => ips,
+        }
+    }
+}
+
+impl AsRef<[IpAddr]> for HostsIps<'_> {
+    fn as_ref(&self) -> &[IpAddr] {
+        self
+    }
+}
+
+impl PartialEq for HostsIps<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for HostsIps<'_> {}
+
+impl PartialEq<[IpAddr]> for HostsIps<'_> {
+    fn eq(&self, other: &[IpAddr]) -> bool {
+        **self == *other
+    }
+}
+
+impl PartialEq<&[IpAddr]> for HostsIps<'_> {
+    fn eq(&self, other: &&[IpAddr]) -> bool {
+        **self == **other
+    }
+}
+
+impl PartialEq<Vec<IpAddr>> for HostsIps<'_> {
+    fn eq(&self, other: &Vec<IpAddr>) -> bool {
+        **self == *other.as_slice()
+    }
+}
+
+/// Outcome of a single-decision hosts override lookup for UDP routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostsOverride {
+    /// `host` has no hosts entry (or `use-hosts: false`).
+    None,
+    /// `host` matched a hosts override and resolved to an enabled IP address.
+    Resolved(IpAddr),
+    /// `host` matched a hosts override, but it produced no enabled address.
+    NoEnabledAddress,
+}
+
+impl HostsOverride {
+    /// Convert into `Option<Option<IpAddr>>` for callers accessing
+    /// [`Resolver`] transitively without naming `meow_dns::HostsOverride`:
+    /// `None` means no hosts entry matched, `Some(Some(ip))` means an enabled
+    /// override address was resolved, and `Some(None)` means an override
+    /// matched but yielded no enabled address.
+    pub fn into_option(self) -> Option<Option<IpAddr>> {
+        match self {
+            Self::None => None,
+            Self::Resolved(ip) => Some(Some(ip)),
+            Self::NoEnabledAddress => Some(None),
+        }
     }
 }
 
@@ -323,6 +406,7 @@ pub struct Resolver {
     cache: DnsCache,
     mode: DnsMode,
     hosts: DomainTrie<HostEntry>,
+    system_hosts: Option<Arc<SystemHosts>>,
     use_hosts: bool,
     /// Singleflight registries, one per queried family set — see
     /// [`InflightMap`].
@@ -368,12 +452,23 @@ impl Resolver {
         !self.response_rules.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn response_action(&self, host: &str, qtype: u16) -> Option<ResponseAction> {
-        // Address aliases are explicit hosts overrides too. Generic types
-        // still use response rules, because the hosts table cannot answer them.
-        if matches!(qtype, 1 | 28) && self.use_hosts && self.hosts.search(host).is_some() {
+        // Address aliases and system hosts entries are explicit hosts overrides
+        // too. Generic types still use response rules, because the hosts table
+        // cannot answer them.
+        if matches!(qtype, 1 | 28) && self.has_hosts_entry(host) {
             return None;
         }
+        self.match_response_rule(host, qtype)
+    }
+
+    /// Evaluate `dns.response-rules` without re-checking hosts presence.
+    /// Callers have already suppressed A/AAAA when a hosts entry matched (or
+    /// are evaluating a non-address query type where hosts never applies), so
+    /// a concurrent system-hosts refresh cannot split rule suppression from
+    /// address selection.
+    pub(crate) fn match_response_rule(&self, host: &str, qtype: u16) -> Option<ResponseAction> {
         self.response_rules
             .iter()
             .find(|rule| rule.matches(host, qtype))
@@ -403,8 +498,8 @@ impl Resolver {
     }
 }
 
-enum HostsLookup<'a> {
-    Addresses(&'a Vec<IpAddr>),
+pub(crate) enum HostsLookup<'a> {
+    Addresses(HostsIps<'a>),
     Alias(&'a str),
 }
 
@@ -920,20 +1015,49 @@ async fn query_pool_generic(
 }
 
 impl Resolver {
-    /// Follow a mihomo-style hosts alias chain. Config parsing rejects cycles;
-    /// the depth guard is a defensive backstop for programmatically-built
-    /// tries passed to the public constructors.
-    fn lookup_hosts_entry<'a>(&'a self, host: &str) -> Option<HostsLookup<'a>> {
+    /// Attach a shared runtime [`SystemHosts`] store before publishing this
+    /// resolver.
+    pub fn with_system_hosts(mut self, system_hosts: Option<Arc<SystemHosts>>) -> Self {
+        self.set_system_hosts(system_hosts);
+        self
+    }
+
+    /// Install a shared runtime [`SystemHosts`] store in place before
+    /// publishing this resolver.
+    pub fn set_system_hosts(&mut self, system_hosts: Option<Arc<SystemHosts>>) {
+        self.system_hosts = system_hosts;
+    }
+
+    /// Follow a mihomo-style hosts alias chain across the YAML `hosts:` trie
+    /// and optional runtime [`SystemHosts`] store.
+    ///
+    /// YAML wins as a whole entry at every hop (including wildcards and
+    /// redirects); system hosts is consulted only when YAML misses at the
+    /// current name. Config parsing rejects cycles; the depth guard is a
+    /// defensive backstop for programmatically-built tries passed to the public
+    /// constructors.
+    pub(crate) fn lookup_hosts_entry<'a>(&'a self, host: &str) -> Option<HostsLookup<'a>> {
+        if !self.use_hosts {
+            return None;
+        }
         let mut current = host;
         let mut terminal_alias = None;
         for _ in 0..64 {
             match self.hosts.search(current) {
-                Some(HostEntry::Addresses(ips)) => return Some(HostsLookup::Addresses(ips)),
+                Some(HostEntry::Addresses(ips)) => {
+                    return Some(HostsLookup::Addresses(HostsIps::Borrowed(ips.as_slice())));
+                }
                 Some(HostEntry::Alias(alias)) => {
                     terminal_alias = Some(alias.as_str());
                     current = alias.as_str();
                 }
-                None => return terminal_alias.map(HostsLookup::Alias),
+                None => {
+                    if let Some(ips) = self.system_hosts.as_ref().and_then(|sh| sh.lookup(current))
+                    {
+                        return Some(HostsLookup::Addresses(HostsIps::Shared(ips)));
+                    }
+                    return terminal_alias.map(HostsLookup::Alias);
+                }
             }
         }
         tracing::error!(host, "hosts alias chain exceeded 64 entries");
@@ -961,6 +1085,7 @@ impl Resolver {
             cache: DnsCache::new(4096),
             mode,
             hosts,
+            system_hosts: None,
             use_hosts,
             inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
             policy: None,
@@ -1262,6 +1387,7 @@ impl Resolver {
             cache: DnsCache::new(4096),
             mode,
             hosts,
+            system_hosts: None,
             use_hosts,
             inflight: [DashMap::new(), DashMap::new(), DashMap::new()],
             policy,
@@ -1467,17 +1593,36 @@ impl Resolver {
         host: &str,
         ip_version: meow_common::IpVersion,
     ) -> Option<Vec<IpAddr>> {
-        if let Some(ips) = self.resolve_ips_local(host) {
-            return filter_bootstrap_ip_version(ips, ip_version);
+        // Perform ONE hosts lookup so a concurrent system-hosts refresh cannot
+        // split the local address check from the redirect target name.
+        let lookup_host =
+            match self.resolve_ips_local_with_hosts(host, self.lookup_hosts_entry(host)) {
+                Ok(ips) => return filter_bootstrap_ip_version(ips, ip_version),
+                Err(name) => name,
+            };
+        self.resolve_ips_bootstrap_tiers(lookup_host, ip_version)
+            .await
+    }
+
+    async fn resolve_ips_bootstrap_only_after_hosts(
+        &self,
+        lookup_host: &str,
+        ip_version: meow_common::IpVersion,
+    ) -> Option<Vec<IpAddr>> {
+        if let Some(cached) = self.cache.get_lookup(lookup_host) {
+            if let Some(enabled) = self.filter_enabled_ips(&cached.ips) {
+                return filter_bootstrap_ip_version(enabled, ip_version);
+            }
         }
-        let lookup_host = match self
-            .use_hosts
-            .then(|| self.lookup_hosts_entry(host))
-            .flatten()
-        {
-            Some(HostsLookup::Alias(alias)) => alias,
-            _ => host,
-        };
+        self.resolve_ips_bootstrap_tiers(lookup_host, ip_version)
+            .await
+    }
+
+    async fn resolve_ips_bootstrap_tiers(
+        &self,
+        lookup_host: &str,
+        ip_version: meow_common::IpVersion,
+    ) -> Option<Vec<IpAddr>> {
         let want = match ip_version {
             meow_common::IpVersion::Ipv6 => QueryFamilies::IPV6,
             meow_common::IpVersion::Dual
@@ -1557,26 +1702,29 @@ impl Resolver {
     /// [`Self::resolve_ips`] with the DNS-via-proxy fence bypassed — the
     /// proxy-server path only. See [`Self::resolve_ips_for_proxy_server`].
     async fn resolve_ips_unfenced(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
-        let lookup_host = if self.use_hosts {
-            match self.lookup_hosts_entry(host) {
-                Some(HostsLookup::Addresses(ips)) => {
-                    // Review issue E: a hosts entry that has no *enabled* IPs
-                    // (e.g. v6-only under `ipv6: false`) must NOT short-circuit
-                    // to `None` — fall through to upstream so DirectAdapter can
-                    // still reach a host that the hosts file only pins for the
-                    // other family.
-                    if let Some(enabled) = self.filter_enabled_ips(ips) {
-                        conn_note!(Dns, "hosts: {host} → {}", IpList(&enabled));
-                        return Ok(Some(enabled));
-                    }
-                    host
+        let lookup_host = match self.lookup_hosts_entry(host) {
+            Some(HostsLookup::Addresses(ips)) => {
+                // Review issue E: a hosts entry that has no *enabled* IPs
+                // (e.g. v6-only under `ipv6: false`) must NOT short-circuit
+                // to `None` — fall through to upstream so DirectAdapter can
+                // still reach a host that the hosts file only pins for the
+                // other family.
+                if let Some(enabled) = self.filter_enabled_ips(&ips) {
+                    conn_note!(Dns, "hosts: {host} → {}", IpList(&enabled));
+                    return Ok(Some(enabled));
                 }
-                Some(HostsLookup::Alias(alias)) => alias,
-                None => host,
+                host
             }
-        } else {
-            host
+            Some(HostsLookup::Alias(alias)) => alias,
+            None => host,
         };
+        self.resolve_ips_unfenced_after_hosts(lookup_host).await
+    }
+
+    async fn resolve_ips_unfenced_after_hosts(
+        &self,
+        lookup_host: &str,
+    ) -> io::Result<Option<Vec<IpAddr>>> {
         let required = if self.ipv6 {
             QueryFamilies::BOTH
         } else {
@@ -1681,24 +1829,85 @@ impl Resolver {
     /// known keeps `hosts:` mappings and warm cache entries authoritative
     /// for proxy-server hostnames even on that path.
     pub fn resolve_ips_local(&self, host: &str) -> Option<Vec<IpAddr>> {
-        let lookup_host = if self.use_hosts {
-            match self.lookup_hosts_entry(host) {
-                Some(HostsLookup::Addresses(ips)) => {
-                    if let Some(enabled) = self.filter_enabled_ips(ips) {
-                        return Some(enabled);
-                    }
-                    host
+        self.resolve_ips_local_with_hosts(host, self.lookup_hosts_entry(host))
+            .ok()
+    }
+
+    fn resolve_ips_local_with_hosts<'a>(
+        &'a self,
+        host: &'a str,
+        hosts: Option<HostsLookup<'a>>,
+    ) -> Result<Vec<IpAddr>, &'a str> {
+        let lookup_host = match hosts {
+            Some(HostsLookup::Addresses(ips)) => {
+                if let Some(enabled) = self.filter_enabled_ips(&ips) {
+                    return Ok(enabled);
                 }
-                Some(HostsLookup::Alias(alias)) => alias,
-                None => host,
+                host
             }
-        } else {
-            host
+            Some(HostsLookup::Alias(alias)) => alias,
+            None => host,
         };
         if let Some(cached) = self.cache.get_lookup(lookup_host) {
-            return self.filter_enabled_ips(&cached.ips);
+            if let Some(enabled) = self.filter_enabled_ips(&cached.ips) {
+                return Ok(enabled);
+            }
         }
-        None
+        Err(lookup_host)
+    }
+
+    async fn resolve_ips_after_hosts(&self, lookup_host: &str) -> io::Result<Option<Vec<IpAddr>>> {
+        if meow_common::socket_protect::in_dns_via_proxy_dial() {
+            if let Some(ips) = self
+                .resolve_ips_bootstrap_only_after_hosts(
+                    lookup_host,
+                    meow_common::socket_protect::requested_ip_version(),
+                )
+                .await
+            {
+                return Ok(Some(ips));
+            }
+            let mut ips: Vec<IpAddr> = tokio::net::lookup_host((lookup_host, 0u16))
+                .await?
+                .map(|addr| addr.ip())
+                .collect();
+            ips.sort();
+            ips.dedup();
+            return Ok(self.filter_enabled_ips(&ips));
+        }
+        self.resolve_ips_unfenced_after_hosts(lookup_host).await
+    }
+
+    /// Evaluate a hosts override for UDP routing from a single hosts lookup so
+    /// a concurrent runtime system-hosts refresh cannot split override presence
+    /// from address resolution.
+    pub async fn resolve_hosts_override(&self, host: &str) -> HostsOverride {
+        let lookup_host = match self.lookup_hosts_entry(host) {
+            None => return HostsOverride::None,
+            Some(HostsLookup::Addresses(ips)) => {
+                if let Some(ip) = ips.iter().copied().find(|&ip| self.is_enabled_ip(ip)) {
+                    conn_note!(Dns, "hosts: {host} → {}", IpList(&[ip]));
+                    return HostsOverride::Resolved(ip);
+                }
+                // Matches `resolve_ips_unfenced` (Review issue E): a hosts
+                // entry carrying only disabled-family IPs (e.g. IPv6-only under
+                // `ipv6: false`) falls through to cache/upstream for `host`
+                // without re-entering hosts.
+                host
+            }
+            Some(HostsLookup::Alias(alias)) => alias,
+        };
+        match self.resolve_ips_after_hosts(lookup_host).await {
+            Ok(Some(ips)) => match ips.into_iter().next() {
+                Some(ip) => HostsOverride::Resolved(ip),
+                None => HostsOverride::NoEnabledAddress,
+            },
+            Ok(None) => HostsOverride::NoEnabledAddress,
+            Err(e) => {
+                debug!("hosts override {host} -> {lookup_host} dropped upstream error: {e}");
+                HostsOverride::NoEnabledAddress
+            }
+        }
     }
 
     /// [`Self::resolve_ips`] first address. Same `Ok`/`Err` contract —
@@ -1779,24 +1988,31 @@ impl Resolver {
     /// hosts trie, fake-IP synthesis, and fresh cache entries. The DNS
     /// serve loop uses this to answer warm queries inline instead of
     /// queueing them behind slow upstream lookups (issue #515).
+    #[cfg(test)]
     pub(crate) fn lookup_ipv4_local<'a>(&'a self, host: &'a str) -> LocalLookup<'a> {
-        if self.use_hosts {
-            match self.lookup_hosts_entry(host) {
-                Some(HostsLookup::Addresses(ips)) => {
-                    return LocalLookup::Decided(
-                        ips.iter()
-                            .find(|ip| ip.is_ipv4())
-                            .copied()
-                            .map_or(AddressLookupResult::NoData, |ip| {
-                                AddressLookupResult::Answer(ip, HOSTS_ANSWER_TTL)
-                            }),
-                    );
-                }
-                Some(HostsLookup::Alias(alias)) => {
-                    return LocalLookup::Upstream(alias);
-                }
-                None => {}
+        self.lookup_ipv4_local_with_hosts(host, self.lookup_hosts_entry(host))
+    }
+
+    pub(crate) fn lookup_ipv4_local_with_hosts<'a>(
+        &'a self,
+        host: &'a str,
+        hosts: Option<HostsLookup<'a>>,
+    ) -> LocalLookup<'a> {
+        match hosts {
+            Some(HostsLookup::Addresses(ips)) => {
+                return LocalLookup::Decided(
+                    ips.iter()
+                        .find(|ip| ip.is_ipv4())
+                        .copied()
+                        .map_or(AddressLookupResult::NoData, |ip| {
+                            AddressLookupResult::Answer(ip, HOSTS_ANSWER_TTL)
+                        }),
+                );
             }
+            Some(HostsLookup::Alias(alias)) => {
+                return LocalLookup::Upstream(alias);
+            }
+            None => {}
         }
         // Fake-IP mode: synthesise from the v4 pool unless the skipper says
         // bypass. The hosts trie above still wins — explicit user mappings
@@ -1818,7 +2034,16 @@ impl Resolver {
     }
 
     pub(crate) async fn lookup_ipv4_result(&self, host: &str) -> AddressLookupResult {
-        let target = match self.lookup_ipv4_local(host) {
+        self.lookup_ipv4_result_with_hosts(host, self.lookup_hosts_entry(host))
+            .await
+    }
+
+    pub(crate) async fn lookup_ipv4_result_with_hosts(
+        &self,
+        host: &str,
+        hosts: Option<HostsLookup<'_>>,
+    ) -> AddressLookupResult {
+        let target = match self.lookup_ipv4_local_with_hosts(host, hosts) {
             LocalLookup::Decided(r) => return r,
             LocalLookup::Upstream(name) => name,
         };
@@ -1843,27 +2068,37 @@ impl Resolver {
     /// The synchronously-decidable prefix of [`Self::lookup_ipv6_result`]:
     /// IPv6-disable short-circuit, hosts trie, fake-IP synthesis, and fresh
     /// cache entries (issue #515).
+    #[cfg(test)]
     pub(crate) fn lookup_ipv6_local<'a>(&'a self, host: &'a str) -> LocalLookup<'a> {
         if !self.ipv6 {
             return LocalLookup::Decided(AddressLookupResult::NoData);
         }
-        if self.use_hosts {
-            match self.lookup_hosts_entry(host) {
-                Some(HostsLookup::Addresses(ips)) => {
-                    return LocalLookup::Decided(
-                        ips.iter()
-                            .find(|ip| ip.is_ipv6())
-                            .copied()
-                            .map_or(AddressLookupResult::NoData, |ip| {
-                                AddressLookupResult::Answer(ip, HOSTS_ANSWER_TTL)
-                            }),
-                    );
-                }
-                Some(HostsLookup::Alias(alias)) => {
-                    return LocalLookup::Upstream(alias);
-                }
-                None => {}
+        self.lookup_ipv6_local_with_hosts(host, self.lookup_hosts_entry(host))
+    }
+
+    pub(crate) fn lookup_ipv6_local_with_hosts<'a>(
+        &'a self,
+        host: &'a str,
+        hosts: Option<HostsLookup<'a>>,
+    ) -> LocalLookup<'a> {
+        if !self.ipv6 {
+            return LocalLookup::Decided(AddressLookupResult::NoData);
+        }
+        match hosts {
+            Some(HostsLookup::Addresses(ips)) => {
+                return LocalLookup::Decided(
+                    ips.iter()
+                        .find(|ip| ip.is_ipv6())
+                        .copied()
+                        .map_or(AddressLookupResult::NoData, |ip| {
+                            AddressLookupResult::Answer(ip, HOSTS_ANSWER_TTL)
+                        }),
+                );
             }
+            Some(HostsLookup::Alias(alias)) => {
+                return LocalLookup::Upstream(alias);
+            }
+            None => {}
         }
         // Fake-IP mode for AAAA: synthesise from the v6 pool if configured.
         // If only a v4 pool is configured (the common case — upstream
@@ -1889,7 +2124,19 @@ impl Resolver {
     }
 
     pub(crate) async fn lookup_ipv6_result(&self, host: &str) -> AddressLookupResult {
-        let target = match self.lookup_ipv6_local(host) {
+        if !self.ipv6 {
+            return AddressLookupResult::NoData;
+        }
+        self.lookup_ipv6_result_with_hosts(host, self.lookup_hosts_entry(host))
+            .await
+    }
+
+    pub(crate) async fn lookup_ipv6_result_with_hosts(
+        &self,
+        host: &str,
+        hosts: Option<HostsLookup<'_>>,
+    ) -> AddressLookupResult {
+        let target = match self.lookup_ipv6_local_with_hosts(host, hosts) {
             LocalLookup::Decided(r) => return r,
             LocalLookup::Upstream(name) => name,
         };
@@ -2005,16 +2252,25 @@ impl Resolver {
         (self.ipv6 || ip.is_ipv4()) && !self.in_fake_ip_range(ip)
     }
 
-    /// Whether `host` has an explicit static `hosts:` entry (an address list
-    /// or the first hop of an alias chain). This is presence information only;
-    /// resolving the entry may still require the ordinary lookup pipeline when
-    /// an alias terminates at a name outside the hosts table.
+    /// Whether `host` has an explicit hosts entry (a YAML address list or alias
+    /// first hop, or a runtime system-hosts entry). This is presence
+    /// information only; resolving an alias may still require the ordinary
+    /// lookup pipeline when the alias terminates at a name outside the hosts
+    /// tables.
     pub fn has_hosts_entry(&self, host: &str) -> bool {
-        self.use_hosts && self.hosts.search(host).is_some()
+        if !self.use_hosts {
+            return false;
+        }
+        if self.hosts.search(host).is_some() {
+            return true;
+        }
+        self.system_hosts
+            .as_ref()
+            .is_some_and(|sh| sh.lookup(host).is_some())
     }
 
-    /// Return the first dialable static `hosts:` address, including through
-    /// aliases to another hosts entry. Does not consult the cache or upstreams.
+    /// Return the first dialable hosts address (YAML or runtime system hosts),
+    /// including through YAML aliases. Does not consult the cache or upstreams.
     pub fn lookup_hosts_ip(&self, host: &str) -> Option<IpAddr> {
         self.lookup_hosts_all(host)?
             .iter()
@@ -2022,16 +2278,14 @@ impl Resolver {
             .find(|&ip| self.is_enabled_ip(ip))
     }
 
-    /// Returns all IPs for `host` from the hosts trie (respecting `use_hosts`),
-    /// or `None` if the domain is not in the trie.
+    /// Returns all IPs for `host` from the YAML hosts trie or runtime system
+    /// hosts (respecting `use_hosts`), or `None` if neither matches an address
+    /// entry.
     ///
     /// Use this in the DNS server to distinguish "no hosts match" (continue to
     /// upstream) from "hosts matched but no IPs of queried family" (return
     /// NOERROR with zero answers per DNS spec).
-    pub fn lookup_hosts_all(&self, host: &str) -> Option<&Vec<IpAddr>> {
-        if !self.use_hosts {
-            return None;
-        }
+    pub fn lookup_hosts_all(&self, host: &str) -> Option<HostsIps<'_>> {
         match self.lookup_hosts_entry(host) {
             Some(HostsLookup::Addresses(ips)) => Some(ips),
             Some(HostsLookup::Alias(_)) | None => None,
@@ -2516,8 +2770,9 @@ impl Resolver {
         if self.mode != DnsMode::FakeIp {
             return false;
         }
-        // Explicit hosts-trie mappings are never rewritten to fake IPs.
-        if self.use_hosts && self.hosts.search(host).is_some() {
+        // Explicit hosts mappings (YAML or runtime system hosts) are never
+        // rewritten to fake IPs.
+        if self.has_hosts_entry(host) {
             return false;
         }
         if self.response_rules.is_empty() {
@@ -2534,14 +2789,16 @@ impl Resolver {
             ),
         ]
         .into_iter()
-        .any(|(qtype, enabled)| match self.response_action(host, qtype) {
-            // A forced family without a pool answers NODATA. Real hints
-            // must not bypass that decision, even if the other family was
-            // already suppressed by an earlier rule.
-            Some(ResponseAction::FakeIp) => true,
-            Some(ResponseAction::Forward) | None => enabled && !self.skipper_bypasses(host),
-            _ => false,
-        })
+        .any(
+            |(qtype, enabled)| match self.match_response_rule(host, qtype) {
+                // A forced family without a pool answers NODATA. Real hints
+                // must not bypass that decision, even if the other family was
+                // already suppressed by an earlier rule.
+                Some(ResponseAction::FakeIp) => true,
+                Some(ResponseAction::Forward) | None => enabled && !self.skipper_bypasses(host),
+                _ => false,
+            },
+        )
     }
 
     /// True if `ip` is an active fake-IP allocation (either family).
@@ -4453,6 +4710,451 @@ mod tests {
         let r_off = Resolver::new(vec![], vec![], DnsMode::Normal, make_hosts(), false, true);
         assert!(r_on.lookup_hosts_all("example.test").is_some());
         assert!(r_off.lookup_hosts_all("example.test").is_none());
+    }
+
+    struct TempSystemHostsFile {
+        path: std::path::PathBuf,
+    }
+
+    impl TempSystemHostsFile {
+        fn new(content: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "meow-dns-resolver-hosts-{}-{id}.hosts",
+                std::process::id()
+            ));
+            std::fs::write(&path, content).expect("write temp hosts file");
+            Self { path }
+        }
+
+        fn write(&self, content: &str) {
+            std::fs::write(&self.path, content).expect("update temp hosts file");
+        }
+    }
+
+    impl Drop for TempSystemHostsFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[tokio::test]
+    async fn system_hosts_shadows_cache_and_fakeip_without_mutating_and_removal_restores() {
+        let file = TempSystemHostsFile::new("");
+        let store =
+            Arc::new(SystemHosts::from_path(&file.path).with_refresh_interval(Duration::ZERO));
+        let mut resolver = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::FakeIp,
+            DomainTrie::new(),
+            true,
+            true,
+        )
+        .with_system_hosts(Some(store));
+
+        let pool = Arc::new(
+            Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(crate::fakeip::MemoryStore::new(128)),
+            )
+            .unwrap(),
+        );
+        resolver.set_fakeip_v4(Arc::clone(&pool));
+        resolver.set_fakeip_skipper(Skipper::new(
+            &["shadow.test".to_string()],
+            crate::fakeip::SkipperMode::BlackList,
+        ));
+        resolver
+            .set_response_rules(vec![ResponseRule {
+                matcher: Arc::new(|name| name == "faked.test"),
+                query_types: vec![1, 16],
+                action: ResponseAction::Refused,
+            }])
+            .unwrap();
+
+        // Preload distinguishable cache entry and fake-IP allocation.
+        let cached_ip: IpAddr = "198.51.100.1".parse().unwrap();
+        resolver
+            .cache
+            .put("shadow.test", &[cached_ip], Duration::from_secs(300));
+        let fake_ip = pool.lookup("faked.test");
+
+        assert_eq!(
+            resolver.resolve_ips_local("shadow.test"),
+            Some(vec![cached_ip])
+        );
+        assert_eq!(
+            resolver.reverse_lookup(fake_ip).as_deref(),
+            Some("faked.test")
+        );
+        assert_eq!(
+            resolver.response_action("faked.test", 1),
+            Some(ResponseAction::Refused)
+        );
+        assert!(!resolver.has_hosts_entry("faked.test"));
+
+        // Add both names to system hosts: must shadow cache, fake-IP, and A response rules
+        // without mutating cache or fake-IP reverse state.
+        file.write("10.0.1.1 shadow.test\n10.0.1.2 faked.test\n");
+        let sys_shadow: IpAddr = "10.0.1.1".parse().unwrap();
+        let sys_faked: IpAddr = "10.0.1.2".parse().unwrap();
+
+        assert_eq!(
+            resolver.resolve_ips_local("shadow.test"),
+            Some(vec![sys_shadow])
+        );
+        assert_eq!(
+            resolver.resolve_ips("shadow.test").await.unwrap(),
+            Some(vec![sys_shadow])
+        );
+        assert!(matches!(
+            resolver.lookup_ipv4_local("shadow.test"),
+            LocalLookup::Decided(AddressLookupResult::Answer(ip, ttl))
+                if ip == sys_shadow && ttl == HOSTS_ANSWER_TTL
+        ));
+        assert_eq!(
+            resolver
+                .cache
+                .get_lookup("shadow.test")
+                .map(|c| c.ips.to_vec()),
+            Some(vec![cached_ip]),
+            "system hosts hit must not overwrite or flush DNS cache"
+        );
+
+        assert!(resolver.has_hosts_entry("faked.test"));
+        assert!(!resolver.fake_ip_active_for("faked.test"));
+        assert_eq!(resolver.response_action("faked.test", 1), None);
+        assert_eq!(
+            resolver.response_action("faked.test", 16),
+            Some(ResponseAction::Refused),
+            "non-address response rules stay active even when hosts matches"
+        );
+        assert!(matches!(
+            resolver.lookup_ipv4_local("faked.test"),
+            LocalLookup::Decided(AddressLookupResult::Answer(ip, ttl))
+                if ip == sys_faked && ttl == HOSTS_ANSWER_TTL
+        ));
+        assert_eq!(
+            resolver.reverse_lookup(fake_ip).as_deref(),
+            Some("faked.test"),
+            "existing fake-IP reverse mapping must stay intact"
+        );
+
+        // Remove entries: cached answer, fake-IP, and response rules resume immediately.
+        file.write("");
+        assert_eq!(
+            resolver.resolve_ips_local("shadow.test"),
+            Some(vec![cached_ip])
+        );
+        assert!(matches!(
+            resolver.lookup_ipv4_local("shadow.test"),
+            LocalLookup::Decided(AddressLookupResult::Answer(ip, _)) if ip == cached_ip
+        ));
+        assert!(!resolver.has_hosts_entry("faked.test"));
+        assert_eq!(
+            resolver.response_action("faked.test", 1),
+            Some(ResponseAction::Refused)
+        );
+        assert!(matches!(
+            resolver.lookup_ipv4_local("faked.test"),
+            LocalLookup::Decided(AddressLookupResult::Answer(ip, _)) if ip == fake_ip
+        ));
+        assert_eq!(
+            resolver.reverse_lookup(fake_ip).as_deref(),
+            Some("faked.test")
+        );
+    }
+
+    #[test]
+    fn system_hosts_yaml_precedence_wildcards_redirects_wrong_family_and_use_hosts_off() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let file = TempSystemHostsFile::new(
+            "10.0.0.1 exact-v6.test\n\
+             10.0.0.2 api.wild.test\n\
+             10.0.0.3 redir.test\n\
+             10.0.0.4 target.test\n\
+             10.0.0.5 sys-only.test\n",
+        );
+        let store =
+            Arc::new(SystemHosts::from_path(&file.path).with_refresh_interval(Duration::ZERO));
+
+        let mut hosts = DomainTrie::new();
+        hosts.insert("exact-v6.test", vec![ip("::1")].into());
+        hosts.insert("*.wild.test", vec![ip("192.0.2.1")].into());
+        hosts.insert("redir.test", HostEntry::Alias(SmolStr::from("target.test")));
+
+        let resolver = Resolver::new(vec![], vec![], DnsMode::Normal, hosts, true, true)
+            .with_system_hosts(Some(Arc::clone(&store)));
+
+        // YAML wins as a whole entry even when wrong family (never combines with system hosts).
+        assert_eq!(
+            resolver.lookup_hosts_all("exact-v6.test").as_deref(),
+            Some(&[ip("::1")][..])
+        );
+        assert!(matches!(
+            resolver.lookup_ipv4_local("exact-v6.test"),
+            LocalLookup::Decided(AddressLookupResult::NoData)
+        ));
+        assert!(matches!(
+            resolver.lookup_ipv6_local("exact-v6.test"),
+            LocalLookup::Decided(AddressLookupResult::Answer(addr, ttl))
+                if addr == ip("::1") && ttl == HOSTS_ANSWER_TTL
+        ));
+        assert!(matches!(
+            resolver.lookup_ipv6_local("sys-only.test"),
+            LocalLookup::Decided(AddressLookupResult::NoData)
+        ));
+
+        // YAML wildcard beats exact system entry.
+        assert_eq!(
+            resolver.lookup_hosts_all("api.wild.test").as_deref(),
+            Some(&[ip("192.0.2.1")][..])
+        );
+
+        // YAML redirect beats system entry on original name and resolves target via system hosts.
+        assert_eq!(
+            resolver.lookup_hosts_all("redir.test").as_deref(),
+            Some(&[ip("10.0.0.4")][..])
+        );
+        assert_eq!(resolver.lookup_hosts_ip("redir.test"), Some(ip("10.0.0.4")));
+
+        // Removing the redirect target from system hosts falls through to upstream under target.
+        file.write("10.0.0.3 redir.test\n10.0.0.5 sys-only.test\n");
+        assert_eq!(resolver.lookup_hosts_all("redir.test"), None);
+        assert!(matches!(
+            resolver.lookup_ipv4_local("redir.test"),
+            LocalLookup::Upstream("target.test")
+        ));
+
+        // use_hosts: false skips both YAML and system hosts without statting the file.
+        let fresh_store =
+            Arc::new(SystemHosts::from_path(&file.path).with_refresh_interval(Duration::ZERO));
+        let r_off = Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            false,
+            true,
+        )
+        .with_system_hosts(Some(Arc::clone(&fresh_store)));
+        assert!(!r_off.has_hosts_entry("sys-only.test"));
+        assert_eq!(r_off.lookup_hosts_all("sys-only.test"), None);
+        assert_eq!(r_off.lookup_hosts_ip("sys-only.test"), None);
+        assert!(matches!(
+            r_off.lookup_ipv4_local("sys-only.test"),
+            LocalLookup::Upstream("sys-only.test")
+        ));
+        assert!(
+            fresh_store.last_checked().is_none(),
+            "use_hosts: false must not stat or read the system hosts file"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_ips_bootstrap_only_single_hosts_decision_follows_redirect() {
+        use hickory_proto::op::{MessageType, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::RData;
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let (qname_tx, mut qname_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let q = req.queries[0].clone();
+                let name = q.name.to_utf8().trim_end_matches('.').to_string();
+                let _ = qname_tx.send(name.clone()).await;
+                let mut resp =
+                    Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.add_query(q.clone());
+                if name == "target.test" && q.query_type == RecordType::A {
+                    resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                        q.name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(203, 0, 113, 7))),
+                    ));
+                } else {
+                    resp.metadata.response_code = ResponseCode::NXDomain;
+                }
+                let _ = upstream.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let file = TempSystemHostsFile::new("");
+        let store =
+            Arc::new(SystemHosts::from_path(&file.path).with_refresh_interval(Duration::ZERO));
+        let mut hosts = DomainTrie::new();
+        hosts.insert("redir.test", HostEntry::Alias(SmolStr::from("target.test")));
+        let resolver = Resolver::new(
+            vec![upstream_addr],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            false,
+        )
+        .with_system_hosts(Some(Arc::clone(&store)));
+
+        // Miss in system hosts: bootstrap must evaluate hosts ONCE and query
+        // the redirect target upstream.
+        let ips = resolver
+            .resolve_ips_bootstrap_only("redir.test", meow_common::IpVersion::Ipv4)
+            .await;
+        assert_eq!(ips, Some(vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]));
+        assert_eq!(qname_rx.try_recv().ok().as_deref(), Some("target.test"));
+        assert_eq!(
+            store.lookup_count(),
+            1,
+            "bootstrap lookup must perform a single hosts decision"
+        );
+
+        // Once the redirect target is added to system hosts, bootstrap answers
+        // directly from system hosts without querying upstream.
+        file.write("10.9.0.1 target.test\n");
+        let ips = resolver
+            .resolve_ips_bootstrap_only("redir.test", meow_common::IpVersion::Ipv4)
+            .await;
+        assert_eq!(ips, Some(vec![IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1))]));
+        assert!(qname_rx.try_recv().is_err());
+        assert_eq!(store.lookup_count(), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_hosts_override_single_decision_covers_all_outcomes() {
+        use hickory_proto::op::{MessageType, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::RData;
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&upstream_hits);
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let q = req.queries[0].clone();
+                let name = q.name.to_utf8().trim_end_matches('.').to_string();
+                let mut resp =
+                    Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.add_query(q.clone());
+                if name == "upstream-target.test" && q.query_type == RecordType::A {
+                    resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                        q.name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
+                    ));
+                } else if name == "v6only-with-a.test" && q.query_type == RecordType::A {
+                    resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                        q.name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(203, 0, 113, 10))),
+                    ));
+                } else {
+                    resp.metadata.response_code = ResponseCode::NXDomain;
+                }
+                let _ = upstream.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let file = TempSystemHostsFile::new(
+            "10.0.1.5 sys.test\n2001:db8::9 v6only-no-a.test\n2001:db8::10 v6only-with-a.test\n",
+        );
+        let store =
+            Arc::new(SystemHosts::from_path(&file.path).with_refresh_interval(Duration::ZERO));
+        let mut hosts = DomainTrie::new();
+        hosts.insert(
+            "alias-ok.test",
+            HostEntry::Alias(SmolStr::from("upstream-target.test")),
+        );
+        hosts.insert(
+            "alias-dead.test",
+            HostEntry::Alias(SmolStr::from("missing.test")),
+        );
+        let resolver = Resolver::new(
+            vec![upstream_addr],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            /* ipv6 = */ false,
+        )
+        .with_system_hosts(Some(Arc::clone(&store)));
+
+        // 1. No entry -> None (no upstream query).
+        assert_eq!(
+            resolver.resolve_hosts_override("absent.test").await,
+            HostsOverride::None
+        );
+        assert_eq!(store.lookup_count(), 1);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Enabled system hosts entry -> Resolved (single lookup, no upstream query).
+        assert_eq!(
+            resolver.resolve_hosts_override("sys.test").await,
+            HostsOverride::Resolved(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5)))
+        );
+        assert_eq!(store.lookup_count(), 2);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3a. Disabled-family system hosts entry + upstream A record -> falls
+        // through to upstream A record with a single hosts lookup.
+        assert_eq!(
+            resolver.resolve_hosts_override("v6only-with-a.test").await,
+            HostsOverride::Resolved(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
+        );
+        assert_eq!(store.lookup_count(), 3);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3b. Disabled-family system hosts entry + no upstream A record ->
+        // NoEnabledAddress (single hosts lookup).
+        assert_eq!(
+            resolver.resolve_hosts_override("v6only-no-a.test").await,
+            HostsOverride::NoEnabledAddress
+        );
+        assert_eq!(store.lookup_count(), 4);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 4. YAML alias -> upstream target -> Resolved (single hosts lookup).
+        assert_eq!(
+            resolver.resolve_hosts_override("alias-ok.test").await,
+            HostsOverride::Resolved(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
+        );
+        assert_eq!(store.lookup_count(), 5);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // 5. YAML alias -> NXDOMAIN target -> NoEnabledAddress (single hosts lookup).
+        assert_eq!(
+            resolver.resolve_hosts_override("alias-dead.test").await,
+            HostsOverride::NoEnabledAddress
+        );
+        assert_eq!(store.lookup_count(), 6);
+
+        // 6. Runtime removal -> None (no upstream query).
+        file.write("");
+        let hits_before = upstream_hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            resolver.resolve_hosts_override("sys.test").await,
+            HostsOverride::None
+        );
+        assert_eq!(
+            upstream_hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_before
+        );
+
+        server.abort();
     }
 
     // fallback-filter domain gate skips primary and returns None when no fallback.
