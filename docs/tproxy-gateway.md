@@ -106,6 +106,12 @@ table carried, or the loop-prevention story breaks:
    upstream, or meow's connections to your proxies re-enter the listener.
 4. **The catch-all redirect** — `tcp dport 1-65535 redirect to :<port>` last.
 
+On Linux, pass `--pin-routing-mark` when your firewall rules depend on the
+startup mark. Until meow exits, controller reloads and patches may keep that
+mark but cannot change it. An omitted mark stays at zero. The flag works
+with any listener type. To change the mark, coordinate a restart with the
+change to your rules.
+
 `tests/tproxy-docker/meow-tproxy-ext.yaml` + `guest-init.sh` phase 2 contain a
 complete reference table. You also own the boot-ordering/fail-open story:
 rules pointing at the listener port before meow binds will refuse or pass
