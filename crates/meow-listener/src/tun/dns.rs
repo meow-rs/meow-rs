@@ -3529,10 +3529,6 @@ pub(crate) mod linux {
         meow_common::system_dns_archive_dir_index_path(sidecar)
     }
 
-    fn read_archive_dir_index(sidecar: &Path) -> Vec<PathBuf> {
-        meow_common::system_dns_read_archive_dir_index(sidecar)
-    }
-
     /// Publish the merged index over exactly the occupant the merge was
     /// based on. `expected` is the raw byte image read when the new list was
     /// generated — re-reading here would silently adopt an external writer's
@@ -11299,7 +11295,7 @@ options edns0
             .unwrap()
             .unwrap();
 
-            let dirs = super::read_archive_dir_index(&logical_sidecar);
+            let dirs = meow_common::system_dns_read_archive_dir_index(&logical_sidecar);
             assert!(
                 dirs.contains(&super::canonical_target(&cold_dir)),
                 "the stranded directory list must be recovered before the merge: {dirs:?}"
@@ -11384,7 +11380,7 @@ options edns0
             .unwrap()
             .unwrap();
 
-            let dirs = super::read_archive_dir_index(&logical_sidecar);
+            let dirs = meow_common::system_dns_read_archive_dir_index(&logical_sidecar);
             assert!(
                 dirs.contains(&super::canonical_target(&cold_dir)),
                 "the pre-existing index witness must be restored before the sidecar witness merge: {dirs:?}"
@@ -11435,7 +11431,7 @@ options edns0
                 Some(&visible),
             )
             .unwrap();
-            let dirs = super::read_archive_dir_index(&sidecar);
+            let dirs = meow_common::system_dns_read_archive_dir_index(&sidecar);
             assert!(
                 dirs.contains(&cold_a) && dirs.contains(&cold_b),
                 "a publication over its exact merge base must succeed: {dirs:?}"
