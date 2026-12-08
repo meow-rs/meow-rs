@@ -4667,8 +4667,7 @@ mod tests {
         }
 
         let released = Arc::new(AtomicBool::new(false));
-        let token: Arc<dyn std::any::Any + Send + Sync> =
-            Arc::new(DropFlag(Arc::clone(&released)));
+        let token: Arc<dyn std::any::Any + Send + Sync> = Arc::new(DropFlag(Arc::clone(&released)));
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let slot = new_resolver_slot(Arc::new(empty_resolver()));

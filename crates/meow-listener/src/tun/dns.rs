@@ -11203,7 +11203,8 @@ options edns0
             corrupted.push_str("abc\n");
             fs::write(&index, &corrupted).unwrap();
 
-            let result = backup_and_set_at("198.18.0.2".parse().unwrap(), 6, active.clone(), sidecar);
+            let result =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 6, active.clone(), sidecar);
             let Err(error) = result else {
                 panic!(
                     "a corrupted archive index must fail the recovery, not skip the indexed baseline"

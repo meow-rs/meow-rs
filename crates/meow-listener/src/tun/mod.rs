@@ -1573,8 +1573,7 @@ impl TunListener {
                     // subnet route — is destroyed at their last close instead
                     // of waiting on uncancellable filesystem I/O.
                     #[cfg(target_os = "linux")]
-                    let dns_install_slot =
-                        Arc::clone(&route_teardown.device.linux_dns_guard_slot);
+                    let dns_install_slot = Arc::clone(&route_teardown.device.linux_dns_guard_slot);
                     // The macOS/Windows install worker cannot be cancelled
                     // once it starts, so the startup permit must be won
                     // *before* that worker exists: this async wait is the
