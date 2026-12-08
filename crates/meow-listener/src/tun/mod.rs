@@ -155,11 +155,19 @@ fn dns_guard_startup_semaphore() -> &'static Semaphore {
 }
 
 /// Field order is load-bearing: an abandoned output drops `result` — and
-/// therefore an installed guard's synchronous restore — before `permit`.
+/// therefore an installed guard's synchronous restore — first, then the
+/// windows loopback owner reclaims the service the override was pointed
+/// at, and only then may the startup permit release the next installer.
+/// The permit is shared behind an `Arc` because the loopback service task
+/// holds its own reference until its sockets are released, so a successor
+/// waiting on the same semaphore gate cannot bind port 53 before the
+/// previous generation's service has actually let go of it.
 #[cfg(not(target_os = "linux"))]
 struct DnsGuardStartupOutcome {
     result: Option<dns::DnsGuard>,
-    permit: tokio::sync::SemaphorePermit<'static>,
+    #[cfg(target_os = "windows")]
+    loopback: LoopbackDnsOwner,
+    permit: Arc<tokio::sync::SemaphorePermit<'static>>,
 }
 
 /// Upper bound on waiting for a previous lwIP core's teardown. Teardown is
@@ -1273,15 +1281,32 @@ impl TunListener {
         // the OS resolver at them. If port 53 is already taken (ICS, Docker,
         // another resolver), this fails startup loudly instead of silently
         // leaving the whole machine with DNS aimed at a dead address.
+        //
+        // The startup permit is won before the ports are even bound: the
+        // service task keeps a reference to it until its sockets are
+        // released, so a successor listener queued on the same semaphore
+        // gate cannot bind port 53 while the previous generation's service
+        // still owns it. The bind condition is the same fake-ip-gateway
+        // condition that gates the guarded install below, which is what
+        // makes the pre-acquired permit always available there.
         #[cfg(target_os = "windows")]
-        let local_dns_sockets = if cfg.dns_hijack && cfg.auto_route && geometry.v4_gateway.is_some()
-        {
-            Some(local_dns::bind().await.map_err(|e| {
-                io::Error::other(format!("loopback DNS server startup failed: {e}"))
-            })?)
-        } else {
-            None
-        };
+        let (local_dns_sockets, mut windows_startup_permit) =
+            if cfg.dns_hijack && cfg.auto_route && fake_ip_gateway.is_some() {
+                let permit = Arc::new(
+                    dns_guard_startup_semaphore()
+                        .acquire()
+                        .await
+                        .expect("dns guard startup semaphore is never closed"),
+                );
+                (
+                    Some(local_dns::bind().await.map_err(|e| {
+                        io::Error::other(format!("loopback DNS server startup failed: {e}"))
+                    })?),
+                    Some(permit),
+                )
+            } else {
+                (None, None)
+            };
 
         // lwIP answers ICMP echo itself. The core task is spawned inside
         // `NetStack::new` (one live stack per process — await `core_done`
@@ -1342,19 +1367,26 @@ impl TunListener {
         // server answers queries using the same DnsServer::handle_query
         // pipeline as the TUN dns-hijack path, returning fake IPs.
         //
-        // Ownership deliberately stays out of the pump/forward task group:
-        // the group is shut down inside the ordered teardown, but this
-        // service is what the overridden system resolver still points at
-        // until the guard's synchronous restore finishes. Declaration order
-        // is the lifetime contract — this owner is declared before
-        // `_dns_guard`, so on every exit path its abort lands only after
-        // the guard has already restored system DNS.
+        // Ownership deliberately stays out of the pump/forward task group,
+        // and during the install wait it does not stay in this frame
+        // either: the owner moves into the blocking install's outcome, so
+        // an abandoned startup retires guard restore first, loopback
+        // reclaim second, permit release last — never the service while the
+        // blocking thread can still point system DNS at it. The service
+        // task itself holds a reference to the same startup permit until
+        // its sockets are released: it is declared before the `run` future
+        // so reverse drop order closes the sockets first and releases the
+        // gate only after them. On the success path the owner returns to
+        // the frame, declared before `_dns_guard`, so a later teardown
+        // still aborts the service only after the guard has restored.
         #[cfg(target_os = "windows")]
-        let _loopback_dns = {
+        let loopback_dns = {
             let mut owner = LoopbackDnsOwner(None);
             if let Some(sockets) = local_dns_sockets {
                 let resolver = self.tunnel.resolver_slot();
+                let permit_held_until_sockets_release = windows_startup_permit.clone();
                 owner.0 = Some(tokio::spawn(async move {
+                    let _permit_held_until_sockets_release = permit_held_until_sockets_release;
                     local_dns::run(sockets, resolver).await;
                 }));
             }
@@ -1481,6 +1513,14 @@ impl TunListener {
         // order.
         #[cfg(not(target_os = "linux"))]
         let mut dns_guard_startup_permit = None;
+        // Windows: the loopback owner returns from the install outcome into
+        // this slot — declared after the startup permit and before
+        // `_dns_guard` so reverse drop order retires the guard's
+        // synchronous restore first, the loopback service second, and the
+        // permit reference last on every post-install exit path, matching
+        // the outcome's own field order for the abandoned case.
+        #[cfg(target_os = "windows")]
+        let mut _loopback_after_install = LoopbackDnsOwner(None);
         let _dns_guard = if cfg.dns_hijack && cfg.auto_route {
             let t_dns = Instant::now();
             let guard = match fake_ip_gateway {
@@ -1511,11 +1551,26 @@ impl TunListener {
                     // spawns an install nobody would own; a listener that
                     // wins the permit carries it through the uncancellable
                     // install and the readiness decision below.
-                    #[cfg(not(target_os = "linux"))]
-                    let startup_permit = dns_guard_startup_semaphore()
-                        .acquire()
-                        .await
-                        .expect("dns guard startup semaphore is never closed");
+                    // Windows pre-acquired this permit before binding the
+                    // loopback ports — the bind and this install are gated
+                    // by the same fake-ip-gateway condition, so the slot is
+                    // always filled here; the loopback owner travels into
+                    // the uncancellable outcome with it, and an abandoned
+                    // output retires guard restore, loopback reclaim, and
+                    // permit release in that field order instead of
+                    // stopping the service while the blocking thread can
+                    // still point system DNS at it.
+                    #[cfg(target_os = "windows")]
+                    let startup_permit = windows_startup_permit
+                        .take()
+                        .expect("windows loopback permit is acquired before the guarded install");
+                    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                    let startup_permit = Arc::new(
+                        dns_guard_startup_semaphore()
+                            .acquire()
+                            .await
+                            .expect("dns guard startup semaphore is never closed"),
+                    );
                     let install_join = tokio::task::spawn_blocking(move || {
                         #[cfg(target_os = "linux")]
                         let _registration_retained_until_install_returns = dns_install_registration;
@@ -1528,6 +1583,8 @@ impl TunListener {
                             let result = dns::DnsGuard::setup(addrs);
                             DnsGuardStartupOutcome {
                                 result,
+                                #[cfg(target_os = "windows")]
+                                loopback: loopback_dns,
                                 permit: startup_permit,
                             }
                         }
@@ -1564,8 +1621,19 @@ impl TunListener {
                     })?;
                     #[cfg(not(target_os = "linux"))]
                     let g = {
+                        #[cfg(target_os = "windows")]
+                        let DnsGuardStartupOutcome {
+                            result,
+                            loopback,
+                            permit,
+                        } = g;
+                        #[cfg(not(target_os = "windows"))]
                         let DnsGuardStartupOutcome { result, permit } = g;
                         dns_guard_startup_permit = Some(permit);
+                        #[cfg(target_os = "windows")]
+                        {
+                            _loopback_after_install = loopback;
+                        }
                         // The live async frame has accepted the install result.
                         // Releasing the startup permit now does not release the
                         // guard, which remains owned by this listener generation.
