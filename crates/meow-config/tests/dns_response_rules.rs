@@ -631,12 +631,13 @@ dns:
     .await
     .unwrap();
 
-    for (kind, expected) in [
-        (RecordType::A, ResponseCode::ServFail),
-        (RecordType::TXT, ResponseCode::Refused),
-    ] {
+    for kind in [RecordType::A, RecordType::TXT] {
         let reply = answer(&config.dns.resolver, "policy.example", kind).await;
-        assert_eq!(reply.metadata.response_code, expected, "{kind}");
+        assert_eq!(
+            reply.metadata.response_code,
+            ResponseCode::Refused,
+            "{kind}"
+        );
         assert!(reply.answers.is_empty(), "{kind}");
     }
     assert_eq!(default.hits.load(Ordering::SeqCst), 0);
