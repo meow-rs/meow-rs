@@ -8705,27 +8705,65 @@ async fn put_configs_dns_rebind_failure_keeps_old_listener() {
         "first PUT must leave a live listener on port {port_a}"
     );
 
+    let prior_resolver = state.tunnel.resolver();
     // Occupy a second port so the next PUT's bind fails with EADDRINUSE.
     let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let port_b = blocker.local_addr().unwrap().port();
     let yaml_b = format!(
         "mode: rule\ndns:\n  enable: true\n  listen: 127.0.0.1:{port_b}\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
     );
-    // The PUT itself still commits the config (204) — the listener simply
-    // keeps the old socket rather than dying with nothing bound.
-    assert_eq!(put(&yaml_b).await.unwrap().status(), StatusCode::NO_CONTENT);
-    let guard = state.dns_server.read();
-    let h = guard
-        .as_ref()
-        .expect("listener handle must survive a failed rebind");
-    assert_eq!(
-        h.listen.port(),
-        port_a,
-        "failed rebind must keep the old socket"
+    // Issue #1056: a failed `dns.listen` bind must fail the reload with 503
+    // naming the unbindable address and keep the active document, resolver,
+    // and listener consistent so the caller can free the port and retry.
+    let resp = put(&yaml_b).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(
+        body_str.contains(&format!("127.0.0.1:{port_b}")),
+        "503 response must identify the unbindable address, got: {body_str}"
     );
-    assert!(!h.task.is_finished(), "old listener task must stay alive");
-    drop(guard);
+    assert_eq!(
+        state
+            .raw_config
+            .read()
+            .dns
+            .as_ref()
+            .and_then(|d| d.listen.as_deref()),
+        Some(format!("127.0.0.1:{port_a}").as_str()),
+        "failed bind must leave the committed document on port {port_a}"
+    );
+    assert!(
+        Arc::ptr_eq(&state.tunnel.resolver(), &prior_resolver),
+        "failed bind must not publish the candidate resolver"
+    );
+    {
+        let guard = state.dns_server.read();
+        let h = guard
+            .as_ref()
+            .expect("listener handle must survive a failed rebind");
+        assert_eq!(
+            h.listen.port(),
+            port_a,
+            "failed rebind must keep the old socket"
+        );
+        assert!(!h.task.is_finished(), "old listener task must stay alive");
+    }
+
+    // Freeing the occupied port lets a retry succeed cleanly.
     drop(blocker);
+    assert_eq!(put(&yaml_b).await.unwrap().status(), StatusCode::NO_CONTENT);
+    {
+        let guard = state.dns_server.read();
+        let h = guard
+            .as_ref()
+            .expect("retry after freeing port must bind the new listener");
+        assert_eq!(h.listen.port(), port_b);
+        assert!(!h.task.is_finished());
+    }
 }
 
 /// A `dns.listen` disable → re-enable cycle on the SAME address must

@@ -99,7 +99,7 @@ pub use relay::{
 pub use statistics::{ProxyTraffic, Statistics};
 pub use tcp::{route_inbound_tcp, ConnectionGuard};
 pub use tunnel::{
-    MatchedRule, OutboundFlush, PreHandleVerdict, ResolvedTarget, TrackedTcp, TunHandle, TunOwner,
-    Tunnel, TunnelInner, UsingProxy,
+    MatchedRule, OutboundFlush, PreHandleOutcome, PreHandleVerdict, ResolvedTarget, TrackedTcp,
+    TunHandle, TunOwner, Tunnel, TunnelInner, UsingProxy,
 };
 pub use udp::UdpFlushWatch;

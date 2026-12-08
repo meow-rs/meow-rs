@@ -584,6 +584,15 @@ impl DriverTask {
         backlog: &mut VecDeque<Cmd>,
         pending: &mut HashMap<u64, Pending>,
     ) -> Result<(), ClientError> {
+        // Pull any commands already queued in the channel into `backlog` before
+        // computing the generation's deadline and re-entry fence, so concurrent
+        // callers queued alongside `first` contribute their fence to
+        // `open_socket_for_generation` (issue #1077). Commands arriving *after*
+        // socket open begins still wait in `rx` until handshake completion; any
+        // cyclic dial window there remains bounded by `establishment_deadline`.
+        while let Ok(cmd) = rx.try_recv() {
+            backlog.push_back(cmd);
+        }
         prune_closed_commands(backlog);
         let establishment_deadline = std::iter::once(&first)
             .chain(backlog.iter())

@@ -98,6 +98,22 @@ impl PartialEq<Vec<IpAddr>> for HostsIps<'_> {
     }
 }
 
+/// Which reverse-mapping table answered [`Resolver::reverse_lookup_with_source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReverseLookupSource {
+    /// A live allocation in the IPv4 or IPv6 fake-IP pool.
+    FakeIpPool,
+    /// The ordinary DNS reverse-mapping cache (snooping / prior resolution).
+    OrdinaryCache,
+}
+
+/// Hostname and provenance returned by [`Resolver::reverse_lookup_with_source`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReverseLookupHit {
+    pub host: SmolStr,
+    pub source: ReverseLookupSource,
+}
+
 /// Outcome of a single-decision hosts override lookup for UDP routing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostsOverride {
@@ -1595,12 +1611,23 @@ impl Resolver {
     ) -> Option<Vec<IpAddr>> {
         // Perform ONE hosts lookup so a concurrent system-hosts refresh cannot
         // split the local address check from the redirect target name.
-        let lookup_host =
-            match self.resolve_ips_local_with_hosts(host, self.lookup_hosts_entry(host)) {
-                Ok(ips) => return filter_bootstrap_ip_version(ips, ip_version),
-                Err(name) => name,
-            };
-        self.resolve_ips_bootstrap_tiers(lookup_host, ip_version)
+        let lookup_host = match self.lookup_hosts_entry(host) {
+            Some(HostsLookup::Addresses(ips)) => {
+                if let Some(matched) = self
+                    .filter_enabled_ips(&ips)
+                    .and_then(|enabled| filter_bootstrap_ip_version(enabled, ip_version))
+                {
+                    return Some(matched);
+                }
+                // Wrong-family-only hosts pin (e.g. IPv6-only entry under
+                // `ip-version: ipv4`): fall through rather than short-circuiting
+                // straight to the system resolver (issue #1077).
+                host
+            }
+            Some(HostsLookup::Alias(alias)) => alias,
+            None => host,
+        };
+        self.resolve_ips_bootstrap_only_after_hosts(lookup_host, ip_version)
             .await
     }
 
@@ -1609,22 +1636,40 @@ impl Resolver {
         lookup_host: &str,
         ip_version: meow_common::IpVersion,
     ) -> Option<Vec<IpAddr>> {
+        let want = self.bootstrap_want_families(ip_version);
+        if want.is_empty() {
+            return None;
+        }
+        let mut missing = want;
         if let Some(cached) = self.cache.get_lookup(lookup_host) {
-            if let Some(enabled) = self.filter_enabled_ips(&cached.ips) {
-                return filter_bootstrap_ip_version(enabled, ip_version);
+            if let Some(matched) = self
+                .filter_enabled_ips(&cached.ips)
+                .and_then(|enabled| filter_bootstrap_ip_version(enabled, ip_version))
+            {
+                return Some(matched);
+            }
+            // Do not re-query a family the cache already proves definitively
+            // negative (fresh NODATA/NXDOMAIN), but fall through to unproxied
+            // bootstrap tiers for any requested family that is still uncached
+            // (issue #1077).
+            if cached.v4.is_fresh() {
+                missing = missing.minus(QueryFamilies::IPV4);
+            }
+            if cached.v6.is_fresh() {
+                missing = missing.minus(QueryFamilies::IPV6);
+            }
+            if missing.is_empty() {
+                return None;
             }
         }
-        self.resolve_ips_bootstrap_tiers(lookup_host, ip_version)
+        self.resolve_ips_bootstrap_tiers(lookup_host, ip_version, missing)
             .await
     }
 
-    async fn resolve_ips_bootstrap_tiers(
-        &self,
-        lookup_host: &str,
-        ip_version: meow_common::IpVersion,
-    ) -> Option<Vec<IpAddr>> {
-        let want = match ip_version {
-            meow_common::IpVersion::Ipv6 => QueryFamilies::IPV6,
+    fn bootstrap_want_families(&self, ip_version: meow_common::IpVersion) -> QueryFamilies {
+        match ip_version {
+            meow_common::IpVersion::Ipv6 if self.ipv6 => QueryFamilies::IPV6,
+            meow_common::IpVersion::Ipv6 => QueryFamilies::NONE,
             meow_common::IpVersion::Dual
             | meow_common::IpVersion::Ipv4Prefer
             | meow_common::IpVersion::Ipv6Prefer
@@ -1633,7 +1678,15 @@ impl Resolver {
                 QueryFamilies::BOTH
             }
             _ => QueryFamilies::IPV4,
-        };
+        }
+    }
+
+    async fn resolve_ips_bootstrap_tiers(
+        &self,
+        lookup_host: &str,
+        ip_version: meow_common::IpVersion,
+        want: QueryFamilies,
+    ) -> Option<Vec<IpAddr>> {
         let budget = bootstrap_tier_budget();
         if budget.is_zero() {
             return None;
@@ -2740,18 +2793,34 @@ impl Resolver {
         self.cache.restore_reverse(entries);
     }
 
-    pub fn reverse_lookup(&self, ip: IpAddr) -> Option<SmolStr> {
+    /// Reverse lookup returning both the recovered hostname and which table
+    /// supplied it — a live fake-IP pool allocation vs the ordinary DNS
+    /// reverse cache — from the same lookup (issue #1074).
+    pub fn reverse_lookup_with_source(&self, ip: IpAddr) -> Option<ReverseLookupHit> {
         if let Some(pool) = &self.fakeip_v4 {
             if let Some(host) = pool.look_back(ip) {
-                return Some(host);
+                return Some(ReverseLookupHit {
+                    host,
+                    source: ReverseLookupSource::FakeIpPool,
+                });
             }
         }
         if let Some(pool) = &self.fakeip_v6 {
             if let Some(host) = pool.look_back(ip) {
-                return Some(host);
+                return Some(ReverseLookupHit {
+                    host,
+                    source: ReverseLookupSource::FakeIpPool,
+                });
             }
         }
-        self.cache.reverse_lookup(ip)
+        self.cache.reverse_lookup(ip).map(|host| ReverseLookupHit {
+            host,
+            source: ReverseLookupSource::OrdinaryCache,
+        })
+    }
+
+    pub fn reverse_lookup(&self, ip: IpAddr) -> Option<SmolStr> {
+        self.reverse_lookup_with_source(ip).map(|hit| hit.host)
     }
 
     /// True when fake-IP synthesis applies to `host` — i.e. its A/AAAA
@@ -6742,5 +6811,101 @@ mod bootstrap_transport_tests {
             "the tier boundary must harvest the completed A answer instead of \
              dropping the whole dual-family lookup when AAAA is silent"
         );
+    }
+
+    /// Issue #1077: a wrong-family-only cache hit (v4 cached, v6 uncached)
+    /// must fall through to the unproxied bootstrap tiers for an exact-family
+    /// `ip-version: ipv6` dial instead of short-circuiting to `None`, while a
+    /// definitively negative cached v6 family must not re-query upstream.
+    #[tokio::test]
+    async fn resolve_ips_bootstrap_only_handles_wrong_family_and_negative_cache() {
+        use hickory_proto::op::{MessageType, ResponseCode};
+        use hickory_proto::rr::rdata::AAAA;
+        use hickory_proto::rr::RData;
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queries_bg = Arc::clone(&queries);
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                queries_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let q = req.queries[0].clone();
+                let mut resp =
+                    Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.add_query(q.clone());
+                if q.query_type == RecordType::AAAA {
+                    resp.add_answer(Record::from_rdata(
+                        q.name,
+                        60,
+                        RData::AAAA(AAAA("2001:db8::42".parse().unwrap())),
+                    ));
+                } else {
+                    resp.metadata.response_code = ResponseCode::NoError;
+                }
+                let _ = upstream.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let resolver = Resolver::new(
+            vec![upstream_addr],
+            vec![],
+            DnsMode::Normal,
+            DomainTrie::new(),
+            true,
+            true,
+        );
+
+        // Case 1: v4 cached, v6 uncached -> must query unproxied tier for AAAA.
+        resolver.cache.merge_family(
+            "dual.test",
+            QueryFamilies::IPV4,
+            &[IpAddr::from([192, 0, 2, 1])],
+            Duration::from_secs(60),
+            None,
+            FamilyNeg::None,
+        );
+        let ips = resolver
+            .resolve_ips_bootstrap_only("dual.test", meow_common::IpVersion::Ipv6)
+            .await;
+        assert_eq!(
+            ips,
+            Some(vec!["2001:db8::42".parse::<IpAddr>().unwrap()]),
+            "wrong-family-only cache hit must fall through to unproxied bootstrap tiers"
+        );
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Case 2: v4 cached + v6 definitively negative (NODATA) -> must NOT re-query.
+        resolver.cache.merge_family(
+            "v4only.test",
+            QueryFamilies::IPV4,
+            &[IpAddr::from([192, 0, 2, 2])],
+            Duration::from_secs(60),
+            None,
+            FamilyNeg::None,
+        );
+        resolver.cache.merge_family(
+            "v4only.test",
+            QueryFamilies::IPV6,
+            &[],
+            Duration::from_secs(60),
+            None,
+            FamilyNeg::NoData,
+        );
+        let neg = resolver
+            .resolve_ips_bootstrap_only("v4only.test", meow_common::IpVersion::Ipv6)
+            .await;
+        assert_eq!(neg, None);
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a definitively negative cached family must not re-query bootstrap tiers"
+        );
+
+        server.abort();
     }
 }
