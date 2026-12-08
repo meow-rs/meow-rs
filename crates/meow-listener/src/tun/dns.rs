@@ -1638,6 +1638,7 @@ mod macos {
         ExternallyChanged,
     }
 
+    #[cfg(test)]
     fn set_dns_for_service_with_api(
         service_id: &str,
         servers: &[IpAddr],
