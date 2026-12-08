@@ -253,7 +253,7 @@ fn read_all_fallible(reader: &mut impl Read) -> io::Result<Vec<u8>> {
             Ok(n) => {
                 bytes
                     .try_reserve(n)
-                    .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
                 bytes.extend_from_slice(&chunk[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
