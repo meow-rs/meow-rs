@@ -61,16 +61,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ids=$(gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
-            --jq '.artifacts[] | select(.name == "github-pages" and (.expired | not)) | .id')
-          for id in $ids; do
-            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
-          done
+          ids=$(gh api --paginate "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages" \
+            --jq '.artifacts[] | select(.expired | not) | .id')
+          if [ -n "$ids" ]; then
+            for id in $ids; do
+              gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+            done
+            for _ in $(seq 1 15); do
+              remaining=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages" \
+                --jq '[.artifacts[] | select(.expired | not)] | length' 2>/dev/null || echo 1)
+              [ "$remaining" = "0" ] && break
+              sleep 2
+            done
+          fi
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: docs
+
+      # `deploy-pages@v4` queries the run artifacts API immediately after upload
+      # and hard-fails on GitHub's ~1s metadata eventual-consistency window
+      # ("Found 0 artifact(s)"). Wait until the uploaded artifact is visible.
+      - name: Wait for github-pages artifact metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 1 30); do
+            count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages" \
+              --jq '[.artifacts[] | select(.expired | not)] | length' 2>/dev/null || echo 0)
+            case "$count" in ''|*[!0-9]*) count=0 ;; esac
+            if [ "$count" -ge 1 ]; then
+              echo "github-pages artifact visible (count=$count)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Timed out waiting for github-pages artifact metadata to become visible"
+          exit 1
 
       - name: Deploy to GitHub Pages
         id: deployment
