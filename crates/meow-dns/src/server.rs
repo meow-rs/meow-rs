@@ -342,7 +342,7 @@ impl DnsServer {
         let hosts_entry = resolver.lookup_hosts_entry(&domain);
         if hosts_entry.is_none() {
             if let Some(answer) =
-                Self::try_response_rule_ignoring_hosts(data, question_len, &domain, qtype, resolver)
+                Self::try_response_rule(data, question_len, &domain, qtype, resolver)
             {
                 // A static-address answer feeds the nftset hook exactly like
                 // the hosts arm below — run it inline. Normally unreachable
@@ -567,7 +567,7 @@ impl DnsServer {
         let hosts_entry = resolver.lookup_hosts_entry(&domain);
         if hosts_entry.is_none() {
             if let Some(answer) =
-                Self::try_response_rule_ignoring_hosts(data, question_len, &domain, qtype, resolver)
+                Self::try_response_rule(data, question_len, &domain, qtype, resolver)
             {
                 return LocalAnswer::Answer(LocalResponse {
                     response: answer.response,
@@ -728,7 +728,7 @@ impl DnsServer {
             Ok(req) => req,
             Err(response) => return Ok(response),
         };
-        if let Some(action) = resolver.response_action(domain, qtype) {
+        if let Some(action) = resolver.match_response_rule(domain, qtype) {
             if let Some(answer) =
                 Self::build_rule_response(&req, flags, domain, qtype, action, resolver)
             {
@@ -922,11 +922,11 @@ impl DnsServer {
         response
     }
 
-    /// Probe the response rules for an address query. The rule scan is
-    /// cheap — a hosts-trie lookup plus a linear rule scan — so a `forward`
-    /// verdict and no-match leave without touching the wire bytes;
-    /// [`Self::parse_request`]'s full decode only runs when a rule will
-    /// actually synthesize the reply.
+    /// Probe `dns.response-rules` once the caller has already handled hosts
+    /// suppression for A/AAAA (or for non-address qtypes where hosts never
+    /// applies). A `forward` verdict and no-match leave without decoding the
+    /// wire bytes; [`Self::parse_request`] only runs when a rule will
+    /// synthesize the reply.
     fn try_response_rule(
         data: &[u8],
         question_len: usize,
@@ -937,32 +937,7 @@ impl DnsServer {
         if !resolver.has_response_rules() {
             return None;
         }
-        let action = resolver.response_action(domain, qtype)?;
-        Self::finish_response_rule(data, question_len, domain, qtype, action, resolver)
-    }
-
-    fn try_response_rule_ignoring_hosts(
-        data: &[u8],
-        question_len: usize,
-        domain: &str,
-        qtype: u16,
-        resolver: &Resolver,
-    ) -> Option<RuleAnswer> {
-        if !resolver.has_response_rules() {
-            return None;
-        }
-        let action = resolver.response_action_ignoring_hosts(domain, qtype)?;
-        Self::finish_response_rule(data, question_len, domain, qtype, action, resolver)
-    }
-
-    fn finish_response_rule(
-        data: &[u8],
-        question_len: usize,
-        domain: &str,
-        qtype: u16,
-        action: ResponseAction,
-        resolver: &Resolver,
-    ) -> Option<RuleAnswer> {
+        let action = resolver.match_response_rule(domain, qtype)?;
         if action == ResponseAction::Forward {
             return None;
         }

@@ -98,6 +98,32 @@ impl PartialEq<Vec<IpAddr>> for HostsIps<'_> {
     }
 }
 
+/// Outcome of a single-decision hosts override lookup for UDP routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostsOverride {
+    /// `host` has no hosts entry (or `use-hosts: false`).
+    None,
+    /// `host` matched a hosts override and resolved to an enabled IP address.
+    Resolved(IpAddr),
+    /// `host` matched a hosts override, but it produced no enabled address.
+    NoEnabledAddress,
+}
+
+impl HostsOverride {
+    /// Convert into `Option<Option<IpAddr>>` for callers accessing
+    /// [`Resolver`] transitively without naming `meow_dns::HostsOverride`:
+    /// `None` means no hosts entry matched, `Some(Some(ip))` means an enabled
+    /// override address was resolved, and `Some(None)` means an override
+    /// matched but yielded no enabled address.
+    pub fn into_option(self) -> Option<Option<IpAddr>> {
+        match self {
+            Self::None => None,
+            Self::Resolved(ip) => Some(Some(ip)),
+            Self::NoEnabledAddress => Some(None),
+        }
+    }
+}
+
 /// Error returned by `Resolver::new_with_bootstrap`.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -426,6 +452,7 @@ impl Resolver {
         !self.response_rules.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn response_action(&self, host: &str, qtype: u16) -> Option<ResponseAction> {
         // Address aliases and system hosts entries are explicit hosts overrides
         // too. Generic types still use response rules, because the hosts table
@@ -433,18 +460,15 @@ impl Resolver {
         if matches!(qtype, 1 | 28) && self.has_hosts_entry(host) {
             return None;
         }
-        self.response_action_ignoring_hosts(host, qtype)
+        self.match_response_rule(host, qtype)
     }
 
     /// Evaluate `dns.response-rules` without re-checking hosts presence.
-    /// Callers that already resolved a hosts decision for this query use this
-    /// so a concurrent system-hosts refresh cannot split rule suppression from
+    /// Callers have already suppressed A/AAAA when a hosts entry matched (or
+    /// are evaluating a non-address query type where hosts never applies), so
+    /// a concurrent system-hosts refresh cannot split rule suppression from
     /// address selection.
-    pub(crate) fn response_action_ignoring_hosts(
-        &self,
-        host: &str,
-        qtype: u16,
-    ) -> Option<ResponseAction> {
+    pub(crate) fn match_response_rule(&self, host: &str, qtype: u16) -> Option<ResponseAction> {
         self.response_rules
             .iter()
             .find(|rule| rule.matches(host, qtype))
@@ -1563,13 +1587,36 @@ impl Resolver {
         host: &str,
         ip_version: meow_common::IpVersion,
     ) -> Option<Vec<IpAddr>> {
-        if let Some(ips) = self.resolve_ips_local(host) {
-            return filter_bootstrap_ip_version(ips, ip_version);
+        // Perform ONE hosts lookup so a concurrent system-hosts refresh cannot
+        // split the local address check from the redirect target name.
+        let lookup_host =
+            match self.resolve_ips_local_with_hosts(host, self.lookup_hosts_entry(host)) {
+                Ok(ips) => return filter_bootstrap_ip_version(ips, ip_version),
+                Err(name) => name,
+            };
+        self.resolve_ips_bootstrap_tiers(lookup_host, ip_version)
+            .await
+    }
+
+    async fn resolve_ips_bootstrap_only_after_hosts(
+        &self,
+        lookup_host: &str,
+        ip_version: meow_common::IpVersion,
+    ) -> Option<Vec<IpAddr>> {
+        if let Some(cached) = self.cache.get_lookup(lookup_host) {
+            if let Some(enabled) = self.filter_enabled_ips(&cached.ips) {
+                return filter_bootstrap_ip_version(enabled, ip_version);
+            }
         }
-        let lookup_host = match self.lookup_hosts_entry(host) {
-            Some(HostsLookup::Alias(alias)) => alias,
-            _ => host,
-        };
+        self.resolve_ips_bootstrap_tiers(lookup_host, ip_version)
+            .await
+    }
+
+    async fn resolve_ips_bootstrap_tiers(
+        &self,
+        lookup_host: &str,
+        ip_version: meow_common::IpVersion,
+    ) -> Option<Vec<IpAddr>> {
         let want = match ip_version {
             meow_common::IpVersion::Ipv6 => QueryFamilies::IPV6,
             meow_common::IpVersion::Dual
@@ -1665,6 +1712,13 @@ impl Resolver {
             Some(HostsLookup::Alias(alias)) => alias,
             None => host,
         };
+        self.resolve_ips_unfenced_after_hosts(lookup_host).await
+    }
+
+    async fn resolve_ips_unfenced_after_hosts(
+        &self,
+        lookup_host: &str,
+    ) -> io::Result<Option<Vec<IpAddr>>> {
         let required = if self.ipv6 {
             QueryFamilies::BOTH
         } else {
@@ -1769,10 +1823,19 @@ impl Resolver {
     /// known keeps `hosts:` mappings and warm cache entries authoritative
     /// for proxy-server hostnames even on that path.
     pub fn resolve_ips_local(&self, host: &str) -> Option<Vec<IpAddr>> {
-        let lookup_host = match self.lookup_hosts_entry(host) {
+        self.resolve_ips_local_with_hosts(host, self.lookup_hosts_entry(host))
+            .ok()
+    }
+
+    fn resolve_ips_local_with_hosts<'a>(
+        &'a self,
+        host: &'a str,
+        hosts: Option<HostsLookup<'a>>,
+    ) -> Result<Vec<IpAddr>, &'a str> {
+        let lookup_host = match hosts {
             Some(HostsLookup::Addresses(ips)) => {
                 if let Some(enabled) = self.filter_enabled_ips(&ips) {
-                    return Some(enabled);
+                    return Ok(enabled);
                 }
                 host
             }
@@ -1780,9 +1843,63 @@ impl Resolver {
             None => host,
         };
         if let Some(cached) = self.cache.get_lookup(lookup_host) {
-            return self.filter_enabled_ips(&cached.ips);
+            if let Some(enabled) = self.filter_enabled_ips(&cached.ips) {
+                return Ok(enabled);
+            }
         }
-        None
+        Err(lookup_host)
+    }
+
+    async fn resolve_ips_after_hosts(&self, lookup_host: &str) -> io::Result<Option<Vec<IpAddr>>> {
+        if meow_common::socket_protect::in_dns_via_proxy_dial() {
+            if let Some(ips) = self
+                .resolve_ips_bootstrap_only_after_hosts(
+                    lookup_host,
+                    meow_common::socket_protect::requested_ip_version(),
+                )
+                .await
+            {
+                return Ok(Some(ips));
+            }
+            let mut ips: Vec<IpAddr> = tokio::net::lookup_host((lookup_host, 0u16))
+                .await?
+                .map(|addr| addr.ip())
+                .collect();
+            ips.sort();
+            ips.dedup();
+            return Ok(self.filter_enabled_ips(&ips));
+        }
+        self.resolve_ips_unfenced_after_hosts(lookup_host).await
+    }
+
+    /// Evaluate a hosts override for UDP routing from a single hosts lookup so
+    /// a concurrent runtime system-hosts refresh cannot split override presence
+    /// from address resolution.
+    pub async fn resolve_hosts_override(&self, host: &str) -> HostsOverride {
+        let alias = match self.lookup_hosts_entry(host) {
+            None => return HostsOverride::None,
+            Some(HostsLookup::Addresses(ips)) => {
+                return match ips.iter().copied().find(|&ip| self.is_enabled_ip(ip)) {
+                    Some(ip) => {
+                        conn_note!(Dns, "hosts: {host} → {}", IpList(&[ip]));
+                        HostsOverride::Resolved(ip)
+                    }
+                    None => HostsOverride::NoEnabledAddress,
+                };
+            }
+            Some(HostsLookup::Alias(alias)) => alias,
+        };
+        match self.resolve_ips_after_hosts(alias).await {
+            Ok(Some(ips)) => match ips.into_iter().next() {
+                Some(ip) => HostsOverride::Resolved(ip),
+                None => HostsOverride::NoEnabledAddress,
+            },
+            Ok(None) => HostsOverride::NoEnabledAddress,
+            Err(e) => {
+                debug!("hosts override alias {host} -> {alias} dropped upstream error: {e}");
+                HostsOverride::NoEnabledAddress
+            }
+        }
     }
 
     /// [`Self::resolve_ips`] first address. Same `Ok`/`Err` contract —
@@ -2665,7 +2782,7 @@ impl Resolver {
         ]
         .into_iter()
         .any(
-            |(qtype, enabled)| match self.response_action_ignoring_hosts(host, qtype) {
+            |(qtype, enabled)| match self.match_response_rule(host, qtype) {
                 // A forced family without a pool answers NODATA. Real hints
                 // must not bypass that decision, even if the other family was
                 // already suppressed by an earlier rule.
@@ -4826,6 +4943,192 @@ mod tests {
             fresh_store.last_checked().is_none(),
             "use_hosts: false must not stat or read the system hosts file"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_ips_bootstrap_only_single_hosts_decision_follows_redirect() {
+        use hickory_proto::op::{MessageType, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::RData;
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let (qname_tx, mut qname_rx) = tokio::sync::mpsc::channel::<String>(4);
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let q = req.queries[0].clone();
+                let name = q.name.to_utf8().trim_end_matches('.').to_string();
+                let _ = qname_tx.send(name.clone()).await;
+                let mut resp =
+                    Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.add_query(q.clone());
+                if name == "target.test" && q.query_type == RecordType::A {
+                    resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                        q.name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(203, 0, 113, 7))),
+                    ));
+                } else {
+                    resp.metadata.response_code = ResponseCode::NXDomain;
+                }
+                let _ = upstream.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let file = TempSystemHostsFile::new("");
+        let store =
+            Arc::new(SystemHosts::from_path(&file.path).with_refresh_interval(Duration::ZERO));
+        let mut hosts = DomainTrie::new();
+        hosts.insert("redir.test", HostEntry::Alias(SmolStr::from("target.test")));
+        let resolver = Resolver::new(
+            vec![upstream_addr],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            false,
+        )
+        .with_system_hosts(Some(Arc::clone(&store)));
+
+        // Miss in system hosts: bootstrap must evaluate hosts ONCE and query
+        // the redirect target upstream.
+        let ips = resolver
+            .resolve_ips_bootstrap_only("redir.test", meow_common::IpVersion::Ipv4)
+            .await;
+        assert_eq!(ips, Some(vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))]));
+        assert_eq!(qname_rx.try_recv().ok().as_deref(), Some("target.test"));
+        assert_eq!(
+            store.lookup_count(),
+            1,
+            "bootstrap lookup must perform a single hosts decision"
+        );
+
+        // Once the redirect target is added to system hosts, bootstrap answers
+        // directly from system hosts without querying upstream.
+        file.write("10.9.0.1 target.test\n");
+        let ips = resolver
+            .resolve_ips_bootstrap_only("redir.test", meow_common::IpVersion::Ipv4)
+            .await;
+        assert_eq!(ips, Some(vec![IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1))]));
+        assert!(qname_rx.try_recv().is_err());
+        assert_eq!(store.lookup_count(), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_hosts_override_single_decision_covers_all_outcomes() {
+        use hickory_proto::op::{MessageType, ResponseCode};
+        use hickory_proto::rr::rdata::A;
+        use hickory_proto::rr::RData;
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&upstream_hits);
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let q = req.queries[0].clone();
+                let name = q.name.to_utf8().trim_end_matches('.').to_string();
+                let mut resp =
+                    Message::new(req.metadata.id, MessageType::Response, req.metadata.op_code);
+                resp.metadata.recursion_desired = req.metadata.recursion_desired;
+                resp.metadata.recursion_available = true;
+                resp.add_query(q.clone());
+                if name == "upstream-target.test" && q.query_type == RecordType::A {
+                    resp.add_answer(hickory_proto::rr::Record::from_rdata(
+                        q.name,
+                        60,
+                        RData::A(A(Ipv4Addr::new(203, 0, 113, 9))),
+                    ));
+                } else {
+                    resp.metadata.response_code = ResponseCode::NXDomain;
+                }
+                let _ = upstream.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let file = TempSystemHostsFile::new("10.0.1.5 sys.test\n2001:db8::9 v6only.test\n");
+        let store =
+            Arc::new(SystemHosts::from_path(&file.path).with_refresh_interval(Duration::ZERO));
+        let mut hosts = DomainTrie::new();
+        hosts.insert(
+            "alias-ok.test",
+            HostEntry::Alias(SmolStr::from("upstream-target.test")),
+        );
+        hosts.insert(
+            "alias-dead.test",
+            HostEntry::Alias(SmolStr::from("missing.test")),
+        );
+        let resolver = Resolver::new(
+            vec![upstream_addr],
+            vec![],
+            DnsMode::Normal,
+            hosts,
+            true,
+            /* ipv6 = */ false,
+        )
+        .with_system_hosts(Some(Arc::clone(&store)));
+
+        // 1. No entry -> None (no upstream query).
+        assert_eq!(
+            resolver.resolve_hosts_override("absent.test").await,
+            HostsOverride::None
+        );
+        assert_eq!(store.lookup_count(), 1);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Enabled system hosts entry -> Resolved (single lookup, no upstream query).
+        assert_eq!(
+            resolver.resolve_hosts_override("sys.test").await,
+            HostsOverride::Resolved(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5)))
+        );
+        assert_eq!(store.lookup_count(), 2);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. Disabled-family system hosts entry -> NoEnabledAddress (no upstream query).
+        assert_eq!(
+            resolver.resolve_hosts_override("v6only.test").await,
+            HostsOverride::NoEnabledAddress
+        );
+        assert_eq!(store.lookup_count(), 3);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 4. YAML alias -> upstream target -> Resolved (single hosts lookup).
+        assert_eq!(
+            resolver.resolve_hosts_override("alias-ok.test").await,
+            HostsOverride::Resolved(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)))
+        );
+        assert_eq!(store.lookup_count(), 4);
+        assert_eq!(upstream_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 5. YAML alias -> NXDOMAIN target -> NoEnabledAddress (single hosts lookup).
+        assert_eq!(
+            resolver.resolve_hosts_override("alias-dead.test").await,
+            HostsOverride::NoEnabledAddress
+        );
+        assert_eq!(store.lookup_count(), 5);
+
+        // 6. Runtime removal -> None (no upstream query).
+        file.write("");
+        let hits_before = upstream_hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            resolver.resolve_hosts_override("sys.test").await,
+            HostsOverride::None
+        );
+        assert_eq!(
+            upstream_hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_before
+        );
+
+        server.abort();
     }
 
     // fallback-filter domain gate skips primary and returns None when no fallback.

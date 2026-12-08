@@ -3544,6 +3544,72 @@ mod tests {
                 "{role} must see added system entry"
             );
         }
+
+        // Non-zero throttle verification: load via one role, edit on disk
+        // inside the 60s throttle window, and verify the other three roles
+        // observe the first role's cached snapshot rather than re-reading
+        // independently (proving all 4 roles share one `Arc<SystemHosts>`).
+        let throttled_path = dir.path().join("hosts-throttled");
+        std::fs::write(&throttled_path, "10.99.0.1 shared-throttle.test\n").unwrap();
+        let throttled_store = Arc::new(
+            SystemHosts::from_path(&throttled_path).with_refresh_interval(Duration::from_secs(60)),
+        );
+        let cfg_throttled = parse_dns_with_system_hosts(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+            Some(throttled_store),
+        )
+        .await
+        .unwrap();
+
+        // Trigger the initial load through the main resolver only.
+        assert_eq!(
+            cfg_throttled
+                .resolver
+                .lookup_hosts_all("shared-throttle.test")
+                .as_deref(),
+            Some(&[ip("10.99.0.1")][..])
+        );
+
+        // Mutate the file while inside the 60s throttle window.
+        std::fs::write(&throttled_path, "10.99.0.2 shared-throttle.test\n").unwrap();
+
+        // All other roles must see the cached snapshot (10.99.0.1) rather than
+        // performing an independent first load of 10.99.0.2.
+        for (role, r) in [
+            (
+                "proxy",
+                cfg_throttled
+                    .proxy_resolver
+                    .as_ref()
+                    .expect("proxy resolver must build"),
+            ),
+            (
+                "respect-rules-bootstrap",
+                cfg_throttled
+                    .respect_rules_bootstrap
+                    .as_ref()
+                    .expect("respect-rules bootstrap must build"),
+            ),
+            (
+                "direct",
+                cfg_throttled
+                    .resolver
+                    .direct_resolver()
+                    .expect("direct resolver must build"),
+            ),
+        ] {
+            assert_eq!(
+                r.lookup_hosts_all("shared-throttle.test").as_deref(),
+                Some(&[ip("10.99.0.1")][..]),
+                "{role} must share the same SystemHosts throttle state and snapshot as main"
+            );
+        }
     }
 
     #[tokio::test]

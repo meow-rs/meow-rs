@@ -10,7 +10,7 @@
 use meow_trie::DomainTrie;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,6 +55,8 @@ pub struct SystemHosts {
     snapshot: RwLock<Arc<DomainTrie<Arc<[IpAddr]>>>>,
     #[cfg(test)]
     before_read: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    lookup_count: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for SystemHosts {
@@ -86,6 +88,8 @@ impl SystemHosts {
             snapshot: RwLock::new(Arc::new(DomainTrie::new())),
             #[cfg(test)]
             before_read: Mutex::new(None),
+            #[cfg(test)]
+            lookup_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -108,7 +112,15 @@ impl SystemHosts {
         self.refresh.lock().last_checked
     }
 
+    #[cfg(test)]
+    pub(crate) fn lookup_count(&self) -> usize {
+        self.lookup_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn lookup_at(&self, host: &str, now: Instant) -> Option<Arc<[IpAddr]>> {
+        #[cfg(test)]
+        self.lookup_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.maybe_refresh(now);
         self.snapshot.read().search(host).cloned()
     }
@@ -124,23 +136,32 @@ impl SystemHosts {
                 return;
             }
         }
-        let meta = std::fs::metadata(&self.path).map(|m| FileMeta {
-            modified: m.modified().ok(),
-            len: m.len(),
+        // Open before fstat so revoked read permission (e.g. `chmod 000`) is
+        // detected even when `(mtime, len)` has not changed, and reading reuses
+        // the exact same file descriptor without a stat-to-open TOCTOU.
+        let opened = std::fs::File::open(&self.path).and_then(|file| {
+            let meta = file.metadata()?;
+            Ok((
+                file,
+                FileMeta {
+                    modified: meta.modified().ok(),
+                    len: meta.len(),
+                },
+            ))
         });
-        self.refresh_with_metadata(&mut state, now, meta);
+        self.refresh_with_file(&mut state, now, opened);
     }
 
-    fn refresh_with_metadata(
+    fn refresh_with_file(
         &self,
         state: &mut RefreshState,
         now: Instant,
-        meta: io::Result<FileMeta>,
+        opened: io::Result<(std::fs::File, FileMeta)>,
     ) {
         state.last_checked = Some(now);
 
-        let meta = match meta {
-            Ok(meta) => meta,
+        let (mut file, meta) = match opened {
+            Ok(pair) => pair,
             Err(err) => {
                 self.handle_read_error(state, &err);
                 return;
@@ -164,13 +185,12 @@ impl SystemHosts {
             state.read_count += 1;
         }
 
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.handle_read_error(state, &err);
-                return;
-            }
-        };
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len).unwrap_or(0));
+        if let Err(err) = file.read_to_end(&mut bytes) {
+            self.handle_read_error(state, &err);
+            return;
+        }
+        let read_len = bytes.len() as u64;
 
         // Tolerate non-UTF-8 bytes in comments rather than dropping the whole
         // hosts file.
@@ -178,10 +198,17 @@ impl SystemHosts {
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
         let trie = parse_hosts_content(&content);
 
-        // Snapshot lock is acquired only for the single Arc swap, never across
-        // filesystem I/O or parsing.
-        *self.snapshot.write() = Arc::new(trie);
-        state.fingerprint = new_fp;
+        // Snapshot lock is acquired only for the single Arc swap, and the
+        // previous trie is dropped outside the write lock.
+        let old = {
+            let mut guard = self.snapshot.write();
+            std::mem::replace(&mut *guard, Arc::new(trie))
+        };
+        drop(old);
+        // Only save the fingerprint when the bytes read match fstat's length;
+        // an in-place rewrite mid-read leaves fingerprint unset so the next
+        // eligible check re-verifies.
+        state.fingerprint = if read_len == meta.len { new_fp } else { None };
         state.last_check_failed = false;
     }
 
@@ -205,7 +232,11 @@ impl SystemHosts {
         // removed/unreadable files do not leave stale entries behind.
         state.fingerprint = None;
         if !self.snapshot.read().is_empty() {
-            *self.snapshot.write() = Arc::new(DomainTrie::new());
+            let old = {
+                let mut guard = self.snapshot.write();
+                std::mem::replace(&mut *guard, Arc::new(DomainTrie::new()))
+            };
+            drop(old);
         }
     }
 }
@@ -403,8 +434,12 @@ mod tests {
             Some(&[ip("10.0.0.2")][..])
         );
 
-        // Edit alpha, remove beta, add gamma in one write.
-        file.write("10.0.0.11 alpha.test\n10.0.0.33 gamma.test\n");
+        // Edit alpha, remove beta, add gamma via real atomic rename of a
+        // sibling temp file onto the hosts path.
+        let sibling = file.path.with_extension("hosts.tmp");
+        std::fs::write(&sibling, "10.0.0.11 alpha.test\n10.0.0.33 gamma.test\n")
+            .expect("write sibling hosts file");
+        std::fs::rename(&sibling, &file.path).expect("atomic rename onto hosts path");
         let t1 = t0 + DEFAULT_REFRESH_INTERVAL;
         assert_eq!(
             hosts.lookup_at("alpha.test", t1).as_deref(),
@@ -470,11 +505,12 @@ mod tests {
             Some(&[ip("10.0.0.1")][..])
         );
 
-        // Simulate a transient metadata/read failure (e.g. EACCES).
+        // Simulate an open/permission failure (e.g. EACCES after `chmod 000`)
+        // even when the underlying file's (mtime, len) did not change.
         let t1 = t0 + DEFAULT_REFRESH_INTERVAL;
         {
             let mut state = hosts.refresh.lock();
-            hosts.refresh_with_metadata(
+            hosts.refresh_with_file(
                 &mut state,
                 t1,
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
@@ -483,7 +519,7 @@ mod tests {
         assert_eq!(
             hosts.lookup_at("recover.test", t1),
             None,
-            "read failure must clear stale entries"
+            "open/read failure must clear stale entries"
         );
         assert!(hosts.refresh.lock().fingerprint.is_none());
 
@@ -496,6 +532,89 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn revoked_read_permission_clears_snapshot_and_recovers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses mode 000 on Unix.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let file = TempHostsFile::new("10.0.0.1 chmod.test\n");
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+        let _restore = RestoreMode(file.path.clone());
+
+        let hosts = SystemHosts::from_path(&file.path);
+        let t0 = Instant::now();
+        assert_eq!(
+            hosts.lookup_at("chmod.test", t0).as_deref(),
+            Some(&[ip("10.0.0.1")][..])
+        );
+
+        // Revoking read permission preserves (mtime, len), yet open-then-fstat
+        // detects EACCES and clears the stale snapshot.
+        std::fs::set_permissions(&file.path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let t1 = t0 + DEFAULT_REFRESH_INTERVAL;
+        assert_eq!(hosts.lookup_at("chmod.test", t1), None);
+        assert!(hosts.refresh.lock().fingerprint.is_none());
+
+        std::fs::set_permissions(&file.path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let t2 = t1 + DEFAULT_REFRESH_INTERVAL;
+        assert_eq!(
+            hosts.lookup_at("chmod.test", t2).as_deref(),
+            Some(&[ip("10.0.0.1")][..])
+        );
+    }
+
+    #[test]
+    fn length_mismatch_during_read_skips_caching_fingerprint() {
+        let file = TempHostsFile::new("10.0.0.1 mismatch.test\n");
+        let hosts = SystemHosts::from_path(&file.path);
+        let t0 = Instant::now();
+
+        let fh = std::fs::File::open(&file.path).unwrap();
+        let real_meta = fh.metadata().unwrap();
+        {
+            let mut state = hosts.refresh.lock();
+            hosts.refresh_with_file(
+                &mut state,
+                t0,
+                Ok((
+                    fh,
+                    FileMeta {
+                        modified: real_meta.modified().ok(),
+                        len: real_meta.len() + 10,
+                    },
+                )),
+            );
+        }
+        assert_eq!(
+            hosts.lookup_at("mismatch.test", t0).as_deref(),
+            Some(&[ip("10.0.0.1")][..])
+        );
+        assert!(
+            hosts.refresh.lock().fingerprint.is_none(),
+            "read length diverging from fstat length must not cache fingerprint"
+        );
+        assert_eq!(hosts.refresh.lock().read_count, 1);
+
+        // Next due check re-reads and locks in the real fingerprint.
+        let t1 = t0 + DEFAULT_REFRESH_INTERVAL;
+        assert_eq!(
+            hosts.lookup_at("mismatch.test", t1).as_deref(),
+            Some(&[ip("10.0.0.1")][..])
+        );
+        assert_eq!(hosts.refresh.lock().read_count, 2);
+        assert!(hosts.refresh.lock().fingerprint.is_some());
+    }
+
     #[test]
     fn missing_mtime_rereads_at_throttled_cadence() {
         let file = TempHostsFile::new("10.0.0.1 nomtime.test\n");
@@ -503,14 +622,19 @@ mod tests {
         let t0 = Instant::now();
 
         {
+            let fh = std::fs::File::open(&file.path).unwrap();
+            let len = fh.metadata().unwrap().len();
             let mut state = hosts.refresh.lock();
-            hosts.refresh_with_metadata(
+            hosts.refresh_with_file(
                 &mut state,
                 t0,
-                Ok(FileMeta {
-                    modified: None,
-                    len: 22,
-                }),
+                Ok((
+                    fh,
+                    FileMeta {
+                        modified: None,
+                        len,
+                    },
+                )),
             );
         }
         assert_eq!(hosts.refresh.lock().read_count, 1);
@@ -528,14 +652,19 @@ mod tests {
         // When 5s elapse and mtime is still unavailable, it rereads.
         let t1 = t0 + DEFAULT_REFRESH_INTERVAL;
         {
+            let fh = std::fs::File::open(&file.path).unwrap();
+            let len = fh.metadata().unwrap().len();
             let mut state = hosts.refresh.lock();
-            hosts.refresh_with_metadata(
+            hosts.refresh_with_file(
                 &mut state,
                 t1,
-                Ok(FileMeta {
-                    modified: None,
-                    len: 22,
-                }),
+                Ok((
+                    fh,
+                    FileMeta {
+                        modified: None,
+                        len,
+                    },
+                )),
             );
         }
         assert_eq!(hosts.refresh.lock().read_count, 2);
