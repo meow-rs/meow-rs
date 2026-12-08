@@ -19,9 +19,10 @@
 //!
 //! Known divergences from the upstream Go client (which runs a full uTLS
 //! parrot + TLS stack): HelloRetryRequest is rejected rather than
-//! processed — all three supported key shares are offered up front so a
-//! group-mismatch HRR cannot occur, but a cover that demands a cookie HRR
-//! (anti-DDoS) cannot complete; the ClientHello is a fixed Chrome-like
+//! processed — X25519MLKEM768 plus X25519, P-256 and P-384 are offered up
+//! front, so a peer that selects any of those does not need HRR, but a
+//! cover that demands a cookie HRR (anti-DDoS) cannot complete; the
+//! ClientHello is a fixed Chrome-like
 //! shape rather than a selectable uTLS parrot (`client-id`);
 //! `version-hint=tls13` offers only TLS 1.3 in `supported_versions`, so a
 //! TLS 1.2-only cover fails where upstream's `[1.3, 1.2]` offer would
