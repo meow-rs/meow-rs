@@ -165,14 +165,26 @@ pub struct TlsConfig {
     pub fingerprint: Option<String>,
 
     /// `supported_groups` override (BoringSSL colon-separated names, e.g.
-    /// `"X25519:P-256:P-384"`).  `None` → BoringSSL's default — which in
-    /// the BoringSSL vendored by boring-sys ≥5.x includes the
-    /// `X25519MLKEM768` post-quantum key share (boring-pq.patch).
-    /// Protocols that must not offer hybrid PQ (shadow-tls v2: upstream
-    /// strips it because it breaks v2 servers) pin a classic list here.
+    /// `"X25519:P-256:P-384"`).  `None` → the resolved fingerprint's
+    /// list, or BoringSSL's default when no profile resolves. That
+    /// default, in the BoringSSL vendored by boring-sys ≥5.x, includes
+    /// the `X25519MLKEM768` post-quantum key share. Unversioned `chrome`
+    /// and `firefox` put that group first; `chrome120` and `firefox120`
+    /// keep the historical lists.
+    ///
     /// Applied after — and therefore overriding — a resolved
     /// [`fingerprint`](Self::fingerprint) profile's own curve list.
     pub curves: Option<String>,
+
+    /// Remove hybrid post-quantum groups after fingerprint shaping.
+    ///
+    /// shadow-tls v2 sets this. A hybrid key share breaks those servers,
+    /// and the removal has to keep the rest of the profile's group list
+    /// (Firefox's P-521, Android's P-256-first order). `random` is
+    /// stripped after the parrot is drawn. When no profile resolves,
+    /// BoringSSL's default hello includes `X25519MLKEM768`, so the flag
+    /// pins `X25519:P-256:P-384` instead.
+    pub strip_hybrid_pq: bool,
 
     /// Extra CA certificates (DER-encoded) added to the root store in
     /// addition to `webpki-roots`.  Used in tests with self-signed certs;
@@ -209,6 +221,7 @@ impl TlsConfig {
             client_cert: None,
             fingerprint: None,
             curves: None,
+            strip_hybrid_pq: false,
             additional_roots: Vec::new(),
             ech: None,
             reality: None,
@@ -220,9 +233,9 @@ impl TlsConfig {
 /// actually shapes (`chrome`, `firefox`, `safari`, `ios`, `android`,
 /// `edge`, `random`, plus version-pinned aliases).  Unknown names fall
 /// back to BoringSSL defaults with a warning — callers that must reason
-/// about the *effective* ClientHello (e.g. shadow-tls v2's ML-KEM pin)
-/// use this to tell a resolved profile's own group list from the
-/// default hello.
+/// about the *effective* ClientHello use this to tell a resolved
+/// profile's own group list from the default hello. shadow-tls v2
+/// strips hybrid groups after that resolution (`TlsConfig::strip_hybrid_pq`).
 pub fn is_supported_fingerprint(fp: &str) -> bool {
     boring_backend::fingerprint_is_known(fp)
 }

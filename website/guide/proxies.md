@@ -548,7 +548,10 @@ Across the TLS-capable protocols meow-rs supports:
 
 - **BoringSSL** is the TLS backend for every protocol.
 - **uTLS fingerprinting** via `client-fingerprint` — Chrome, Firefox, Safari, iOS,
-  Android, Edge — to evade TLS fingerprint detection.
+  Android, Edge — to evade TLS fingerprint detection. `chrome` and `firefox`
+  offer `X25519MLKEM768` first, then the classical groups. `chrome120` and
+  `firefox120` keep the older lists that start at X25519. Safari, iOS, Android
+  and Edge stay on their pinned parrots.
 - **REALITY** for VLESS (see above). Its ClientHello follows `client-fingerprint`
   too: `chrome` (Chrome 120), `firefox` (Firefox 120), `safari` (Safari 16),
   `ios` (iOS 14), `edge` (Edge 85) or `random` set the cipher list, extension
