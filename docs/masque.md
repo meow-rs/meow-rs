@@ -12,6 +12,12 @@ extended CONNECT, inner IP packets carried as QUIC DATAGRAM payloads
 WireGuard outbound uses. The config surface follows mihomo's MASQUE
 node; the authentication surface is WARP's registration pair — a P-256
 client key and the server leaf public-key pin — not a Noise keypair.
+That P-256 key signs the client certificate. The QUIC session key is
+BoringSSL's default hybrid group (`X25519MLKEM768`); the hysteria2,
+MASQUE, TrustTunnel HTTP/3 and DNS-over-QUIC configs do not call
+`set_curves_list`. WARP WireGuard cannot set a pre-shared key, so
+masque is the WARP path whose recorded session key does not rest only
+on X25519.
 
 The adapter lives behind the `masque` Cargo feature: the `full` bundle
 includes it; `minimal` builds leave it out (ADR-0007 binary-size caps).

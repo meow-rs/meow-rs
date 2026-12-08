@@ -519,6 +519,31 @@ mod tests {
         }
     }
 
+    /// Production `build_quiche_config` never calls `set_curves_list`, and
+    /// quiche keeps the BoringSSL context it is given. The handshake must
+    /// therefore select X25519MLKEM768. quiche's `Connection` does not
+    /// expose the group; the server info callback records it.
+    #[tokio::test]
+    async fn production_quic_config_negotiates_x25519mlkem768() {
+        let server = self_signed("hy2.example");
+        let mut ssl = server_ssl(&server, None);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = std::sync::Arc::clone(&seen);
+        ssl.set_info_callback(move |ssl, _mode, _value| {
+            if let Some(name) = ssl.curve_name() {
+                *slot.lock().expect("curve slot") = Some(name.to_owned());
+            }
+        });
+        handshake(&client_config("hy2.example", true, ""), ssl)
+            .await
+            .expect("production QUIC config must complete");
+        assert_eq!(
+            seen.lock().expect("curve slot").as_deref(),
+            Some("X25519MLKEM768"),
+            "quiche must keep BoringSSL's default hybrid group"
+        );
+    }
+
     /// The point of pinning: a self-signed server plus the matching
     /// `fingerprint` completes a handshake whatever `skip-cert-verify` says, a
     /// wrong fingerprint aborts it even with `skip-cert-verify`, and without a
