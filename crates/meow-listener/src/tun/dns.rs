@@ -11328,6 +11328,48 @@ options edns0
             let _ = fs::remove_dir_all(root);
         }
 
+        /// r36 P1-2 red: the index writer terminates every record with LF.
+        /// A torn final record whose remaining hex still decodes to a legal
+        /// absolute path prefix must invalidate the index; treating it as a
+        /// complete record searches the wrong directory and can strand the
+        /// only matching baseline behind a public-resolver recovery.
+        #[test]
+        fn truncated_archive_index_record_fails_recovery_instead_of_searching_a_prefix() {
+            let (root, active, sidecar) = fixture("recovery-truncated-archive-index");
+            let target = super::canonical_target(&active);
+            let target_bytes = target.as_os_str().as_encoded_bytes().to_vec();
+            let user = b"nameserver 192.0.2.1\n";
+            let visible = super::guard_content("198.18.0.2".parse().unwrap(), 5);
+            fs::write(&active, &visible).unwrap();
+            let cold = root.join("cold-indexed");
+            fs::create_dir(&cold).unwrap();
+            let suffix = format!(".target-{}", super::sha256_hex(&target_bytes));
+            let archive = cold.join(format!("resolv.conf.meow-backup{suffix}"));
+            fs::write(&archive, install_bound_target_journal(&target, user, 5)).unwrap();
+            let index = super::archive_dir_index_path(&sidecar);
+            let encoded_cold = super::hex_encode(cold.as_os_str().as_bytes());
+            let mut truncated = String::from(meow_common::SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER);
+            truncated.push('\n');
+            // Drop exactly one encoded byte (two hex digits). The remaining
+            // record still decodes to an absolute path prefix, but there is
+            // no terminating LF proving that the record is complete.
+            truncated.push_str(&encoded_cold[..encoded_cold.len() - 2]);
+            fs::write(&index, &truncated).unwrap();
+
+            let result =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 6, active.clone(), sidecar);
+            let Err(error) = result else {
+                panic!(
+                    "a truncated archive index must fail recovery, not search a path prefix"
+                );
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(&active).unwrap(), visible);
+            assert_eq!(fs::read(&index).unwrap(), truncated.as_bytes());
+            assert!(archive.exists());
+            let _ = fs::remove_dir_all(root);
+        }
+
         /// r24 P1-1 red: a crash between the index vacate and fill leaves the
         /// slot empty with the old directory list stranded in a witness. Startup
         /// recovery must close that transaction before the first index read, or

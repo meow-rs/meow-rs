@@ -536,6 +536,13 @@ pub fn system_dns_parse_archive_dir_index(bytes: &[u8]) -> Option<Vec<std::path:
     let Ok(text) = std::str::from_utf8(bytes) else {
         return None;
     };
+    // The writer terminates the header and every directory record with LF.
+    // `str::lines` alone would otherwise accept a byte-boundary truncation
+    // as a complete final record merely because the remaining hex decodes
+    // to a legal path prefix.
+    if !text.ends_with('\n') {
+        return None;
+    }
     let mut lines = text.lines();
     if lines.next() != Some(SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER) {
         return None;
@@ -1024,6 +1031,16 @@ mod tests {
             );
         }
         assert_eq!(system_dns_parse_archive_dir_index(&non_utf8), None);
+        // The writer terminates every record with LF. A byte-boundary
+        // truncation whose remaining hex still decodes to a legal absolute
+        // path prefix is therefore corruption, not a complete final record.
+        let encoded_dir = hex_lower(b"/var/lib/meow-archive");
+        let mut truncated_record = format!("{SYSTEM_DNS_ARCHIVE_DIR_INDEX_HEADER}\n");
+        truncated_record.push_str(&encoded_dir[..encoded_dir.len() - 2]);
+        assert_eq!(
+            system_dns_parse_archive_dir_index(truncated_record.as_bytes()),
+            None
+        );
         // Zero bytes are a torn write, not a legitimate empty index: the
         // writer always emits the header line.
         assert_eq!(system_dns_parse_archive_dir_index(b""), None);
