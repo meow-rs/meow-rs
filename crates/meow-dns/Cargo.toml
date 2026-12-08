@@ -82,6 +82,21 @@ async-trait = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# macOS primary-service DNS and DHCP Option 6 discovery (captive portal support).
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+system-configuration-sys = "0.6"
+
+# Windows native adapter DNS enumeration via `GetAdaptersAddresses`.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
+] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 sysinfo = "0.32"

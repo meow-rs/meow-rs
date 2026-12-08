@@ -13,6 +13,8 @@ pub mod respect_rules;
 pub mod response_policy;
 pub mod server;
 mod system;
+mod system_macos;
+mod system_windows;
 pub mod upstream;
 
 #[cfg(feature = "quic-dns")]
@@ -34,11 +36,11 @@ pub use server::{
     new_dns_outbound_cell, new_resolver_slot, new_resolver_slot_state, BoundDnsServer,
     DnsOutboundCell, DnsServer, LocalAnswer, ResolverGen, ResolverSlot,
 };
-pub use system::update_system_nameservers;
 #[doc(hidden)]
 // Workspace-internal sharing with meow-config's ECH bootstrap parser; not
 // public API.
 pub use system::{
     parse_nameserver_token as parse_system_nameserver_token, resolv_conf_nameservers,
 };
+pub use system::{set_tun_dns_guard_exclusions, update_system_nameservers};
 pub use upstream::{H3Policy, HostOrIp, NameServerEntry, NameServerParseError, NameServerUrl};

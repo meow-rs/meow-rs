@@ -8,6 +8,23 @@ use parking_lot::RwLock;
 
 type ServerList = Arc<[SocketAddr]>;
 
+#[cfg(any(not(windows), test))]
+const RESOLV_CONF_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone)]
+pub(crate) struct PlatformScan {
+    pub(crate) servers: Vec<SocketAddr>,
+    pub(crate) fail_closed: bool,
+    pub(crate) ttl: Duration,
+}
+
+#[derive(Debug, Clone)]
+struct PlatformCacheEntry {
+    expires_at: Instant,
+    exclusions_epoch: u64,
+    servers: ServerList,
+}
+
 // Written by meow-listener's Linux TUN dns-guard before it points the file
 // at the fake-IP DNS address. The dns crate cannot depend on the listener,
 // so discovery follows this existing on-disk contract instead of reading
@@ -20,7 +37,8 @@ const RESOLV_CONF: &str = "/etc/resolv.conf";
 const TUN_GUARD_BACKUP: &str = "/etc/resolv.conf.meow-backup";
 
 static HOST: RwLock<Option<ServerList>> = RwLock::new(None);
-static PLATFORM: tokio::sync::Mutex<Option<(Instant, ServerList)>> =
+static TUN_GUARD_EXCLUSIONS: RwLock<(u64, Vec<IpAddr>)> = RwLock::new((0, Vec::new()));
+static PLATFORM: tokio::sync::Mutex<Option<PlatformCacheEntry>> =
     tokio::sync::Mutex::const_new(None);
 
 #[cfg(test)]
@@ -47,35 +65,68 @@ pub fn update_system_nameservers(servers: Option<Vec<SocketAddr>>) {
     *HOST.write() = servers.map(Arc::from);
 }
 
+/// Publish the DNS IP addresses currently injected by meow's TUN DNS guard
+/// (or pass an empty list when the guard restores).
+///
+/// Platform discovery skips these addresses so `system` upstreams never loop
+/// back into meow's own TUN DNS hijack listener, and any cached platform scan
+/// is immediately invalidated.
+pub fn set_tun_dns_guard_exclusions(addrs: Vec<IpAddr>) {
+    let mut guard = TUN_GUARD_EXCLUSIONS.write();
+    guard.0 = guard.0.wrapping_add(1);
+    guard.1 = addrs;
+}
+
+fn current_exclusions() -> (u64, Vec<IpAddr>) {
+    TUN_GUARD_EXCLUSIONS.read().clone()
+}
+
 pub(crate) async fn nameservers() -> ServerList {
     if let Some(servers) = HOST.read().clone() {
         return servers;
     }
     let mut platform = PLATFORM.lock().await;
     let now = Instant::now();
-    if let Some((read_at, servers)) = platform.as_ref() {
-        if now.duration_since(*read_at) < Duration::from_secs(300) {
-            return HOST.read().clone().unwrap_or_else(|| Arc::clone(servers));
+    let (epoch, excluded) = current_exclusions();
+    if let Some(entry) = platform.as_ref() {
+        if entry.exclusions_epoch == epoch && now < entry.expires_at {
+            return HOST
+                .read()
+                .clone()
+                .unwrap_or_else(|| Arc::clone(&entry.servers));
         }
     }
-    let scan = discover().await;
-    let servers = cache_platform_scan(&mut platform, now, scan);
+    let scan = discover(&excluded).await;
+    let current_epoch = TUN_GUARD_EXCLUSIONS.read().0;
+    let servers = if current_epoch == epoch {
+        cache_platform_scan(&mut platform, now, epoch, scan)
+    } else {
+        // Exclusions changed while discovery was in flight; return the result
+        // without caching it under a stale epoch.
+        *platform = None;
+        scan.servers.into()
+    };
     HOST.read().clone().unwrap_or(servers)
 }
 
 fn cache_platform_scan(
-    cache: &mut Option<(Instant, ServerList)>,
+    cache: &mut Option<PlatformCacheEntry>,
     now: Instant,
-    scan: ResolvConfScan,
+    exclusions_epoch: u64,
+    scan: PlatformScan,
 ) -> ServerList {
     let servers: ServerList = scan.servers.into();
     if scan.fail_closed {
         // A fail-closed scan has no trustworthy negative answer to cache:
         // the backup may reappear or the guard may finish restoring before
-        // the next query. Never turn it into a five-minute outage.
+        // the next query. Never turn it into a cached outage.
         *cache = None;
     } else {
-        *cache = Some((now, Arc::clone(&servers)));
+        *cache = Some(PlatformCacheEntry {
+            expires_at: now + scan.ttl,
+            exclusions_epoch,
+            servers: Arc::clone(&servers),
+        });
     }
     servers
 }
@@ -138,6 +189,7 @@ fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
 
 struct ResolvConfScan {
     servers: Vec<SocketAddr>,
+    #[cfg_attr(windows, allow(dead_code))]
     fail_closed: bool,
 }
 
@@ -329,6 +381,7 @@ async fn scan_resolv_conf_paths_with_hook(
     scan
 }
 
+#[cfg(not(unix))]
 fn empty_platform_scan() -> ResolvConfScan {
     ResolvConfScan {
         servers: Vec::new(),
@@ -355,18 +408,83 @@ pub async fn resolv_conf_nameservers() -> Vec<SocketAddr> {
     scan_resolv_conf().await.servers
 }
 
-async fn discover() -> ResolvConfScan {
-    if !cfg!(any(
+#[cfg(any(unix, test))]
+fn filter_excluded(servers: Vec<SocketAddr>, excluded_ips: &[IpAddr]) -> Vec<SocketAddr> {
+    if excluded_ips.is_empty() {
+        return servers
+            .into_iter()
+            .filter(|addr| !addr.ip().is_unspecified())
+            .collect();
+    }
+    servers
+        .into_iter()
+        .filter(|addr| {
+            let ip = addr.ip();
+            !ip.is_unspecified() && !excluded_ips.contains(&ip)
+        })
+        .collect()
+}
+
+async fn discover(excluded_ips: &[IpAddr]) -> PlatformScan {
+    #[cfg(target_os = "macos")]
+    {
+        match crate::system_macos::discover(excluded_ips) {
+            crate::system_macos::MacosDiscovery::Found(scan) => return scan,
+            crate::system_macos::MacosDiscovery::Transient => {
+                return PlatformScan {
+                    servers: Vec::new(),
+                    fail_closed: true,
+                    ttl: crate::system_macos::MACOS_CACHE_TTL,
+                };
+            }
+            crate::system_macos::MacosDiscovery::Empty => {}
+        }
+        let resolv = scan_resolv_conf().await;
+        PlatformScan {
+            servers: filter_excluded(resolv.servers, excluded_ips),
+            fail_closed: resolv.fail_closed,
+            ttl: crate::system_macos::MACOS_CACHE_TTL,
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        crate::system_windows::discover(excluded_ips)
+    }
+
+    #[cfg(any(
         target_os = "linux",
-        target_os = "macos",
         target_os = "dragonfly",
         target_os = "freebsd",
         target_os = "netbsd",
         target_os = "openbsd",
-    )) {
-        return empty_platform_scan();
+    ))]
+    {
+        let resolv = scan_resolv_conf().await;
+        PlatformScan {
+            servers: filter_excluded(resolv.servers, excluded_ips),
+            fail_closed: resolv.fail_closed,
+            ttl: RESOLV_CONF_CACHE_TTL,
+        }
     }
-    scan_resolv_conf().await
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    )))]
+    {
+        let _ = excluded_ips;
+        PlatformScan {
+            servers: Vec::new(),
+            fail_closed: false,
+            ttl: RESOLV_CONF_CACHE_TTL,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -581,28 +699,45 @@ mod tests {
     fn fail_closed_scan_does_not_enter_platform_cache() {
         let mut cache = None;
         let now = Instant::now();
-        let scan = ResolvConfScan {
+        let scan = PlatformScan {
             servers: Vec::new(),
             fail_closed: true,
+            ttl: RESOLV_CONF_CACHE_TTL,
         };
-        assert!(cache_platform_scan(&mut cache, now, scan).is_empty());
+        assert!(cache_platform_scan(&mut cache, now, 0, scan).is_empty());
         assert!(cache.is_none());
 
-        let scan = ResolvConfScan {
+        let scan = PlatformScan {
             servers: Vec::new(),
             fail_closed: false,
+            ttl: RESOLV_CONF_CACHE_TTL,
         };
-        assert!(cache_platform_scan(&mut cache, now, scan).is_empty());
+        assert!(cache_platform_scan(&mut cache, now, 0, scan).is_empty());
         assert!(cache.is_some(), "ordinary empty scans remain cacheable");
 
-        let scan = ResolvConfScan {
+        let scan = PlatformScan {
             servers: Vec::new(),
             fail_closed: true,
+            ttl: RESOLV_CONF_CACHE_TTL,
         };
-        assert!(cache_platform_scan(&mut cache, now, scan).is_empty());
+        assert!(cache_platform_scan(&mut cache, now, 0, scan).is_empty());
         assert!(
             cache.is_none(),
             "a later fail-closed scan evicts a stale entry"
+        );
+    }
+
+    #[test]
+    fn filter_excluded_drops_unspecified_and_guard_addrs() {
+        let guard: IpAddr = "198.18.0.2".parse().unwrap();
+        let input = vec![
+            SocketAddr::from(([0, 0, 0, 0], 53)),
+            SocketAddr::from(([198, 18, 0, 2], 53)),
+            SocketAddr::from(([1, 1, 1, 1], 53)),
+        ];
+        assert_eq!(
+            filter_excluded(input, &[guard]),
+            vec![SocketAddr::from(([1, 1, 1, 1], 53))]
         );
     }
 
