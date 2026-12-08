@@ -76,6 +76,10 @@ impl DnsGuard {
             let _ = (addrs.dns, addrs.own);
             match windows::backup() {
                 Ok(backup) => {
+                    meow_dns::set_tun_dns_guard_exclusions(vec![
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                    ]);
                     if let Err(e) = windows::set_all() {
                         warn!("tun dns-guard: failed to set DNS: {e}");
                     }
@@ -94,6 +98,7 @@ impl DnsGuard {
             let dns_addr = addrs.dns;
             match macos::backup(&addrs.own) {
                 Ok(backup) => {
+                    meow_dns::set_tun_dns_guard_exclusions(addrs.own.to_vec());
                     if let Err(e) = macos::set_all(dns_addr, &backup) {
                         warn!("tun dns-guard: failed to set DNS to {dns_addr}: {e}");
                     }
@@ -112,6 +117,7 @@ impl DnsGuard {
         #[cfg(target_os = "linux")]
         {
             let dns_addr = addrs.dns;
+            meow_dns::set_tun_dns_guard_exclusions(addrs.own.to_vec());
             match linux::backup_and_set(dns_addr) {
                 Ok(backup) => {
                     debug!("tun dns-guard: DNS set to {dns_addr} in /etc/resolv.conf");
@@ -120,6 +126,7 @@ impl DnsGuard {
                     })
                 }
                 Err(e) => {
+                    meow_dns::set_tun_dns_guard_exclusions(Vec::new());
                     warn!("tun dns-guard: failed to configure DNS: {e}");
                     None
                 }
@@ -165,6 +172,7 @@ impl Drop for DnsGuard {
                 );
             }
             windows::clear_dns_cache();
+            meow_dns::set_tun_dns_guard_exclusions(Vec::new());
         }
         #[cfg(target_os = "macos")]
         {
@@ -173,6 +181,7 @@ impl Drop for DnsGuard {
             } else {
                 debug!("tun dns-guard: DNS settings restored");
             }
+            meow_dns::set_tun_dns_guard_exclusions(Vec::new());
         }
         #[cfg(target_os = "linux")]
         {
@@ -183,6 +192,7 @@ impl Drop for DnsGuard {
                     debug!("tun dns-guard: /etc/resolv.conf restored");
                 }
             }
+            meow_dns::set_tun_dns_guard_exclusions(Vec::new());
         }
     }
 }

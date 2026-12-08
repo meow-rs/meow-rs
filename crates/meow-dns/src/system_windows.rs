@@ -97,7 +97,13 @@ mod native {
     use crate::system::PlatformScan;
 
     pub(crate) fn discover(excluded_ips: &[IpAddr]) -> PlatformScan {
-        let adapters = enumerate_adapters();
+        let Some(adapters) = enumerate_adapters() else {
+            return PlatformScan {
+                servers: Vec::new(),
+                fail_closed: true,
+                ttl: WINDOWS_CACHE_TTL,
+            };
+        };
         let servers = select_windows_dns_servers(adapters, excluded_ips);
         PlatformScan {
             servers,
@@ -106,7 +112,7 @@ mod native {
         }
     }
 
-    fn enumerate_adapters() -> Vec<WindowsAdapterDns> {
+    fn enumerate_adapters() -> Option<Vec<WindowsAdapterDns>> {
         let flags = GAA_FLAG_SKIP_UNICAST
             | GAA_FLAG_SKIP_ANYCAST
             | GAA_FLAG_SKIP_MULTICAST
@@ -131,11 +137,13 @@ mod native {
             }
             if ret != ERROR_SUCCESS {
                 tracing::debug!(error = ret, "GetAdaptersAddresses failed");
-                return Vec::new();
+                return None;
             }
-            return parse_adapter_list(buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>());
+            return Some(parse_adapter_list(
+                buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+            ));
         }
-        Vec::new()
+        None
     }
 
     fn parse_adapter_list(mut ptr: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<WindowsAdapterDns> {
