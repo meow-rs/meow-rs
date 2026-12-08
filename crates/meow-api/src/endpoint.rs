@@ -155,9 +155,6 @@ mod tls {
     /// Handshaken connections waiting on axum's accept — bounds the channel
     /// so a serve stall cannot absorb unbounded finished handshakes.
     const TLS_READY_QUEUE: usize = 64;
-    /// PEM file cap — a certificate chain with its key fits far under this;
-    /// the bound keeps a wrong-path FIFO/device file from reading forever.
-    const MAX_PEM_FILE_BYTES: u64 = 1 << 20;
 
     /// A bound `external-controller-tls` listener: TCP accept runs on a driver
     /// task that performs the BoringSSL handshake per connection and hands
@@ -222,7 +219,7 @@ mod tls {
                 build_api_tls_acceptor_from_parts(&certs, &key)?
             }
             (Some(cert), Some(key)) => {
-                let (cert_pem, key_pem) = load_identity_pair(cert, key)?;
+                let (cert_pem, key_pem) = meow_config::load_tls_identity_pair(cert, key, "tls")?;
                 build_api_tls_acceptor(&cert_pem, &key_pem)?
             }
             // Like upstream, a one-sided pair is an endpoint-local failure:
@@ -292,66 +289,6 @@ mod tls {
                 }
             }
         }
-    }
-
-    /// `tls.certificate`/`tls.private-key` as PEM bytes: both `-----BEGIN`
-    /// strings are inline material; anything else is a pair of file paths —
-    /// upstream's pair-level fallback. The inline check classifies each
-    /// value *before* any path resolution: a mixed inline/path pair fails
-    /// here, so PEM bytes can never be echoed as a "path" into startup logs
-    /// (issue #974).
-    fn load_identity_pair(cert: &str, key: &str) -> Result<(Vec<u8>, Vec<u8>)> {
-        let cert_inline = cert.contains("-----BEGIN");
-        let key_inline = key.contains("-----BEGIN");
-        if cert_inline != key_inline {
-            anyhow::bail!(
-                "tls.certificate and tls.private-key must be both inline PEM or both file paths"
-            );
-        }
-        if cert_inline {
-            return Ok((cert.as_bytes().to_vec(), key.as_bytes().to_vec()));
-        }
-        let cert_path = std::path::Path::new(cert);
-        let key_path = std::path::Path::new(key);
-        let cert_resolved = meow_config::resolve_home_contained(cert_path)
-            .map_err(|e| anyhow::anyhow!("tls.certificate: {e}"))?;
-        let key_resolved = meow_config::resolve_home_contained(key_path)
-            .map_err(|e| anyhow::anyhow!("tls.private-key: {e}"))?;
-        Ok((
-            read_pem_file(&cert_resolved, "tls.certificate")?,
-            read_pem_file(&key_resolved, "tls.private-key")?,
-        ))
-    }
-
-    /// Bounded regular-file PEM read — the same discipline as the plugin
-    /// loaders: regular files only, `O_NONBLOCK` against FIFOs, and a hard
-    /// byte cap. Never called by `-t`/PUT (those validate shape only).
-    fn read_pem_file(path: &std::path::Path, what: &str) -> Result<Vec<u8>> {
-        use std::io::Read;
-        let meta = std::fs::metadata(path)
-            .with_context(|| format!("{what}: cannot stat {}", path.display()))?;
-        if !meta.is_file() {
-            anyhow::bail!("{what}: {} is not a regular file", path.display());
-        }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
-        let file = opts
-            .open(path)
-            .with_context(|| format!("{what}: cannot open {}", path.display()))?;
-        let mut buf = Vec::new();
-        file.take(MAX_PEM_FILE_BYTES + 1)
-            .read_to_end(&mut buf)
-            .with_context(|| format!("{what}: cannot read {}", path.display()))?;
-        if buf.len() as u64 > MAX_PEM_FILE_BYTES {
-            anyhow::bail!(
-                "{what}: {} exceeds {} bytes",
-                path.display(),
-                MAX_PEM_FILE_BYTES
-            );
-        }
-        Ok(buf)
     }
 
     /// The ephemeral identity mihomo serves when `external-controller-tls`

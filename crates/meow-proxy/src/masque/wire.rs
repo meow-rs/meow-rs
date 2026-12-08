@@ -78,22 +78,6 @@ pub(crate) fn decode_varint(input: &[u8]) -> Result<(u64, usize), WireError> {
     Ok((value, len))
 }
 
-#[cfg(test)]
-pub(crate) fn encode_ip_datagram(stream_id: u64, packet: &[u8]) -> Result<Vec<u8>, WireError> {
-    if !stream_id.is_multiple_of(4) || packet.is_empty() {
-        return Err(if packet.is_empty() {
-            WireError::EmptyPayload
-        } else {
-            WireError::InvalidStream
-        });
-    }
-    let mut out = Vec::with_capacity(packet.len() + 10);
-    encode_varint(stream_id / 4, &mut out)?;
-    encode_varint(0, &mut out)?;
-    out.extend_from_slice(packet);
-    Ok(out)
-}
-
 /// Write the DATAGRAM payload for one inner IP packet — `varint(stream
 /// / 4) || varint(0) || packet`, shortest legal encoding — into a
 /// reusable scratch, returning the frame length. The hot-path encoder:
@@ -607,9 +591,11 @@ mod tests {
 
     #[test]
     fn datagram_round_trip_real_stream_id() {
-        let encoded = encode_ip_datagram(8, b"packet").unwrap();
+        let mut scratch = [0u8; 32];
+        let len = encode_ip_datagram_into(8, b"packet", &mut scratch).unwrap();
+        let encoded = &scratch[..len];
         assert_eq!(&encoded[..2], &[2, 0]);
-        assert_eq!(decode_ip_datagram(&encoded), Ok((8, &b"packet"[..])));
+        assert_eq!(decode_ip_datagram(encoded), Ok((8, &b"packet"[..])));
     }
 
     #[test]

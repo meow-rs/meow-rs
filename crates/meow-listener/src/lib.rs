@@ -17,9 +17,6 @@ pub mod sniffer;
 ))]
 mod tcp_posture;
 
-#[cfg(any(feature = "listener-anytls", feature = "listener-vless"))]
-mod pem;
-
 pub const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Process-wide monotonic timestamp in milliseconds. Used by UDP flow tables

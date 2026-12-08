@@ -1031,19 +1031,6 @@ impl MasqueSocket {
         }
     }
 
-    /// Commit write for the terminal H3 close. A raw kernel socket is
-    /// already the synchronous boundary; a chained endpoint may only
-    /// answer when its conn moves the datagram inline — an asynchronous
-    /// or backlogged front refuses, and the caller drops the close
-    /// rather than letting a write pump flush it past the revocation
-    /// edge the commit was verified against.
-    fn try_send_close(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Raw(socket) => socket.try_send(buf),
-            Self::Io { io } => io.try_send_sync(buf),
-        }
-    }
-
     fn take_send_error(&mut self) -> Option<meow_transport::datagram::SocketSendError> {
         match self {
             Self::Raw(_) => None,
@@ -1353,11 +1340,6 @@ struct MasqueWire {
     /// `rejected_udp_len` — retained separately because probe-inflated
     /// refusals are dropped as loss and must not poison the exit verdict.
     rejected_udp_error: Option<std::io::Error>,
-    /// Set only when the ingress datagram that produced `peer_error`
-    /// provably contained no Initial or 0-RTT packet. quiche does not
-    /// expose a close frame's packet-number space, so mixed or unknown
-    /// provenance must never be promoted into permanent auth evidence.
-    authenticated_close_evidence: bool,
     /// Shared verdict cell used to preserve the first typed endpoint
     /// error before bridge teardown can replace it with BrokenPipe.
     verdict: ExitVerdict,
@@ -1448,29 +1430,25 @@ impl MasqueWire {
             to: self.local,
         };
         let had_peer_error = self.conn.peer_error().is_some();
-        let provenance_safe =
-            !had_peer_error && close_provenance_excludes_initial(&self.recv_buf[..n]);
         if let Err(e) = self.conn.recv(&mut self.recv_buf[..n], info) {
             if !self.pin_failure.mismatched() {
                 debug!("masque {}: quiche recv error: {e}", self.name);
             }
         }
-        if !had_peer_error && self.conn.peer_error().is_some() {
-            self.authenticated_close_evidence = provenance_safe;
-            if peer_refused_client_certificate(
+        if !had_peer_error
+            && self.conn.peer_error().is_some()
+            && peer_refused_client_certificate(
                 &self.conn,
-                self.conn.is_established()
-                    && self.ready_since.is_none()
-                    && self.authenticated_close_evidence,
-            ) {
-                self.verdict.publish_terminal_evidence(
-                    ExitClass::Auth,
-                    None,
-                    Some(self.establishment_deadline),
-                );
-                #[cfg(test)]
-                run_cert_refusal_ingress_test_hook(self.peer);
-            }
+                self.conn.is_established() && self.ready_since.is_none(),
+            )
+        {
+            self.verdict.publish_terminal_evidence(
+                ExitClass::Auth,
+                None,
+                Some(self.establishment_deadline),
+            );
+            #[cfg(test)]
+            run_cert_refusal_ingress_test_hook(self.peer);
         }
         self.service_bytes += n;
         self.last_wire_activity = StdInstant::now();
@@ -2333,22 +2311,6 @@ static PROTOCOL_RECOGNITION_TEST_HOOK: std::sync::Mutex<Vec<(SocketAddr, TestHoo
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-static CLOSE_EGRESS_TEST_HOOK: std::sync::Mutex<Vec<(SocketAddr, TestHook)>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
-static CLOSE_COMMIT_TEST_HOOK: std::sync::Mutex<Vec<(SocketAddr, TestHook)>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
-static CLOSE_EGRESS_PACED_OUTBOX_PEERS: std::sync::Mutex<Vec<SocketAddr>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
-static CLOSE_EGRESS_EXPIRED_DEADLINE_PEERS: std::sync::Mutex<Vec<SocketAddr>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
 pub(crate) fn set_capsule_refusal_test_hook(peer: SocketAddr, hook: TestHook) {
     *CAPSULE_REFUSAL_TEST_HOOK
         .lock()
@@ -2375,58 +2337,6 @@ pub(crate) fn set_protocol_recognition_test_hook(peer: SocketAddr, hook: TestHoo
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((peer, hook));
-}
-
-#[cfg(test)]
-pub(crate) fn set_close_egress_test_hook(peer: SocketAddr, hook: TestHook) {
-    CLOSE_EGRESS_TEST_HOOK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((peer, hook));
-}
-
-#[cfg(test)]
-pub(crate) fn set_close_commit_test_hook(peer: SocketAddr, hook: TestHook) {
-    CLOSE_COMMIT_TEST_HOOK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((peer, hook));
-}
-
-/// Interposition exactly before the close commit's serialized
-/// verification — outside every revocation read guard, so the hook may
-/// itself advance the generation or consume time without deadlocking
-/// the commit it precedes.
-#[cfg(test)]
-fn run_close_commit_test_hook(peer: SocketAddr) {
-    let hook = {
-        let mut guard = CLOSE_COMMIT_TEST_HOOK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .iter()
-            .position(|(expected, _)| *expected == peer)
-            .map(|index| guard.remove(index).1)
-    };
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn pace_close_outbox_for_test(peer: SocketAddr) {
-    CLOSE_EGRESS_PACED_OUTBOX_PEERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(peer);
-}
-
-#[cfg(test)]
-pub(crate) fn expire_close_deadline_for_test(peer: SocketAddr) {
-    CLOSE_EGRESS_EXPIRED_DEADLINE_PEERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(peer);
 }
 
 #[cfg(test)]
@@ -2478,51 +2388,6 @@ fn run_protocol_recognition_test_hook(peer: SocketAddr) {
 }
 
 #[cfg(test)]
-fn run_close_egress_test_interposition(peer: SocketAddr, wire: &mut MasqueWire) {
-    let paced = {
-        let mut guard = CLOSE_EGRESS_PACED_OUTBOX_PEERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .iter()
-            .position(|expected| *expected == peer)
-            .map(|index| guard.remove(index))
-            .is_some()
-    };
-    if paced {
-        wire.outbox.push_front((
-            Bytes::from_static(b"close-path paced sentinel"),
-            Some(StdInstant::now() + Duration::from_secs(60)),
-        ));
-    }
-    let expired = {
-        let mut guard = CLOSE_EGRESS_EXPIRED_DEADLINE_PEERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .iter()
-            .position(|expected| *expected == peer)
-            .map(|index| guard.remove(index))
-            .is_some()
-    };
-    if expired {
-        wire.establishment_deadline = StdInstant::now() - Duration::from_millis(1);
-    }
-    let hook = {
-        let mut guard = CLOSE_EGRESS_TEST_HOOK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .iter()
-            .position(|(expected, _)| *expected == peer)
-            .map(|index| guard.remove(index).1)
-    };
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
 fn run_cert_refusal_ingress_test_hook(peer: SocketAddr) {
     let hook = {
         let mut guard = CERT_REFUSAL_INGRESS_TEST_HOOK
@@ -2536,16 +2401,6 @@ fn run_cert_refusal_ingress_test_hook(peer: SocketAddr) {
     if let Some(hook) = hook {
         hook();
     }
-}
-
-/// One close-commit attempt's outcome. `Congested` is the transient
-/// kernel answer worth a single in-budget retry; `Revoked` and
-/// `Failed` both end the close — the datagram may not leave.
-enum CloseCommit {
-    Sent,
-    Congested,
-    Revoked,
-    Failed,
 }
 
 impl MasqueDriver {
@@ -2702,7 +2557,6 @@ impl MasqueDriver {
                 ip_drops: [0; IP_REJECTION_KINDS],
                 rejected_udp_len: None,
                 rejected_udp_error: None,
-                authenticated_close_evidence: false,
                 verdict: verdict.clone(),
                 establishment_deadline: input.handshake_deadline,
                 last_wire_activity: StdInstant::now(),
@@ -3044,71 +2898,19 @@ impl MasqueDriver {
         changed
     }
 
-    /// The non-blocking close commit, serialized against generation and
-    /// round revocation: the watch read guards are held across the socket
-    /// commit itself, so a reset's write-side update either lands entirely
-    /// before this verification — and suppresses the send — or entirely
-    /// after the datagram moved. The mailbox-close edge and both deadlines
-    /// are re-sampled inside the same span, and the chained endpoint may
-    /// only commit through a proven synchronous path.
-    fn try_close_commit(
-        &mut self,
-        bytes: &Bytes,
-        cutoff: Option<StdInstant>,
-        bounded_end: StdInstant,
-    ) -> CloseCommit {
-        let generation = self.cancel_generation;
-        let cancel_ref = self.cancel.as_ref().map(|rx| rx.borrow());
-        let round_ref = self.round_cancel.as_ref().map(|rx| rx.borrow());
-        let revoked = self.cancel_observed
-            || self.rx.is_closed()
-            || cancel_ref
-                .as_ref()
-                .is_some_and(|guard| Some(**guard) != generation)
-            || round_ref.as_ref().is_some_and(|guard| **guard != 0);
-        let now = StdInstant::now();
-        let expired = cutoff.is_some_and(|deadline| now >= deadline) || now >= bounded_end;
-        if revoked || expired {
-            return CloseCommit::Revoked;
-        }
-        let result = self.wire.socket.try_send_close(bytes);
-        drop(round_ref);
-        drop(cancel_ref);
-        match result {
-            Ok(_) => CloseCommit::Sent,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => CloseCommit::Congested,
-            Err(_) => CloseCommit::Failed,
-        }
-    }
-
-    /// Best-effort emission of the H3 connection close, separated from
-    /// the invalidated data-plane queue. The close never inherits pacing
-    /// or send blockage from earlier ciphertext; whether it may leave at
-    /// all is decided at each submission boundary from generation,
-    /// cancellation and the establishment cutoff that still applies to a
-    /// never-Ready candidate. The emission budget is anchored at the
-    /// protocol recognition instant and re-verified inside the same
-    /// serialized span as every actual commit, so a late wake or a reset
-    /// completing mid-decision cannot push the close past either edge.
-    async fn send_h3_unexpected_close(&mut self) {
-        #[cfg(test)]
-        run_close_egress_test_interposition(self.wire.peer, &mut self.wire);
-
+    /// Best-effort emission of `H3_FRAME_UNEXPECTED` when the peer violates
+    /// HTTP/3 framing. Clears any stale data-plane packets so the close frame
+    /// goes out directly if this candidate has not been cancelled.
+    fn send_h3_unexpected_close(&mut self) {
         let Some(evidence) = self.verdict.terminal_evidence() else {
             return;
         };
         if evidence.class != ExitClass::Incompatible || evidence.http_status.is_some() {
             return;
         }
-        let timely_ready = self.verdict.ready_committed_before(self.handshake_deadline);
-        let cutoff = (!timely_ready).then_some(self.wire.establishment_deadline);
-        // Anchored at recognition, not at the first attempt: scheduling
-        // delay before and inside this function consumes the same budget.
-        let bounded_end = evidence.at + IDLE_SLEEP;
-        if self.cancelled() || cutoff.is_some_and(|deadline| StdInstant::now() >= deadline) {
+        if self.cancelled() {
             return;
         }
-
         self.wire.outbox.clear();
         if self
             .wire
@@ -3118,62 +2920,15 @@ impl MasqueDriver {
         {
             return;
         }
-        let Ok((write, info)) = self.wire.conn.send(&mut self.wire.send_buf) else {
-            return;
-        };
-        let bytes = Bytes::copy_from_slice(&self.wire.send_buf[..write]);
-        let mut retried = false;
-        loop {
-            if self.cancelled() || cutoff.is_some_and(|deadline| StdInstant::now() >= deadline) {
-                return;
-            }
-            let now = StdInstant::now();
-            let wake = if info.at > now {
-                if now >= bounded_end {
-                    return;
-                }
-                Some(info.at.min(bounded_end))
-            } else {
-                #[cfg(test)]
-                run_close_commit_test_hook(self.wire.peer);
-                match self.try_close_commit(&bytes, cutoff, bounded_end) {
-                    CloseCommit::Sent => {
-                        self.wire.service_bytes += bytes.len();
-                        self.wire.last_wire_activity = StdInstant::now();
-                        return;
-                    }
-                    CloseCommit::Congested if !retried => {
-                        retried = true;
-                        if StdInstant::now() >= bounded_end {
-                            return;
-                        }
-                        Some((StdInstant::now() + Duration::from_millis(1)).min(bounded_end))
-                    }
-                    CloseCommit::Congested | CloseCommit::Revoked | CloseCommit::Failed => return,
-                }
-            };
-            let Some(wake) = wake else { continue };
-            let cancel = self.cancel.clone();
-            let generation = self.cancel_generation;
-            let round_cancel = self.round_cancel.clone();
-            let revocation = async move {
-                loop {
-                    let generation_revoked = cancel.as_ref().is_some_and(|rx| {
-                        rx.has_changed().unwrap_or(true) || Some(*rx.borrow()) != generation
-                    });
-                    let round_revoked = round_cancel.as_ref().is_some_and(|rx| *rx.borrow() != 0);
-                    if generation_revoked || round_revoked {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            };
-            tokio::pin!(revocation);
-            let wake_duration = wake.saturating_duration_since(StdInstant::now());
-            tokio::select! {
-                biased;
-                _ = &mut revocation => return,
-                _ = tokio::time::sleep(wake_duration) => {},
+        if let Ok((write, _)) = self.wire.conn.send(&mut self.wire.send_buf) {
+            if self
+                .wire
+                .socket
+                .try_send(&self.wire.send_buf[..write])
+                .is_ok()
+            {
+                self.wire.service_bytes += write;
+                self.wire.last_wire_activity = StdInstant::now();
             }
         }
     }
@@ -3224,9 +2979,7 @@ impl MasqueDriver {
                 // into a network timeout before `is_closed` becomes true.
                 if peer_refused_client_certificate(
                     &self.wire.conn,
-                    self.wire.conn.is_established()
-                        && self.wire.ready_since.is_none()
-                        && self.wire.authenticated_close_evidence,
+                    self.wire.conn.is_established() && self.wire.ready_since.is_none(),
                 ) {
                     debug!(
                         "masque {}: peer refused the client certificate",
@@ -3261,9 +3014,7 @@ impl MasqueDriver {
                         ExitClass::PinMismatch
                     } else if peer_refused_client_certificate(
                         &self.wire.conn,
-                        self.wire.conn.is_established()
-                            && self.wire.ready_since.is_none()
-                            && self.wire.authenticated_close_evidence,
+                        self.wire.conn.is_established() && self.wire.ready_since.is_none(),
                     ) {
                         // A CRYPTO_ERROR certificate alert is the peer's
                         // explicit refusal of the presented client
@@ -3296,7 +3047,7 @@ impl MasqueDriver {
 
                 if let Some((class, close_unexpected)) = self.wire.pump_h3() {
                     if close_unexpected {
-                        self.send_h3_unexpected_close().await;
+                        self.send_h3_unexpected_close();
                     }
                     exit = class;
                     break 'outer;
@@ -3562,78 +3313,6 @@ impl MasqueDriver {
         self.verdict.mark_stopped();
         debug!("masque {}: driver stopped ({exit:?})", self.wire.name);
     }
-}
-
-fn read_quic_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-    let first = *buf.get(*pos)?;
-    let len = 1usize << (first >> 6);
-    if buf.len().checked_sub(*pos)? < len {
-        return None;
-    }
-    let mut value = u64::from(first & 0x3f);
-    for b in &buf[*pos + 1..*pos + len] {
-        value = (value << 8) | u64::from(*b);
-    }
-    *pos += len;
-    Some(value)
-}
-
-/// Conservative QUIC-v1 datagram provenance check. Header protection
-/// hides packet-number details, but the long-header type, CID fields and
-/// length varints are outside that mask. A close whose producing ingress
-/// contains an Initial/0-RTT packet (or a layout this parser cannot
-/// bound) cannot be attributed to an authenticated packet number space.
-fn close_provenance_excludes_initial(buf: &[u8]) -> bool {
-    fn parse(buf: &[u8]) -> Option<bool> {
-        let mut pos = 0usize;
-        let mut saw_packet = false;
-        while pos < buf.len() {
-            let first = buf[pos];
-            pos += 1;
-            if first & 0x80 == 0 {
-                // A 1-RTT packet consumes the remainder of a coalesced
-                // datagram; any close it yields is already authenticated.
-                return Some(true);
-            }
-            if buf.len().checked_sub(pos)? < 4 {
-                return Some(false);
-            }
-            let version = u32::from_be_bytes(buf[pos..pos + 4].try_into().ok()?);
-            pos += 4;
-            if version != 0x0000_0001 {
-                return Some(false);
-            }
-            let dcid_len = usize::from(*buf.get(pos)?);
-            pos += 1;
-            if buf.len().checked_sub(pos)? < dcid_len + 1 {
-                return Some(false);
-            }
-            pos += dcid_len;
-            let scid_len = usize::from(*buf.get(pos)?);
-            pos += 1;
-            if buf.len().checked_sub(pos)? < scid_len {
-                return Some(false);
-            }
-            pos += scid_len;
-            match (first & 0x30) >> 4 {
-                2 => {
-                    let packet_len = usize::try_from(read_quic_varint(buf, &mut pos)?).ok()?;
-                    if packet_len == 0 || buf.len().checked_sub(pos)? < packet_len {
-                        return Some(false);
-                    }
-                    pos += packet_len;
-                    saw_packet = true;
-                }
-                // Initial/0-RTT provenance is not authentication evidence,
-                // Retry has no coalesced length boundary, and every other
-                // long-header type is ambiguous here.
-                _ => return Some(false),
-            }
-        }
-        Some(saw_packet)
-    }
-
-    parse(buf).unwrap_or(false)
 }
 
 /// QUIC CRYPTO_ERROR codes are `0x0100 + TLS alert`; the certificate
@@ -4390,42 +4069,6 @@ mod settings_gate_tests {
         assert!(out.v4);
         // v4-only below 576: failure.
         assert!(compute_freeze(1280, Some(577), 0, true, false).is_err());
-    }
-
-    fn v1_long_header(ty: u8, payload_len: usize) -> Vec<u8> {
-        let mut out = vec![0xc0 | (ty << 4), 0, 0, 0, 1, 1, 8, 1, 8];
-        assert!(payload_len < 64);
-        if ty == 0 {
-            out.push(0);
-        }
-        out.push(payload_len as u8);
-        out.resize(out.len() + payload_len, 0);
-        out
-    }
-
-    #[test]
-    fn close_provenance_accepts_only_authenticated_layouts() {
-        assert!(close_provenance_excludes_initial(&v1_long_header(2, 20)));
-        let mut handshake_then_short = v1_long_header(2, 20);
-        handshake_then_short.extend_from_slice(&[0x40, 1, 2]);
-        assert!(close_provenance_excludes_initial(&handshake_then_short));
-        assert!(close_provenance_excludes_initial(&[0x40, 1, 2]));
-    }
-
-    #[test]
-    fn close_provenance_rejects_initial_zero_rtt_and_ambiguity() {
-        assert!(!close_provenance_excludes_initial(&v1_long_header(0, 20)));
-        assert!(!close_provenance_excludes_initial(&v1_long_header(1, 20)));
-        let mut mixed = v1_long_header(0, 20);
-        mixed.extend_from_slice(&v1_long_header(2, 20));
-        assert!(!close_provenance_excludes_initial(&mixed));
-        let mut truncated = v1_long_header(2, 20);
-        truncated.pop();
-        assert!(!close_provenance_excludes_initial(&truncated));
-        assert!(!close_provenance_excludes_initial(&[]));
-        let mut bad_version = v1_long_header(2, 20);
-        bad_version[4] = 9;
-        assert!(!close_provenance_excludes_initial(&bad_version));
     }
 
     /// The path budget must leave positive inner payload after the

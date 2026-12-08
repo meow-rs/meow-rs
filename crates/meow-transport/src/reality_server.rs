@@ -748,18 +748,19 @@ impl RealityServer {
     }
 
     /// Prepare mirroring by consuming both the authenticated context and the
-    /// frozen template.  The logical CH and upload wire are already gone at
-    /// this point; a pre-commit rejection returns the template (and therefore
-    /// the target prefix allocation) inside the error for cover.
-    #[allow(clippy::needless_pass_by_value)] // consumption is the pre-commit ownership contract
+    /// frozen template.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "consuming context and template releases ClientHello shares before post-commit emit"
+    )]
     pub fn prepare_mirrored_upload(
         &self,
         context: AuthenticatedMirrorContext,
         template: MirrorTemplate,
-    ) -> std::result::Result<PreparedFlight, Box<crate::reality_mirror::MirrorPrepareError>> {
+    ) -> crate::Result<PreparedFlight> {
         if !Arc::ptr_eq(&context.issuer, &self.inner.instance) {
-            return Err(Box::new(
-                crate::reality_mirror::MirrorPrepareError::cross_instance(template),
+            return Err(TransportError::Tls(
+                "REALITY verified ClientHello belongs to a different server instance".into(),
             ));
         }
         crate::reality_mirror::prepare_mirrored_flight_context(
@@ -2501,7 +2502,7 @@ mod tests {
         let prepared = server
             .prepare_mirrored_upload(context, template)
             .expect("no-injection prepare");
-        let (wire, completion) = prepared.commit().into_wire_and_completion();
+        let (wire, completion) = prepared.into_committed();
 
         // The patched flight must carry a real hybrid server share: parse the
         // patched SH out of the emitted wire and check the share length.
@@ -2678,7 +2679,7 @@ mod tests {
         eprintln!(
             "bprobe-measured real-public-order: peak={measured_peak} raw_peak={prepare_peak} live_at_prepare_return={prepare_live} G={retained_share_capacity} Bprobe=136417"
         );
-        let (wire, _completion) = prepared.commit().into_wire_and_completion();
+        let (wire, _completion) = prepared.into_committed();
         assert_eq!(wire.len(), TARGET_SCAN_WIRE_LIMIT);
     }
 
@@ -2756,10 +2757,9 @@ mod tests {
         let error = other
             .prepare_mirrored_upload(context, template)
             .expect_err("foreign instance must reject the upload context before any output");
-        assert_eq!(
-            error.into_target_prefix(),
-            flight,
-            "even an issuer rejection returns the original target prefix for cover"
+        assert!(
+            error.to_string().contains("different server instance"),
+            "unexpected issuer rejection error: {error}"
         );
     }
 
@@ -5509,7 +5509,7 @@ mod independent_wire_vectors {
             Some(&crypto),
         )
         .unwrap_or_else(|error| panic!("{}: prepare failed: {error}", vector.name));
-        let (wire, completion) = prepared.commit().into_wire_and_completion();
+        let (wire, completion) = prepared.into_committed();
         if expect_frozen_wire {
             assert_eq!(
                 wire,
