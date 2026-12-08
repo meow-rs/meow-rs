@@ -185,11 +185,13 @@ impl SystemHosts {
             state.read_count += 1;
         }
 
-        let mut bytes = Vec::new();
-        if let Err(err) = file.read_to_end(&mut bytes) {
-            self.handle_read_error(state, &err);
-            return;
-        }
+        let bytes = match read_all_fallible(&mut file) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.handle_read_error(state, &err);
+                return;
+            }
+        };
         let read_len = bytes.len() as u64;
 
         // Tolerate non-UTF-8 bytes in comments rather than dropping the whole
@@ -238,6 +240,24 @@ impl SystemHosts {
                 std::mem::replace(&mut *guard, next)
             };
             drop(old);
+        }
+    }
+}
+
+fn read_all_fallible(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => {
+                bytes
+                    .try_reserve(n)
+                    .map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
     }
 }
