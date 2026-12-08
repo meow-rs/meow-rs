@@ -2034,6 +2034,8 @@ pub(crate) mod linux {
             const { std::cell::RefCell::new(None) };
         static FAIL_ARCHIVE_READ_TARGET: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        static FAIL_ARCHIVE_READ_EINVAL_TARGET: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
         /// Fails the final target-archive scan for one indexed directory
         /// after the earlier evidence sweeps have already enumerated it —
         /// the transient EIO/ESTALE window a recovery cannot reproduce with
@@ -2548,6 +2550,12 @@ pub(crate) mod linux {
         FAIL_ARCHIVE_READ_TARGET.with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
     }
 
+    #[cfg(test)]
+    fn fail_next_archive_read_with_einval_for_test(path: &Path) {
+        FAIL_ARCHIVE_READ_EINVAL_TARGET
+            .with(|target| *target.borrow_mut() = Some(path.to_path_buf()));
+    }
+
     /// One-shot directory-listing failure for the final target-archive scan.
     /// The hook fires only there, never in the preceding evidence sweeps,
     /// modelling a directory that becomes unreadable after those sweeps have
@@ -3013,7 +3021,7 @@ pub(crate) mod linux {
                 .map(|journal| (journal, bytes))),
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
-                    || error.kind() == io::ErrorKind::InvalidInput
+                    || is_non_regular_file_sentinel(&error)
                     || error.raw_os_error() == Some(libc::ELOOP) =>
             {
                 Ok(None)
@@ -3110,11 +3118,32 @@ pub(crate) mod linux {
     /// Read a logical pathname through the shared non-blocking regular-file
     /// primitive. `extra_flags` lets evidence files additionally exclude
     /// symlinks.
+    /// The shared reader reports a non-regular occupant with a synthetic
+    /// errno-less `InvalidInput`. Raw errno-bearing `EINVAL` is a real read
+    /// failure and must remain visible to the caller.
+    fn is_non_regular_file_sentinel(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::InvalidInput && error.raw_os_error().is_none()
+    }
+
     fn read_regular_file_nonblocking(
         path: &Path,
         extra_flags: libc::c_int,
         object: &str,
     ) -> io::Result<Vec<u8>> {
+        #[cfg(test)]
+        {
+            let injected_einval = FAIL_ARCHIVE_READ_EINVAL_TARGET.with(|target| {
+                let mut target = target.borrow_mut();
+                if target.as_deref() == Some(path) {
+                    target.take().is_some()
+                } else {
+                    false
+                }
+            });
+            if injected_einval {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+        }
         meow_common::system_dns_read_regular_file_nonblocking(path, extra_flags, object)
     }
 
@@ -5514,7 +5543,7 @@ pub(crate) mod linux {
         let fixed_bytes = match read_regular_file_nonblocking(&sidecar, 0, "backup journal") {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            Err(error) if is_non_regular_file_sentinel(&error) => {
                 fixed_slot_blocked = true;
                 None
             }
@@ -6326,7 +6355,8 @@ pub(crate) mod linux {
             backup_and_set_at, cancel_after_fill_and_fail_rollback_for_test,
             cancel_after_fill_for_test, cancel_after_write_begins_for_test,
             cancel_before_fill_for_test, cancel_next_write_to_for_test,
-            fail_next_archive_read_for_test, fail_next_archive_scan_dir_for_test,
+            fail_next_archive_read_for_test, fail_next_archive_read_with_einval_for_test,
+            fail_next_archive_scan_dir_for_test,
             fail_next_dirsync_for_test, fail_next_rename_with_ebusy_for_test,
             fail_next_transfer_journal_for_test, fail_next_write_to_for_test, install_guard_at,
             new_fill_stall_gate, replace_during_stable_read_for_test, replace_file_if_current_at,
@@ -11324,6 +11354,55 @@ options edns0
             assert!(
                 archive.exists(),
                 "the stranded baseline archive must survive the failed recovery"
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// Directly pin the classification boundary: only the synthetic,
+        /// errno-less `InvalidInput` produced by the regular-file reader is
+        /// the non-regular-file sentinel. A raw `EINVAL` is a real read
+        /// failure and must propagate.
+        #[test]
+        fn raw_einval_is_not_the_non_regular_file_sentinel() {
+            let (root, _active, sidecar) = fixture("archive-read-einval-classification");
+            let archive = root.join("resolv.conf.meow-backup.target-archive");
+            fs::write(&archive, b"journal
+").unwrap();
+            fail_next_archive_read_with_einval_for_test(&archive);
+            let error = super::read_backup_journal_with_bytes(&archive)
+                .expect_err("raw EINVAL must not be classified as a non-regular file");
+            assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+            let _ = sidecar;
+            let _ = fs::remove_dir_all(root);
+        }
+
+        /// r36 P1-3 red: `InvalidInput` is only the shared reader's private
+        /// non-regular-file sentinel when it carries no raw errno. A real
+        /// filesystem `EINVAL` while reading the only matching archive is an
+        /// incomplete search, not absence of evidence: recovery must fail
+        /// before target mutation instead of falling through to public DNS.
+        #[test]
+        fn einval_archive_read_fails_recovery_instead_of_skipping_the_baseline() {
+            let (root, active, sidecar) = fixture("recovery-archive-read-einval");
+            let target = super::canonical_target(&active);
+            let user = b"nameserver 192.0.2.1\n";
+            let visible = super::guard_content("198.18.0.2".parse().unwrap(), 5);
+            fs::write(&active, &visible).unwrap();
+            let archive =
+                super::target_archive_path(&sidecar, target.as_os_str().as_encoded_bytes());
+            fs::write(&archive, install_bound_target_journal(&target, user, 5)).unwrap();
+            fail_next_archive_read_with_einval_for_test(&archive);
+
+            let result =
+                backup_and_set_at("198.18.0.2".parse().unwrap(), 6, active.clone(), sidecar);
+            let Err(error) = result else {
+                panic!("a raw EINVAL archive read must fail the incomplete recovery search");
+            };
+            assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+            assert_eq!(
+                fs::read(&active).unwrap(),
+                visible,
+                "the failed search must not rewrite the active guard frame"
             );
             let _ = fs::remove_dir_all(root);
         }
