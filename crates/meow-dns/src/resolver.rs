@@ -1018,8 +1018,14 @@ impl Resolver {
     /// Attach a shared runtime [`SystemHosts`] store before publishing this
     /// resolver.
     pub fn with_system_hosts(mut self, system_hosts: Option<Arc<SystemHosts>>) -> Self {
-        self.system_hosts = system_hosts;
+        self.set_system_hosts(system_hosts);
         self
+    }
+
+    /// Install a shared runtime [`SystemHosts`] store in place before
+    /// publishing this resolver.
+    pub fn set_system_hosts(&mut self, system_hosts: Option<Arc<SystemHosts>>) {
+        self.system_hosts = system_hosts;
     }
 
     /// Follow a mihomo-style hosts alias chain across the YAML `hosts:` trie

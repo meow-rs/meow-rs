@@ -34,7 +34,9 @@ pub async fn parse_dns(
     rule_providers: &HashMap<String, Arc<RuleProvider>>,
     prior: Option<&Resolver>,
 ) -> Result<DnsConfig, anyhow::Error> {
-    parse_dns_with_system_hosts(
+    // Box the inner future so `parse_dns` does not embed a second full copy
+    // of `parse_dns_with_system_hosts`'s state machine on the caller's stack.
+    Box::pin(parse_dns_with_system_hosts(
         raw,
         mmdb_path,
         cache_dir,
@@ -43,7 +45,7 @@ pub async fn parse_dns(
         rule_providers,
         prior,
         None,
-    )
+    ))
     .await
 }
 
@@ -434,24 +436,23 @@ async fn parse_dns_with_system_hosts(
             None
         };
         let proxy_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
-        Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
-                proxy_ns_urls,
-                vec![],
-                default_ns_urls.clone(),
-                DnsMode::Normal,
-                proxy_hosts,
-                use_hosts,
-                crate::effective_ipv6(raw.ipv6),
-                proxy_policy,
-                None,
-                proxy_registry,
-                crate::is_offline_validate(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?
-            .with_system_hosts(system_hosts.clone()),
-        ))
+        let mut proxy_resolver = Resolver::new_with_bootstrap_with_proxies(
+            proxy_ns_urls,
+            vec![],
+            default_ns_urls.clone(),
+            DnsMode::Normal,
+            proxy_hosts,
+            use_hosts,
+            crate::effective_ipv6(raw.ipv6),
+            proxy_policy,
+            None,
+            proxy_registry,
+            crate::is_offline_validate(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?;
+        proxy_resolver.set_system_hosts(system_hosts.clone());
+        Some(Arc::new(proxy_resolver))
     };
 
     // mihomo `respect-rules` bootstrap parity: the dial-time resolution of a
@@ -467,31 +468,30 @@ async fn parse_dns_with_system_hosts(
     // resolver here can never be reached by one.
     let respect_rules_bootstrap = if respect_rules && !default_ns_urls.is_empty() {
         let bootstrap_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
-        Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
-                default_ns_urls.clone(),
-                vec![],
-                vec![],
-                DnsMode::Normal,
-                bootstrap_hosts,
-                use_hosts,
-                // Deliberately dual-stack, ignoring the user `ipv6`
-                // preference — the repo invariant for DNS-infrastructure
-                // bootstrap (resolver.rs): a hostname upstream whose name
-                // only has AAAA records must stay dialable. The `ipv6` flag
-                // governs resolution for proxied/direct traffic, not DNS
-                // infrastructure connectivity, and this resolver only ever
-                // serves upstream bootstrap.
-                true,
-                None,
-                None,
-                proxy_registry,
-                crate::is_offline_validate(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("default-nameserver: {e}"))?
-            .with_system_hosts(system_hosts.clone()),
-        ))
+        let mut bootstrap = Resolver::new_with_bootstrap_with_proxies(
+            default_ns_urls.clone(),
+            vec![],
+            vec![],
+            DnsMode::Normal,
+            bootstrap_hosts,
+            use_hosts,
+            // Deliberately dual-stack, ignoring the user `ipv6`
+            // preference — the repo invariant for DNS-infrastructure
+            // bootstrap (resolver.rs): a hostname upstream whose name
+            // only has AAAA records must stay dialable. The `ipv6` flag
+            // governs resolution for proxied/direct traffic, not DNS
+            // infrastructure connectivity, and this resolver only ever
+            // serves upstream bootstrap.
+            true,
+            None,
+            None,
+            proxy_registry,
+            crate::is_offline_validate(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("default-nameserver: {e}"))?;
+        bootstrap.set_system_hosts(system_hosts.clone());
+        Some(Arc::new(bootstrap))
     } else {
         None
     };
@@ -560,24 +560,23 @@ async fn parse_dns_with_system_hosts(
             _ => None,
         };
         let direct_hosts = build_hosts_trie(raw.hosts.as_ref(), strict)?;
-        Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
-                direct_ns_urls,
-                vec![],
-                default_ns_urls.clone(),
-                DnsMode::Normal,
-                direct_hosts,
-                use_hosts,
-                crate::effective_ipv6(raw.ipv6),
-                direct_policy,
-                None,
-                proxy_registry,
-                crate::is_offline_validate(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("direct-nameserver: {e}"))?
-            .with_system_hosts(system_hosts.clone()),
-        ))
+        let mut direct = Resolver::new_with_bootstrap_with_proxies(
+            direct_ns_urls,
+            vec![],
+            default_ns_urls.clone(),
+            DnsMode::Normal,
+            direct_hosts,
+            use_hosts,
+            crate::effective_ipv6(raw.ipv6),
+            direct_policy,
+            None,
+            proxy_registry,
+            crate::is_offline_validate(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("direct-nameserver: {e}"))?;
+        direct.set_system_hosts(system_hosts.clone());
+        Some(Arc::new(direct))
     };
 
     // Build fallback-filter only when fallback nameservers are configured.
@@ -609,8 +608,8 @@ async fn parse_dns_with_system_hosts(
         crate::is_offline_validate(),
     )
     .await
-    .map_err(|e| anyhow::anyhow!("{e}"))?
-    .with_system_hosts(system_hosts);
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    resolver.set_system_hosts(system_hosts);
 
     // Fake-IP wiring: only when enhanced-mode == fake-ip. Errors here are
     // fatal (Class A per ADR-0002) — a misconfigured fake-IP range would
