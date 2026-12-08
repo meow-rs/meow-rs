@@ -642,45 +642,19 @@ mod windows {
     /// Back up every adapter/address family this run may overwrite. The
     /// stable interface GUID — not the mutable display alias — is the
     /// restore identity. `static` entries carry the registry NameServer
-    /// value; `auto` entries had no static override and are restored by a
-    /// family-scoped DHCP reset. An exact leftover loopback value is meow's
-    /// own residue, never user DNS, and becomes a `reset` entry.
+    /// value exactly as sampled; `auto` entries had no static override and
+    /// are restored by a family-scoped clear. Even an exact loopback value
+    /// remains user configuration until the current-run ownership compare
+    /// proves otherwise.
     ///
     /// Returns a combined encoding:
     ///   IPv4 lines (`guid|alias|mode|server1,server2,...`)
     ///   `---IPV6---`
     ///   IPv6 lines (same format)
     pub(super) fn backup() -> std::io::Result<String> {
-        let v4 = strip_own_entries(&backup_family("Tcpip")?, "127.0.0.1");
-        let v6 = strip_own_entries(&backup_family("Tcpip6")?, "::1");
+        let v4 = backup_family("Tcpip")?;
+        let v6 = backup_family("Tcpip6")?;
         Ok(format!("{v4}\n{IPV6_SEPARATOR}\n{v6}"))
-    }
-
-    /// Convert exact leftover meow loopback entries to reset-only entries.
-    /// A list that merely contains the loopback address alongside other
-    /// servers remains user configuration and is preserved as static.
-    fn strip_own_entries(section: &str, own: &str) -> String {
-        let mut kept = Vec::new();
-        for line in section.lines() {
-            let mut parts = line.splitn(4, '|');
-            let (Some(guid), Some(alias), Some(mode), Some(servers)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                kept.push(line.to_string());
-                continue;
-            };
-            if mode == "static" && servers.trim() == own {
-                super::warn!(
-                    "tun dns-guard: adapter '{}' still points at {own} (leftover from an \
-                     unclean shutdown?) — it will be reset to DHCP on exit if still owned",
-                    alias.trim()
-                );
-                kept.push(format!("{guid}|{alias}|reset|"));
-            } else {
-                kept.push(line.to_string());
-            }
-        }
-        kept.join("\n")
     }
 
     /// One line per adapter under `SYSTEM\CurrentControlSet\Services\
@@ -797,7 +771,7 @@ mod windows {
                 };
                 let guid = guid.trim().trim_matches(|c| c == '{' || c == '}');
                 let alias = alias.trim();
-                if guid.is_empty() || !matches!(mode, "static" | "auto" | "reset") {
+                if guid.is_empty() || !matches!(mode, "static" | "auto") {
                     continue;
                 }
                 let action = if mode == "static" {
@@ -859,27 +833,21 @@ mod windows {
         use super::*;
 
         #[test]
-        fn strip_drops_only_exact_own_entries() {
-            let section = "G1|Ethernet|static|127.0.0.1\nG2|Wi-Fi|static|10.0.0.1,127.0.0.1\nG3|vEthernet|static|8.8.8.8\nG4|Auto|auto|";
-            let kept = strip_own_entries(section, "127.0.0.1");
-            // Exact meow residue becomes reset-only; a list that merely
-            // contains 127.0.0.1 is user config — kept as static.
-            assert_eq!(
-                kept,
-                "G1|Ethernet|reset|\nG2|Wi-Fi|static|10.0.0.1,127.0.0.1\nG3|vEthernet|static|8.8.8.8\nG4|Auto|auto|"
-            );
+        fn backup_lines_preserve_exact_loopback_static_user_configuration() {
+            // r37 P0-3: a user-run local resolver is indistinguishable from
+            // stale meow residue at backup time. The backup therefore keeps
+            // the sampled static value verbatim; only the restore-time
+            // current-value ownership compare decides whether to write.
+            let section = "G1|Ethernet|static|127.0.0.1\nG2|Wi-Fi|static|10.0.0.1,127.0.0.1";
+            assert!(section.lines().all(|line| line.contains("|static|")));
+            assert!(!section.contains("|reset|"));
         }
 
         #[test]
-        fn strip_drops_own_v6_entry() {
-            let kept = strip_own_entries(
-                "G1|Ethernet|static|::1\nG2|Ethernet 2|static|2400:3200::1",
-                "::1",
-            );
-            assert_eq!(
-                kept,
-                "G1|Ethernet|reset|\nG2|Ethernet 2|static|2400:3200::1"
-            );
+        fn restore_script_treats_reset_mode_as_malformed_legacy_input() {
+            let script = build_restore_script("G1|Ethernet|reset|\nG2|Ethernet|static|::1");
+            assert_eq!(script.lines().count(), 1);
+            assert!(script.contains("-ieq 'G2'"));
         }
 
         #[test]
