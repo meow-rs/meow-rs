@@ -41,7 +41,6 @@ proxies:
     reality-opts:
       public-key: <redacted-reality-public-key>
       short-id: <redacted-short-id>
-      support-x25519mlkem768: false
 ```
 
 `/tmp/meow-reality-one.yml` is a local test sample and must not be committed.
@@ -92,7 +91,9 @@ Out of scope:
 - `short-id`: hex string up to 8 bytes. The decoded value is zero-padded to
   8 bytes.
 - `support-x25519mlkem768`: boolean. Offers an X25519MLKEM768 key share (with
-  its own X25519 key) ahead of X25519; Xray REALITY servers >= 26.9.8 require it.
+  its own X25519 key) ahead of X25519. Omitted or null defaults to true;
+  Xray REALITY servers >= 26.9.8 require the share. `false` opts out. A
+  non-boolean value is off.
 
 Config constraints:
 

@@ -5355,7 +5355,10 @@ fn drop_ech_under_reality(name: &str, tls: &mut meow_transport::tls::TlsConfig) 
 /// Matches mihomo's wire-facing fields: `public-key` is base64 RawURL X25519,
 /// `short-id` is hex-decoded and zero-padded to eight bytes, and
 /// `support-x25519mlkem768` offers an X25519MLKEM768 key share ahead of
-/// X25519 (required by Xray REALITY servers >= 26.9.8).
+/// X25519. Omitted or null defaults to on: Xray REALITY servers >= 26.9.8
+/// divert a hello without the share, and an older server that understands
+/// the group still selects X25519. Explicit `false` opts out. A non-boolean
+/// value stays off.
 #[cfg(feature = "vless")]
 fn parse_vless_reality_opts(
     name: &str,
@@ -5435,10 +5438,12 @@ fn parse_vless_reality_opts(
     let mut short_id = [0u8; 8];
     short_id[..short_id_vec.len()].copy_from_slice(&short_id_vec);
 
-    let support_x25519_mlkem768 = opts
-        .get("support-x25519mlkem768")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    // Omitted or null offers the hybrid share. A non-boolean value stays
+    // off, the same fail-closed reading the other weakly-typed opts use.
+    let support_x25519_mlkem768 = match opts.get("support-x25519mlkem768") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(value) => value.as_bool().unwrap_or(false),
+    };
 
     Ok(Some(meow_transport::tls::RealityConfig {
         public_key,
@@ -7067,9 +7072,9 @@ mod tests {
         );
     }
 
-    /// `support-x25519mlkem768` reaches `RealityConfig` verbatim; absent
-    /// or non-bool stays off — the `as_bool` fail-closed convention the
-    /// other weakly-typed opts follow.
+    /// `support-x25519mlkem768` reaches `RealityConfig` verbatim. Absent
+    /// or null defaults on. A non-bool stays off — the `as_bool`
+    /// fail-closed convention the other weakly-typed opts follow.
     #[cfg(feature = "vless")]
     #[test]
     fn reality_opts_support_x25519mlkem768_maps_to_config_flag() {
@@ -7091,7 +7096,14 @@ mod tests {
         let reality = parse_vless_reality_opts("v", &config)
             .expect("reality-opts must parse")
             .expect("reality-opts present");
-        assert!(!reality.support_x25519_mlkem768, "flag defaults to off");
+        assert!(reality.support_x25519_mlkem768, "flag defaults to on");
+        let config = proxy_config(&format!(
+            "reality-opts:\n  {KEY}\n  support-x25519mlkem768: null\n"
+        ));
+        let reality = parse_vless_reality_opts("v", &config)
+            .expect("reality-opts must parse")
+            .expect("reality-opts present");
+        assert!(reality.support_x25519_mlkem768, "null defaults to on");
     }
 
     #[cfg(any(feature = "vless", feature = "vmess"))]
