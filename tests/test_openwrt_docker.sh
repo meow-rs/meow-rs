@@ -117,7 +117,7 @@ IMAGE="openwrt/rootfs:${OW_TAG}-${OPENWRT_VERSION}"
 # Linux hosts can load modules explicitly; on Docker Desktop/remote servers,
 # the nft rule insertion below checks the actual server kernel instead.
 if [ "$(uname -s)" = Linux ]; then
-    for m in nf_tables nft_tproxy nft_socket nft_chain_nat nft_nat nft_redir nft_masq nft_fib nft_fib_inet nft_fib_ipv4 nf_nat nf_conntrack; do
+    for m in nf_tables nft_tproxy nft_socket nft_chain_nat nft_nat nft_redir nft_masq nft_fib nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 nf_nat nf_conntrack; do
         sudo -n modprobe "$m" 2>/dev/null || modprobe "$m" 2>/dev/null || true
     done
 fi
@@ -179,7 +179,9 @@ docker run -d "${NO_PROXY_ENV[@]}" --name "$ROUTER" --hostname router --platform
     --network "$NET_WAN" --ip "$ROUTER_WAN" \
     --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SYS_ADMIN --tmpfs /tmp \
     --sysctl net.ipv4.ip_forward=1 \
-    --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+    --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+    --sysctl net.ipv6.conf.lo.disable_ipv6=0 \
+    --sysctl net.ipv6.conf.all.forwarding=1 \
     "$IMAGE" /sbin/init >/dev/null
 docker network connect --ip "$ROUTER_LAN" "$NET_LAN" "$ROUTER"
 
@@ -360,9 +362,9 @@ check "ARP interval rejected" "REJECTED" rexec 'if /usr/share/meow/arp-hijack.sh
 rexec 'uci set meow.arp.interval=2; uci commit meow'
 rexec 'uci set meow.tproxy.ipv6=1; uci set meow.tproxy.fake_ip_range6=fdfe:dcba:9876::/64; uci commit meow'
 check "IPv6 UDP tproxy rules install cleanly" "tproxy ip6 to :7893" rexec '/usr/share/meow/gateway.sh up && nft list chain inet meow_gateway mangle_tproxy'
-check "IPv6 UDP tproxy omits socket-transparent divert" "NO_DIVERT" rexec 'nft list chain inet meow_gateway mangle_tproxy | grep -q "socket transparent" || echo NO_DIVERT'
+check "IPv6 UDP tproxy omits socket-transparent divert" "NO_DIVERT" rexec 'out=$(nft list chain inet meow_gateway mangle_tproxy) && ! printf "%s\n" "$out" | grep -q "socket transparent" && echo NO_DIVERT'
 check "IPv6 UDP tproxy installs ip -6 fwmark rule" "lookup 233" rexec 'ip -6 rule show | grep "0x2333"'
-check "IPv6 DNS hijack bypasses link-local/multicast first" "BYPASS_FIRST" rexec 'nft list chain inet meow_gateway dstnat | awk "/fe80::\/10/{b=NR} /nfproto ipv6.*dport 53/{d=NR} END{if (b && d && b < d) print \"BYPASS_FIRST\"}"'
+check "IPv6 DNS hijack bypasses link-local/multicast first" "BYPASS_FIRST" rexec 'nft list chain inet meow_gateway dstnat | awk "/fe80::\/10/{l=NR} /ff00::\/8/{m=NR} /nfproto ipv6.*dport 53/{d=NR} END{if (l && m && d && l < d && m < d) print \"BYPASS_FIRST\"}"'
 check "IPv6 ULA fake-ip pool captured before reserved6" "FAKE6_FIRST" rexec 'nft list chain inet meow_gateway mangle_tproxy | awk "/fdfe:dcba:9876::\/64/{f=NR} /@reserved6/{r=NR} END{if (f && r && f < r) print \"FAKE6_FIRST\"}"'
 rexec 'uci set meow.tproxy.fake_ip_range6="not-v6"; uci commit meow'
 check "invalid fake_ip_range6 rejected" "REJECTED" rexec 'if /usr/share/meow/gateway.sh up; then exit 1; else echo REJECTED; fi'
