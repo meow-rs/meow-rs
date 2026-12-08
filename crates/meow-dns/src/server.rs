@@ -1,4 +1,4 @@
-use crate::resolver::{AddressLookupResult, Resolver};
+use crate::resolver::{AddressLookupResult, HostsLookup, Resolver};
 use crate::response_policy::ResponseAction;
 use futures::FutureExt;
 use hickory_proto::op::{Edns, Message, MessageType, ResponseCode};
@@ -336,31 +336,38 @@ impl DnsServer {
             .await;
         }
 
-        if let Some(answer) = Self::try_response_rule(data, question_len, &domain, qtype, resolver)
-        {
-            // A static-address answer feeds the nftset hook exactly like
-            // the hosts arm below — run it inline. Normally unreachable
-            // (`try_answer_local` answers matching rules first), but a
-            // resolver-generation swap mid-dispatch or a future caller
-            // skipping the probe must not skip the element add.
-            if let Some((addr, ttl)) = answer.emitted {
-                if let Some(work) = crate::answer_hook::pending(
-                    resolver,
-                    &domain,
-                    addr,
-                    std::time::Duration::from_secs(u64::from(ttl)),
-                ) {
-                    crate::answer_hook::run_blocking(work, charge.clone()).await;
+        // Take one hosts decision for the entire A/AAAA evaluation so a
+        // concurrent system-hosts refresh cannot split response-rule
+        // suppression from address selection.
+        let hosts_entry = resolver.lookup_hosts_entry(&domain);
+        if hosts_entry.is_none() {
+            if let Some(answer) =
+                Self::try_response_rule_ignoring_hosts(data, question_len, &domain, qtype, resolver)
+            {
+                // A static-address answer feeds the nftset hook exactly like
+                // the hosts arm below — run it inline. Normally unreachable
+                // (`try_answer_local` answers matching rules first), but a
+                // resolver-generation swap mid-dispatch or a future caller
+                // skipping the probe must not skip the element add.
+                if let Some((addr, ttl)) = answer.emitted {
+                    if let Some(work) = crate::answer_hook::pending(
+                        resolver,
+                        &domain,
+                        addr,
+                        std::time::Duration::from_secs(u64::from(ttl)),
+                    ) {
+                        crate::answer_hook::run_blocking(work, charge.clone()).await;
+                    }
                 }
+                return Ok(answer.response);
             }
-            return Ok(answer.response);
         }
 
-        // Check hosts trie first. If the domain is present in the hosts table
+        // Check hosts entry first. If the domain is present in the hosts table
         // but has no IPs of the queried family, return NOERROR with zero answers
         // rather than NXDOMAIN — clients may retry on NXDOMAIN but not on an
         // empty-answer NOERROR response.
-        if let Some(all_ips) = resolver.lookup_hosts_all(&domain) {
+        if let Some(HostsLookup::Addresses(all_ips)) = hosts_entry {
             // When IPv6 is disabled, an AAAA query for a hosts entry that
             // *does* have a v6 address still returns that address — the
             // hosts file is an explicit user override that takes priority
@@ -372,6 +379,7 @@ impl DnsServer {
             } else {
                 all_ips.iter().find(|ip| ip.is_ipv6()).copied()
             };
+            drop(all_ips);
             return Ok(match ip {
                 Some(addr) => {
                     // The answer hook runs on the blocking pool (it can
@@ -416,9 +424,13 @@ impl DnsServer {
         // expire their own caches on the upstream's schedule instead of a
         // synthetic constant.
         let lookup = if qtype == 1 {
-            resolver.lookup_ipv4_result(&domain).await
+            resolver
+                .lookup_ipv4_result_with_hosts(&domain, hosts_entry)
+                .await
         } else {
-            resolver.lookup_ipv6_result(&domain).await
+            resolver
+                .lookup_ipv6_result_with_hosts(&domain, hosts_entry)
+                .await
         };
 
         Ok(match lookup {
@@ -520,32 +532,28 @@ impl DnsServer {
                 arcount > 0,
             )));
         }
-        // Response rules are checked BEFORE the A/AAAA gate: a REFUSED/
-        // NODATA/static-address verdict on a generic qtype (TXT, MX, …)
-        // is fully locally answerable, so it must never draw an upstream
-        // permit or queue behind a saturated in-flight pool — the same
-        // ordering `handle_generic_forward` keeps before forwarding
-        // (issue #974 review).
-        if let Some(answer) = Self::try_response_rule(data, question_len, &domain, qtype, resolver)
-        {
-            return LocalAnswer::Answer(LocalResponse {
-                response: answer.response,
-                // A static-address answer emits an IP the client will
-                // connect to — `dns.nftset` must see it exactly like a
-                // hosts answer. NODATA/REFUSED and error answers emit no
-                // address; `pending` drops fake-IP answers by design.
-                hook: answer.emitted.and_then(|(addr, ttl)| {
-                    crate::answer_hook::pending(
-                        resolver,
-                        &domain,
-                        addr,
-                        std::time::Duration::from_secs(u64::from(ttl)),
-                    )
-                }),
-            });
-        }
-
         if qtype != 1 && qtype != 28 {
+            // Response rules are checked BEFORE escalating generic queries: a
+            // REFUSED/NODATA/static-address verdict on a generic qtype (TXT,
+            // MX, …) is fully locally answerable, so it must never draw an
+            // upstream permit or queue behind a saturated in-flight pool — the
+            // same ordering `handle_generic_forward` keeps before forwarding
+            // (issue #974 review).
+            if let Some(answer) =
+                Self::try_response_rule(data, question_len, &domain, qtype, resolver)
+            {
+                return LocalAnswer::Answer(LocalResponse {
+                    response: answer.response,
+                    hook: answer.emitted.and_then(|(addr, ttl)| {
+                        crate::answer_hook::pending(
+                            resolver,
+                            &domain,
+                            addr,
+                            std::time::Duration::from_secs(u64::from(ttl)),
+                        )
+                    }),
+                });
+            }
             // Generic queries escalate to the task path — the remaining
             // gates there (record-count FORMERR, hickory-parse FORMERR,
             // BADVERS) may not even reach upstream, and they are not
@@ -553,14 +561,40 @@ impl DnsServer {
             return LocalAnswer::Upstream;
         }
 
+        // Take one hosts decision for the entire A/AAAA local evaluation so a
+        // concurrent system-hosts refresh cannot split response-rule
+        // suppression from address selection.
+        let hosts_entry = resolver.lookup_hosts_entry(&domain);
+        if hosts_entry.is_none() {
+            if let Some(answer) =
+                Self::try_response_rule_ignoring_hosts(data, question_len, &domain, qtype, resolver)
+            {
+                return LocalAnswer::Answer(LocalResponse {
+                    response: answer.response,
+                    // A static-address answer emits an IP the client will
+                    // connect to — `dns.nftset` must see it exactly like a
+                    // hosts answer. NODATA/REFUSED and error answers emit no
+                    // address; `pending` drops fake-IP answers by design.
+                    hook: answer.emitted.and_then(|(addr, ttl)| {
+                        crate::answer_hook::pending(
+                            resolver,
+                            &domain,
+                            addr,
+                            std::time::Duration::from_secs(u64::from(ttl)),
+                        )
+                    }),
+                });
+            }
+        }
+
         let outcome = {
-            // Mirror handle_query's ordering exactly: check the hosts trie
+            // Mirror handle_query's ordering exactly: check the hosts entry
             // BEFORE the IPv6-disable short-circuit — an AAAA query for a
             // hosts entry with a v6 address must still be answered under
             // `ipv6: false`. (The resolver-internal `lookup_ipv6_local`
             // suppresses v6 first, which is correct for name resolution but
             // not on the wire.)
-            if let Some(all_ips) = resolver.lookup_hosts_all(&domain) {
+            if let Some(HostsLookup::Addresses(all_ips)) = hosts_entry {
                 let ip = if qtype == 1 {
                     all_ips.iter().find(|ip| ip.is_ipv4()).copied()
                 } else {
@@ -602,13 +636,13 @@ impl DnsServer {
                     question_len,
                 )))
             } else {
-                // lookup_*_local covers the remaining local decisions:
-                // hosts alias → upstream, fake-IP synthesis, and fresh
-                // per-family cache hits.
+                // lookup_*_local_with_hosts covers the remaining local
+                // decisions: hosts alias → upstream, fake-IP synthesis, and
+                // fresh per-family cache hits.
                 let local = if qtype == 1 {
-                    resolver.lookup_ipv4_local(&domain)
+                    resolver.lookup_ipv4_local_with_hosts(&domain, hosts_entry)
                 } else {
-                    resolver.lookup_ipv6_local(&domain)
+                    resolver.lookup_ipv6_local_with_hosts(&domain, hosts_entry)
                 };
                 match local {
                     crate::resolver::LocalLookup::Decided(lookup) => {
@@ -900,11 +934,35 @@ impl DnsServer {
         qtype: u16,
         resolver: &Resolver,
     ) -> Option<RuleAnswer> {
-        // Keep the ordinary hot path free of full-message decoding.
         if !resolver.has_response_rules() {
             return None;
         }
         let action = resolver.response_action(domain, qtype)?;
+        Self::finish_response_rule(data, question_len, domain, qtype, action, resolver)
+    }
+
+    fn try_response_rule_ignoring_hosts(
+        data: &[u8],
+        question_len: usize,
+        domain: &str,
+        qtype: u16,
+        resolver: &Resolver,
+    ) -> Option<RuleAnswer> {
+        if !resolver.has_response_rules() {
+            return None;
+        }
+        let action = resolver.response_action_ignoring_hosts(domain, qtype)?;
+        Self::finish_response_rule(data, question_len, domain, qtype, action, resolver)
+    }
+
+    fn finish_response_rule(
+        data: &[u8],
+        question_len: usize,
+        domain: &str,
+        qtype: u16,
+        action: ResponseAction,
+        resolver: &Resolver,
+    ) -> Option<RuleAnswer> {
         if action == ResponseAction::Forward {
             return None;
         }
@@ -5594,6 +5652,135 @@ mod tests {
         edns_query.set_edns(edns);
         let fitted = fit_udp_response(&edns_query, &response);
         assert_eq!(fitted, response);
+    }
+
+    #[tokio::test]
+    async fn system_hosts_wire_parity_across_local_and_full_server_paths() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "meow-dns-server-hosts-{}-{id}.hosts",
+            std::process::id()
+        ));
+        std::fs::write(&path, "10.5.0.1 app.test\n2001:db8::5 v6only.test\n").unwrap();
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+
+        let store = Arc::new(
+            crate::SystemHosts::from_path(&path).with_refresh_interval(std::time::Duration::ZERO),
+        );
+        let mut resolver = crate::resolver::Resolver::new(
+            vec![],
+            vec![],
+            DnsMode::FakeIp,
+            meow_trie::DomainTrie::new(),
+            true,
+            /* ipv6 = */ false,
+        )
+        .with_system_hosts(Some(store));
+        resolver.set_fakeip_v4(Arc::new(
+            crate::fakeip::Pool::new(
+                "198.18.0.0/16".parse().unwrap(),
+                Arc::new(crate::fakeip::MemoryStore::new(128)),
+            )
+            .unwrap(),
+        ));
+        resolver
+            .set_response_rules(vec![crate::response_policy::ResponseRule {
+                matcher: Arc::new(|name| name.ends_with(".test")),
+                query_types: vec![1, 28, 16],
+                action: crate::response_policy::ResponseAction::Refused,
+            }])
+            .unwrap();
+
+        let assert_both = |q: &[u8]| answered(DnsServer::try_answer_local(q, &resolver));
+
+        // 1. A query for system hosts v4 entry: rule suppressed, returns 10.5.0.1 TTL 60.
+        let q_a = query_named(0x1001, "app.test", 1);
+        let local_a = Message::from_vec(&assert_both(&q_a)).unwrap();
+        let full_a =
+            Message::from_vec(&DnsServer::handle_query(&q_a, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_a, &full_a] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(msg.answers.len(), 1);
+            assert_eq!(msg.answers[0].data, RData::A("10.5.0.1".parse().unwrap()));
+            assert_eq!(msg.answers[0].ttl, DEFAULT_ANSWER_TTL_SECS);
+        }
+
+        // 2. AAAA query for v4-only system hosts entry: NOERROR/NODATA (not Refused).
+        let q_aaaa = query_named(0x1002, "app.test", 28);
+        let local_aaaa = Message::from_vec(&assert_both(&q_aaaa)).unwrap();
+        let full_aaaa =
+            Message::from_vec(&DnsServer::handle_query(&q_aaaa, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_aaaa, &full_aaaa] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+            assert!(msg.answers.is_empty());
+        }
+
+        // 3. AAAA query for v6 system hosts entry wins on wire even under ipv6: false.
+        let q_v6 = query_named(0x1003, "v6only.test", 28);
+        let local_v6 = Message::from_vec(&assert_both(&q_v6)).unwrap();
+        let full_v6 =
+            Message::from_vec(&DnsServer::handle_query(&q_v6, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_v6, &full_v6] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(msg.answers.len(), 1);
+            assert_eq!(
+                msg.answers[0].data,
+                RData::AAAA("2001:db8::5".parse().unwrap())
+            );
+            assert_eq!(msg.answers[0].ttl, DEFAULT_ANSWER_TTL_SECS);
+        }
+
+        // 4. Non-address TXT query still obeys response rule (Refused).
+        let q_txt = query_named(0x1004, "app.test", 16);
+        let local_txt = Message::from_vec(&assert_both(&q_txt)).unwrap();
+        let full_txt =
+            Message::from_vec(&DnsServer::handle_query(&q_txt, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_txt, &full_txt] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::Refused);
+        }
+
+        // 5. Runtime edit updates answer; runtime removal restores Refused rule.
+        std::fs::write(&path, "10.5.0.2 app.test\n").unwrap();
+        let local_edit = Message::from_vec(&assert_both(&q_a)).unwrap();
+        let full_edit =
+            Message::from_vec(&DnsServer::handle_query(&q_a, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_edit, &full_edit] {
+            assert_eq!(msg.answers[0].data, RData::A("10.5.0.2".parse().unwrap()));
+        }
+
+        // Removed v6only.test now hits Refused rule in both local and full paths.
+        let local_rm = Message::from_vec(&assert_both(&q_v6)).unwrap();
+        let full_rm =
+            Message::from_vec(&DnsServer::handle_query(&q_v6, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_rm, &full_rm] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::Refused);
+        }
+
+        // Clearing the file restores FakeIP/rule behavior for app.test too.
+        assert!(!resolver.fake_ip_active_for("app.test"));
+        std::fs::write(&path, "").unwrap();
+        let local_cleared = Message::from_vec(&assert_both(&q_a)).unwrap();
+        let full_cleared =
+            Message::from_vec(&DnsServer::handle_query(&q_a, &resolver).await.unwrap()).unwrap();
+        for msg in [&local_cleared, &full_cleared] {
+            assert_eq!(msg.metadata.response_code, ResponseCode::Refused);
+        }
+
+        // Without a Refused rule, fake_ip_active_for flips back to true once removed
+        // (so HTTPS/SVCB ipv4hint/ipv6hint stripping tracks runtime system hosts).
+        resolver.set_response_rules(vec![]).unwrap();
+        assert!(resolver.fake_ip_active_for("app.test"));
+        std::fs::write(&path, "10.5.0.3 app.test\n").unwrap();
+        assert!(!resolver.fake_ip_active_for("app.test"));
     }
 }
 
