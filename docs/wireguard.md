@@ -82,7 +82,7 @@ A `proxies:` entry with `type: wireguard` takes these fields:
 | `ip` | IPv4 or IPv4 CIDR | none | valid address | WG tunnel IPv4 address |
 | `ipv6` | IPv6 or IPv6 CIDR | none | valid address | WG tunnel IPv6 address |
 | `allowed-ips` | list of CIDRs | `["0.0.0.0/0", "::/0"]` | each entry a valid CIDR | routes into the tunnel |
-| `pre-shared-key` | base64 | none | decodes to exactly 32 bytes when present | optional PSK (post-quantum hedge) |
+| `pre-shared-key` | base64 | none | decodes to exactly 32 bytes when present | optional PSK mixed into the handshake; see below |
 | `reserved` | `[u8; 3]` | none | 3-element list, or base64 decoding to 3 bytes | Cloudflare WARP client identifier |
 | `persistent-keepalive` | `u16` seconds | `0` | ≥ 0 | `0` disables; ~25 holds NAT state open |
 | `mtu` | `u16` | `1420` | 640–9000 | outer MTU; inner = `mtu - 64` ≥ 576 |
@@ -107,6 +107,15 @@ Field notes:
   datagram reaches the vendored noise parser — don't-care receive
   semantics, so a WARP peer that echoes non-zero identifiers back does
   not wedge the handshake.
+- **`pre-shared-key`** is mixed into the Noise_IK handshake. With the
+  field omitted, that mix is 32 zero bytes, so the session keys depend
+  only on X25519. A 32-byte secret exchanged out of band, and kept
+  secret, means a later break of Curve25519 does not recover traffic
+  recorded today. Both peers must be configured with the same value.
+  The same field on an inbound `peers:` entry is the same mix. This is
+  the WireGuard mechanism for that hedge. Tailscale's ML-KEM handshake
+  extension is not implemented: it is not part of the WireGuard
+  specification and is still changing.
 - **`dns`** is parsed for mihomo config compatibility, stored, and
   ignored — Phase-1 resolves tunnel-side names through the injected
   resolver under `remote-dns-resolve`, not a per-node DNS list. A
@@ -362,7 +371,8 @@ byte-identical session ciphertext across the two backends.
 That also means **the team owns the fork's maintenance**: upstream
 boringtun fixes do not flow in automatically — a bump is a deliberate
 re-vendor plus patch replay. The fork does not change the protocol's
-properties: standard Noise_IK handshake, no post-quantum protection
-beyond the optional `pre-shared-key`, and the same key-handling rules
-as any WG client — keep `private-key` (and `pre-shared-key`) out of
+properties: standard Noise_IK handshake on X25519. The optional
+`pre-shared-key` is the only hedge against a later break of that
+curve; omitting it mixes in zeros and adds nothing. There is no
+ML-KEM key exchange. Keep `private-key` and `pre-shared-key` out of
 shared configs and subscriptions.
