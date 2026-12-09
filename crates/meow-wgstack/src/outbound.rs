@@ -25,8 +25,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
 use crate::{
-    note_count, note_drop, udp_dst_port, ChannelDevice, DropStats, StreamEvent, TcpIo, WgStream,
-    TCP_READ_QUEUE, TCP_WRITE_QUEUE,
+    note_count, note_drop, udp_dst_port, ChannelDevice, DropStats, StreamEvent, TcpBufBudget,
+    TcpIo, WgStream, TCP_READ_QUEUE, TCP_WRITE_QUEUE,
 };
 
 /// UDP conn-channel depths — the WG-measured values every transport
@@ -195,7 +195,7 @@ pub struct OutboundStack {
     pub last_stats: StdInstant,
     label: &'static str,
     name: String,
-    tcp_socket_buf: usize,
+    tcp_buf_budget: TcpBufBudget,
     max_tcp: Option<usize>,
     max_udp: Option<usize>,
     udp_max_payload_v4: Option<usize>,
@@ -224,7 +224,7 @@ impl OutboundStack {
             last_stats: StdInstant::now(),
             label: config.label,
             name: config.name,
-            tcp_socket_buf: config.tcp_socket_buf,
+            tcp_buf_budget: TcpBufBudget::new(config.tcp_socket_buf),
             max_tcp: config.max_tcp,
             max_udp: config.max_udp,
             udp_max_payload_v4: config.udp_max_payload_v4,
@@ -298,7 +298,7 @@ impl OutboundStack {
             ))));
             return;
         };
-        let sock_buf = self.tcp_socket_buf;
+        let sock_buf = self.tcp_buf_budget.next_buf_size();
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; sock_buf]),
             tcp::SocketBuffer::new(vec![0; sock_buf]),
@@ -328,6 +328,7 @@ impl OutboundStack {
         let (read_tx, read_rx) = mpsc::channel(TCP_READ_QUEUE);
         let (write_tx, write_rx) = mpsc::channel(TCP_WRITE_QUEUE);
         let handle = self.sockets.add(socket);
+        self.tcp_buf_budget.account_add(sock_buf, sock_buf);
         self.tcp.insert(
             handle,
             TcpState {
@@ -540,7 +541,8 @@ impl OutboundStack {
                 // was processed, so `local_endpoint()` is `None` on the
                 // peer-RST path — the one place the port must not leak.
                 self.used_ports.remove(&st.local_port);
-                self.sockets.remove(handle);
+                let removed = self.sockets.remove(handle);
+                self.tcp_buf_budget.account_removed(&removed);
                 if let Some(p) = st.pending.take() {
                     let _ = p.reply.send(Err(MeowError::Proxy(format!(
                         "{} {}: connect aborted",
@@ -1606,6 +1608,69 @@ mod tests {
             .expect("uncapped write");
         assert_eq!(n, 2048);
         conn.close().ok();
+    }
+
+    /// Dialing TCP sockets accounts buffer bytes under `tcp_buf_budget`,
+    /// tapering under burst load and reclaiming to zero when sockets close.
+    #[test]
+    fn tcp_buf_budget_accounts_dials_and_reclaims_on_close() {
+        let mut device = ChannelDevice::new(1280);
+        let mut iface = Interface::new(
+            smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip),
+            &mut device,
+            SmolInstant::ZERO,
+        );
+        iface.update_ip_addrs(|a| {
+            a.push(smoltcp::wire::IpCidr::new(
+                smoltcp::wire::IpAddress::v4(10, 0, 0, 2),
+                32,
+            ))
+            .unwrap();
+        });
+        let mut stack = OutboundStack::new(
+            iface,
+            OutboundConfig {
+                label: "wireguard",
+                name: "test".into(),
+                tcp_socket_buf: TCP_SOCKET_BUF,
+                inner_mtu: 1280,
+                src_v4: Some(smoltcp::wire::IpAddress::v4(10, 0, 0, 2)),
+                src_v6: None,
+                max_tcp: None,
+                max_udp: None,
+                udp_max_payload_v4: None,
+                udp_max_payload_v6: None,
+                udp_close_reaps: false,
+            },
+        );
+        let remote: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let mut replies = Vec::new();
+        for _ in 0..16 {
+            let (tx, rx) = oneshot::channel();
+            stack.dial_tcp(remote, "remote".into(), tx);
+            replies.push(rx);
+        }
+        assert_eq!(stack.tcp.len(), 16);
+        let peak = stack.tcp_buf_budget.live_bytes();
+        assert!(
+            peak < 16 * 2 * TCP_SOCKET_BUF,
+            "16 concurrent dials should taper below naive 128 MiB, got {peak}"
+        );
+        assert!(peak > 0);
+        // Abort every socket and let service_tcp_sockets reap them.
+        for &h in &stack.tcp.keys().copied().collect::<Vec<_>>() {
+            stack.sockets.get_mut::<tcp::Socket>(h).abort();
+        }
+        let mut service_bytes = 0usize;
+        stack.service_sockets(
+            &mut device,
+            Duration::from_secs(10),
+            &mut service_bytes,
+            &mut |_| {},
+        );
+        assert!(stack.tcp.is_empty());
+        assert_eq!(stack.tcp_buf_budget.live_bytes(), 0);
+        drop(replies);
     }
 
     /// silence unused-import warnings for helpers used across tests
