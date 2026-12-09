@@ -192,7 +192,11 @@ jobs:
           # internet (Cloudflare/Google DoH/DoT) and are not reachable from
           # GitHub-hosted runners — skip them by name. The mux `live_singbox_*`
           # interop probes require a manually started sing-box server
-          # (127.0.0.1:4411, see target/e2e/mux-interop/) — also skip.
+          # (127.0.0.1:4411, see target/e2e/mux-interop/), and
+          # `wireguard_perf_report` is an opt-in `--release` saturation harness
+          # whose 5s writer-stop deadline trips under debug + llvm-cov
+          # instrumentation (WireGuard's 12 functional tests still run) — also
+          # skip.
           # --no-fail-fast: one failing test binary must not hide the rest of
           # the nightly run's failures.
           cargo llvm-cov --workspace --all-features --no-fail-fast --lcov --output-path lcov.info \
@@ -204,7 +208,8 @@ jobs:
                --skip dot_hostname_with_bootstrap_resolves \
                --skip geosite_rss_10k_rules_100k_queries \
                --skip live_download_from_default_urls \
-               --skip live_singbox
+               --skip live_singbox \
+               --skip wireguard_perf_report
 
       - name: Upload to Codecov
         uses: codecov/codecov-action@v4
