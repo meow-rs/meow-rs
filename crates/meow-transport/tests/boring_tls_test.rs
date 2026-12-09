@@ -633,71 +633,42 @@ async fn boring_deferred_fingerprint_connects_with_warn() {
     );
 }
 
-// ─── B9: TlsLayer::new succeeds with ECH config ─────────────────────────────
+// ─── B9: a placeholder ECH list is refused at construction ──────────────────
 //
-// When the `ech` feature is also on, TlsLayer routes ECH through rustls
-// (not boring) and eagerly validates the config bytes, so this test only
-// applies when boring is the sole ECH backend.
+// BoringSSL's `SSL_set1_ech_config_list` accepts some byte strings it will
+// not actually encrypt. Construction now rejects those before a dial, so a
+// placeholder list must not build a layer that could send the real SNI.
 #[tokio::test]
-async fn boring_ech_construction_ok() {
-    // ECH wire-format validation is deferred to connect-time, so construction
-    // must succeed even with placeholder config bytes.
+async fn boring_ech_construction_rejects_placeholder() {
     let config = TlsConfig {
         skip_cert_verify: true,
         ech: Some(EchOpts::Config(vec![0x00, 0x04, 0xfe, 0x0d, 0x00, 0x00])),
         ..TlsConfig::new("localhost")
     };
-    let layer = TlsLayer::new(&config);
+    let err = TlsLayer::new(&config).err().expect("placeholder ECH list");
     assert!(
-        layer.is_ok(),
-        "TlsLayer::new must succeed with ECH config: {:?}",
-        layer.err()
+        err.to_string().contains("malformed"),
+        "placeholder list must be refused before dial: {err}"
     );
 }
 
-// ─── B10: set_ech_config_list is called on ConnectConfiguration ───────────────
+// ─── B10: an empty ECH list never reaches the handshake ──────────────────────
 #[tokio::test]
-async fn boring_ech_connect_path_exercised() {
-    // Passes ECH bytes through BoringInner::connect so that
-    // cfg.set_ech_config_list() is called on the ConnectConfiguration.
-    // The loopback server doesn't speak ECH so the connection attempt either:
-    // - Fails at the API level if the ECH config is invalid (TransportError::Config)
-    // - Fails during TLS handshake because server doesn't support ECH (TransportError::Tls)
-    // Either outcome is acceptable — the important thing is that we don't panic.
-    install_crypto_provider();
-    let (cert_der, key_der, _, _) = gen_cert(&["localhost"]);
-    let (addr, _conn_rx) = spawn_tls_server(ServerOptions {
-        cert_der,
-        key_der,
-        server_alpn: vec![],
-        require_client_cert_ca: None,
-    })
-    .await;
-
+async fn boring_ech_empty_list_rejected_at_construction() {
     let config = TlsConfig {
         skip_cert_verify: true,
-        // Use a minimal ECH config structure. Note: boring validates the config,
-        // so invalid structures will be rejected at set_ech_config_list() time.
-        // For real tests, use EchKeyPairGenerator::generate() from the loopback harness.
         ech: Some(EchOpts::Config(vec![0x00, 0x00])),
         ..TlsConfig::new("localhost")
     };
-    let tcp = TcpStream::connect(addr).await.expect("TCP connect");
-    let layer = TlsLayer::new(&config).expect("TlsLayer::new");
-    let result = layer.connect(Box::new(tcp)).await;
-
-    // Either a Config error (invalid ECH structure), a Tls error (server doesn't
-    // support ECH), or an unlikely Ok is acceptable. The important assertion is
-    // that we do NOT panic on any of those, only on an unexpected error variant.
-    if let Err(e) = result {
-        assert!(
-            matches!(
-                e,
-                meow_transport::TransportError::Config(_) | meow_transport::TransportError::Tls(_)
-            ),
-            "unexpected error variant: {e:?}"
-        );
-    }
+    let err = TlsLayer::new(&config).err().expect("empty ECHConfigList");
+    assert!(
+        matches!(err, meow_transport::TransportError::Config(_)),
+        "unexpected error variant: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("malformed"),
+        "empty list must be refused before dial: {err}"
+    );
 }
 
 // ─── C2: All v1 profiles produce distinct JA3 hashes ─────────────────────────
@@ -896,11 +867,12 @@ async fn c12_ech_valid_config_construction() {
         ..TlsConfig::new("localhost")
     };
 
-    // TlsLayer::new should succeed
-    let layer = TlsLayer::new(&config);
+    // This blob is not a draft-13 ECHConfigList. Construction refuses it
+    // rather than saving a list BoringSSL would skip and then send in clear.
+    let err = TlsLayer::new(&config).err().expect("non-draft ECH list");
     assert!(
-        layer.is_ok() || layer.is_err(),
-        "must return Result, not panic"
+        err.to_string().contains("malformed") || err.to_string().contains("no HPKE suite"),
+        "non-draft list must be refused before dial: {err}"
     );
 }
 

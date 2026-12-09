@@ -1146,6 +1146,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             let mut tls_cfg = meow_transport::tls::TlsConfig::new(effective_sni);
             tls_cfg.skip_cert_verify = skip_verify;
             tls_cfg.alpn = default_transport_alpn(network, vec![]);
+            apply_ech_request(&mut tls_cfg, read_ech_request("trojan", config)?);
             let tls_layer = meow_transport::tls::TlsLayer::new(&tls_cfg)
                 .map_err(|e| format!("trojan: TLS layer error: {e}"))?;
             let mut chain = TransportChain::empty();
@@ -1892,16 +1893,34 @@ fn parse_http(
             None => Vec::new(),
         };
 
-    Ok(HttpAdapter::new(
+    let ech = read_ech_request("http", config)?;
+    if ech.required && !tls {
+        return Err(
+            "http: ech-opts.enable requires tls: true; refusing to dial without Encrypted Client Hello"
+                .into(),
+        );
+    }
+    let mut adapter = HttpAdapter::new(
         name,
         server,
         port,
         auth,
-        tls,
+        tls && !ech.required,
         skip_cert_verify,
         extra_headers,
         Arc::clone(dialer),
-    ))
+    );
+    if ech.required {
+        let mut tls_cfg = meow_transport::tls::TlsConfig {
+            skip_cert_verify,
+            ..meow_transport::tls::TlsConfig::new(server)
+        };
+        apply_ech_request(&mut tls_cfg, ech);
+        adapter = adapter
+            .with_tls_config(&tls_cfg)
+            .map_err(|e| format!("http: TLS layer error: {e}"))?;
+    }
+    Ok(adapter)
 }
 
 /// Parse a `type: socks5` proxy config block into a `Socks5Adapter`.
@@ -1950,16 +1969,34 @@ fn parse_socks5(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    Ok(Socks5Adapter::new(
+    let ech = read_ech_request("socks5", config)?;
+    if ech.required && !tls {
+        return Err(
+            "socks5: ech-opts.enable requires tls: true; refusing to dial without Encrypted Client Hello"
+                .into(),
+        );
+    }
+    let mut adapter = Socks5Adapter::new(
         name,
         server,
         port,
         auth,
-        tls,
+        tls && !ech.required,
         skip_cert_verify,
         Arc::clone(dialer),
     )
-    .with_udp(udp))
+    .with_udp(udp);
+    if ech.required {
+        let mut tls_cfg = meow_transport::tls::TlsConfig {
+            skip_cert_verify,
+            ..meow_transport::tls::TlsConfig::new(server)
+        };
+        apply_ech_request(&mut tls_cfg, ech);
+        adapter = adapter
+            .with_tls_config(&tls_cfg)
+            .map_err(|e| format!("socks5: TLS layer error: {e}"))?;
+    }
+    Ok(adapter)
 }
 
 /// Parse a `type: direct` proxy block into a [`DirectAdapter`].
@@ -3112,6 +3149,17 @@ fn parse_vless(
     }
 
     // ── Build transport chain ──────────────────────────────────────────────
+    let ech = read_ech_request("vless", config)?;
+    if ech.required && !tls {
+        if reality.is_some() {
+            tracing::warn!(proxy = %name, "ech-opts is ignored because reality-opts is set");
+        } else {
+            return Err(
+                "vless: ech-opts.enable requires tls: true; refusing to dial without Encrypted Client Hello"
+                    .into(),
+            );
+        }
+    }
     let mut chain = TransportChain::empty();
 
     if tls {
@@ -3127,30 +3175,10 @@ fn parse_vless(
         tls_cfg.fingerprint = client_fingerprint;
         tls_cfg.reality = reality;
 
-        // ── ECH opts ────────────────────────────────────────────────────
-        // DNS-sourced ECH (`enable: true` without `config:`) is resolved by
-        // `ech_dns::preresolve_ech` *before* `parse_proxy` runs, which injects
-        // the fetched bytes back into `ech-opts.config` as base64. By the time
-        // we get here only the inline-config branch matters; a missing
-        // `config:` means pre-resolution failed (already warned) and we just
-        // continue without ECH.
-        if let Some(ech_opts) = config.get("ech-opts") {
-            let ech_enabled = ech_opts
-                .get("enable")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if ech_enabled {
-                use meow_transport::tls::EchOpts;
-                if let Some(inline_config) = ech_opts.get("config").and_then(|v| v.as_str()) {
-                    use base64::Engine;
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(inline_config)
-                        .map_err(|_e| "vless: ech-opts.config must be valid base64".to_string())?;
-                    tls_cfg.ech = Some(EchOpts::Config(bytes));
-                }
-            }
-        }
-
+        // DNS-sourced ECH is written back into `ech-opts.config` before
+        // this parser runs. `enable: true` with no usable list stays
+        // required, so the dial fails closed instead of sending the real SNI.
+        apply_ech_request(&mut tls_cfg, ech);
         drop_ech_under_reality(name, &mut tls_cfg);
 
         let tls_layer =
@@ -4083,13 +4111,71 @@ fn default_transport_alpn(network: &str, alpn: Vec<String>) -> Vec<String> {
     }
 }
 
+struct EchRequest {
+    required: bool,
+    config: Option<meow_transport::tls::EchOpts>,
+}
+
+/// `ech-opts.enable: true` is a promise that the real SNI stays encrypted.
+/// An inline list is decoded here; a missing list stays required so the
+/// dial fails closed after a DNS miss. `enable` absent or false leaves
+/// the connection on ordinary TLS.
+fn read_ech_request(
+    kind: &str,
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<EchRequest, String> {
+    let Some(ech_opts) = config.get("ech-opts") else {
+        return Ok(EchRequest {
+            required: false,
+            config: None,
+        });
+    };
+    let enabled = ech_opts
+        .get("enable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !enabled {
+        return Ok(EchRequest {
+            required: false,
+            config: None,
+        });
+    }
+    if let Some(value) = ech_opts.get("config") {
+        let Some(inline) = value.as_str() else {
+            return Err(format!("{kind}: ech-opts.config must be a base64 string"));
+        };
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(inline)
+            .map_err(|_| format!("{kind}: ech-opts.config must be valid base64"))?;
+        if bytes.is_empty() {
+            return Err(format!("{kind}: ech-opts.config is empty"));
+        }
+        return Ok(EchRequest {
+            required: true,
+            config: Some(meow_transport::tls::EchOpts::Config(bytes)),
+        });
+    }
+    Ok(EchRequest {
+        required: true,
+        config: None,
+    })
+}
+
+fn apply_ech_request(tls: &mut meow_transport::tls::TlsConfig, ech: EchRequest) {
+    tls.ech_required = ech.required;
+    tls.ech = ech.config;
+}
+
 /// Drop `ech-opts` from a REALITY connection. mihomo's `StreamTLSConn` takes
 /// the REALITY path before it looks at ECH, so subscriptions carrying both
 /// work there; the REALITY record layer refuses the pair. Nothing is exposed
 /// by dropping it: the REALITY SNI is a public cover name by design.
 #[cfg(feature = "vless")]
 fn drop_ech_under_reality(name: &str, tls: &mut meow_transport::tls::TlsConfig) {
-    if tls.reality.is_some() && tls.ech.take().is_some() {
+    if tls.reality.is_some() && (tls.ech.is_some() || tls.ech_required) {
+        tls.ech = None;
+        tls.ech_required = false;
         tracing::warn!(proxy = %name, "ech-opts is ignored because reality-opts is set");
     }
 }
@@ -4453,6 +4539,13 @@ fn parse_vmess(
         .unwrap_or("tcp");
     let client_fingerprint =
         resolve_node_client_fingerprint(config, "vmess", global_client_fingerprint, false)?;
+    let ech = read_ech_request("vmess", config)?;
+    if ech.required && !tls {
+        return Err(
+            "vmess: ech-opts.enable requires tls: true; refusing to dial without Encrypted Client Hello"
+                .into(),
+        );
+    }
 
     // Build transport chain (same pattern as VLESS)
     let mut chain = TransportChain::empty();
@@ -4468,6 +4561,7 @@ fn parse_vmess(
         tls_cfg.skip_cert_verify = skip_cert_verify;
         tls_cfg.alpn = default_transport_alpn(network, alpn);
         tls_cfg.fingerprint = client_fingerprint;
+        apply_ech_request(&mut tls_cfg, ech);
         let tls_layer =
             TlsLayer::new(&tls_cfg).map_err(|e| format!("vmess: TLS layer error: {e}"))?;
         chain.push(Box::new(tls_layer));
