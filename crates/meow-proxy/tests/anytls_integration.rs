@@ -744,7 +744,10 @@ async fn anytls_udp_is_refused_when_not_enabled() {
     let Err(err) = adapter.dial_udp(&udp_metadata(echo_addr)).await else {
         panic!("dial_udp must be refused when `udp` is off");
     };
-    assert!(err.to_string().contains("udp: true"), "msg: {err}");
+    assert!(
+        matches!(err, meow_common::MeowError::UdpNotSupported),
+        "expected UdpNotSupported, got: {err}"
+    );
 }
 
 // ─── Regression: auth record must fit in one TLS record (#469 / #470) ───────
