@@ -25,9 +25,6 @@
 # binary.
 #
 # Deliberately NOT warmed here:
-# - ssserver (`cargo install shadowsocks-rust` in test.yml/coverage.yml):
-#   its key is Cargo.lock-hashed, so entries die on every dependency
-#   bump; a daily warm would mostly re-seed keys that are already stale.
 # - Swatinem/rust-cache entries: rust-cache manages its own restore/save
 #   lifecycle and restore-keys fallback chain — out-of-band saves under
 #   its derived keys would fight that scheme.
@@ -63,6 +60,7 @@ jobs:
       # Keep in sync with the linux legs in test.yml / coverage.yml.
       SINGBOX_VERSION: "1.14.0"
       GOST_VERSION: "3.3.0"
+      SSSERVER_VERSION: "1.25.0"
     steps:
       # checkout is required both for the fetch scripts below and for
       # hashFiles('scripts/...') to resolve to the same value the
@@ -137,6 +135,29 @@ jobs:
             ~/.install-action/bin/cargo-llvm-cov*
             ~/.cargo/bin/cargo-llvm-cov*
           key: install-action-cargo-llvm-cov-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Cache ssserver binary
+        id: cache-ssserver
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/ssserver
+          key: ssserver-${{ env.SSSERVER_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Set up Rust for ssserver build
+        if: steps.cache-ssserver.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install ssserver
+        id: install-ssserver
+        if: steps.cache-ssserver.outputs.cache-hit != 'true'
+        run: cargo install shadowsocks-rust --version "${SSSERVER_VERSION}" --bin ssserver --features "stream-cipher aead-cipher-2022" --locked --force
+
+      - name: Save ssserver cache
+        if: steps.cache-ssserver.outputs.cache-hit != 'true' && steps.install-ssserver.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/ssserver
+          key: ssserver-${{ env.SSSERVER_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Cache sing-box binary
         id: cache-sing-box
