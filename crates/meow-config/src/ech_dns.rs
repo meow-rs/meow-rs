@@ -248,7 +248,7 @@ pub async fn preresolve_ech(
                     proxy = %proxy_name,
                     query = %query_name,
                     error = %e,
-                    "ech-opts: DNS lookup failed; dials fail closed until an ECHConfigList is available"
+                    "ech-opts: DNS lookup failed; dials fail closed until config is reloaded with an ECHConfigList"
                 );
             }
         }
@@ -325,7 +325,10 @@ pub fn check_ech_defects(proxies: &[HashMap<String, Value>], strict: bool) -> Re
         if strict {
             return Err(msg);
         }
-        tracing::warn!(proxy = %proxy_name, "{msg}; skipping ECH");
+        tracing::warn!(
+            proxy = %proxy_name,
+            "{msg}; dials fail closed until config is reloaded with an ECHConfigList"
+        );
     }
     Ok(())
 }

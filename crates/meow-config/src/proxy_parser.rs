@@ -1905,12 +1905,12 @@ fn parse_http(
         server,
         port,
         auth,
-        tls && !ech.required,
+        false,
         skip_cert_verify,
         extra_headers,
         Arc::clone(dialer),
     );
-    if ech.required {
+    if tls {
         let mut tls_cfg = meow_transport::tls::TlsConfig {
             skip_cert_verify,
             ..meow_transport::tls::TlsConfig::new(server)
@@ -1981,12 +1981,12 @@ fn parse_socks5(
         server,
         port,
         auth,
-        tls && !ech.required,
+        false,
         skip_cert_verify,
         Arc::clone(dialer),
     )
     .with_udp(udp);
-    if ech.required {
+    if tls {
         let mut tls_cfg = meow_transport::tls::TlsConfig {
             skip_cert_verify,
             ..meow_transport::tls::TlsConfig::new(server)
@@ -3151,14 +3151,10 @@ fn parse_vless(
     // ── Build transport chain ──────────────────────────────────────────────
     let ech = read_ech_request("vless", config)?;
     if ech.required && !tls {
-        if reality.is_some() {
-            tracing::warn!(proxy = %name, "ech-opts is ignored because reality-opts is set");
-        } else {
-            return Err(
-                "vless: ech-opts.enable requires tls: true; refusing to dial without Encrypted Client Hello"
-                    .into(),
-            );
-        }
+        return Err(
+            "vless: ech-opts.enable requires tls: true; refusing to dial without Encrypted Client Hello"
+                .into(),
+        );
     }
     let mut chain = TransportChain::empty();
 
@@ -3178,8 +3174,15 @@ fn parse_vless(
         // DNS-sourced ECH is written back into `ech-opts.config` before
         // this parser runs. `enable: true` with no usable list stays
         // required, so the dial fails closed instead of sending the real SNI.
-        apply_ech_request(&mut tls_cfg, ech);
-        drop_ech_under_reality(name, &mut tls_cfg);
+        // REALITY uses a public cover SNI, so ECH does not apply (mihomo
+        // takes the REALITY path before checking ECH).
+        if tls_cfg.reality.is_some() {
+            if ech.required {
+                tracing::warn!(proxy = %name, "ech-opts is ignored because reality-opts is set");
+            }
+        } else {
+            apply_ech_request(&mut tls_cfg, ech);
+        }
 
         let tls_layer =
             TlsLayer::new(&tls_cfg).map_err(|e| format!("vless: TLS layer error: {e}"))?;
@@ -4140,44 +4143,33 @@ fn read_ech_request(
             config: None,
         });
     }
-    if let Some(value) = ech_opts.get("config") {
-        let Some(inline) = value.as_str() else {
-            return Err(format!("{kind}: ech-opts.config must be a base64 string"));
-        };
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(inline)
-            .map_err(|_| format!("{kind}: ech-opts.config must be valid base64"))?;
-        if bytes.is_empty() {
-            return Err(format!("{kind}: ech-opts.config is empty"));
-        }
-        return Ok(EchRequest {
+    match ech_opts.get("config") {
+        None | Some(serde_json::Value::Null) => Ok(EchRequest {
             required: true,
-            config: Some(meow_transport::tls::EchOpts::Config(bytes)),
-        });
+            config: None,
+        }),
+        Some(value) => {
+            let Some(inline) = value.as_str() else {
+                return Err(format!("{kind}: ech-opts.config must be a base64 string"));
+            };
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(inline)
+                .map_err(|_| format!("{kind}: ech-opts.config must be valid base64"))?;
+            if bytes.is_empty() {
+                return Err(format!("{kind}: ech-opts.config is empty"));
+            }
+            Ok(EchRequest {
+                required: true,
+                config: Some(meow_transport::tls::EchOpts::Config(bytes)),
+            })
+        }
     }
-    Ok(EchRequest {
-        required: true,
-        config: None,
-    })
 }
 
 fn apply_ech_request(tls: &mut meow_transport::tls::TlsConfig, ech: EchRequest) {
     tls.ech_required = ech.required;
     tls.ech = ech.config;
-}
-
-/// Drop `ech-opts` from a REALITY connection. mihomo's `StreamTLSConn` takes
-/// the REALITY path before it looks at ECH, so subscriptions carrying both
-/// work there; the REALITY record layer refuses the pair. Nothing is exposed
-/// by dropping it: the REALITY SNI is a public cover name by design.
-#[cfg(feature = "vless")]
-fn drop_ech_under_reality(name: &str, tls: &mut meow_transport::tls::TlsConfig) {
-    if tls.reality.is_some() && (tls.ech.is_some() || tls.ech_required) {
-        tls.ech = None;
-        tls.ech_required = false;
-        tracing::warn!(proxy = %name, "ech-opts is ignored because reality-opts is set");
-    }
 }
 
 /// Parse VLESS `reality-opts` into transport-layer REALITY parameters.
