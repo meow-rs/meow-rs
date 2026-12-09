@@ -92,7 +92,7 @@ masque = ["meow-config/masque", "meow-proxy/masque"]
 
 # DNS
 dns-server = ["meow-dns/dns-server"]
-dns-encrypted = ["meow-dns/encrypted"]
+dns-encrypted = ["meow-config/dns-encrypted", "meow-dns/encrypted"]
 # HTTP/2 for DoH upstreams (meow-dns `doh-h2`; without it DoH speaks
 # HTTP/1.1 only). In `full`; excluded from `minimal`, where it would be the
 # first code to actually link `h2` into the binary — the crate is already
@@ -216,7 +216,7 @@ mimalloc = { version = "0.1", optional = true, features = ["v2"] }
 [target.'cfg(windows)'.dependencies]
 tracing-appender = "0.2.5"
 windows-service = "0.8.1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

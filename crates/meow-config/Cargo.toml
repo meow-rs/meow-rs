@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin"]
+default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "dns-encrypted"]
 ss = ["meow-proxy/ss"]
 # Built-in SIP003 plugin transports on the `ss` outbound — opt-in, each
 # implies `ss`; plain `ss` carries none of them. The app `minimal`
@@ -71,15 +71,18 @@ mux = ["meow-proxy/mux"]
 # against the ADR-0007 size caps. Even when enabled, the code path is
 # force-disabled on iOS/Android targets (see `src/lib.rs`).
 external-ui-download = ["dep:zip"]
+# Encrypted DNS (DoT/DoH) support for DNS config and ECH HTTPS RR DoH fallback.
+# Included in `default` and `meow-app/full`; excluded from `meow-app/minimal`.
+dns-encrypted = ["meow-dns/encrypted"]
 # DNS over QUIC (`quic://`) and DoH over HTTP/3 (`dns.prefer-h3`, `?h3=`),
 # forwarded to meow-dns. Off by default: quiche adds build time and binary
 # size against the ADR-0007 caps, and only the `full` bundle ships it.
-dns-quic = ["meow-dns/quic-dns"]
+dns-quic = ["dns-encrypted", "meow-dns/quic-dns"]
 
 [dependencies]
 meow-common = { workspace = true }
 meow-trie = { workspace = true }
-meow-dns = { workspace = true, features = ["encrypted"] }
+meow-dns = { workspace = true, default-features = false }
 meow-rules = { workspace = true }
 meow-proxy = { workspace = true, default-features = false }
 meow-transport = { workspace = true, features = ["tls", "ws", "grpc", "h2", "httpupgrade", "xhttp"] }

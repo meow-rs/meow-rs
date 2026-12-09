@@ -71,7 +71,7 @@ socket2 = { workspace = true }
 # outbound_iface: `IP_UNICAST_IF` / `IPV6_UNICAST_IF` need raw `setsockopt`
 # (WinSock) and the alias → LUID → index conversion (Ndis) (#375).
 socket2 = { workspace = true }
-windows-sys = { version = "0.60", features = [
+windows-sys = { workspace = true, features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",

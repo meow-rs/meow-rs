@@ -61,7 +61,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # `external-controller-pipe` installs a per-owner SDDL security descriptor
 # on every pipe instance (issue #974).
-windows-sys = { version = "0.60", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

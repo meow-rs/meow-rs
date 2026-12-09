@@ -185,7 +185,7 @@ tempfile = { workspace = true }
 # listener-tun: the Wintun adapter's addresses are assigned through IP
 # Helper (`tun/windows_device.rs`) so they come up Preferred, not tentative.
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.60", optional = true, features = [
+windows-sys = { workspace = true, optional = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

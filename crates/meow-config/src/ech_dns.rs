@@ -28,18 +28,23 @@ use hickory_proto::rr::{RData, RecordType};
 use meow_dns::DnsClient;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+#[cfg(feature = "dns-encrypted")]
+use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// Public DoH fallback used when no system nameserver answers an HTTPS RR
 /// query. Many ISP/captive recursive resolvers refuse or strip RR type 65;
 /// Cloudflare's resolver serves it reliably.
+#[cfg(feature = "dns-encrypted")]
 const DOH_FALLBACK_HOST: &str = "cloudflare-dns.com";
+#[cfg(feature = "dns-encrypted")]
 const DOH_FALLBACK_PATH: &str = "/dns-query";
 /// Bootstrap A records for `cloudflare-dns.com`. Hard-coded so the DoH client
 /// has somewhere to send the first packet without bootstrapping its own
 /// resolver. If both fail, ECH lookup silently falls back to plain TLS.
+#[cfg(feature = "dns-encrypted")]
 const DOH_FALLBACK_IPS: &[IpAddr] = &[
     IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
     IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1)),
@@ -73,6 +78,10 @@ pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
     #[cfg(test)]
     ECH_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nameservers = system_nameservers().await;
+    #[allow(
+        unused_mut,
+        reason = "mutated when `dns-encrypted` appends DoH fallbacks"
+    )]
     let mut clients: Vec<Arc<DnsClient>> = nameservers
         .iter()
         .map(|addr| Arc::new(DnsClient::udp(*addr).with_timeout(Duration::from_secs(5))))
@@ -82,6 +91,7 @@ pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
     // so layer a public DoH endpoint after the system-NS attempts. Without
     // this, ECH bootstrap silently falls back to plain TLS on restrictive
     // networks.
+    #[cfg(feature = "dns-encrypted")]
     for ip in DOH_FALLBACK_IPS {
         clients.push(Arc::new(
             DnsClient::doh(
@@ -135,8 +145,12 @@ async fn fetch_ech_from_clients(name: &str, clients: &[Arc<DnsClient>]) -> Resul
             "ech-dns: no ECH config (SvcParam key 5) in HTTPS record for {name}"
         ))
     } else {
+        #[cfg(feature = "dns-encrypted")]
+        let scope = format!("system + DoH {DOH_FALLBACK_HOST}");
+        #[cfg(not(feature = "dns-encrypted"))]
+        let scope = "system";
         Err(format!(
-            "ech-dns: HTTPS lookup for {name} failed via all nameservers (system + DoH {DOH_FALLBACK_HOST}): {}",
+            "ech-dns: HTTPS lookup for {name} failed via all nameservers ({scope}): {}",
             last_err.unwrap_or_else(|| "no nameservers".to_string())
         ))
     }
