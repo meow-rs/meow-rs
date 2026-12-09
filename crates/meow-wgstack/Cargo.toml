@@ -42,12 +42,16 @@ rand = { workspace = true }
 async-trait = { workspace = true }
 ipnet = { workspace = true }
 
-# `force_recv_buffer` (SO_RCVBUFFORCE inside `enlarge_recv_buffer`) and
-# the batched-syscall types/constants in `endpoint.rs`: `sendmmsg`/
-# `recvmmsg` on Linux, the `msghdr_x` wire layout + `sockaddr_in`'s
-# `sin_len` for `sendmsg_x`/`recvmsg_x` on macOS.
-[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))'.dependencies]
+# `force_recv_buffer` (SO_RCVBUFFORCE inside `enlarge_recv_buffer`),
+# demand-paged `mmap`/`munmap` TCP socket buffers (`sparse_buf.rs`), and the
+# batched-syscall types/constants in `endpoint.rs`: `sendmmsg`/`recvmmsg` on
+# Linux, `msghdr_x` + `sin_len` for `sendmsg_x`/`recvmsg_x` on macOS.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Demand-paged `VirtualAlloc`/`VirtualFree` TCP socket buffers (`sparse_buf.rs`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
 
 [dev-dependencies]
 # `endpoint.rs` batch tests drive loopback `tokio::net::UdpSocket`s.

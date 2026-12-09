@@ -43,9 +43,10 @@ use bytes::{Buf, Bytes};
 use meow_common::{ConnType, Metadata, Network};
 use meow_tunnel::TunnelInner;
 use meow_wgstack::{
-    enlarge_recv_buffer, enlarge_send_buffer, reset_scratch, BridgedEndpoint, ChannelDevice,
-    StreamEvent, TcpBufBudget, TcpIo, WgStream, POLL_BURST, POLL_TX_BYTES_BUDGET, TCP_READ_QUEUE,
-    TCP_SOCKET_BUF, TCP_WRITE_QUEUE, TX_DRAIN_BUDGET, WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
+    alloc_tcp_buffers, enlarge_recv_buffer, enlarge_send_buffer, reset_scratch, BridgedEndpoint,
+    ChannelDevice, SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, WgStream, POLL_BURST,
+    POLL_TX_BYTES_BUDGET, TCP_READ_QUEUE, TCP_SOCKET_BUF, TCP_WRITE_QUEUE, TX_DRAIN_BUDGET,
+    WG_TIMER_INTERVAL, WIRE_DRAIN_BUDGET,
 };
 use meow_wireguard::{
     CryptoJob, CryptoPool, SessionHandle, TunnResult, TxCryptoJob, DATA_OVERHEAD_SZ,
@@ -253,6 +254,12 @@ pub(super) struct WgActor {
 
     tcp: HashMap<smoltcp::iface::SocketHandle, TcpFlow>,
     tcp_buf_budget: TcpBufBudget,
+    /// Demand-paged OS VM backings for live TCP sockets (including listen-pool
+    /// placeholders).
+    ///
+    /// SAFETY: MUST stay declared after `sockets` so Rust drops every
+    /// `smoltcp::socket::tcp::Socket<'static>` before unmapping its slices.
+    tcp_bufs: HashMap<smoltcp::iface::SocketHandle, SparseSocketBuf>,
     tcp_by_tuple: HashMap<InnerTuple, smoltcp::iface::SocketHandle>,
     /// ≥ one `State::Listen` placeholder per demanded `(peer_slot,
     /// dport)` — an entry holds one handle per in-flight same-dport
@@ -410,6 +417,7 @@ impl WgActor {
             outbox: VecDeque::new(),
             tcp: HashMap::new(),
             tcp_buf_budget: TcpBufBudget::new(TCP_SOCKET_BUF),
+            tcp_bufs: HashMap::new(),
             tcp_by_tuple: HashMap::new(),
             listen_pool: HashMap::new(),
             listen_pool_handles: HashSet::new(),
@@ -1360,10 +1368,11 @@ impl WgActor {
                 return false;
             }
             let sock_buf = self.tcp_buf_budget.next_buf_size();
-            let mut socket = tcp::Socket::new(
-                tcp::SocketBuffer::new(vec![0; sock_buf]),
-                tcp::SocketBuffer::new(vec![0; sock_buf]),
-            );
+            // SAFETY: `self.sockets` is declared before `self.tcp_bufs`
+            // (dropped first on Drop/unwind), and `remove_tcp_socket` drops the
+            // removed `Socket` before releasing its `SparseSocketBuf`.
+            let (rx_buf, tx_buf, backing) = unsafe { alloc_tcp_buffers(sock_buf) };
+            let mut socket = tcp::Socket::new(rx_buf, tx_buf);
             // TCP_NODELAY — the placeholder is itself the socket a SYN
             // transitions into a conn (smoltcp listeners have no accept
             // queue to swap identities), so the flag carries onto the
@@ -1383,9 +1392,20 @@ impl WgActor {
                 })
                 .is_err()
             {
+                drop(socket);
+                drop(backing);
                 return false;
             }
+            if backing.is_some() {
+                // Pre-allocate map capacity before inserting into `self.sockets`
+                // so `tcp_bufs.insert` below cannot OOM-panic after add.
+                self.tcp_bufs.reserve(1);
+            }
             let handle = self.sockets.add(socket);
+            if let Some(backing) = backing {
+                let prev = self.tcp_bufs.insert(handle, backing);
+                debug_assert!(prev.is_none(), "recycled SocketHandle leaked prior backing");
+            }
             self.tcp_buf_budget.account_add(sock_buf, sock_buf);
             self.listen_pool_handles.insert(handle);
             self.listen_pool
@@ -1427,8 +1447,7 @@ impl WgActor {
             // Only a socket still in `Listen` is ours to close — one
             // that already transitioned is a flow owned elsewhere.
             if self.sockets.get::<tcp::Socket>(h).state() == tcp::State::Listen {
-                let removed = self.sockets.remove(h);
-                self.tcp_buf_budget.account_removed(&removed);
+                self.remove_tcp_socket(h);
             }
             self.listen_pool_handles.remove(&h);
         }
@@ -1566,8 +1585,7 @@ impl WgActor {
         let pending = std::mem::take(&mut self.pending_close);
         for handle in pending {
             if self.is_orphan_dead(handle) {
-                let removed = self.sockets.remove(handle);
-                self.tcp_buf_budget.account_removed(&removed);
+                self.remove_tcp_socket(handle);
                 // The socket dies now but its RST is queued in
                 // `device.tx_queue` and routes via `tcp_dying` in the
                 // `drain_device_tx` that runs right after this pass's
@@ -1916,9 +1934,18 @@ impl WgActor {
             drop(st); // Dropping `write_rx` closes the writer's channel.
             self.pending_close.push(handle);
         } else if self.sockets.iter().any(|(h, _)| h == handle) {
-            let removed = self.sockets.remove(handle);
-            self.tcp_buf_budget.account_removed(&removed);
+            self.remove_tcp_socket(handle);
         }
+    }
+
+    /// Remove a TCP socket from `sockets`, credit its capacity back to
+    /// `tcp_buf_budget`, and drop the `Socket` before releasing any
+    /// demand-paged `SparseSocketBuf` backing it.
+    fn remove_tcp_socket(&mut self, handle: smoltcp::iface::SocketHandle) {
+        let removed = self.sockets.remove(handle);
+        self.tcp_buf_budget.account_removed(&removed);
+        drop(removed);
+        self.tcp_bufs.remove(&handle);
     }
 
     // ── device tx → wire ─────────────────────────────────────────────
@@ -4336,6 +4363,7 @@ mod tests {
         poll_once(&mut actor);
         assert!(actor.tcp.is_empty());
         assert_eq!(actor.tcp_buf_budget.live_bytes(), 0);
+        assert!(actor.tcp_bufs.is_empty());
     }
 
     #[tokio::test]
