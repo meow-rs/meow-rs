@@ -46,13 +46,13 @@ impl BrutalCarrier {
     /// socket, so `apply_rate`'s setsockopts land on the socket the dial
     /// is using, not a copy of it.
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-    fn stash(&self, stream: std::net::TcpStream) {
+    pub(super) fn stash(&self, stream: std::net::TcpStream) {
         self.sockets.lock().push(stream);
     }
 
     /// How many sockets the dial stashed (test observability).
     #[cfg(all(test, target_os = "linux", not(target_env = "ohos")))]
-    fn stashed(&self) -> usize {
+    pub(super) fn stashed(&self) -> usize {
         self.sockets.lock().len()
     }
 

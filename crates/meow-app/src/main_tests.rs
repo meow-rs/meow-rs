@@ -450,12 +450,6 @@ fn convert_ruleset_failed_rename_removes_the_scratch() {
     assert!(scratch_siblings(&dir, "out.txt").is_empty());
 }
 
-use super::bind_socket_addr;
-#[cfg(target_os = "windows")]
-use super::{run_application, Args, LogTarget, ShutdownSignal};
-#[cfg(target_os = "windows")]
-use clap::Parser;
-
 #[test]
 fn ipv4_bind_address() {
     let a = bind_socket_addr("0.0.0.0", 7890).unwrap();
