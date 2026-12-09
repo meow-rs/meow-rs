@@ -4294,11 +4294,13 @@ fn parse_vless_reality_opts(
         Some(value) => value.as_bool().unwrap_or(false),
     };
 
-    // Absent or null keeps the HMAC-only check. A present value that is
-    // not a 1952-byte ML-DSA-65 public key fails the node: dropping it
-    // would import a pinned server as an unpinned one.
+    // Absent, null, or empty string keeps the HMAC-only check (matching
+    // `short-id: ""` and share-link `pqv=`). Any other value that is not a
+    // 1952-byte ML-DSA-65 public key fails the node: dropping it would import
+    // a pinned server as an unpinned one.
     let mldsa65_verify = match opts.get("mldsa65-verify") {
         None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) if s.is_empty() => None,
         Some(value) => {
             let text = value.as_str().ok_or_else(|| {
                 "vless: reality-opts.mldsa65-verify must be a base64 ML-DSA-65 public key"

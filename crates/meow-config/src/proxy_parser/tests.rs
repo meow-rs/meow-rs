@@ -4387,6 +4387,8 @@ fn reality_mldsa65_verify_must_be_the_raw_public_key() {
     .expect("standard base64 of a 1952-byte key loads");
     parse_proxy(&proxy_config(&node("mldsa65-verify: null\n")))
         .expect("null keeps the HMAC-only check");
+    parse_proxy(&proxy_config(&node("mldsa65-verify: \"\"\n")))
+        .expect("empty string keeps the HMAC-only check");
 }
 
 fn sample_ech_b64(kem: u16) -> String {
