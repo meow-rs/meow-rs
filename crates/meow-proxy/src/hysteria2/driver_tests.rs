@@ -38,7 +38,7 @@ async fn registration_test_state(next_udp_session_id: u32) -> (State, quiche::Co
         insecure: true,
         ..Config::default()
     };
-    let mut quic_config = super::super::tls::build_quiche_config(&cfg).unwrap();
+    let mut quic_config = super::super::tls::build_quiche_config(&cfg, None).unwrap();
     let scid = quiche::ConnectionId::from_ref(&[17u8; quiche::MAX_CONN_ID_LEN]);
     let conn = quiche::connect(Some("localhost"), &scid, local, peer, &mut quic_config).unwrap();
     let (cmd_tx, cmd_rx) = mpsc::channel(1);

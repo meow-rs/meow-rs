@@ -529,7 +529,8 @@ pub(super) async fn connect_addr_with_io(
         }
     };
 
-    let mut config = super::tls::build_quiche_config(cfg)?;
+    let verify_ip = super::tls::parse_ip_literal(server_name);
+    let mut config = super::tls::build_quiche_config(cfg, verify_ip)?;
     if let Some(mtu) = mtu_hint {
         config.set_max_send_udp_payload_size(mtu);
     }
@@ -538,7 +539,14 @@ pub(super) async fn connect_addr_with_io(
         *b = rand::random();
     }
     let scid = quiche::ConnectionId::from_ref(&scid);
-    let conn = quiche::connect(Some(server_name), &scid, local, server_addr, &mut config)
+    // RFC 6066 §3 forbids IP literals in TLS SNI, and quiche's `set_host_name`
+    // uses `X509_VERIFY_PARAM_set1_host` which never matches `iPAddress` SANs.
+    let quiche_sni = if verify_ip.is_some() {
+        None
+    } else {
+        Some(server_name)
+    };
+    let conn = quiche::connect(quiche_sni, &scid, local, server_addr, &mut config)
         .map_err(|e| Error::Quic(format!("connect start: {e}")))?;
 
     driver::spawn(cfg, socket, local, server_addr, conn, coalesce).await

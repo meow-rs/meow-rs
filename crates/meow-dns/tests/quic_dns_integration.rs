@@ -93,9 +93,13 @@ impl Endpoint {
     }
 }
 
-fn identity() -> (Vec<u8>, Vec<u8>) {
-    let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+fn identity_for(san: &str) -> (Vec<u8>, Vec<u8>) {
+    let key = rcgen::generate_simple_self_signed(vec![san.into()]).unwrap();
     (key.cert.der().to_vec(), key.key_pair.serialize_der())
+}
+
+fn identity() -> (Vec<u8>, Vec<u8>) {
+    identity_for("localhost")
 }
 
 /// Answer a serialized query: A for `a.*`, NXDOMAIN for `nx.*`, mirroring
@@ -116,9 +120,10 @@ fn answer(query: &[u8], id: u16) -> Vec<u8> {
     response.to_bytes().unwrap()
 }
 
-/// Start a QUIC endpoint. `proto` selects the ALPN (`doq` or `h3`).
-async fn spawn(proto: Proto) -> Endpoint {
-    let (cert, key) = identity();
+/// Start a QUIC endpoint with a self-signed certificate covering `san`.
+/// `proto` selects the ALPN (`doq` or `h3`).
+async fn spawn_with_san(proto: Proto, san: &str) -> Endpoint {
+    let (cert, key) = identity_for(san);
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let config = server_config(proto, &(cert.clone(), key));
@@ -139,6 +144,11 @@ async fn spawn(proto: Proto) -> Endpoint {
         datagrams: Arc::new(AtomicUsize::new(0)),
         task,
     }
+}
+
+/// Start a QUIC endpoint. `proto` selects the ALPN (`doq` or `h3`).
+async fn spawn(proto: Proto) -> Endpoint {
+    spawn_with_san(proto, "localhost").await
 }
 
 /// A TLS DoH-over-HTTP/1.1 endpoint whose UDP port stays closed, so a QUIC
@@ -754,4 +764,44 @@ async fn doq_routes_through_a_proxy_datagram() {
     assert_eq!(dialed[0].conn_type, ConnType::Inner);
     assert_eq!(dialed[0].dst_port, endpoint.addr.port());
     assert!(dialed[0].internal, "DNS-via-proxy dials are housekeeping");
+}
+
+/// Bare-IP DoQ and DoH3 upstreams (e.g. `quic://223.5.5.5`, `https://1.1.1.1/dns-query?h3=true`)
+/// verify against `iPAddress` SANs via `set_ip` instead of passing the IP as a
+/// TLS SNI hostname, and reject certificates whose IP SAN does not match.
+#[tokio::test]
+async fn doq_and_doh3_verify_ip_literal_san() {
+    for proto in [Proto::Doq, Proto::H3] {
+        let matching = spawn_with_san(proto, "127.0.0.1").await;
+        let client = match proto {
+            Proto::Doq => DnsClient::doq(matching.addr, "127.0.0.1"),
+            Proto::H3 => DnsClient::doh3(matching.addr, "127.0.0.1", "/dns-query"),
+        }
+        .with_timeout(Duration::from_secs(5))
+        .with_tls_additional_roots(matching.cert.clone());
+
+        let response = client
+            .query("a.ip-san.test", RecordType::A)
+            .await
+            .expect("bare-IP QUIC upstream with matching iPAddress SAN must succeed");
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(matching.connections(), 1);
+
+        let mismatched = spawn_with_san(proto, "127.0.0.2").await;
+        let bad_client = match proto {
+            Proto::Doq => DnsClient::doq(mismatched.addr, "127.0.0.1"),
+            Proto::H3 => DnsClient::doh3(mismatched.addr, "127.0.0.1", "/dns-query"),
+        }
+        .with_timeout(Duration::from_secs(5))
+        .with_tls_additional_roots(mismatched.cert.clone());
+
+        let err = bad_client
+            .query("a.ip-san.test", RecordType::A)
+            .await
+            .expect_err("bare-IP QUIC upstream with mismatched iPAddress SAN must fail");
+        assert!(
+            matches!(err, ClientError::Tls(_)),
+            "expected TLS error for mismatched IP SAN, got {err:?}"
+        );
+    }
 }
