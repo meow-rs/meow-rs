@@ -90,31 +90,30 @@ fn identity() -> ClientIdentity {
 }
 
 fn pin_of(identity: &ClientIdentity) -> ServerPin {
-    let spki = identity
-        .certificate()
-        .public_key()
-        .unwrap()
-        .public_key_to_der()
-        .unwrap();
+    let spki = identity.public_key_spki_der().unwrap();
     ServerPin::parse_base64(&base64::engine::general_purpose::STANDARD.encode(spki)).unwrap()
 }
 
 fn server_config(server: &ClientIdentity, client: &ClientIdentity) -> quiche::Config {
     let mut ssl = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls()).unwrap();
-    ssl.set_certificate(server.certificate()).unwrap();
+    let server_cert = server.fresh_certificate().unwrap();
+    ssl.set_certificate(&server_cert).unwrap();
     ssl.set_private_key(server.key()).unwrap();
     ssl.check_private_key().unwrap();
-    let expected_client = client.certificate().to_der().unwrap();
+    let expected_client_spki = client.public_key_spki_der().unwrap();
     ssl.set_verify_callback(
         SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
         move |_preverify_ok, ctx| {
-            let presented = ctx.current_cert().and_then(|cert| cert.to_der().ok());
+            let presented_spki = ctx
+                .current_cert()
+                .and_then(|cert| cert.public_key().ok())
+                .and_then(|pk| pk.public_key_to_der().ok());
             let accepted = ctx.error_depth() == 0
-                && presented
+                && presented_spki
                     .as_ref()
-                    .is_some_and(|der| *der == expected_client);
+                    .is_some_and(|der| *der == expected_client_spki);
             if !accepted {
-                if let Some(der) = presented {
+                if let Some(der) = presented_spki {
                     run_client_cert_reject_test_hook(&der);
                 }
             }
@@ -1035,12 +1034,12 @@ async fn cancellation_before_certificate_evidence_classifies_shutdown() {
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0u64);
     let fixture = start_fixture().await;
     let client_identity = identity();
-    let client_cert = client_identity.certificate().to_der().unwrap();
+    let client_spki = client_identity.public_key_spki_der().unwrap();
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let cancel_in_callback = cancel_tx.clone();
     set_client_cert_reject_test_hook(
-        client_cert,
+        client_spki,
         Box::new(move || {
             cancel_in_callback.send_modify(|generation| *generation += 1);
             let _ = entered_tx.send(());

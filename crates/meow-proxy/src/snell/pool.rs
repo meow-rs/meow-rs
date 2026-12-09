@@ -123,12 +123,17 @@ impl Pool {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Checked under the lock `reset` bumps under: a put can never slip
         // a stale conn in after the reset's clear.
-        if items.len() >= self.max_size || generation != self.generation() {
+        if generation != self.generation() {
+            return;
+        }
+        let now = Instant::now();
+        items.retain(|entry| now < entry.expires_at);
+        if items.len() >= self.max_size {
             return;
         }
         items.push(PooledEntry {
             conn,
-            expires_at: Instant::now() + self.max_age,
+            expires_at: now + self.max_age,
         });
     }
 }
@@ -255,5 +260,23 @@ mod tests {
         pool.put(fresh, pool.generation());
         assert_eq!(pool.idle_count(), 1, "post-reset conns pool normally");
         assert_eq!(pool.reset(), 1);
+    }
+
+    #[test]
+    fn put_evicts_expired_entries_before_checking_capacity() {
+        let pool = Pool::with_limits(1, Duration::from_millis(5));
+        let (old, _peer_old) = make_stream();
+        pool.put(old, pool.generation());
+        assert_eq!(pool.idle_count(), 1);
+
+        std::thread::sleep(Duration::from_millis(15));
+        let (fresh, _peer_fresh) = make_stream();
+        pool.put(fresh, pool.generation());
+        assert_eq!(
+            pool.idle_count(),
+            1,
+            "expired entry must be evicted so fresh conn is accepted"
+        );
+        assert!(pool.take_idle().is_some());
     }
 }

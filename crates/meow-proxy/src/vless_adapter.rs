@@ -560,6 +560,9 @@ impl ProxyAdapter for VlessAdapter {
                 return Ok(conn);
             }
         }
+        if !self.udp {
+            return Err(MeowError::UdpNotSupported);
+        }
 
         // A vision node with no configured mux pool still cannot emit a
         // bare `Cmd::Udp` request — strict servers reject its missing

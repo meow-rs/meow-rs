@@ -1017,6 +1017,23 @@ fn recv_batch(st: &mut State, conn: &mut quiche::Connection, buf: &mut [u8]) -> 
     Ok(received)
 }
 
+/// UDP `send_to` errors that represent per-datagram drop/PMTU refusal rather
+/// than a broken socket: treating `EMSGSIZE` (DPLPMTUD probe exceeding path
+/// MTU) and `ENOBUFS` (transient macOS/BSD socket buffer exhaustion) as packet
+/// loss lets quiche's PMTUD and congestion controller recover cleanly.
+fn is_transient_udp_send_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(10040 | 10055)) {
+        return true;
+    }
+    let _ = err;
+    false
+}
+
 /// Drain quiche's send queue to the socket.
 async fn flush_send(
     st: &mut State,
@@ -1029,7 +1046,17 @@ async fn flush_send(
             Err(quiche::Error::Done) => return Ok(()),
             Err(error) => return Err(io::Error::other(format!("TrustTunnel QUIC send: {error}"))),
         };
-        st.socket.send_to(&out[..written], info.to).await?;
+        if let Err(err) = st.socket.send_to(&out[..written], info.to).await {
+            if is_transient_udp_send_error(&err) {
+                tracing::debug!(
+                    bytes = written,
+                    %err,
+                    "TrustTunnel QUIC send dropped datagram (transient/PMTU error)"
+                );
+                continue;
+            }
+            return Err(err);
+        }
     }
 }
 

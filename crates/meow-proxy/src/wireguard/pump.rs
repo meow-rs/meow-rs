@@ -1493,7 +1493,7 @@ impl WgPump {
                         // wire and would only warn-storm at ~100 Hz
                         // while outbound datagrams blackhole. Stop the
                         // pump; `ensure_pump` sees the dead task via
-                        // `is_proxy_dead`, clears the slot and redials.
+                        // `is_dead`, clears the slot and redials.
                         warn!(
                             "wireguard {}: endpoint dead ({e}), stopping pump",
                             self.name

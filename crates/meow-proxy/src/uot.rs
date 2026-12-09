@@ -115,6 +115,42 @@ pub(crate) async fn read_uot_addr<R: AsyncRead + Unpin>(reader: &mut R) -> Resul
     Ok(SocketAddr::new(ip, u16::from_be_bytes(port)))
 }
 
+/// Read a u16-length-prefixed UoT datagram payload into `buf`, draining any
+/// excess bytes through a fixed stack scratch buffer so an undersized caller
+/// buffer truncates one datagram without desynchronizing the stream or
+/// allocating up to 64 KiB on the heap (issue #621).
+pub(crate) async fn read_uot_payload<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> Result<usize> {
+    let mut len_bytes = [0u8; 2];
+    reader
+        .read_exact(&mut len_bytes)
+        .await
+        .map_err(MeowError::Io)?;
+    let length = usize::from(u16::from_be_bytes(len_bytes));
+    let to_copy = length.min(buf.len());
+    if to_copy > 0 {
+        reader
+            .read_exact(&mut buf[..to_copy])
+            .await
+            .map_err(MeowError::Io)?;
+    }
+    let mut remaining = length - to_copy;
+    if remaining > 0 {
+        let mut sink = [0u8; 8192];
+        while remaining > 0 {
+            let chunk = remaining.min(sink.len());
+            reader
+                .read_exact(&mut sink[..chunk])
+                .await
+                .map_err(MeowError::Io)?;
+            remaining -= chunk;
+        }
+    }
+    Ok(to_copy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

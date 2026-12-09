@@ -29,13 +29,13 @@ use meow_common::ProxyPacketConn;
 use meow_transport::kcptun::{comp_stream, KcpConfig, KcpStream};
 use meow_transport::Stream;
 use parking_lot::Mutex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::{debug, warn};
 
 use crate::dialer::TcpDialer;
 use crate::mux::smux;
 use crate::plugin_util::{parse_bool, parse_bool_strict, sip003_opts};
-use crate::uot::{encode_uot_addr, read_uot_addr};
+use crate::uot::{encode_uot_addr, read_uot_addr, read_uot_payload};
 
 /// Legacy UDP-over-TCP magic destination (sing-box `uot` v1 / mihomo
 /// `UDPOverTCP`): an SS stream opened here is a datagram pipe — each packet
@@ -180,6 +180,9 @@ pub(crate) struct KcptunClient {
     port: u16,
     dialer: Arc<dyn TcpDialer>,
     pool: Mutex<Vec<Pooled>>,
+    /// Serializes cold-start/refill dials so N concurrent callers on an empty
+    /// pool do not stampede N duplicate KCP+smux sessions.
+    dial_lock: tokio::sync::Mutex<()>,
     /// Round-robin cursor over `pool`.
     rr: AtomicUsize,
     /// Bumped by [`reset`](Self::reset): a session whose dial straddles a
@@ -196,6 +199,7 @@ impl KcptunClient {
             port,
             dialer,
             pool: Mutex::new(Vec::new()),
+            dial_lock: tokio::sync::Mutex::new(()),
             rr: AtomicUsize::new(0),
             generation: AtomicU::new(0),
         }
@@ -262,16 +266,27 @@ impl KcptunClient {
     /// pool meanwhile — the extra session is then used unpooled rather than
     /// exceeding `conn`).
     async fn pick(&self) -> Result<Arc<smux::Session>> {
+        let target_conns = (self.cfg.conn as usize).max(1);
+        // Fast path: pool is already at target size.
+        {
+            let mut pool = self.pool.lock();
+            pool.retain(Self::usable);
+            if pool.len() >= target_conns {
+                let i = self.rr.fetch_add(1, Ordering::Relaxed) % pool.len();
+                return Ok(Arc::clone(&pool[i].session));
+            }
+        }
+
+        // Slow path: serialize cold-start / refill dials so concurrent callers
+        // share the session instead of spawning redundant KCP+smux handshakes.
+        let _dial_guard = self.dial_lock.lock().await;
         // A reset landing mid-dial closes the straddling session (its socket
         // may predate the new outbound binding) and redials once.
         for _ in 0..2 {
             let generation = {
                 let mut pool = self.pool.lock();
                 pool.retain(Self::usable);
-                // `conn` is clamped ≥1 by `fill_defaults`, but a hand-built
-                // `KcpConfig::blank()` can still carry 0 — `.max(1)` keeps the
-                // empty-pool modulo unreachable.
-                if pool.len() >= (self.cfg.conn as usize).max(1) {
+                if pool.len() >= target_conns {
                     let i = self.rr.fetch_add(1, Ordering::Relaxed) % pool.len();
                     return Ok(Arc::clone(&pool[i].session));
                 }
@@ -292,7 +307,7 @@ impl KcptunClient {
                 continue;
             }
             pool.retain(Self::usable);
-            if pool.len() < self.cfg.conn as usize {
+            if pool.len() < target_conns {
                 pool.push(Pooled {
                     session: Arc::clone(&session),
                     expire_at,
@@ -437,25 +452,9 @@ impl ProxyPacketConn for UotPacketConn {
         crate::check_not_desynced(&self.poisoned)?;
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
         let addr = read_uot_addr(&mut *reader).await?;
-        let mut lenb = [0u8; 2];
-        reader.read_exact(&mut lenb).await.map_err(MeowError::Io)?;
-        let len = u16::from_be_bytes(lenb) as usize;
-        if len <= buf.len() {
-            reader
-                .read_exact(&mut buf[..len])
-                .await
-                .map_err(MeowError::Io)?;
-            guard.complete = true;
-            return Ok((len, addr));
-        }
-        // Datagram truncation semantics: read the whole frame (bounded by
-        // the u16 length) so the stream stays aligned, serve what fits,
-        // drop the rest.
-        let mut pkt = vec![0u8; len];
-        reader.read_exact(&mut pkt).await.map_err(MeowError::Io)?;
-        buf.copy_from_slice(&pkt[..buf.len()]);
+        let n = read_uot_payload(&mut *reader, buf).await?;
         guard.complete = true;
-        Ok((buf.len(), addr))
+        Ok((n, addr))
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {

@@ -11,13 +11,18 @@
 use async_trait::async_trait;
 use meow_common::{MeowError, ProxyPacketConn, Result};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
 use super::body::BodyCipher;
 use super::header::{read_aead_response_header, response_body_keys, SealedHeader, Security};
+
+/// Bound on the best-effort close terminator write so a stalled peer cannot
+/// leak the detached shutdown task and underlying FD indefinitely.
+const CLOSE_TERMINATOR_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Largest datagram one record can carry: u16 record length minus the AEAD tag.
 const MAX_DATAGRAM: usize = u16::MAX as usize - crate::aead::TAG_LEN;
@@ -41,6 +46,7 @@ pub(super) struct VmessPacketConn {
     reader: Mutex<Reader>,
     writer_arc: Arc<Mutex<(WriteHalf<Half>, BodyCipher)>>,
     poisoned: AtomicBool,
+    closed: AtomicBool,
     remote: SocketAddr,
     delegated: bool,
 }
@@ -73,6 +79,7 @@ impl VmessPacketConn {
                 BodyCipher::new_writer(security, &sealed.req_key, &sealed.req_iv),
             ))),
             poisoned: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             remote,
             delegated,
         }
@@ -84,6 +91,7 @@ impl ProxyPacketConn for VmessPacketConn {
     fn udp_target_is_delegated(&self) -> bool {
         self.delegated
     }
+
     /// Returns the bound destination as the source: VMess UDP carries no
     /// per-packet address (unspecified IP when the destination is a name).
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
@@ -135,6 +143,12 @@ impl ProxyPacketConn for VmessPacketConn {
     /// The destination is fixed by the request header; `addr` is ignored.
     async fn write_packet(&self, buf: &[u8], _addr: &SocketAddr) -> Result<usize> {
         crate::check_not_desynced(&self.poisoned)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(MeowError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "vmess udp: association closed",
+            )));
+        }
         if buf.len() > MAX_DATAGRAM {
             return Err(MeowError::Proxy(format!(
                 "vmess udp: packet too large ({} > {MAX_DATAGRAM})",
@@ -148,6 +162,12 @@ impl ProxyPacketConn for VmessPacketConn {
         }
         let mut w = self.writer_arc.lock().await;
         crate::check_not_desynced(&self.poisoned)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(MeowError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "vmess udp: association closed",
+            )));
+        }
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
         let (half, cipher) = &mut *w;
         cipher
@@ -171,21 +191,30 @@ impl ProxyPacketConn for VmessPacketConn {
         // `[0x00, 0x00]`; without it a peer waiting for more datagrams hangs
         // until its idle timeout fires.
         //
-        // write_record is async, so we spawn a best-effort task; the writer
-        // lock will be released promptly since write_packet is bounded by a
-        // single record.
+        // write_record is async, so we spawn a best-effort task bounded by
+        // `CLOSE_TERMINATOR_TIMEOUT`; the closed flag prevents subsequent
+        // writes from racing past the terminator.
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if self.poisoned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return Ok(());
+        };
         let writer = Arc::clone(&self.writer_arc);
-        let poisoned = self.poisoned.load(std::sync::atomic::Ordering::Relaxed);
-        if !poisoned {
-            tokio::spawn(async move {
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(CLOSE_TERMINATOR_TIMEOUT, async move {
                 let mut w = writer.lock().await;
                 let (half, _cipher) = &mut *w;
                 // Raw two-byte chunk-stream terminator — security-type agnostic.
                 use tokio::io::AsyncWriteExt as _;
                 let _ = half.write_all(&[0x00, 0x00]).await;
                 let _ = half.flush().await;
-            });
-        }
+            })
+            .await;
+        });
         Ok(())
     }
 }

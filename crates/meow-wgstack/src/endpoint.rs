@@ -1471,9 +1471,10 @@ impl BridgedEndpoint {
                         // ever lost. `poll` returns early with `-1` on
                         // a caught signal — re-poll on EINTR instead of
                         // falling through to a WouldBlock drain
-                        // round-trip. POLLERR/POLLHUP/POLLNVAL
-                        // deliberately fall through: `try_recv*` below
-                        // surfaces a persistent fd error as terminal.
+                        // round-trip. POLLNVAL/POLLHUP mean the socket
+                        // fd itself is closed/invalid — exit the bridge
+                        // instead of spinning at 100% CPU because
+                        // `recv_batch*` swallows errors into `n == 0`.
                         let mut pfds = [
                             libc::pollfd {
                                 fd: ep.raw_fd(),
@@ -1497,6 +1498,7 @@ impl BridgedEndpoint {
 
                         if shutdown.flag.load(Ordering::Relaxed)
                             || pfds[1].revents & libc::POLLIN != 0
+                            || pfds[0].revents & (libc::POLLNVAL | libc::POLLHUP) != 0
                         {
                             break;
                         }
@@ -1554,6 +1556,27 @@ impl BridgedEndpoint {
             })
             .expect("spawn wg-rx-bridge");
         (RxJoin::Os(join), stop)
+    }
+
+    /// UDP receive errors that reflect peer/ICMP reachability noise rather than a
+    /// permanently broken local socket fd (connected UDP returns ConnectionRefused /
+    /// ConnectionReset on ICMP Port Unreachable; Windows unconnected UDP also
+    /// returns WSAECONNRESET 10054).
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    fn is_transient_udp_recv_error(e: &io::Error) -> bool {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::Interrupted
+        ) {
+            return true;
+        }
+        #[cfg(windows)]
+        if e.raw_os_error() == Some(10054) {
+            return true;
+        }
+        false
     }
 
     /// RX leg, tokio-task variant — the pre-thread shape, kept for
@@ -1631,6 +1654,7 @@ impl BridgedEndpoint {
                                         continue;
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) if Self::is_transient_udp_recv_error(&e) => continue,
                                     Err(_) => break 'outer,
                                 }
                             }
@@ -1661,6 +1685,7 @@ impl BridgedEndpoint {
                                         continue;
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                                    Err(e) if Self::is_transient_udp_recv_error(&e) => continue,
                                     Err(_) => break 'outer,
                                 }
                             }

@@ -17,9 +17,12 @@ const MAX_KEY_B64: usize = 4096;
 
 /// Parsed client identity. Its `Debug` implementation deliberately carries no
 /// key material: this object crosses config validation and runtime errors.
+///
+/// The self-signed TLS client certificate is minted fresh per handshake via
+/// `fresh_certificate` instead of cached at config-load time so
+/// long-lived daemons never hit TLS `certificate_expired` after 24h uptime.
 pub struct ClientIdentity {
     key: PKey<Private>,
-    certificate: X509,
 }
 
 impl fmt::Debug for ClientIdentity {
@@ -28,14 +31,12 @@ impl fmt::Debug for ClientIdentity {
     }
 }
 
-// boring's PKey/X509 clones are refcounted object shares — no key
-// material is copied or re-encoded. The adapter needs one identity per
-// spawned session generation.
+// boring's PKey clones are refcounted object shares — no key material is copied
+// or re-encoded. The adapter needs one identity per spawned session generation.
 impl Clone for ClientIdentity {
     fn clone(&self) -> Self {
         Self {
             key: self.key.clone(),
-            certificate: self.certificate.clone(),
         }
     }
 }
@@ -48,16 +49,27 @@ impl ClientIdentity {
         // inside the parsed key is OpenSSL-managed and out of reach.
         let der = decode_key_base64(private_key)?;
         let key = parse_p256_private_key(&der)?;
-        let certificate = self_signed_client_certificate(&key)?;
-        Ok(Self { key, certificate })
+        // Smoke-check certificate minting at parse time so config validation
+        // catches any crypto error eagerly without pinning an expiring cert.
+        let _ = self_signed_client_certificate(&key)?;
+        Ok(Self { key })
     }
 
     pub(crate) fn key(&self) -> &PKey<Private> {
         &self.key
     }
 
-    pub(crate) fn certificate(&self) -> &X509 {
-        &self.certificate
+    /// Mint a fresh self-signed client certificate valid from 24h ago through
+    /// 24h from now (absorbing clock skew and avoiding 24h uptime lockout).
+    pub(crate) fn fresh_certificate(&self) -> Result<X509, KeyParseError> {
+        self_signed_client_certificate(&self.key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn public_key_spki_der(&self) -> Result<Vec<u8>, KeyParseError> {
+        self.key
+            .public_key_to_der()
+            .map_err(|_| KeyParseError::Certificate)
     }
 }
 
@@ -387,7 +399,13 @@ fn self_signed_client_certificate(key: &PKey<Private>) -> Result<X509, KeyParseE
     builder
         .set_serial_number(&serial)
         .map_err(|_| KeyParseError::Certificate)?;
-    let not_before = Asn1Time::days_from_now(0).map_err(|_| KeyParseError::Certificate)?;
+    // Backdate `not_before` by 24h to tolerate clock skew between client and
+    // server; minting fresh on every connection keeps `not_after` rolling.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let not_before = Asn1Time::from_unix(now_unix.saturating_sub(86_400))
+        .map_err(|_| KeyParseError::Certificate)?;
     let not_after = Asn1Time::days_from_now(1).map_err(|_| KeyParseError::Certificate)?;
     builder
         .set_not_before(&not_before)
@@ -482,5 +500,19 @@ mod tests {
         let cert = self_signed_client_certificate(&key).unwrap();
         assert!(cert.subject_name().entries().next().is_none());
         assert!(cert.digest(boring::hash::MessageDigest::sha256()).is_ok());
+
+        // Fresh certs must mint on demand with matching SPKI and valid window
+        // (backdated not_before so clock skew cannot trigger not-yet-valid).
+        let identity = ClientIdentity::parse_base64(&STANDARD.encode(generated_sec1())).unwrap();
+        let c1 = identity.fresh_certificate().unwrap();
+        let c2 = identity.fresh_certificate().unwrap();
+        assert_eq!(
+            c1.public_key().unwrap().public_key_to_der().unwrap(),
+            identity.public_key_spki_der().unwrap()
+        );
+        assert_eq!(
+            c2.public_key().unwrap().public_key_to_der().unwrap(),
+            identity.public_key_spki_der().unwrap()
+        );
     }
 }

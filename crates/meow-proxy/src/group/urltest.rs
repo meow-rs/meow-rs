@@ -132,6 +132,15 @@ impl UrlTestGroup {
         }
     }
 
+    fn any_member(&self, pred: impl Fn(&Arc<dyn Proxy>) -> bool) -> bool {
+        if self.static_proxies.iter().any(&pred) {
+            return true;
+        }
+        self.provider_slots
+            .iter()
+            .any(|slot| slot.read().iter().any(&pred))
+    }
+
     fn fixed_proxy_if_alive(&self) -> Option<Arc<dyn Proxy>> {
         let name = self.effective_fixed()?;
         for p in &self.static_proxies {
@@ -185,7 +194,11 @@ impl UrlTestGroup {
                     if let Some(ref n) = current_name {
                         if p.name() == n.as_str() {
                             current_alive = true;
-                            current_delay = d;
+                            // An unprobed member reports 0 ms; treat it as
+                            // unknown (`u16::MAX`) so probed members can win
+                            // instead of `best_delay + tolerance < 0` staying
+                            // permanently false.
+                            current_delay = if d == 0 { u16::MAX } else { d };
                             current_proxy = Some(Arc::clone(p));
                         }
                     }
@@ -416,13 +429,11 @@ impl ProxyAdapter for UrlTestGroup {
 
 impl Proxy for UrlTestGroup {
     fn alive(&self) -> bool {
-        // Own `health` bit AND delegated member liveness — see
-        // `FallbackGroup::alive` (issue #681).
-        self.health.alive() && self.fastest_proxy().is_some_and(|p| p.alive())
+        self.health.alive() && self.any_member(|p| p.alive())
     }
 
     fn alive_for_url(&self, url: &str) -> bool {
-        self.health.alive() && self.fastest_proxy().is_some_and(|p| p.alive_for_url(url))
+        self.health.alive() && self.any_member(|p| p.alive_for_url(url))
     }
 
     /// Forward to the same member `support_udp` consults — the
@@ -908,5 +919,52 @@ mod tests {
             Some(""),
             "the cleared pin is what upstream persists"
         );
+    }
+
+    #[test]
+    fn unprobed_current_member_switches_to_probed_member() {
+        let a = MockProxy::new("a");
+        let b = MockProxy::new("b");
+        // Both start alive with 0ms (unprobed); initial pick caches `a`.
+        let g = UrlTestGroup::new(
+            "ut",
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
+            50,
+        );
+        assert_eq!(pick(&g), "a");
+        // Now `b` is probed at 80ms while `a` remains unprobed (0ms).
+        // Unprobed `a` must be treated as unknown (`u16::MAX`), not 0ms.
+        b.set_delay(80);
+        assert_eq!(pick(&g), "b");
+    }
+
+    #[test]
+    fn alive_checks_all_members_when_cached_fastest_dies() {
+        let a = MockProxy::new("a");
+        let b = MockProxy::new("b");
+        a.set_delay(10);
+        b.set_delay(50);
+        let g = UrlTestGroup::new(
+            "ut",
+            vec![
+                Arc::clone(&a) as Arc<dyn Proxy>,
+                Arc::clone(&b) as Arc<dyn Proxy>,
+            ],
+            0,
+        );
+        assert_eq!(pick(&g), "a");
+        assert!(g.alive());
+
+        // Cached fastest `a` dies, but `b` is still alive: group must report alive.
+        a.set_alive(false);
+        assert!(g.alive());
+        assert!(g.alive_for_url("https://www.gstatic.com/generate_204"));
+
+        // Once all members die, group reports dead.
+        b.set_alive(false);
+        assert!(!g.alive());
     }
 }
