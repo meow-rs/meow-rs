@@ -22,10 +22,11 @@ jobs:
     # Codecov token anyway.
     if: github.event.repository.fork == false
     env:
-      # Pinned sing-box version — one source for the download URL and the
-      # cache key. Keep in sync with test.yml and SINGBOX_VERSION in
-      # crates/meow-app/tests/smux_singbox_integration.rs.
+      # Pinned external test-peer versions — one source for download/install
+      # and cache keys. Keep in sync with test.yml, cache-warmup.yml, and
+      # SINGBOX_VERSION in crates/meow-app/tests/smux_singbox_integration.rs.
       SINGBOX_VERSION: "1.14.0"
+      SSSERVER_VERSION: "1.25.0"
     steps:
       - uses: actions/checkout@v5
 
@@ -85,15 +86,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/ssserver
-          key: ssserver-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: ssserver-${{ env.SSSERVER_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install ssserver
         if: steps.cache-ssserver.outputs.cache-hit != 'true'
-        # --force: on a Cargo.lock change this step's cache misses, but the
-        # rust-cache restore may already have an ssserver in ~/.cargo/bin,
-        # and a plain `cargo install` refuses to overwrite it (same trap as
-        # test.yml's install step).
-        run: cargo install shadowsocks-rust --features "stream-cipher aead-cipher-2022" --locked --force
+        # --force: if rust-cache restored an older ssserver in ~/.cargo/bin,
+        # plain `cargo install` refuses to overwrite it.
+        run: cargo install shadowsocks-rust --version "${SSSERVER_VERSION}" --bin ssserver --features "stream-cipher aead-cipher-2022" --locked --force
 
       - name: Install simple-obfs
         run: |
