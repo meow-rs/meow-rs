@@ -791,10 +791,7 @@ struct UdpFlow {
     dead: Arc<std::sync::atomic::AtomicBool>,
     /// Filled by the flow task once `dial_udp` returns — lets tests observe
     /// the established conn (previously reachable as `flow.conn`).
-    #[allow(
-        dead_code,
-        reason = "written by the flow task; read only by tests observing establishment"
-    )]
+    #[cfg(test)]
     established: Arc<tokio::sync::OnceCell<Arc<dyn ProxyPacketConn>>>,
     /// The client session ID this flow echoes in replies (`0` for ciphers
     /// outside AEAD-2022). A datagram carrying a *different* ID on the same
@@ -1314,6 +1311,7 @@ where
 
     let last_activity_ms = Arc::new(AtomicU::new(monotonic_ms() as Uint));
     let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(test)]
     let established = Arc::new(tokio::sync::OnceCell::new());
     let task = tokio::spawn(run_ss_udp_flow(
         Arc::clone(inner),
@@ -1324,6 +1322,7 @@ where
         peer,
         reply_control,
         server_session,
+        #[cfg(test)]
         Arc::clone(&established),
         Arc::clone(&last_activity_ms),
         Arc::clone(&dead),
@@ -1336,6 +1335,7 @@ where
             tx,
             last_activity_ms,
             dead,
+            #[cfg(test)]
             established,
             client_session_id,
             task,
@@ -1364,7 +1364,7 @@ async fn run_ss_udp_flow<S>(
     peer: SocketAddr,
     reply_control: UdpSocketControlData,
     server_session: Option<Arc<ServerSession>>,
-    established: Arc<tokio::sync::OnceCell<Arc<dyn ProxyPacketConn>>>,
+    #[cfg(test)] established: Arc<tokio::sync::OnceCell<Arc<dyn ProxyPacketConn>>>,
     last_activity_ms: Arc<AtomicU>,
     dead: Arc<std::sync::atomic::AtomicBool>,
 ) where
@@ -1522,6 +1522,7 @@ async fn run_ss_udp_flow<S>(
     // Expose the established conn for tests (previously `flow.conn`) —
     // set once the reply pump is up so an observer also implies "replies
     // are being pumped".
+    #[cfg(test)]
     let _ = established.set(Arc::clone(&conn));
 
     // Select on the whole writer future so a pending write_packet is

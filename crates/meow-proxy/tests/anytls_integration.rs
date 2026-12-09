@@ -1692,7 +1692,7 @@ async fn anytls_injected_dialer_fails_closed_when_front_dial_fails() {
 }
 
 /// End-to-end WriteBytes headroom contract: feed the dialed conn slots
-/// built the way `copy_bidirectional_buf_tracked_wg` builds them (7-byte
+/// built the way `RelayOptions` builds them (7-byte
 /// zero headroom + payload in one BytesMut), read the echo back — every
 /// byte must be the payload byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1726,7 +1726,7 @@ async fn anytls_write_bytes_headroom_round_trip_exact() {
     const TOTAL: usize = 4 * 1024 * 1024;
 
     // One task drives both legs on the same `&mut conn` — exactly what
-    // `copy_bidirectional_buf_tracked_wg` does (a single poller that
+    // `RelayOptions` does (a single poller that
     // alternates reader/writer borrows): `write_bytes()` hands out a
     // `&mut dyn WriteBytes` view borrowed from the conn, so splitting
     // the conn up-front would make the view unreachable. Write one

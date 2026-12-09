@@ -347,12 +347,6 @@ impl VlessListener {
         })
     }
 
-    /// No-op placeholder for parity with other listeners' prepare/step
-    /// split — security material already resolves in `new`.
-    pub fn prepare(self) -> Self {
-        self
-    }
-
     /// Override the concurrent-inbound cap (default
     /// [`DEFAULT_MAX_CONNECTIONS`]). `0` disables the cap.
     pub fn with_max_connections(mut self, max: usize) -> Self {

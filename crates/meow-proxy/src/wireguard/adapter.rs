@@ -373,10 +373,10 @@ impl WireGuardAdapter {
         ))
     }
 
-    /// Publish a spawned pump under the mutex — the loser of a
-    /// double-spawn race takes the winner's handle, and a spawn that
-    /// began before `reset_sessions` bumps the generation discards its
-    /// handle rather than resurrecting the killed session.
+    /// Publish a spawned pump under the mutex (called under `self.spawn_lock`
+    /// after clearing any dead/empty slot). A spawn that began before
+    /// `reset_sessions` bumped `pump_gen` discards its handle rather than
+    /// resurrecting the killed session.
     fn install_pump(
         &self,
         gen: u64,
@@ -399,9 +399,7 @@ impl WireGuardAdapter {
                 self.config.name
             )));
         }
-        if let Some(existing) = guard.as_ref() {
-            return Ok(Arc::clone(existing));
-        }
+        debug_assert!(guard.is_none(), "spawn_lock serializes install_pump");
         *guard = Some(Arc::clone(&handle));
         Ok(handle)
     }

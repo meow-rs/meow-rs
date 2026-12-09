@@ -108,7 +108,10 @@ impl PaddingFactory {
     ///
     /// Note: This is not the `Default` trait implementation to avoid confusion
     /// with creating a new factory. This returns a shared singleton instance.
-    #[allow(clippy::should_implement_trait)]
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "returns a shared Arc<Self> singleton rather than a fresh owned Self"
+    )]
     pub fn default() -> Arc<Self> {
         DEFAULT_FACTORY
             .get_or_init(|| {

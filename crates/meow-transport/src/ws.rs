@@ -180,7 +180,7 @@ impl WsLayer {
             .extra_headers
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("host"));
-        if host_in_extra && config.host_header.is_some() {
+        if host_in_extra {
             warn!(
                 "ws: both host_header and extra_headers[\"Host\"] are set; \
                  host_header wins (extra Host entry dropped)"

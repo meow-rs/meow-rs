@@ -1968,6 +1968,17 @@ mod tests {
         })
         .expect("default client");
 
+        // Prevent parallel test threads running without a subscriber from
+        // caching `Interest::never` on the handshake `debug!` callsite before
+        // this scoped subscriber is installed (same pattern as meow-config's
+        // `install_global_discard_subscriber`).
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .finish(),
+        );
         let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let captured = Arc::clone(&buf);
         let subscriber = tracing_subscriber::fmt()
@@ -1976,6 +1987,7 @@ mod tests {
             .with_writer(move || LogBuf(Arc::clone(&captured)))
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
         handshake(&layer, addr)
             .await
             .expect("default groups must complete against mozilla_intermediate_v5");

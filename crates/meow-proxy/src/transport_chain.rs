@@ -13,8 +13,6 @@
 //! chain.push(Box::new(WsLayer::new(ws_cfg)));
 //! let stream = chain.connect(Box::new(tcp)).await?;
 //! ```
-//!
-//! TODO: deduplicate with vmess::transport_chain once M1.B-1 lands (VMess PR).
 
 use meow_common::Result;
 use meow_transport::{Stream, Transport};

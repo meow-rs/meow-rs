@@ -9004,7 +9004,10 @@ mod client_backpressure_tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "test intentionally holds the reader mutex across await to exercise local_close revocation"
+    )]
     async fn local_close_revokes_while_reader_mutex_is_held() {
         let (io, mut peer) = duplex(1 << 16);
         let (reader, writer) = tokio::io::split(io);

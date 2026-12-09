@@ -4,8 +4,8 @@ use meow_common::{
     with_dial_timeout, AuthConfig, ConnType, InboundRouteOverride, Metadata, Network,
 };
 use meow_tunnel::{
-    copy_bidirectional_buf_tracked_idle, route_inbound_tcp, MatchedRule, ResolvedTarget, Tunnel,
-    UsingProxy, RELAY_BUF_SIZE,
+    route_inbound_tcp, MatchedRule, RelayOptions, ResolvedTarget, Tunnel, UsingProxy,
+    RELAY_BUF_SIZE,
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -398,24 +398,27 @@ async fn handle_http_inner(
                         // half-close semantics.
                         let mut remote = ShutdownGate::new(remote, &pass_upstream_shutdown);
 
-                        match copy_bidirectional_buf_tracked_idle(
-                            &mut *client,
-                            &mut remote,
-                            &mut relay_buf_up,
-                            &mut relay_buf_dn,
-                            |n| {
-                                inner
-                                    .stats
-                                    .record_upload(&up, n as meow_common::atomic::Int);
-                            },
-                            |n| {
-                                inner
-                                    .stats
-                                    .record_download(&dn, n as meow_common::atomic::Int);
-                            },
-                            inner.tcp_idle_timeout(),
-                        )
-                        .await
+                        match RelayOptions::new()
+                            .with_callbacks(
+                                |n| {
+                                    inner
+                                        .stats
+                                        .record_upload(&up, n as meow_common::atomic::Int);
+                                },
+                                |n| {
+                                    inner
+                                        .stats
+                                        .record_download(&dn, n as meow_common::atomic::Int);
+                                },
+                            )
+                            .with_idle_timeout(inner.tcp_idle_timeout())
+                            .run(
+                                &mut *client,
+                                &mut remote,
+                                &mut relay_buf_up,
+                                &mut relay_buf_dn,
+                            )
+                            .await
                         {
                             Ok((up, down)) => {
                                 debug!("HTTP single-request relay closed: up={up} down={down}");

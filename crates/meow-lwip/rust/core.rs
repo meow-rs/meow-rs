@@ -28,7 +28,13 @@
 //! finished tearing down — await [`NetStack::core_done`] after dropping the
 //! stack handles.
 
-use std::{collections::HashMap, net::SocketAddr, os::raw, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    os::raw,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use log::*;
 use tokio::sync::{
@@ -148,21 +154,22 @@ pub(crate) struct OutputCtx {
     egress_tx: Sender<Vec<u8>>,
 }
 
-/// `OUTPUT_CB_PTR`-style hook target. Only touched from the constructor
-/// thread (before the core task exists) and the core task (teardown), under
-/// the one-live-stack consumer contract.
-pub(crate) static mut OUTPUT_PTR: usize = 0;
+/// `OUTPUT_CB_PTR`-style hook target. Written from the constructor thread
+/// (before the core task exists) and cleared on core teardown, under the
+/// one-live-stack consumer contract.
+pub(crate) static OUTPUT_PTR: AtomicUsize = AtomicUsize::new(0);
 
 fn output(p: *mut pbuf) -> err_t {
     unsafe {
-        if OUTPUT_PTR == 0 {
+        let ptr = OUTPUT_PTR.load(Ordering::Acquire);
+        if ptr == 0 {
             return err_enum_t_ERR_ABRT as err_t;
         }
         let pbuflen = std::ptr::read_unaligned(p).tot_len;
         let mut buf = Vec::with_capacity(pbuflen as usize);
         pbuf_copy_partial(p, buf.as_mut_ptr() as *mut _, pbuflen, 0);
         buf.set_len(pbuflen as usize);
-        let ctx = &*(OUTPUT_PTR as *const OutputCtx);
+        let ctx = &*(ptr as *const OutputCtx);
         // Egress saturation drops the frame (IP is allowed to; TCP
         // retransmits) — blocking here would wedge the whole core.
         let _ = ctx.egress_tx.try_send(buf);
@@ -170,13 +177,19 @@ fn output(p: *mut pbuf) -> err_t {
     }
 }
 
-#[allow(unused_variables)]
-pub extern "C" fn output_ip4(netif: *mut netif, p: *mut pbuf, ipaddr: *const ip4_addr_t) -> err_t {
+pub extern "C" fn output_ip4(
+    _netif: *mut netif,
+    p: *mut pbuf,
+    _ipaddr: *const ip4_addr_t,
+) -> err_t {
     output(p)
 }
 
-#[allow(unused_variables)]
-pub extern "C" fn output_ip6(netif: *mut netif, p: *mut pbuf, ipaddr: *const ip6_addr_t) -> err_t {
+pub extern "C" fn output_ip6(
+    _netif: *mut netif,
+    p: *mut pbuf,
+    _ipaddr: *const ip6_addr_t,
+) -> err_t {
     output(p)
 }
 
@@ -184,12 +197,11 @@ pub extern "C" fn output_ip6(netif: *mut netif, p: *mut pbuf, ipaddr: *const ip6
 // lwIP C callbacks — all run on the core task, inside the core's C calls.
 // ---------------------------------------------------------------------------
 
-#[allow(unused_variables)]
 pub unsafe extern "C" fn tcp_recv_cb(
     arg: *mut raw::c_void,
     tpcb: *mut tcp_pcb,
     p: *mut pbuf,
-    err: err_t,
+    _err: err_t,
 ) -> err_t {
     if arg.is_null() {
         warn!("tcp connection has been closed");
@@ -251,8 +263,7 @@ pub unsafe extern "C" fn tcp_recv_cb(
     err_enum_t_ERR_OK as err_t
 }
 
-#[allow(unused_variables)]
-pub extern "C" fn tcp_sent_cb(arg: *mut raw::c_void, tpcb: *mut tcp_pcb, len: u16_t) -> err_t {
+pub extern "C" fn tcp_sent_cb(arg: *mut raw::c_void, _tpcb: *mut tcp_pcb, _len: u16_t) -> err_t {
     if arg.is_null() {
         return err_enum_t_ERR_OK as err_t;
     }
@@ -261,7 +272,6 @@ pub extern "C" fn tcp_sent_cb(arg: *mut raw::c_void, tpcb: *mut tcp_pcb, len: u1
     err_enum_t_ERR_OK as err_t
 }
 
-#[allow(unused_variables)]
 pub extern "C" fn tcp_err_cb(arg: *mut raw::c_void, err: err_t) {
     if arg.is_null() {
         return;
@@ -277,8 +287,7 @@ pub extern "C" fn tcp_err_cb(arg: *mut raw::c_void, err: err_t) {
     let _ = ctx.cmd_tx.send(Cmd::PcbErr(ctx.id));
 }
 
-#[allow(unused_variables)]
-pub extern "C" fn tcp_poll_cb(arg: *mut raw::c_void, tpcb: *mut tcp_pcb) -> err_t {
+pub extern "C" fn tcp_poll_cb(arg: *mut raw::c_void, _tpcb: *mut tcp_pcb) -> err_t {
     if arg.is_null() {
         return err_enum_t_ERR_OK as err_t;
     }
@@ -287,7 +296,6 @@ pub extern "C" fn tcp_poll_cb(arg: *mut raw::c_void, tpcb: *mut tcp_pcb) -> err_
     err_enum_t_ERR_OK as err_t
 }
 
-#[allow(unused_variables)]
 pub extern "C" fn tcp_accept_cb(arg: *mut raw::c_void, newpcb: *mut tcp_pcb, err: err_t) -> err_t {
     if arg.is_null() {
         warn!("tcp listener has been closed");
@@ -497,7 +505,7 @@ impl LwipCore {
             nd6_cleanup_netif(netif_list);
             (*netif_list).mtu = mtu;
             (*netif_list).mtu6 = mtu;
-            OUTPUT_PTR = output_ctx;
+            OUTPUT_PTR.store(output_ctx, Ordering::Release);
         }
 
         // TCP listener pcb.
@@ -895,10 +903,9 @@ impl LwipCore {
         }
         self.close_listener();
         self.remove_udp();
+        let _ =
+            OUTPUT_PTR.compare_exchange(self.output_ctx, 0, Ordering::AcqRel, Ordering::Acquire);
         unsafe {
-            if OUTPUT_PTR == self.output_ctx {
-                OUTPUT_PTR = 0;
-            }
             drop(Box::from_raw(self.output_ctx as *mut OutputCtx));
         }
         self.output_ctx = 0;

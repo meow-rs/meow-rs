@@ -2,9 +2,9 @@
 //!
 //! Three match modes (checked in order):
 //!
-//! 1. Payload contains `*`: glob match against the full path (case-sensitive
-//!    on Linux/macOS; Windows paths not tested).
-//! 2. Payload starts with `/` (or `\`): prefix match against the full path.
+//! 1. Payload contains `*`: case-insensitive glob match against the full path.
+//! 2. Payload starts with `/` (or `\`): prefix match against the full path
+//!    (trailing path separators are trimmed unless the payload is the bare root).
 //!    `PROCESS-PATH,/usr/local/bin,PROXY` matches any binary under that dir.
 //!    **Divergence from upstream** — upstream (`rules/common/process.go`) uses
 //!    exact string equality only.  Class B per ADR-0002: prefix is additive
@@ -72,8 +72,12 @@ impl ProcessPathRule {
             MatchMode::Glob(re) => re.is_match(process_path),
             MatchMode::Prefix => {
                 // Exact match, or match on a path-component boundary.
-                // `/usr/bin` matches `/usr/bin/curl` but NOT `/usr/bin-extra`.
-                let payload = &*self.payload;
+                // `/usr/bin` and `/usr/bin/` both match `/usr/bin/curl`,
+                // while neither matches `/usr/bin-extra`.
+                let payload = self.payload.trim_end_matches(['/', '\\']);
+                if payload.is_empty() {
+                    return process_path.starts_with('/') || process_path.starts_with('\\');
+                }
                 if process_path == payload {
                     return true;
                 }
@@ -157,6 +161,11 @@ mod tests {
         assert!(r.match_metadata(&meta_path("/usr/local/bin/node"), &helper()));
         assert!(r.match_metadata(&meta_path("/usr/local/bin/npm"), &helper()));
         assert!(!r.match_metadata(&meta_path("/usr/bin/curl"), &helper()));
+
+        // Trailing separator trims cleanly without breaking component boundary.
+        let r_slash = ProcessPathRule::new("/usr/local/bin/", "PROXY").unwrap();
+        assert!(r_slash.match_metadata(&meta_path("/usr/local/bin/node"), &helper()));
+        assert!(!r_slash.match_metadata(&meta_path("/usr/local/bin-extra/node"), &helper()));
     }
 
     #[test]

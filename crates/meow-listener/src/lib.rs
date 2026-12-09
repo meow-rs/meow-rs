@@ -1,7 +1,9 @@
 //! Inbound protocol listeners for the meow-rs proxy kernel.
 //!
-//! Mixed, HTTP, SOCKS5, and TProxy acceptors, plus an optional TUN device
-//! inbound (feature `listener-tun`).
+//! Mixed, HTTP, SOCKS5, and TProxy/Redir acceptors, plus feature-gated TUN
+//! (`listener-tun`), Shadowsocks (`listener-shadowsocks`), WireGuard
+//! (`listener-wireguard`), AnyTLS (`listener-anytls`), and VLESS
+//! (`listener-vless`) inbounds.
 
 pub mod sniffer;
 
