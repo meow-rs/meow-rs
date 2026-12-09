@@ -1192,7 +1192,7 @@ impl MasqueWire {
     /// stack. Unknown-stream, malformed, truncated or empty datagrams
     /// drop individually with reason counters — one bad frame never
     /// poisons the session (RFC 9297's unreliable-fragment contract).
-    fn drain_datagrams(&mut self, device: &mut ChannelDevice) {
+    fn drain_datagrams(&mut self, mut device: Option<&mut ChannelDevice>) {
         loop {
             let n = match self.conn.dgram_recv(&mut self.dgram_scratch) {
                 Ok(n) => n,
@@ -1232,9 +1232,11 @@ impl MasqueWire {
                     // refcounted storage and smoltcp offers no
                     // borrowed-packet ingress; the scratch must stay
                     // reusable for the next frame.
-                    let len = packet.len();
-                    device.push_rx(Bytes::copy_from_slice(packet));
-                    self.service_bytes += len;
+                    if let Some(dev) = device.as_deref_mut() {
+                        let len = packet.len();
+                        dev.push_rx(Bytes::copy_from_slice(packet));
+                        self.service_bytes += len;
+                    }
                 }
                 Ok(_) => self.dg_unknown_stream += 1,
                 Err(_) => self.dg_malformed += 1,
@@ -1244,7 +1246,7 @@ impl MasqueWire {
 
     /// One non-blocking ingress batch. A short batch is the endpoint
     /// reporting quiet — the everyday exit.
-    fn drain_wire(&mut self, device: &mut ChannelDevice) -> usize {
+    fn drain_wire(&mut self, device: Option<&mut ChannelDevice>) -> usize {
         let mut spent = 0usize;
         for _ in 0..RX_BATCH {
             match self.socket.try_recv(&mut self.recv_buf) {
@@ -1267,10 +1269,10 @@ impl MasqueWire {
     }
 
     /// The flood loop — drain until quiet, bounded against livelock.
-    fn drain_wire_flood(&mut self, device: &mut ChannelDevice) -> usize {
+    fn drain_wire_flood(&mut self, mut device: Option<&mut ChannelDevice>) -> usize {
         let mut spent = 0usize;
         loop {
-            let got = self.drain_wire(device);
+            let got = self.drain_wire(device.as_deref_mut());
             spent += got;
             if got < RX_BATCH || spent >= RX_PASS_CAP {
                 self.rx_last_service = StdInstant::now();
@@ -1279,7 +1281,7 @@ impl MasqueWire {
         }
     }
 
-    fn rx_heartbeat(&mut self, device: &mut ChannelDevice) {
+    fn rx_heartbeat(&mut self, device: Option<&mut ChannelDevice>) {
         if self.rx_last_service.elapsed() >= RX_SERVICE_INTERVAL {
             self.drain_wire_flood(device);
         }
@@ -1939,10 +1941,28 @@ impl MasqueWire {
 
 /// The actor. Constructed by [`spawn_driver`] before the `tokio::spawn`
 /// so setup failures reach the caller — the WG pump's shape.
-pub(crate) struct MasqueDriver {
-    wire: MasqueWire,
+/// Inner smoltcp netstack + channel device, constructed once in
+/// `MasqueDriver::apply_freeze` when the session reaches `Ready` (nothing
+/// inner exists before Ready — admissions are held and pre-Ready datagrams
+/// are dropped).
+struct InnerStack {
     device: ChannelDevice,
     stack: OutboundStack,
+}
+
+/// Static full-tunnel CIDR table (`0.0.0.0/0`, `::/0`) shared across every
+/// `UdpBind` instead of re-parsing two CIDRs per bind.
+static FULL_TUNNEL_ALLOWED: std::sync::LazyLock<Arc<Vec<ipnet::IpNet>>> =
+    std::sync::LazyLock::new(|| {
+        Arc::new(vec![
+            "0.0.0.0/0".parse().expect("static"),
+            "::/0".parse().expect("static"),
+        ])
+    });
+
+pub(crate) struct MasqueDriver {
+    wire: MasqueWire,
+    inner: Option<InnerStack>,
     rx: mpsc::Receiver<MasqueMsg>,
     wake: Arc<tokio::sync::Notify>,
     verdict: ExitVerdict,
@@ -2217,37 +2237,7 @@ impl MasqueDriver {
         .map_err(|e| std::io::Error::other(format!("MASQUE QUIC setup failed: {e}")))?;
 
         let inner_mtu = input.inner_mtu.max(576);
-        let mut device = ChannelDevice::new(inner_mtu);
-        let mut iface_config = IfaceConfig::new(HardwareAddress::Ip);
-        iface_config.random_seed = rand::random();
-        let mut iface = Interface::new(iface_config, &mut device, SmolInstant::now());
-        iface.update_ip_addrs(|addrs| {
-            if let Some(ip) = input.src_v4 {
-                let _ = addrs.push(IpCidr::new(ip.into(), 32));
-            }
-            if let Some(ip) = input.src_v6 {
-                let _ = addrs.push(IpCidr::new(ip.into(), 128));
-            }
-        });
-        let stack = OutboundStack::new(
-            iface,
-            OutboundConfig {
-                label: "masque",
-                name: input.name.clone(),
-                tcp_socket_buf: input.tcp_socket_buf,
-                inner_mtu,
-                src_v4: input.src_v4.map(Into::into),
-                src_v6: input.src_v6.map(Into::into),
-                // Spec §3 session resource bounds — saturation is a
-                // local resource error, never an unbounded wait queue.
-                max_tcp: Some(128),
-                max_udp: Some(256),
-                udp_max_payload_v4: None,
-                udp_max_payload_v6: None,
-                udp_close_reaps: true,
-            },
-        );
-        let wake = stack.wake();
+        let wake = Arc::new(tokio::sync::Notify::new());
         let write_stop = input.socket.write_stop();
 
         Ok(Self {
@@ -2293,8 +2283,7 @@ impl MasqueDriver {
                 establishment_deadline: input.handshake_deadline,
                 last_wire_activity: StdInstant::now(),
             },
-            device,
-            stack,
+            inner: None,
             rx,
             wake,
             verdict,
@@ -2365,7 +2354,7 @@ impl MasqueDriver {
                 let _ = addrs.push(IpCidr::new(ip.into(), 128));
             }
         });
-        self.stack = OutboundStack::new(
+        let stack = OutboundStack::new(
             iface,
             OutboundConfig {
                 label: "masque",
@@ -2381,8 +2370,8 @@ impl MasqueDriver {
                 udp_close_reaps: true,
             },
         );
-        self.device = device;
-        self.wake = self.stack.wake();
+        self.wake = stack.wake();
+        self.inner = Some(InnerStack { device, stack });
         #[cfg(test)]
         pause_after_ready_installation_for_test();
 
@@ -2417,6 +2406,9 @@ impl MasqueDriver {
     }
 
     fn service_sockets(&mut self) {
+        let Some(inner) = &mut self.inner else {
+            return;
+        };
         let limit = if self.wire.stage == Stage::Ready {
             TCP_CONNECT_LIMIT
         } else {
@@ -2427,16 +2419,13 @@ impl MasqueDriver {
                 .saturating_duration_since(StdInstant::now())
                 .max(Duration::from_millis(1))
         };
-        let MasqueDriver {
-            wire,
-            device,
-            stack,
-            last_service_bytes,
-            ..
-        } = &mut *self;
-        stack.service_sockets(device, limit, last_service_bytes, &mut |dev| {
-            wire.rx_heartbeat(dev);
-        });
+        let wire = &mut self.wire;
+        let last_service_bytes = &mut self.last_service_bytes;
+        inner
+            .stack
+            .service_sockets(&mut inner.device, limit, last_service_bytes, &mut |dev| {
+                wire.rx_heartbeat(Some(dev));
+            });
     }
 
     fn service_yield_due(&self) -> bool {
@@ -2460,34 +2449,38 @@ impl MasqueDriver {
                 return true;
             }
         }
-        self.stack.scan_udp_offered(&self.device);
-        self.wire.drain_wire_flood(&mut self.device);
+        let Some(inner) = &mut self.inner else {
+            self.wire.drain_wire_flood(None);
+            return false;
+        };
+        inner.stack.scan_udp_offered(&inner.device);
+        self.wire.drain_wire_flood(Some(&mut inner.device));
         {
-            let MasqueDriver {
-                wire,
-                device,
-                stack,
-                ..
-            } = &mut *self;
+            let wire = &mut self.wire;
             let now = SmolInstant::now();
-            stack.poll_stack(device, now, &mut |dev| {
-                wire.rx_heartbeat(dev);
+            inner.stack.poll_stack(&mut inner.device, now, &mut |dev| {
+                wire.rx_heartbeat(Some(dev));
             });
         }
         self.service_sockets();
-        self.stack.account_udp_drops(&self.device);
-        self.wire.drain_device_tx(&mut self.device);
-        self.stack.log_socket_stats();
+        if let Some(inner) = &mut self.inner {
+            inner.stack.account_udp_drops(&inner.device);
+            self.wire.drain_device_tx(&mut inner.device);
+            inner.stack.log_socket_stats();
+        }
         false
     }
 
     fn pass_delay(&mut self, pass_bytes: usize) -> Duration {
-        if self.last_service_bytes + self.wire.service_bytes == pass_bytes
-            && self.device.rx_hold.is_empty()
-        {
+        let rx_hold_empty = self
+            .inner
+            .as_ref()
+            .is_none_or(|inner| inner.device.rx_hold.is_empty());
+        if self.last_service_bytes + self.wire.service_bytes == pass_bytes && rx_hold_empty {
             let smol = self
-                .stack
-                .poll_delay(SmolInstant::now())
+                .inner
+                .as_mut()
+                .and_then(|inner| inner.stack.poll_delay(SmolInstant::now()))
                 .unwrap_or(IDLE_SLEEP);
             smol.min(IDLE_SLEEP)
         } else {
@@ -2497,14 +2490,23 @@ impl MasqueDriver {
 
     #[cfg(test)]
     fn answer_test_udp_snapshot(&self, port: u16, reply: oneshot::Sender<TestUdpSnapshot>) {
-        let state = self
+        let Some(inner) = &self.inner else {
+            let _ = reply.send(TestUdpSnapshot {
+                sockets: 0,
+                port_in_use: false,
+                write_queue_len: None,
+                close_bit: None,
+            });
+            return;
+        };
+        let state = inner
             .stack
             .udp
             .values()
             .find(|state| state.local.port() == port);
         let _ = reply.send(TestUdpSnapshot {
-            sockets: self.stack.udp.len(),
-            port_in_use: self.stack.used_ports.contains(&port),
+            sockets: inner.stack.udp.len(),
+            port_in_use: inner.stack.used_ports.contains(&port),
             write_queue_len: state.map(|state| state.write_rx.len()),
             close_bit: state
                 .and_then(|state| state.closed.as_ref().map(|bit| bit.load(Ordering::Relaxed))),
@@ -2550,12 +2552,15 @@ impl MasqueDriver {
                 }
             }
         }
+        let Some(inner) = &mut self.inner else {
+            return;
+        };
         match msg {
             MasqueMsg::DialTcp {
                 remote,
                 display,
                 reply,
-            } => self.stack.dial_tcp(remote, display, reply),
+            } => inner.stack.dial_tcp(remote, display, reply),
             MasqueMsg::UdpBind {
                 has_v4,
                 has_v6,
@@ -2565,11 +2570,9 @@ impl MasqueDriver {
                 // routes cover everything, so the allowed table is the
                 // catch-all pair and per-datagram policy is the family
                 // check alone.
-                let allowed: Arc<Vec<ipnet::IpNet>> = Arc::new(vec![
-                    "0.0.0.0/0".parse().expect("static"),
-                    "::/0".parse().expect("static"),
-                ]);
-                self.stack.udp_bind(allowed, has_v4, has_v6, reply);
+                inner
+                    .stack
+                    .udp_bind(Arc::clone(&FULL_TUNNEL_ALLOWED), has_v4, has_v6, reply);
             }
             MasqueMsg::Shutdown => {}
             #[cfg(test)]
@@ -2756,14 +2759,16 @@ impl MasqueDriver {
                     break 'outer;
                 }
 
-                self.wire.drain_wire_flood(&mut self.device);
+                self.wire
+                    .drain_wire_flood(self.inner.as_mut().map(|inner| &mut inner.device));
 
                 // Mailbox drain — the heartbeat between items keeps the
                 // wire serviced through a dial burst, and the round cap
                 // keeps a continuously refilled command channel from
                 // postponing timers and socket service.
                 for _ in 0..MAILBOX_ROUND_CAP {
-                    self.wire.rx_heartbeat(&mut self.device);
+                    self.wire
+                        .rx_heartbeat(self.inner.as_mut().map(|inner| &mut inner.device));
                     match self.rx.try_recv() {
                         Ok(MasqueMsg::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => {
                             break 'outer
@@ -2945,7 +2950,8 @@ impl MasqueDriver {
                     r = self.wire.socket.recv(&mut self.wire.recv_buf) => match r {
                         Ok(n) => {
                             self.wire.accept_wire(n);
-                            self.wire.drain_datagrams(&mut self.device);
+                            self.wire
+                                .drain_datagrams(self.inner.as_mut().map(|inner| &mut inner.device));
                         }
                         Err(e) => {
                             let observed_at = StdInstant::now();
