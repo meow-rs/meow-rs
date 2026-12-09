@@ -737,10 +737,13 @@ nameserver:
   - udp://223.5.5.5:53                               # Plain UDP (unchanged)
 ```
 
-**DoQ (`quic://`)** is supported behind the `dns-quic` feature (bundled in
-`full` / release binaries, excluded from `minimal`). On a build without
-`dns-quic`, `quic://` is a hard error naming the missing feature — use
-`tls://` or `https://` there.
+**DoH (`https://`) and DoT (`tls://`)** are behind `dns-encrypted`, and
+**DoQ (`quic://`)** is behind `dns-quic` (both bundled in `full` / release
+binaries, both excluded from `minimal`). On a `minimal` build without those
+features, `tls://`/`https://` error naming `encrypted` and `quic://` errors
+naming `quic-dns` (`prefer-h3`/`?h3=` names `dns-quic`) — use plain
+`udp://`/`tcp://` there or rebuild with `--features dns-encrypted` /
+`--features dns-quic`.
 
 **`default-nameserver` required when encrypted upstream uses a hostname** (not
 an IP literal). If you specify `https://cloudflare-dns.com/dns-query` without
@@ -1021,9 +1024,10 @@ Most common format from public providers. Typical issues:
    ```bash
    metacubex convert-geo geosite.dat -o geosite.mrs
    ```
-5. **`quic://` nameservers** — supported in `full` / release binaries via
-   `dns-quic`; on a `minimal` build without `dns-quic`, replace with `tls://`
-   or `https://` (or enable `--features dns-quic`).
+5. **Encrypted nameservers (`tls://`, `https://`, `quic://`)** — supported in
+   `full` / release binaries via `dns-encrypted` / `dns-quic`; a `minimal`
+   build excludes both, so use plain `udp://`/`tcp://` there or rebuild with
+   `--features dns-encrypted` / `--features dns-quic`.
 6. Run `-t` to validate: `meow -f config.yaml -t`
 
 ### Type 2: Enterprise split-tunnel (nameserver-policy, IN-NAME rules)
@@ -1131,18 +1135,18 @@ These have been tested against a real subscription and confirmed working:
 
 The following are unsupported or intentionally rejected:
 
-- **`quic://` nameservers in a `minimal` build** — hard error naming `dns-quic`;
-  supported in `full` / release binaries.
+- **Encrypted DNS (`tls://`, `https://`, `quic://`) in a `minimal` build** —
+  hard error (`tls://`/`https://` name `encrypted`; `quic://` names `quic-dns`;
+  `prefer-h3`/`?h3=` names `dns-quic`); supported in `full` / release binaries.
 - **TUIC / SSH / ShadowsocksR proxies** — hard error; no adapter.
 - **AnyTLS or WireGuard proxies in a `minimal` build** — hard error; the
   `full` bundle and the release binaries support them.
 - **Snell v1/v2** — hard error; use Snell v3/v4/v5/v6.
 - **`vless` with `flow: xtls-rprx-direct`** — hard error; use `xtls-rprx-vision`.
-- **External dashboard auto-download** (`external-ui-url`) — gated behind the
-  `external-ui-download` Cargo feature (kept out of `minimal` to protect the
-  ADR-0007 size caps). Without the feature, `external-ui` / `external-ui-name`
-  still serve a pre-extracted directory at `/ui` in place of the built-in
-  dashboard.
+- **External dashboard auto-download** (`external-ui-url`) — opt-in behind the
+  `external-ui-download` Cargo feature (off by default in both `minimal` and
+  `full`). Without the feature, `external-ui` / `external-ui-name` still serve
+  a pre-extracted directory at `/ui` in place of the built-in dashboard.
 - **`dialer-proxy`** — supported for TCP via an injected `TcpDialer`, so the
   outbound's own TLS/Reality/protocol handshake runs on the tunneled stream
   (mihomo's `proxyDialer` model). Chains through any proxy or group and nests,

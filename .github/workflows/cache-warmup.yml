@@ -54,7 +54,9 @@ concurrency:
 
 jobs:
   warmup-linux:
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 to match test.yml/coverage.yml glibc for the
+    # source-compiled ssserver binary (prebuilt tarballs below are distro-agnostic).
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       # Keep in sync with the linux legs in test.yml / coverage.yml.
@@ -141,7 +143,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cargo/bin/ssserver
-          key: ssserver-${{ env.SSSERVER_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          key: ssserver-${{ env.SSSERVER_VERSION }}-ubuntu-24.04-${{ runner.arch }}
 
       - name: Set up Rust for ssserver build
         if: steps.cache-ssserver.outputs.cache-hit != 'true'
@@ -157,7 +159,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cargo/bin/ssserver
-          key: ssserver-${{ env.SSSERVER_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          key: ssserver-${{ env.SSSERVER_VERSION }}-ubuntu-24.04-${{ runner.arch }}
 
       - name: Cache sing-box binary
         id: cache-sing-box
