@@ -125,8 +125,12 @@ mod macos {
         }
     }
 
-    pub fn get_original_dst(stream: &TcpStream, listen_addr: SocketAddr) -> io::Result<SocketAddr> {
+    pub fn get_original_dst(
+        stream: &TcpStream,
+        _listen_addr: SocketAddr,
+    ) -> io::Result<SocketAddr> {
         let peer = stream.peer_addr().map_err(io::Error::other)?;
+        let local = stream.local_addr().map_err(io::Error::other)?;
 
         // We only support IPv4 currently
         let (peer_ip, peer_port) = match peer {
@@ -138,8 +142,15 @@ mod macos {
                 ));
             }
         };
-
-        let listen_port = listen_addr.port();
+        let (local_ip, local_port) = match local {
+            SocketAddr::V4(v4) => (*v4.ip(), v4.port()),
+            SocketAddr::V6(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "IPv6 transparent proxy not yet supported on macOS",
+                ));
+            }
+        };
 
         // /dev/pf is opened once and cached for the process lifetime —
         // opening it per connection cost an open/close syscall pair on
@@ -168,16 +179,13 @@ mod macos {
             port: peer_port.to_be(),
         };
 
-        // Destination: the listen address (after redirection)
-        let listen_ip = match listen_addr.ip() {
-            IpAddr::V4(v4) => v4,
-            _ => Ipv4Addr::LOCALHOST,
-        };
+        // Destination: the concrete local endpoint after pf redirection
+        // (using `stream.local_addr()` avoids `0.0.0.0` on wildcard binds).
         nl.daddr.v4 = libc::in_addr {
-            s_addr: u32::from(listen_ip).to_be(),
+            s_addr: u32::from(local_ip).to_be(),
         };
         nl.dxport = PfStateXport {
-            port: listen_port.to_be(),
+            port: local_port.to_be(),
         };
 
         let ret =

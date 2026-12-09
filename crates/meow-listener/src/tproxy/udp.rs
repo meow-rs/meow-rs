@@ -186,6 +186,7 @@ pub(super) mod flow {
                 .await
                 .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
         );
+        let _conn_guard = crate::udp_guard::ConnGuard(Arc::clone(&conn));
         // `_route` exists to pin the route-table generation across the
         // dial only — a long-lived flow must not keep its dial-time
         // generation alive across config reloads (same contract as the
@@ -213,6 +214,7 @@ pub(super) mod flow {
                 }
             }
         });
+        let _reply_guard = crate::udp_guard::AbortOnDrop(reply_task.abort_handle());
 
         let idle = sleep_until(next_deadline(udp_timeout));
         tokio::pin!(idle);
@@ -282,8 +284,7 @@ pub(super) mod flow {
             }
         };
 
-        reply_task.abort();
-        let _ = conn.close();
+        drop(_reply_guard);
         result
     }
 

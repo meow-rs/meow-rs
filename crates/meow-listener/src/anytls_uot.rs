@@ -89,6 +89,12 @@ pub(crate) async fn run_uot_stream(
             return;
         }
     };
+    if let Some(UotAddr::Domain(host, _)) = &request_dest {
+        if !meow_common::is_valid_host(host) {
+            debug!("anytls uot stream {}: invalid connect target host", io.id());
+            return;
+        }
+    }
     let reply_form = if is_connect {
         ReplyForm::Connect
     } else {
@@ -190,6 +196,15 @@ pub(crate) async fn run_uot_stream(
                         return Err(());
                     }
                 };
+                if let UotAddr::Domain(host, _) = &addr {
+                    if !meow_common::is_valid_host(host) {
+                        debug!(
+                            "anytls uot stream {}: dropping datagram with invalid target host",
+                            io.id()
+                        );
+                        continue;
+                    }
+                }
                 (UotKey::of(&addr), payload)
             };
 

@@ -6,11 +6,10 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use meow_common::atomic::{AtomicU, Uint};
 use meow_common::{
     AdapterType, ConnType, InboundRouteOverride, Metadata, Network, ProxyPacketConn,
@@ -20,9 +19,12 @@ use smol_str::SmolStr;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
+#[cfg(test)]
+pub(crate) use crate::udp_guard::CONN_QUEUE_BYTES;
+pub(crate) use crate::udp_guard::{ConnGuard, MeterCharge, QueuedPacket};
+
 pub(crate) const MAX_ASSOC_FLOWS: usize = 128;
 pub(crate) const FLOW_QUEUE: usize = 64;
-pub(crate) const CONN_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) fn now_ms() -> Uint {
@@ -42,52 +44,6 @@ pub(crate) fn touch_activity(stamp: &AtomicU) {
 pub(crate) fn elapsed_since(stamp: &AtomicU) -> Uint {
     let last = stamp.load(Ordering::Acquire);
     now_ms().wrapping_sub(last)
-}
-
-/// Atomic byte reservation against an association-wide queue meter, released
-/// on Drop whichever queueing path owns it.
-pub(crate) struct MeterCharge {
-    bytes: usize,
-    meter: Arc<AtomicUsize>,
-}
-
-impl MeterCharge {
-    pub(crate) fn acquire(meter: &Arc<AtomicUsize>, bytes: usize) -> Option<Self> {
-        // Hand-written CAS loop instead of `fetch_update`, which Rust 1.99
-        // deprecates in favour of `try_update` (newer than MSRV 1.91).
-        let mut pending = meter.load(Ordering::Relaxed);
-        loop {
-            let charged = pending.checked_add(bytes)?;
-            if charged > CONN_QUEUE_BYTES {
-                return None;
-            }
-            match meter.compare_exchange_weak(
-                pending,
-                charged,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => pending = actual,
-            }
-        }
-        Some(Self {
-            bytes,
-            meter: Arc::clone(meter),
-        })
-    }
-}
-
-impl Drop for MeterCharge {
-    fn drop(&mut self) {
-        self.meter.fetch_sub(self.bytes, Ordering::Relaxed);
-    }
-}
-
-/// One queued ingress datagram bundled with its byte-meter charge.
-pub(crate) struct QueuedPacket {
-    pub(crate) bytes: Bytes,
-    pub(crate) _charge: MeterCharge,
 }
 
 /// One live outbound UDP flow/session in a stream-multiplexed association.
@@ -134,16 +90,6 @@ pub(crate) fn evict_lru_if_full<K: Eq + Hash + Clone>(
 pub(crate) fn abort_all_flows<K>(table: &mut HashMap<K, FlowEntry>) {
     for (_, flow) in table.drain() {
         flow.kill();
-    }
-}
-
-/// RAII owner for a flow's `ProxyPacketConn`: normal return or task abort
-/// closes the conn exactly once.
-pub(crate) struct ConnGuard(pub(crate) Arc<dyn ProxyPacketConn>);
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        let _ = self.0.close();
     }
 }
 
@@ -208,6 +154,9 @@ pub(crate) async fn establish_udp_flow(
     metadata: &mut Metadata,
     claimed: Option<SocketAddr>,
 ) -> Result<EstablishedUdpFlow, String> {
+    if !metadata.host.is_empty() && !meow_common::is_valid_host(&metadata.host) {
+        return Err("invalid UDP target host".into());
+    }
     if matches!(inner.pre_handle_metadata(metadata), PreHandleVerdict::Drop) {
         return Err("unmapped fake-ip destination".into());
     }
@@ -311,5 +260,33 @@ pub(crate) async fn pump_upstream_writes(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn establish_udp_flow_rejects_invalid_host() {
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        let tunnel = meow_tunnel::Tunnel::new(resolver);
+        let mut meta = Metadata {
+            network: Network::Udp,
+            host: "a@evil.com".into(),
+            dst_port: 53,
+            ..Default::default()
+        };
+        let Err(err) = establish_udp_flow(tunnel.inner(), &mut meta, None).await else {
+            panic!("invalid UDP host must be rejected");
+        };
+        assert!(err.contains("invalid UDP target host"), "{err}");
     }
 }

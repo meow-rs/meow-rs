@@ -178,6 +178,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
             .await
             .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
     );
+    let _conn_guard = crate::udp_guard::ConnGuard(Arc::clone(&conn));
     drop(_route);
 
     // Dedicated reader: reads are never cancelled, so a stream-framed
@@ -206,8 +207,9 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
             }
         }
     });
+    let _reply_guard = crate::udp_guard::AbortOnDrop(reply_task.abort_handle());
 
-    let idle = sleep_until(TokioInstant::now() + udp_timeout);
+    let idle = sleep_until(next_deadline(udp_timeout));
     tokio::pin!(idle);
     let result = loop {
         tokio::select! {
@@ -230,7 +232,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
                     };
                     match write_result {
                         Ok(n) if n == data.len() => {
-                            idle.as_mut().reset(TokioInstant::now() + udp_timeout);
+                            idle.as_mut().reset(next_deadline(udp_timeout));
                         }
                         Ok(n) => {
                             break Err(format!(
@@ -253,7 +255,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
                     // client. Oversize replies drop inside build_reply.
                     if let Some(pkt) = build_reply(orig_dst, client, &data, inner_mtu) {
                         match inject_tx.try_send((slot, pkt)) {
-                            Ok(()) => idle.as_mut().reset(TokioInstant::now() + udp_timeout),
+                            Ok(()) => idle.as_mut().reset(next_deadline(udp_timeout)),
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 debug!("wg {in_name}: UDP reply inject queue full: dropping reply to {client}");
                             }
@@ -271,14 +273,17 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
         }
     };
 
-    // TProxy `udp_flow` cleanup (udp.rs:261): dropping the JoinHandle
-    // would *detach* the reader — it stays parked on `conn.read_packet`
-    // pinning the task, the conn's upstream session and its 64KiB
-    // buffer until the remote happens to send again. Abort it and
-    // close the conn so every exit path releases the flow fully.
-    reply_task.abort();
-    let _ = conn.close();
+    drop(_reply_guard);
     result
+}
+
+/// `Instant + Duration` panics when the deadline leaves the representable
+/// range — clamp absurd `udp-timeout` values to a far-future deadline instead
+/// of crashing the flow task.
+fn next_deadline(udp_timeout: Duration) -> TokioInstant {
+    TokioInstant::now()
+        .checked_add(udp_timeout)
+        .unwrap_or_else(|| TokioInstant::now() + Duration::from_secs(86400 * 30))
 }
 
 /// Wrap `payload` in an inner UDP datagram `from` → `to` (both same
