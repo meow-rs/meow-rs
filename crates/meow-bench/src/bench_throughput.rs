@@ -38,6 +38,34 @@ enum BulkWorker {
     Read(std::io::Result<usize>),
 }
 
+/// Complete a 1-byte echo round-trip so optimistic SOCKS5 replies and lazy
+/// outbound handshakes (TLS/VLESS/REALITY/AnyTLS) finish before throughput
+/// timing starts.
+async fn sync_tunnel_ready(
+    stream: &mut tokio::net::TcpStream,
+    echo: SocketAddr,
+) -> anyhow::Result<()> {
+    const SYNC_BYTE: u8 = 0x5A;
+    tokio::time::timeout(MSG_TIMEOUT, async {
+        stream.write_all(&[SYNC_BYTE]).await?;
+        let mut ack = [0u8; 1];
+        stream.read_exact(&mut ack).await?;
+        if ack[0] != SYNC_BYTE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "tunnel sync echo mismatch: got {:#04x}, expected {SYNC_BYTE:#04x}",
+                    ack[0]
+                ),
+            ));
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("tunnel sync to {echo} timed out after {MSG_TIMEOUT:?}"))?
+    .with_context(|| format!("tunnel sync to {echo}"))
+}
+
 /// Large transfer: write `size` bytes, read them back, using concurrent read+write.
 ///
 /// The two workers are scoped to a `JoinSet` under the transfer deadline:
@@ -50,9 +78,10 @@ async fn run_large_transfer(
     echo: SocketAddr,
     size: usize,
 ) -> anyhow::Result<(u64, f64)> {
-    let stream = socks5_connect(proxy, echo)
+    let mut stream = socks5_connect(proxy, echo)
         .await
         .with_context(|| format!("large transfer connect to {echo}"))?;
+    sync_tunnel_ready(&mut stream, echo).await?;
     let (rd, wr) = tokio::io::split(stream);
 
     let start = Instant::now();
@@ -155,6 +184,7 @@ async fn run_small_messages(
     let mut stream = socks5_connect(proxy, echo)
         .await
         .with_context(|| format!("small messages connect to {echo}"))?;
+    sync_tunnel_ready(&mut stream, echo).await?;
     let msg = vec![0xABu8; msg_size];
     let mut buf = vec![0u8; msg_size];
     let mut total_bytes = 0u64;
@@ -265,6 +295,9 @@ mod tests {
                 .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
                 .await
                 .unwrap();
+            let mut sync = [0u8; 1];
+            stream.read_exact(&mut sync).await.unwrap();
+            stream.write_all(&sync).await.unwrap();
             let mut payload = [0; 4096];
             stream.read_exact(&mut payload).await.unwrap();
             stream.write_all(&payload[..2048]).await.unwrap();
@@ -290,5 +323,42 @@ mod tests {
         );
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn large_transfer_excludes_lazy_handshake_delay_from_elapsed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            stream
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            // Simulate a 120 ms lazy outbound handshake triggered by the first payload byte.
+            let mut sync = [0u8; 1];
+            stream.read_exact(&mut sync).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            stream.write_all(&sync).await.unwrap();
+            let mut payload = vec![0u8; 4096];
+            stream.read_exact(&mut payload).await.unwrap();
+            stream.write_all(&payload).await.unwrap();
+        });
+        let wall = Instant::now();
+        let (total, elapsed) = run_large_transfer(proxy, "127.0.0.1:9".parse().unwrap(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(total, 8192);
+        assert!(wall.elapsed() >= Duration::from_millis(110));
+        assert!(
+            elapsed < 0.08,
+            "120 ms lazy handshake must not be billed into transfer elapsed: {elapsed:.4}s"
+        );
+        server.await.unwrap();
     }
 }

@@ -14,11 +14,17 @@ if [ "$DURATION" -lt 3 ]; then
     exit 1
 fi
 
-echo "=== Building meow-rs (release) ==="
-cargo build --release -p meow-app -p meow-bench
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+    echo "=== Building meow-rs (release) ==="
+    cargo build --release -p meow-app -p meow-bench
+fi
 
 RUST_BINARY="./target/release/meow"
 BENCH_BINARY="./target/release/meow-bench"
+if [ ! -x "$RUST_BINARY" ] || [ ! -x "$BENCH_BINARY" ]; then
+    echo "Release binaries missing ($RUST_BINARY / $BENCH_BINARY); unset SKIP_BUILD or build first" >&2
+    exit 1
+fi
 
 # Download Go mihomo if not provided
 if [ -z "$GO_BINARY" ]; then
@@ -129,13 +135,15 @@ mkdir -p target/bench
 # config-reload under live load LAST — a failed reload exits non-zero
 # (a regression signal that must fail the run), and ordering it last
 # keeps the footprint trend points from being skipped on that day.
+# Redirect stderr into stdout for these three invocations so `tee results.md`
+# captures their summary lines instead of leaving blank headings.
 echo ""
 echo "=== Footprint: idle connections ==="
 "$BENCH_BINARY" \
     --rust-binary "$RUST_BINARY" \
     --config config-bench.yaml \
     --only idle \
-    --output target/bench/idle.json
+    --output target/bench/idle.json 2>&1
 
 echo ""
 echo "=== Footprint: steady state ==="
@@ -144,7 +152,7 @@ echo "=== Footprint: steady state ==="
     --config config-bench.yaml \
     --only steady \
     --duration "$DURATION" \
-    --output target/bench/steady.json
+    --output target/bench/steady.json 2>&1
 
 # The idle leg (10k held conns) and the steady leg (tight conn churn)
 # leave both ends of every loopback conn in TIME_WAIT.  macOS allocates
@@ -166,7 +174,7 @@ echo "=== Config-reload workload ==="
     --reload-config config-bench-reload.yaml \
     --duration "$DURATION" \
     --reloads 10 \
-    --output target/bench/reload.json
+    --output target/bench/reload.json 2>&1
 
 echo ""
 echo "Results saved to target/bench/"

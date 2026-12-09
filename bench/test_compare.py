@@ -1205,6 +1205,77 @@ class CompareTest(unittest.TestCase):
             )
             self.assertIn("anchor: compared 34 metric(s); 2 drift(s) beyond thresholds", proc.stdout)
 
+    def test_direct_only_dns_and_binary_size_metrics_compare_without_proxied_duplication(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                run_dir = history / f"bench-daily-{100 + i}-1"
+                doc = results_doc()
+                doc["rust"]["dns"] = {"qps": 20000.0, "p99_us": 50.0}
+                doc["rust"]["binary_size_bytes"] = 20_000_000
+                doc["rust_proxied"]["binary_size_bytes"] = 20_000_000
+                write_run(run_dir, results=doc)
+            curr_doc = results_doc()
+            curr_doc["rust"]["dns"] = {"qps": 15000.0, "p99_us": 50.0}
+            curr_doc["rust"]["binary_size_bytes"] = 20_000_000
+            curr_doc["rust_proxied"]["binary_size_bytes"] = 20_000_000
+            current = write_run(root / "current", results=curr_doc)
+
+            proc = run_compare(history, current, "--threshold", "0.20")
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("DNS QPS", proc.stdout)
+            self.assertIn("DNS p99 (µs)", proc.stdout)
+            self.assertIn("binary size (bytes)", proc.stdout)
+            self.assertNotIn("proxied: binary size", proc.stdout)
+            self.assertIn("- DNS QPS", proc.stdout)
+
+    def test_rust_go_ratio_and_criterion_sections_render_informational_deltas(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                run_dir = history / f"bench-daily-{200 + i}-1"
+                doc = results_doc(gbps=10.0)
+                doc["go"] = {
+                    "throughput": [{"label": "64 MB x 1", "gbps": 10.0}],
+                    "latency": {"p50_us": 100.0, "p99_us": 200.0},
+                    "conn_rate": {"connections_per_sec": 1000.0},
+                }
+                write_run(run_dir, results=doc)
+                (run_dir / "criterion.txt").write_text(
+                    "ipcidr_ruleset/hit_10k  time:   [1.90 ns 2.00 ns 2.10 ns]\n"
+                    "rule_scan/hit_last/200\n"
+                    "                        time:   [1.90 µs 2.00 µs 2.10 µs]\n",
+                    encoding="utf-8",
+                )
+            curr_doc = results_doc(gbps=12.0)
+            curr_doc["go"] = {
+                "throughput": [{"label": "64 MB x 1", "gbps": 10.0}],
+                "latency": {"p50_us": 100.0, "p99_us": 200.0},
+                "conn_rate": {"connections_per_sec": 1000.0},
+            }
+            curr_dir = root / "current"
+            current = write_run(curr_dir, results=curr_doc)
+            (curr_dir / "criterion.txt").write_text(
+                "ipcidr_ruleset/hit_10k  time:   [1.40 ns 1.50 ns 1.60 ns]\n"
+                "rule_scan/hit_last/200\n"
+                "                        time:   [2.90 µs 3.00 µs 3.10 µs]\n",
+                encoding="utf-8",
+            )
+
+            proc = run_compare(history, current, "--threshold", "0.20")
+
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("VM-normalized Rust/Go ratio", proc.stdout)
+            self.assertIn("1.00x      1.20x   +20.0%", proc.stdout)
+            self.assertIn("Criterion micro-benches (informational, 2 benchmarks vs 3 prior run(s); 1 faster, 1 slower beyond 20%)", proc.stdout)
+            self.assertIn("ipcidr_ruleset/hit_10k", proc.stdout)
+            self.assertIn("rule_scan/hit_last/200", proc.stdout)
+            # Criterion is informational and must not fail the main PASS status.
+            self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -189,11 +189,17 @@ fn render_vless_users(out: &mut String) {
 /// Outer-server config: common header, the `outer-in` listener on `O`,
 /// one server protocol fragment, the TLS identity or REALITY security
 /// block, and the all-DIRECT rule.
+///
+/// When `disable_reality_mimic` is true (meow-rs rows), REALITY v2
+/// dial-first cover mirroring is turned off (`mimic.mode: off`) so the
+/// comparison against mihomo's REALITY v1 server measures apples-to-apples
+/// protocol overhead without the 15 ms dial-first quiescence window.
 fn render_outer_server(
     leg: &Leg,
     outer_port: u16,
     cover_port: u16,
     identity: &RunIdentity,
+    disable_reality_mimic: bool,
 ) -> String {
     let mut out = String::new();
     render_header(&mut out);
@@ -222,6 +228,10 @@ fn render_outer_server(
             );
             let _ = writeln!(out, "      short-id: [\"{REALITY_SHORT_ID}\"]");
             let _ = writeln!(out, "      server-names: [bench.test]");
+            if disable_reality_mimic {
+                let _ = writeln!(out, "      mimic:");
+                let _ = writeln!(out, "        mode: off");
+            }
         }
     }
     out.push_str("rules: [\"MATCH,DIRECT\"]\n");
@@ -475,7 +485,13 @@ async fn run_pair_inner(
     let client_home = ctx.pair_dir.join("client-home");
     write_config(
         &server_home,
-        &render_outer_server(leg, o, cover_addr.map_or(0, |a| a.port()), ctx.identity),
+        &render_outer_server(
+            leg,
+            o,
+            cover_addr.map_or(0, |a| a.port()),
+            ctx.identity,
+            ctx.impl_index == 0,
+        ),
     )?;
     write_config(&client_home, &render_client(leg, m, o, s, ctx.identity))?;
 
@@ -943,7 +959,7 @@ mod tests {
     fn tls_legs_render_pem_identity_without_reality() {
         let id = identity();
         for leg in LEGS.iter().filter(|l| l.outer != Outer::VlessReality) {
-            let server = render_outer_server(leg, 17901, 40000, &id);
+            let server = render_outer_server(leg, 17901, 40000, &id, true);
             assert!(
                 server.contains("    certificate: |\n"),
                 "{}: server missing cert block",
@@ -1015,7 +1031,7 @@ mod tests {
             "the plain and the chained VLESS/REALITY rows, in matrix order"
         );
         for leg in reality {
-            let server = render_outer_server(leg, 17901, 44321, &id);
+            let server = render_outer_server(leg, 17901, 44321, &id, false);
             for needle in [
                 "    reality-config:\n",
                 "      dest: \"127.0.0.1:44321\"\n",
@@ -1029,6 +1045,17 @@ mod tests {
                     leg.slug
                 );
             }
+            assert!(
+                !server.contains("mimic:"),
+                "{}: mihomo reality server must not render meow-only mimic block",
+                leg.slug
+            );
+            let meow_server = render_outer_server(leg, 17901, 44321, &id, true);
+            assert!(
+                meow_server.contains("      mimic:\n        mode: off\n"),
+                "{}: meow reality server must disable dial-first mimic for v1 parity",
+                leg.slug
+            );
             assert!(
                 !server.contains("certificate"),
                 "{}: reality server must not render the PEM identity",
@@ -1065,12 +1092,12 @@ mod tests {
     #[test]
     fn users_shape_is_map_for_anytls_and_list_for_vless() {
         let id = identity();
-        let anytls = render_outer_server(&LEGS[0], 17901, 40000, &id);
+        let anytls = render_outer_server(&LEGS[0], 17901, 40000, &id, true);
         assert!(anytls.contains("    users: {bench: bench-anytls-local}\n"));
         assert!(!anytls.contains("username"));
 
         for leg in LEGS.iter().filter(|l| l.outer != Outer::Anytls) {
-            let server = render_outer_server(leg, 17901, 40000, &id);
+            let server = render_outer_server(leg, 17901, 40000, &id, false);
             assert!(
                 server.contains("    users:\n      - username: bench\n"),
                 "{}: vless users list",
@@ -1130,6 +1157,9 @@ mod tests {
                 .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
                 .await
                 .unwrap();
+            let mut sync = [0u8; 1];
+            stream.read_exact(&mut sync).await.unwrap();
+            stream.write_all(&sync).await.unwrap();
             let mut payload = [0; 4096];
             stream.read_exact(&mut payload).await.unwrap();
             stream.write_all(&payload[..2048]).await.unwrap();

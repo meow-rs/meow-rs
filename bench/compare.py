@@ -44,6 +44,28 @@ METRICS = [
     ("rss_load_bytes",                "RSS load (bytes)",     False),
 ]
 
+# Metrics recorded only on the primary direct `rust` leg (avoid duplicating
+# `binary_size_bytes` on `rust_proxied`, and DNS is only measured on `rust`).
+DIRECT_ONLY_METRICS = [
+    ("dns.qps",                       "DNS QPS",              True),
+    ("dns.p99_us",                    "DNS p99 (µs)",         False),
+    ("binary_size_bytes",             "binary size (bytes)",  False),
+]
+
+CRITERION_UNIT_NS = {
+    "ps": 1e-3,
+    "ns": 1.0,
+    "µs": 1e3,
+    "us": 1e3,
+    "ms": 1e6,
+    "s": 1e9,
+}
+CRITERION_TIME_RE = re.compile(
+    r"time:\s+\[\s*([0-9]+(?:\.[0-9]+)?)\s+(ps|ns|µs|us|ms|s)\s+"
+    r"([0-9]+(?:\.[0-9]+)?)\s+(ps|ns|µs|us|ms|s)\s+"
+    r"([0-9]+(?:\.[0-9]+)?)\s+(ps|ns|µs|us|ms|s)\s*\]"
+)
+
 THROUGHPUT_LABEL = "64 MB x 1"
 SIDECAR_ROLLING_THRESHOLD = 0.20
 ANCHOR_BYTES_PER_CONN_THRESHOLD = 0.10
@@ -316,6 +338,12 @@ def candidate_json_files(baseline, current_path):
     return dedupe_retry_artifacts(files)
 
 
+def leg_metrics(key):
+    if key == "rust":
+        return METRICS + DIRECT_ONLY_METRICS
+    return METRICS
+
+
 def load_baseline_rust(baseline, current_path=None, key="rust"):
     """Return the baseline object (``rust`` / ``rust_proxied``) to compare
     ``current[key]`` against."""
@@ -347,7 +375,7 @@ def load_baseline_rust(baseline, current_path=None, key="rust"):
         print(f"  - {f}")
 
     base = {}
-    for path, _label, _hib in METRICS:
+    for path, _label, _hib in leg_metrics(key):
         vals = [
             v
             for o in rusts
@@ -372,9 +400,9 @@ def load_baseline_rust(baseline, current_path=None, key="rust"):
     return base
 
 
-def compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions):
+def compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions, metrics=METRICS):
     """Append one leg's metric rows; `prefix` labels proxied vs direct."""
-    for path, label, higher_is_better in METRICS:
+    for path, label, higher_is_better in metrics:
         base_val = get_nested(base_obj, path)
         curr_val = get_nested(curr_obj, path)
         if base_val is None or curr_val is None or base_val == 0:
@@ -811,6 +839,180 @@ def compare_anchor(anchor_path, current, current_path):
     return compared
 
 
+def parse_criterion_file(path):
+    """Parse Criterion text output into ``{bench_name: median_ns}``."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+
+    results = {}
+    pending_name = None
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        if not line:
+            pending_name = None
+            continue
+        match = CRITERION_TIME_RE.search(line)
+        if match:
+            prefix = line[: match.start()].strip()
+            name = prefix if prefix else pending_name
+            pending_name = None
+            if not name:
+                continue
+            median_val = float(match.group(3))
+            unit = match.group(4)
+            scale = CRITERION_UNIT_NS.get(unit)
+            if scale is not None and math.isfinite(median_val) and median_val > 0:
+                results[name] = median_val * scale
+            continue
+        if not raw_line[0].isspace() and not raw_line.startswith(
+            ("Found ", "Benchmarking ", "Warning:", "Gnuplot", "running ")
+        ):
+            pending_name = line.strip()
+        else:
+            pending_name = None
+    return results
+
+
+def format_ns(ns):
+    if ns >= 1e6:
+        return f"{ns / 1e6:.2f} ms"
+    if ns >= 1e3:
+        return f"{ns / 1e3:.2f} µs"
+    return f"{ns:.2f} ns"
+
+
+def compare_criterion(baseline_path, current_path, threshold):
+    """Print informational day-over-day Criterion micro-bench summary."""
+    curr_file = Path(current_path).parent / "criterion.txt"
+    curr_benches = parse_criterion_file(curr_file)
+    if not curr_benches:
+        return
+
+    prior_maps = []
+    for res_file in prior_result_files(baseline_path, current_path):
+        parsed = parse_criterion_file(Path(res_file).parent / "criterion.txt")
+        if parsed:
+            prior_maps.append(parsed)
+    if not prior_maps:
+        return
+
+    compared = []
+    faster = 0
+    slower = 0
+    for name, curr_ns in sorted(curr_benches.items()):
+        hist = [m[name] for m in prior_maps if name in m]
+        if not hist:
+            continue
+        base_ns = statistics.median(hist)
+        if base_ns <= 0:
+            continue
+        delta = (curr_ns - base_ns) / base_ns
+        if delta <= -threshold:
+            faster += 1
+        elif delta >= threshold:
+            slower += 1
+        compared.append((name, base_ns, curr_ns, delta))
+
+    if not compared:
+        return
+
+    print(
+        f"\nCriterion micro-benches (informational, {len(compared)} benchmarks vs "
+        f"{len(prior_maps)} prior run(s); {faster} faster, {slower} slower beyond {threshold * 100:.0f}%):"
+    )
+    movers = [row for row in compared if abs(row[3]) >= min(0.10, threshold)]
+    movers.sort(key=lambda row: abs(row[3]), reverse=True)
+    if not movers:
+        print("  all micro-benchmarks within +/-10% of prior median")
+        return
+    print(f"{'Benchmark':<44} {'Baseline':>12} {'Current':>12} {'Delta':>8}")
+    print("-" * 80)
+    for name, base_ns, curr_ns, delta in movers[:25]:
+        print(f"{name:<44} {format_ns(base_ns):>12} {format_ns(curr_ns):>12} {delta * 100:>+7.1f}%")
+
+
+def extract_ratio_value(leg_obj, path, tp_label=None):
+    if not isinstance(leg_obj, dict):
+        return None
+    val = get_throughput(leg_obj, tp_label) if tp_label else get_nested(leg_obj, path)
+    return float(val) if usable_number(val) and val > 0 else None
+
+
+def compare_rust_go_ratios(baseline_path, current_path, current):
+    """Print informational same-run Rust/Go ratio deltas to separate code moves from VM variance."""
+    prior_docs = []
+    for res_file in prior_result_files(baseline_path, current_path):
+        doc, err = load_json_status(res_file)
+        if err is None and doc is not None:
+            prior_docs.append(doc)
+    if not prior_docs:
+        return
+
+    pairs = [
+        ("rust", "go", "", [
+            ("throughput", THROUGHPUT_LABEL, "throughput 64 MB x 1"),
+            ("conn_rate.connections_per_sec", None, "conn_rate"),
+            ("latency.p50_us", None, "latency p50"),
+            ("dns.qps", None, "DNS QPS"),
+        ]),
+        ("rust_proxied", "go_proxied", "proxied: ", [
+            ("throughput", THROUGHPUT_LABEL, "throughput 64 MB x 1"),
+            ("conn_rate.connections_per_sec", None, "conn_rate"),
+            ("latency.p99_us", None, "latency p99"),
+            ("rss_load_bytes", None, "RSS load"),
+        ]),
+    ]
+    for rust_key, prefix in SERVER_INBOUND_LEGS:
+        go_key = "go_" + rust_key[len("rust_"):]
+        pairs.append(
+            (
+                rust_key,
+                go_key,
+                prefix,
+                [
+                    ("throughput", THROUGHPUT_LABEL, "throughput 64 MB x 1"),
+                    ("latency.p50_us", None, "latency p50"),
+                    ("latency.p99_us", None, "latency p99"),
+                ],
+            )
+        )
+
+    ratio_rows = []
+    for rust_key, go_key, prefix, specs in pairs:
+        curr_r = current.get(rust_key)
+        curr_g = current.get(go_key)
+        if not (isinstance(curr_r, dict) and isinstance(curr_g, dict)):
+            continue
+        for path, tp_label, label in specs:
+            cr = extract_ratio_value(curr_r, path, tp_label)
+            cg = extract_ratio_value(curr_g, path, tp_label)
+            if cr is None or cg is None:
+                continue
+            curr_ratio = cr / cg
+            base_ratios = []
+            for doc in prior_docs:
+                br = extract_ratio_value(doc.get(rust_key), path, tp_label)
+                bg = extract_ratio_value(doc.get(go_key), path, tp_label)
+                if br is not None and bg is not None:
+                    base_ratios.append(br / bg)
+            if not base_ratios:
+                continue
+            base_ratio = statistics.median(base_ratios)
+            delta = (curr_ratio - base_ratio) / base_ratio * 100.0
+            ratio_rows.append((f"{prefix}{label}", base_ratio, curr_ratio, delta))
+
+    if not ratio_rows:
+        return
+
+    print("\nVM-normalized Rust/Go ratio (informational — cancels runner CPU SKU drift):")
+    print(f"{'Metric (Rust/Go)':<44} {'Base R/G':>10} {'Curr R/G':>10} {'Delta':>8}")
+    print("-" * 76)
+    for label, base_ratio, curr_ratio, delta in ratio_rows:
+        print(f"{label:<44} {base_ratio:>9.2f}x {curr_ratio:>9.2f}x {delta:>+7.1f}%")
+
+
 def compare(baseline_path, current_path, threshold, anchor_path=None):
     with open(current_path) as f:
         current = json.load(f)
@@ -825,7 +1027,15 @@ def compare(baseline_path, current_path, threshold, anchor_path=None):
         base_obj = load_baseline_rust(baseline_path, current_path, key=key)
         curr_obj = current.get(key) or {}
         before = len(rows)
-        compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions)
+        compare_leg(
+            base_obj,
+            curr_obj,
+            prefix,
+            threshold,
+            rows,
+            regressions,
+            metrics=leg_metrics(key),
+        )
         if curr_obj and len(rows) == before:
             print(f"note: '{key}' present in current run but no baseline data — skipped")
         if not curr_obj and base_obj:
@@ -839,6 +1049,9 @@ def compare(baseline_path, current_path, threshold, anchor_path=None):
     for label, base, curr, pct, flag in rows:
         marker = " <-- REGRESSION" if flag == "REGRESSED" else ""
         print(f"{label:<35} {base:>12.2f} {curr:>12.2f} {pct:>+7.1f}%  {flag}{marker}")
+
+    compare_rust_go_ratios(baseline_path, current_path, current)
+    compare_criterion(baseline_path, current_path, threshold)
 
     print()
     anchor_compared = 0
