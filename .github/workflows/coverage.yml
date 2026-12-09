@@ -86,7 +86,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/ssserver
-          key: ssserver-${{ env.SSSERVER_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          key: ssserver-${{ env.SSSERVER_VERSION }}-ubuntu-24.04-${{ runner.arch }}
 
       - name: Install ssserver
         if: steps.cache-ssserver.outputs.cache-hit != 'true'

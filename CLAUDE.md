@@ -70,7 +70,7 @@ The workspace has 17 crates (see also [ADR-0009](docs/adr/0009-cleanup-scope.md)
 |-------|---------|
 | `meow-common` | Core traits and types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`) — the "contracts" crate |
 | `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-anytls` | Vendored fork of `anytls-rs` (lib name `anytls_rs`); MIT-licensed, in-tree to provide `Stream::close()` (see [#262](https://github.com/meow-rs/meow-rs/issues/262)). Pulled in only by `meow-proxy`'s opt-in `anytls` feature |
+| `meow-anytls` | Vendored fork of `anytls-rs` (lib name `anytls_rs`); MIT-licensed, in-tree to provide `Stream::close()` (see [#262](https://github.com/meow-rs/meow-rs/issues/262)). Pulled in by `meow-proxy`'s opt-in `anytls` feature and `meow-listener`'s `listener-anytls` |
 | `meow-lwip` | Vendored fork of `lwip` (madeye/lwip); MIT/Apache-2.0 bindings over BSD-3 lwIP C sources, in-tree because crates.io forbids `git` deps. Lib name `lwip`; pulled in only by `meow-listener`'s `listener-tun` feature |
 | `meow-wireguard` | Vendored fork of `boringtun` 0.7.1 (BSD-3, Cloudflare): `noise/` + serialization only, `ring` patched onto workspace RustCrypto crates — see `PATCHES.md` for the replay list. Pulled in by `meow-proxy`'s opt-in `wireguard` feature and `meow-listener`'s `listener-wireguard` |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard adapters/listeners (channel-backed smoltcp `Device`, per-conn `WgStream` AsyncRead/AsyncWrite shim, queue/buffer constants, endpoint `SO_RCVBUF` enlarger); consumed by `meow-proxy`'s opt-in `wireguard` feature and the WG inbound listener |
@@ -121,7 +121,7 @@ The `tun:` config section (issue #326, feature `listener-tun`, in the `full` bun
 
 1. Implement `ProxyAdapter` trait in a new file under `meow-proxy/src/`
 2. Add the adapter type variant to `AdapterType` enum in `meow-common/src/adapter_type.rs`
-3. Register parsing in `meow-config/src/lib.rs` proxy config section
+3. Register parsing in `meow-config/src/proxy_parser.rs` (or a protocol submodule under `meow-config/src/proxy_parser/`)
 
 ### Adding New Rule Types
 
@@ -230,8 +230,8 @@ cargo test -p meow-config --no-default-features --test wireguard_listener_config
 # `ss`-only meow-config: locks the "reserved plugin names never fall back
 # to the external spawn path" contract and the compiled-out-name dead-
 # placeholder pins (they compile only in this feature set); mirrors the
-# CI leg "meow-config ss-only unit tests" in the features job. The
-# meow-proxy leg underneath pins the adapter-side reserved-name guard.
+# CI leg `features (transport, dns, config ss-only)`. The meow-proxy leg
+# underneath pins the adapter-side reserved-name guard.
 cargo test -p meow-config --no-default-features --features ss --lib
 cargo test -p meow-proxy --no-default-features --features ss --lib
 
@@ -242,9 +242,10 @@ cargo test -p meow-proxy --no-default-features --features ss --lib
 cargo test --lib --bin meow --bin meow-bench --bin meow-cli \
   --test socks5_udp_user --test ss_listener_integration --test host_validation \
   --test direct_udp_binding --test socket_factory_snapshot \
-  --test common_test --test dns_cache_test --test dns_response_rules --test config_test \
+  --test common_test --test dns_cache_test --test dns_response_rules \
+  --test proxy_routed_dns --test config_test \
   --test tun_config_test --test sniffer_config_test --test dialer_proxy_group \
-  --test statistics_test --test rules_test \
+  --test statistics_test --test rule_target_missing_falls_back_visibly --test rules_test \
   --test api_test --test api_endpoint_test --test api_logs_ws_test --test meow_cli_test \
   --test raii_guard_test --test http_connection_close \
   --test config_persistence_test --test systemd_config_test \
@@ -344,7 +345,7 @@ Four ADRs define the quantitative bar for this codebase:
 
 Any PR touching these types **must** include before/after byte counts (from `-Zprint-type-sizes`) in the commit body:
 
-- `Metadata` (`crates/meow-common/src/metadata.rs`) — M2 baseline 272 B struct / heap via SmolStr
+- `Metadata` (`crates/meow-common/src/metadata.rs`) — M2 baseline 272 B, reduced to 224 B in #1119 / heap via SmolStr
 - `ConnectionInfo` (`crates/meow-tunnel/src/statistics.rs`) — M2 exit 120 B
 - `UdpSession` (`crates/meow-tunnel/src/udp.rs`) — M2 exit 40 B
 - DNS `CacheEntry` / `ReverseEntry` (`crates/meow-dns/src/cache.rs`) — M2 exit 72 B per `CacheEntry` (the LRU `.val`; full `LruEntry` slot incl. key + links is ~104 B on macOS)

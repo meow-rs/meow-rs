@@ -150,7 +150,7 @@ The workspace has 17 crates:
 |-------|---------|
 | `meow-common` | Core traits and types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`) — the "contracts" crate |
 | `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-anytls` | Vendored `anytls-rs` fork (lib name `anytls_rs`) for `Stream::close()`, gated behind `anytls` |
+| `meow-anytls` | Vendored `anytls-rs` fork (lib name `anytls_rs`) for `Stream::close()`, gated behind `anytls` (`meow-proxy`) and `listener-anytls` (`meow-listener`) |
 | `meow-lwip` | Vendored `lwip` fork (lib name `lwip`) for TUN TCP/UDP stack, gated behind `listener-tun` |
 | `meow-wireguard` | Vendored `boringtun` fork (Noise handshake + packet framing) over workspace RustCrypto |
 | `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard outbound and inbound listeners |
@@ -185,7 +185,7 @@ Feature-gated server inbounds live in `meow-listener`: WireGuard (`listener-wire
 
 1. Implement `ProxyAdapter` trait in a new file under `meow-proxy/src/`
 2. Add the adapter type variant to `AdapterType` enum in `meow-common/src/adapter_type.rs`
-3. Register parsing in `meow-config/src/lib.rs` proxy config section
+3. Register parsing in `meow-config/src/proxy_parser.rs` (or a protocol submodule under `meow-config/src/proxy_parser/`)
 
 ### Adding New Rule Types
 

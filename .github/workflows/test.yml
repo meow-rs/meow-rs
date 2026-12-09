@@ -187,7 +187,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/ssserver
-          key: ssserver-${{ env.SSSERVER_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          key: ssserver-${{ env.SSSERVER_VERSION }}-ubuntu-24.04-${{ runner.arch }}
 
       - name: Install ssserver
         if: steps.cache-ssserver.outputs.cache-hit != 'true'
@@ -971,8 +971,13 @@ jobs:
         if: steps.cache-nextest.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@nextest
 
-      # Compiles only the curated targets below (skipping `cargo build --tests`,
-      # which previously linked dozens of unused Linux/Docker test binaries).
+      # Compile-check every test target on Darwin (without linking unused
+      # Linux/Docker integration binaries) so macOS-specific cfg paths in
+      # non-smoke integration tests stay covered.
+      - name: Check all test targets (macos)
+        run: cargo check --tests
+
+      # Compiles and links only the curated targets below.
       - name: Core smoke tests
         run: |
           export MEOW_TEST_OUTBOUND_INTERFACE="$(route -n get default | awk '/interface:/ {print $2}')"
