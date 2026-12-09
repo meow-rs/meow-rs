@@ -1270,16 +1270,30 @@ fn build_config(mode: &QuicMode, extra_roots: &[Vec<u8>]) -> Result<quiche::Conf
     Ok(config)
 }
 
-/// Seed the BoringSSL verify store with the Mozilla bundle (plus any
+/// Parsed Mozilla root certificates, cached once per process so QUIC
+/// reconnects clone refcounted `X509` handles instead of re-parsing ~140 DER
+/// certificates on every handshake.
+fn mozilla_roots() -> &'static [boring::x509::X509] {
+    static ROOTS: std::sync::OnceLock<Vec<boring::x509::X509>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .map(|cert| {
+                boring::x509::X509::from_der(cert.as_ref())
+                    .expect("webpki_root_certs: invalid CA cert")
+            })
+            .collect()
+    })
+}
+
+/// Seed the BoringSSL verify store with the cached Mozilla bundle (plus any
 /// test-only extra roots).
 fn seed_roots(ssl: &mut SslContextBuilder, extra_roots: &[Vec<u8>]) -> Result<(), ClientError> {
     let mut store = boring::x509::store::X509StoreBuilder::new()
         .map_err(|e| ClientError::Tls(format!("X509StoreBuilder: {e}")))?;
-    for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        let x509 = boring::x509::X509::from_der(cert.as_ref())
-            .map_err(|e| ClientError::Tls(format!("root cert parse: {e}")))?;
+    for x509 in mozilla_roots() {
         store
-            .add_cert(x509)
+            .add_cert(x509.clone())
             .map_err(|e| ClientError::Tls(format!("root store add_cert: {e}")))?;
     }
     for der in extra_roots {

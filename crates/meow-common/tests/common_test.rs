@@ -301,8 +301,6 @@ fn test_metadata_pure_clears_extra_fields() {
         process_path: "/usr/bin/curl".into(),
         uid: Some(1000),
         dscp: Some(46),
-        src_geo_ip: vec!["US".into()],
-        dst_geo_ip: vec!["DE".into()],
         sniff_host: "sniffed.com".into(),
         in_name: "mixed-in".into(),
         in_port: 7890,
@@ -328,12 +326,14 @@ fn test_metadata_pure_clears_extra_fields() {
     assert_eq!(pure.dscp, Some(46));
 
     // Cleared fields
-    assert!(pure.src_geo_ip.is_empty());
-    assert!(pure.dst_geo_ip.is_empty());
     assert!(pure.sniff_host.is_empty());
     assert!(pure.in_name.is_empty());
     assert_eq!(pure.in_port, 0);
     assert!(pure.special_route.is_none());
+    // Zero-sized JSON compat fields still emit empty arrays for dashboards.
+    let json = serde_json::to_value(&pure).unwrap();
+    assert_eq!(json["sourceGeoIP"], serde_json::json!([]));
+    assert_eq!(json["destinationGeoIP"], serde_json::json!([]));
     // `internal` is a property of the traffic, not the inbound — it must
     // survive the sanitizing copy so usage accounting still skips it.
     assert!(pure.internal);
@@ -562,7 +562,11 @@ fn test_error_from_io() {
 /// stamps its own copy), so it cannot fold into the clones-shared
 /// `flow_lookup` payload; an inline `Option<SmolStr>` would instead
 /// cost every flow 24 B for a field rematch flows alone carry.
+/// 272 → 224 B: `src_geo_ip`/`dst_geo_ip` (2 × `Vec<SmolStr>`, 48 B on every
+/// flow, never written or read in production) replaced with zero-sized
+/// `EmptyGeoIp` JSON compatibility markers (`"sourceGeoIP": []` /
+/// `"destinationGeoIP": []`).
 #[test]
-fn metadata_stays_272_bytes() {
-    assert_eq!(std::mem::size_of::<meow_common::Metadata>(), 272);
+fn metadata_stays_224_bytes() {
+    assert_eq!(std::mem::size_of::<meow_common::Metadata>(), 224);
 }

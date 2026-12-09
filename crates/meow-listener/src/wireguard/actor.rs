@@ -1851,14 +1851,16 @@ impl WgActor {
             let mut prefix = prefix;
             if let Some(rt) = &sniffer {
                 crate::sniffer::prefill_host(&inner.resolver(), &mut metadata);
-                let deadline = TokioInstant::now() + rt.timeout();
-                let mut chunk = [0u8; 2048];
-                while prefix.len() < STREAM_SNIFF_GATHER_MAX
-                    && crate::sniffer::tls_record_incomplete(&prefix)
-                {
-                    match timeout_at(deadline, stream.read(&mut chunk)).await {
-                        Ok(Ok(n)) if n > 0 => prefix.extend_from_slice(&chunk[..n]),
-                        _ => break,
+                if rt.wants_tls(&metadata) {
+                    let deadline = TokioInstant::now() + rt.timeout();
+                    let mut chunk = [0u8; 2048];
+                    while prefix.len() < STREAM_SNIFF_GATHER_MAX
+                        && crate::sniffer::tls_record_incomplete(&prefix)
+                    {
+                        match timeout_at(deadline, stream.read(&mut chunk)).await {
+                            Ok(Ok(n)) if n > 0 => prefix.extend_from_slice(&chunk[..n]),
+                            _ => break,
+                        }
                     }
                 }
                 rt.sniff_bytes(&prefix, &mut metadata);

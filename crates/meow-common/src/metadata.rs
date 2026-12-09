@@ -7,12 +7,33 @@ use std::sync::Arc;
 
 // M2 layout change (ADR-0011 T1/T4/T5):
 //   String fields → SmolStr (inline ≤23 B, heap-backed above that)
-//   Vec<String> geo-IP fields → Vec<SmolStr> (same 24-B struct, cheaper elements)
+//   dead Vec<SmolStr> geo-IP fields → zero-sized EmptyGeoIp JSON markers (-48 B)
 //   Option<String> in_user → Option<SmolStr>
 //   special_proxy/special_rules (2 × SmolStr, 48 B on every flow for a
 //   per-listener feature) → special_route: Option<Arc<InboundRouteOverride>>
 //   (8 B, allocated only where a named listener carries the override)
 // Breaking change permitted per ADR-0009 §"Public-API stability stance".
+
+/// Zero-sized JSON compatibility marker for `sourceGeoIP`/`destinationGeoIP`
+/// on [`Metadata`]: serializes as `[]` for third-party `/connections`
+/// dashboards and accepts any incoming JSON value on deserialize without
+/// occupying space on [`Metadata`] (ADR-0011).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EmptyGeoIp;
+
+impl Serialize for EmptyGeoIp {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        serializer.serialize_seq(Some(0))?.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for EmptyGeoIp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Metadata {
@@ -55,10 +76,12 @@ pub struct Metadata {
         deserialize_with = "dscp_json::deserialize"
     )]
     pub dscp: Option<u8>,
-    #[serde(rename = "sourceGeoIP")]
-    pub src_geo_ip: Vec<SmolStr>,
-    #[serde(rename = "destinationGeoIP")]
-    pub dst_geo_ip: Vec<SmolStr>,
+    #[doc(hidden)]
+    #[serde(rename = "sourceGeoIP", default)]
+    pub src_geo_ip: EmptyGeoIp,
+    #[doc(hidden)]
+    #[serde(rename = "destinationGeoIP", default)]
+    pub dst_geo_ip: EmptyGeoIp,
     #[serde(rename = "sniffHost")]
     pub sniff_host: SmolStr,
     #[serde(rename = "inboundName")]
@@ -231,7 +254,6 @@ impl Metadata {
     pub fn swap_src_dst(&mut self) {
         std::mem::swap(&mut self.src_ip, &mut self.dst_ip);
         std::mem::swap(&mut self.src_port, &mut self.dst_port);
-        std::mem::swap(&mut self.src_geo_ip, &mut self.dst_geo_ip);
     }
 
     /// The listener `proxy:` override this flow carries (upstream
@@ -309,8 +331,8 @@ impl Default for Metadata {
             process_path: SmolStr::default(),
             uid: None,
             dscp: None,
-            src_geo_ip: Vec::new(),
-            dst_geo_ip: Vec::new(),
+            src_geo_ip: EmptyGeoIp,
+            dst_geo_ip: EmptyGeoIp,
             sniff_host: SmolStr::default(),
             in_name: SmolStr::default(),
             in_port: 0,
@@ -452,8 +474,8 @@ impl Metadata {
             process_path: self.process_path.clone(),
             uid: self.uid,
             dscp: self.dscp,
-            src_geo_ip: Vec::new(),
-            dst_geo_ip: Vec::new(),
+            src_geo_ip: EmptyGeoIp,
+            dst_geo_ip: EmptyGeoIp,
             sniff_host: SmolStr::default(),
             in_name: SmolStr::default(),
             in_port: 0,
@@ -606,8 +628,6 @@ mod tests {
             dst_ip: Some("203.0.113.7".parse().unwrap()),
             src_port: 12345,
             dst_port: 443,
-            src_geo_ip: vec!["CN".into()],
-            dst_geo_ip: vec!["US".into()],
             host: "example.com".into(),
             process: "curl".into(),
             in_name: "mixed".into(),
@@ -619,8 +639,6 @@ mod tests {
         assert_eq!(m.dst_ip, before.src_ip);
         assert_eq!(m.src_port, before.dst_port);
         assert_eq!(m.dst_port, before.src_port);
-        assert_eq!(m.src_geo_ip, before.dst_geo_ip);
-        assert_eq!(m.dst_geo_ip, before.src_geo_ip);
         // Everything else is untouched.
         assert_eq!(m.host, before.host);
         assert_eq!(m.sniff_host, before.sniff_host);

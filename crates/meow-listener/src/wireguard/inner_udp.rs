@@ -419,12 +419,12 @@ fn ip_checksum(data: &[u8]) -> u16 {
 /// header (checksum field zero — the caller's buffer has it cleared)
 /// and payload.
 fn udp_checksum_v4(src: &Ipv4Addr, dst: &Ipv4Addr, udp: &[u8]) -> u16 {
-    let mut pseudo = Vec::with_capacity(12);
-    pseudo.extend_from_slice(&src.octets());
-    pseudo.extend_from_slice(&dst.octets());
-    pseudo.push(0);
-    pseudo.push(17);
-    pseudo.extend_from_slice(&(udp.len() as u16).to_be_bytes());
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src.octets());
+    pseudo[4..8].copy_from_slice(&dst.octets());
+    pseudo[8] = 0;
+    pseudo[9] = 17;
+    pseudo[10..12].copy_from_slice(&(udp.len() as u16).to_be_bytes());
     let mut sum = checksum_fold(&pseudo);
     // Add the UDP datagram itself — checksum_fold restarts the carry
     // chain, so accumulate it folded in the same one's-complement space.
@@ -435,11 +435,11 @@ fn udp_checksum_v4(src: &Ipv4Addr, dst: &Ipv4Addr, udp: &[u8]) -> u16 {
 /// UDP checksum for IPv6: pseudo-header is
 /// `src(16) | dst(16) | udp_len(4) | 0,0,0 | next_header(17)`.
 fn udp_checksum_v6(src: &Ipv6Addr, dst: &Ipv6Addr, udp: &[u8]) -> u16 {
-    let mut pseudo = Vec::with_capacity(40);
-    pseudo.extend_from_slice(&src.octets());
-    pseudo.extend_from_slice(&dst.octets());
-    pseudo.extend_from_slice(&(udp.len() as u32).to_be_bytes());
-    pseudo.extend_from_slice(&[0, 0, 0, 17]);
+    let mut pseudo = [0u8; 40];
+    pseudo[0..16].copy_from_slice(&src.octets());
+    pseudo[16..32].copy_from_slice(&dst.octets());
+    pseudo[32..36].copy_from_slice(&(udp.len() as u32).to_be_bytes());
+    pseudo[36..40].copy_from_slice(&[0, 0, 0, 17]);
     let mut sum = checksum_fold(&pseudo);
     sum = fold_add(sum, checksum_fold(udp));
     !sum

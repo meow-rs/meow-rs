@@ -971,7 +971,7 @@ fn local_addr_snapshot() -> Option<HashSet<IpAddr>> {
     let raw = {
         #[cfg(unix)]
         {
-            local_interface_addrs()
+            crate::local_interface_addrs()
         }
         #[cfg(windows)]
         {
@@ -987,40 +987,6 @@ fn local_addr_snapshot() -> Option<HashSet<IpAddr>> {
             .map(|ip| ip.to_canonical())
             .collect::<HashSet<_>>()
     })
-}
-
-#[cfg(unix)]
-fn local_interface_addrs() -> Option<HashSet<IpAddr>> {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    let mut addrs = HashSet::new();
-    // SAFETY: `getifaddrs` fills `ifaddrs` on success; the list is walked
-    // only within this scope and released by `freeifaddrs` before return.
-    unsafe {
-        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifaddrs) != 0 {
-            return None;
-        }
-        let mut cur = ifaddrs;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if !ifa.ifa_addr.is_null() {
-                match (*ifa.ifa_addr).sa_family as i32 {
-                    libc::AF_INET => {
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        addrs.insert(IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))));
-                    }
-                    libc::AF_INET6 => {
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                        addrs.insert(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)));
-                    }
-                    _ => {}
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(ifaddrs);
-    }
-    (!addrs.is_empty()).then_some(addrs)
 }
 
 /// Windows interface inventory through `GetAdaptersAddresses`, walking

@@ -453,9 +453,14 @@ async fn read_socks5_addr<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Soc
 /// frame poisons the conn: later reads and writes fail fast so the tunnel
 /// tears the session down and re-dials instead of parsing or feeding
 /// garbage.
+struct TrojanUdpWriter {
+    stream: WriteHalf<Box<dyn TransportStream>>,
+    frame: Vec<u8>,
+}
+
 pub struct TrojanPacketConn {
     reader: Mutex<ReadHalf<Box<dyn TransportStream>>>,
-    writer: Mutex<WriteHalf<Box<dyn TransportStream>>>,
+    writer: Mutex<TrojanUdpWriter>,
     poisoned: std::sync::atomic::AtomicBool,
     /// A chained `UdpTarget::Name` binds every datagram's DST field to the
     /// domain (ATYP_DOMAIN) so the server resolves it (issue #657). `None`
@@ -471,7 +476,10 @@ impl TrojanPacketConn {
         let (r, w) = tokio::io::split(stream);
         Self {
             reader: Mutex::new(r),
-            writer: Mutex::new(w),
+            writer: Mutex::new(TrojanUdpWriter {
+                stream: w,
+                frame: Vec::new(),
+            }),
             poisoned: std::sync::atomic::AtomicBool::new(false),
             write_target,
         }
@@ -537,22 +545,25 @@ impl ProxyPacketConn for TrojanPacketConn {
             )));
         }
 
-        // Pre-size: ATYP(1) + addr(≤16 or ≤255 domain) + port(2) + len(2) + CRLF(2) + payload.
-        let mut frame = Vec::with_capacity(buf.len() + 280);
+        let mut writer_guard = self.writer.lock().await;
+        // Same post-lock re-check as the read side: a write parked behind
+        // one cancelled mid-frame must not append after a torn frame.
+        crate::check_not_desynced(&self.poisoned)?;
+        let TrojanUdpWriter {
+            stream: writer,
+            frame,
+        } = &mut *writer_guard;
+        frame.clear();
         match &self.write_target {
-            Some((host, port)) => encode_socks5_addr_domain(&mut frame, host, *port),
-            None => encode_socks5_addr_socket(&mut frame, addr),
+            Some((host, port)) => encode_socks5_addr_domain(frame, host, *port),
+            None => encode_socks5_addr_socket(frame, addr),
         }
         frame.extend_from_slice(&(buf.len() as u16).to_be_bytes());
         frame.extend_from_slice(b"\r\n");
         frame.extend_from_slice(buf);
 
-        let mut writer = self.writer.lock().await;
-        // Same post-lock re-check as the read side: a write parked behind
-        // one cancelled mid-frame must not append after a torn frame.
-        crate::check_not_desynced(&self.poisoned)?;
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
-        writer.write_all(&frame).await.map_err(MeowError::Io)?;
+        writer.write_all(frame).await.map_err(MeowError::Io)?;
         // The frame is fully buffered once `write_all` returns; a cancelled
         // `flush` cannot tear framing, so it runs unguarded.
         guard.complete = true;

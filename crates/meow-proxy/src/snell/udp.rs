@@ -22,13 +22,14 @@ use tokio::sync::Mutex;
 
 use super::protocol::{Snell, COMMAND_UDP_FORWARD};
 
-/// Build the `[CommandUDPForward][addr-encoding][payload]` frame payload for a
-/// snell UDP request.
-fn build_request_frame(addr: &SocketAddr, payload: &[u8]) -> Vec<u8> {
+/// Encode the `[CommandUDPForward][addr-encoding][payload]` frame payload for a
+/// snell UDP request into `buf` (clearing it first so callers reuse capacity).
+fn encode_request_frame(buf: &mut Vec<u8>, addr: &SocketAddr, payload: &[u8]) {
     // Header is encoded as if the client always sent an IP target; that
     // matches what opensnell's PacketConn does after the DNS resolve
     // shortcut in the SOCKS5 path.
-    let mut buf = Vec::with_capacity(1 + 1 + 16 + 2 + payload.len());
+    buf.clear();
+    buf.reserve(1 + 1 + 16 + 2 + payload.len());
     buf.push(COMMAND_UDP_FORWARD);
     // host-length 0 means "address follows as raw IP" with a one-byte family
     // marker.
@@ -45,25 +46,38 @@ fn build_request_frame(addr: &SocketAddr, payload: &[u8]) -> Vec<u8> {
     }
     buf.extend_from_slice(&addr.port().to_be_bytes());
     buf.extend_from_slice(payload);
+}
+
+#[cfg(test)]
+fn build_request_frame(addr: &SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    encode_request_frame(&mut buf, addr, payload);
     buf
 }
 
-/// Domain form of [`build_request_frame`] — `host-length > 0` carries the
+/// Domain form of [`encode_request_frame`] — `host-length > 0` carries the
 /// hostname bytes so the server resolves the target itself. Used when this
 /// adapter fronts a chained `UdpTarget::Name` (issue #657). `host` must be
 /// ≤255 bytes (the length prefix is a u8).
-fn build_request_frame_domain(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
+fn encode_request_frame_domain(buf: &mut Vec<u8>, host: &str, port: u16, payload: &[u8]) {
     let host_bytes = host.as_bytes();
     debug_assert!(
         !host_bytes.is_empty() && host_bytes.len() <= u8::MAX as usize,
         "domain length checked by caller"
     );
-    let mut buf = Vec::with_capacity(1 + 1 + host_bytes.len() + 2 + payload.len());
+    buf.clear();
+    buf.reserve(1 + 1 + host_bytes.len() + 2 + payload.len());
     buf.push(COMMAND_UDP_FORWARD);
     buf.push(host_bytes.len() as u8);
     buf.extend_from_slice(host_bytes);
     buf.extend_from_slice(&port.to_be_bytes());
     buf.extend_from_slice(payload);
+}
+
+#[cfg(test)]
+fn build_request_frame_domain(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    encode_request_frame_domain(&mut buf, host, port, payload);
     buf
 }
 
@@ -147,7 +161,7 @@ fn parse_response_frame(frame: &[u8], out: &mut [u8]) -> io::Result<(usize, Sock
 pub struct SnellPacketConn<S> {
     stream: Arc<parking_lot::Mutex<Snell<S>>>,
     read_gate: Mutex<Vec<u8>>,
-    write_gate: Mutex<()>,
+    write_gate: Mutex<Vec<u8>>,
     poisoned: AtomicBool,
     /// Largest frame one record carries (v6 allows more than v3/v4).
     max_frame: usize,
@@ -167,7 +181,7 @@ impl<S> SnellPacketConn<S> {
             max_frame: snell.max_packet_frame_len(),
             stream: Arc::new(parking_lot::Mutex::new(snell)),
             read_gate: Mutex::new(Vec::new()),
-            write_gate: Mutex::new(()),
+            write_gate: Mutex::new(Vec::new()),
             poisoned: AtomicBool::new(false),
             write_target,
         }
@@ -212,14 +226,14 @@ where
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
         crate::check_not_desynced(&self.poisoned)?;
-        let _serialized = self.write_gate.lock().await;
+        let mut frame = self.write_gate.lock().await;
         // Re-check after the lock: a write parked behind one cancelled
         // mid-frame must not append after the torn frame.
         crate::check_not_desynced(&self.poisoned)?;
-        let frame = match &self.write_target {
-            Some((host, port)) => build_request_frame_domain(host, *port, buf),
-            None => build_request_frame(addr, buf),
-        };
+        match &self.write_target {
+            Some((host, port)) => encode_request_frame_domain(&mut frame, host, *port, buf),
+            None => encode_request_frame(&mut frame, addr, buf),
+        }
         // Oversize is rejected before arming the guard — an unwritable
         // datagram must not brick an otherwise healthy conn (the codec's
         // own check inside `poll_write_packet_frame` stays as backstop).

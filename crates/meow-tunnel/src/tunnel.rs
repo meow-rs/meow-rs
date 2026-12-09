@@ -1,4 +1,3 @@
-use crate::match_engine::DomainIndex;
 use crate::rule_ir::{CompiledMatchResult, CompiledRuleSet, DemandGate, LazyMatchOutcome};
 use crate::statistics::Statistics;
 use crate::udp::{self, NatTable};
@@ -18,11 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use tracing::{debug, info, warn};
 
-/// Bundled rules + domain index + proxies map, swapped as one `Arc` on
+/// Bundled rules + compiled matcher + proxies map, swapped as one `Arc` on
 /// config reload. Reads on the connection-setup hot path take a single
 /// short `RwLock` read (an `Arc` refcount bump) — previously each
-/// `resolve_proxy` call acquired three `parking_lot::RwLock` guards (rules,
-/// domain_index, proxies). Swapping the whole table also guarantees rules +
+/// `resolve_proxy` call acquired three `parking_lot::RwLock` guards. Swapping
+/// the whole table also guarantees rules +
 /// proxies are observed as a consistent snapshot, so a connection can no
 /// longer match a rule that points at a proxy not yet inserted.
 ///
@@ -33,7 +32,7 @@ use tracing::{debug, info, warn};
 /// (issue #327). Route reload is rare and the read critical section is a
 /// clone, so this is nowhere near a bottleneck.
 ///
-/// `rules` and `domain_index` are themselves `Arc`-wrapped so a partial
+/// `rules` and `compiled_rules` are themselves `Arc`-wrapped so a partial
 /// update (e.g. `update_proxies` keeping the rules) is a refcount bump
 /// rather than a deep clone — `Box<dyn Rule>` is not `Clone`.
 /// One named `sub-rules:` block as a scannable table — the shared rule
@@ -52,7 +51,6 @@ pub struct SubRuleRoute {
 
 pub struct RouteTable {
     pub rules: Arc<Vec<Box<dyn Rule>>>,
-    pub domain_index: Arc<DomainIndex>,
     pub compiled_rules: Arc<CompiledRuleSet>,
     /// `sub-rules:` blocks a named listener's `rule:` override selects by
     /// name. Published inside the same snapshot as `rules`/`proxies` so a
@@ -88,13 +86,11 @@ impl RouteTable {
             || crate::rule_stats::RuleStats::new(rules.len()),
             |p| crate::rule_stats::RuleStats::carried(&p.rules, &p.rule_stats, &rules),
         );
-        let domain_index = DomainIndex::build(&rules);
         let compiled_rules = CompiledRuleSet::build_masked(&rules, |i| rule_stats.is_disabled(i));
         let sub_rules = compile_sub_rule_routes(sub_rules);
         Self {
             rule_stats: Arc::new(rule_stats),
             rules: Arc::new(rules),
-            domain_index: Arc::new(domain_index),
             compiled_rules: Arc::new(compiled_rules),
             sub_rules: Arc::new(sub_rules),
             proxies: Arc::new(proxies),
@@ -105,7 +101,6 @@ impl RouteTable {
     fn empty() -> Self {
         Self {
             rules: Arc::new(Vec::new()),
-            domain_index: Arc::new(DomainIndex::empty()),
             compiled_rules: Arc::new(CompiledRuleSet::empty()),
             sub_rules: Arc::new(HashMap::new()),
             proxies: Arc::new(HashMap::new()),
@@ -121,7 +116,6 @@ impl RouteTable {
     fn inherit(&self) -> Self {
         Self {
             rules: Arc::clone(&self.rules),
-            domain_index: Arc::clone(&self.domain_index),
             compiled_rules: Arc::clone(&self.compiled_rules),
             sub_rules: Arc::clone(&self.sub_rules),
             proxies: Arc::clone(&self.proxies),
@@ -1632,7 +1626,7 @@ struct DecisionHits {
     /// Top-level rule slots each committed pass chose — transition picks
     /// included. `sub-rules` block matches add nothing: a block-local
     /// index must not alias the top-level /rules counters.
-    slots: Vec<usize>,
+    slots: smallvec::SmallVec<[usize; 2]>,
     /// The terminal outcome's `rule_match` bucket — absent on the
     /// mode-dispatch early outs, which tally nothing.
     outcome: Option<(&'static str, &'static str)>,
@@ -2130,7 +2124,6 @@ impl Tunnel {
             let prior = self.route_snapshot();
             crate::rule_stats::RuleStats::carried(&prior.rules, &prior.rule_stats, &rules)
         };
-        let new_index = DomainIndex::build(&rules);
         let compiled_rules = CompiledRuleSet::build_masked(&rules, |i| rule_stats.is_disabled(i));
         // Take the enrichment flags from the compiled plan rather than the
         // raw rule list: rules pruned by the IR clean-up passes (dead after
@@ -2148,7 +2141,6 @@ impl Tunnel {
             let new_route = RouteTable {
                 rule_stats: Arc::new(rule_stats),
                 rules: Arc::new(rules),
-                domain_index: Arc::new(new_index),
                 compiled_rules: Arc::new(compiled_rules),
                 sub_rules: sub_rules.map_or_else(|| Arc::clone(&route.sub_rules), Arc::new),
                 ..route.inherit()

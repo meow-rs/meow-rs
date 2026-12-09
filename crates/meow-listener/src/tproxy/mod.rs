@@ -682,7 +682,7 @@ pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListe
 fn local_addr_snapshot(bound: SocketAddr) -> Option<HashSet<IpAddr>> {
     #[cfg(unix)]
     {
-        if let Some(addrs) = local_interface_addrs() {
+        if let Some(addrs) = crate::local_interface_addrs() {
             return Some(addrs);
         }
         warn!(
@@ -704,52 +704,6 @@ fn local_addr_snapshot(bound: SocketAddr) -> Option<HashSet<IpAddr>> {
         addrs.insert(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
         Some(addrs)
     }
-}
-
-/// The unix `getifaddrs(3)` walk behind [`local_addr_snapshot`]. Every
-/// `AF_INET`/`AF_INET6` interface address — including loopbacks — goes
-/// into the set.
-#[cfg(unix)]
-fn local_interface_addrs() -> Option<HashSet<IpAddr>> {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    let mut addrs = HashSet::new();
-    // SAFETY: `getifaddrs` fills `ifaddrs` on success; the list is walked
-    // only within this scope and released by `freeifaddrs` before return.
-    unsafe {
-        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifaddrs) != 0 {
-            return None;
-        }
-        let mut cur = ifaddrs;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            if !ifa.ifa_addr.is_null() {
-                match (*ifa.ifa_addr).sa_family as i32 {
-                    libc::AF_INET => {
-                        // `s_addr`'s memory bytes are network order — same
-                        // convention `orig_dest.rs` uses for
-                        // `SO_ORIGINAL_DST`.
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        addrs.insert(IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))));
-                    }
-                    libc::AF_INET6 => {
-                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                        addrs.insert(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)));
-                    }
-                    _ => {}
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-        libc::freeifaddrs(ifaddrs);
-    }
-    // An empty table would silently weaken the wildcard self check to
-    // "nothing is self" — treat it as an enumeration failure instead
-    // (loopback always exists, so this is unreachable in practice).
-    if addrs.is_empty() {
-        return None;
-    }
-    Some(addrs)
 }
 
 /// Whether a kernel-recovered `orig_dst` is a plausible client

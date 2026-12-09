@@ -190,6 +190,9 @@ struct WireHalf {
     /// moves here with no copy; `flush_outbox` returns spent buffers to
     /// `scratch_pool`.
     outbox: VecDeque<Vec<u8>>,
+    /// Reusable batch staging queue for `flush_outbox` so idle ticks and
+    /// active batches never allocate a fresh `VecDeque` per call.
+    staged: VecDeque<Vec<u8>>,
     reserved: Option<[u8; 3]>,
     recv_buf: Vec<u8>,
     /// The batch drain's receive slots: [`WIRE_DRAIN_BUDGET`] independent
@@ -901,17 +904,25 @@ impl WireHalf {
     /// pump's `endpoint.recv` arm is on its way to the same verdict
     /// and the actor's exit.
     fn flush_outbox(&mut self, device: &mut ChannelDevice, stats: &mut DropStats) {
-        let mut staged: VecDeque<Vec<u8>> = VecDeque::with_capacity(WIRE_DRAIN_BUDGET);
-        while !self.outbox.is_empty() {
+        if self.outbox.is_empty() {
+            return;
+        }
+        let mut staged = std::mem::take(&mut self.staged);
+        staged.clear();
+        'drain: while !self.outbox.is_empty() {
             self.rx_heartbeat(device);
             for _ in 0..self.outbox.len().min(WIRE_DRAIN_BUDGET) {
                 staged.push_back(self.outbox.pop_front().expect("bounded by len"));
             }
             loop {
-                // `refs` borrows `staged` — scoped inside the loop so
-                // the shared borrow ends before `staged` shrinks.
-                let refs: Vec<&[u8]> = staged.iter().map(Vec::as_slice).collect();
-                let sent = self.endpoint.send_batch(&refs, self.endpoint_addr);
+                let sent = {
+                    let count = staged.len().min(WIRE_DRAIN_BUDGET);
+                    let mut refs: [&[u8]; WIRE_DRAIN_BUDGET] = [&[]; WIRE_DRAIN_BUDGET];
+                    for (slot, pkt) in refs[..count].iter_mut().zip(staged.iter()) {
+                        *slot = pkt.as_slice();
+                    }
+                    self.endpoint.send_batch(&refs[..count], self.endpoint_addr)
+                };
                 for pkt in staged.drain(..sent) {
                     self.service_bytes += pkt.len();
                     self.return_scratch(pkt);
@@ -934,7 +945,7 @@ impl WireHalf {
                             self.outbox.push_front(tail);
                         }
                         self.outbox.push_front(pkt);
-                        return;
+                        break 'drain;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
                         // A closed TX bridge channel — both variants
@@ -948,10 +959,11 @@ impl WireHalf {
                         // one return; WG tolerates the loss and the
                         // redial re-sends what matters — warn-per-packet
                         // until the recv arm gets there would only storm.
-                        stats.outbox_dropped += self.outbox.len() as u64 + 1;
+                        stats.outbox_dropped += (self.outbox.len() + staged.len() + 1) as u64;
                         self.outbox.clear();
+                        staged.clear();
                         self.return_scratch(pkt);
-                        return;
+                        break 'drain;
                     }
                     Err(e) => {
                         stats.outbox_dropped += 1;
@@ -964,6 +976,7 @@ impl WireHalf {
                 }
             }
         }
+        self.staged = staged;
     }
 
     fn session_up(&self) -> bool {
@@ -1119,6 +1132,7 @@ impl WgPump {
                 endpoint,
                 endpoint_addr,
                 outbox: VecDeque::new(),
+                staged: VecDeque::new(),
                 reserved: config.reserved,
                 recv_buf: vec![0u8; buf_size],
                 rx_slots: (0..WIRE_DRAIN_BUDGET)
