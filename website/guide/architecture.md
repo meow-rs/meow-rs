@@ -24,7 +24,7 @@ Listeners (HTTP / SOCKS5 / Mixed / TProxy)
 ## Startup flow
 
 1. Parse CLI args (`-f`, `-d`, `-t`, or a service subcommand).
-2. Initialize logging and install the rustls crypto provider.
+2. Initialize logging and platform socket hooks.
 3. Load and validate the config (`meow_config::load_config()`).
 4. With `-t`, stop here and report whether the config is valid.
 5. Build the `Tunnel` — the central `Arc`-shared routing engine holding proxies, rules,
@@ -36,7 +36,7 @@ Listeners (HTTP / SOCKS5 / Mixed / TProxy)
 
 ## Workspace crates
 
-meow-rs is a Cargo workspace of 12 crates behind clean trait contracts. Two traits are
+meow-rs is a Cargo workspace of 17 crates behind clean trait contracts. Two traits are
 the backbone:
 
 - **`ProxyAdapter`** — every proxy protocol implements this for TCP connect and UDP relay.
@@ -46,16 +46,21 @@ the backbone:
 | --- | --- |
 | `meow-common` | Core traits & types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`) |
 | `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-transport` | Composable stream transports — TLS, WebSocket, gRPC, HTTP/2, HTTP Upgrade |
+| `meow-anytls` | Vendored `anytls-rs` fork with `Stream::close()` support |
+| `meow-lwip` | Vendored lwIP stack bindings for TUN TCP/UDP handling |
+| `meow-wireguard` | Vendored `boringtun` Noise handshake and WireGuard packet framing |
+| `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard outbound and inbound |
+| `meow-transport` | Composable stream transports — BoringSSL TLS (ECH + uTLS), REALITY, WebSocket, gRPC, HTTP/2, HTTP Upgrade |
 | `meow-proxy` | Proxy protocols and groups; health probing |
 | `meow-rules` | Rule matching engine and parser |
-| `meow-dns` | Resolver, cache, snooping (IP→domain), FakeIP, UDP server |
+| `meow-dns` | Resolver, cache, snooping (IP→domain), FakeIP, DoH/DoT/DoQ, UDP/TCP server |
 | `meow-tunnel` | Core routing engine: TCP/UDP relay, dispatch, statistics |
-| `meow-listener` | Inbound handlers — Mixed / HTTP / SOCKS5 / TProxy |
+| `meow-listener` | Inbound handlers — Mixed / HTTP / SOCKS5 / TProxy / TUN and feature-gated server inbounds |
 | `meow-config` | YAML configuration parsing into typed structs |
 | `meow-api` | REST API server (Axum) + embedded web dashboard |
-| `meow-app` | CLI entry point — wiring, health checks, refresh, geodata |
+| `meow-app` | Daemon entry point — wiring, health checks, refresh, geodata |
 | `meow-bench` | Standalone benchmark binary |
+| `meow-cli` | Companion CLI for controlling a running daemon over its REST API |
 
 ## Adding new pieces
 

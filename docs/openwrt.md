@@ -2,9 +2,9 @@
 
 Official `.ipk` (opkg) and `.apk` (apk-tools v3, OpenWrt 25.12+) packages for
 aarch64 and x86_64 OpenWrt devices are attached to every
-[GitHub release](https://github.com/madeye/meow-rs/releases) (issues
-[#284](https://github.com/madeye/meow-rs/issues/284) and
-[#466](https://github.com/madeye/meow-rs/issues/466); x86_64 since
+[GitHub release](https://github.com/meow-rs/meow-rs/releases) (issues
+[#284](https://github.com/meow-rs/meow-rs/issues/284) and
+[#466](https://github.com/meow-rs/meow-rs/issues/466); x86_64 since
 [#725](https://github.com/meow-rs/meow-rs/issues/725)):
 
 | Package | Architectures |
@@ -25,7 +25,7 @@ that `opkg` accepts the package on your device. The `x86_64` package is for
 OpenWrt's x86/64 target (VMs and mini-PCs).
 
 Rolling alpha `.ipk`s and `.apk`s from `main` are published on the
-[`Prerelease-Alpha`](https://github.com/madeye/meow-rs/releases/tag/Prerelease-Alpha)
+[`Prerelease-Alpha`](https://github.com/meow-rs/meow-rs/releases/tag/Prerelease-Alpha)
 prerelease (unstable). Their version is `<last-release>-alpha.<YYYYMMDDHHMM>.<sha7>-1`,
 which opkg orders above the last stable release and below the next one;
 the `.apk`s use `<last-release>_git<YYYYMMDDHHMM>-r1`, which apk orders the

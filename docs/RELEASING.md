@@ -21,7 +21,7 @@ at a single workspace version. This is the checklist for cutting a release.
 ## The crates & publish order
 
 All crates share the workspace version (`[workspace.package] version` in the root
-`Cargo.toml`). `meow-bench` is **not** published. The publish order is dictated by
+`Cargo.toml`). `meow-bench` and `meow-cli` are **not** published (`publish = false`, leaving 15 published crates out of 17 workspace members). The publish order is dictated by
 dependencies — including **dev-dependencies**, which crates.io validates at publish
 time (e.g. `meow-tunnel` dev-depends on `meow-config`, so config goes first):
 

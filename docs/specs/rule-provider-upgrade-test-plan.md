@@ -59,7 +59,7 @@ copies exist. Test G1 (structural guard) enforces this.
 
 ### P3 — ArcSwap not Arc<RwLock<Arc<>>>
 
-> **Superseded by [#327](https://github.com/madeye/meow-rs/issues/327)** —
+> **Superseded by [#327](https://github.com/meow-rs/meow-rs/issues/327)** —
 > `arc-swap` was dropped from the workspace over unproven memory-ordering
 > correctness on weak-memory ARM. The refresh slot should instead be
 > `parking_lot::RwLock<Arc<RuleSet>>` with guard-drop-before-await reads;

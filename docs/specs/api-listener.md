@@ -2,7 +2,7 @@
 
 Status: Implemented
 Owner: pm
-Tracks: [issue #974](https://github.com/madeye/meow-rs/issues/974)
+Tracks: [issue #974](https://github.com/meow-rs/meow-rs/issues/974)
 Upstream reference: `hub/server.go` (`ReCreateServer`), `adapter/inbound`,
 metacubex/chi CORS middleware — probed against the mihomo Darwin binary
 (see the issue's empirical appendix for the wire evidence this document

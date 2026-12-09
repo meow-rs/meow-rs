@@ -1,6 +1,6 @@
 # Default meow-rs configuration shipped with the OpenWrt package.
 # Edit this file, then restart the service: /etc/init.d/meow restart
-# Full reference: https://github.com/madeye/meow-rs/blob/main/config.example.yaml
+# Full reference: https://github.com/meow-rs/meow-rs/blob/main/config.example.yaml
 
 # Combined HTTP + SOCKS5 proxy for LAN clients.
 mixed-port: 7890

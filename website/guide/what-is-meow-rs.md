@@ -16,8 +16,8 @@ sidecar, no telemetry.
   a group, or `DIRECT` / `REJECT`. [→ Rules](./rules)
 - **Speaks many proxy protocols.** Shadowsocks, Trojan, VLESS, VMess, Hysteria2, Snell,
   AnyTLS, HTTP and SOCKS5 outbounds, over TCP and UDP. [→ Proxies](./proxies)
-- **Composes transports.** TLS (rustls, optionally BoringSSL for ECH), WebSocket, gRPC,
-  HTTP/2, and HTTP Upgrade, with uTLS fingerprints and REALITY.
+- **Composes transports.** BoringSSL TLS (with ECH and uTLS), REALITY, WebSocket, gRPC,
+  HTTP/2, and HTTP Upgrade.
 - **Resolves and snoops DNS.** A caching resolver with FakeIP, redir-host snooping,
   per-domain nameserver policies, and DoT / DoH upstreams. [→ DNS](./dns)
 - **Acts as a transparent proxy.** Wintun TUN on Windows; nftables (Linux) or pf
@@ -37,7 +37,7 @@ meow-rs is engineered to a quantitative footprint bar that is re-checked every r
 | Allocations on the relay setup path | **0** |
 | Telemetry / phone-home | **none** |
 
-The workspace is split into 12 focused crates behind clean trait contracts, so a new
+The workspace is split into 17 focused crates behind clean trait contracts, so a new
 proxy protocol or rule type can be added without touching the routing core.
 [→ Architecture](./architecture)
 

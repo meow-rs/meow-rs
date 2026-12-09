@@ -1,7 +1,7 @@
 # TUN inbound — transparent proxy on Windows (and everywhere else)
 
 Last updated: 2026-10-26. Tracks the `listener-tun` feature (issue
-[#326](https://github.com/madeye/meow-rs/issues/326)).
+[#326](https://github.com/meow-rs/meow-rs/issues/326)).
 Audience: users who want system-wide transparent proxying on a platform
 without a tproxy/REDIRECT firewall — Windows first and foremost. The same
 inbound works on Linux and macOS.
@@ -145,7 +145,7 @@ Flow handling is the same in both scopes:
 
 ## Global route scope — the default
 
-Tracked on [#375](https://github.com/madeye/meow-rs/issues/375). Routes
+Tracked on [#375](https://github.com/meow-rs/meow-rs/issues/375). Routes
 **all IPv4 traffic** the host sends into the device, not just the fake-ip
 range, so IP-literal connections are captured too — and all IPv6 traffic
 as well when the device is given an `inet6-address`:

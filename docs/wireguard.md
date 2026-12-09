@@ -1,7 +1,7 @@
 # WireGuard outbound
 
 Last updated: 2026-11-12. Tracks the `wireguard` Cargo feature (issue
-[#899](https://github.com/madeye/meow-rs/issues/899)).
+[#899](https://github.com/meow-rs/meow-rs/issues/899)).
 Audience: users routing traffic through a WireGuard peer — a commercial
 WG VPN, Cloudflare WARP, or a self-hosted WireGuard server.
 

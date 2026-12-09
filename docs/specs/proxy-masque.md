@@ -2,7 +2,7 @@
 
 Status: Implemented (2026-12-03)
 Owner: proxy/data-path lane
-Tracks issue: [#1043](https://github.com/madeye/meow-rs/issues/1043)
+Tracks issue: [#1043](https://github.com/meow-rs/meow-rs/issues/1043)
 User guide: [`docs/masque.md`](../masque.md)
 Cargo feature: `masque` (`full`, not `minimal`)
 

@@ -4,25 +4,40 @@ Last updated: 2026-09-18 (owner: qa)
 
 ## Current CI Pipelines
 
-Nine GitHub Actions workflows live under `.github/workflows/`:
+Fourteen GitHub Actions workflows live under `.github/workflows/`:
 
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
-| `test.yml` | `push` / `pull_request` touching code, Cargo files, tests, or workflows | Required build, lint, test, feature, MSRV, macOS, and TProxy gates |
+| `test.yml` | `push` / `pull_request` touching code, Cargo files, `scripts/**`, tests, or workflows | Required build, lint, test, feature, MSRV, Windows/macOS, OpenWrt, size, and TProxy gates |
 | `audit.yml` | Weekly cron, lockfile/workflow changes, manual dispatch | RustSec advisory audit |
 | `coverage.yml` | Scheduled/manual coverage run | Workspace coverage signal |
 | `bench-daily.yml` | Scheduled/manual benchmark run | Daily benchmark trend artifact |
 | `feature-powerset-daily.yml` | Scheduled feature-matrix run | Deeper cargo-hack feature powersets |
 | `toolchain-drift.yml` | Weekly cron, manual dispatch | Floating-stable lint canary for the `rust-toolchain.toml` pin |
-| `release.yml` | `v*` tags and manual dispatch | Static Linux release artifacts via `cargo-zigbuild` |
+| `build.yml` | Manual / CI build dispatch | Cross-target binary builds |
+| `cache-warmup.yml` | Scheduled/manual | Pre-warm CI build caches |
+| `alpha.yml` | Pushes to `main` / manual dispatch | Rolling `Prerelease-Alpha` binary builds |
+| `prepare-release.yml` | Manual dispatch | Prepare release version bump & changelog PR |
+| `tag-release.yml` | Manual dispatch | Tag a prepared release commit |
+| `release.yml` | `v*` tags and manual dispatch | Static release artifacts via `cargo-zigbuild` |
 | `publish.yml` | `v*` tags | crates.io publishing |
-| `pages.yml` | Pushes to `main` affecting `docs/` | GitHub Pages deployment for docs |
+| `pages.yml` | Pushes to `main` affecting `docs/` or `website/` | Build VitePress site and deploy GitHub Pages |
 
 ## `test.yml`
 
-`test.yml` is the PR gate. It is path-filtered to code, test, Cargo,
-`rust-toolchain.toml`, and workflow changes; docs-only PRs do not run it
-unless workflow files are touched.
+`test.yml` is the PR gate. It is path-filtered to code, `scripts/**`, test,
+Cargo, `rust-toolchain.toml`, and workflow changes; docs-only PRs do not run it
+unless workflow files are touched. Its 13 jobs are:
+
+- **Pre-lint / independent checks**: `dashboard` (embedded web UI tests),
+  `luci` (LuCI integration tests), `reality-vector-oracle` (REALITY v2 vector
+  verification), and `lint` (`fmt` + `clippy` + `rustdoc`).
+- **Post-lint gates**: `test` (Ubuntu unit + integration suites), `features`
+  (`cargo-hack` powersets), `msrv` (workspace `rust-version` check), `windows`
+  (Windows build + tests), `macos` (macOS build + tests), `tproxy` (Linux
+  Docker nftables e2e), `openwrt` (OpenWrt Docker `.ipk` gateway e2e),
+  `openwrt-apk` (OpenWrt `.apk` packaging check), and `size` (ADR-0007 stripped
+  binary size caps).
 
 ### `lint`
 

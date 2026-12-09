@@ -737,8 +737,10 @@ nameserver:
   - udp://223.5.5.5:53                               # Plain UDP (unchanged)
 ```
 
-**DoQ (`quic://`) is a hard error** with a message pointing at roadmap M1.E-6.
-Replace with `tls://` or `https://` equivalents.
+**DoQ (`quic://`)** is supported behind the `dns-quic` feature (bundled in
+`full` / release binaries, excluded from `minimal`). On a build without
+`dns-quic`, `quic://` is a hard error naming the missing feature — use
+`tls://` or `https://` there.
 
 **`default-nameserver` required when encrypted upstream uses a hostname** (not
 an IP literal). If you specify `https://cloudflare-dns.com/dns-query` without
@@ -888,7 +890,6 @@ using them will produce a clear error at startup.
 | Feature | Reason | Alternative |
 |---------|--------|-------------|
 | TUIC, SSH protocols | Protocol scope and dependency budget | Revisit in M2+ if users need them |
-| TUN inbound | L3-device transparent proxy (issue #326) | `tun:` section or a named `listeners:` `type: tun` entry (flat form, one effective TUN), with the `listener-tun` Cargo feature |
 
 ---
 
@@ -1020,8 +1021,9 @@ Most common format from public providers. Typical issues:
    ```bash
    metacubex convert-geo geosite.dat -o geosite.mrs
    ```
-5. **`quic://` nameservers** — replace with `tls://` or `https://` equivalents.
-   `quic://` is a hard parse error with a message pointing at the roadmap.
+5. **`quic://` nameservers** — supported in `full` / release binaries via
+   `dns-quic`; on a `minimal` build without `dns-quic`, replace with `tls://`
+   or `https://` (or enable `--features dns-quic`).
 6. Run `-t` to validate: `meow -f config.yaml -t`
 
 ### Type 2: Enterprise split-tunnel (nameserver-policy, IN-NAME rules)
@@ -1129,17 +1131,18 @@ These have been tested against a real subscription and confirmed working:
 
 The following are unsupported or intentionally rejected:
 
-- **`quic://` nameservers** — hard error; replace with `tls://` or `https://`.
+- **`quic://` nameservers in a `minimal` build** — hard error naming `dns-quic`;
+  supported in `full` / release binaries.
 - **TUIC / SSH / ShadowsocksR proxies** — hard error; no adapter.
 - **AnyTLS or WireGuard proxies in a `minimal` build** — hard error; the
   `full` bundle and the release binaries support them.
 - **Snell v1/v2** — hard error; use Snell v3/v4/v5/v6.
 - **`vless` with `flow: xtls-rprx-direct`** — hard error; use `xtls-rprx-vision`.
-- **External dashboard auto-download** (`external-ui-url`) — not performed.
-  `external-ui` / `external-ui-name` *are* supported: point them at a directory
-  of static files and it is served at `/ui` in place of the built-in dashboard.
-  You must download/extract the dashboard yourself; the zip is not fetched
-  automatically (avoids an unzip dependency against the binary-size caps).
+- **External dashboard auto-download** (`external-ui-url`) — gated behind the
+  `external-ui-download` Cargo feature (kept out of `minimal` to protect the
+  ADR-0007 size caps). Without the feature, `external-ui` / `external-ui-name`
+  still serve a pre-extracted directory at `/ui` in place of the built-in
+  dashboard.
 - **`dialer-proxy`** — supported for TCP via an injected `TcpDialer`, so the
   outbound's own TLS/Reality/protocol handshake runs on the tunneled stream
   (mihomo's `proxyDialer` model). Chains through any proxy or group and nests,

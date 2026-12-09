@@ -1,7 +1,7 @@
 # Cloudflare WARP MASQUE outbound
 
 Last updated: 2026-12-03. Tracks the `masque` Cargo feature (issue
-[#1043](https://github.com/madeye/meow-rs/issues/1043)).
+[#1043](https://github.com/meow-rs/meow-rs/issues/1043)).
 Audience: users routing traffic through Cloudflare WARP's MASQUE
 (`cf-connect-ip`) endpoint.
 

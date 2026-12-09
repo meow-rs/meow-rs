@@ -42,12 +42,13 @@ provider `health-check:`), and `subscriptions:` entries.
 Warnings are classified into three shapes:
 
 - **Unrecognized** — the key is not known anywhere:
-  `unknown keys in top-level config: tcp-idl-timeout (not recognized; check spelling or see https://github.com/madeye/meow-rs/issues/974)`.
+  `unknown keys in top-level config: tcp-idl-timeout (not recognized; check spelling or see https://github.com/meow-rs/meow-rs/issues/974)`.
   A known misspelling names the correct key inline, e.g.
   `test-timeout (not recognized; mihomo uses 'timeout' (not modeled here))`.
 - **Unsupported** — mihomo supports the key but meow-rs does not:
-  `unsupported key in top-level config: ntp (issue #974) — NTP time sync not implemented`.
-  Every `brutal-*` key lands here (open-ended experimental surface).
+  `unsupported key in top-level config: external-controller-routing-mark (issue #974) — controller listener SO_MARK not implemented`.
+  Top-level or node-level `brutal-*` keys also land here (`smux.brutal-opts`
+  is supported inside a node's `smux:` block).
 - **Misplaced** — the key is real but honored only on another surface:
   `misplaced key in proxy-group 'g': tfo (belongs on a proxies: entry (per-node dialer option))`.
 

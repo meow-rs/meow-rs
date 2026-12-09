@@ -4,36 +4,34 @@ Thanks for your interest in meow-rs. This document describes the project's
 scope and the bar every pull request has to meet. Please read it before
 opening a PR; it saves review round-trips for both sides.
 
-## Scope: meow-rs is a client-only proxy kernel
+## Scope: meow-rs is a client-first proxy kernel
 
 meow-rs is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo)
-(Clash Meta) **client** kernel. It terminates connections from local
-applications (via SOCKS5/HTTP/mixed listeners, transparent proxy, or TUN),
-routes them by rule, and dials **remote** proxy servers over the supported
-outbound protocols.
-
-**Server-side features are out of scope and will not be merged.** That
-includes, for example:
-
-- Outbound protocol *servers* intended to serve remote clients (a Trojan,
-  VLESS, VMess, Hysteria2, AnyTLS, or similar server mode).
-- Server management, user/quota accounting, or multi-tenant features.
-- Anything whose primary purpose is to run meow-rs on the *server* end of a
-  tunnel.
+(Clash Meta) proxy kernel with a **client-first** architecture. It terminates
+connections from local applications or LAN devices (via SOCKS5/HTTP/mixed
+listeners, transparent proxy, TUN, or feature-gated protocol inbounds), routes
+them by rule, and dials remote proxy servers over the supported outbound
+protocols.
 
 What *is* in scope:
 
-- Inbound listeners that accept traffic from local applications or LAN
-  devices (SOCKS5, HTTP, mixed, Shadowsocks inbound, TProxy, TUN). These
-  exist so that other clients on the same machine or network can use meow-rs
-  as their gateway, not so meow-rs can act as a public proxy server.
-- Embedded servers used only by the test suite, such as the Trojan mock
-  server in `tests/` or the server half of the vendored `meow-anytls` crate
-  that the AnyTLS integration test spawns. These exist to make tests
-  hermetic and must not be wired into the `meow` binary or its config.
+- Outbound proxy protocols, transports, routing rules, DNS, and gateway
+  features aligned with upstream mihomo.
+- Local and LAN inbound listeners (SOCKS5, HTTP, mixed, TProxy, TUN) as well as
+  feature-gated protocol inbounds (`listener-shadowsocks`,
+  `listener-wireguard`, `listener-anytls`, `listener-vless`), which are bundled
+  in `full` and excluded from `minimal` to protect the ADR-0007 router size
+  budget.
+- Embedded servers used by the test suite so integration tests remain hermetic.
 
-If you are unsure whether a feature is client-side, open an issue first and
-describe the use case.
+What remains **out of scope**:
+
+- Standalone multi-tenant server management, user/quota accounting panels, or
+  billing/control-plane features.
+- Un-gated server-side dependencies that grow the `minimal` binary footprint.
+
+If you are unsure whether a feature fits the project's scope, open an issue
+first and describe the use case.
 
 ## Follow mihomo mainline for features and config
 
