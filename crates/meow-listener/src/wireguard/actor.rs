@@ -1396,6 +1396,11 @@ impl WgActor {
                 drop(backing);
                 return false;
             }
+            if backing.is_some() {
+                // Pre-allocate map capacity before inserting into `self.sockets`
+                // so `tcp_bufs.insert` below cannot OOM-panic after add.
+                self.tcp_bufs.reserve(1);
+            }
             let handle = self.sockets.add(socket);
             if let Some(backing) = backing {
                 let prev = self.tcp_bufs.insert(handle, backing);

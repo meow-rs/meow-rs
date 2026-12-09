@@ -2613,18 +2613,10 @@ mod tests {
 
         // Abort + one interface poll: the dispatch emits the RST, then
         // clears the tuple — `local_endpoint()` is `None` from here on.
-        pump.stack.sockets.get_mut::<tcp::Socket>(handle).abort();
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.abort_tcp(handle);
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         assert!(
-            pump.stack
-                .sockets
-                .get::<tcp::Socket>(handle)
-                .local_endpoint()
-                .is_none(),
+            pump.stack.tcp_socket(handle).local_endpoint().is_none(),
             "tuple must be gone for this test to mean anything"
         );
 
@@ -2657,11 +2649,7 @@ mod tests {
 
         // SYN → our ISN/ephemeral port off the wire packet; the peer's
         // SYN-ACK (seq 5000) → Established.
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         let syn = pump.device.tx_queue.back().expect("the dial emitted a SYN");
         let local_port = u16::from_be_bytes([syn[20], syn[21]]);
         let isn = u32::from_be_bytes(syn[24..28].try_into().unwrap());
@@ -2675,13 +2663,9 @@ mod tests {
             0x12,
         );
         pump.device.push_rx(Bytes::from(syn_ack));
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         assert_eq!(
-            pump.stack.sockets.get::<tcp::Socket>(handle).state(),
+            pump.stack.tcp_socket(handle).state(),
             tcp::State::Established
         );
 
@@ -2701,10 +2685,7 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         pump.service_sockets(); // consumes Shutdown → close() + graceful_close
-        assert_eq!(
-            pump.stack.sockets.get::<tcp::Socket>(handle).state(),
-            tcp::State::FinWait1
-        );
+        assert_eq!(pump.stack.tcp_socket(handle).state(), tcp::State::FinWait1);
         drop(conn); // read_rx + write_tx close — the conn is dead
 
         // Residue: a data segment lands after the conn is gone, and two
@@ -2720,13 +2701,9 @@ mod tests {
             b"dead-conn residue",
         );
         pump.device.push_rx(Bytes::from(data));
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         assert!(
-            pump.stack.sockets.get::<tcp::Socket>(handle).recv_queue() > 0,
+            pump.stack.tcp_socket(handle).recv_queue() > 0,
             "rx residue must be present for the drain to matter"
         );
         let st = pump.stack.tcp.get_mut(&handle).expect("flow state");
@@ -2737,7 +2714,7 @@ mod tests {
 
         pump.service_sockets();
 
-        let socket = pump.stack.sockets.get::<tcp::Socket>(handle);
+        let socket = pump.stack.tcp_socket(handle);
         assert_eq!(
             socket.recv_queue(),
             0,
@@ -2771,11 +2748,7 @@ mod tests {
         let port = *pump.stack.used_ports.iter().next().unwrap();
 
         // SYN → SYN-ACK → Established, then the dial resolves.
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         let syn = pump.device.tx_queue.back().expect("the dial emitted a SYN");
         let local_port = u16::from_be_bytes([syn[20], syn[21]]);
         let isn = u32::from_be_bytes(syn[24..28].try_into().unwrap());
@@ -2789,13 +2762,9 @@ mod tests {
             0x12,
         );
         pump.device.push_rx(Bytes::from(syn_ack));
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         assert_eq!(
-            pump.stack.sockets.get::<tcp::Socket>(handle).state(),
+            pump.stack.tcp_socket(handle).state(),
             tcp::State::Established
         );
         pump.service_sockets();
@@ -2814,10 +2783,7 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         pump.service_sockets(); // consumes Shutdown → close() + graceful_close
-        assert_eq!(
-            pump.stack.sockets.get::<tcp::Socket>(handle).state(),
-            tcp::State::FinWait1
-        );
+        assert_eq!(pump.stack.tcp_socket(handle).state(), tcp::State::FinWait1);
         drop(conn); // read_rx + write_tx close — the conn is dead
 
         // The first pass only arms the deadline: inside the grace the
@@ -2840,16 +2806,9 @@ mod tests {
             b"peer that never closes",
         );
         pump.device.push_rx(Bytes::from(data));
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         pump.service_sockets();
-        assert_eq!(
-            pump.stack.sockets.get::<tcp::Socket>(handle).recv_queue(),
-            0
-        );
+        assert_eq!(pump.stack.tcp_socket(handle).recv_queue(), 0);
         assert!(
             pump.stack.tcp.contains_key(&handle),
             "inside the grace the socket must not be torn down"
@@ -2884,11 +2843,7 @@ mod tests {
             b"still streaming",
         );
         pump.device.push_rx(Bytes::from(late));
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         let tail = pump
             .device
             .tx_queue
@@ -2921,11 +2876,7 @@ mod tests {
         let port = *pump.stack.used_ports.iter().next().unwrap();
 
         // SYN → SYN-ACK → Established, then the dial resolves.
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         let syn = pump.device.tx_queue.back().expect("the dial emitted a SYN");
         let local_port = u16::from_be_bytes([syn[20], syn[21]]);
         let isn = u32::from_be_bytes(syn[24..28].try_into().unwrap());
@@ -2939,13 +2890,9 @@ mod tests {
             0x12,
         );
         pump.device.push_rx(Bytes::from(syn_ack));
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         assert_eq!(
-            pump.stack.sockets.get::<tcp::Socket>(handle).state(),
+            pump.stack.tcp_socket(handle).state(),
             tcp::State::Established
         );
         pump.service_sockets();
@@ -2966,7 +2913,7 @@ mod tests {
         ));
         pump.service_sockets();
         assert!(
-            !pump.stack.sockets.get::<tcp::Socket>(handle).can_send(),
+            !pump.stack.tcp_socket(handle).can_send(),
             "the full tx buffer must pin can_send — the jam's socket half"
         );
 
@@ -3040,11 +2987,7 @@ mod tests {
         let handle = *pump.stack.tcp.keys().next().unwrap();
 
         // SYN → SYN-ACK → Established, then the dial resolves.
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         let syn = pump.device.tx_queue.back().expect("the dial emitted a SYN");
         let local_port = u16::from_be_bytes([syn[20], syn[21]]);
         let isn = u32::from_be_bytes(syn[24..28].try_into().unwrap());
@@ -3058,11 +3001,7 @@ mod tests {
             0x12,
         );
         pump.device.push_rx(Bytes::from(syn_ack));
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         pump.service_sockets();
         let mut conn = match reply_rx.try_recv() {
             Ok(Ok(c)) => c,
@@ -3083,10 +3022,7 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         pump.service_sockets();
-        assert_eq!(
-            pump.stack.sockets.get::<tcp::Socket>(handle).state(),
-            tcp::State::FinWait1
-        );
+        assert_eq!(pump.stack.tcp_socket(handle).state(), tcp::State::FinWait1);
         assert!(
             pump.stack.tcp[&handle].graceful_close,
             "the shutdown pass must have set graceful_close for this test to mean anything"
@@ -3162,12 +3098,12 @@ mod tests {
 
         // Stall the socket: a full smoltcp tx buffer is what a congested
         // egress leaves behind (`can_send()` = `!tx_buffer.is_full()`).
-        let socket = pump.stack.sockets.get_mut::<udp::Socket>(handle);
         let meta = udp::UdpMetadata {
             endpoint: dst.into(),
             local_address: pump.stack.src_v4,
             meta: Default::default(),
         };
+        let socket = pump.stack.udp_socket_mut(handle);
         for _ in 0..UDP_SOCKET_PACKETS {
             socket.send_slice(b"x", meta).expect("tx buffer has room");
         }
@@ -3225,12 +3161,12 @@ mod tests {
 
         // Same wedge as above: a full tx buffer blocks every send, so
         // the pass is a pure drain-cap exercise.
-        let socket = pump.stack.sockets.get_mut::<udp::Socket>(handle);
         let meta = udp::UdpMetadata {
             endpoint: dst.into(),
             local_address: pump.stack.src_v4,
             meta: Default::default(),
         };
+        let socket = pump.stack.udp_socket_mut(handle);
         for _ in 0..UDP_SOCKET_PACKETS {
             socket.send_slice(b"x", meta).expect("tx buffer has room");
         }
@@ -3460,12 +3396,12 @@ mod tests {
         // ── outer→inner: wedge the tx buffer, stage `out`, and the
         //    service pass counts the no-socket-space stall.
         let dst: SocketAddr = "10.9.9.9:53".parse().unwrap();
-        let socket = pump.stack.sockets.get_mut::<udp::Socket>(handle);
         let meta = udp::UdpMetadata {
             endpoint: dst.into(),
             local_address: pump.stack.src_v4,
             meta: Default::default(),
         };
+        let socket = pump.stack.udp_socket_mut(handle);
         while socket.can_send() {
             socket.send_slice(b"x", meta).expect("tx buffer has room");
         }
@@ -3663,11 +3599,7 @@ mod tests {
 
         // The first poll emits the SYN; our ISN and ephemeral port come
         // straight off the wire packet.
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         let syn = pump.device.tx_queue.back().expect("the dial emitted a SYN");
         let local_port = u16::from_be_bytes([syn[20], syn[21]]);
         let isn = u32::from_be_bytes(syn[24..28].try_into().unwrap());
@@ -3683,13 +3615,9 @@ mod tests {
             0x12,
         );
         pump.device.push_rx(Bytes::from(syn_ack));
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         assert_eq!(
-            pump.stack.sockets.get::<tcp::Socket>(handle).state(),
+            pump.stack.tcp_socket(handle).state(),
             tcp::State::Established
         );
         pump.device.tx_queue.clear(); // count data segments only
@@ -3733,11 +3661,7 @@ mod tests {
 
         // SYN out, peer's SYN-ACK in — the established-socket dance
         // `poll_burst_egresses_queued_segments` uses.
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         let syn = pump.device.tx_queue.back().expect("the dial emitted a SYN");
         let local_port = u16::from_be_bytes([syn[20], syn[21]]);
         let isn = u32::from_be_bytes(syn[24..28].try_into().unwrap());
@@ -3750,11 +3674,7 @@ mod tests {
             isn.wrapping_add(1),
             0x12,
         )));
-        pump.stack.iface.poll(
-            SmolInstant::now(),
-            &mut pump.device,
-            &mut pump.stack.sockets,
-        );
+        pump.stack.poll_once(SmolInstant::now(), &mut pump.device);
         pump.device.tx_queue.clear();
 
         // A peer data segment lands in `rx_queue` — the wire→device

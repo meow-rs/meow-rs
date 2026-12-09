@@ -24,7 +24,7 @@ pub const SPARSE_THRESHOLD: usize = 64 * 1024;
 pub struct SparseSocketBuf {
     #[cfg(any(unix, windows))]
     ptr: std::ptr::NonNull<u8>,
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     len: usize,
 }
 
@@ -101,93 +101,90 @@ pub unsafe fn alloc_tcp_buffers(
     let Some(total) = per_dir.checked_mul(2) else {
         return heap_buffers(per_dir);
     };
-
-    #[cfg(unix)]
-    {
-        // SAFETY: anonymous private mapping with no file descriptor; kernel
-        // returns a fresh zero-filled demand-paged region or `MAP_FAILED`.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                total,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED || raw.is_null() {
-            return heap_buffers(per_dir);
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        unsafe {
-            // Prevent transparent huge pages (2 MiB) from faulting a full huge
-            // page when an idle or short-lived TCP flow touches only a few bytes.
-            let _ = libc::madvise(raw, total, libc::MADV_NOHUGEPAGE);
-        }
-        let base = raw.cast::<u8>();
-        // SAFETY: `base` points to `total == 2 * per_dir` readable/writable
-        // zero-initialized bytes. The two slices are disjoint; caller contract
-        // ensures the socket borrowing them drops before `backing`.
-        let (rx, tx) = unsafe {
-            (
-                std::slice::from_raw_parts_mut(base, per_dir),
-                std::slice::from_raw_parts_mut(base.add(per_dir), per_dir),
-            )
-        };
-        let backing = SparseSocketBuf {
-            ptr: std::ptr::NonNull::new(base).expect("non-null validated above"),
-            len: total,
-        };
-        (
-            tcp::SocketBuffer::new(rx),
-            tcp::SocketBuffer::new(tx),
-            Some(backing),
-        )
-    }
-
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Memory::{
-            VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
-        };
-        // SAFETY: anonymous zero-initialized demand-paged allocation.
-        let raw = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                total,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        };
-        if raw.is_null() {
-            return heap_buffers(per_dir);
-        }
-        let base = raw.cast::<u8>();
-        // SAFETY: `base` points to `total == 2 * per_dir` readable/writable
-        // zero-initialized bytes. The two slices are disjoint; caller contract
-        // ensures the socket borrowing them drops before `backing`.
-        let (rx, tx) = unsafe {
-            (
-                std::slice::from_raw_parts_mut(base, per_dir),
-                std::slice::from_raw_parts_mut(base.add(per_dir), per_dir),
-            )
-        };
-        let backing = SparseSocketBuf {
-            ptr: std::ptr::NonNull::new(base).expect("non-null validated above"),
-            len: total,
-        };
-        (
-            tcp::SocketBuffer::new(rx),
-            tcp::SocketBuffer::new(tx),
-            Some(backing),
-        )
+    if total > isize::MAX as usize {
+        return heap_buffers(per_dir);
     }
 
     #[cfg(not(any(unix, windows)))]
     {
         let _ = total;
         heap_buffers(per_dir)
+    }
+
+    #[cfg(any(unix, windows))]
+    {
+        #[cfg(unix)]
+        let raw = {
+            // SAFETY: anonymous private mapping with no file descriptor; kernel
+            // returns a fresh zero-filled demand-paged region or `MAP_FAILED`.
+            let raw = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    total,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED || raw.is_null() {
+                return heap_buffers(per_dir);
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            unsafe {
+                // Prevent transparent huge pages (2 MiB) from faulting a full
+                // huge page when an idle or short-lived TCP flow touches only
+                // a few bytes.
+                let _ = libc::madvise(raw, total, libc::MADV_NOHUGEPAGE);
+            }
+            raw
+        };
+
+        #[cfg(windows)]
+        let raw = {
+            use windows_sys::Win32::System::Memory::{
+                VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+            };
+            // SAFETY: anonymous zero-initialized demand-paged allocation.
+            let raw = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    total,
+                    MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if raw.is_null() {
+                return heap_buffers(per_dir);
+            }
+            raw
+        };
+
+        // Construct the owning `NonNull` before deriving the disjoint `&mut`
+        // slices so the stored raw pointer is never created after a unique
+        // retag.
+        let ptr = std::ptr::NonNull::new(raw.cast::<u8>()).expect("non-null validated above");
+        let base = ptr.as_ptr();
+        // SAFETY: `base` points to `total == 2 * per_dir <= isize::MAX`
+        // readable/writable zero-initialized bytes. The two slices are disjoint;
+        // caller contract ensures the socket borrowing them drops before
+        // `backing`.
+        let (rx, tx) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(base, per_dir),
+                std::slice::from_raw_parts_mut(base.add(per_dir), per_dir),
+            )
+        };
+        let backing = SparseSocketBuf {
+            ptr,
+            #[cfg(unix)]
+            len: total,
+        };
+        (
+            tcp::SocketBuffer::new(rx),
+            tcp::SocketBuffer::new(tx),
+            Some(backing),
+        )
     }
 }
 

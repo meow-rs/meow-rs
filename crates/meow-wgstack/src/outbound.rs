@@ -17,7 +17,7 @@ use std::time::{Duration, Instant as StdInstant};
 
 use bytes::{Buf, Bytes};
 use meow_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
-use smoltcp::iface::{Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
@@ -176,7 +176,10 @@ pub struct OutboundConfig {
 /// relative to wire drains) stays with the transport actor.
 pub struct OutboundStack {
     pub iface: Interface,
-    pub sockets: SocketSet<'static>,
+    /// Private to preserve the `SparseSocketBuf` lifetime invariant: external
+    /// callers cannot remove/swap a `tcp::Socket<'static>` out of the set
+    /// while `tcp_bufs` owns its demand-paged slices.
+    sockets: SocketSet<'static>,
     pub tcp: HashMap<SocketHandle, TcpState>,
     pub udp: HashMap<SocketHandle, UdpState>,
     pub used_ports: HashSet<u16>,
@@ -244,6 +247,28 @@ impl OutboundStack {
     /// nudges while the actor is mid-pass collapse to one stored permit.
     pub fn wake(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.wake)
+    }
+
+    /// Borrow a live TCP socket immutably (safe: cannot move or swap the
+    /// `Socket<'static>` out of `OutboundStack`).
+    pub fn tcp_socket(&self, handle: SocketHandle) -> &tcp::Socket<'static> {
+        self.sockets.get::<tcp::Socket>(handle)
+    }
+
+    /// Abort a live TCP socket in place.
+    pub fn abort_tcp(&mut self, handle: SocketHandle) {
+        self.sockets.get_mut::<tcp::Socket>(handle).abort();
+    }
+
+    /// Borrow a live UDP socket mutably (UDP sockets are heap-backed, not
+    /// backed by `SparseSocketBuf`).
+    pub fn udp_socket_mut(&mut self, handle: SocketHandle) -> &mut udp::Socket<'static> {
+        self.sockets.get_mut::<udp::Socket>(handle)
+    }
+
+    /// Run a single `Interface::poll` against this stack's `SocketSet`.
+    pub fn poll_once(&mut self, now: SmolInstant, device: &mut ChannelDevice) -> PollResult {
+        self.iface.poll(now, device, &mut self.sockets)
     }
 
     pub fn alloc_port(&mut self) -> Option<u16> {
@@ -336,6 +361,11 @@ impl OutboundStack {
         }
         let (read_tx, read_rx) = mpsc::channel(TCP_READ_QUEUE);
         let (write_tx, write_rx) = mpsc::channel(TCP_WRITE_QUEUE);
+        if backing.is_some() {
+            // Pre-allocate map capacity before inserting into `self.sockets` so
+            // `tcp_bufs.insert` below cannot OOM-panic after the socket is added.
+            self.tcp_bufs.reserve(1);
+        }
         let handle = self.sockets.add(socket);
         if let Some(backing) = backing {
             let prev = self.tcp_bufs.insert(handle, backing);
