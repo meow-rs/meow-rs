@@ -876,27 +876,19 @@ async fn handle_tproxy_flow(
     }
 
     // Recover hostname:
-    // 1. SnifferRuntime (TLS SNI or HTTP Host) — replaces the old enable_sni path
-    // 2. Fall back to DNS snooping reverse lookup (IP → domain from recent DNS queries)
+    // 1. Pre-fill DNS snooping reverse lookup (IP → domain from recent DNS queries)
+    // 2. SnifferRuntime (TLS SNI or HTTP Host) — respects `override-destination`
+    //    without unconditionally clobbering the snooped/FakeIP domain.
+    if let Some(domain) = tunnel
+        .resolver()
+        .reverse_lookup(orig_dst.ip())
+        .filter(|d| meow_common::is_valid_host(d))
+    {
+        metadata.host = domain;
+    }
     if let Some(rt) = sniffer.as_deref() {
         rt.sniff(&stream, &mut metadata).await;
     }
-
-    let mut hostname = metadata.sniff_host.clone();
-    if hostname.is_empty() {
-        // A snooped name that is not a hostname is not used (issue #734);
-        // the flow keeps its IP literal.
-        if let Some(domain) = tunnel
-            .resolver()
-            .reverse_lookup(orig_dst.ip())
-            .filter(|d| meow_common::is_valid_host(d))
-        {
-            hostname = domain;
-        }
-    }
-
-    // Prefer sniff_host for display but fall back to DNS-snooped hostname.
-    metadata.host = hostname;
 
     debug!(
         "TProxy {} -> {} (host: {})",

@@ -11,7 +11,7 @@ homepage.workspace = true
 [features]
 default = ["listener-http", "listener-socks5", "listener-mixed", "listener-tproxy"]
 listener-http = []
-listener-socks5 = []
+listener-socks5 = ["dep:bytes"]
 listener-tproxy = []
 listener-mixed = ["listener-http", "listener-socks5"]
 # lwIP from libc malloc instead of static pools (meow-lwip `libc-malloc`).
@@ -39,6 +39,7 @@ listener-tun = [
 # meow-transport. Off by default in this crate; the app's `full` bundle (the
 # release binaries) turns it on, `minimal` leaves it out.
 listener-shadowsocks = [
+    "dep:bytes",
     "dep:shadowsocks",
     "dep:meow-transport",
     "meow-transport/simple-obfs",

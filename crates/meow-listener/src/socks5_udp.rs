@@ -13,11 +13,12 @@
 //! conns; each session task performs its own dial then writes queued datagrams
 //! in order while a nested reply task pumps server→client traffic back.
 
+use bytes::Bytes;
 use meow_common::atomic::AtomicU;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::monotonic_ms;
+use crate::udp_guard::{AbortOnDrop, ConnGuard, MeterCharge, QueuedPacket};
 
 const SOCKS5_VERSION: u8 = 0x05;
 const REP_SUCCESS: u8 = 0x00;
@@ -84,7 +86,7 @@ enum SessionKey {
 /// ordered write loop off-loop (issue #515 — a slow destination must not
 /// head-of-line block the whole association).
 struct Session {
-    tx: mpsc::Sender<SmallVec<[u8; 1500]>>,
+    tx: mpsc::Sender<QueuedPacket>,
     last_activity_ms: Arc<AtomicU>,
     /// Set when the session task exits for any reason: the session can no
     /// longer deliver traffic either way, so it must be re-dialed rather
@@ -143,6 +145,7 @@ pub async fn handle_udp_associate(
 
     let inner = Arc::clone(tunnel.inner());
     let mut nat: HashMap<SessionKey, Session> = HashMap::new();
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
     let mut buf = vec![0u8; 65535];
     let mut ctrl_buf = [0u8; 16];
     let requested_ip = requested_ip.filter(|ip| !ip.is_unspecified());
@@ -208,9 +211,15 @@ pub async fn handle_udp_associate(
                 // → `dial_udp`) runs inside the per-destination session task,
                 // so one slow or black-holed destination cannot head-of-line
                 // block the rest of the association (issue #515).
-                if let Err(e) =
-                    handle_client_datagram(&inner, &relay, &mut nat, &buf[..n], client, inbound)
-                {
+                if let Err(e) = handle_client_datagram_metered(
+                    &inner,
+                    &relay,
+                    &mut nat,
+                    &queued_bytes,
+                    &buf[..n],
+                    client,
+                    inbound,
+                ) {
                     debug!("SOCKS5 UDP datagram from {client}: {e}");
                 }
             }
@@ -248,10 +257,24 @@ pub async fn handle_udp_associate(
 /// on the read loop: it never awaits resolution, routing, or `dial_udp`
 /// (issue #515). Per-destination ordering is preserved because every
 /// payload for a destination travels the same FIFO queue.
+#[cfg(test)]
 fn handle_client_datagram(
     inner: &Arc<TunnelInner>,
     relay: &Arc<UdpSocket>,
     nat: &mut HashMap<SessionKey, Session>,
+    datagram: &[u8],
+    client: SocketAddr,
+    inbound: &Metadata,
+) -> Result<(), String> {
+    let meter = Arc::new(AtomicUsize::new(0));
+    handle_client_datagram_metered(inner, relay, nat, &meter, datagram, client, inbound)
+}
+
+fn handle_client_datagram_metered(
+    inner: &Arc<TunnelInner>,
+    relay: &Arc<UdpSocket>,
+    nat: &mut HashMap<SessionKey, Session>,
+    queued_bytes: &Arc<AtomicUsize>,
     datagram: &[u8],
     client: SocketAddr,
     inbound: &Metadata,
@@ -291,7 +314,7 @@ fn handle_client_datagram(
         Some(ip) => SessionKey::Addr(SocketAddr::new(ip, dst_port)),
         None => SessionKey::Host(host.clone(), dst_port),
     };
-    match deliver_to_existing(nat, &provisional, payload) {
+    match deliver_to_existing(nat, queued_bytes, &provisional, payload) {
         Deliver::Done => return Ok(()),
         Deliver::Miss => {}
     }
@@ -355,12 +378,16 @@ fn handle_client_datagram(
     // once more before paying for a session (a stale datagram to a still-
     // allocated mapping rejoins the existing fake-IP session).
     if key != provisional {
-        match deliver_to_existing(nat, &key, payload) {
+        match deliver_to_existing(nat, queued_bytes, &key, payload) {
             Deliver::Done => return Ok(()),
             Deliver::Miss => {}
         }
     }
 
+    let Some(charge) = MeterCharge::acquire(queued_bytes, payload.len()) else {
+        debug!("SOCKS5 UDP queued byte budget exhausted: dropping new session datagram");
+        return Ok(());
+    };
     start_session(
         inner,
         relay,
@@ -369,7 +396,10 @@ fn handle_client_datagram(
         client,
         metadata,
         claimed,
-        SmallVec::from_slice(payload),
+        QueuedPacket {
+            bytes: Bytes::copy_from_slice(payload),
+            _charge: charge,
+        },
     )
 }
 
@@ -389,6 +419,7 @@ enum Deliver {
 /// can run it for both the provisional and the post-pipeline key.
 fn deliver_to_existing(
     nat: &mut HashMap<SessionKey, Session>,
+    queued_bytes: &Arc<AtomicUsize>,
     key: &SessionKey,
     payload: &[u8],
 ) -> Deliver {
@@ -413,7 +444,14 @@ fn deliver_to_existing(
         debug!("SOCKS5 UDP session queue full: dropping datagram");
         return Deliver::Done;
     }
-    match session.tx.try_send(SmallVec::from_slice(payload)) {
+    let Some(charge) = MeterCharge::acquire(queued_bytes, payload.len()) else {
+        debug!("SOCKS5 UDP queued byte budget exhausted: dropping datagram");
+        return Deliver::Done;
+    };
+    match session.tx.try_send(QueuedPacket {
+        bytes: Bytes::copy_from_slice(payload),
+        _charge: charge,
+    }) {
         Ok(()) => {
             session.last_activity_ms.store(
                 monotonic_ms() as meow_common::atomic::Uint,
@@ -452,7 +490,7 @@ fn start_session(
     client: SocketAddr,
     metadata: Metadata,
     claimed: Option<SocketAddr>,
-    first: SmallVec<[u8; 1500]>,
+    first: QueuedPacket,
 ) -> Result<(), String> {
     // Capacity bound: a unique-destination flood must not grow the table
     // without bound.
@@ -536,7 +574,7 @@ async fn run_session(
     fake_ip: Option<IpAddr>,
     mut flush: meow_tunnel::udp::UdpFlushWatch,
     client: SocketAddr,
-    mut rx: mpsc::Receiver<SmallVec<[u8; 1500]>>,
+    mut rx: mpsc::Receiver<QueuedPacket>,
     last_activity_ms: Arc<AtomicU>,
     dead: Arc<AtomicBool>,
 ) {
@@ -610,10 +648,12 @@ async fn run_session(
         }
     };
 
+    // Close the conn on any exit path (normal return or task abort).
+    let _conn_guard = ConnGuard(Arc::clone(&conn));
+
     // The dial may return concurrently with a flush. Do not publish a
     // reader or start writing queued payload to that connection.
     if flush.is_flushed() {
-        let _ = conn.close();
         return;
     }
 
@@ -622,12 +662,6 @@ async fn run_session(
     // `select!` below treats its exit as session death (a conn that cannot
     // deliver replies must be re-dialed, issue #514); the AbortOnDrop guard
     // kills it if the session task is aborted first.
-    struct AbortOnDrop(tokio::task::AbortHandle);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
     // A live FakeIP allocation was captured at admission. Prefer the
     // outbound's actual peer, since DIRECT can re-resolve at dial time.
     // Otherwise keep the requested IP as the match. A name-bound
@@ -720,8 +754,8 @@ async fn run_session(
                     );
                     break;
                 }
-                Some(payload) => match conn.write_packet(&payload, &dst_addr).await {
-                    Ok(n) if n == payload.len() => {
+                Some(queued) => match conn.write_packet(&queued.bytes, &dst_addr).await {
+                    Ok(n) if n == queued.bytes.len() => {
                         last_activity_ms.store(
                             monotonic_ms() as meow_common::atomic::Uint,
                             Ordering::Relaxed,
@@ -735,7 +769,7 @@ async fn run_session(
                         // Retire the session; the next datagram re-dials.
                         debug!(
                             "SOCKS5 UDP session to {dst_addr}: short upstream write {n}/{}; next datagram re-dials",
-                            payload.len()
+                            queued.bytes.len()
                         );
                         break;
                     }
@@ -763,13 +797,9 @@ async fn run_session(
         }
         () = writer => {}
     }
-    // Close the conn regardless of which arm fired. If the writer arm was
-    // cancelled mid-write, stream-framed conns (snell, vless, trojan, …)
-    // have already set their `poisoned` flag via `PoisonOnIncomplete`, so
-    // subsequent reads from the reply task fail fast; `close` then tears
-    // down the socket. `_reply_guard` (AbortOnDrop) aborts the reply task
-    // after this point.
-    let _ = conn.close();
+    // `_reply_guard` aborts the reply reader and `_conn_guard` closes `conn`
+    // on both normal exit and task cancellation.
+    drop(_reply_guard);
 }
 
 /// Write the `CMD UDP ASSOCIATE` success reply carrying the relay endpoint.
@@ -2971,6 +3001,7 @@ dns:
             let mut nat = stub_nat(MAX_SESSIONS, 0);
             let key = SessionKey::Addr(SocketAddr::from(([192, 0, 2, 1], 443)));
             let client: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+            let meter = Arc::new(AtomicUsize::new(0));
             start_session(
                 &inner,
                 &relay,
@@ -2979,7 +3010,10 @@ dns:
                 client,
                 Metadata::default(),
                 None,
-                SmallVec::from_slice(b"payload"),
+                QueuedPacket {
+                    bytes: Bytes::from_static(b"payload"),
+                    _charge: MeterCharge::acquire(&meter, b"payload".len()).unwrap(),
+                },
             )
             .unwrap();
 

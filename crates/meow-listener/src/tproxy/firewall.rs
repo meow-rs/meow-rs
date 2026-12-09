@@ -269,6 +269,12 @@ pub(crate) fn build_pf_ruleset(
     // `no rdr` must precede the `rdr`.
     let mut rules =
         format!("no rdr on lo0 proto tcp from any to any port {ephemeral_first}:65535\n");
+    // Exempt loopback and upstream bypass IPs in the translation pass as well
+    // as filtering: `rdr pass` bypasses later `pass out quick` filter rules.
+    rules.push_str("no rdr on lo0 proto tcp from any to 127.0.0.0/8\n");
+    for ip in bypass_ips {
+        let _ = writeln!(rules, "no rdr on lo0 proto tcp from any to {ip}");
+    }
     let _ = writeln!(
         rules,
         "rdr pass on lo0 proto tcp from any to any -> 127.0.0.1 port {listen_port}"
@@ -410,30 +416,18 @@ impl PlatformGuard {
 
         let rules = build_pf_ruleset(uid, listen_port, ephemeral_port_first(), bypass_ips);
 
-        // `create_new` so a pre-planted symlink in /tmp can't redirect a
-        // root-privileged write (the name is predictable). A stale
-        // same-name file (dead process that had our pid) is removed first.
-        let tmp_path = format!("/tmp/meow_tproxy_{pid}_{seq}.conf");
-        let _ = std::fs::remove_file(&tmp_path);
-        let wrote = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, rules.as_bytes()));
-        if let Err(e) = wrote {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
+        // Feed the ruleset via stdin (`pfctl -f -`) to avoid writing a
+        // predictable temp file in `/tmp` as root.
+        let mut child = Command::new("pfctl")
+            .args(["-a", &anchor, "-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            std::io::Write::write_all(&mut stdin, rules.as_bytes())?;
         }
-
-        // Collect the spawn result before `?` — a failed spawn must still
-        // drop the temp conf rather than leak it in /tmp.
-        let output = Command::new("pfctl")
-            .args(["-a", &anchor, "-f", &tmp_path])
-            .output();
-
-        let _ = std::fs::remove_file(&tmp_path);
-
-        let output = output?;
+        let output = child.wait_with_output()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(io::Error::other(format!(
@@ -897,6 +891,15 @@ mod tests {
     fn pf_bypass_ips_are_emitted() {
         let bypass = [IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))];
         let rs = build_pf_ruleset(501, 7893, 49152, &bypass);
+        let rdr_pos = rs.find("rdr pass").unwrap();
+        let loopback_no_rdr = rs
+            .find("no rdr on lo0 proto tcp from any to 127.0.0.0/8")
+            .expect("loopback no rdr missing");
+        let bypass_no_rdr = rs
+            .find("no rdr on lo0 proto tcp from any to 1.1.1.1")
+            .expect("bypass IP no rdr missing");
+        assert!(loopback_no_rdr < rdr_pos, "{rs}");
+        assert!(bypass_no_rdr < rdr_pos, "{rs}");
         assert!(rs.contains("pass out quick on lo0 proto tcp from any to 1.1.1.1"));
     }
 

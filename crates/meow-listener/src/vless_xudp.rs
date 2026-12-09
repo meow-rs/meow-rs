@@ -549,6 +549,11 @@ impl XudpAssociation<'_> {
         gen: Arc<SessionGen>,
     ) {
         let peer = self.ctx.peer;
+        let (_, raw_host, _) = target.metadata_parts();
+        if !raw_host.is_empty() && !meow_common::is_valid_host(raw_host) {
+            debug!("vless xudp {peer}: dropping datagram with invalid target host");
+            return;
+        }
         let Some(charge) = MeterCharge::acquire(&self.meter, payload.len()) else {
             debug!("vless xudp {peer}: queued byte budget exhausted, dropping datagram");
             return;

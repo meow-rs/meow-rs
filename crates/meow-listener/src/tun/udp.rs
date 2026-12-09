@@ -323,16 +323,22 @@ pub(super) async fn run_udp(
                         // `dns.nftset` ordering, same as the serve loop:
                         // the (blocking) element add finishes before this
                         // answer is queued for the stack writer.
-                        Some(work) => {
-                            let reply_tx = reply_tx.clone();
-                            let hijack_dropped = Arc::clone(&hijack_dropped);
-                            tokio::task::spawn_blocking(move || {
-                                work.run();
-                                if reply_tx.try_send((response, dst, src)).is_err() {
-                                    note_hijack_drop(&hijack_dropped);
-                                }
-                            });
-                        }
+                        Some(work) => match Arc::clone(&hijack_permits).try_acquire_owned() {
+                            Ok(permit) => {
+                                let reply_tx = reply_tx.clone();
+                                let hijack_dropped = Arc::clone(&hijack_dropped);
+                                tokio::task::spawn_blocking(move || {
+                                    let _permit = permit;
+                                    work.run();
+                                    if reply_tx.try_send((response, dst, src)).is_err() {
+                                        note_hijack_drop(&hijack_dropped);
+                                    }
+                                });
+                            }
+                            Err(_) => {
+                                note_hijack_drop(&hijack_dropped);
+                            }
+                        },
                         None => {
                             if reply_tx.try_send((response, dst, src)).is_err() {
                                 note_hijack_drop(&hijack_dropped);
@@ -752,13 +758,13 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             return Err(format!("dial_udp via {}: {e}", proxy.name()));
         }
     };
+    let _conn_guard = crate::udp_guard::ConnGuard(Arc::clone(&conn));
     // `_route` exists to pin the route-table generation across the dial
     // only — a long-lived flow must not keep its dial-time generation
     // alive across config reloads.
     drop(_route);
     if flush.is_flushed() {
         drop_held(&held);
-        let _ = conn.close();
         return Ok(());
     }
 
@@ -889,7 +895,6 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     };
 
     reply_task.shutdown().await;
-    let _ = conn.close();
     result
 }
 

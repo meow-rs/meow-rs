@@ -1106,10 +1106,9 @@ impl WgActor {
     /// first use. The flow key carries the peer slot, so two peers with
     /// identical inner tuples keep separate sessions and replies.
     fn inner_udp(&mut self, slot: usize, view: &InnerView) {
-        let Some((sport, dport)) = parse_udp_ports(view.l4) else {
+        let Some((sport, dport, payload)) = parse_udp(view.l4) else {
             return;
         };
-        let payload = &view.l4[8..];
         let client = SocketAddr::new(view.src, sport);
         let target = SocketAddr::new(view.dst, dport);
         let key = UdpFlowKey {
@@ -1119,8 +1118,14 @@ impl WgActor {
         };
         if let Some(flow) = self.udp_flows.get_mut(&key) {
             // Full → UDP drop semantics (bounded queue, same as TProxy).
-            let _ = flow.tx.try_send(Bytes::copy_from_slice(payload));
-            return;
+            // Closed → the flow task already exited; evict immediately and
+            // respawn below instead of blackholing until the next sweep.
+            match flow.tx.try_send(Bytes::copy_from_slice(payload)) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.udp_flows.remove(&key);
+                }
+            }
         }
         if self.at_capacity() {
             return; // conn cap counts TCP conns + UDP flows together
@@ -1415,7 +1420,6 @@ impl WgActor {
     /// flow sockets with the owning peer recovered from `pending_syn`,
     /// then bury any socket that died with no owner.
     fn post_poll(&mut self) {
-        self.in_flight_syns.clear();
         // Pool sweep, per handle: a placeholder that took a SYN left
         // `Listen` and is a flow now — drop just that handle; the key
         // itself goes once no socket still listens on it. Removed
@@ -1470,25 +1474,38 @@ impl WgActor {
                 local.addr.into(),
                 local.port,
             );
-            let Some(slot) = self.pending_syn.get(&key).copied() else {
+            let Some(slot) = self.pending_syn.remove(&key) else {
                 // A flow with no recorded owner can't be routed back —
                 // refuse it rather than guess.
                 self.sockets.get_mut::<tcp::Socket>(handle).abort();
                 continue;
             };
+            self.in_flight_syns.remove(&key);
             // Second capacity gate: `inner_tcp`'s `in_flight_syns`
             // only stops *new listener demand* — a SYN to a port whose
             // listener already exists is accepted by smoltcp no matter
             // how full we are. Refuse it here so `max_connections`
             // holds across the whole accept surface (the abort is the
-            // RST refusal §11.2's backpressure test expects).
+            // RST refusal §11.2's backpressure test expects). Register
+            // in `tcp_by_tuple`/`tcp_dying` so the next-pass RST routes
+            // back to the peer instead of being dropped once `rst_hint`
+            // clears.
             if self.at_capacity() {
+                self.tcp_by_tuple.insert(key, handle);
+                self.tcp_dying.insert(handle, (slot, key));
                 self.sockets.get_mut::<tcp::Socket>(handle).abort();
                 continue;
             }
             self.register_tcp_flow(handle, slot, local, remote);
         }
-        self.pending_syn.clear();
+        // Only clear unaccepted SYN ownership once `rx_queue` and `rx_hold`
+        // are completely drained: if `poll_stack` exited early on TX budget
+        // or `POLL_BURST`, queued SYNs in `rx_hold` still need their owner
+        // on the next poll pass.
+        if self.device.rx_queue.is_empty() && self.device.rx_hold.is_empty() {
+            self.pending_syn.clear();
+            self.in_flight_syns.clear();
+        }
         self.reap_orphaned_sockets();
     }
 
@@ -2216,6 +2233,11 @@ fn parse_inner(pkt: &[u8], v6: bool) -> Option<InnerView<'_>> {
         if pkt.len() < 40 || pkt[0] >> 4 != 6 {
             return None;
         }
+        let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+        let end = 40usize.checked_add(payload_len)?;
+        if end > pkt.len() {
+            return None;
+        }
         let src = IpAddr::from(<[u8; 16]>::try_from(&pkt[8..24]).ok()?);
         let dst = IpAddr::from(<[u8; 16]>::try_from(&pkt[24..40]).ok()?);
         // Walk extension headers: hop-by-hop (0), routing (43), dest
@@ -2225,10 +2247,16 @@ fn parse_inner(pkt: &[u8], v6: bool) -> Option<InnerView<'_>> {
         for _ in 0..8 {
             match nh {
                 0 | 43 | 60 => {
+                    if off + 2 > end {
+                        return None;
+                    }
                     let ext = pkt.get(off..off + 2)?;
                     nh = ext[0];
                     let len = (usize::from(ext[1]) + 1) * 8;
                     off = off.checked_add(len)?;
+                    if off > end {
+                        return None;
+                    }
                 }
                 44 => return None, // fragment header
                 _ => break,
@@ -2238,7 +2266,7 @@ fn parse_inner(pkt: &[u8], v6: bool) -> Option<InnerView<'_>> {
             src,
             dst,
             proto: nh,
-            l4: pkt.get(off..)?,
+            l4: pkt.get(off..end)?,
         })
     } else {
         if pkt.len() < 20 || pkt[0] >> 4 != 4 {
@@ -2287,14 +2315,20 @@ fn parse_tcp(l4: &[u8]) -> Option<TcpView> {
     })
 }
 
-/// UDP source/dest ports (the payload starts at offset 8).
-fn parse_udp_ports(l4: &[u8]) -> Option<(u16, u16)> {
+/// Parse UDP header ports and clip payload to the declared UDP length field
+/// (rejecting packets whose header length is `< 8` or exceeds `l4.len()`).
+fn parse_udp(l4: &[u8]) -> Option<(u16, u16, &[u8])> {
     if l4.len() < 8 {
+        return None;
+    }
+    let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]]));
+    if udp_len < 8 || udp_len > l4.len() {
         return None;
     }
     Some((
         u16::from_be_bytes([l4[0], l4[1]]),
         u16::from_be_bytes([l4[2], l4[3]]),
+        &l4[8..udp_len],
     ))
 }
 
@@ -3295,6 +3329,7 @@ mod tests {
         // or a v4 nibble in the v6 path drops too.
         let mut v6 = vec![0u8; 48];
         v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&8u16.to_be_bytes());
         v6[6] = 17;
         v6[8] = 0xfd;
         v6[24] = 0xfd;
@@ -3310,6 +3345,7 @@ mod tests {
         // walking — it must not surface as TCP/UDP to the demux.
         let mut deep = vec![0u8; 40 + 9 * 8];
         deep[0] = 0x60;
+        deep[4..6].copy_from_slice(&((9 * 8) as u16).to_be_bytes());
         deep[6] = 0; // hop-by-hop, each 8B header pointing at the next
         for i in 0..9 {
             deep[40 + i * 8] = 0;
@@ -4107,5 +4143,63 @@ mod tests {
                 other => panic!("client must decrypt datagram {i}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn parse_inner_v6_and_parse_udp_enforce_declared_lengths() {
+        // IPv6 packet with trailing padding beyond payload_len must clip l4.
+        let mut v6 = vec![0u8; 40 + 12 + 4];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&12u16.to_be_bytes());
+        v6[6] = 17; // UDP
+        v6[40..42].copy_from_slice(&1000u16.to_be_bytes());
+        v6[42..44].copy_from_slice(&53u16.to_be_bytes());
+        v6[44..46].copy_from_slice(&10u16.to_be_bytes()); // UDP len = 10 (2B payload)
+        v6[48..52].copy_from_slice(b"hiXX");
+        let view = parse_inner(&v6, true).expect("valid v6 packet");
+        assert_eq!(view.l4.len(), 12);
+        let (sp, dp, payload) = parse_udp(view.l4).expect("valid udp");
+        assert_eq!((sp, dp, payload), (1000, 53, b"hi".as_slice()));
+
+        // IPv6 payload_len exceeding packet length must be rejected.
+        let mut trunc_v6 = v6.clone();
+        trunc_v6[4..6].copy_from_slice(&999u16.to_be_bytes());
+        assert!(parse_inner(&trunc_v6, true).is_none());
+
+        // UDP length < 8 or > l4.len() must be rejected.
+        let mut short_udp = [0u8; 10];
+        short_udp[4..6].copy_from_slice(&7u16.to_be_bytes());
+        assert!(parse_udp(&short_udp).is_none());
+        short_udp[4..6].copy_from_slice(&11u16.to_be_bytes());
+        assert!(parse_udp(&short_udp).is_none());
+    }
+
+    #[tokio::test]
+    async fn post_poll_retains_pending_syn_while_rx_hold_is_non_empty() {
+        let mut actor = test_actor();
+        let key: InnerTuple = (
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            50000,
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            443,
+        );
+        actor.pending_syn.insert(key, 0);
+        actor.in_flight_syns.insert(key);
+        // Simulate a SYN staged in `rx_hold` when `poll_stack` broke early.
+        actor.device.rx_hold.push_back(vec![0x45; 40].into());
+
+        actor.post_poll();
+        assert_eq!(
+            actor.pending_syn.get(&key),
+            Some(&0),
+            "pending_syn must survive post_poll while rx_hold still holds packets"
+        );
+        assert!(actor.in_flight_syns.contains(&key));
+
+        // Once rx_queue and rx_hold are drained, unaccepted entries clear.
+        actor.device.rx_hold.clear();
+        actor.post_poll();
+        assert!(actor.pending_syn.is_empty());
+        assert!(actor.in_flight_syns.is_empty());
     }
 }
