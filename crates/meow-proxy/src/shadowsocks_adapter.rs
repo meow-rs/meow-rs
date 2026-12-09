@@ -1398,6 +1398,18 @@ struct SsPacketConn {
     write_target: Option<Address>,
 }
 
+fn map_ss_udp_err(
+    op: &str,
+    err: shadowsocks::relay::udprelay::proxy_socket::ProxySocketError,
+) -> MeowError {
+    match err {
+        shadowsocks::relay::udprelay::proxy_socket::ProxySocketError::IoError(e) => {
+            MeowError::Io(e)
+        }
+        other => MeowError::Proxy(format!("{op}: {other}")),
+    }
+}
+
 impl SsPacketConn {
     fn chained(
         conn: Arc<dyn ProxyPacketConn>,
@@ -1446,7 +1458,7 @@ impl SsPacketConn {
                 socket
                     .send_with_ctrl(target, &control, buf)
                     .await
-                    .map_err(|e| MeowError::Proxy(format!("ss udp send: {e}")))?;
+                    .map_err(|e| map_ss_udp_err("ss udp send", e))?;
             }
             SsUdpIo::Chained {
                 conn,
@@ -1527,7 +1539,7 @@ impl ProxyPacketConn for SsPacketConn {
                             debug!("ss udp: dropped malformed reply datagram: {e}");
                             continue;
                         }
-                        Err(e) => return Err(MeowError::Proxy(format!("ss udp recv: {e}"))),
+                        Err(e) => return Err(map_ss_udp_err("ss udp recv", e)),
                     };
                     // §3.2.4: a reply stamped for another session, or a replayed /
                     // out-of-window server packet ID, is dropped — keep reading for
@@ -1658,7 +1670,7 @@ impl PollPacketConn for SsPacketConn {
                     continue;
                 }
                 Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Err(MeowError::Proxy(format!("ss udp recv: {e}"))));
+                    return Poll::Ready(Err(map_ss_udp_err("ss udp recv", e)));
                 }
                 Poll::Pending => return Poll::Pending,
             };
@@ -1705,9 +1717,7 @@ impl PollPacketConn for SsPacketConn {
         match socket.poll_send_with_ctrl(target, &control, buf, cx) {
             // `poll_send_with_ctrl` yields `payload.len()` on a full
             // send, `WriteZero` on a short one — propagate it verbatim.
-            Poll::Ready(res) => {
-                Poll::Ready(res.map_err(|e| MeowError::Proxy(format!("ss udp send: {e}"))))
-            }
+            Poll::Ready(res) => Poll::Ready(res.map_err(|e| map_ss_udp_err("ss udp send", e))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -1886,6 +1896,10 @@ impl ProxyAdapter for ShadowsocksAdapter {
             if let Some(conn) = mux.open_packet_stream_for(metadata, "ss").await? {
                 return Ok(conn);
             }
+        }
+
+        if !self.support_udp {
+            return Err(MeowError::UdpNotSupported);
         }
 
         // kcptun has no UDP relay on the wire — upstream forces
@@ -3962,5 +3976,43 @@ mod ss_conn_tests {
             .await
             .unwrap();
         assert!(banner_exchange(&mut conn, server, None).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn dial_udp_refuses_when_udp_disabled_and_maps_raw_io_errno() {
+        let adapter = ShadowsocksAdapter::new(
+            "ss-no-udp",
+            "127.0.0.1",
+            8388,
+            AEAD.1,
+            AEAD.0,
+            false,
+            None,
+            None,
+            None,
+            Arc::new(crate::dialer::DirectDialer),
+        )
+        .unwrap();
+        let meta = Metadata {
+            host: "1.1.1.1".into(),
+            dst_port: 53,
+            ..Default::default()
+        };
+        assert!(matches!(
+            adapter.dial_udp(&meta).await,
+            Err(MeowError::UdpNotSupported)
+        ));
+
+        const RAW_OS_ERR: i32 = 40;
+        let err = map_ss_udp_err(
+            "ss udp send",
+            shadowsocks::relay::udprelay::proxy_socket::ProxySocketError::IoError(
+                std::io::Error::from_raw_os_error(RAW_OS_ERR),
+            ),
+        );
+        match err {
+            MeowError::Io(e) => assert_eq!(e.raw_os_error(), Some(RAW_OS_ERR)),
+            other => panic!("expected MeowError::Io, got {other:?}"),
+        }
     }
 }

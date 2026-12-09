@@ -24,7 +24,6 @@ use super::codec::{
 struct PendingWrite {
     frame: Vec<u8>,
     pos: usize,
-    consumed: usize,
     command: u8,
     end_padding_after_drain: bool,
 }
@@ -75,9 +74,9 @@ impl VisionConn {
         }
     }
 
-    fn drain_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<usize>>> {
+    fn drain_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Some(pending) = &mut self.write_pending else {
-            return Poll::Ready(Ok(None));
+            return Poll::Ready(Ok(()));
         };
 
         while pending.pos < pending.frame.len() {
@@ -106,7 +105,7 @@ impl VisionConn {
                 tracing::debug!("XTLS Vision direct write passthrough enabled");
             }
         }
-        Poll::Ready(Ok(Some(pending.consumed)))
+        Poll::Ready(Ok(()))
     }
 
     fn build_write_frame(&mut self, buf: &[u8]) {
@@ -154,7 +153,6 @@ impl VisionConn {
         self.write_pending = Some(PendingWrite {
             frame,
             pos: 0,
-            consumed: buf.len(),
             command,
             end_padding_after_drain: end_after_drain,
         });
@@ -430,16 +428,7 @@ impl AsyncWrite for VisionConn {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if let Poll::Ready(done) = this.drain_pending_write(cx) {
-            if let Some(n) = done? {
-                if n > 0 {
-                    this.note_first_write();
-                }
-                return Poll::Ready(Ok(n));
-            }
-        } else {
-            return Poll::Pending;
-        }
+        std::task::ready!(this.drain_pending_write(cx))?;
 
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -456,34 +445,24 @@ impl AsyncWrite for VisionConn {
         // desynchronise the peer's vision decoder.
         let chunk_len = buf.len().min(16 * 1024);
         this.build_write_frame(&buf[..chunk_len]);
-        match this.drain_pending_write(cx) {
-            Poll::Ready(Ok(Some(n))) => {
-                if n > 0 {
-                    this.note_first_write();
-                }
-                Poll::Ready(Ok(n))
-            }
-            Poll::Ready(Ok(None)) => Poll::Ready(Ok(0)),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
+        // The frame is committed; hand `inner` what it accepts now and let the
+        // next write/flush/shutdown drain any remainder. Returning `chunk_len`
+        // here avoids ever reporting a stale `consumed > buf.len()` if a caller
+        // cancels and retries with a smaller buffer.
+        if let Poll::Ready(Err(e)) = this.drain_pending_write(cx) {
+            return Poll::Ready(Err(e));
         }
+        this.note_first_write();
+        Poll::Ready(Ok(chunk_len))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(done) = self.drain_pending_write(cx) {
-            done?;
-        } else {
-            return Poll::Pending;
-        }
+        std::task::ready!(self.drain_pending_write(cx))?;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(done) = self.drain_pending_write(cx) {
-            done?;
-        } else {
-            return Poll::Pending;
-        }
+        std::task::ready!(self.drain_pending_write(cx))?;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -825,5 +804,41 @@ mod tests {
         ]);
         record.extend_from_slice(&handshake);
         record
+    }
+
+    #[tokio::test]
+    async fn poll_write_commits_frame_without_returning_stale_larger_len() {
+        // Tiny duplex buffer (64 bytes) so the first padded frame (>900 bytes)
+        // cannot drain completely in a single poll.
+        let (client, mut server) = duplex(64);
+        let vless = VlessConn {
+            inner: Box::new(client),
+            response_pending: true,
+            response_buf: [0; 2],
+            response_pos: 0,
+            response_addon: Vec::new(),
+            header_pending: None,
+            header_needs_flush: false,
+        };
+        let mut conn = VisionConn::new(vless, UUID);
+
+        // First write commits the 6-byte ClientHello frame immediately even
+        // though the 64-byte pipe backpressures the padded wire frame.
+        let n1 = conn.write(&CLIENT_HELLO).await.unwrap();
+        assert_eq!(n1, CLIENT_HELLO.len());
+
+        // Drain the pipe concurrently while writing a smaller 2-byte payload;
+        // `write_all` would panic if `poll_write` ever returned the previous
+        // larger `consumed` length.
+        let reader = tokio::spawn(async move {
+            let f1 = read_frame(&mut server, true).await;
+            let f2 = read_frame(&mut server, false).await;
+            (f1, f2)
+        });
+        conn.write_all(b"ok").await.unwrap();
+        conn.flush().await.unwrap();
+        let (f1, f2) = reader.await.unwrap();
+        assert_eq!(f1, (COMMAND_PADDING_CONTINUE, CLIENT_HELLO.to_vec()));
+        assert_eq!(f2, (COMMAND_PADDING_CONTINUE, b"ok".to_vec()));
     }
 }

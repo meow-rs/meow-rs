@@ -204,9 +204,7 @@ impl QuicConnector {
                 .config
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(mtu) = mtu_hint {
-                config.set_max_send_udp_payload_size(mtu);
-            }
+            config.set_max_send_udp_payload_size(mtu_hint.unwrap_or(tls::MAX_SEND_UDP_PAYLOAD));
             quiche::connect(
                 self.server_name.as_deref(),
                 &quiche::ConnectionId::from_ref(&scid),

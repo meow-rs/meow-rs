@@ -5,6 +5,7 @@
 //! `common.go` / `xor.go`. Only the client role is implemented; a reference
 //! server port lives in `server.rs` for the loopback integration test.
 
+use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -387,6 +388,8 @@ pub(super) fn spawn_relay(stream: Box<dyn Stream>, dp: DataPhase) -> Box<dyn Str
         reset_cache,
     } = dp;
 
+    let read_error: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
+    let read_error_tx = Arc::clone(&read_error);
     let read_key = united_key.clone();
     let read_task = tokio::spawn(read_loop(
         rd,
@@ -398,6 +401,7 @@ pub(super) fn spawn_relay(stream: Box<dyn Stream>, dp: DataPhase) -> Box<dyn Str
         read_key,
         use_aes,
         reset_cache,
+        read_error_tx,
     ));
     let write_task = tokio::spawn(write_loop(
         wr, proxy_rd, aead, write_ctr, pre_write, united_key, use_aes,
@@ -430,9 +434,10 @@ pub(super) fn spawn_relay(stream: Box<dyn Stream>, dp: DataPhase) -> Box<dyn Str
         }
     });
 
-    Box::new(crate::tasked_duplex::TaskedDuplex::new(
-        client, read_abort, write_task,
-    ))
+    Box::new(
+        crate::tasked_duplex::TaskedDuplex::new(client, read_abort, write_task)
+            .with_read_error(read_error),
+    )
 }
 
 /// Read records from `rd`, decrypt, and forward plaintext to `proxy_wr`.
@@ -455,7 +460,11 @@ async fn read_loop(
     united_key: Vec<u8>,
     use_aes: bool,
     reset_cache: Option<Arc<Mutex<TicketCache>>>,
+    read_error_tx: Arc<Mutex<Option<io::Error>>>,
 ) -> bool {
+    let set_read_err = |err: io::Error| {
+        *read_error_tx.lock() = Some(err);
+    };
     // A 0-RTT rejection surfaces as a decode failure on the very first record
     // (the server sends deliberate noise). Until one record decodes cleanly,
     // treat an early failure as "ticket rejected" and drop it so the next dial
@@ -475,6 +484,7 @@ async fn read_loop(
             let mut sr = [0u8; 16];
             if let Err(e) = rd.read_exact(&mut sr).await {
                 tracing::debug!("vless encryption: server random read failed: {e}");
+                set_read_err(e);
                 let _ = proxy_wr.shutdown().await;
                 return false;
             }
@@ -492,11 +502,16 @@ async fn read_loop(
         let mut pad = vec![0u8; peer_padding_len];
         if let Err(e) = rd.read_exact(&mut pad).await {
             tracing::warn!("vless encryption: server padding read failed: {e}");
+            set_read_err(e);
             let _ = proxy_wr.shutdown().await;
             return false;
         }
         if peer_aead.open(&pad).is_err() {
             tracing::warn!("vless encryption: server padding failed to authenticate");
+            set_read_err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vless encryption: server padding failed to authenticate",
+            ));
             let _ = proxy_wr.shutdown().await;
             return false;
         }
@@ -522,11 +537,13 @@ async fn read_loop(
                          ({n}/{} bytes): {e}",
                         hdr.len()
                     );
+                    set_read_err(e);
                     break;
                 }
             }
             Err(e) => {
                 tracing::warn!("vless encryption: record header read failed: {e}");
+                set_read_err(e);
                 break;
             }
         }
@@ -546,11 +563,16 @@ async fn read_loop(
                      (0-rtt ticket rejected?)"
                 );
             }
+            set_read_err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vless encryption: undecodable record header",
+            ));
             break;
         };
         data.resize(l, 0);
         if let Err(e) = rd.read_exact(&mut data).await {
             tracing::warn!("vless encryption: record body truncated: {e}");
+            set_read_err(e);
             break;
         }
         let rekey = peer_aead.is_exhausted().then(|| {
@@ -569,6 +591,10 @@ async fn read_loop(
                      (0-rtt ticket rejected?)"
                 );
             }
+            set_read_err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vless encryption: record authentication failed",
+            ));
             break;
         };
         first_record_ok = true;

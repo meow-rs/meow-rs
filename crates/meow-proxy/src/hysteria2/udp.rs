@@ -236,6 +236,8 @@ impl Drop for UdpSession {
     }
 }
 
+const MAX_PENDING_DEFRAG_PACKETS: usize = 64;
+
 struct UdpDefragger {
     packets: HashMap<u16, FragmentPacket>,
 }
@@ -248,12 +250,22 @@ impl UdpDefragger {
     }
 
     fn feed(&mut self, message: UdpMessage, dropped: &AtomicU64) -> Result<Option<UdpMessage>> {
-        self.evict_stale();
-        if message.frag_count <= 1 {
+        if message.frag_count == 0 {
+            note_drop(dropped, "zero-fragment UDP packet");
+            return Ok(None);
+        }
+        if message.frag_count == 1 {
             return Ok(Some(message));
         }
         if message.frag_id >= message.frag_count {
             note_drop(dropped, "out-of-range UDP fragment");
+            return Ok(None);
+        }
+        self.evict_stale();
+        if !self.packets.contains_key(&message.packet_id)
+            && self.packets.len() >= MAX_PENDING_DEFRAG_PACKETS
+        {
+            note_drop(dropped, "UDP defragmentation table full");
             return Ok(None);
         }
 
@@ -377,5 +389,36 @@ mod tests {
         assert!(defragger.feed(first, &dropped).unwrap().is_none());
         let complete = defragger.feed(second, &dropped).unwrap().unwrap();
         assert_eq!(complete.data, b"hello");
+    }
+
+    #[test]
+    fn defragger_drops_zero_frag_count_and_caps_pending_entries() {
+        let mut defragger = UdpDefragger::new();
+        let dropped = AtomicU64::new(0);
+        let zero = UdpMessage {
+            session_id: 1,
+            packet_id: 1,
+            frag_id: 0,
+            frag_count: 0,
+            addr: "127.0.0.1:53".into(),
+            data: b"bad".to_vec(),
+        };
+        assert!(defragger.feed(zero, &dropped).unwrap().is_none());
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+        // Fill table to MAX_PENDING_DEFRAG_PACKETS; extra packet IDs must be dropped.
+        for pid in 0..(MAX_PENDING_DEFRAG_PACKETS as u16 + 10) {
+            let frag = UdpMessage {
+                session_id: 1,
+                packet_id: pid,
+                frag_id: 0,
+                frag_count: 2,
+                addr: "127.0.0.1:53".into(),
+                data: b"x".to_vec(),
+            };
+            assert!(defragger.feed(frag, &dropped).unwrap().is_none());
+        }
+        assert_eq!(defragger.packets.len(), MAX_PENDING_DEFRAG_PACKETS);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1 + 10);
     }
 }

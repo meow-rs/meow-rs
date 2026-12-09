@@ -746,10 +746,10 @@ mod packet_conn_socket {
         /// (Single-producer — only the `SocketIo` caller ever enqueues —
         /// so its view of the counter is never stale-low.)
         pending_outbound: Arc<AtomicU64>,
-        /// Terminal send-side error on the fast path — mirrors the write
-        /// pump dying on a `write_packet` error: every later send reports
-        /// BrokenPipe rather than queueing into a dead association.
-        send_dead: AtomicBool,
+        /// Terminal send-side error on either the fast path or the async write
+        /// pump: every later send returns the recorded terminal error rather
+        /// than polling/queueing into a dead association.
+        send_dead: Arc<AtomicBool>,
         /// Terminal read-side error on the fast path — mirrors the read
         /// pump's exit closing the inbound channel: every later recv
         /// reports the stored original error when one exists.
@@ -965,6 +965,8 @@ mod packet_conn_socket {
                 .map(tokio::task::JoinHandle::abort_handle);
             let pending_outbound = Arc::new(AtomicU64::new(0));
             let pending = Arc::clone(&pending_outbound);
+            let send_dead = Arc::new(AtomicBool::new(false));
+            let pump_send_dead = Arc::clone(&send_dead);
             let pump_send_errors = Arc::clone(&send_errors);
             let pump_send_evidence = send_evidence.clone();
             let pump_size_rejection = Arc::clone(&size_rejection);
@@ -1031,6 +1033,7 @@ mod packet_conn_socket {
                                 // whose close is only a control-plane
                                 // no-op. The write-stop guard publishes
                                 // completion even when either path wedges.
+                                pump_send_dead.store(true, Ordering::Release);
                                 let _ = writer_conn.close();
                                 if let Some(abort) = &read_abort {
                                     abort.abort();
@@ -1063,7 +1066,7 @@ mod packet_conn_socket {
                 src_filter,
                 full_policy,
                 pending_outbound,
-                send_dead: AtomicBool::new(false),
+                send_dead,
                 recv_dead: AtomicBool::new(false),
                 recv_error,
                 send_errors,
@@ -1190,7 +1193,7 @@ mod packet_conn_socket {
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.pending_outbound.fetch_sub(1, Ordering::AcqRel);
-                    Poll::Ready(Err(closed()))
+                    Poll::Ready(Err(terminal_send_error_or_closed(&self.send_evidence)))
                 }
             }
         }
@@ -1290,6 +1293,11 @@ mod packet_conn_socket {
                                 if !filter.src_matches(src) {
                                     foreign_budget -= 1;
                                     if foreign_budget == 0 {
+                                        // Re-schedule immediately: we stopped
+                                        // early on a budget cap while more
+                                        // packets may still be queued in the
+                                        // kernel without having seen Pending.
+                                        cx.waker().wake_by_ref();
                                         return Poll::Pending;
                                     }
                                     continue;

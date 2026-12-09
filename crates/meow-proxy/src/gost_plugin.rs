@@ -96,6 +96,11 @@ pub struct ClientCertSource {
     pub cert_path: Option<PathBuf>,
     /// Resolved path when `private-key` named a file.
     pub key_path: Option<PathBuf>,
+    /// Pre-read file stamps captured right before loading at parse time so
+    /// the first dial reuses the built `TlsLayer` instead of rebuilding
+    /// `SSL_CTX`, while still catching any file rewrite that raced the load.
+    cert_stamp: Option<FileStamp>,
+    key_stamp: Option<FileStamp>,
 }
 
 /// Parse a flattened SIP003 opts string for `gost-plugin`
@@ -126,6 +131,8 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
     let mut key_pem: Option<Vec<u8>> = None;
     let mut cert_src = None;
     let mut key_src = None;
+    let mut cert_stamp = None;
+    let mut key_stamp = None;
     let mut ech_enable = false;
     let mut ech_config: Option<String> = None;
 
@@ -188,10 +195,12 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
             // paths; file paths are kept for per-dial reload.
             "certificate" => {
                 cert_src = pem_source(&value).into_path();
+                cert_stamp = cert_src.as_deref().and_then(file_stamp);
                 cert_pem = Some(load_pem_or_path(&value, "certificate", PLUGIN)?);
             }
             "private-key" => {
                 key_src = pem_source(&value).into_path();
+                key_stamp = key_src.as_deref().and_then(file_stamp);
                 key_pem = Some(load_pem_or_path(&value, "private-key", PLUGIN)?);
             }
             "ech-opts.enable" | "ech-enable" => {
@@ -248,6 +257,8 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
             cfg.client_cert_source = Some(ClientCertSource {
                 cert_path: cert_src,
                 key_path: key_src,
+                cert_stamp,
+                key_stamp,
             });
         }
         (None, None) => {}
@@ -295,6 +306,10 @@ pub fn parse_opts(s: &str) -> Result<GostPluginConfig> {
 /// the next dial — a half-written or invalid file must not break the
 /// transport (issue #621). Inline PEMs never reload.
 pub struct ReloadableTlsLayer {
+    inner: Arc<ReloadableTlsInner>,
+}
+
+struct ReloadableTlsInner {
     /// Config template — `client_cert` is swapped for the fresh pair on
     /// each successful reload; every other field is fixed.
     tls_config: TlsConfig,
@@ -357,31 +372,54 @@ fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
 
 impl ReloadableTlsLayer {
     /// The layer to dial with, reloading cert/key files that changed since
-    /// the last build. Cheap: two `stat`s per dial for file-sourced PEMs,
-    /// a mutex `Arc` clone otherwise.
+    /// the last build. Synchronous entry point for non-async callers/tests.
     pub fn current(&self) -> Arc<TlsLayer> {
+        self.inner.current()
+    }
+
+    /// Async counterpart used by `dial()`: avoids blocking a Tokio worker on
+    /// filesystem `stat`/read or BoringSSL `SSL_CTX` rebuild when file-sourced
+    /// PEMs are configured.
+    pub async fn current_async(&self) -> Arc<TlsLayer> {
+        let has_file_source = self
+            .inner
+            .source
+            .as_ref()
+            .is_some_and(|s| s.cert_path.is_some() || s.key_path.is_some());
+        if !has_file_source {
+            return Arc::clone(&self.inner.state.lock().layer);
+        }
+        let inner = Arc::clone(&self.inner);
+        match tokio::task::spawn_blocking(move || inner.current()).await {
+            Ok(layer) => layer,
+            Err(_) => Arc::clone(&self.inner.state.lock().layer),
+        }
+    }
+}
+
+impl ReloadableTlsInner {
+    fn current(&self) -> Arc<TlsLayer> {
         let Some(src) = &self.source else {
             return Arc::clone(&self.state.lock().layer);
         };
+        if src.cert_path.is_none() && src.key_path.is_none() {
+            return Arc::clone(&self.state.lock().layer);
+        }
         // Inline sides observe `None` forever (as stored) and never trip
         // the change check; a missing file observes `None` and differs
         // from a previously-good stamp exactly once.
         let cert_obs = src.cert_path.as_deref().and_then(file_stamp);
         let key_obs = src.key_path.as_deref().and_then(file_stamp);
-        let mut st = self.state.lock();
-        if cert_obs == st.cert_stamp && key_obs == st.key_stamp {
-            return Arc::clone(&st.layer);
-        }
+        let (fallback_cert, fallback_key) = {
+            let st = self.state.lock();
+            if cert_obs == st.cert_stamp && key_obs == st.key_stamp {
+                return Arc::clone(&st.layer);
+            }
+            (st.cert.cert_pem.clone(), st.cert.key_pem.clone())
+        };
 
-        // A file side whose stamp is None is missing, unstat'able, or not
-        // a regular file — never read it: a FIFO/device blocks the read
-        // under this mutex and wedges every later dial (issue #621
-        // review). Any failure consumes BOTH observed stamps: the stamp
-        // covers mtime/len/ino/ctime, so every real fix path trips the
-        // change detector next dial — while a durably-broken file costs
-        // no read/rebuild/warn per dial. (The good side's discarded bytes
-        // are not stranded: when the broken side's stamp moves, both are
-        // re-read.)
+        // Read files and rebuild `SSL_CTX` outside `self.state` so concurrent
+        // fast-path readers are never blocked behind disk I/O or cert parsing.
         let cert_pem = match &src.cert_path {
             Some(p) => match cert_obs.and_then(|_| read_cert_file(p).ok()) {
                 Some(b) => b,
@@ -390,12 +428,13 @@ impl ReloadableTlsLayer {
                         "{PLUGIN}: cert reload missing, non-regular, or unreadable \
                          — keeping last pair"
                     );
+                    let mut st = self.state.lock();
                     st.cert_stamp = cert_obs;
                     st.key_stamp = key_obs;
                     return Arc::clone(&st.layer);
                 }
             },
-            None => st.cert.cert_pem.clone(),
+            None => fallback_cert,
         };
         let key_pem = match &src.key_path {
             Some(p) => match key_obs.and_then(|_| read_cert_file(p).ok()) {
@@ -405,12 +444,13 @@ impl ReloadableTlsLayer {
                         "{PLUGIN}: key reload missing, non-regular, or unreadable \
                          — keeping last pair"
                     );
+                    let mut st = self.state.lock();
                     st.cert_stamp = cert_obs;
                     st.key_stamp = key_obs;
                     return Arc::clone(&st.layer);
                 }
             },
-            None => st.cert.key_pem.clone(),
+            None => fallback_key,
         };
 
         let mut cfg = self.tls_config.clone();
@@ -418,15 +458,21 @@ impl ReloadableTlsLayer {
             cert_pem: cert_pem.clone(),
             key_pem: key_pem.clone(),
         });
-        match TlsLayer::new(&cfg) {
+        let rebuilt = match TlsLayer::new(&cfg) {
             Ok(layer) => {
                 debug!("{PLUGIN}: reloaded client certificate/key files");
-                st.layer = Arc::new(layer);
-                st.cert = ClientCert { cert_pem, key_pem };
+                Some(Arc::new(layer))
             }
             Err(e) => {
                 warn!("{PLUGIN}: cert/key reload invalid, keeping last pair: {e}");
+                None
             }
+        };
+
+        let mut st = self.state.lock();
+        if let Some(layer) = rebuilt {
+            st.layer = layer;
+            st.cert = ClientCert { cert_pem, key_pem };
         }
         // Stamps record the pre-read observation either way: a rewrite
         // landing between the stat and the read yields a stale stamp that
@@ -465,21 +511,21 @@ pub fn build_tls_layer(cfg: &GostPluginConfig) -> Result<Option<ReloadableTlsLay
     tls_config.client_cert = cfg.client_cert.clone();
     tls_config.ech = cfg.ech.clone();
     let layer = TlsLayer::new(&tls_config).map_err(transport_to_proxy_err)?;
+    let initial_cert_stamp = cfg.client_cert_source.as_ref().and_then(|s| s.cert_stamp);
+    let initial_key_stamp = cfg.client_cert_source.as_ref().and_then(|s| s.key_stamp);
     Ok(Some(ReloadableTlsLayer {
-        tls_config,
-        source: cfg.client_cert_source.clone(),
-        state: parking_lot::Mutex::new(TlsReloadState {
-            layer: Arc::new(layer),
-            cert: cfg.client_cert.clone().unwrap_or(ClientCert {
-                cert_pem: Vec::new(),
-                key_pem: Vec::new(),
+        inner: Arc::new(ReloadableTlsInner {
+            tls_config,
+            source: cfg.client_cert_source.clone(),
+            state: parking_lot::Mutex::new(TlsReloadState {
+                layer: Arc::new(layer),
+                cert: cfg.client_cert.clone().unwrap_or(ClientCert {
+                    cert_pem: Vec::new(),
+                    key_pem: Vec::new(),
+                }),
+                cert_stamp: initial_cert_stamp,
+                key_stamp: initial_key_stamp,
             }),
-            // Stamps start unknown: the first dial reloads once, closing
-            // the parse→stat gap — a file swapped between `TlsLayer::new`
-            // and a post-hoc stat here would otherwise pin a stamp newer
-            // than the loaded bytes (issue #621 review).
-            cert_stamp: None,
-            key_stamp: None,
         }),
     }))
 }
@@ -571,7 +617,10 @@ pub async fn dial(
             "{PLUGIN}: tls=true but no TLS layer was built"
         )));
     }
-    let tls_snapshot = tls_layer.map(ReloadableTlsLayer::current);
+    let tls_snapshot = match tls_layer {
+        Some(layer) => Some(layer.current_async().await),
+        None => None,
+    };
     let stream: Box<dyn meow_transport::Stream> = if let Some(tls) = tls_snapshot.as_deref() {
         tls.connect(tcp).await.map_err(transport_to_proxy_err)?
     } else {

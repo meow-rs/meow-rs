@@ -41,7 +41,7 @@ use crate::transport_to_proxy_err;
 const PLUGIN: &str = "shadow-tls";
 
 /// Parsed `shadow-tls` client options.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ShadowTlsConfig {
     /// Cover server name — the TLS handshake's SNI; the shadow-tls server
     /// relays the handshake to this host.
@@ -67,6 +67,22 @@ pub struct ShadowTlsConfig {
     /// TLS 1.3 (upstream `ClientConfig.StrictMode`; v1/v2 ignore it,
     /// matching upstream where the check lives in the v3 arm).
     pub strict_mode: bool,
+}
+
+impl std::fmt::Debug for ShadowTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShadowTlsConfig")
+            .field("host", &self.host)
+            .field("password", &"[redacted]")
+            .field("version", &self.version)
+            .field("alpn", &self.alpn)
+            .field("skip_cert_verify", &self.skip_cert_verify)
+            .field("verify_name", &self.verify_name)
+            .field("cert_pin", &self.cert_pin)
+            .field("client_cert", &self.client_cert.as_ref().map(|_| "[set]"))
+            .field("strict_mode", &self.strict_mode)
+            .finish()
+    }
 }
 
 /// Parse a flattened SIP003 opts string for `shadow-tls`
@@ -426,8 +442,14 @@ mod tests {
     /// `v3_strict_mode_rejects_tls12_cover`).
     #[test]
     fn strict_mode_parses() {
-        let cfg = parse_opts("host=h;version=3;strict-mode=true").unwrap();
+        let cfg = parse_opts("host=h;password=supersecret;version=3;strict-mode=true").unwrap();
         assert!(cfg.strict_mode);
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("supersecret"),
+            "Debug must redact password: {dbg}"
+        );
+        assert!(dbg.contains("[redacted]"), "{dbg}");
         let cfg = parse_opts("host=h;version=3").unwrap();
         assert!(!cfg.strict_mode);
     }

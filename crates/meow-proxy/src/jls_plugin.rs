@@ -36,7 +36,7 @@ use crate::transport_to_proxy_err;
 const PLUGIN: &str = "jls";
 
 /// Parsed `jls` client options.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JlsPluginConfig {
     /// Camouflage server name — the TLS handshake's SNI.
     pub host: String,
@@ -46,6 +46,17 @@ pub struct JlsPluginConfig {
     pub password: String,
     /// ALPN protocol list; defaults to `h2,http/1.1`.
     pub alpn: Vec<String>,
+}
+
+impl std::fmt::Debug for JlsPluginConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JlsPluginConfig")
+            .field("host", &self.host)
+            .field("username", &self.username)
+            .field("password", &"[redacted]")
+            .field("alpn", &self.alpn)
+            .finish()
+    }
 }
 
 /// Parse a flattened SIP003 opts string for `jls`
@@ -219,5 +230,8 @@ mod tests {
         assert_eq!(cfg.username, "alice");
         assert_eq!(cfg.password, "secret");
         assert_eq!(cfg.alpn, ["h3", "h2"]);
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret"), "Debug must redact password: {dbg}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
     }
 }

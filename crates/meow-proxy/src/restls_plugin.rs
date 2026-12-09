@@ -40,7 +40,7 @@ use crate::transport_to_proxy_err;
 const PLUGIN: &str = "restls";
 
 /// Parsed `restls` client options.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RestlsPluginConfig {
     /// Cover server name — the TLS handshake's SNI; the restls server
     /// relays the handshake to this host.
@@ -59,6 +59,20 @@ pub struct RestlsPluginConfig {
     /// SHA-256 certificate pin (`fingerprint` — SSL pinning per upstream
     /// `ca.NewFingerprintVerifier`, *not* a uTLS ClientHello profile).
     pub cert_pin: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for RestlsPluginConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestlsPluginConfig")
+            .field("host", &self.host)
+            .field("password", &"[redacted]")
+            .field("version_hint", &self.version_hint)
+            .field("restls_script", &self.restls_script)
+            .field("skip_cert_verify", &self.skip_cert_verify)
+            .field("verify_name", &self.verify_name)
+            .field("cert_pin", &self.cert_pin)
+            .finish()
+    }
 }
 
 /// Parse a flattened SIP003 opts string for `restls`
@@ -232,6 +246,9 @@ mod tests {
         assert!(cfg.skip_cert_verify);
         assert_eq!(cfg.verify_name.as_deref(), Some("real.example.com"));
         assert!(cfg.cert_pin.is_some());
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("psk"), "Debug must redact password: {dbg}");
+        assert!(dbg.contains("[redacted]"), "{dbg}");
     }
 
     #[test]

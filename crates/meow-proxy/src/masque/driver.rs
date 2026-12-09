@@ -3185,12 +3185,7 @@ mod verdict_tests {
             &base64::engine::general_purpose::STANDARD.encode(sec1),
         )
         .expect("identity");
-        let spki = identity
-            .certificate()
-            .public_key()
-            .unwrap()
-            .public_key_to_der()
-            .unwrap();
+        let spki = identity.public_key_spki_der().unwrap();
         let pin =
             super::ServerPin::parse_base64(&base64::engine::general_purpose::STANDARD.encode(spki))
                 .expect("pin");

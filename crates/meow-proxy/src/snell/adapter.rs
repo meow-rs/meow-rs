@@ -587,7 +587,14 @@ impl Drop for PooledConn {
         }
         tokio::spawn(async move {
             let mut snell = snell;
-            if finish_local_half_close(&mut snell, state).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    finish_local_half_close(&mut snell, state),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
                 return;
             }
             snell.reset_reply_state();

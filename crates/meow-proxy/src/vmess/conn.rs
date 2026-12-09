@@ -103,6 +103,7 @@ pub fn spawn_vmess_relay(
                 // Fatal: the write side is stopped too.
                 Err(e) => {
                     tracing::warn!("vmess: read side closed: {e}");
+                    *read_error_tx.lock() = Some(e);
                     break false;
                 }
             }
@@ -379,15 +380,16 @@ mod tests {
             server.write_all(tail).await.unwrap();
             server.shutdown().await.unwrap();
 
-            // The client still observes EOF on its read direction.
+            // The client observes an error (not a silent clean EOF) on its read direction.
             let mut sink = Vec::new();
-            tokio::time::timeout(
+            let err = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 app.read_to_end(&mut sink),
             )
             .await
             .expect("client read side must observe the upstream close")
-            .unwrap();
+            .expect_err("truncated record must surface an I/O error rather than clean EOF");
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 
             // Fatal classification ⇒ supervisor aborted the write task:
             // the transport's write half is released, so the server's read

@@ -37,25 +37,13 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 struct PumpHandle {
     tx: mpsc::Sender<ActorMsg>,
     task: Option<tokio::task::JoinHandle<()>>,
-    /// Whether the pump's endpoint is a `dialer-proxy` front conn. Only
-    /// a proxy endpoint has a *terminal* recv failure (the front conn
-    /// dying exits the pump task), so only its handles are checked for
-    /// a dead task on the `ensure_pump` fast path — batch endpoints
-    /// keep the unchecked fast path they always had.
-    is_proxy: bool,
 }
 
 impl PumpHandle {
-    /// `true` when this handle wraps a proxy endpoint and the pump
-    /// task has already exited — a stale handle `ensure_pump` must not
-    /// return as live (the front conn is dead; handing out the mailbox
-    /// would let callers queue dials into a void). Batch endpoints
-    /// return `false` unconditionally: their pump survives socket recv
-    /// errors by contract, so the check stays off the hot path.
-    fn is_proxy_dead(&self) -> bool {
-        if !self.is_proxy {
-            return false;
-        }
+    /// `true` when the pump task has already exited — a stale handle
+    /// `ensure_pump` must not return as live (the endpoint is dead;
+    /// handing out the mailbox would let callers queue dials into a void).
+    fn is_dead(&self) -> bool {
         self.task
             .as_ref()
             .is_some_and(tokio::task::JoinHandle::is_finished)
@@ -392,14 +380,12 @@ impl WireGuardAdapter {
     fn install_pump(
         &self,
         gen: u64,
-        is_proxy: bool,
         tx: mpsc::Sender<ActorMsg>,
         task: tokio::task::JoinHandle<()>,
     ) -> Result<Arc<PumpHandle>> {
         let handle = Arc::new(PumpHandle {
             tx,
             task: Some(task),
-            is_proxy,
         });
         let mut guard = self
             .pump
@@ -435,7 +421,7 @@ impl WireGuardAdapter {
                 // out as live — fall through to respawn; the stale slot
                 // is cleared inside the spawn-lock critical section so
                 // a racing respawner cannot double-dial the front.
-                if !h.is_proxy_dead() {
+                if !h.is_dead() {
                     return Ok(Arc::clone(h));
                 }
             }
@@ -449,7 +435,7 @@ impl WireGuardAdapter {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match guard.take() {
-                Some(h) if !h.is_proxy_dead() => {
+                Some(h) if !h.is_dead() => {
                     *guard = Some(Arc::clone(&h));
                     return Ok(h);
                 }
@@ -476,7 +462,7 @@ impl WireGuardAdapter {
         if let Some(dialer) = &self.dialer {
             let (endpoint, addr) = self.bind_via_dialer(dialer).await?;
             let (tx, task) = pump::spawn_pump(&self.config, endpoint, addr);
-            return self.install_pump(gen, true, tx, task);
+            return self.install_pump(gen, tx, task);
         }
 
         let endpoints = self
@@ -487,7 +473,7 @@ impl WireGuardAdapter {
             match self.bind_endpoint(addr).await {
                 Ok(endpoint) => {
                     let (tx, task) = pump::spawn_pump(&self.config, endpoint, addr);
-                    return self.install_pump(gen, false, tx, task);
+                    return self.install_pump(gen, tx, task);
                 }
                 Err(e) => last_err = MeowError::prefer_errno_io(last_err, e),
             }
@@ -909,7 +895,7 @@ mod tests {
 
         let h1 = adapter.ensure_pump().await.expect("first pump");
         assert_eq!(dialer.dial_count.load(Ordering::Relaxed), 1);
-        assert!(!h1.is_proxy_dead());
+        assert!(!h1.is_dead());
 
         // The front conn dies → the bridge RX task exits → endpoint
         // recv reports `ConnectionReset` → the pump must stop, not
@@ -917,7 +903,7 @@ mod tests {
         // `is_finished`, so the deadline below doubles as the
         // no-warn-storm assertion).
         wire_a.kill();
-        wait_until(|| h1.is_proxy_dead(), "pump exit on conn death").await;
+        wait_until(|| h1.is_dead(), "pump exit on conn death").await;
 
         // `ensure_pump` detects the stale handle, clears the slot and
         // redials the front hop — a fresh handle, same `pump_gen`.
@@ -928,7 +914,7 @@ mod tests {
             "a dead proxy pump must redial the front"
         );
         assert!(!Arc::ptr_eq(&h1, &h2), "fresh handle, not the stale one");
-        assert!(!h2.is_proxy_dead(), "the respawned pump is running");
+        assert!(!h2.is_dead(), "the respawned pump is running");
 
         // conn_a's lifecycle is properly closed by the TX bridge on
         // the way out of the dead endpoint.
@@ -973,7 +959,7 @@ mod tests {
 
         let h = adapter.ensure_pump().await.expect("pump");
         wire.kill();
-        wait_until(|| h.is_proxy_dead(), "pump exit on conn death").await;
+        wait_until(|| h.is_dead(), "pump exit on conn death").await;
         // Give any would-be storm a few IDLE_SLEEP beats — if the arm
         // still slept-and-retired, several more warns would land here.
         tokio::time::sleep(Duration::from_millis(100)).await;

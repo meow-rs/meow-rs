@@ -6,17 +6,14 @@
 // behind the per-plugin features — under an `ss`-only build nothing here
 // returns `Result`.
 #[cfg(any(
+    feature = "ss-v2ray-plugin",
     feature = "gost-plugin",
     feature = "shadow-tls",
     feature = "restls",
     feature = "kcptun"
 ))]
 use meow_common::error::{MeowError, Result};
-#[cfg(any(
-    feature = "ss-v2ray-plugin",
-    feature = "kcptun",
-    feature = "ech-tls-tunnel"
-))]
+#[cfg(any(feature = "kcptun", feature = "ech-tls-tunnel"))]
 use tracing::warn;
 
 /// SIP003 `plugin-opts` tokenizer shared by every built-in plugin parser:
@@ -39,11 +36,7 @@ pub(crate) fn sip003_opts(s: &str) -> impl Iterator<Item = (String, String)> + '
 /// there for compatibility and use `parse_bool_strict` for knobs
 /// where a typo would silently weaken security (enabling TLS,
 /// skipping verification).
-#[cfg(any(
-    feature = "ss-v2ray-plugin",
-    feature = "kcptun",
-    feature = "ech-tls-tunnel"
-))]
+#[cfg(any(feature = "kcptun", feature = "ech-tls-tunnel"))]
 pub(crate) fn parse_bool(s: &str, plugin: &str, key: &str) -> bool {
     match s.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => true,
@@ -59,6 +52,7 @@ pub(crate) fn parse_bool(s: &str, plugin: &str, key: &str) -> bool {
 /// config error — silently coercing `tls=bogus` to `false` would produce
 /// a plaintext transport the operator believes is TLS.
 #[cfg(any(
+    feature = "ss-v2ray-plugin",
     feature = "gost-plugin",
     feature = "shadow-tls",
     feature = "restls",

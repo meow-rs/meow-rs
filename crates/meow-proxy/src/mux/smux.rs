@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio_util::sync::{CancellationToken, PollSender};
 use tracing::{debug, info, warn};
 
@@ -218,9 +218,6 @@ struct StreamStats {
     /// stream with a CAS on this flag; whichever watchdog owns the `true`
     /// value is responsible for clearing it on exit.
     armed: AtomicBool,
-    /// Wakes the consumer when a chunk is parked in the spill. The inbox
-    /// channel has its own wake-up path; this covers only the spill.
-    notify: Notify,
 }
 
 impl StreamStats {
@@ -607,27 +604,22 @@ impl Session {
                             unread: Arc::clone(&entry.stats.unread),
                         };
                         let mut spill = entry.stats.spill.lock();
-                        let parked = if spill.is_empty() {
+                        if spill.is_empty() {
                             match entry.tx.try_send(chunk) {
                                 // `Ok`: parked in the inbox. `Closed`: the
                                 // consumer is gone and `InboundChunk::drop`
                                 // releases the budget permits and unread
                                 // accounting — either way, no spill parking.
-                                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => false,
+                                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
                                 Err(mpsc::error::TrySendError::Full(chunk)) => {
                                     spill.push_back(chunk);
-                                    true
                                 }
                             }
                         } else {
                             spill.push_back(chunk);
-                            true
-                        };
+                        }
                         let spill_len = spill.len();
                         drop(spill);
-                        if parked {
-                            entry.stats.notify.notify_one();
-                        }
                         // Last-resort retire, the ONLY synchronous one: more
                         // than inbox+spill frames parked against a consumer
                         // that has not drained one of them is an adversarial
@@ -652,7 +644,7 @@ impl Session {
                         // re-arm until it exits.
                         let over_share = entry.stats.unread.load(Ordering::Acquire)
                             > entry.stats.stream_buffer
-                            || parked;
+                            || spill_len > 0;
                         if over_share && !entry.stats.armed.swap(true, Ordering::AcqRel) {
                             let aborted = Arc::clone(&entry.aborted);
                             let stats = Arc::clone(&entry.stats);
@@ -775,7 +767,6 @@ impl Session {
             stream_buffer: self.stream_buffer,
             spill: Mutex::new(VecDeque::new()),
             armed: AtomicBool::new(false),
-            notify: Notify::new(),
         });
         self.state.register_stream(
             id,
@@ -1136,10 +1127,9 @@ impl AsyncRead for SmuxStream {
                         // chunks are older than anything that can arrive
                         // from now on — the reader only refills the inbox
                         // once the spill is empty). When the spill is empty
-                        // too, park on its wake-up so a chunk parked between
-                        // the empty check and here cannot be missed:
-                        // `notify_one` stores a permit when no one is
-                        // waiting, which this poll consumes.
+                        // too, the reader MUST enqueue the next chunk into
+                        // the inbox first (waking `this.rx` whose waker was
+                        // just registered by `poll_recv` above).
                         match this.stats.pop_spill() {
                             Some(chunk) => {
                                 if chunk.data.is_empty() {
@@ -1148,15 +1138,7 @@ impl AsyncRead for SmuxStream {
                                 serve_chunk(this, chunk, buf);
                                 return Poll::Ready(Ok(()));
                             }
-                            None => {
-                                let mut notified = std::pin::pin!(this.stats.notify.notified());
-                                if notified.as_mut().poll(cx).is_ready() {
-                                    // A stored permit or a fresh wake:
-                                    // re-check the inbox and spill.
-                                    continue;
-                                }
-                                return Poll::Pending;
-                            }
+                            None => return Poll::Pending,
                         }
                     }
                 }

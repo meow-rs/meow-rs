@@ -34,7 +34,7 @@ use meow_common::{
 };
 
 use crate::certificate_pin::parse_cert_pin;
-use crate::uot::{encode_uot_addr, encode_uot_addr_domain, read_uot_addr};
+use crate::uot::{encode_uot_addr, encode_uot_addr_domain, read_uot_addr, read_uot_payload};
 
 /// Optional TLS settings using mihomo's AnyTLS field names and defaults.
 #[derive(Debug, Clone, Default)]
@@ -175,7 +175,10 @@ impl AnytlsAdapter {
         // registries exactly once — see `install_anytls_bridges`.
         install_anytls_bridges();
 
-        let server_addr = format!("{server}:{port}");
+        let server_addr = match server.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{server}:{port}"),
+        };
 
         // Same BoringSSL TlsLayer every other TLS outbound uses; the
         // SSL_CTX is shared across proxies with the same shaping key.
@@ -304,9 +307,7 @@ impl ProxyAdapter for AnytlsAdapter {
     /// measure over upstream's lazy `uot.NewLazyConn` shape.
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
         if !self.udp {
-            return Err(MeowError::NotSupported(
-                "anytls: UDP is disabled for this proxy (set `udp: true`)".to_string(),
-            ));
+            return Err(MeowError::UdpNotSupported);
         }
         // This adapter as a *front*: a host-only UDP destination — the
         // dialer layer's encoding of a chained `UdpTarget::Name`
@@ -711,39 +712,7 @@ impl ProxyPacketConn for AnytlsPacketConn {
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
 
         let addr = read_uot_addr(&mut reader).await?;
-
-        let mut len_bytes = [0u8; 2];
-        reader
-            .read_exact(&mut len_bytes)
-            .await
-            .map_err(MeowError::Io)?;
-        let length = u16::from_be_bytes(len_bytes) as usize;
-
-        // Copy what fits and drain the rest, so an undersized caller buffer
-        // truncates one datagram instead of desynchronizing the stream.
-        let to_copy = length.min(buf.len());
-        if to_copy > 0 {
-            reader
-                .read_exact(&mut buf[..to_copy])
-                .await
-                .map_err(MeowError::Io)?;
-        }
-        // Drain the tail through a fixed stack scratch — a peer could
-        // otherwise force a ~64 KiB alloc/dealloc cycle per read by
-        // declaring max-size datagrams (issue #621). The frame length is
-        // a u16, so the loop terminates after at most ~8 iterations.
-        let mut remaining = length - to_copy;
-        if remaining > 0 {
-            let mut sink = [0u8; 8192];
-            while remaining > 0 {
-                let chunk = remaining.min(sink.len());
-                reader
-                    .read_exact(&mut sink[..chunk])
-                    .await
-                    .map_err(MeowError::Io)?;
-                remaining -= chunk;
-            }
-        }
+        let to_copy = read_uot_payload(&mut reader, buf).await?;
         guard.complete = true;
         Ok((to_copy, addr))
     }
@@ -1828,5 +1797,29 @@ mod tests {
         let (pushes, bad) = verifier.await.unwrap();
         session.close().await.unwrap();
         assert_eq!(bad, 0, "{bad} corrupt push frames of {pushes}");
+    }
+
+    #[tokio::test]
+    async fn ipv6_addr_is_bracketed_and_disabled_udp_returns_udp_not_supported() {
+        let adapter = AnytlsAdapter::new(
+            "anytls-v6",
+            "2001:db8::1",
+            443,
+            "pw",
+            Some("example.com"),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(adapter.addr(), "[2001:db8::1]:443");
+        let meta = Metadata {
+            host: "1.1.1.1".into(),
+            dst_port: 53,
+            ..Default::default()
+        };
+        assert!(matches!(
+            adapter.dial_udp(&meta).await,
+            Err(MeowError::UdpNotSupported)
+        ));
     }
 }

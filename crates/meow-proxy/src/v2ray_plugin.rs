@@ -26,7 +26,7 @@ use meow_transport::{
 };
 use tracing::{debug, warn};
 
-use crate::plugin_util::{parse_bool, sip003_opts};
+use crate::plugin_util::{parse_bool_strict, sip003_opts};
 use crate::transport_to_proxy_err;
 
 mod mux_cool;
@@ -107,12 +107,13 @@ pub fn parse_opts(s: &str) -> Result<V2rayPluginConfig> {
                     )));
                 }
             }
-            "tls" => cfg.tls = parse_bool(&value, "v2ray-plugin", "tls"),
+            "tls" => cfg.tls = parse_bool_strict(&value, "v2ray-plugin", "tls")?,
             "host" => cfg.host = value,
             "path" => cfg.path = value,
             "mux" => cfg.mux = parse_mux(&value),
             "skip-cert-verify" => {
-                cfg.skip_cert_verify = parse_bool(&value, "v2ray-plugin", "skip-cert-verify");
+                cfg.skip_cert_verify =
+                    parse_bool_strict(&value, "v2ray-plugin", "skip-cert-verify")?;
             }
             "header" => {
                 // Form: header=Key:Value
@@ -420,5 +421,11 @@ mod tests {
         ] {
             assert_eq!(parse_opts(opts).unwrap().mux, want, "opts {opts:?}");
         }
+    }
+
+    #[test]
+    fn parse_opts_rejects_invalid_tls_and_skip_cert_verify_bools() {
+        assert!(parse_opts("mode=websocket;tls=yesplease").is_err());
+        assert!(parse_opts("mode=websocket;skip-cert-verify=bogus").is_err());
     }
 }

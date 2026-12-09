@@ -67,8 +67,8 @@ pub(crate) fn build_quiche_config(
         .map_err(|_| tls_error())?;
     ssl.set_max_proto_version(Some(SslVersion::TLS1_3))
         .map_err(|_| tls_error())?;
-    ssl.set_certificate(identity.certificate())
-        .map_err(|_| tls_error())?;
+    let cert = identity.fresh_certificate().map_err(|_| tls_error())?;
+    ssl.set_certificate(&cert).map_err(|_| tls_error())?;
     ssl.set_private_key(identity.key())
         .map_err(|_| tls_error())?;
     ssl.check_private_key().map_err(|_| tls_error())?;
