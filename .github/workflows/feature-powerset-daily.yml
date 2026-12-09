@@ -10,19 +10,17 @@
 # what cargo-hack actually reports after deduplicating subsets that resolve
 # to identical builds (feature implication collapses many of them, e.g.
 # vless-vision -> vless, listener-mixed -> listener-http + listener-socks5):
-#   meow-proxy      depth 4 = 1788 legs (the four split-out ss plugin
-#                   features are grouped — see the matrix leg below;
-#                   ungrouped they would blow the count up to 3676)
-#   meow-transport  depth 4 = 747 legs (boring-tls excluded)
-#   meow-listener   full powerset = 44 legs
-#   meow-dns        full powerset = 5 legs
-# With a warm cache each leg costs ~5-10s of incremental `cargo check`, so
-# the heaviest job (meow-proxy, 1788 legs) lands around ~2.5-5h — inside
-# the 360-minute hosted-runner cap the timeout below uses; a cold cache
-# can run past it and get the job cancelled mid-powerset (legs already
-# checked still report). An unbounded powerset of meow-proxy (2^20 ≈ 1M
-# nominal legs) cannot fit a hosted runner at all, which is why depth is
-# capped even on the nightly.
+#   meow-proxy      depth 4 = 4762 legs (the four split-out ss plugin
+#                   features are grouped, and the legs are sharded 4 ways
+#                   via `--partition M/4` -> ~1191 legs per runner)
+#   meow-transport  depth 4 = 981 legs (boring-tls excluded)
+#   meow-listener   full powerset = 704 legs
+#   meow-dns        full powerset = 12 legs
+# With a warm cache each meow-proxy leg costs ~4s of incremental `cargo check`,
+# so a single shard (~1191 legs) finishes in ~80m — comfortably inside the
+# 180-minute timeout below without dropping any depth-4 combinations. An
+# unbounded powerset of meow-proxy (2^23 ≈ 8M nominal legs) cannot fit hosted
+# runners at all, which is why depth is capped even on the nightly.
 name: Feature Powerset (daily)
 
 on:
@@ -45,14 +43,13 @@ env:
 
 jobs:
   powerset:
-    name: Powerset — ${{ matrix.crate }}
+    name: Powerset — ${{ matrix.label }}
     runs-on: ubuntu-latest
     # Scheduled workflows also fire on forks that enable Actions — the
     # powerset is the heaviest job in the repo; skip it on forks.
     if: github.event.repository.fork == false
-    # ~2.59s per leg on the GitHub runner: grouped meow-proxy is 1788 legs
-    # ≈ 77 min, and even ungrouped (3676 legs ≈ 159 min) still fits 180 —
-    # keep the margin for machine variance, not for leg count.
+    # Each sharded meow-proxy leg slice (~1191 legs @ ~4s/leg ≈ 80 min) fits
+    # well inside 180 min with >2x headroom for cold caches and runner variance.
     timeout-minutes: 180
     strategy:
       # One crate failing must not cancel the others: the point of the daily
@@ -60,23 +57,36 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The four opt-in ss plugin features are independent on/off
+          # knobs by design, and no pair of them gates shared code —
+          # each only gates its own `PluginKind` arm (they do share the
+          # `plugin_util`/adapter cfg cluster with `ss` and `mux`, which
+          # the ungrouped legs still explore). As more outbounds landed
+          # (wireguard, masque, trusttunnel-h3, ...), even the grouped
+          # depth-4 count grew to 4762 legs (>180 min on one runner), so
+          # shard it 4 ways with `--partition M/4` for zero coverage loss.
           - crate: meow-proxy
-            # The four opt-in ss plugin features are independent on/off
-            # knobs by design, and no pair of them gates shared code —
-            # each only gates its own `PluginKind` arm (they do share the
-            # `plugin_util`/adapter cfg cluster with `ss` and `mux`, which
-            # the ungrouped legs still explore). Treating them as one unit
-            # drops the inter-plugin Cartesian product: the depth-4 leg
-            # count falls 3676 -> 1788 (~2x) while still covering every
-            # (plugin group, other feature) combination.
-            hack_args: --depth 4 --group-features shadow-tls,restls,jls,gost-plugin
+            label: meow-proxy (1/4)
+            hack_args: --depth 4 --group-features shadow-tls,restls,jls,gost-plugin --partition 1/4
+          - crate: meow-proxy
+            label: meow-proxy (2/4)
+            hack_args: --depth 4 --group-features shadow-tls,restls,jls,gost-plugin --partition 2/4
+          - crate: meow-proxy
+            label: meow-proxy (3/4)
+            hack_args: --depth 4 --group-features shadow-tls,restls,jls,gost-plugin --partition 3/4
+          - crate: meow-proxy
+            label: meow-proxy (4/4)
+            hack_args: --depth 4 --group-features shadow-tls,restls,jls,gost-plugin --partition 4/4
           - crate: meow-transport
+            label: meow-transport
             # `boring-tls` is a no-op alias of `tls` (BoringSSL is the only
             # backend); skip the duplicate leg.
             hack_args: --depth 4 --exclude-features boring-tls
           - crate: meow-listener
+            label: meow-listener
             hack_args: ""
           - crate: meow-dns
+            label: meow-dns
             hack_args: ""
     steps:
       - uses: actions/checkout@v5
@@ -117,5 +127,5 @@ jobs:
       # dominate per-leg build time (rustls and quinn do the same).
       # --keep-going: collect every failing combination in one run instead of
       # stopping at the first (tokio uses it the same way).
-      - name: Feature powerset — ${{ matrix.crate }}
+      - name: Feature powerset — ${{ matrix.label }}
         run: cargo hack check -p ${{ matrix.crate }} --feature-powerset --no-dev-deps --keep-going ${{ matrix.hack_args }}
