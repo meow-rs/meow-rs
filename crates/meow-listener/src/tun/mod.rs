@@ -1678,9 +1678,10 @@ async fn handle_tcp_flow(
         rt.sniff_bytes(&prefix, &mut metadata);
     }
 
-    // Route directly on the stack-owned `lwip::TcpStream` via the generic
-    // `route_inbound_tcp` entry (ADR-0008: zero per-flow Box/Mutex wrapper).
-    meow_tunnel::tcp::route_inbound_tcp(tunnel.inner(), &mut tcp, metadata, &prefix).await;
+    // Route directly on the stack-owned `lwip::TcpStream` via `handle_tcp_stream`
+    // (runs `sniff_unnamed_with_prefix` for stale/unmapped FakeIP recovery while
+    // preserving ADR-0008 zero per-flow Box/Mutex wrapping).
+    meow_tunnel::tcp::handle_tcp_stream(tunnel.inner(), &mut tcp, metadata, &mut prefix).await;
 }
 
 /// Netstack TCP stream plus the bytes already consumed during the sniff

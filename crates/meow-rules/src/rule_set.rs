@@ -530,7 +530,7 @@ impl LiteralDomains {
     }
 
     fn contains(&self, host: &str) -> bool {
-        let bytes = host.as_bytes();
+        let bytes = host.trim_end_matches('.').as_bytes();
         let exact = bytes.len() <= Self::MAX_KEY;
         let mut key = bytes;
         if !exact {
@@ -1429,5 +1429,17 @@ mod tests {
             panic!("whole-file legacy stream must not parse");
         };
         assert!(err.contains("legacy zstd frame (v0.4"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn classical_ruleset_matches_trailing_dot_fqdn() {
+        let ctx = ParserContext::empty();
+        let set = ClassicalRuleSet::from_entries(&["DOMAIN-SUFFIX,google.com".to_string()], &ctx);
+        let meta = Metadata {
+            host: "mail.google.com.".into(),
+            ..Default::default()
+        };
+        assert!(set.matches(&meta, &RuleMatchHelper));
+        assert!(set.matches_domain("mail.google.com."));
     }
 }

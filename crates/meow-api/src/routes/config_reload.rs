@@ -935,15 +935,33 @@ pub(super) fn resolve_api_config_path(
     current_config_path: Option<&str>,
 ) -> Result<std::path::PathBuf, String> {
     let req_path = std::path::Path::new(requested);
-    if let Ok(resolved) = meow_config::resolve_home_contained(req_path) {
-        return Ok(resolved);
-    }
+    // Check an exact canonical match to the daemon's own startup config path
+    // BEFORE `resolve_home_contained`: when `-f config.yaml` was relative to
+    // cwd (without `-d`), `resolve_home_contained("config.yaml")` would join it
+    // onto home dir instead of matching the active startup file.
     if let Some(current) = current_config_path.filter(|s| !s.is_empty()) {
         if let (Ok(canon_req), Ok(canon_cur)) = (
             std::fs::canonicalize(req_path),
             std::fs::canonicalize(current),
         ) {
             if canon_req == canon_cur {
+                return Ok(canon_req);
+            }
+        }
+    }
+    if let Ok(resolved) = meow_config::resolve_home_contained(req_path) {
+        return Ok(resolved);
+    }
+    // Symlinked home roots (e.g. macOS `/tmp` -> `/private/tmp` or a symlinked
+    // `~/.config`) can fail `resolve_home_contained`'s lexical prefix check when
+    // the caller passes the canonical spelling (or vice versa). Re-check
+    // canonicalized absolute paths against the canonicalized home directory.
+    if req_path.is_absolute() {
+        if let (Ok(canon_req), Ok(canon_home)) = (
+            std::fs::canonicalize(req_path),
+            std::fs::canonicalize(meow_common::resolved_home_dir()),
+        ) {
+            if canon_req.starts_with(&canon_home) {
                 return Ok(canon_req);
             }
         }

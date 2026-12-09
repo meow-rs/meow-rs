@@ -914,7 +914,7 @@ pub(crate) fn group_is_regex_payload(after_open: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct ParenScanner {
     stack: Vec<bool>,
-    in_class: bool,
+    class_depth: usize,
     escaped: bool,
 }
 
@@ -929,15 +929,15 @@ impl ParenScanner {
         let in_regex = self.stack.last().copied().unwrap_or(false);
         match b {
             b'\\' if in_regex => self.escaped = true,
-            b'[' if in_regex && !self.in_class => self.in_class = true,
-            b']' if self.in_class => self.in_class = false,
-            b'(' if !self.in_class => {
+            b'[' if in_regex => self.class_depth += 1,
+            b']' if self.class_depth > 0 => self.class_depth -= 1,
+            b'(' if self.class_depth == 0 => {
                 // Propagate `in_regex` into nested capturing/grouping parens
                 // inside a regex payload so escapes and `[...]` stay active.
                 self.stack
                     .push(in_regex || group_is_regex_payload(&text[i + 1..]));
             }
-            b')' if !self.in_class => {
+            b')' if self.class_depth == 0 => {
                 self.stack.pop();
                 return true;
             }
@@ -947,7 +947,7 @@ impl ParenScanner {
     }
 
     pub(crate) fn is_top_level(&self) -> bool {
-        self.stack.is_empty() && !self.in_class
+        self.stack.is_empty() && self.class_depth == 0
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1894,5 +1894,31 @@ mod rematch_name_tests {
             r"(AND,((DOMAIN-REGEX,(foo\)bar)),(DOMAIN-KEYWORD,foo)))",
         )
         .expect("SUB-RULE condition must propagate in_regex into nested parens");
+
+        // Nested / POSIX character classes containing `)` after inner `]`.
+        let r3 = parse_rule(
+            "AND,((DOMAIN-REGEX,[[:alpha:])]),(DOMAIN-KEYWORD,a)),DIRECT",
+            &ctx,
+        )
+        .expect("POSIX char class containing ) must parse");
+        assert!(r3.match_metadata(
+            &meow_common::Metadata {
+                host: "a)".into(),
+                ..Default::default()
+            },
+            &meow_common::RuleMatchHelper,
+        ));
+        let r4 = parse_rule(
+            "AND,((DOMAIN-REGEX,[a-z&&[^c])]),(DOMAIN-KEYWORD,a)),DIRECT",
+            &ctx,
+        )
+        .expect("nested char class intersection containing ) must parse");
+        assert!(r4.match_metadata(
+            &meow_common::Metadata {
+                host: "a)".into(),
+                ..Default::default()
+            },
+            &meow_common::RuleMatchHelper,
+        ));
     }
 }

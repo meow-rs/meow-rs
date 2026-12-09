@@ -1066,14 +1066,12 @@ impl WgActor {
             // SYNs in receive order, so the earliest recorded SYN is
             // the one a listener took.
             self.pending_syn.entry(key).or_insert(slot);
-            // Counted *before* the capacity decision: `needed` below
-            // reads the in-flight set, so this SYN must be in it —
-            // which means `at_capacity` counts it too. That errs on
-            // the conservative side: an over-cap SYN still spends an
-            // in-flight slot for the rest of this pass (the second
-            // gate in `post_poll` aborts its accept anyway).
-            self.in_flight_syns.insert(key);
-            if !self.at_capacity() {
+            // Gate `in_flight_syns` on capacity so over-cap SYNs that receive
+            // no listener cannot inflate `in_flight_syns` (blocking UDP or
+            // subsequent passes while `rx_hold` is non-empty). Retransmits of
+            // an already-admitted in-flight tuple stay idempotent.
+            if self.in_flight_syns.contains(&key) || !self.at_capacity() {
+                self.in_flight_syns.insert(key);
                 // One `Listen` placeholder per in-flight same-dport
                 // SYN owned by this peer — a smoltcp listener has no
                 // accept queue, so N same-batch SYNs to one port need
@@ -1286,6 +1284,13 @@ impl WgActor {
                 >= self.max_connections
     }
 
+    /// Live-flow capacity check (excluding `in_flight_syns`), used when
+    /// admitting already-accepted flows in `post_poll` so remaining queued
+    /// SYNs in a burst cannot falsely refuse legitimate accepts.
+    fn at_live_capacity(&self) -> bool {
+        self.max_connections > 0 && self.tcp.len() + self.udp_flows.len() >= self.max_connections
+    }
+
     /// Single-demand form of [`Self::ensure_listener_n`] — kept for
     /// tests that assert a placeholder's presence rather than a batch
     /// count (`inner_tcp` always calls the counted form).
@@ -1420,6 +1425,11 @@ impl WgActor {
     /// flow sockets with the owning peer recovered from `pending_syn`,
     /// then bury any socket that died with no owner.
     fn post_poll(&mut self) {
+        // Erase deferred `dead_dying` table entries from the previous pass
+        // BEFORE accepting/refusing `new_flows`: their RSTs already drained on
+        // the previous `drain_device_tx`, and smoltcp may have recycled the
+        // freed socket handle for a new connection in this pass.
+        self.drain_dead_dying();
         // Pool sweep, per handle: a placeholder that took a SYN left
         // `Listen` and is a flow now — drop just that handle; the key
         // itself goes once no socket still listens on it. Removed
@@ -1490,7 +1500,7 @@ impl WgActor {
             // in `tcp_by_tuple`/`tcp_dying` so the next-pass RST routes
             // back to the peer instead of being dropped once `rst_hint`
             // clears.
-            if self.at_capacity() {
+            if self.at_live_capacity() {
                 self.tcp_by_tuple.insert(key, handle);
                 self.tcp_dying.insert(handle, (slot, key));
                 self.sockets.get_mut::<tcp::Socket>(handle).abort();
@@ -1517,12 +1527,9 @@ impl WgActor {
     /// RST (the cap-gate abort's refusal) emits on the intervening
     /// poll; without this step every refused accept and every same-poll
     /// teardown orphaned ~512KiB of socket buffers forever.
-    fn reap_orphaned_sockets(&mut self) {
-        // Handles deferred last pass — re-validated because smoltcp
-        // recycles freed slots: a reused handle pointing at a live
-        // socket fails `is_orphan_dead` and is left alone.
-        // Entries deferred last pass: their RST drained on the
-        // intervening `drain_device_tx`, so the tables can go now.
+    /// Erase `tcp_dying` / `tcp_by_tuple` entries whose sockets were removed
+    /// on the previous pass (their final RST has already drained).
+    fn drain_dead_dying(&mut self) {
         for handle in std::mem::take(&mut self.dead_dying) {
             if let Some((_, key)) = self.tcp_dying.remove(&handle) {
                 // Erase only the mapping this dead entry owned: the
@@ -1535,6 +1542,12 @@ impl WgActor {
                 }
             }
         }
+    }
+
+    fn reap_orphaned_sockets(&mut self) {
+        // Idempotent when called from `post_poll` (which already drained
+        // `dead_dying` at entry), and keeps direct callers/tests working.
+        self.drain_dead_dying();
         let pending = std::mem::take(&mut self.pending_close);
         for handle in pending {
             if self.is_orphan_dead(handle) {
@@ -4203,5 +4216,72 @@ mod tests {
         actor.post_poll();
         assert!(actor.pending_syn.is_empty());
         assert!(actor.in_flight_syns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn syn_burst_over_cap_admits_up_to_max_connections() {
+        let mut actor = test_actor();
+        actor.max_connections = 3;
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+
+        // Feed 2*max_connections SYNs in one burst: the first 3 must get
+        // listeners and be admitted, never falsely aborted by over-cap SYNs
+        // inflating `in_flight_syns`.
+        for sport in 41000..41006 {
+            let syn = syn_v4(client, target, sport, 443);
+            feed_tcp(&mut actor, 0, &syn);
+        }
+        assert_eq!(actor.in_flight_syns.len(), 3);
+        poll_once(&mut actor);
+        assert_eq!(
+            actor.tcp.len(),
+            3,
+            "first max_connections SYNs in a burst must be admitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_dying_drains_before_recycled_handle_cap_abort() {
+        let mut actor = test_actor();
+        actor.max_connections = 1;
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+        let k1: InnerTuple = (client.into(), 42001, target.into(), 443);
+        let k2: InnerTuple = (client.into(), 42002, target.into(), 443);
+
+        // Pass 1: admit k1, then abort so it enters `dead_dying` on reap.
+        feed_tcp(&mut actor, 0, &syn_v4(client, target, 42001, 443));
+        poll_once(&mut actor);
+        let h1 = actor.tcp_by_tuple[&k1];
+        actor.sockets.get_mut::<tcp::Socket>(h1).abort();
+        actor.service_tcp();
+        poll_once(&mut actor);
+        actor.drain_device_tx();
+        assert_eq!(actor.dead_dying, vec![h1]);
+
+        // Pass 2: occupy the 1 live slot with k_live, and allocate a listener
+        // that recycles slot `h1` for k2, then hit the cap gate in `post_poll`.
+        let k_live: InnerTuple = (client.into(), 42000, target.into(), 444);
+        feed_tcp(&mut actor, 0, &syn_v4(client, target, 42000, 444));
+        poll_once(&mut actor);
+        assert_eq!(actor.tcp.len(), 1);
+        assert!(actor.tcp_by_tuple.contains_key(&k_live));
+        assert!(
+            !actor.tcp_by_tuple.contains_key(&k1),
+            "k1 must be erased at the top of post_poll, never leaked"
+        );
+
+        // Feed k2 while at live capacity: even if its listener reuses a handle
+        // previously in `dead_dying`, `post_poll` must keep `k2` in `tcp_dying`
+        // for the next-pass RST rather than deleting it immediately.
+        actor.ensure_listener(0, 443);
+        feed_tcp(&mut actor, 0, &syn_v4(client, target, 42002, 443));
+        poll_once(&mut actor);
+        assert_eq!(actor.tcp.len(), 1);
+        assert!(
+            actor.tcp_dying.values().any(|&(_, k)| k == k2),
+            "cap-refused k2 must remain in tcp_dying until its RST drains"
+        );
     }
 }

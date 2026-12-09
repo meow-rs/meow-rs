@@ -1654,7 +1654,10 @@ impl BridgedEndpoint {
                                         continue;
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                    Err(e) if Self::is_transient_udp_recv_error(&e) => continue,
+                                    Err(e) if Self::is_transient_udp_recv_error(&e) => {
+                                        spent += 1;
+                                        continue;
+                                    }
                                     Err(_) => break 'outer,
                                 }
                             }
@@ -1685,7 +1688,10 @@ impl BridgedEndpoint {
                                         continue;
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                                    Err(e) if Self::is_transient_udp_recv_error(&e) => continue,
+                                    Err(e) if Self::is_transient_udp_recv_error(&e) => {
+                                        spent += 1;
+                                        continue;
+                                    }
                                     Err(_) => break 'outer,
                                 }
                             }
