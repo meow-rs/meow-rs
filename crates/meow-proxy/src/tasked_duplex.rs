@@ -94,7 +94,7 @@ impl TaskedDuplex {
 
     /// Attach a shared error slot that [`AsyncRead`] surfaces when the duplex
     /// reaches EOF after a fatal read-side error.
-    #[cfg(feature = "vmess")]
+    #[cfg(any(feature = "vmess", feature = "vless-encryption"))]
     pub fn with_read_error(mut self, read_error: Arc<Mutex<Option<io::Error>>>) -> Self {
         self.read_error = Some(read_error);
         self
