@@ -45,17 +45,14 @@ pub fn parse_and_validate_scheme(raw_scheme: &[u8]) -> Result<u32, String> {
     // key and value for backward compatibility with existing node configs;
     // all trimmed `stop` spellings collapse into a single last-wins slot
     // so validation and factory construction always pick the same value.
-    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut entries: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     let mut stop_raw: Option<&str> = None;
     for line in text.lines() {
         if let Some((key, value)) = line.split_once('=') {
             if key.trim() == "stop" {
                 stop_raw = Some(value);
             }
-            match entries.iter_mut().find(|(k, _)| k == key) {
-                Some(slot) => slot.1 = value.to_string(),
-                None => entries.push((key.to_string(), value.to_string())),
-            }
+            entries.insert(key, value);
         }
     }
 
@@ -67,7 +64,7 @@ pub fn parse_and_validate_scheme(raw_scheme: &[u8]) -> Result<u32, String> {
         None => return Err("missing 'stop' in padding scheme".to_string()),
     };
 
-    for (key, spec) in &entries {
+    for (key, spec) in entries {
         if key.parse::<u32>().is_err() {
             continue;
         }

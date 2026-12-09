@@ -95,7 +95,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use ipnet::{Ipv4Net, Ipv6Net};
-use meow_common::{ConnType, Metadata, Network, ProxyConn};
+use meow_common::{ConnType, Metadata, Network};
 use meow_tunnel::Tunnel;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::Semaphore;
@@ -1173,7 +1173,7 @@ impl TunListener {
                                     let stream = TunTcpConn {
                                         prefix,
                                         pos: 0,
-                                        inner: std::sync::Mutex::new(stream),
+                                        inner: stream,
                                     };
                                     if let Err(e) = meow_dns::server::serve_tcp_stream(
                                         stream,
@@ -1661,48 +1661,35 @@ async fn handle_tcp_flow(
     if let Some(rt) = sniffer {
         crate::sniffer::prefill_host(&tunnel.inner().resolver(), &mut metadata);
         // A ClientHello (often 1.5–2 KB) outgrows the first read: gather
-        // the whole record within the sniffer's own timeout; the extra
-        // bytes only extend the replayed prefix.
-        let deadline = tokio::time::Instant::now() + rt.timeout();
-        let mut chunk = [0u8; 2048];
-        while prefix.len() < TUN_SNIFF_GATHER_MAX && crate::sniffer::tls_record_incomplete(&prefix)
-        {
-            match tokio::time::timeout_at(deadline, tcp.read(&mut chunk)).await {
-                Ok(Ok(n)) if n > 0 => prefix.extend_from_slice(&chunk[..n]),
-                _ => break,
+        // the whole record within the sniffer's own timeout only when the
+        // sniffer actually wants TLS on this flow.
+        if rt.wants_tls(&metadata) {
+            let deadline = tokio::time::Instant::now() + rt.timeout();
+            let mut chunk = [0u8; 2048];
+            while prefix.len() < TUN_SNIFF_GATHER_MAX
+                && crate::sniffer::tls_record_incomplete(&prefix)
+            {
+                match tokio::time::timeout_at(deadline, tcp.read(&mut chunk)).await {
+                    Ok(Ok(n)) if n > 0 => prefix.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
             }
         }
         rt.sniff_bytes(&prefix, &mut metadata);
     }
 
-    // handle_tcp does the rest: name sniff for an unmapped fake IP,
-    // fake-IP rewrite, lazy rule match, stats guard, dial, zero-alloc
-    // relay. `prefix` is the first payload read during the sniff window; it
-    // reaches the upstream as the relay's first client read (counted as
-    // upload there). It is empty for a flow that stayed silent
-    // (server-first): `TunTcpConn` then reads straight from the stream and
-    // nothing is written upstream until a side speaks — no zero-length
-    // write, no synthetic EOF.
-    meow_tunnel::tcp::handle_tcp(
-        tunnel.inner(),
-        Box::new(TunTcpConn {
-            prefix,
-            pos: 0,
-            inner: std::sync::Mutex::new(tcp),
-        }),
-        metadata,
-    )
-    .await;
+    // Route directly on the stack-owned `lwip::TcpStream` via the generic
+    // `route_inbound_tcp` entry (ADR-0008: zero per-flow Box/Mutex wrapper).
+    meow_tunnel::tcp::route_inbound_tcp(tunnel.inner(), &mut tcp, metadata, &prefix).await;
 }
 
 /// Netstack TCP stream plus the bytes already consumed during the sniff
-/// window (possibly none). The inner stream sits in a `Mutex` so the type is
-/// `Sync` (`ProxyConn` requires it); lwIP's `TcpStream` is `Send` but not
-/// `Sync`. Only one task ever polls a given connection.
+/// window (possibly none), used for TCP :53 DNS hijack where `serve_tcp_stream`
+/// reads directly from the stream.
 struct TunTcpConn<S> {
     prefix: Vec<u8>,
     pos: usize,
-    inner: std::sync::Mutex<S>,
+    inner: S,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for TunTcpConn<S> {
@@ -1723,11 +1710,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for TunTcpConn<S> {
             }
             return Poll::Ready(Ok(()));
         }
-        let mut inner = this
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut *inner).poll_read(cx, buf)
+        Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
@@ -1737,34 +1720,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TunTcpConn<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let mut inner = this
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut *inner).poll_write(cx, buf)
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let mut inner = this
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut *inner).poll_flush(cx)
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let mut inner = this
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Pin::new(&mut *inner).poll_shutdown(cx)
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
-
-impl<S: AsyncRead + AsyncWrite + Send + Sync + Unpin> ProxyConn for TunTcpConn<S> {}
 
 #[cfg(test)]
 mod tests {
@@ -2210,7 +2176,7 @@ mod tests {
         let mut conn = TunTcpConn {
             prefix: got,
             pos: 0,
-            inner: std::sync::Mutex::new(client),
+            inner: client,
         };
         server.write_all(b"EHLO meow\r\n").await.unwrap();
         let mut buf = [0u8; 32];
@@ -2256,7 +2222,7 @@ mod tests {
         let mut conn = TunTcpConn {
             prefix: Vec::new(),
             pos: 0,
-            inner: std::sync::Mutex::new(client),
+            inner: client,
         };
         let mut buf = [0u8; 8];
         let pending = tokio::time::timeout(Duration::from_secs(30), conn.read(&mut buf)).await;
@@ -2270,7 +2236,7 @@ mod tests {
         let mut conn = TunTcpConn {
             prefix: b"hello".to_vec(),
             pos: 0,
-            inner: std::sync::Mutex::new(client),
+            inner: client,
         };
         let mut buf = vec![0u8; 16];
         let n = conn.read(&mut buf).await.unwrap();
@@ -2285,7 +2251,7 @@ mod tests {
         let mut conn = TunTcpConn {
             prefix: b"abcdef".to_vec(),
             pos: 0,
-            inner: std::sync::Mutex::new(client),
+            inner: client,
         };
         let mut buf = [0u8; 2];
         assert_eq!(conn.read(&mut buf).await.unwrap(), 2);

@@ -288,9 +288,14 @@ impl<T> Builder<T> {
 
         let mut sealed_nodes: Vec<Node> = Vec::with_capacity(n + 1);
         let mut values: Vec<T> = Vec::new();
-        let mut value_base: Vec<u32> = Vec::with_capacity(n / VALUE_BLOCK + 1);
+        let is_zst = std::mem::size_of::<T>() == 0;
+        let mut value_base: Vec<u32> = if is_zst {
+            Vec::new()
+        } else {
+            Vec::with_capacity(n / VALUE_BLOCK + 1)
+        };
         for (new_idx, &old) in order.iter().enumerate() {
-            if new_idx % VALUE_BLOCK == 0 {
+            if !is_zst && new_idx % VALUE_BLOCK == 0 {
                 value_base.push(u32::try_from(values.len()).expect("value index overflow"));
             }
             let node = &mut self.nodes[old as usize];

@@ -111,9 +111,13 @@ fn prf(hash: HashAlg, secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) 
 }
 
 /// TLS 1.2 AEAD record key — RFC 5288 AES-GCM with an 8-byte explicit nonce.
-pub(crate) struct GcmAead {
-    cipher: Cipher12,
-    key: Vec<u8>,
+pub(crate) enum CachedCipher {
+    Aes128(Box<Aes128Gcm>),
+    Aes256(Box<Aes256Gcm>),
+}
+
+struct GcmAead {
+    cipher: CachedCipher,
     /// 4-byte salt from the key block (prepended to the explicit nonce).
     salt: [u8; 4],
     /// Record sequence number (drives the AAD).
@@ -126,9 +130,16 @@ impl GcmAead {
     fn new(cipher: Cipher12, key: &[u8], salt: &[u8]) -> Self {
         let mut salt4 = [0u8; 4];
         salt4.copy_from_slice(salt);
+        let cached = match cipher {
+            Cipher12::RsaAes128 | Cipher12::EcdsaAes128 => CachedCipher::Aes128(Box::new(
+                Aes128Gcm::new_from_slice(key).expect("16-byte AES-128 key"),
+            )),
+            Cipher12::RsaAes256 | Cipher12::EcdsaAes256 => CachedCipher::Aes256(Box::new(
+                Aes256Gcm::new_from_slice(key).expect("32-byte AES-256 key"),
+            )),
+        };
         Self {
-            cipher,
-            key: key.to_vec(),
+            cipher: cached,
             salt: salt4,
             seq: 0,
             write_ctr: 0,
@@ -161,13 +172,13 @@ impl GcmAead {
         let nonce = self.nonce(explicit);
         let mut body = plaintext.to_vec();
         let aad = self.aad(self.seq, typ, [0x03, 0x03], plaintext.len());
-        let tag = match self.cipher {
-            Cipher12::RsaAes128 | Cipher12::EcdsaAes128 => Aes128Gcm::new_from_slice(&self.key)
-                .expect("key")
-                .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut body),
-            Cipher12::RsaAes256 | Cipher12::EcdsaAes256 => Aes256Gcm::new_from_slice(&self.key)
-                .expect("key")
-                .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut body),
+        let tag = match &self.cipher {
+            CachedCipher::Aes128(c) => {
+                c.encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut body)
+            }
+            CachedCipher::Aes256(c) => {
+                c.encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut body)
+            }
         }
         .map_err(|e| TransportError::Tls(format!("restls12 seal: {e}")))?;
         self.seq += 1;
@@ -198,18 +209,17 @@ impl GcmAead {
         let explicit = u64::from_be_bytes(record[5..13].try_into().unwrap());
         let body_len = len - 8 - 16;
         let mut body = record[13..13 + body_len].to_vec();
-        let tag = record[13 + body_len..].to_vec();
         let nonce = self.nonce(explicit);
         let version = [record[1], record[2]];
         let aad = self.aad(self.seq, typ, version, body_len);
-        let tagref = Tag::from_slice(&tag);
-        match self.cipher {
-            Cipher12::RsaAes128 | Cipher12::EcdsaAes128 => Aes128Gcm::new_from_slice(&self.key)
-                .expect("key")
-                .decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut body, tagref),
-            Cipher12::RsaAes256 | Cipher12::EcdsaAes256 => Aes256Gcm::new_from_slice(&self.key)
-                .expect("key")
-                .decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut body, tagref),
+        let tagref = Tag::from_slice(&record[13 + body_len..]);
+        match &self.cipher {
+            CachedCipher::Aes128(c) => {
+                c.decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut body, tagref)
+            }
+            CachedCipher::Aes256(c) => {
+                c.decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut body, tagref)
+            }
         }
         .map_err(|e| TransportError::Tls(format!("restls12 open: {e}")))?;
         self.seq += 1;

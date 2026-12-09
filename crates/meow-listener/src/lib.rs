@@ -108,6 +108,44 @@ pub use vless_mimic::RealityV2MetricsSnapshot;
 #[cfg(feature = "listener-wireguard")]
 pub use wireguard::{WgListenerSpec, WgPeerSpec, WireGuardListener, WireGuardListenerGuard};
 
+/// Snapshot every `AF_INET`/`AF_INET6` interface address on this host via
+/// `getifaddrs(3)` (loopbacks included). Shared by the TProxy self-target
+/// check and VLESS REALITY cover-target self-check.
+#[cfg(all(unix, any(feature = "listener-tproxy", feature = "listener-vless")))]
+pub(crate) fn local_interface_addrs() -> Option<std::collections::HashSet<std::net::IpAddr>> {
+    use std::collections::HashSet;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut addrs = HashSet::new();
+    // SAFETY: `getifaddrs` fills `ifaddrs` on success; the list is walked
+    // only within this scope and released by `freeifaddrs` before return.
+    unsafe {
+        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifaddrs) != 0 {
+            return None;
+        }
+        let mut cur = ifaddrs;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() {
+                match (*ifa.ifa_addr).sa_family as i32 {
+                    libc::AF_INET => {
+                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        addrs.insert(IpAddr::V4(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr))));
+                    }
+                    libc::AF_INET6 => {
+                        let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                        addrs.insert(IpAddr::V6(Ipv6Addr::from(sa.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifaddrs);
+    }
+    (!addrs.is_empty()).then_some(addrs)
+}
+
 #[cfg(all(
     test,
     any(

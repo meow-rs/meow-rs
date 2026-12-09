@@ -11,7 +11,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use meow_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
 use meow_transport::Stream;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -354,9 +354,14 @@ impl ProxyConn for VlessConn {}
 /// frame prefix on the wire and the peer parses the next frame's header as
 /// payload — so an incomplete write poisons the conn and every later op
 /// fails fast (issue #514).
+struct VlessUdpWriter {
+    stream: tokio::io::WriteHalf<Box<dyn Stream>>,
+    frame: Vec<u8>,
+}
+
 pub struct VlessPacketConn {
     reader: tokio::sync::Mutex<VlessUdpReader>,
-    writer: tokio::sync::Mutex<tokio::io::WriteHalf<Box<dyn Stream>>>,
+    writer: tokio::sync::Mutex<VlessUdpWriter>,
     poisoned: std::sync::atomic::AtomicBool,
     delegated: bool,
 }
@@ -562,7 +567,10 @@ impl VlessPacketConn {
         let (reader, writer) = tokio::io::split(stream);
         Ok(Self {
             reader: tokio::sync::Mutex::new(VlessUdpReader::new(reader, bound)),
-            writer: tokio::sync::Mutex::new(writer),
+            writer: tokio::sync::Mutex::new(VlessUdpWriter {
+                stream: writer,
+                frame: Vec::new(),
+            }),
             poisoned: std::sync::atomic::AtomicBool::new(false),
             delegated,
         })
@@ -587,15 +595,19 @@ impl ProxyPacketConn for VlessPacketConn {
                 buf.len()
             )));
         }
-        let mut writer = self.writer.lock().await;
+        let mut writer_guard = self.writer.lock().await;
         // Re-check after the lock: a write parked behind one cancelled
         // mid-frame must not append after the torn frame.
         crate::check_not_desynced(&self.poisoned)?;
-        let mut frame = BytesMut::with_capacity(2 + buf.len());
-        frame.put_u16(buf.len() as u16);
-        frame.put_slice(buf);
+        let VlessUdpWriter {
+            stream: writer,
+            frame,
+        } = &mut *writer_guard;
+        frame.clear();
+        frame.extend_from_slice(&(buf.len() as u16).to_be_bytes());
+        frame.extend_from_slice(buf);
         let mut guard = crate::PoisonOnIncomplete::new(&self.poisoned);
-        writer.write_all(&frame).await.map_err(MeowError::Io)?;
+        writer.write_all(frame).await.map_err(MeowError::Io)?;
         // Fully buffered once `write_all` returns; a cancelled `flush`
         // cannot tear framing, so it runs unguarded.
         guard.complete = true;
