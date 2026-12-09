@@ -72,6 +72,12 @@ use crate::wireguard::WireGuardListener;
 /// already transitioned is a flow, not a pool member).
 const LISTEN_POOL_CAP: usize = 64;
 
+/// Upper bound on peer-attribution entries retained in `rst_hint` while
+/// multi-pass bursts keep `rx_hold` or `tx_queue` non-empty — prevents an
+/// authenticated peer spraying random stray 4-tuples during a sustained
+/// download from growing `rst_hint` without bound.
+const RST_HINT_CAP: usize = 4096;
+
 /// Bytes drained per `socket.recv` call — the pump's 64 KiB chunk: a
 /// hot flow costs a quarter of the `recv`/`try_send` rounds 16 KiB
 /// items needed, and a `TCP_READ_QUEUE` of them covers the 4 MiB rx
@@ -1093,8 +1099,12 @@ impl WgActor {
         if !claimed {
             // No flow claims this packet — if smoltcp answers with an
             // RST it carries the reversed tuple, which maps back via
-            // this hint to the peer that must encrypt it.
-            self.rst_hint.insert(key, slot);
+            // this hint to the peer that must encrypt it. Bounded by
+            // `RST_HINT_CAP` so sustained traffic plus stray-tuple spray
+            // cannot grow the map without limit while queues stay busy.
+            if self.rst_hint.len() < RST_HINT_CAP || self.rst_hint.contains_key(&key) {
+                self.rst_hint.insert(key, slot);
+            }
         }
         // `push_rx`, not `rx_queue.push_back`: the D3 per-poll ingress
         // bound — overflow stages in `rx_hold`, `poll_stack`'s burst
@@ -4386,5 +4396,24 @@ mod tests {
             actor.outbox.iter().any(|(addr, _)| *addr == ep_b),
             "deferred RST must still route to peer 1"
         );
+    }
+
+    #[tokio::test]
+    async fn rst_hint_is_bounded_under_stray_spray() {
+        let mut actor = test_actor();
+        actor.max_connections = 1;
+        let client: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let target: Ipv4Addr = "203.0.113.9".parse().unwrap();
+        feed_tcp(&mut actor, 0, &syn_v4(client, target, 45000, 443));
+        poll_once(&mut actor);
+
+        // Spray more than RST_HINT_CAP distinct unclaimed 4-tuples without
+        // draining queues: map length must stay capped at RST_HINT_CAP.
+        for i in 0..(RST_HINT_CAP + 128) {
+            let sport = 1024 + (i % 60000) as u16;
+            let dport = 1000 + (i / 60000) as u16;
+            feed_tcp(&mut actor, 0, &syn_v4(client, target, sport, dport));
+        }
+        assert_eq!(actor.rst_hint.len(), RST_HINT_CAP);
     }
 }
