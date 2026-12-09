@@ -2141,12 +2141,16 @@ async fn dns_query_get(
     response.insert("CD".into(), false.into());
 
     if matches!(record_type, RecordType::A | RecordType::AAAA) {
-        let ips = resolver
-            .resolve_ips(&params.name)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let ips = match resolver.resolve_ips(&params.name).await {
+            Ok(ips) => ips.unwrap_or_default(),
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"message": "DNS query failed"})),
+                )
+                    .into_response();
+            }
+        };
         let answers: Vec<_> = ips
             .into_iter()
             .filter(|ip| {

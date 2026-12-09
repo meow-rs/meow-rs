@@ -37,7 +37,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -616,15 +616,25 @@ impl DriverTask {
             .open_socket_for_generation(establishment_deadline, resolver_fence, resolution_family)
             .await?;
         let local = io.local_addr();
-        let mut config = build_config(&self.mode, &self.extra_roots)?;
+        let verify_ip = parse_ip_literal(&self.sni);
+        let mut config = build_config(&self.mode, verify_ip, &self.extra_roots)?;
         let mut scid = [0u8; quiche::MAX_CONN_ID_LEN];
         rand::rng().fill_bytes(&mut scid);
         let scid = quiche::ConnectionId::from_ref(&scid);
         // The path quiche dials is the peer the dial actually reached —
         // for a proxied hostname upstream the address the rule-routed
         // dialer resolved, not the bootstrapped placeholder `self.server`.
-        let mut conn = quiche::connect(Some(&self.sni), &scid, local, io.peer, &mut config)
-            .map_err(quic_error)?;
+        // RFC 6066 §3 forbids IP literals in TLS SNI, and quiche's
+        // `set_host_name` configures `X509_VERIFY_PARAM_set1_host` which never
+        // matches `iPAddress` SANs; for IP literals `build_config` pins
+        // `set_ip` on the verify store instead.
+        let quiche_sni = if verify_ip.is_some() {
+            None
+        } else {
+            Some(self.sni.as_ref())
+        };
+        let mut conn =
+            quiche::connect(quiche_sni, &scid, local, io.peer, &mut config).map_err(quic_error)?;
 
         let mut h3_conn: Option<h3::Connection> = None;
         let mut next_stream_id: u64 = 0;
@@ -1251,12 +1261,28 @@ fn closed_error() -> ClientError {
     ))
 }
 
-fn build_config(mode: &QuicMode, extra_roots: &[Vec<u8>]) -> Result<quiche::Config, ClientError> {
+/// Parse an IP literal from a nameserver SNI slot (accepting optional IPv6
+/// brackets such as `[2400:3200::1]`).
+fn parse_ip_literal(sni: &str) -> Option<IpAddr> {
+    let bare = sni
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(sni);
+    bare.parse().ok()
+}
+
+fn build_config(
+    mode: &QuicMode,
+    verify_ip: Option<IpAddr>,
+    extra_roots: &[Vec<u8>],
+) -> Result<quiche::Config, ClientError> {
     let mut ssl = SslContextBuilder::new(SslMethod::tls()).map_err(tls_error)?;
-    seed_roots(&mut ssl, extra_roots)?;
-    // quiche installs the SNI as the verify-param hostname per connection and
-    // never calls `verify_peer`, so the mode set here is what BoringSSL
-    // enforces (same contract as the hysteria2 QUIC client).
+    seed_roots(&mut ssl, verify_ip, extra_roots)?;
+    // For a DNS name, quiche installs the SNI as the verify-param hostname per
+    // connection and never calls `verify_peer`, so the mode set here is what
+    // BoringSSL enforces (same contract as the hysteria2/TrustTunnel clients).
+    // For an IP literal, `quiche::connect` receives `None` and `seed_roots`
+    // pins `set_ip` on the store so BoringSSL checks the `iPAddress` SAN.
     ssl.set_verify_callback(
         SslVerifyMode::PEER,
         meow_transport::tls::distrust::verify_callback,
@@ -1277,28 +1303,16 @@ fn build_config(mode: &QuicMode, extra_roots: &[Vec<u8>]) -> Result<quiche::Conf
     Ok(config)
 }
 
-/// Parsed Mozilla root certificates, cached once per process so QUIC
-/// reconnects clone refcounted `X509` handles instead of re-parsing ~140 DER
-/// certificates on every handshake.
-fn mozilla_roots() -> &'static [boring::x509::X509] {
-    static ROOTS: std::sync::OnceLock<Vec<boring::x509::X509>> = std::sync::OnceLock::new();
-    ROOTS.get_or_init(|| {
-        webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .map(|cert| {
-                boring::x509::X509::from_der(cert.as_ref())
-                    .expect("webpki_root_certs: invalid CA cert")
-            })
-            .collect()
-    })
-}
-
-/// Seed the BoringSSL verify store with the cached Mozilla bundle (plus any
-/// test-only extra roots).
-fn seed_roots(ssl: &mut SslContextBuilder, extra_roots: &[Vec<u8>]) -> Result<(), ClientError> {
+/// Seed the BoringSSL verify store with the shared cached Mozilla bundle (plus
+/// any test-only extra roots) and optional IP-literal verification target.
+fn seed_roots(
+    ssl: &mut SslContextBuilder,
+    verify_ip: Option<IpAddr>,
+    extra_roots: &[Vec<u8>],
+) -> Result<(), ClientError> {
     let mut store = boring::x509::store::X509StoreBuilder::new()
         .map_err(|e| ClientError::Tls(format!("X509StoreBuilder: {e}")))?;
-    for x509 in mozilla_roots() {
+    for x509 in meow_transport::tls::mozilla_roots() {
         store
             .add_cert(x509.clone())
             .map_err(|e| ClientError::Tls(format!("root store add_cert: {e}")))?;
@@ -1309,6 +1323,12 @@ fn seed_roots(ssl: &mut SslContextBuilder, extra_roots: &[Vec<u8>]) -> Result<()
         store
             .add_cert(x509)
             .map_err(|e| ClientError::Tls(format!("extra root add_cert: {e}")))?;
+    }
+    if let Some(ip) = verify_ip {
+        store
+            .verify_param_mut()
+            .set_ip(ip)
+            .map_err(|e| ClientError::Tls(format!("verify IP {ip}: {e}")))?;
     }
     ssl.set_cert_store_builder(store);
     Ok(())
@@ -1333,6 +1353,24 @@ fn h3_error(e: h3::Error) -> ClientError {
 mod tests {
     use super::*;
     use hickory_proto::rr::RecordType;
+
+    #[test]
+    fn parse_ip_literal_handles_v4_v6_and_hostnames() {
+        assert_eq!(
+            parse_ip_literal("223.5.5.5"),
+            Some("223.5.5.5".parse().unwrap())
+        );
+        assert_eq!(
+            parse_ip_literal("2400:3200::1"),
+            Some("2400:3200::1".parse().unwrap())
+        );
+        assert_eq!(
+            parse_ip_literal("[2400:3200::1]"),
+            Some("2400:3200::1".parse().unwrap())
+        );
+        assert_eq!(parse_ip_literal("[223.5.5.5"), None);
+        assert_eq!(parse_ip_literal("dns.alidns.com"), None);
+    }
 
     #[test]
     fn generation_command_carries_its_establishment_deadline() {

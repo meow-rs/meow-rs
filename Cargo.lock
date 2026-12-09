@@ -2670,7 +2670,6 @@ dependencies = [
  "tokio",
  "tokio-boring",
  "tracing",
- "webpki-root-certs",
  "windows-sys 0.60.2",
 ]
 
