@@ -859,19 +859,8 @@ impl DnsServer {
     fn parse_request(query: &[u8], question_len: usize) -> Result<Message, Vec<u8>> {
         let id = u16::from_be_bytes([query[0], query[1]]);
         let flags = u16::from_be_bytes([query[2], query[3]]);
-        // The declared record counts feed a `Vec::with_capacity` inside
-        // the hickory decode. A datagram cannot physically hold more
-        // resource records than `len / 11` (one-byte root name plus the
-        // 10-byte record header), so an impossible count is malformed
-        // input — FORMERR before the decoder reserves megabytes for it.
-        // The wire outcome is identical either way: hickory fails the
-        // same packet at record-read EOF.
         let arcount = u16::from_be_bytes([query[10], query[11]]);
-        let declared_records = u16::from_be_bytes([query[6], query[7]]) as usize
-            + u16::from_be_bytes([query[8], query[9]]) as usize
-            + arcount as usize;
-        // `query.len() - 12 - question_len` == remaining record-region bytes.
-        if declared_records * 11 > query.len() - 12 - question_len {
+        if !declared_records_fit(query, Some(question_len)) {
             return Err(Self::build_formerr(id, flags, arcount > 0));
         }
 
@@ -1681,9 +1670,9 @@ pub async fn serve_dns_outbound_stream<S: AsyncRead + AsyncWrite + Unpin>(
         // only parses the question section, so a frame whose header claims
         // records that are absent (e.g. ARCOUNT=1 with no additional) would
         // otherwise earn a NOERROR/SERVFAIL reply to a malformed message.
-        // An undecodable message is a protocol event like a short body —
-        // close the stream without fabricating an answer (issue #974).
-        if Message::from_vec(&query).is_err() {
+        // Check `declared_records_fit` first so spoofed header counts cannot
+        // trigger huge `Vec::with_capacity` pre-allocations in hickory.
+        if !declared_records_fit(&query, None) || Message::from_vec(&query).is_err() {
             stream.shutdown().await?;
             return Ok(());
         }
@@ -1815,6 +1804,24 @@ fn disabled_answer(data: &[u8]) -> Option<Vec<u8>> {
     Some(DnsServer::build_servfail(id, data, flags, question_len))
 }
 
+/// Reject packets whose header declares more questions/resource records than
+/// can physically fit in `wire`, preventing `hickory-proto`'s `Vec::with_capacity`
+/// from pre-allocating megabytes on a 12-byte spoofed frame.
+fn declared_records_fit(wire: &[u8], question_len: Option<usize>) -> bool {
+    if wire.len() < 12 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([wire[4], wire[5]]) as usize;
+    let declared_records = u16::from_be_bytes([wire[6], wire[7]]) as usize
+        + u16::from_be_bytes([wire[8], wire[9]]) as usize
+        + u16::from_be_bytes([wire[10], wire[11]]) as usize;
+    let min_question_bytes = question_len.unwrap_or(qdcount * 5);
+    let Some(remaining) = wire.len().checked_sub(12 + min_question_bytes) else {
+        return false;
+    };
+    declared_records.saturating_mul(11) <= remaining
+}
+
 /// Reply ceiling a `type: dns` leaf honours per datagram (issue #974):
 /// RFC 6891's advertised-payload cap. A query without OPT gets the
 /// classic 512-byte bound, exactly like a real UDP resolver.
@@ -1838,12 +1845,12 @@ pub async fn answer_outbound_datagram(
     cell: &DnsOutboundCell,
     budget: &Arc<tokio::sync::Semaphore>,
 ) -> Option<Vec<u8>> {
-    // Full-wire validation BEFORE any answer path: `try_answer_local`
-    // only parses the question section, so a datagram whose header claims
-    // records that are absent (e.g. ARCOUNT=1 with no additional) would
-    // otherwise earn a NOERROR/SERVFAIL reply to a malformed message.
-    // Undecodable wire is a silent drop — UDP semantics, the client
-    // retries (issue #974).
+    // Full-wire validation BEFORE any answer path: check header record counts
+    // first so a 12-byte spoofed datagram cannot induce multi-MB allocations
+    // inside hickory's `Message::from_vec`.
+    if !declared_records_fit(wire, None) {
+        return None;
+    }
     let Ok(query) = Message::from_vec(wire) else {
         return None;
     };
@@ -5778,6 +5785,28 @@ mod tests {
             ptr_before,
             "<= 512 B responses must return the owned buffer untouched without cloning"
         );
+    }
+
+    #[test]
+    fn declared_records_fit_rejects_inflated_header_counts() {
+        // 12-byte header claiming ANCOUNT=65535 with zero trailing bytes.
+        let mut pkt = [0u8; 12];
+        pkt[6] = 0xFF;
+        pkt[7] = 0xFF;
+        assert!(!declared_records_fit(&pkt, None));
+
+        // 12-byte header claiming ARCOUNT=1 with zero trailing bytes.
+        let mut ar = [0u8; 12];
+        ar[11] = 1;
+        assert!(!declared_records_fit(&ar, None));
+
+        // Header shorter than 12 bytes.
+        assert!(!declared_records_fit(&[0u8; 11], None));
+
+        // Minimal 1-question packet (12-byte header + 5-byte root question) fits.
+        let mut valid = [0u8; 17];
+        valid[5] = 1; // QDCOUNT=1
+        assert!(declared_records_fit(&valid, None));
     }
 }
 

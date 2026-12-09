@@ -62,6 +62,14 @@ impl HealthCheckSupervisor {
     }
 }
 
+impl Drop for HealthCheckSupervisor {
+    fn drop(&mut self) {
+        for (_, (_, task)) in self.tasks.drain() {
+            task.abort();
+        }
+    }
+}
+
 fn should_probe(lazy: bool, generation: u64, last_probed_generation: u64) -> bool {
     !lazy || (generation != 0 && generation != last_probed_generation)
 }

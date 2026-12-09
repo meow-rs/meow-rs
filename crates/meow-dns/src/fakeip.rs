@@ -283,20 +283,23 @@ impl FileStore {
                 // Debounce: wait for more mutations to settle.
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-                // Relaxed is enough for the flag: it is only a "something
-                // changed" hint, and the `state` mutex acquired below
-                // provides the actual ordering for the snapshot data.
-                if dirty.swap(false, Ordering::Relaxed) {
+                // Pre-check before spawning; the authoritative swap runs inside
+                // `persist_lock` so `Drop` cannot observe `dirty == false`
+                // while this write has not yet landed on disk.
+                if dirty.load(Ordering::Acquire) {
                     let path = path.clone();
                     let state = Arc::clone(&state);
+                    let dirty = Arc::clone(&dirty);
                     let persist_lock = Arc::clone(&persist_lock);
                     if let Err(e) = tokio::task::spawn_blocking(move || {
-                        // Snapshot *inside* the persist lock: the rename
-                        // that lands last then always carries the newest
-                        // state — a snapshot taken before the lock could
-                        // be written after `Drop`'s fresher shutdown flush
-                        // (issue #621).
+                        // Snapshot and clear `dirty` *inside* the persist lock:
+                        // the rename that lands last then always carries the
+                        // newest state and `Drop` can never abort an unpersisted
+                        // write after `dirty` was cleared.
                         let _write = persist_lock.lock();
+                        if !dirty.swap(false, Ordering::AcqRel) {
+                            return;
+                        }
                         let snap = {
                             let s = state.lock();
                             serialise(&s)
@@ -313,37 +316,29 @@ impl FileStore {
     }
 
     fn mark_dirty(&self) {
-        // Relaxed: the flag is only a hint; data ordering comes from the
-        // `state` mutex (writers mutate under it before marking dirty, the
-        // flush task locks it before serialising).
-        self.dirty.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Release);
         self.notify.notify_one();
     }
 }
 
 impl Drop for FileStore {
     fn drop(&mut self) {
-        // Final synchronous flush so any pending dirty state lands on disk
-        // before the process exits. The background task may have already
-        // cleared `dirty` — in that case this is a no-op. We do not wake the
-        // task because it may be inside its own sleep and there is no
-        // guarantee the runtime is still pumping.
-        if self.dirty.swap(false, Ordering::Relaxed) {
-            // Wait out any in-flight background persist so this final
-            // flush is the last rename — never an older snapshot landing
-            // after it (issue #621).
+        // Acquire `persist_lock` before checking/clearing `dirty` so an
+        // in-flight background flush finishes before we inspect `dirty` and
+        // aborting the task below can never drop an unpersisted snapshot.
+        {
             let _write = self.persist_lock.lock();
-            let snap = serialise(&self.state.lock());
-            persist_to_file(&self.path, &snap);
+            if self.dirty.swap(false, Ordering::AcqRel) {
+                let snap = serialise(&self.state.lock());
+                persist_to_file(&self.path, &snap);
+            }
         }
         // Abort the background flush task. It parks forever on
         // `notify.notified()` (nothing signals it after the store drops) and
         // holds `Arc` clones of `state`/`dirty`/`notify`, so without this it
         // would leak a task plus the snapshot on every `FileStore` drop —
         // e.g. once per fake-ip config reload. The final flush above already
-        // persisted any pending state. `abort()` cancels at the task's next
-        // await point, so an in-progress synchronous `persist_to_file` is not
-        // torn.
+        // persisted any pending state.
         if let Some(handle) = self.flush_task.take() {
             handle.abort();
         }
@@ -620,8 +615,8 @@ impl Pool {
 
     /// Clear every allocation. Subsequent `lookup` calls start fresh from `first`.
     pub fn flush(&self) {
-        self.store.flush();
         let mut inner = self.inner.lock();
+        self.store.flush();
         inner.offset = prev_addr(self.first);
         inner.cycle = false;
         if self.store.is_persistent() {
@@ -670,21 +665,37 @@ pub enum PoolError {
 
 /// Returns (gateway, first allocatable, last/broadcast).
 fn anchor_addrs(prefix: &IpNet) -> Result<(IpAddr, IpAddr, IpAddr), PoolError> {
-    let network = prefix.network();
-    let last = prefix.broadcast();
-    let gateway = next_addr(network);
-    // first allocatable = network + 4
-    let first = next_addr(next_addr(next_addr(gateway)));
-    if !addr_less(first, last) {
-        return Err(PoolError::PrefixTooSmall { prefix: *prefix });
+    match (prefix.network(), prefix.broadcast()) {
+        (IpAddr::V4(net), IpAddr::V4(last)) => {
+            let net_n = u32::from(net);
+            let last_n = u32::from(last);
+            // Need gateway (net+1), reserved (net+2, net+3), at least one
+            // allocatable host (first = net+4), and broadcast (last > first).
+            // Checked difference avoids wrapping top-of-space prefixes like
+            // `255.255.255.252/30` to `0.0.0.0`.
+            if last_n.saturating_sub(net_n) < 5 {
+                return Err(PoolError::PrefixTooSmall { prefix: *prefix });
+            }
+            Ok((
+                IpAddr::V4(Ipv4Addr::from(net_n + 1)),
+                IpAddr::V4(Ipv4Addr::from(net_n + 4)),
+                IpAddr::V4(last),
+            ))
+        }
+        (IpAddr::V6(net), IpAddr::V6(last)) => {
+            let net_n = u128::from(net);
+            let last_n = u128::from(last);
+            if last_n.saturating_sub(net_n) < 5 {
+                return Err(PoolError::PrefixTooSmall { prefix: *prefix });
+            }
+            Ok((
+                IpAddr::V6(Ipv6Addr::from(net_n + 1)),
+                IpAddr::V6(Ipv6Addr::from(net_n + 4)),
+                IpAddr::V6(last),
+            ))
+        }
+        _ => Err(PoolError::InvalidPrefix { prefix: *prefix }),
     }
-    if (matches!(network, IpAddr::V4(_)) != matches!(last, IpAddr::V4(_)))
-        || (matches!(network, IpAddr::V4(_)) != matches!(gateway, IpAddr::V4(_)))
-        || (matches!(network, IpAddr::V4(_)) != matches!(first, IpAddr::V4(_)))
-    {
-        return Err(PoolError::InvalidPrefix { prefix: *prefix });
-    }
-    Ok((gateway, first, last))
 }
 
 fn next_addr(ip: IpAddr) -> IpAddr {
@@ -1264,6 +1275,29 @@ mod tests {
             assert_eq!(other, IpAddr::from_str("198.18.0.5").unwrap());
         }
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn anchor_addrs_rejects_top_of_space_small_prefixes_without_wrapping() {
+        for bad in [
+            "255.255.255.252/30",
+            "255.255.255.254/31",
+            "255.255.255.255/32",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffc/126",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/127",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
+        ] {
+            let net: IpNet = bad.parse().unwrap();
+            assert!(
+                matches!(anchor_addrs(&net), Err(PoolError::PrefixTooSmall { .. })),
+                "{bad} must fail with PrefixTooSmall instead of wrapping"
+            );
+        }
+        let ok: IpNet = "255.255.255.248/29".parse().unwrap();
+        let (gw, first, last) = anchor_addrs(&ok).unwrap();
+        assert_eq!(gw, IpAddr::V4(Ipv4Addr::new(255, 255, 255, 249)));
+        assert_eq!(first, IpAddr::V4(Ipv4Addr::new(255, 255, 255, 252)));
+        assert_eq!(last, IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)));
     }
 
     fn tempdir() -> PathBuf {

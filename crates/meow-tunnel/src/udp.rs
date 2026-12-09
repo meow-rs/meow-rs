@@ -479,6 +479,20 @@ pub async fn handle_udp(
                         src, dst_addr, e
                     );
                 }
+            } else if flush.is_flushed() {
+                // `close_all_udp_sessions` bumped the generation before
+                // draining `nat_table`, so a session installed right after that
+                // drain observes `is_flushed()` here and evicts itself rather
+                // than surviving on a stale outbound binding.
+                tunnel
+                    .nat_table
+                    .remove_if(&key, |_, existing| Arc::ptr_eq(existing, &session));
+                let _ = session.conn.close();
+                debug!(
+                    "UDP {} -> {}: sessions flushed during insert; evicted stale session",
+                    src, dst_addr
+                );
+                return;
             }
             if let Err(e) = winner.conn.write_packet(data, &dst_addr).await {
                 // Same per-packet rule as the fast path: the typed

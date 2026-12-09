@@ -1561,8 +1561,11 @@ impl DnsClient {
                 Some(deadline) => tokio::time::timeout_at(deadline, query).await,
                 None => tokio::time::timeout(timeout, query).await,
             };
-            let answer = match answer {
-                Ok(Ok(message)) => classify_family_message(&message),
+            let (message, answer) = match answer {
+                Ok(Ok(message)) => {
+                    let classified = classify_family_message(&message);
+                    (message, classified)
+                }
                 Ok(Err(error)) => return Err(error),
                 Err(_) => return Err(ClientError::Timeout(timeout)),
             };
@@ -1570,7 +1573,7 @@ impl DnsClient {
                 FamilyAnswer::Answer { ips, ttl } => (ips.clone(), *ttl),
                 FamilyAnswer::NoData(ttl) | FamilyAnswer::NxDomain(ttl) => (Vec::new(), *ttl),
                 FamilyAnswer::Failed => {
-                    return Err(ClientError::Protocol("no response"));
+                    return Err(ClientError::UpstreamErrorResponse(Arc::new(message)));
                 }
             };
             return Ok(IpLookupResult {
@@ -2756,10 +2759,26 @@ fn merge_family_results(
         min_ttl = Some(min_ttl.map_or(*ttl, |current| current.min(*ttl)));
     }
 
-    if addrs.is_empty() && (v4_result.is_err() || v6_result.is_err()) {
-        // No usable answer and at least one family's exchange failed —
-        // the lookup is *unproven*, not unresolvable (#682).
-        return Err(prefer_errno(v4_result.err(), v6_result.err()).expect("gated by is_err"));
+    if addrs.is_empty() {
+        if v4_result.is_err() || v6_result.is_err() {
+            // No usable answer and at least one family's exchange failed —
+            // the lookup is *unproven*, not unresolvable (#682).
+            return Err(prefer_errno(v4_result.err(), v6_result.err()).expect("gated by is_err"));
+        }
+        // An upstream error response (SERVFAIL / REFUSED / ...) with zero
+        // usable addresses is a failure, not a negative answer — returning
+        // `Ok(ips: [])` would trigger `query_pool_set`'s 300 ms negative grace
+        // period and cut off healthy slower upstreams.
+        if matches!(v4, Some(FamilyAnswer::Failed)) {
+            return Err(ClientError::UpstreamErrorResponse(Arc::new(
+                v4_result.expect("v4_result is Ok when v4 is Some"),
+            )));
+        }
+        if matches!(v6, Some(FamilyAnswer::Failed)) {
+            return Err(ClientError::UpstreamErrorResponse(Arc::new(
+                v6_result.expect("v6_result is Ok when v6 is Some"),
+            )));
+        }
     }
     Ok(IpLookupResult {
         ips: addrs,
@@ -3047,6 +3066,17 @@ async fn read_lp<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<Vec<u8>, ClientEr
 /// parse, then reads the response with full RFC 7230 §3.3 framing via
 /// [`read_http_response`] and returns the DNS body plus the
 /// pool-eligibility verdict.
+/// Format `sni` as an HTTP `Host` / `:authority` value, bracketing bare IPv6
+/// literals per RFC 9110 §7.2 (shared by DoH H1, H2, and H3).
+#[cfg(any(feature = "encrypted", feature = "doh-h2", feature = "quic-dns"))]
+pub(crate) fn authority_host(sni: &str) -> std::borrow::Cow<'_, str> {
+    if sni.parse::<std::net::Ipv6Addr>().is_ok() {
+        std::borrow::Cow::Owned(format!("[{sni}]"))
+    } else {
+        std::borrow::Cow::Borrowed(sni)
+    }
+}
+
 #[cfg(feature = "encrypted")]
 async fn doh_http_exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send>(
     stream: &mut S,
@@ -3054,6 +3084,7 @@ async fn doh_http_exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     path: &str,
     wire: &[u8],
 ) -> Result<(Vec<u8>, bool), ClientError> {
+    let host = authority_host(sni);
     let head = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
@@ -3063,7 +3094,6 @@ async fn doh_http_exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
          Content-Type: application/dns-message\r\n\
          Content-Length: {len}\r\n\
          \r\n",
-        host = sni,
         len = wire.len(),
     );
     stream.write_all(head.as_bytes()).await?;
@@ -3084,11 +3114,8 @@ fn doh_h2_error(err: &h2::Error) -> ClientError {
 /// HTTP/1.1 sends as `Host`; an IPv6 literal needs brackets here.
 #[cfg(feature = "doh-h2")]
 fn doh_h2_uri(sni: &str, path: &str) -> String {
-    if sni.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("https://[{sni}]{path}")
-    } else {
-        format!("https://{sni}{path}")
-    }
+    let host = authority_host(sni);
+    format!("https://{host}{path}")
 }
 
 /// Incremental reader for one HTTP/1.1 DoH response. Reads run just ahead
@@ -5637,6 +5664,43 @@ mod tests {
         )
         .unwrap();
         assert!(r.ips.is_empty());
+
+        // Dual SERVFAIL / REFUSED or NoData + SERVFAIL must return Err so
+        // `query_pool_set` does not start a 300ms negative grace period that
+        // cuts off healthy slower upstreams.
+        for (v4, v6) in [
+            (
+                Ok(msg(ResponseCode::ServFail)),
+                Ok(msg(ResponseCode::ServFail)),
+            ),
+            (
+                Ok(msg(ResponseCode::Refused)),
+                Ok(msg(ResponseCode::Refused)),
+            ),
+            (
+                Ok(msg(ResponseCode::NoError)),
+                Ok(msg(ResponseCode::ServFail)),
+            ),
+            (
+                Ok(msg(ResponseCode::ServFail)),
+                Ok(msg(ResponseCode::NoError)),
+            ),
+        ] {
+            let Err(ClientError::UpstreamErrorResponse(_)) = merge_family_results(v4, v6) else {
+                panic!("SERVFAIL/REFUSED with zero usable addresses must surface as UpstreamErrorResponse");
+            };
+        }
+    }
+
+    #[cfg(any(feature = "encrypted", feature = "doh-h2", feature = "quic-dns"))]
+    #[test]
+    fn authority_host_brackets_ipv6_literals() {
+        assert_eq!(
+            authority_host("2606:4700:4700::1111"),
+            "[2606:4700:4700::1111]"
+        );
+        assert_eq!(authority_host("dns.google"), "dns.google");
+        assert_eq!(authority_host("1.1.1.1"), "1.1.1.1");
     }
     #[tokio::test(start_paused = true)]
     async fn dual_lookup_keeps_a_positive_family_when_the_other_times_out() {
