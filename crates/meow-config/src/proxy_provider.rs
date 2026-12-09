@@ -1333,11 +1333,6 @@ impl ProxyProvider {
         ech: EchResolution,
     ) -> Result<(Vec<Arc<dyn Proxy>>, bool), anyhow::Error> {
         let strict = self.strict.load(Ordering::Relaxed);
-        if !crate::yaml_within_depth(content) {
-            return Err(anyhow::anyhow!(
-                "provider YAML exceeds the nesting-depth limit"
-            ));
-        }
         // `<<:` merge keys expand under `MergeKeyPolicy::Merge` (the
         // shared ingest-options default) — remote payloads legitimately
         // carry anchors, and an unexpanded merge would silently drop the

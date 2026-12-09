@@ -46,12 +46,12 @@ use tracing::{info, warn};
 /// `JoinError` we can warn-and-continue on — a panic inside the loop
 /// task would silently kill auto-update until restart.
 ///
-/// Ordering is the point of the signature taking `rules`: the DNS parse
-/// is the only await before the commits, and it runs FIRST — a
-/// cancellation during it leaves nothing committed (the next trigger
-/// retries the whole refresh). After the parse resolves, `update_rules`
-/// and `publish_dns`'s synchronous resolver swap run back to back with
-/// no await between, so the two commits cannot be split (issue #621).
+/// Ordering is the point of the signature taking `rules`: both async steps
+/// (the DNS parse and `plan_dns_listen`) run FIRST — a cancellation during
+/// either leaves nothing committed (the next trigger retries the whole
+/// refresh). After both resolve, `update_rules_with_sub_rules`,
+/// `install_dns_publish`, and `publish_respect_rules` run back to back with
+/// no `.await` between, so the two commits cannot be split (issue #621).
 /// Parse inputs are invariant under `update_rules` (`route.proxies` /
 /// `dialer_registry` are unchanged by it; `prior` is just the old
 /// resolver), so computing them before the rules commit is equivalent.
@@ -71,7 +71,7 @@ async fn republish_dns_for_geo_dbs(
     tunnel: &Tunnel,
     dns_server: &RwLock<Option<meow_api::routes::DnsServerHandle>>,
     label: &str,
-) {
+) -> Result<(), String> {
     debug_assert!(
         meow_api::routes::CONFIG_MUTATION.try_lock().is_err(),
         "{label}: republish outside the CONFIG_MUTATION lane"
@@ -90,7 +90,7 @@ async fn republish_dns_for_geo_dbs(
         proxy_providers,
     ) {
         warn!("{label}: {msg}; NOT republishing");
-        return;
+        return Err(msg);
     }
     let raw = raw.clone();
     let cache_dir = cache_dir.map(std::path::Path::to_path_buf);
@@ -118,27 +118,40 @@ async fn republish_dns_for_geo_dbs(
         }
     }
     let _abort_guard = AbortOnDrop(parse.abort_handle());
-    let parsed = parse.await;
+    let planned_dns = match parse.await {
+        Ok(Ok(dns)) => {
+            // Pre-plan any DNS listener socket bind BEFORE mutating rules so
+            // cancellation during socket bind cannot split the rules and DNS
+            // commits.
+            let plan = meow_api::routes::plan_dns_listen(dns_server, &dns).await;
+            Some((dns, plan))
+        }
+        Ok(Err(e)) => {
+            warn!("{label}: dns republish skipped: {e:#}");
+            None
+        }
+        Err(e) => {
+            warn!("{label}: dns republish task failed: {e}");
+            None
+        }
+    };
     // Commits — synchronous, adjacent, no await between. The rebuilt
     // `sub_rules` publish in the same route swap: a named `sub-rules:`
     // block referencing the refreshed GEOSITE/GEOIP DB must not keep
     // matching the pre-download table (issue #543 follow-up).
     tunnel.update_rules_with_sub_rules(rules, sub_rules);
-    match parsed {
-        Ok(Ok(dns)) => {
-            meow_api::routes::publish_dns(tunnel, dns_server, &dns).await;
-            // The DNS-only install path never passes through
-            // `install_resolver_everywhere`'s callers' respect-rules step,
-            // so publish the dialer here: the fresh generation's cell is
-            // empty otherwise and every rule-routed upstream dial fails
-            // closed until the next full config publish. Ordering is the
-            // contract `publish_respect_rules` documents — the rules commit
-            // above has already swapped the route table.
-            meow_api::routes::publish_respect_rules(&dns, tunnel);
-        }
-        Ok(Err(e)) => warn!("{label}: dns republish skipped: {e:#}"),
-        Err(e) => warn!("{label}: dns republish task failed: {e}"),
+    if let Some((dns, plan)) = planned_dns {
+        meow_api::routes::install_dns_publish(tunnel, dns_server, &dns, plan);
+        // The DNS-only install path never passes through
+        // `install_resolver_everywhere`'s callers' respect-rules step,
+        // so publish the dialer here: the fresh generation's cell is
+        // empty otherwise and every rule-routed upstream dial fails
+        // closed until the next full config publish. Ordering is the
+        // contract `publish_respect_rules` documents — the rules commit
+        // above has already swapped the route table.
+        meow_api::routes::publish_respect_rules(&dns, tunnel);
     }
+    Ok(())
 }
 
 /// Background task that periodically re-downloads the ASN and geosite DBs
@@ -431,7 +444,7 @@ async fn auto_update_tick(
             // and the resolver swap back to back (issue #621). No
             // registry write or reconcile: the rebuild bound the live
             // provider objects (issue #543).
-            republish_dns_for_geo_dbs(
+            match republish_dns_for_geo_dbs(
                 &raw,
                 cache_dir,
                 &rebuild.rule_providers,
@@ -443,9 +456,16 @@ async fn auto_update_tick(
                 dns_server,
                 "geodata auto-update",
             )
-            .await;
-            info!("geodata auto-update: rules reloaded with updated DBs");
-            reloaded(&updated, "Updated");
+            .await
+            {
+                Ok(()) => {
+                    info!("geodata auto-update: rules reloaded with updated DBs");
+                    reloaded(&updated, "Updated");
+                }
+                Err(msg) => {
+                    reload_failed(&updated, &msg);
+                }
+            }
         }
         Ok(Err(e)) => {
             warn!(
@@ -561,7 +581,8 @@ mod tests {
             &dns_server,
             "test",
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(
             !Arc::ptr_eq(&before, &tunnel.resolver()),
@@ -627,7 +648,8 @@ rules:
             &dns_server,
             "test",
         )
-        .await;
+        .await
+        .unwrap();
 
         // The republished generation's rule-routed upstream must reach the
         // rule scan: MATCH,REJECT refuses the dial itself, so the short
@@ -730,7 +752,8 @@ rules:
             &dns_server,
             "test",
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(
             !Arc::ptr_eq(&stale, &slot.read().resolver),
@@ -834,7 +857,8 @@ rules:
             &dns_server,
             "test",
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(!Arc::ptr_eq(&before, &tunnel.resolver()));
         tunnel.resolver().lookup_ipv4("hit.example").await;
@@ -897,7 +921,8 @@ rules:
             &dns_server,
             "test",
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(
             Arc::ptr_eq(&before, &tunnel.resolver()),
@@ -963,7 +988,8 @@ rules:
             &dns_server,
             "test",
         )
-        .await;
+        .await
+        .unwrap();
 
         let after = tunnel.resolver();
         assert!(
@@ -1020,7 +1046,7 @@ rules:
         let dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>> =
             Arc::new(RwLock::new(None));
         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
-        republish_dns_for_geo_dbs(
+        let res = republish_dns_for_geo_dbs(
             &raw,
             Some(dir.path()),
             &rebuild.rule_providers,
@@ -1033,6 +1059,10 @@ rules:
             "test",
         )
         .await;
+        assert!(
+            res.is_err(),
+            "a stranded listener dependency must return Err so callers do not report Updated"
+        );
 
         assert!(
             Arc::ptr_eq(&before, &tunnel.resolver()),
@@ -1121,7 +1151,8 @@ rules:
             &dns_server,
             "test",
         )
-        .await;
+        .await
+        .unwrap();
         // `rebuild.rules` moved into the republish; drop the remaining
         // transient halves (proxy map + dialer-registry cell) so a
         // dangling Weak would be caught below.

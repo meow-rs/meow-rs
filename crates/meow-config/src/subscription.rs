@@ -368,50 +368,29 @@ pub fn parse_subscription_yaml(
     text: &str,
     strict: bool,
 ) -> Result<SubscriptionData, anyhow::Error> {
-    if !crate::yaml_within_depth(text) {
-        return Err(anyhow::anyhow!(
-            "subscription YAML exceeds the nesting-depth limit"
-        ));
-    }
     // `<<: *anchor` merge keys expand under `MergeKeyPolicy::Merge` (the
     // shared ingest-options default) so subscriptions that share anchor
     // blocks (rule-anchor patterns, common in upstream mihomo configs)
     // parse.
     let root: Value =
         crate::parse_yaml_value(text).map_err(|e| anyhow::anyhow!("YAML parse error: {e}"))?;
-    let mapping = root
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("subscription root is not a mapping"))?;
+    let Value::Object(mut mapping) = root else {
+        return Err(anyhow::anyhow!("subscription root is not a mapping"));
+    };
 
     // Extract proxies
-    let proxies_val = mapping.get("proxies").ok_or_else(|| {
+    let proxies_val = mapping.remove("proxies").ok_or_else(|| {
         let keys: Vec<String> = mapping.keys().cloned().collect();
         anyhow::anyhow!("subscription missing 'proxies' key; found keys: {keys:?}")
     })?;
-    let proxies_seq = proxies_val
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("'proxies' is not a sequence"))?;
+    let Value::Array(proxies_seq) = proxies_val else {
+        return Err(anyhow::anyhow!("'proxies' is not a sequence"));
+    };
 
-    let mut proxies = Vec::new();
+    let mut proxies = Vec::with_capacity(proxies_seq.len());
     for proxy in proxies_seq {
-        if let Value::Object(_) = proxy {
-            // Re-deserialise the node into the backend-agnostic value type
-            // the public `SubscriptionData.proxies` field exposes. A key
-            // that isn't a string or a value the JSON model can't hold
-            // (e.g. a YAML `!tag`) is a shape defect: hard error under
-            // `strict`, warn-skip otherwise (issue #533).
-            let hm: HashMap<String, Value> = match serde_json::from_value(proxy.clone()) {
-                Ok(hm) => hm,
-                Err(e) if strict => {
-                    return Err(anyhow::anyhow!(
-                        "subscription 'proxies' entry failed to convert (strict mode): {e}"
-                    ));
-                }
-                Err(e) => {
-                    tracing::warn!("subscription 'proxies' entry failed to convert; skipping: {e}");
-                    continue;
-                }
-            };
+        if let Value::Object(map) = proxy {
+            let hm: HashMap<String, Value> = map.into_iter().collect();
             // Subscription content is remote-controlled and lands in the
             // trusted `proxies:` list, where an `ss` node's `plugin:` would
             // reach `Command::new` — drop external-SIP003 nodes here

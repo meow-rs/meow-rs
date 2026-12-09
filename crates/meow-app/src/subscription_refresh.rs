@@ -165,14 +165,7 @@ pub async fn run_loop(
                         // In-lane so a sibling commit's clone→write can't
                         // silently drop the stamp.
                         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
-                        let mut live = raw_config.write();
-                        if let Some(sub) = live
-                            .subscriptions
-                            .as_mut()
-                            .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
-                        {
-                            sub.last_updated = Some(now);
-                        }
+                        stamp_last_updated(&raw_config, &name, &url, now);
                         continue;
                     }
 
@@ -296,14 +289,7 @@ pub async fn run_loop(
                                     &name,
                                     &format!("proxy group '{missing}' failed validation"),
                                 );
-                                let mut live = raw_config.write();
-                                if let Some(sub) = live
-                                    .subscriptions
-                                    .as_mut()
-                                    .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
-                                {
-                                    sub.last_updated = Some(now);
-                                }
+                                stamp_last_updated(&raw_config, &name, &url, now);
                                 continue;
                             }
                             // Same prospective-route sweep as
@@ -320,14 +306,7 @@ pub async fn run_loop(
                             ) {
                                 warn!("subscription '{name}': {msg}; NOT committing");
                                 meow_api::routes::subscription_failed(&name, &msg);
-                                let mut live = raw_config.write();
-                                if let Some(sub) = live
-                                    .subscriptions
-                                    .as_mut()
-                                    .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
-                                {
-                                    sub.last_updated = Some(now);
-                                }
+                                stamp_last_updated(&raw_config, &name, &url, now);
                                 continue;
                             }
                             // A swapped proxy set changes the objects a
@@ -365,14 +344,7 @@ pub async fn run_loop(
                                         &name,
                                         &format!("DNS reconcile failed: {msg}"),
                                     );
-                                    let mut live = raw_config.write();
-                                    if let Some(sub) = live
-                                        .subscriptions
-                                        .as_mut()
-                                        .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
-                                    {
-                                        sub.last_updated = Some(now);
-                                    }
+                                    stamp_last_updated(&raw_config, &name, &url, now);
                                     continue;
                                 }
                             };
@@ -397,14 +369,7 @@ pub async fn run_loop(
                                     );
                                     warn!("subscription '{name}': {msg}; NOT committing");
                                     meow_api::routes::subscription_failed(&name, &msg);
-                                    let mut live = raw_config.write();
-                                    if let Some(sub) = live
-                                        .subscriptions
-                                        .as_mut()
-                                        .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
-                                    {
-                                        sub.last_updated = Some(now);
-                                    }
+                                    stamp_last_updated(&raw_config, &name, &url, now);
                                     continue;
                                 }
                             }
@@ -513,14 +478,7 @@ pub async fn run_loop(
                             // without it the next 60 s pass re-downloads and
                             // re-fails forever instead of honoring
                             // `interval` (issue #514 review).
-                            let mut live = raw_config.write();
-                            if let Some(sub) = live
-                                .subscriptions
-                                .as_mut()
-                                .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
-                            {
-                                sub.last_updated = Some(now);
-                            }
+                            stamp_last_updated(&raw_config, &name, &url, now);
                         }
                         Err(e) => {
                             error!(
@@ -534,14 +492,7 @@ pub async fn run_loop(
                             // Same stamping as the rebuild-error arm — a
                             // panicking task shouldn't re-download every
                             // 60 s either.
-                            let mut live = raw_config.write();
-                            if let Some(sub) = live
-                                .subscriptions
-                                .as_mut()
-                                .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
-                            {
-                                sub.last_updated = Some(now);
-                            }
+                            stamp_last_updated(&raw_config, &name, &url, now);
                         }
                     }
                 }
@@ -563,14 +514,7 @@ pub async fn run_loop(
                         // In-lane so a sibling commit's clone→write can't
                         // silently drop the stamp.
                         let _lane = meow_api::routes::CONFIG_MUTATION.lock().await;
-                        let mut live = raw_config.write();
-                        if let Some(sub) = live
-                            .subscriptions
-                            .as_mut()
-                            .and_then(|subs| subs.iter_mut().find(|s| s.name == name))
-                        {
-                            sub.last_updated = Some(now);
-                        }
+                        stamp_last_updated(&raw_config, &name, &url, now);
                     }
                 }
             }
@@ -578,5 +522,63 @@ pub async fn run_loop(
 
         drop(tunnel);
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
+/// Stamp `last_updated` on the live subscription entry only when BOTH `name`
+/// and `url` still match what the refresh fetched — if the operator concurrently
+/// re-pointed the subscription at a new URL (or deleted and re-added it), the
+/// failed attempt against the old URL must not suppress refreshing the new URL
+/// for a full interval.
+fn stamp_last_updated(raw_config: &RwLock<RawConfig>, name: &str, url: &str, now: i64) {
+    let mut live = raw_config.write();
+    if let Some(sub) = live
+        .subscriptions
+        .as_mut()
+        .and_then(|subs| subs.iter_mut().find(|s| s.name == name && s.url == url))
+    {
+        sub.last_updated = Some(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meow_config::raw::RawSubscription;
+
+    fn sub(name: &str, url: &str) -> RawSubscription {
+        RawSubscription {
+            name: name.to_string(),
+            url: url.to_string(),
+            interval: Some(3600),
+            last_updated: None,
+            proxy: None,
+            applied_proxies: Vec::new(),
+            applied_groups: Vec::new(),
+            applied_rules: Vec::new(),
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn stamp_last_updated_requires_matching_name_and_url() {
+        let raw = RwLock::new(RawConfig {
+            subscriptions: Some(vec![sub("provider", "https://example.com/v2")]),
+            ..Default::default()
+        });
+
+        // A stale failure from the old URL must not suppress the new URL.
+        stamp_last_updated(&raw, "provider", "https://example.com/v1", 1000);
+        assert_eq!(
+            raw.read().subscriptions.as_ref().unwrap()[0].last_updated,
+            None
+        );
+
+        // Matching name and URL stamps as expected.
+        stamp_last_updated(&raw, "provider", "https://example.com/v2", 2000);
+        assert_eq!(
+            raw.read().subscriptions.as_ref().unwrap()[0].last_updated,
+            Some(2000)
+        );
     }
 }
