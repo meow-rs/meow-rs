@@ -4405,6 +4405,10 @@ fn http_and_socks5_ech_fails_closed() {
         "name: h\ntype: http\nserver: 1.2.3.4\nport: 443\ntls: true\nech-opts:\n  enable: true\n  config: {}\n",
         sample_ech_b64(0xffff)
     );
+    parse_proxy(&proxy_config(
+        "name: h\ntype: http\nserver: 1.2.3.4\nport: 443\ntls: true\nech-opts:\n  enable: true\n  config: null\n",
+    ))
+    .expect("explicit null config stays loadable like omitted config");
     let err = parse_proxy(&proxy_config(&bad))
         .err()
         .expect("an unusable list must fail the node");
