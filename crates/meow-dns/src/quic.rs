@@ -1702,10 +1702,11 @@ mod tests {
 
     #[test]
     fn same_error_preserves_raw_os_error() {
-        let orig = ClientError::Io(io::Error::from_raw_os_error(libc::EMFILE));
+        const RAW_OS_ERR: i32 = 24;
+        let orig = ClientError::Io(io::Error::from_raw_os_error(RAW_OS_ERR));
         let cloned = same_error(&orig);
         match cloned {
-            ClientError::Io(e) => assert_eq!(e.raw_os_error(), Some(libc::EMFILE)),
+            ClientError::Io(e) => assert_eq!(e.raw_os_error(), Some(RAW_OS_ERR)),
             other => panic!("expected ClientError::Io, got {other:?}"),
         }
     }
