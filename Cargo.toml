@@ -56,7 +56,7 @@ version = "0.30.0"
 edition = "2021"
 # MSRV floor: smoltcp 0.13 (see below) declares rust-version 1.91 and is a
 # non-optional dep of always-built meow-wgstack, so 1.91 is the honest
-# workspace floor — the rust-toolchain.toml pin (1.98.1) already exceeds
+# workspace floor — the rust-toolchain.toml pin (1.100.1) already exceeds
 # it, and the msrv CI leg reads this field.
 rust-version = "1.91"
 license = "MIT"

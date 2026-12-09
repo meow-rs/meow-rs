@@ -31,6 +31,6 @@
 # `rust:1-bookworm` container (the file is .dockerignore'd), so that leg
 # floats on stable deliberately.
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

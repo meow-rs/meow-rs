@@ -286,8 +286,8 @@ impl RealityV2Metrics {
     ) -> RealityV2MetricsSnapshot {
         let load = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
         let mut cover_total = BTreeMap::new();
-        for index in 0..COVER_REASON_COUNT {
-            let value = load(&self.cover[index]);
+        for (index, counter) in self.cover.iter().enumerate() {
+            let value = load(counter);
             if value != 0 {
                 cover_total.insert(CoverReason::from_index(index).as_str(), value);
             }

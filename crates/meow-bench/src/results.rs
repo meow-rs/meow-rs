@@ -127,18 +127,15 @@ fn fmt_meta_line(meta: &BenchMeta) -> String {
     let sha = meta
         .git_sha
         .as_deref()
-        .map(|s| format!(" `{}`", s.get(..10).unwrap_or(s)))
-        .unwrap_or_default();
+        .map_or_else(String::new, |s| format!(" `{}`", s.get(..10).unwrap_or(s)));
     let rustc = meta
         .rustc
         .as_deref()
-        .map(|s| format!(" · {s}"))
-        .unwrap_or_default();
+        .map_or_else(String::new, |s| format!(" · {s}"));
     let mihomo = meta
         .mihomo_version
         .as_deref()
-        .map(|s| format!(" · mihomo {s}"))
-        .unwrap_or_default();
+        .map_or_else(String::new, |s| format!(" · mihomo {s}"));
     // Prefer the tested binary's own `-v` report; fall back to the
     // harness's package version (equal whenever they share a build).
     let tested = meta

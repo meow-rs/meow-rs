@@ -9889,14 +9889,12 @@ fn build_named_listeners(
                 );
             }
         }
-        for (key, set) in [("padding-scheme", raw_l.padding_scheme.is_some())] {
-            if set && !matches!(spec, ListenerSpec::Anytls(_)) {
-                warn!(
-                    "listeners[{}].{key}: only meaningful on `type: anytls`, ignored; \
-                     remove it to suppress this warning",
-                    raw_l.name
-                );
-            }
+        if raw_l.padding_scheme.is_some() && !matches!(spec, ListenerSpec::Anytls(_)) {
+            warn!(
+                "listeners[{}].padding-scheme: only meaningful on `type: anytls`, ignored; \
+                 remove it to suppress this warning",
+                raw_l.name
+            );
         }
         // VLESS-only fields set on another listener type warn — same
         // shape. (`type: vless` validates these keys inside its own

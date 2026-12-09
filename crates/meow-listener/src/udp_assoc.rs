@@ -53,12 +53,24 @@ pub(crate) struct MeterCharge {
 
 impl MeterCharge {
     pub(crate) fn acquire(meter: &Arc<AtomicUsize>, bytes: usize) -> Option<Self> {
-        meter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
-                let charged = pending.checked_add(bytes)?;
-                (charged <= CONN_QUEUE_BYTES).then_some(charged)
-            })
-            .ok()?;
+        // Hand-written CAS loop instead of `fetch_update`, which Rust 1.99
+        // deprecates in favour of `try_update` (newer than MSRV 1.91).
+        let mut pending = meter.load(Ordering::Relaxed);
+        loop {
+            let charged = pending.checked_add(bytes)?;
+            if charged > CONN_QUEUE_BYTES {
+                return None;
+            }
+            match meter.compare_exchange_weak(
+                pending,
+                charged,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => pending = actual,
+            }
+        }
         Some(Self {
             bytes,
             meter: Arc::clone(meter),

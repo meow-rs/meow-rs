@@ -195,11 +195,17 @@ impl FlowTable {
     /// Saturating subtract: a delta missed by a future change must never
     /// wrap the shared gauge to `usize::MAX`.
     fn sub(&self, n: usize) {
-        let _ = self
-            .gauge
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(n))
-            });
+        // Hand-written CAS loop instead of `fetch_update`, which Rust 1.99
+        // deprecates in favour of `try_update` (newer than MSRV 1.91).
+        let mut current = self.gauge.load(Ordering::Relaxed);
+        while let Err(actual) = self.gauge.compare_exchange_weak(
+            current,
+            current.saturating_sub(n),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            current = actual;
+        }
     }
 }
 
