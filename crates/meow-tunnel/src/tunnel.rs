@@ -2365,16 +2365,20 @@ impl Tunnel {
     /// their own once signalled, including flows still dialling. Clients'
     /// next datagrams open fresh flows with fresh dials. Issue #695.
     pub fn close_all_udp_sessions(&self) -> usize {
-        let mut closed = 0;
+        // Bump the flush generation BEFORE draining `nat_table`: any concurrent
+        // `handle_udp` that inserts after our `retain` will observe the bumped
+        // generation on its post-insert `is_flushed()` check and self-evict,
+        // closing the race window where a pre-flush unbound socket could
+        // survive in `nat_table`.
+        let mut closed = self.inner.udp_flush.receiver_count();
+        self.inner
+            .udp_flush
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
         self.inner.nat_table.retain(|_, session| {
             let _ = session.conn.close();
             closed += 1;
             false
         });
-        closed += self.inner.udp_flush.receiver_count();
-        self.inner
-            .udp_flush
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
         closed
     }
 

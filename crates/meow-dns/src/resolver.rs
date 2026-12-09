@@ -1014,8 +1014,14 @@ async fn query_pool_generic(
             tokio::pin!(f1);
             tokio::pin!(f2);
             tokio::select! {
-                r = &mut f1 => r.ok().or((&mut f2).await.ok()),
-                r = &mut f2 => r.ok().or((&mut f1).await.ok()),
+                r = &mut f1 => match r {
+                    Ok(m) => Some(m),
+                    Err(_) => (&mut f2).await.ok(),
+                },
+                r = &mut f2 => match r {
+                    Ok(m) => Some(m),
+                    Err(_) => (&mut f1).await.ok(),
+                },
             }
         }
         _ => {
@@ -6907,5 +6913,47 @@ mod bootstrap_transport_tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn query_pool_generic_two_ns_returns_immediately_when_first_succeeds() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use std::str::FromStr;
+
+        // Fast UDP server answers immediately; silent UDP server never replies.
+        let fast = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fast_addr = fast.local_addr().unwrap();
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+
+        let fast_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = fast.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                }
+                let _ = fast.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let clients = vec![
+            Arc::new(DnsClient::udp(fast_addr).with_timeout(Duration::from_secs(5))),
+            Arc::new(DnsClient::udp(silent_addr).with_timeout(Duration::from_secs(5))),
+        ];
+        let name = Name::from_str("example.com.").unwrap();
+        // With the old eager `r.ok().or((&mut f2).await.ok())`, this stalled
+        // for the full 5s timeout of `silent_addr`.
+        let ans = tokio::time::timeout(
+            Duration::from_millis(500),
+            query_pool_generic(&clients, &name, RecordType::HTTPS),
+        )
+        .await
+        .expect("query_pool_generic must not await slow 2nd NS after 1st succeeds");
+        assert!(ans.is_some());
+        fast_task.abort();
+        drop(silent);
     }
 }

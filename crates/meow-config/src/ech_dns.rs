@@ -93,24 +93,10 @@ pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let mut last_err: Option<String> = None;
-    let mut response = None;
-    for c in &clients {
-        match c.query(name, RecordType::HTTPS).await {
-            Ok(msg) => {
-                response = Some(msg);
-                break;
-            }
-            Err(e) => last_err = Some(format!("{e}")),
-        }
-    }
-    let msg = response.ok_or_else(|| {
-        format!(
-            "ech-dns: HTTPS lookup for {name} failed via all nameservers (system + DoH {DOH_FALLBACK_HOST}): {}",
-            last_err.unwrap_or_else(|| "no nameservers".to_string())
-        )
-    })?;
+    fetch_ech_from_clients(name, &clients).await
+}
 
+fn extract_ech_config_list(msg: &hickory_proto::op::Message) -> Option<Vec<u8>> {
     for record in &msg.answers {
         let svcb = match &record.data {
             RData::HTTPS(https) => &https.0,
@@ -119,15 +105,41 @@ pub(crate) async fn fetch_ech_from_dns(name: &str) -> Result<Vec<u8>, String> {
         for (_, value) in &svcb.svc_params {
             if let SvcParamValue::EchConfigList(list) = value {
                 if !list.0.is_empty() {
-                    return Ok(list.0.clone());
+                    return Some(list.0.clone());
                 }
             }
         }
     }
+    None
+}
 
-    Err(format!(
-        "ech-dns: no ECH config (SvcParam key 5) in HTTPS record for {name}"
-    ))
+async fn fetch_ech_from_clients(name: &str, clients: &[Arc<DnsClient>]) -> Result<Vec<u8>, String> {
+    let mut last_err: Option<String> = None;
+    let mut saw_response = false;
+    for c in clients {
+        match c.query(name, RecordType::HTTPS).await {
+            Ok(msg) => {
+                saw_response = true;
+                // Keep advancing through remaining resolvers / DoH fallbacks
+                // when an earlier resolver stripped or refused HTTPS RR (e.g.
+                // empty NOERROR / REFUSED / NOTIMP).
+                if let Some(ech) = extract_ech_config_list(&msg) {
+                    return Ok(ech);
+                }
+            }
+            Err(e) => last_err = Some(format!("{e}")),
+        }
+    }
+    if saw_response {
+        Err(format!(
+            "ech-dns: no ECH config (SvcParam key 5) in HTTPS record for {name}"
+        ))
+    } else {
+        Err(format!(
+            "ech-dns: HTTPS lookup for {name} failed via all nameservers (system + DoH {DOH_FALLBACK_HOST}): {}",
+            last_err.unwrap_or_else(|| "no nameservers".to_string())
+        ))
+    }
 }
 
 /// Walk a slice of proxy YAML maps and pre-resolve any DNS-sourced ECH
@@ -412,5 +424,72 @@ mod tests {
     fn garbage_token_returns_none() {
         assert!(parse_nameserver_token("not-an-ip").is_none());
         assert!(parse_nameserver_token("").is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_ech_from_clients_falls_back_past_empty_noerror() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::svcb::{EchConfigList, SvcParamKey, SvcParamValue, SVCB};
+        use hickory_proto::rr::rdata::HTTPS;
+        use hickory_proto::rr::{Name, Record};
+        use std::str::FromStr;
+
+        // First UDP server strips HTTPS RR (returns empty NOERROR).
+        let empty_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let empty_addr = empty_sock.local_addr().unwrap();
+        let t1 = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = empty_sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                }
+                let _ = empty_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        // Second UDP server returns an HTTPS record carrying EchConfigList.
+        let ech_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ech_addr = ech_sock.local_addr().unwrap();
+        let expected = vec![0xfe, 0x0d, 0x01, 0x02];
+        let expected_clone = expected.clone();
+        let t2 = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, peer)) = ech_sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let mut resp = Message::new(req.metadata.id, MessageType::Response, OpCode::Query);
+                resp.metadata.response_code = ResponseCode::NoError;
+                for q in &req.queries {
+                    resp.add_query(q.clone());
+                }
+                let svcb = SVCB::new(
+                    1,
+                    Name::from_str(".").unwrap(),
+                    vec![(
+                        SvcParamKey::EchConfigList,
+                        SvcParamValue::EchConfigList(EchConfigList(expected_clone)),
+                    )],
+                );
+                resp.add_answer(Record::from_rdata(
+                    Name::from_str("example.com.").unwrap(),
+                    60,
+                    RData::HTTPS(HTTPS(svcb)),
+                ));
+                let _ = ech_sock.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let clients = vec![
+            Arc::new(DnsClient::udp(empty_addr).with_timeout(Duration::from_secs(2))),
+            Arc::new(DnsClient::udp(ech_addr).with_timeout(Duration::from_secs(2))),
+        ];
+        let got = fetch_ech_from_clients("example.com", &clients)
+            .await
+            .expect("must fall back past empty NOERROR to second resolver");
+        assert_eq!(got, expected);
+        t1.abort();
+        t2.abort();
     }
 }
