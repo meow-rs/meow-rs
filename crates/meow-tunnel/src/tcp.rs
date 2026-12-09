@@ -359,6 +359,25 @@ pub async fn handle_tcp(
     route_inbound_tcp(tunnel, &mut conn, metadata, &prefix).await;
 }
 
+/// [`handle_tcp`] for an inbound that hands over a concrete netstack stream
+/// (such as desktop TUN's `lwip::TcpStream`) plus an already-buffered
+/// `prefix`. Runs [`crate::sniff::sniff_unnamed_with_prefix`] so stale or
+/// unmapped FakeIP flows still recover their hostname even when the listener
+/// sniffer is disabled, then routes directly on the concrete stream without
+/// per-flow `Box`/`Mutex` wrapping (ADR-0008).
+#[doc(hidden)]
+pub async fn handle_tcp_stream<C>(
+    tunnel: &TunnelInner,
+    conn: &mut C,
+    mut metadata: Metadata,
+    prefix: &mut Vec<u8>,
+) where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    crate::sniff::sniff_unnamed_with_prefix(tunnel, conn, &mut metadata, prefix).await;
+    route_inbound_tcp(tunnel, conn, metadata, prefix).await;
+}
+
 /// [`handle_tcp`] for an inbound that hands over a kernel socket with a
 /// known original destination (the TUN's system stack). The
 /// name sniff peeks instead of reading, so no prefix is replayed and a

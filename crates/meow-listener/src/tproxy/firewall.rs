@@ -425,7 +425,12 @@ impl PlatformGuard {
             .stderr(std::process::Stdio::piped())
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
-            std::io::Write::write_all(&mut stdin, rules.as_bytes())?;
+            if let Err(e) = std::io::Write::write_all(&mut stdin, rules.as_bytes()) {
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            }
         }
         let output = child.wait_with_output()?;
         if !output.status.success() {

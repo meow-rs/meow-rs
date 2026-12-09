@@ -1202,7 +1202,7 @@ impl<'a> MatchInput<'a> {
     fn new(metadata: &'a Metadata) -> Self {
         Self {
             metadata,
-            host: metadata.rule_host(),
+            host: metadata.rule_host().trim_end_matches('.'),
             gate: DemandGate::default(),
         }
     }
@@ -2256,12 +2256,7 @@ fn process_path_matches(op: &ProcessPathOp, process_path: &str) -> bool {
     match op {
         ProcessPathOp::Glob(regex) => regex.is_match(process_path),
         ProcessPathOp::Prefix(prefix) => {
-            if process_path == &**prefix {
-                return true;
-            }
-            process_path
-                .strip_prefix(&**prefix)
-                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+            meow_rules::process_path::prefix_matches(prefix, process_path)
         }
         ProcessPathOp::Exact(exact) => {
             let filename = Path::new(process_path)
@@ -5679,5 +5674,62 @@ mod tests {
             self.counts.payload.fetch_add(1, Ordering::Relaxed);
             self.payload
         }
+    }
+
+    #[test]
+    fn compiled_process_path_and_fqdn_trailing_dot_match_rules() {
+        let ctx = meow_rules::ParserContext::empty();
+        let raw_rules: Vec<Box<dyn Rule>> = vec![
+            meow_rules::parse_rule("PROCESS-PATH,/usr/local/bin/,BIN_DIR", &ctx).unwrap(),
+            meow_rules::parse_rule("DOMAIN-SUFFIX,google.com,GOOGLE", &ctx).unwrap(),
+            meow_rules::parse_rule("DOMAIN,example.org,EXACT", &ctx).unwrap(),
+            meow_rules::parse_rule("MATCH,DIRECT", &ctx).unwrap(),
+        ];
+        let compiled = CompiledRuleSet::build(&raw_rules);
+        let probe = |_: &str| true;
+
+        // Trailing-slash PROCESS-PATH parity between CompiledRuleSet and ProcessPathRule.
+        let child_meta = Metadata {
+            process_path: "/usr/local/bin/node".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            compiled
+                .match_rules(&child_meta, &raw_rules, &probe)
+                .map(|r| r.adapter_name),
+            Some("BIN_DIR")
+        );
+        let exact_file_meta = Metadata {
+            process_path: "/usr/local/bin".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            compiled
+                .match_rules(&exact_file_meta, &raw_rules, &probe)
+                .map(|r| r.adapter_name),
+            Some("DIRECT")
+        );
+
+        // Trailing-dot FQDN parity on Linear plan (small rule set).
+        let fqdn_suffix = Metadata {
+            host: "mail.google.com.".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            compiled
+                .match_rules(&fqdn_suffix, &raw_rules, &probe)
+                .map(|r| r.adapter_name),
+            Some("GOOGLE")
+        );
+        let fqdn_exact = Metadata {
+            host: "example.org.".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            compiled
+                .match_rules(&fqdn_exact, &raw_rules, &probe)
+                .map(|r| r.adapter_name),
+            Some("EXACT")
+        );
     }
 }

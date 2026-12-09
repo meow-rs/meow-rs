@@ -86,6 +86,7 @@ impl GeositeDB {
         let Some(cat) = self.category_key(category) else {
             return false;
         };
+        let domain = domain.trim_end_matches('.');
 
         if let Some(trie) = self.categories.get(cat) {
             if trie.search(domain).is_some() {
@@ -162,6 +163,7 @@ impl GeositeDB {
     /// [`Self::resolve_keys`]. Skips the per-lookup attribute splitting and
     /// case-fold scan that [`Self::lookup`] pays.
     pub fn lookup_resolved(&self, key: &str, domain: &str) -> bool {
+        let domain = domain.trim_end_matches('.');
         if let Some(trie) = self.categories.get(key) {
             if trie.search(domain).is_some() {
                 return true;
@@ -640,5 +642,26 @@ mod tests {
         let candidates = vec![path];
         let result = discover_and_load_from(&candidates, None);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn lookup_and_lookup_resolved_trim_trailing_fqdn_dot_for_regex() {
+        let mut regex_compiled = HashMap::new();
+        regex_compiled.insert(
+            "anchored".to_string(),
+            vec![regex::RegexBuilder::new(r"^foo\.example\.com$")
+                .case_insensitive(true)
+                .build()
+                .unwrap()],
+        );
+        let db = GeositeDB {
+            categories: HashMap::new(),
+            keywords: HashMap::new(),
+            regex_compiled,
+            counts: HashMap::new(),
+        };
+        assert!(db.lookup("anchored", "foo.example.com."));
+        assert!(db.lookup_resolved("anchored", "foo.example.com."));
+        assert!(!db.lookup("anchored", "bar.example.com."));
     }
 }

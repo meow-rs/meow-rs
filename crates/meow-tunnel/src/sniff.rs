@@ -68,14 +68,34 @@ pub(crate) async fn sniff_unnamed<R>(
 where
     R: AsyncRead + Unpin + ?Sized,
 {
+    let mut prefix = Vec::new();
+    sniff_unnamed_with_prefix(tunnel, conn, metadata, &mut prefix).await;
+    prefix
+}
+
+/// [`sniff_unnamed`] when the caller already buffered a `prefix` ahead of
+/// `conn` (e.g. desktop TUN's post-accept sniff window). No-ops without I/O
+/// or allocation when `tunnel.needs_sniffed_name(metadata)` is false; when
+/// true, inspects `prefix` first and only reads more bytes from `conn` (up to
+/// [`SNIFF_CAP`] within [`SNIFF_WINDOW`]) if `prefix` is empty or holds an
+/// incomplete TLS record.
+pub(crate) async fn sniff_unnamed_with_prefix<R>(
+    tunnel: &TunnelInner,
+    conn: &mut R,
+    metadata: &mut Metadata,
+    prefix: &mut Vec<u8>,
+) where
+    R: AsyncRead + Unpin + ?Sized,
+{
     if !tunnel.needs_sniffed_name(metadata) {
-        return Vec::new();
+        return;
     }
-    let prefix = read_first_bytes(conn, SNIFF_WINDOW).await;
-    if let Some(name) = sniff_tls(&prefix).or_else(|| sniff_http(&prefix)) {
+    if prefix.is_empty() || tls_record_incomplete(prefix) {
+        read_more_first_bytes(conn, SNIFF_WINDOW, prefix).await;
+    }
+    if let Some(name) = sniff_tls(prefix).or_else(|| sniff_http(prefix)) {
         metadata.sniff_host = name;
     }
-    prefix
 }
 
 /// [`sniff_unnamed`] for a kernel socket: the first bytes
@@ -249,30 +269,29 @@ async fn peek_first_bytes(conn: &tokio::net::TcpStream) -> Vec<u8> {
     buf
 }
 
-/// Read the client's first bytes within `window`. Keeps reading while the
-/// buffer holds the start of a TLS record that is not complete yet; any
-/// other payload parses on the first chunk. A read dropped at the deadline
-/// consumes nothing (the `AsyncRead` contract for `Pending`).
-async fn read_first_bytes<R>(conn: &mut R, window: Duration) -> Vec<u8>
+/// Read additional first bytes into `prefix` up to [`SNIFF_CAP`] within
+/// `window`. Keeps reading while `prefix` holds the start of a TLS record
+/// that is not complete yet; any other payload parses on the first chunk.
+/// A read dropped at the deadline consumes nothing (the `AsyncRead` contract
+/// for `Pending`).
+async fn read_more_first_bytes<R>(conn: &mut R, window: Duration, prefix: &mut Vec<u8>)
 where
     R: AsyncRead + Unpin + ?Sized,
 {
     let deadline = tokio::time::Instant::now() + window;
-    let mut buf = vec![0u8; SNIFF_CAP];
-    let mut n = 0;
-    while n < buf.len() {
-        match tokio::time::timeout_at(deadline, conn.read(&mut buf[n..])).await {
+    let mut chunk = [0u8; 2048];
+    while prefix.len() < SNIFF_CAP {
+        let max_read = (SNIFF_CAP - prefix.len()).min(chunk.len());
+        match tokio::time::timeout_at(deadline, conn.read(&mut chunk[..max_read])).await {
             Ok(Ok(0) | Err(_)) | Err(_) => break,
-            Ok(Ok(read)) => n += read,
+            Ok(Ok(read)) => prefix.extend_from_slice(&chunk[..read]),
         }
-        if !tls_record_incomplete(&buf[..n]) {
+        if !tls_record_incomplete(prefix) {
             break;
         }
     }
-    buf.truncate(n);
     // The prefix lives as long as the relay; keep only what was read.
-    buf.shrink_to_fit();
-    buf
+    prefix.shrink_to_fit();
 }
 
 /// The buffer is a handshake record (0x16, TLS major version 3) whose
@@ -718,5 +737,64 @@ mod tests {
         assert!(!tls_record_incomplete(&hello));
         assert!(!tls_record_incomplete(b"GET / HTTP/1.1\r\n"));
         assert!(!tls_record_incomplete(&[0x16, 0x01, 0x00]));
+    }
+
+    #[tokio::test]
+    async fn handle_tcp_stream_recovers_stale_fakeip_from_buffered_prefix() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = echo.accept().await.unwrap();
+            let mut buf = Vec::new();
+            socket.read_to_end(&mut buf).await.unwrap();
+            socket.write_all(&buf).await.unwrap();
+        });
+
+        let mut hosts = DomainTrie::new();
+        hosts.insert(
+            "account.example.com",
+            HostEntry::from(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        );
+        let tunnel = mobile_tunnel_with_hosts(hosts);
+        let rules = ["IP-CIDR,198.18.0.0/15,REJECT", "MATCH,DIRECT"]
+            .into_iter()
+            .map(|line| meow_rules::parse_rule(line, &meow_rules::ParserContext::default()))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        tunnel.update_routing(
+            Default::default(),
+            rules,
+            Default::default(),
+            Default::default(),
+        );
+
+        let (mut client, mut server) = stream_pair().await;
+        let md = Metadata {
+            conn_type: ConnType::Tun,
+            ..tcp_to(SURGE_FAKE_IP, port)
+        };
+        let hello = client_hello("account.example.com");
+        // Split the ClientHello: first half already buffered in `prefix`
+        // (simulating TUN's post-accept read), second half + payload still
+        // in the stream. `handle_tcp_stream` must finish gathering and
+        // recover `sniff_host` instead of dropping the stale FakeIP.
+        let split = hello.len() / 2;
+        let mut prefix = hello[..split].to_vec();
+        let mut rest = hello[split..].to_vec();
+        rest.extend_from_slice(b"after");
+        let mut expected = hello.clone();
+        expected.extend_from_slice(b"after");
+
+        let inner = tunnel.inner();
+        let relay = crate::tcp::handle_tcp_stream(inner, &mut server, md, &mut prefix);
+        let talk = async {
+            client.write_all(&rest).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut echoed = Vec::new();
+            client.read_to_end(&mut echoed).await.unwrap();
+            echoed
+        };
+        let ((), echoed) = tokio::join!(relay, talk);
+        assert_eq!(echoed, expected);
     }
 }

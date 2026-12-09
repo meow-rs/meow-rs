@@ -224,6 +224,7 @@ impl Socks5Adapter {
             .write_all(&req_buf[..pos])
             .await
             .map_err(MeowError::Io)?;
+        stream.flush().await.map_err(MeowError::Io)?;
 
         // ── Step 4: CONNECT response ──────────────────────────────────────────
         // [0x05, rep, 0x00, atyp, bnd_addr..., bnd_port_hi, bnd_port_lo]
@@ -380,6 +381,7 @@ impl Socks5Adapter {
             0, // DST.PORT 0
         ];
         stream.write_all(&req).await.map_err(MeowError::Io)?;
+        stream.flush().await.map_err(MeowError::Io)?;
 
         // Response header: VER REP RSV ATYP
         let mut resp_hdr = [0u8; 4];

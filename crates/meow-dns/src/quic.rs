@@ -729,6 +729,7 @@ impl DriverTask {
                     }
                 }
             } else {
+                let mut failed_doq = Vec::new();
                 for (id, entry) in pending.iter_mut() {
                     if entry.unsent.is_empty() {
                         continue;
@@ -741,9 +742,15 @@ impl DriverTask {
                             }
                         }
                         Err(quiche::Error::Done) => {}
-                        Err(_) => {
+                        Err(e) => {
                             entry.unsent.clear();
+                            failed_doq.push((*id, quic_error(e)));
                         }
+                    }
+                }
+                for (id, err) in failed_doq {
+                    if let Some(entry) = pending.remove(&id) {
+                        let _ = entry.reply.send(Err(err));
                     }
                 }
             }

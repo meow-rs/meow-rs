@@ -5179,7 +5179,18 @@ async fn prefetch_rule_provider_payloads_async(
         let default_proxy = prefetch
             .as_ref()
             .and_then(|m| internal_http::first_named_proxy(Some(&raw_proxies), &m.map));
-        let lookup = |wanted: &str| prefetch.as_ref().and_then(|m| m.map.get(wanted).cloned());
+        let lookup = |wanted: &str| match prefetch.as_ref() {
+            Some(m) => m.map.get(wanted).cloned(),
+            // When `proxies:` and `proxy-groups:` are both empty, GLOBAL and
+            // COMPATIBLE resolve to direct egress (OS DNS); satisfy them during
+            // prefetch so `load_http` never falls back to the unpopulated
+            // startup stub resolver.
+            None if wanted == "COMPATIBLE" || wanted == "GLOBAL" => Some(Arc::new(
+                proxy_parser::WrappedProxy::new(Box::new(meow_proxy::DirectAdapter::new())),
+            )
+                as Arc<dyn Proxy>),
+            None => None,
+        };
         rule_provider::prefetch_payloads(
             &raw_providers,
             cache_dir.as_deref(),

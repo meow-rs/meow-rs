@@ -41,6 +41,27 @@ enum MatchMode {
     Exact,
 }
 
+/// Exact match or path-component prefix match shared by [`ProcessPathRule`]
+/// and `meow-tunnel`'s compiled rule IR so both paths stay in lockstep.
+///
+/// - `/usr/bin` matches `/usr/bin` and `/usr/bin/curl`, not `/usr/bin-extra`.
+/// - `/usr/bin/` (explicit trailing separator) matches children such as
+///   `/usr/bin/curl`, not a bare file named `/usr/bin`.
+/// - `/` matches any absolute path starting with `/` (or `\`).
+pub fn prefix_matches(payload: &str, process_path: &str) -> bool {
+    let trailing_sep = payload.ends_with(['/', '\\']);
+    let trimmed = payload.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return process_path.starts_with('/') || process_path.starts_with('\\');
+    }
+    if !trailing_sep && process_path == trimmed {
+        return true;
+    }
+    process_path
+        .strip_prefix(trimmed)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+}
+
 impl ProcessPathRule {
     pub fn new(payload: &str, adapter: &str) -> Result<Self, String> {
         let mode = if payload.contains('*') {
@@ -70,22 +91,7 @@ impl ProcessPathRule {
         }
         match &self.mode {
             MatchMode::Glob(re) => re.is_match(process_path),
-            MatchMode::Prefix => {
-                // Exact match, or match on a path-component boundary.
-                // `/usr/bin` and `/usr/bin/` both match `/usr/bin/curl`,
-                // while neither matches `/usr/bin-extra`.
-                let payload = self.payload.trim_end_matches(['/', '\\']);
-                if payload.is_empty() {
-                    return process_path.starts_with('/') || process_path.starts_with('\\');
-                }
-                if process_path == payload {
-                    return true;
-                }
-                match process_path.strip_prefix(payload) {
-                    Some(rest) => rest.starts_with('/') || rest.starts_with('\\'),
-                    None => false,
-                }
-            }
+            MatchMode::Prefix => prefix_matches(&self.payload, process_path),
             MatchMode::Exact => {
                 // Exact match on the filename component (same as PROCESS-NAME fallback).
                 let filename = Path::new(process_path)
@@ -204,5 +210,17 @@ mod tests {
         let r = ProcessPathRule::new("/usr/bin/node*", "PROXY").unwrap();
         assert!(r.match_metadata(&meta_path("/usr/bin/node"), &helper()));
         assert!(r.match_metadata(&meta_path("/usr/bin/node18"), &helper()));
+    }
+
+    #[test]
+    fn process_path_trailing_slash_matches_children_only() {
+        let dir_rule = ProcessPathRule::new("/usr/local/bin/", "PROXY").unwrap();
+        assert!(dir_rule.match_metadata(&meta_path("/usr/local/bin/node"), &helper()));
+        assert!(!dir_rule.match_metadata(&meta_path("/usr/local/bin"), &helper()));
+        assert!(!dir_rule.match_metadata(&meta_path("/usr/local/bin-extra/node"), &helper()));
+
+        let root_rule = ProcessPathRule::new("/", "PROXY").unwrap();
+        assert!(root_rule.match_metadata(&meta_path("/usr/local/bin/node"), &helper()));
+        assert!(!root_rule.match_metadata(&meta_path("relative/node"), &helper()));
     }
 }

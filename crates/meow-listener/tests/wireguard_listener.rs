@@ -653,12 +653,9 @@ async fn listener_unknown_peer_quiet() {
     );
 }
 
-/// `listener_tcp_backpressure`: `max_connections = 2` — conn #2 to the
-/// same inner port is refused while the established conn keeps
-/// flowing. (The in-flight set counts the current SYN, so the first
-/// conn needs the second slot's headroom to demand its listener;
-/// conn #2 then finds no headroom and draws smoltcp's no-listener
-/// RST.)
+/// `listener_tcp_backpressure`: `max_connections = 1` — conn #1 succeeds
+/// and conn #2 to the same inner port is refused while conn #1 keeps
+/// flowing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listener_tcp_backpressure() {
     let (srv_priv, srv_pub) = server_keypair();
@@ -669,7 +666,7 @@ async fn listener_tcp_backpressure() {
         tunnel,
         srv_priv,
         vec![peer_spec(client_pub, &["10.0.0.0/8"])],
-        2, // one inner flow, plus the in-flight headroom it costs
+        1,
         None,
     );
     let client = client_adapter("wg-a", client_priv, srv_pub, listen, Some(CLIENT_V4), None);

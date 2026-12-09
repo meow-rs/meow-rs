@@ -1793,4 +1793,19 @@ mod anytls_listeners_api_tests {
         // single-address item stays byte-identical to other listeners.
         assert!(item.get("addresses").is_none(), "{item}");
     }
+
+    #[test]
+    fn resolve_api_config_path_prefers_current_config_before_home_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("active.yaml");
+        std::fs::write(&active, "mode: rule\n").unwrap();
+        let active_str = active.to_string_lossy().into_owned();
+        // Exact canonical match succeeds even though `active` is outside home dir.
+        let got = resolve_api_config_path(&active_str, Some(&active_str)).unwrap();
+        assert_eq!(got, std::fs::canonicalize(&active).unwrap());
+        // Sibling file outside home dir is still rejected.
+        let sibling = dir.path().join("other.yaml");
+        std::fs::write(&sibling, "mode: rule\n").unwrap();
+        assert!(resolve_api_config_path(&sibling.to_string_lossy(), Some(&active_str)).is_err());
+    }
 }
