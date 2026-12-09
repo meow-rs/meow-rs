@@ -5336,6 +5336,13 @@ fn resolve_api_config_path(
 fn read_regular_config_file(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read as _;
 
+    // Pre-check via `stat` (never blocks on FIFOs) so directories on Windows
+    // report the clean "must be a regular file" error instead of OS error 5,
+    // then re-verify via `fstat` on the O_NONBLOCK-opened fd to close TOCTOU.
+    let pre_meta = std::fs::metadata(path).map_err(|e| format!("cannot stat config file: {e}"))?;
+    if !pre_meta.is_file() {
+        return Err("config path must be a regular file".to_string());
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
