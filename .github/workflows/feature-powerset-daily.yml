@@ -67,26 +67,33 @@ jobs:
           # shard it 4 ways with `--partition M/4` for zero coverage loss.
           - crate: meow-proxy
             label: meow-proxy (1/4)
+            cache_key: meow-proxy-1
             hack_args: --depth 4 --group-features shadow-tls,restls,jls,gost-plugin --partition 1/4
           - crate: meow-proxy
             label: meow-proxy (2/4)
+            cache_key: meow-proxy-2
             hack_args: --depth 4 --group-features shadow-tls,restls,jls,gost-plugin --partition 2/4
           - crate: meow-proxy
             label: meow-proxy (3/4)
+            cache_key: meow-proxy-3
             hack_args: --depth 4 --group-features shadow-tls,restls,jls,gost-plugin --partition 3/4
           - crate: meow-proxy
             label: meow-proxy (4/4)
+            cache_key: meow-proxy-4
             hack_args: --depth 4 --group-features shadow-tls,restls,jls,gost-plugin --partition 4/4
           - crate: meow-transport
             label: meow-transport
+            cache_key: meow-transport
             # `boring-tls` is a no-op alias of `tls` (BoringSSL is the only
             # backend); skip the duplicate leg.
             hack_args: --depth 4 --exclude-features boring-tls
           - crate: meow-listener
             label: meow-listener
+            cache_key: meow-listener
             hack_args: ""
           - crate: meow-dns
             label: meow-dns
+            cache_key: meow-dns
             hack_args: ""
     steps:
       - uses: actions/checkout@v5
@@ -96,7 +103,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          key: powerset-daily
+          # Per-leg key prevents fast small crates (e.g. meow-dns) from
+          # claiming the shared immutable cache slot before meow-proxy shards
+          # finish saving their warm dependency metadata.
+          key: powerset-daily-${{ matrix.cache_key }}
 
       - name: Cache cargo-hack
         id: cache-cargo-hack
