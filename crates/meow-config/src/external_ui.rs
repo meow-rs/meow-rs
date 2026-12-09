@@ -6,9 +6,14 @@
 //! `zip` dependency grows the binary against the ADR-0007 size caps.
 
 use anyhow::Context;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use tracing::info;
+
+/// Maximum number of entries accepted from an external UI zip archive.
+const MAX_EXTRACTED_FILES: usize = 4096;
+/// Maximum total decompressed bytes accepted from an external UI zip archive (128 MiB).
+const MAX_EXTRACTED_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Download the archive at `url` and extract it into `dir`.
 ///
@@ -32,12 +37,31 @@ pub async fn download_external_ui(url: &str, dir: &Path) -> anyhow::Result<()> {
 }
 
 fn extract_zip(bytes: &[u8], dir: &Path) -> anyhow::Result<()> {
+    extract_zip_with_limits(bytes, dir, MAX_EXTRACTED_FILES, MAX_EXTRACTED_BYTES)
+}
+
+fn extract_zip_with_limits(
+    bytes: &[u8],
+    dir: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> anyhow::Result<()> {
     let mut archive =
         zip::ZipArchive::new(Cursor::new(bytes)).context("not a valid zip archive")?;
+    if archive.len() > max_files {
+        anyhow::bail!(
+            "external UI archive contains {} entries, exceeding limit of {max_files}",
+            archive.len()
+        );
+    }
     let strip = common_top_level(&archive);
+    let mut total_bytes: u64 = 0;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
+        if entry.is_symlink() {
+            continue;
+        }
         // `enclosed_name` rejects absolute paths and `..` traversal — skip any
         // entry that does not resolve to a safe relative path (zip-slip guard).
         let Some(name) = entry.enclosed_name() else {
@@ -59,7 +83,17 @@ fn extract_zip(bytes: &[u8], dir: &Path) -> anyhow::Result<()> {
             }
             let mut f = std::fs::File::create(&out)
                 .with_context(|| format!("creating {}", out.display()))?;
-            std::io::copy(&mut entry, &mut f)?;
+            let remaining = max_bytes.saturating_sub(total_bytes);
+            let mut limited = entry.take(remaining.saturating_add(1));
+            let written = std::io::copy(&mut limited, &mut f)?;
+            if written > remaining {
+                drop(f);
+                let _ = std::fs::remove_file(&out);
+                anyhow::bail!(
+                    "external UI archive exceeds maximum extracted size of {max_bytes} bytes"
+                );
+            }
+            total_bytes += written;
         }
     }
     Ok(())
@@ -157,5 +191,33 @@ mod tests {
             "ok"
         );
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn rejects_archive_exceeding_file_count_limit() {
+        let zip = make_zip(&[
+            ("a.txt", b"1"),
+            ("b.txt", b"2"),
+            ("c.txt", b"3"),
+            ("d.txt", b"4"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_zip_with_limits(&zip, dir.path(), 3, 1024).unwrap_err();
+        assert!(err.to_string().contains("exceeding limit of 3"), "{err}");
+        assert!(!dir.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn rejects_archive_exceeding_extracted_bytes_limit() {
+        let zip = make_zip(&[("a.txt", b"12345678"), ("b.txt", b"12345678")]);
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_zip_with_limits(&zip, dir.path(), 16, 12).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exceeds maximum extracted size of 12 bytes"),
+            "{err}"
+        );
+        // The overflowing entry is removed instead of left partially written.
+        assert!(!dir.path().join("b.txt").exists());
     }
 }

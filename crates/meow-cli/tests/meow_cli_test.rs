@@ -648,3 +648,70 @@ rules:
     let stderr = meow.fails(&["chain-health", "nope", "clean"]).await;
     assert!(stderr.contains("no proxy named 'nope'"), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listeners_command_handles_named_tun_without_listen_or_port() {
+    let config = format!(
+        "secret: {SECRET}\n\
+listeners:\n\
+\x20 - name: mixed-in\n\
+\x20   type: mixed\n\
+\x20   listen: 127.0.0.1\n\
+\x20   port: 7890\n\
+\x20 - name: tun-in\n\
+\x20   type: tun\n\
+{CONFIG}"
+    );
+    let raw = meow_config::parse_raw_yaml(&config).unwrap();
+    let named = meow_config::resolve_named_listeners(&raw).unwrap();
+    let resolver = Arc::new(Resolver::new(
+        vec!["8.8.8.8:53".parse().unwrap()],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        true,
+    ));
+    let tunnel = Tunnel::new(resolver);
+    let meow_config::RebuildResult { proxies, rules, .. } =
+        meow_config::rebuild_from_raw(&raw).unwrap();
+    tunnel.update_proxies(proxies, Default::default());
+    tunnel.update_rules(rules);
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState {
+        tunnel,
+        secret: Some(SECRET.into()),
+        config_path: Some(dir.path().join("config.yaml").display().to_string()),
+        raw_config: Arc::new(RwLock::new(raw)),
+        log_tx: broadcast::channel(16).0,
+        proxy_providers: Arc::new(DashMap::new()),
+        provider_dialer_registry: Default::default(),
+        ntp_reconcile: None,
+        rule_providers: Arc::new(RwLock::new(HashMap::new())),
+        rule_provider_refresh: Default::default(),
+        proxy_provider_refresh: Default::default(),
+        listeners: named,
+        external_ui: None,
+        traffic_feed: Default::default(),
+        dns_server: Default::default(),
+        ui_storage: Default::default(),
+        listener_gate: None,
+        cors: Default::default(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = create_router(Arc::clone(&state));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let meow = Meow { addr, state, dir };
+
+    let text = meow.run(&["listeners"]).await;
+    assert!(
+        text.contains("127.0.0.1:7890") && text.contains("mixed-in"),
+        "{text}"
+    );
+    assert!(
+        text.contains("tun") && text.contains("tun-in") && text.contains("-"),
+        "{text}"
+    );
+}

@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::ws::{Message, WebSocketUpgrade},
+    extract::ws::{Message, WebSocket, WebSocketUpgrade},
     extract::{FromRequestParts, Path, Query, Request, State},
     http::{header, request::Parts, uri::Authority, Method, StatusCode, Version},
     middleware::{self, Next},
@@ -41,16 +41,97 @@ use crate::{
 struct MaybeWebSocket(Option<WebSocketUpgrade>);
 
 /// Whether the request is a WebSocket upgrade attempt on either HTTP
-/// version axum serves: `Upgrade: websocket` on HTTP/1.1, or an RFC 8441
-/// extended CONNECT on h2 — `axum::serve` advertises
+/// version axum serves: `GET` with `Upgrade: websocket` on HTTP/1.1, or an
+/// RFC 8441 extended CONNECT on h2 — `axum::serve` advertises
 /// `SETTINGS_ENABLE_CONNECT_PROTOCOL` (no opt-out), so h2 clients may
 /// legitimately arrive this way (issue #974).
 fn is_websocket_attempt(method: &Method, version: Version, headers: &header::HeaderMap) -> bool {
-    headers
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+    (*method == Method::GET
+        && headers
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket")))
         || (*method == Method::CONNECT && version >= Version::HTTP_2)
+}
+
+/// Only the four streaming endpoints that support WebSocket upgrades accept
+/// `?token=` query auth; REST endpoints remain strictly Header Bearer.
+fn is_websocket_path(path: &str) -> bool {
+    matches!(path, "/connections" | "/traffic" | "/logs" | "/memory")
+}
+
+/// Percent-decode a single `application/x-www-form-urlencoded` value (`+` as
+/// space, `%XX` as hex byte). Returns `None` on malformed escapes or invalid
+/// UTF-8 so auth middleware answers 401 instead of 400.
+fn decode_form_value(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                let hex = bytes.get(i + 1..i + 3)?;
+                let hex_str = std::str::from_utf8(hex).ok()?;
+                let b = u8::from_str_radix(hex_str, 16).ok()?;
+                out.push(b);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Extract the `token` parameter from a raw URI query string without running
+/// Axum's `Query` extractor ahead of authentication.
+fn extract_query_token(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    let mut found = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" {
+                found = Some(decode_form_value(v)?);
+            }
+        }
+    }
+    found
+}
+
+fn ws_peer_closed(msg: Option<&Result<Message, axum::Error>>) -> bool {
+    matches!(msg, None | Some(Err(_)) | Some(Ok(Message::Close(_))))
+}
+
+async fn pump_ws_broadcast(mut socket: WebSocket, mut feed: broadcast::Receiver<Arc<str>>) {
+    loop {
+        tokio::select! {
+            res = feed.recv() => {
+                let frame = match res {
+                    Ok(frame) => frame,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if socket
+                    .send(Message::Text(frame.as_ref().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            msg = socket.recv() => {
+                if ws_peer_closed(msg.as_ref()) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl<S> FromRequestParts<S> for MaybeWebSocket
@@ -294,14 +375,11 @@ impl AppState {
 }
 
 /// Auth middleware for all API routes. Accepts `Authorization: Bearer <secret>`
-/// header. For WebSocket upgrade requests, also accepts `?token=<secret>` query
-/// param (browser WebSocket clients cannot set custom headers).
-async fn require_auth_ws(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<HashMap<String, String>>,
-    req: Request,
-    next: Next,
-) -> Response {
+/// header. For WebSocket upgrade requests on WebSocket endpoints, also accepts
+/// `?token=<secret>` query param (browser WebSocket clients cannot set custom
+/// headers). Parses the query string manually so unauthenticated requests with
+/// malformed query strings still receive 401 rather than 400.
+async fn require_auth_ws(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let expected = state.secret.as_deref().unwrap_or("");
 
     let bearer = req
@@ -310,12 +388,15 @@ async fn require_auth_ws(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
 
-    let token_param = if is_websocket_attempt(req.method(), req.version(), req.headers()) {
-        query.get("token").map(std::string::String::as_str)
+    let query_token = if bearer.is_none()
+        && is_websocket_path(req.uri().path())
+        && is_websocket_attempt(req.method(), req.version(), req.headers())
+    {
+        extract_query_token(req.uri().query())
     } else {
         None
     };
-    let provided = bearer.or(token_param);
+    let provided = bearer.or(query_token.as_deref());
 
     let ok = match provided {
         Some(t) if t.len() == expected.len() => {
@@ -1108,13 +1189,21 @@ async fn get_connections(
             let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
             ticker.tick().await;
             loop {
-                ticker.tick().await;
-                if socket
-                    .send(Message::Text(connections_json(&state).await.into()))
-                    .await
-                    .is_err()
-                {
-                    break;
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if socket
+                            .send(Message::Text(connections_json(&state).await.into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    msg = socket.recv() => {
+                        if ws_peer_closed(msg.as_ref()) {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -1889,23 +1978,7 @@ async fn get_traffic(
 ) -> Response {
     let feed = subscribe_traffic_feed(&state);
     if let Some(ws) = ws {
-        return ws.on_upgrade(move |mut socket| async move {
-            let mut feed = feed;
-            loop {
-                let frame = match feed.recv().await {
-                    Ok(frame) => frame,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
-                if socket
-                    .send(Message::Text(frame.as_ref().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        return ws.on_upgrade(move |socket| pump_ws_broadcast(socket, feed));
     }
 
     let stream = futures::stream::unfold(feed, |mut feed| async move {
@@ -5231,6 +5304,102 @@ struct PutConfigsBody {
     payload: Option<String>,
 }
 
+/// Cap on config YAML read via `PUT /configs` (path or base64 payload) so a
+/// huge file or special device cannot OOM the daemon.
+const MAX_API_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Resolve a `PUT /configs` `path` inside the configured safe roots (home dir
+/// or `SAFE_PATHS`), or permit an exact canonical match to the daemon's own
+/// startup `config_path` (e.g. `-f /etc/meow/config.yaml`). Returns a uniform
+/// error on rejection so outside paths cannot be probed as an existence oracle.
+fn resolve_api_config_path(
+    requested: &str,
+    current_config_path: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let req_path = std::path::Path::new(requested);
+    if let Ok(resolved) = meow_config::resolve_home_contained(req_path) {
+        return Ok(resolved);
+    }
+    if let Some(current) = current_config_path.filter(|s| !s.is_empty()) {
+        if let (Ok(canon_req), Ok(canon_cur)) = (
+            std::fs::canonicalize(req_path),
+            std::fs::canonicalize(current),
+        ) {
+            if canon_req == canon_cur {
+                return Ok(canon_req);
+            }
+        }
+    }
+    Err("config path escapes the configured safe roots".to_string())
+}
+
+fn read_regular_config_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read as _;
+
+    // Pre-check via `stat` (never blocks on FIFOs) so directories on Windows
+    // report the clean "must be a regular file" error instead of OS error 5,
+    // then re-verify via `fstat` on the O_NONBLOCK-opened fd to close TOCTOU.
+    let pre_meta = std::fs::metadata(path).map_err(|e| format!("cannot stat config file: {e}"))?;
+    if !pre_meta.is_file() {
+        return Err("config path must be a regular file".to_string());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot open config file: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat config file: {e}"))?;
+    if !meta.is_file() {
+        return Err("config path must be a regular file".to_string());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_API_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read config file: {e}"))?;
+    if bytes.len() as u64 > MAX_API_CONFIG_BYTES {
+        return Err(format!(
+            "config file exceeds maximum size of {MAX_API_CONFIG_BYTES} bytes"
+        ));
+    }
+    let slice = bytes
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(bytes.as_slice());
+    std::str::from_utf8(slice)
+        .map(ToOwned::to_owned)
+        .map_err(|_| "config file is not valid UTF-8".to_string())
+}
+
+/// Reject configs submitted over the REST API that request external SIP003
+/// executables — matching the untrusted-input gate already enforced for
+/// `proxy-providers` and `subscriptions`. Built-in in-process plugins stay
+/// allowed.
+fn reject_api_external_plugins(raw: &RawConfig) -> Result<(), String> {
+    for node in raw.proxies.as_deref().unwrap_or(&[]) {
+        if meow_config::proxy_parser::node_selects_external_plugin(node) {
+            let name = node.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let plugin = node.get("plugin").and_then(|v| v.as_str()).unwrap_or("");
+            return Err(format!(
+                "ss[{name}]: external SIP003 plugin '{plugin}' is not allowed via PUT /configs; \
+                 configure external plugins in the local startup config file instead"
+            ));
+        }
+    }
+    if let Some(providers) = &raw.proxy_providers {
+        for (name, provider) in providers {
+            if provider.allow_external_plugin == Some(true) {
+                return Err(format!(
+                    "proxy-provider '{name}': allow-external-plugin is not allowed via PUT /configs"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn put_configs(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
@@ -5238,23 +5407,38 @@ async fn put_configs(
 ) -> Response {
     let force = params.get("force").is_some_and(|v| v == "true");
 
-    let yaml = match (body.path, body.payload) {
-        (Some(p), _) => match tokio::fs::read_to_string(&p).await {
-            Ok(s) => s,
-            Err(e) => return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string()),
-        },
+    // Read (with containment, O_NONBLOCK, regular-file check, and size cap)
+    // and parse YAML off the async worker threads.
+    let current_config_path = state.config_path.clone();
+    let parsed = match (body.path, body.payload) {
+        (Some(p), _) => {
+            tokio::task::spawn_blocking(move || {
+                let resolved = resolve_api_config_path(&p, current_config_path.as_deref())?;
+                let yaml = read_regular_config_file(&resolved)?;
+                meow_config::parse_raw_yaml(&yaml).map_err(|e| format!("config parse error: {e}"))
+            })
+            .await
+        }
         (_, Some(b64)) => {
-            use base64::engine::general_purpose::STANDARD;
-            use base64::Engine as _;
-            let Ok(bytes) = STANDARD.decode(&b64) else {
-                return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid base64");
-            };
-            match String::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(_) => {
-                    return reload_rejected(StatusCode::BAD_REQUEST, "payload is not valid UTF-8")
+            tokio::task::spawn_blocking(move || {
+                use base64::engine::general_purpose::STANDARD;
+                use base64::Engine as _;
+                let bytes = STANDARD
+                    .decode(&b64)
+                    .map_err(|_| "payload is not valid base64".to_string())?;
+                if bytes.len() as u64 > MAX_API_CONFIG_BYTES {
+                    return Err(format!(
+                        "payload exceeds maximum size of {MAX_API_CONFIG_BYTES} bytes"
+                    ));
                 }
-            }
+                let slice = bytes
+                    .strip_prefix(b"\xEF\xBB\xBF")
+                    .unwrap_or(bytes.as_slice());
+                let yaml = std::str::from_utf8(slice)
+                    .map_err(|_| "payload is not valid UTF-8".to_string())?;
+                meow_config::parse_raw_yaml(yaml).map_err(|e| format!("config parse error: {e}"))
+            })
+            .await
         }
         _ => {
             return reload_rejected(
@@ -5267,12 +5451,23 @@ async fn put_configs(
     // YAML syntax check — always 400 even with force=true (per spec).
     // `parse_raw_yaml` applies the nesting-depth guard and merge-key
     // expansion the file-load path gets (issue #648 review).
-    let mut raw_config: RawConfig = match meow_config::parse_raw_yaml(&yaml) {
-        Ok(c) => c,
-        Err(e) => {
-            return reload_rejected(StatusCode::BAD_REQUEST, &format!("config parse error: {e}"))
+    let mut raw_config: RawConfig = match parsed {
+        Ok(Ok(c)) => c,
+        Ok(Err(msg)) => return reload_rejected(StatusCode::BAD_REQUEST, &msg),
+        Err(join) => {
+            return reload_rejected(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("config parse task failed: {join}"),
+            )
         }
     };
+
+    if let Err(msg) = reject_api_external_plugins(&raw_config) {
+        return reload_rejected(StatusCode::BAD_REQUEST, &msg);
+    }
+    if let Err(e) = meow_config::validate_external_ui_name(raw_config.external_ui_name.as_deref()) {
+        return reload_rejected(StatusCode::BAD_REQUEST, &e.to_string());
+    }
 
     // Duplicate `subscriptions:` names must never commit — not even under
     // `?force=true`: they split `applied-*` contribution bookkeeping
@@ -6591,18 +6786,27 @@ async fn get_logs(
     if let Some(ws) = ws {
         return ws.on_upgrade(move |mut socket| async move {
             loop {
-                match rx.recv().await {
-                    Ok(msg) if msg.level >= level => {
-                        if socket
-                            .send(Message::Text(log_json(&msg, structured).into()))
-                            .await
-                            .is_err()
-                        {
+                tokio::select! {
+                    res = rx.recv() => {
+                        match res {
+                            Ok(msg) if msg.level >= level => {
+                                if socket
+                                    .send(Message::Text(log_json(&msg, structured).into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    msg = socket.recv() => {
+                        if ws_peer_closed(msg.as_ref()) {
                             break;
                         }
                     }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -6689,21 +6893,8 @@ async fn get_memory(
             {
                 return;
             }
-            let mut feed = subscribe_memory_feed();
-            loop {
-                let msg = match feed.recv().await {
-                    Ok(msg) => msg,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
-                if socket
-                    .send(Message::Text(msg.as_ref().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
+            let feed = subscribe_memory_feed();
+            pump_ws_broadcast(socket, feed).await;
         });
     }
 

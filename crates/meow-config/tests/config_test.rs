@@ -6675,3 +6675,22 @@ rules:
         assert_invalid(&yaml, &["trojan-ws", "ws-opts.path"]).await;
     }
 }
+
+#[tokio::test]
+async fn external_ui_name_rejects_absolute_and_traversal() {
+    for bad in ["/etc", "../etc", "ui/../../etc", ".", "./x", "ui\0bad"] {
+        assert!(
+            meow_config::validate_external_ui_name(Some(bad)).is_err(),
+            "expected external-ui-name {bad:?} to be rejected"
+        );
+        let yaml = format!("external-ui: /tmp/ui\nexternal-ui-name: {bad:?}\n");
+        assert!(
+            meow_config::load_config_from_str(&yaml).await.is_err(),
+            "load_config_from_str must reject external-ui-name {bad:?}"
+        );
+    }
+    for good in [None, Some(""), Some("xd"), Some("sub/xd")] {
+        meow_config::validate_external_ui_name(good)
+            .unwrap_or_else(|e| panic!("expected external-ui-name {good:?} to pass: {e}"));
+    }
+}

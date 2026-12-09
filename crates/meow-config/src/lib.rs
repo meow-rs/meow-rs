@@ -1415,6 +1415,29 @@ pub fn validate_global_ua(raw_ua: Option<&str>) -> Result<Option<&str>, anyhow::
     Ok(Some(raw.trim_matches([' ', '\t'])).filter(|s| !s.is_empty()))
 }
 
+/// Validate `external-ui-name` so joining it onto `external-ui` can never
+/// replace the base directory (absolute/prefix path) or traverse outside it
+/// (`..` / `.`). Empty or `None` means unset and is allowed.
+pub fn validate_external_ui_name(name: Option<&str>) -> Result<(), anyhow::Error> {
+    let Some(name) = name.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        !name.contains('\0'),
+        "external-ui-name must not contain NUL bytes"
+    );
+    let mut components = std::path::Path::new(name).components();
+    let valid = components
+        .next()
+        .is_some_and(|c| matches!(c, std::path::Component::Normal(_)))
+        && components.all(|c| matches!(c, std::path::Component::Normal(_)));
+    anyhow::ensure!(
+        valid,
+        "external-ui-name '{name}' must be a relative path without '..' or root components"
+    );
+    Ok(())
+}
+
 /// Parse and validate the raw `tun:` block. Returns `TunConfig::default()`
 /// (disabled) when the block is absent. `fake_ip_range` is the config's
 /// `dns.fake-ip-range`, which sets the default `inet4-address`.
@@ -10473,6 +10496,7 @@ async fn build_config_inner(
     };
 
     // API config
+    validate_external_ui_name(raw.external_ui_name.as_deref())?;
     let external_ui = raw
         .external_ui
         .as_deref()
