@@ -23,16 +23,22 @@ impl Rule for DomainKeywordRule {
     }
 
     fn match_metadata(&self, metadata: &Metadata, _helper: &RuleMatchHelper) -> bool {
-        let host = metadata.rule_host().as_bytes();
+        self.match_domain(metadata.rule_host()) == Some(true)
+    }
+
+    fn match_domain(&self, domain: &str) -> Option<bool> {
+        let host = domain.trim_end_matches('.').as_bytes();
         let needle = self.keyword.as_bytes();
         if needle.is_empty() {
-            return true;
+            return Some(true);
         }
         if host.len() < needle.len() {
-            return false;
+            return Some(false);
         }
-        host.windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
+        Some(
+            host.windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle)),
+        )
     }
 
     fn adapter(&self) -> &str {

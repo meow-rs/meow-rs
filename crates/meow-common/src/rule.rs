@@ -342,6 +342,14 @@ impl MatchDemand {
 pub trait Rule: Send + Sync {
     fn rule_type(&self) -> RuleType;
     fn match_metadata(&self, metadata: &Metadata, helper: &RuleMatchHelper) -> bool;
+    /// Three-valued domain match used by DNS `rule-set:` / classical rule-set
+    /// domain queries without constructing a fake `Metadata`.
+    /// - `Some(true)` / `Some(false)`: decided solely from `domain`.
+    /// - `None`: rule inspects non-domain fields (IP, port, network, process),
+    ///   so `NOT` over it stays undecided (`None`) rather than false-matching.
+    fn match_domain(&self, _domain: &str) -> Option<bool> {
+        None
+    }
     fn adapter(&self) -> &str;
     fn payload(&self) -> &str;
     /// mihomo's `GetRecodeSize`: the number of records backing this rule —

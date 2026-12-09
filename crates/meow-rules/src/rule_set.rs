@@ -793,15 +793,18 @@ impl RuleSet for ClassicalRuleSet {
     }
 
     fn matches_domain(&self, domain: &str) -> bool {
-        // Host-only metadata: IP/port/process/rules needing a resolver won't
-        // match, matching upstream's "only domain rules" semantics for
-        // classical sets. dst_port stays at the default 0 so DST-PORT rules
-        // never fire on a domain-only query.
-        let metadata = Metadata {
-            host: domain.into(),
-            ..Default::default()
-        };
-        self.matches(&metadata, &RuleMatchHelper)
+        // Evaluate only domain-dimension rules (and indexed literal domain
+        // runs) without constructing a fake `Metadata::default()` (which would
+        // false-match `NETWORK,tcp`, `IN-TYPE,HTTP`, `DST-PORT,0`, or
+        // `NOT,((IP-CIDR,...))` and allocate an `Arc<FlowLookup>` per query).
+        let host = domain.trim_end_matches('.');
+        let matches =
+            |rules: &[Box<dyn Rule>]| rules.iter().any(|r| r.match_domain(host) == Some(true));
+        matches(&self.head)
+            || self
+                .runs
+                .iter()
+                .any(|run| run.domains.contains(host) || matches(&run.following))
     }
 }
 
@@ -1318,6 +1321,26 @@ mod tests {
         // IP and port rules must not fire on a domain-only query.
         assert!(!set.matches_domain("10.0.0.1"));
         assert!(!set.matches_domain("example.org"));
+    }
+
+    #[test]
+    fn classical_rule_set_matches_domain_ignores_non_domain_rules() {
+        let ctx = ParserContext::empty();
+        let set = ClassicalRuleSet::from_entries(
+            &[
+                "NETWORK,tcp".to_string(),
+                "IN-TYPE,HTTP".to_string(),
+                "DST-PORT,0".to_string(),
+                "NOT,((IP-CIDR,1.2.3.4/32,no-resolve))".to_string(),
+                "DOMAIN-SUFFIX,google.com".to_string(),
+                "DOMAIN-REGEX,^api\\.test$".to_string(),
+            ],
+            &ctx,
+        );
+        assert!(!set.matches_domain("example.org"));
+        assert!(set.matches_domain("mail.google.com"));
+        assert!(set.matches_domain("mail.google.com."));
+        assert!(set.matches_domain("api.test"));
     }
 
     #[test]

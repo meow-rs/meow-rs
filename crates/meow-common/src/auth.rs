@@ -46,7 +46,8 @@ impl AuthConfig {
     }
 
     pub fn should_skip(&self, src_ip: &IpAddr) -> bool {
-        self.skip_prefixes.iter().any(|net| net.contains(src_ip))
+        let ip = src_ip.to_canonical();
+        self.skip_prefixes.iter().any(|net| net.contains(&ip))
     }
 }
 
@@ -56,5 +57,19 @@ impl Default for AuthConfig {
             Arc::new(Credentials::new(HashMap::new())),
             vec!["127.0.0.1/32".parse().unwrap(), "::1/128".parse().unwrap()],
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_skip_canonicalizes_ipv4_mapped_ipv6() {
+        let cfg = AuthConfig::default();
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let mapped_remote: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert!(cfg.should_skip(&mapped_loopback));
+        assert!(!cfg.should_skip(&mapped_remote));
     }
 }

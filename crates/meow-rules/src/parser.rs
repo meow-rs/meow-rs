@@ -903,6 +903,58 @@ pub(crate) fn group_is_regex_payload(after_open: &str) -> bool {
     REGEX_PAYLOAD_TYPES.contains(&ty.as_str())
 }
 
+/// Shared parenthesis/character-class state machine used by [`matching_paren`]
+/// and `sub_rule_cond::split_group_items`.
+///
+/// Inside a regex-payload group (or any group nested inside one), `\`-escaped
+/// bytes and `[...]`-class contents never count as structural parens, so a
+/// literal paren inside a regex payload — `(DOMAIN-REGEX,(foo\)bar))` or
+/// `(DOMAIN-REGEX,a([)]b))` — stays data instead of prematurely ending the
+/// group.
+#[derive(Default)]
+pub(crate) struct ParenScanner {
+    stack: Vec<bool>,
+    in_class: bool,
+    escaped: bool,
+}
+
+impl ParenScanner {
+    /// Advance the scanner by one ASCII byte at byte offset `i` within `text`.
+    /// Returns `true` when `b` was a structural `)` that popped the stack.
+    pub(crate) fn step(&mut self, text: &str, i: usize, b: u8) -> bool {
+        if self.escaped {
+            self.escaped = false;
+            return false;
+        }
+        let in_regex = self.stack.last().copied().unwrap_or(false);
+        match b {
+            b'\\' if in_regex => self.escaped = true,
+            b'[' if in_regex && !self.in_class => self.in_class = true,
+            b']' if self.in_class => self.in_class = false,
+            b'(' if !self.in_class => {
+                // Propagate `in_regex` into nested capturing/grouping parens
+                // inside a regex payload so escapes and `[...]` stay active.
+                self.stack
+                    .push(in_regex || group_is_regex_payload(&text[i + 1..]));
+            }
+            b')' if !self.in_class => {
+                self.stack.pop();
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub(crate) fn is_top_level(&self) -> bool {
+        self.stack.is_empty() && !self.in_class
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+}
+
 /// Byte offset of the `)` closing the `(` at `text[0]`, or `None` when
 /// unbalanced. Inside a regex-payload group, `\`-escaped bytes and
 /// `[...]`-class contents never count as structural parens, so a literal
@@ -914,29 +966,10 @@ pub(crate) fn group_is_regex_payload(after_open: &str) -> bool {
 /// the structural bytes are ASCII.
 pub fn matching_paren(text: &str) -> Option<usize> {
     debug_assert!(text.starts_with('('));
-    // One flag per open group — whether its payload is regex expression
-    // text. A Vec of bools is the depth stack itself.
-    let mut stack: Vec<bool> = Vec::new();
-    let mut in_class = false;
-    let mut escaped = false;
+    let mut scanner = ParenScanner::default();
     for (i, b) in text.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        let in_regex = stack.last().copied().unwrap_or(false);
-        match b {
-            b'\\' if in_regex => escaped = true,
-            b'[' if in_regex && !in_class => in_class = true,
-            b']' if in_class => in_class = false,
-            b'(' if !in_class => stack.push(group_is_regex_payload(&text[i + 1..])),
-            b')' if !in_class => {
-                stack.pop();
-                if stack.is_empty() {
-                    return Some(i);
-                }
-            }
-            _ => {}
+        if scanner.step(text, i, b) && scanner.is_empty() {
+            return Some(i);
         }
     }
     None
@@ -1825,5 +1858,41 @@ mod rematch_name_tests {
         ] {
             assert!(!line_mentions_rematch_name(line), "'{line}'");
         }
+    }
+
+    #[test]
+    fn nested_parens_in_regex_payload_keep_escape_and_class_rules() {
+        let ctx = ParserContext::empty();
+        // Escaped `\)` inside nested capturing group `(foo\)bar)`.
+        let r1 = parse_rule(
+            r"AND,((DOMAIN-REGEX,(foo\)bar)),(DOMAIN-KEYWORD,foo)),DIRECT",
+            &ctx,
+        )
+        .expect("escaped paren inside nested regex group must parse");
+        assert!(r1.match_metadata(
+            &meow_common::Metadata {
+                host: "foo)bar".into(),
+                ..Default::default()
+            },
+            &meow_common::RuleMatchHelper,
+        ));
+        // Character class `[)]` inside nested capturing group `a([)]b)`.
+        let r2 = parse_rule(
+            "AND,((DOMAIN-REGEX,a([)]b)),(DOMAIN-KEYWORD,a)),DIRECT",
+            &ctx,
+        )
+        .expect("char-class paren inside nested regex group must parse");
+        assert!(r2.match_metadata(
+            &meow_common::Metadata {
+                host: "a)b".into(),
+                ..Default::default()
+            },
+            &meow_common::RuleMatchHelper,
+        ));
+        // Same nesting inside SUB-RULE condition (`split_group_items`).
+        let _cond = crate::sub_rule_cond::parse_cond(
+            r"(AND,((DOMAIN-REGEX,(foo\)bar)),(DOMAIN-KEYWORD,foo)))",
+        )
+        .expect("SUB-RULE condition must propagate in_regex into nested parens");
     }
 }

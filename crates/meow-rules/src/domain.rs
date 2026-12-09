@@ -23,7 +23,15 @@ impl Rule for DomainRule {
     }
 
     fn match_metadata(&self, metadata: &Metadata, _helper: &RuleMatchHelper) -> bool {
-        metadata.rule_host().eq_ignore_ascii_case(&self.domain)
+        self.match_domain(metadata.rule_host()) == Some(true)
+    }
+
+    fn match_domain(&self, domain: &str) -> Option<bool> {
+        Some(
+            domain
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&self.domain),
+        )
     }
 
     fn adapter(&self) -> &str {

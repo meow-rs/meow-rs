@@ -480,40 +480,23 @@ impl CondParser<'_> {
 /// count as structural, matching [`matching_paren`] — and, like it,
 /// only inside regex-type groups.
 fn split_group_items(inner: &str) -> Result<Vec<&str>, String> {
-    use crate::parser::group_is_regex_payload;
+    use crate::parser::ParenScanner;
     let mut items = Vec::new();
     let mut start = 0usize;
-    // One flag per open group — whether its payload is regex expression
-    // text; the stack's length is the paren depth.
-    let mut stack: Vec<bool> = Vec::new();
-    let mut in_class = false;
-    let mut escaped = false;
+    let mut scanner = ParenScanner::default();
     for (i, b) in inner.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        let in_regex = stack.last().copied().unwrap_or(false);
-        match b {
-            b'\\' if in_regex => escaped = true,
-            b'[' if in_regex && !in_class => in_class = true,
-            b']' if in_class => in_class = false,
-            b'(' if !in_class => stack.push(group_is_regex_payload(&inner[i + 1..])),
-            b')' if !in_class => {
-                stack.pop();
+        if b == b',' && scanner.is_top_level() {
+            let item = inner[start..i].trim();
+            if item.is_empty() {
+                return Err(format!(
+                    "SUB-RULE condition: empty item in group '({})'",
+                    input_excerpt(inner)
+                ));
             }
-            b',' if stack.is_empty() && !in_class => {
-                let item = inner[start..i].trim();
-                if item.is_empty() {
-                    return Err(format!(
-                        "SUB-RULE condition: empty item in group '({})'",
-                        input_excerpt(inner)
-                    ));
-                }
-                items.push(item);
-                start = i + 1;
-            }
-            _ => {}
+            items.push(item);
+            start = i + 1;
+        } else {
+            let _ = scanner.step(inner, i, b);
         }
     }
     let last = inner[start..].trim();

@@ -42,11 +42,15 @@ impl Rule for DomainWildcardRule {
     }
 
     fn match_metadata(&self, metadata: &Metadata, _helper: &RuleMatchHelper) -> bool {
-        let host = metadata.rule_host();
+        self.match_domain(metadata.rule_host()) == Some(true)
+    }
+
+    fn match_domain(&self, domain: &str) -> Option<bool> {
+        let host = domain.trim_end_matches('.');
         if host.is_empty() {
-            return false;
+            return Some(false);
         }
-        self.pattern.is_match(host)
+        Some(self.pattern.is_match(host))
     }
 
     fn adapter(&self) -> &str {
