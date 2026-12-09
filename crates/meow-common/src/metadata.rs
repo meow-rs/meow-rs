@@ -338,36 +338,21 @@ impl fmt::Debug for AddrDisplay<'_> {
 impl PartialEq<&str> for AddrDisplay<'_> {
     fn eq(&self, other: &&str) -> bool {
         use std::fmt::Write;
-        let mut buf = CompactAddrBuf::new();
-        let _ = write!(buf, "{self}");
-        buf.as_str() == *other
+        let mut writer = StrEqWriter(other.as_bytes());
+        write!(writer, "{self}").is_ok() && writer.0.is_empty()
     }
 }
 
-struct CompactAddrBuf {
-    buf: [u8; 64],
-    len: usize,
-}
+/// Zero-allocation `fmt::Write` sink that verifies the formatted bytes match
+/// an expected byte slice prefix-by-prefix with no length cap.
+struct StrEqWriter<'a>(&'a [u8]);
 
-impl CompactAddrBuf {
-    fn new() -> Self {
-        Self {
-            buf: [0u8; 64],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl std::fmt::Write for CompactAddrBuf {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let remaining = self.buf.len() - self.len;
-        let to_copy = s.len().min(remaining);
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
-        self.len += to_copy;
+impl fmt::Write for StrEqWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let Some(rest) = self.0.strip_prefix(s.as_bytes()) else {
+            return Err(fmt::Error);
+        };
+        self.0 = rest;
         Ok(())
     }
 }
@@ -490,7 +475,7 @@ impl fmt::Display for Metadata {
         if !self.host.is_empty() {
             write!(
                 f,
-                "{}: --> {}:{} ({})",
+                "{} --> {}:{} ({})",
                 self.source_address(),
                 self.host,
                 self.dst_port,
@@ -832,5 +817,31 @@ mod tests {
         let mut m = Metadata::default();
         m.set_rematch_name("stage1");
         assert_eq!(m.pure().rematch_name(), "stage1");
+    }
+
+    #[test]
+    fn addr_display_eq_handles_long_hosts_without_truncation() {
+        let long_host = format!("{}.example.com", "a".repeat(80));
+        let m = Metadata {
+            host: long_host.clone().into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let expected = format!("{long_host}:443");
+        let wrong_port = format!("{long_host}:444");
+        assert!(m.remote_address() == expected.as_str());
+        assert!(m.remote_address() != wrong_port.as_str());
+    }
+
+    #[test]
+    fn metadata_display_has_no_extra_colon() {
+        let m = Metadata {
+            src_ip: Some("127.0.0.1".parse().unwrap()),
+            src_port: 1234,
+            host: "example.com".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        assert_eq!(m.to_string(), "127.0.0.1:1234 --> example.com:443 (tcp)");
     }
 }

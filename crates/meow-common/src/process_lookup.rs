@@ -471,6 +471,12 @@ mod platform {
             let (Ok(uid), Ok(inode)) = (cols[7].parse::<u32>(), cols[9].parse::<u64>()) else {
                 continue;
             };
+            // Kernel-owned TIME_WAIT sockets have inode 0 and no `/proc/*/fd`
+            // owner — skipping avoids full `/proc/*/fd` scans and shadowing
+            // active sockets that reused the port.
+            if inode == 0 {
+                continue;
+            }
             map.entry(port).or_default().push((addr, inode, uid));
         }
         Some(map)
@@ -496,25 +502,25 @@ mod platform {
     }
 
     fn parse_hex_ipv4(s: &str) -> Option<IpAddr> {
-        // /proc/net/tcp encodes the address as a little-endian 32-bit hex.
-        // "0100007F" == 0x7F000001 == 127.0.0.1.
+        // /proc/net/tcp formats `in_addr.s_addr` as a native-endian 32-bit hex
+        // word (e.g. "0100007F" on little-endian, "7F000001" on big-endian).
         if s.len() != 8 {
             return None;
         }
         let v = u32::from_str_radix(s, 16).ok()?;
-        Some(IpAddr::V4(Ipv4Addr::from(v.swap_bytes())))
+        Some(IpAddr::V4(Ipv4Addr::from(v.to_ne_bytes())))
     }
 
     fn parse_hex_ipv6(s: &str) -> Option<IpAddr> {
         if s.len() != 32 {
             return None;
         }
-        // Eight 32-bit little-endian groups.
+        // Four 32-bit native-endian groups.
         let mut bytes = [0u8; 16];
         for i in 0..4 {
             let word_hex = &s[i * 8..(i + 1) * 8];
-            let word = u32::from_str_radix(word_hex, 16).ok()?.swap_bytes();
-            bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+            let word = u32::from_str_radix(word_hex, 16).ok()?;
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
         }
         Some(IpAddr::V6(Ipv6Addr::from(bytes)))
     }
@@ -616,27 +622,13 @@ mod platform {
                     continue;
                 }
                 trace!(pid, "process_lookup: matched socket via libproc");
-                let name = pidpath(pid)
-                    .ok()
-                    .and_then(|p| p.rsplit('/').next().map(std::string::ToString::to_string))
-                    .unwrap_or_default();
                 let path = pidpath(pid).unwrap_or_default();
-                let uid = unsafe {
-                    let mut pinfo: libc::proc_bsdinfo = std::mem::zeroed();
-                    let ret = libc::proc_pidinfo(
-                        pid,
-                        libc::PROC_PIDTBSDINFO,
-                        0,
-                        &mut pinfo as *mut _ as *mut libc::c_void,
-                        std::mem::size_of::<libc::proc_bsdinfo>() as i32,
-                    );
-                    if ret as usize == std::mem::size_of::<libc::proc_bsdinfo>() {
-                        Some(pinfo.pbi_uid)
-                    } else {
-                        None
-                    }
-                };
-                return Some(ProcessInfo { name, path, uid });
+                let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                return Some(ProcessInfo {
+                    name,
+                    path,
+                    uid: Some(info.pbi_uid),
+                });
             }
         }
         None

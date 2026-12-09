@@ -728,6 +728,11 @@ fn apply_brutal_rate(stream: &std::net::TcpStream, rate_bps: u64) -> io::Result<
 #[cfg(any(target_os = "android", target_os = "ios"))]
 const SYS_DNS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Upper bound on cached system-resolver entries so long-lived mobile VPN
+/// extensions stay well inside their RSS budget.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const SYS_DNS_CACHE_CAP: usize = 512;
+
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn sys_dns_cache(
 ) -> &'static RwLock<std::collections::HashMap<String, (Vec<IpAddr>, std::time::Instant)>> {
@@ -756,9 +761,15 @@ fn sys_cache_get(_host: &str, _port: u16) -> Option<Vec<SocketAddr>> {
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn sys_cache_put(host: &str, addrs: &[SocketAddr]) {
     let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
-    sys_dns_cache()
-        .write()
-        .insert(host.to_string(), (ips, std::time::Instant::now()));
+    let now = std::time::Instant::now();
+    let mut guard = sys_dns_cache().write();
+    if guard.len() >= SYS_DNS_CACHE_CAP {
+        guard.retain(|_, (_, at)| now.saturating_duration_since(*at) <= SYS_DNS_TTL);
+        if guard.len() >= SYS_DNS_CACHE_CAP {
+            guard.clear();
+        }
+    }
+    guard.insert(host.to_string(), (ips, now));
 }
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn sys_cache_put(_host: &str, _addrs: &[SocketAddr]) {}

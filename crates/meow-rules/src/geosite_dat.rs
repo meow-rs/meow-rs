@@ -111,7 +111,7 @@ impl<'a> PbReader<'a> {
 
     fn read_length_delimited(&mut self) -> Result<&'a [u8], DatError> {
         let start = self.pos;
-        let len = self.read_varint()? as usize;
+        let len = usize::try_from(self.read_varint()?).map_err(|_| DatError::Truncated(start))?;
         if self.remaining() < len {
             return Err(DatError::Truncated(start));
         }
@@ -170,7 +170,7 @@ pub fn from_dat_bytes(
     let mut r = PbReader::new(data);
     let mut categories: HashMap<String, DomainTrie<()>> = HashMap::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut regex_patterns: HashMap<String, Vec<String>> = HashMap::new();
+    let mut regex_compiled: HashMap<String, Vec<regex::Regex>> = HashMap::new();
     let mut keyword_patterns: HashMap<String, Vec<String>> = HashMap::new();
     let mut skipped = SkipStats::default();
 
@@ -185,7 +185,7 @@ pub fn from_dat_bytes(
             entry_bytes,
             &mut categories,
             &mut counts,
-            &mut regex_patterns,
+            &mut regex_compiled,
             &mut keyword_patterns,
             &mut skipped,
             allowed,
@@ -202,10 +202,12 @@ pub fn from_dat_bytes(
         );
     }
 
-    Ok(GeositeDB::from_parts(
+    categories.retain(|_, t| !t.is_empty());
+
+    Ok(GeositeDB::from_compiled_parts(
         categories,
         counts,
-        regex_patterns,
+        regex_compiled,
         keyword_patterns,
     ))
 }
@@ -214,7 +216,7 @@ fn parse_geosite_entry<'a>(
     data: &'a [u8],
     categories: &mut HashMap<String, DomainTrie<()>>,
     counts: &mut HashMap<String, usize>,
-    regex_patterns: &mut HashMap<String, Vec<String>>,
+    regex_compiled: &mut HashMap<String, Vec<regex::Regex>>,
     keyword_patterns: &mut HashMap<String, Vec<String>>,
     skipped: &mut SkipStats,
     allowed: Option<&HashSet<String>>,
@@ -270,12 +272,27 @@ fn parse_geosite_entry<'a>(
         let Some(entry) = parse_domain_entry(domain_bytes, skipped)? else {
             continue;
         };
+        let compiled_regex = if entry.dom_type == DOMAIN_TYPE_REGEX {
+            match regex::RegexBuilder::new(&entry.value)
+                .case_insensitive(true)
+                .build()
+            {
+                Ok(re) => Some(re),
+                Err(_) => {
+                    skipped.bad_regex += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         if insert_domain_entry(
             &entry,
-            categories.entry(country.clone()).or_default(),
-            regex_patterns.entry(country.clone()).or_default(),
-            keyword_patterns.entry(country.clone()).or_default(),
-            skipped,
+            compiled_regex.as_ref(),
+            &country,
+            categories,
+            regex_compiled,
+            keyword_patterns,
         ) {
             *counts.entry(country.clone()).or_insert(0) += 1;
         }
@@ -283,10 +300,11 @@ fn parse_geosite_entry<'a>(
             let attr_country = format!("{country}@{attr}");
             if insert_domain_entry(
                 &entry,
-                categories.entry(attr_country.clone()).or_default(),
-                regex_patterns.entry(attr_country.clone()).or_default(),
-                keyword_patterns.entry(attr_country.clone()).or_default(),
-                skipped,
+                compiled_regex.as_ref(),
+                &attr_country,
+                categories,
+                regex_compiled,
+                keyword_patterns,
             ) {
                 *counts.entry(attr_country).or_insert(0) += 1;
             }
@@ -322,7 +340,7 @@ fn parse_domain_entry(
                 let bytes = r.read_length_delimited()?;
                 let s = std::str::from_utf8(bytes)
                     .map_err(|_| DatError::InvalidUtf8(r.pos))?
-                    .to_ascii_lowercase();
+                    .to_string();
                 value = Some(s);
             }
             (FIELD_DOMAIN_ATTRIBUTE, WIRE_LEN_DELIM) => {
@@ -339,13 +357,19 @@ fn parse_domain_entry(
         dom_type = DOMAIN_TYPE_PLAIN;
     }
 
-    let Some(value) = value else {
+    let Some(mut value) = value else {
         skipped.empty += 1;
         return Ok(None);
     };
     if value.is_empty() {
         skipped.empty += 1;
         return Ok(None);
+    }
+    // Preserve original case for regex patterns so escapes like `\D`, `\W`,
+    // `\S`, `\B`, `\P`, and `\A` keep their meaning; case-insensitivity is
+    // applied via `RegexBuilder::case_insensitive(true)` at compile time.
+    if dom_type != DOMAIN_TYPE_REGEX {
+        value.make_ascii_lowercase();
     }
 
     Ok(Some(ParsedDomainEntry {
@@ -379,33 +403,42 @@ fn parse_attribute_key(data: &[u8]) -> Result<Option<String>, DatError> {
 
 fn insert_domain_entry(
     entry: &ParsedDomainEntry,
-    trie: &mut DomainTrie<()>,
-    regexes: &mut Vec<String>,
-    keywords: &mut Vec<String>,
-    skipped: &mut SkipStats,
+    compiled_regex: Option<&regex::Regex>,
+    bucket: &str,
+    categories: &mut HashMap<String, DomainTrie<()>>,
+    regex_compiled: &mut HashMap<String, Vec<regex::Regex>>,
+    keyword_patterns: &mut HashMap<String, Vec<String>>,
 ) -> bool {
-    let value = entry.value.clone();
     match entry.dom_type {
         DOMAIN_TYPE_PLAIN => {
-            keywords.push(value);
+            keyword_patterns
+                .entry(bucket.to_string())
+                .or_default()
+                .push(entry.value.clone());
             true
         }
         DOMAIN_TYPE_REGEX => {
-            if regex::Regex::new(&value).is_ok() {
-                regexes.push(value);
+            if let Some(re) = compiled_regex {
+                regex_compiled
+                    .entry(bucket.to_string())
+                    .or_default()
+                    .push(re.clone());
                 true
             } else {
-                skipped.bad_regex += 1;
                 false
             }
         }
         DOMAIN_TYPE_DOMAIN => {
             // v2ray `Domain` (root-domain) == upstream `+.`: apex plus
             // any-depth subdomains, one insert.
-            let pat = format!("+.{value}");
+            let pat = format!("+.{}", entry.value);
+            let trie = categories.entry(bucket.to_string()).or_default();
             trie.insert(&pat, ())
         }
-        DOMAIN_TYPE_FULL => trie.insert(&value, ()),
+        DOMAIN_TYPE_FULL => {
+            let trie = categories.entry(bucket.to_string()).or_default();
+            trie.insert(&entry.value, ())
+        }
         _ => false,
     }
 }
@@ -596,5 +629,26 @@ mod tests {
     fn empty_input_is_empty_db() {
         let db = from_dat_bytes(&[], None).expect("ok");
         assert_eq!(db.category_count(), 0);
+    }
+
+    #[test]
+    fn regex_preserves_uppercase_escapes_and_matches_case_insensitively() {
+        // `\A` and `\D` would be broken/inverted if lowercased to `\a` / `\d`.
+        let bytes = build_geosite_list(&[
+            (
+                "re-cat",
+                &[(DOMAIN_TYPE_REGEX, r"\Aapi-\D+\.example\.com$")],
+            ),
+            ("kw-cat", &[(DOMAIN_TYPE_PLAIN, "TrackEr")]),
+            ("bad-cat", &[(DOMAIN_TYPE_REGEX, "[unclosed")]),
+        ]);
+        let db = from_dat_bytes(&bytes, None).expect("ok");
+        assert!(db.lookup("re-cat", "API-foo.EXAMPLE.com"));
+        assert!(!db.lookup("re-cat", "api-123.example.com"));
+        assert!(db.lookup("kw-cat", "SUB.TRACKER.Example.COM"));
+        // A category whose only entry failed to compile must not create a
+        // phantom empty bucket that fools `resolve_keys` / `never_matches`.
+        assert!(db.resolve_keys("bad-cat").is_none());
+        assert_eq!(db.category_count(), 2);
     }
 }

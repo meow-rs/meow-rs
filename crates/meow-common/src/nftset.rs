@@ -210,6 +210,8 @@ mod linux {
         ) -> io::Result<()> {
             self.seq = self.seq.wrapping_add(3);
             let seq = self.seq;
+            let elem_seq = seq.wrapping_add(1);
+            let end_seq = seq.wrapping_add(2);
             let b = &mut self.buf;
             b.clear();
             put_msg(
@@ -225,7 +227,7 @@ mod linux {
                 b,
                 (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSETELEM,
                 NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK,
-                seq + 1,
+                elem_seq,
                 set.family,
                 0,
                 |b| {
@@ -249,7 +251,7 @@ mod linux {
                 b,
                 NFNL_MSG_BATCH_END,
                 NLM_F_REQUEST,
-                seq + 2,
+                end_seq,
                 0,
                 NFNL_SUBSYS_NFTABLES,
                 |_| {},
@@ -272,20 +274,32 @@ mod linux {
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }
-            self.read_ack(seq + 1)
+            self.read_ack(seq, elem_seq, end_seq)
         }
 
-        /// Wait for the NLMSG_ERROR acking message `seq` (0 = success).
-        fn read_ack(&mut self, seq: u32) -> io::Result<()> {
+        /// Wait for the NLMSG_ERROR acking this batch (`elem_seq`, 0 = success).
+        /// Stale replies from earlier timed-out batches (different `mseq`) are
+        /// skipped rather than poisoning the current call.
+        fn read_ack(&mut self, batch_start: u32, elem_seq: u32, batch_end: u32) -> io::Result<()> {
             let mut rx = [0u8; 4096];
             loop {
                 // SAFETY: valid fd and buffer.
                 let n =
                     unsafe { libc::recv(self.fd.as_raw_fd(), rx.as_mut_ptr().cast(), rx.len(), 0) };
                 if n < 0 {
-                    return Err(io::Error::last_os_error());
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
                 }
-                #[allow(clippy::cast_sign_loss, reason = "checked non-negative above")]
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "netlink socket closed while awaiting ack",
+                    ));
+                }
+                #[allow(clippy::cast_sign_loss, reason = "checked positive above")]
                 let mut p = &rx[..n as usize];
                 while p.len() >= 16 {
                     let len = u32::from_ne_bytes(p[0..4].try_into().unwrap_or_default()) as usize;
@@ -294,12 +308,15 @@ mod linux {
                     if len < 16 || len > p.len() {
                         break;
                     }
-                    if ty == NLMSG_ERROR && p.len() >= 20 {
+                    if ty == NLMSG_ERROR
+                        && p.len() >= 20
+                        && (mseq == batch_start || mseq == elem_seq || mseq == batch_end)
+                    {
                         let err = i32::from_ne_bytes(p[16..20].try_into().unwrap_or_default());
                         if err != 0 {
                             return Err(io::Error::from_raw_os_error(-err));
                         }
-                        if mseq == seq {
+                        if mseq == elem_seq {
                             return Ok(());
                         }
                     }

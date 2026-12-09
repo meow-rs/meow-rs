@@ -27,7 +27,11 @@ impl Rule for DomainRegexRule {
     }
 
     fn match_metadata(&self, metadata: &Metadata, _helper: &RuleMatchHelper) -> bool {
-        self.regex.is_match(metadata.rule_host())
+        self.match_domain(metadata.rule_host()) == Some(true)
+    }
+
+    fn match_domain(&self, domain: &str) -> Option<bool> {
+        Some(self.regex.is_match(domain.trim_end_matches('.')))
     }
 
     fn adapter(&self) -> &str {

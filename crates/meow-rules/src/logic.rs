@@ -46,6 +46,22 @@ impl Rule for AndRule {
             .all(|r| r.match_metadata(metadata, helper))
     }
 
+    fn match_domain(&self, domain: &str) -> Option<bool> {
+        let mut undecided = false;
+        for r in &self.rules {
+            match r.match_domain(domain) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => undecided = true,
+            }
+        }
+        if undecided {
+            None
+        } else {
+            Some(true)
+        }
+    }
+
     fn adapter(&self) -> &str {
         &self.adapter
     }
@@ -111,6 +127,22 @@ impl Rule for OrRule {
             .any(|r| r.match_metadata(metadata, helper))
     }
 
+    fn match_domain(&self, domain: &str) -> Option<bool> {
+        let mut undecided = false;
+        for r in &self.rules {
+            match r.match_domain(domain) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => undecided = true,
+            }
+        }
+        if undecided {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
     fn adapter(&self) -> &str {
         &self.adapter
     }
@@ -171,6 +203,10 @@ impl Rule for NotRule {
 
     fn match_metadata(&self, metadata: &Metadata, helper: &RuleMatchHelper) -> bool {
         !self.rule.match_metadata(metadata, helper)
+    }
+
+    fn match_domain(&self, domain: &str) -> Option<bool> {
+        self.rule.match_domain(domain).map(|b| !b)
     }
 
     fn adapter(&self) -> &str {

@@ -94,7 +94,10 @@ impl GeositeDB {
         }
 
         if let Some(kws) = self.keywords.get(cat) {
-            if kws.iter().any(|kw| domain.contains(kw.as_str())) {
+            if kws
+                .iter()
+                .any(|kw| contains_ascii_ignore_case(domain, kw.as_str()))
+            {
                 return true;
             }
         }
@@ -165,7 +168,10 @@ impl GeositeDB {
             }
         }
         if let Some(kws) = self.keywords.get(key) {
-            if kws.iter().any(|kw| domain.contains(kw.as_str())) {
+            if kws
+                .iter()
+                .any(|kw| contains_ascii_ignore_case(domain, kw.as_str()))
+            {
                 return true;
             }
         }
@@ -179,7 +185,16 @@ impl GeositeDB {
 
     /// Number of categories in the DB.
     pub fn category_count(&self) -> usize {
-        self.categories.len()
+        if self.keywords.is_empty() && self.regex_compiled.is_empty() {
+            return self.categories.len();
+        }
+        let mut all: HashSet<&str> = HashSet::with_capacity(
+            self.categories.len() + self.keywords.len() + self.regex_compiled.len(),
+        );
+        all.extend(self.categories.keys().map(String::as_str));
+        all.extend(self.keywords.keys().map(String::as_str));
+        all.extend(self.regex_compiled.keys().map(String::as_str));
+        all.len()
     }
 
     /// Number of domains in the named category, or `None` if the category
@@ -188,31 +203,45 @@ impl GeositeDB {
         self.counts.get(&category.to_ascii_lowercase()).copied()
     }
 
-    pub fn from_parts(
+    pub fn from_compiled_parts(
         mut categories: HashMap<String, DomainTrie<()>>,
         counts: HashMap<String, usize>,
-        regex_patterns: HashMap<String, Vec<String>>,
+        regex_compiled: HashMap<String, Vec<regex::Regex>>,
         keywords: HashMap<String, Vec<String>>,
     ) -> Self {
         for trie in categories.values_mut() {
             trie.seal();
         }
-        let regex_compiled: HashMap<String, Vec<regex::Regex>> = regex_patterns
-            .into_iter()
-            .map(|(category, patterns)| {
-                let compiled = patterns
-                    .into_iter()
-                    .filter_map(|p| regex::Regex::new(&p).ok())
-                    .collect();
-                (category, compiled)
-            })
-            .collect();
         Self {
             categories,
             counts,
             regex_compiled,
             keywords,
         }
+    }
+
+    pub fn from_parts(
+        categories: HashMap<String, DomainTrie<()>>,
+        counts: HashMap<String, usize>,
+        regex_patterns: HashMap<String, Vec<String>>,
+        keywords: HashMap<String, Vec<String>>,
+    ) -> Self {
+        let regex_compiled: HashMap<String, Vec<regex::Regex>> = regex_patterns
+            .into_iter()
+            .filter_map(|(category, patterns)| {
+                let compiled: Vec<regex::Regex> = patterns
+                    .into_iter()
+                    .filter_map(|p| {
+                        regex::RegexBuilder::new(&p)
+                            .case_insensitive(true)
+                            .build()
+                            .ok()
+                    })
+                    .collect();
+                (!compiled.is_empty()).then_some((category, compiled))
+            })
+            .collect();
+        Self::from_compiled_parts(categories, counts, regex_compiled, keywords)
     }
 
     /// Load a geosite DB from bytes. Auto-detects format:
@@ -304,6 +333,15 @@ impl GeositeDB {
         let bytes = std::fs::read(path)?;
         Self::from_bytes(&bytes, allowed)
     }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn split_category_attrs(category: &str) -> (&str, Vec<String>) {

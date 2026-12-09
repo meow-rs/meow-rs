@@ -19,6 +19,9 @@ use crate::geosite::GeositeDB;
 pub struct GeoSiteRule {
     /// Lower-cased category name, including any `@attribute` suffix.
     category: SmolStr,
+    /// Pre-resolved canonical bucket keys in `db` (computed once at build time
+    /// so `@attr` matching does zero per-connection allocation).
+    resolved_keys: Option<Vec<String>>,
     /// Raw payload preserved for diagnostics / API introspection.
     payload_raw: SmolStr,
     adapter: Adapter,
@@ -29,12 +32,18 @@ pub struct GeoSiteRule {
 
 impl GeoSiteRule {
     /// Construct a rule. `payload` may contain an `@suffix` (e.g.
-    /// `"microsoft@cn"`); the suffix is preserved and interpreted by
-    /// [`GeositeDB::lookup`].
+    /// `"microsoft@cn"`); the suffix is pre-resolved against `db` so matching
+    /// uses [`GeositeDB::lookup_resolved`] without per-call allocation.
     pub fn new(payload: &str, adapter: &str, db: Option<Arc<GeositeDB>>) -> Self {
-        let category = payload.trim().to_ascii_lowercase().into();
+        let category: SmolStr = payload.trim().to_ascii_lowercase().into();
+        let resolved_keys = if category.is_empty() {
+            None
+        } else {
+            db.as_ref().and_then(|d| d.resolve_keys(&category))
+        };
         Self {
             category,
+            resolved_keys,
             payload_raw: payload.into(),
             adapter: intern_adapter(adapter),
             db,
@@ -56,17 +65,18 @@ impl Rule for GeoSiteRule {
     }
 
     fn match_metadata(&self, metadata: &Metadata, _helper: &RuleMatchHelper) -> bool {
-        let Some(db) = self.db.as_ref() else {
-            return false;
+        self.match_domain(metadata.rule_host()) == Some(true)
+    }
+
+    fn match_domain(&self, domain: &str) -> Option<bool> {
+        let (Some(db), Some(keys)) = (self.db.as_ref(), self.resolved_keys.as_ref()) else {
+            return Some(false);
         };
-        if self.category.is_empty() {
-            return false;
-        }
-        let host = metadata.rule_host();
+        let host = domain.trim_end_matches('.');
         if host.is_empty() {
-            return false;
+            return Some(false);
         }
-        db.lookup(&self.category, host)
+        Some(keys.iter().all(|key| db.lookup_resolved(key, host)))
     }
 
     fn adapter(&self) -> &str {
@@ -98,11 +108,7 @@ impl Rule for GeoSiteRule {
         // The DB is loaded once at startup and never mutated afterwards, so
         // a missing DB, empty category name, or category absent from the DB
         // is a permanent no-match.
-        self.category.is_empty()
-            || self
-                .db
-                .as_ref()
-                .is_none_or(|db| db.resolve_keys(&self.category).is_none())
+        self.resolved_keys.is_none()
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {

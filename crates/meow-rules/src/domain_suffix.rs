@@ -23,19 +23,23 @@ impl Rule for DomainSuffixRule {
     }
 
     fn match_metadata(&self, metadata: &Metadata, _helper: &RuleMatchHelper) -> bool {
-        let host = metadata.rule_host().as_bytes();
+        self.match_domain(metadata.rule_host()) == Some(true)
+    }
+
+    fn match_domain(&self, domain: &str) -> Option<bool> {
+        let host = domain.trim_end_matches('.').as_bytes();
         let suffix = self.suffix.as_bytes();
         if host.len() == suffix.len() {
-            return host.eq_ignore_ascii_case(suffix);
+            return Some(host.eq_ignore_ascii_case(suffix));
         }
         // Subdomain match: host must end with ".{suffix}" (no alloc).
         if host.len() > suffix.len() {
             let dot_pos = host.len() - suffix.len() - 1;
             if host[dot_pos] == b'.' && host[dot_pos + 1..].eq_ignore_ascii_case(suffix) {
-                return true;
+                return Some(true);
             }
         }
-        false
+        Some(false)
     }
 
     fn adapter(&self) -> &str {

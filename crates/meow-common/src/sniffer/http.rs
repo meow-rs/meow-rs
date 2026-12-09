@@ -27,13 +27,28 @@ pub fn sniff_http(buf: &[u8]) -> Option<SmolStr> {
             }
             let s = std::str::from_utf8(h.value).ok()?.trim();
             // Strip optional `:port` suffix while preserving bracketed IPv6.
-            // RFC 7230 §5.4: `Host = uri-host [":" port]` where uri-host may
-            // be an `IP-literal` in `[...]`. Naive split(':') mangles `[::1]:8080`.
+            // RFC 9110 §7.2: `Host = uri-host [":" port]` where uri-host may
+            // be an `IP-literal` in `[...]`. Validate any port or trailing
+            // bytes strictly so `good.com:80@evil.com` or `[::1]evil` cannot
+            // bypass `is_valid_host` (issue #734).
             let host = if let Some(rest) = s.strip_prefix('[') {
-                let end = rest.find(']')?;
-                &rest[..end]
+                let (addr, tail) = rest.split_once(']')?;
+                addr.parse::<std::net::Ipv6Addr>().ok()?;
+                if let Some(port) = tail.strip_prefix(':') {
+                    if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                        return None;
+                    }
+                } else if !tail.is_empty() {
+                    return None;
+                }
+                addr
+            } else if let Some((h, port)) = s.split_once(':') {
+                if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                    return None;
+                }
+                h
             } else {
-                s.split(':').next()?
+                s
             };
             // `a@evil.com`, `evil.com/x`, ... would steer the rules by a
             // name the peer parses differently (issue #734).
@@ -149,5 +164,22 @@ mod tests {
         }
         let buf = b"GET / HTTP/1.1\r\nHost: a@evil.com:443\r\n\r\n";
         assert_eq!(sniff_http(buf), None);
+    }
+
+    #[test]
+    fn sniff_http_rejects_port_confusion_and_trailing_garbage() {
+        for host in [
+            "good.com:80@evil.com",
+            "[::1]evil.com",
+            "[::1]:80@evil.com",
+            "example.com:+80",
+            "example.com:99999",
+            "example.com:",
+            "[not-ipv6]:80",
+            "::1",
+        ] {
+            let buf = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            assert_eq!(sniff_http(buf.as_bytes()), None, "{host:?}");
+        }
     }
 }
