@@ -401,3 +401,46 @@ fn logs_registry_path_delivers_info_and_debug_to_broadcast_layer() {
         msg2.payload
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logs_ws_silent_level_drops_receiver_promptly_on_client_close() {
+    let (state, log_tx) = make_state();
+    let (addr, server) = spawn_server(state).await;
+
+    let mut ws = ws_connect(&format!("ws://{addr}/logs?level=silent")).await;
+    // Wait briefly until the upgraded handler has subscribed (it already
+    // subscribes before upgrade, so receiver_count is >= 1 immediately).
+    assert_eq!(log_tx.receiver_count(), 1);
+
+    // Close the client cleanly while no messages are ever emitted at `silent`.
+    let _ = ws.close(None).await;
+    drop(ws);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while log_tx.receiver_count() > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "silent /logs WS leaked broadcast receiver after client close"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_ws_long_interval_exits_promptly_on_client_close() {
+    let (state, _) = make_state();
+    let (addr, server) = spawn_server(state).await;
+
+    let mut ws = ws_connect(&format!("ws://{addr}/connections?interval=60000")).await;
+    let first = recv_text(&mut ws).await;
+    assert!(first.contains("\"connections\""), "{first}");
+
+    // Closing the WS must receive the server's close reply promptly instead of
+    // waiting for the 60s ticker.
+    tokio::time::timeout(Duration::from_secs(2), ws.close(None))
+        .await
+        .expect("WS close timed out waiting on 60s interval")
+        .expect("WS close failed");
+    server.abort();
+}

@@ -64,8 +64,10 @@ struct Listener {
     name: String,
     #[serde(rename = "type")]
     listener_type: String,
-    listen: String,
-    port: u16,
+    #[serde(default)]
+    listen: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
 }
 
 pub async fn status(ctx: &Ctx) -> anyhow::Result<()> {
@@ -191,16 +193,19 @@ pub async fn listeners(ctx: &Ctx) -> anyhow::Result<()> {
         }
         let mut table = Table::new(&["TYPE", "ADDRESS", "NAME"]);
         for listener in listeners {
-            let host = if listener.listen.contains(':') {
-                format!("[{}]", listener.listen)
-            } else {
-                listener.listen
+            let address = match (listener.listen.as_deref(), listener.port) {
+                (Some(listen), Some(port)) => {
+                    if listen.contains(':') {
+                        format!("[{listen}]:{port}")
+                    } else {
+                        format!("{listen}:{port}")
+                    }
+                }
+                (Some(listen), None) => listen.to_string(),
+                (None, Some(port)) => format!(":{port}"),
+                (None, None) => "-".to_string(),
             };
-            table.row(vec![
-                listener.listener_type,
-                format!("{host}:{}", listener.port),
-                listener.name,
-            ]);
+            table.row(vec![listener.listener_type, address, listener.name]);
         }
         Ok(table.render())
     })

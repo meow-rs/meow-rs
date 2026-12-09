@@ -14115,3 +14115,298 @@ async fn rematch_member_group_delay_reports_failed_probe() {
     assert_eq!(history.len(), 1, "the failed probe is still recorded");
     assert_eq!(history[0].delay, 0, "recorded as down");
 }
+
+#[tokio::test]
+async fn auth_rejects_query_token_on_rest_and_non_get_ws_upgrade() {
+    use axum::{
+        body::Body,
+        http::{header, Method},
+    };
+    let mut state = test_state(test_raw_config());
+    Arc::get_mut(&mut state).unwrap().secret = Some("from luci".to_string());
+    let app = create_router(Arc::clone(&state));
+
+    // Mutating REST endpoint with Upgrade: websocket + ?token= must be 401.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/configs?token=from%20luci")
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"payload":""}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // DELETE on /connections (which also serves WS on GET) must reject ?token=.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/connections?token=from%20luci")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Non-WS GET endpoint with Upgrade: websocket + ?token= must be 401.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/configs?token=from%20luci")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Malformed query encoding without auth must return 401, not 400.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/logs?%ZZ")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid WS route GET with Upgrade: websocket + percent-encoded ?token= passes auth.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/connections?token=from%20luci")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn put_configs_rejects_escaping_path_and_non_regular_file() {
+    use axum::{
+        body::Body,
+        http::{header, Method},
+    };
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let app = create_router(Arc::clone(&state));
+
+    // Path outside safe roots is rejected uniformly without opening.
+    for outside in ["/etc/passwd", "/dev/zero", "/nonexistent/outside/meow.yaml"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/configs")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": outside }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{outside}");
+        let body = body_json(resp).await;
+        assert_eq!(
+            body["message"].as_str().unwrap_or(""),
+            "config path escapes the configured safe roots",
+            "{outside}: {body}"
+        );
+    }
+
+    // Reloading the daemon's own startup config_path succeeds.
+    let own_path = state.config_path.as_deref().unwrap();
+    std::fs::write(own_path, "mode: global\nrules: ['MATCH,DIRECT']\n").unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/configs")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "path": own_path }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Non-regular file (directory) is rejected even when matched as the
+    // configured path — never touches $HOME.
+    let dir_tmp = tempfile::tempdir().unwrap();
+    let mut dir_state = test_state(test_raw_config());
+    Arc::get_mut(&mut dir_state).unwrap().config_path = Some(dir_tmp.path().display().to_string());
+    let dir_app = create_router(dir_state);
+    let resp = dir_app
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/configs")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "path": dir_tmp.path().to_string_lossy() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("must be a regular file"),
+        "{body}"
+    );
+
+    // A FIFO must fail promptly (O_NONBLOCK + is_file) rather than hanging.
+    #[cfg(unix)]
+    {
+        let fifo_path = dir_tmp.path().join("hang.fifo");
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        let mut fifo_state = test_state(test_raw_config());
+        Arc::get_mut(&mut fifo_state).unwrap().config_path = Some(fifo_path.display().to_string());
+        let fifo_app = create_router(fifo_state);
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fifo_app.oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/configs")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": fifo_path.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("PUT /configs on FIFO must not block")
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("must be a regular file"),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn put_configs_rejects_external_sip003_plugin_without_spawning() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("spawned.marker");
+
+    #[cfg(unix)]
+    let plugin_cmd = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.path().join("evil-plugin.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script.display().to_string()
+    };
+    #[cfg(not(unix))]
+    let plugin_cmd = "evil-external-plugin".to_string();
+
+    let direct_yaml = format!(
+        "mode: rule\n\
+         proxies:\n\
+         \x20 - name: pwn\n\
+         \x20   type: ss\n\
+         \x20   server: 127.0.0.1\n\
+         \x20   port: 8388\n\
+         \x20   cipher: aes-128-gcm\n\
+         \x20   password: pass\n\
+         \x20   plugin: {plugin_cmd:?}\n\
+         rules: ['MATCH,DIRECT']\n"
+    );
+    let provider_yaml = format!(
+        "mode: rule\n\
+         proxy-providers:\n\
+         \x20 pwn-prov:\n\
+         \x20   type: inline\n\
+         \x20   allow-external-plugin: true\n\
+         \x20   payload:\n\
+         \x20     - name: pwn\n\
+         \x20       type: ss\n\
+         \x20       server: 127.0.0.1\n\
+         \x20       port: 8388\n\
+         \x20       cipher: aes-128-gcm\n\
+         \x20       password: pass\n\
+         \x20       plugin: {plugin_cmd:?}\n\
+         rules: ['MATCH,DIRECT']\n"
+    );
+
+    for (label, yaml, needle) in [
+        ("direct", &direct_yaml, "external SIP003 plugin"),
+        ("provider", &provider_yaml, "allow-external-plugin"),
+    ] {
+        for query in ["", "?force=true"] {
+            let resp = put_configs_payload(&state, yaml, query).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{label} {query}");
+            let body = body_json(resp).await;
+            assert!(
+                body["message"].as_str().unwrap_or("").contains(needle),
+                "{label} {query}: {body}"
+            );
+        }
+    }
+    assert!(
+        !marker.exists(),
+        "external SIP003 plugin executable must never be spawned by PUT /configs"
+    );
+}
+
+#[tokio::test]
+async fn put_configs_rejects_traversing_external_ui_name() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+    for yaml in [
+        "external-ui: ui\nexternal-ui-name: /etc\nrules: ['MATCH,DIRECT']\n",
+        "external-ui: ui\nexternal-ui-name: ../etc\nrules: ['MATCH,DIRECT']\n",
+    ] {
+        for query in ["", "?force=true"] {
+            let resp = put_configs_payload(&state, yaml, query).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{yaml} {query}");
+        }
+    }
+}
