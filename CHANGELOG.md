@@ -77,6 +77,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- `ech-opts.enable: true` no longer falls back to a cleartext ClientHello. A DNS miss keeps the node loaded and fails its dials; an inline list with no HPKE suite this client can offer is rejected, including a server's `retry_configs`. Trojan, VMess, HTTP and SOCKS5 TLS honor the option. REALITY still ignores it, because that handshake's SNI is a public cover name.
+
 - Direct UDP and `system` DNS queries now keep the socket factory selected
   for the UDP exchange when a truncated response triggers a TCP retry.
 

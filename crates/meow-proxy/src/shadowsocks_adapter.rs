@@ -2226,7 +2226,10 @@ mod tests {
             ("kcptun", "key=k"),
             (
                 "ech-tls-tunnel",
-                "mode=client;sni=cover.example.com;path=/ws;ech_config=AAAA",
+                // A draft-13 list this client can offer. A placeholder such
+                // as `AAAA` is refused at construction, which is a config
+                // error rather than proof the built-in path was taken.
+                "mode=client;sni=cover.example.com;path=/ws;ech_config=AEH+DQA9AQAgACAREREREREREREREREREREREREREREREREREREREREREQAEAAEAASAOcHVibGljLmV4YW1wbGUAAA==",
             ),
         ] {
             assert!(
