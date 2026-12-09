@@ -3240,7 +3240,7 @@ pub fn install_resolver_everywhere(
 /// The standalone `dns.listen` outcome a commit applies — decided and
 /// bound in the await phase so [`install_dns_publish`] needs no `.await`
 /// inside the raw-config write guard (issue #974 review).
-enum DnsListenPlan {
+pub enum DnsListenPlan {
     /// Existing listener keeps serving — `install_resolver_everywhere`
     /// already moved its resolver slot; nothing else to do.
     Keep,
@@ -3265,7 +3265,7 @@ enum DnsListenPlan {
 /// the commit point: a bind is fallible I/O, and a failed bind must not
 /// strand the running server (issue #514). Callers must hold the
 /// `CONFIG_MUTATION` lane.
-async fn plan_dns_listen(
+pub async fn plan_dns_listen(
     dns_server: &RwLock<Option<DnsServerHandle>>,
     dns: &meow_config::DnsConfig,
 ) -> DnsListenPlan {
@@ -3313,11 +3313,11 @@ async fn plan_dns_listen(
 /// Apply a [`plan_dns_listen`] outcome plus the resolver-slot installs —
 /// the synchronous half of [`publish_dns`], callable inside the commit
 /// section's write guard. Replaced listeners abort now and move to
-/// [`DNS_RETIRING`]: `abort` is synchronous, so the handle swap can never
+/// `DNS_RETIRING`: `abort` is synchronous, so the handle swap can never
 /// leave the slot empty with zero DNS listeners (issue #621), and the
 /// next `plan_dns_listen` drains the queue for actual socket release
 /// before any same-address bind.
-fn install_dns_publish(
+pub fn install_dns_publish(
     tunnel: &Tunnel,
     dns_server: &RwLock<Option<DnsServerHandle>>,
     dns: &meow_config::DnsConfig,

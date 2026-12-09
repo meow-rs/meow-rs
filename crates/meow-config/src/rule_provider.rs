@@ -2215,9 +2215,6 @@ fn parse_bytes_to_ruleset_with_format(
 }
 
 fn parse_yaml_payload(raw: &str, strict: bool, source: &str) -> Result<Vec<PayloadEntry>> {
-    if !crate::yaml_within_depth(raw) {
-        return Err(anyhow!("{source}: yaml exceeds the nesting-depth limit"));
-    }
     // The whole document is converted up front — intentionally
     // fail-closed: a `!tag` node or complex mapping key anywhere in the
     // untrusted remote input rejects the entire ruleset rather than

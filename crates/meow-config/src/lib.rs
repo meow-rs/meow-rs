@@ -2188,49 +2188,6 @@ pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error
     build_config(raw, None).await
 }
 
-/// Upper bound on YAML document nesting for remote-controlled documents.
-/// `serde_saphyr` deserializes its targets recursively — both the
-/// `serde_json::Value` ingest (`parse_yaml_value`) and the
-/// `yaml_tree::SpannedNode` build (`parse_raw_yaml`) recurse one stack
-/// frame per level, so a document of `[[[[…` or of ever-deepening
-/// indentation can overflow a blocking-thread stack well inside the
-/// fetch-size caps (issue #533 review). Two cheap over-approximations bound
-/// the depth up front:
-///
-/// - flow nesting: unclosed `[`/`{` count. Brackets inside scalars count
-///   too — a false positive needs >128 unclosed openers in one document,
-///   which no real config produces.
-/// - block indentation: max leading-space count. Each block nesting level
-///   contributes at least one space, so depth is bounded by the widest
-///   indentation; a false positive needs a single line indented past 256
-///   spaces (e.g. inside a literal block scalar), which no real config
-///   produces.
-///
-/// This stays a coarse pre-filter: the *effective* depth bound is the
-/// `budget.max_depth` enforced by [`yaml_options`] inside the parser, and
-/// the parse itself runs on a dedicated large-stack thread
-/// (`meow_common::yaml::run_on_parse_stack`) so the budget always trips
-/// before the descend can overflow whatever stack the caller had left.
-const MAX_YAML_DEPTH: usize = 128;
-
-pub(crate) fn yaml_within_depth(doc: &str) -> bool {
-    let mut flow = 0usize;
-    for c in doc.chars() {
-        match c {
-            '[' | '{' => {
-                flow += 1;
-                if flow > MAX_YAML_DEPTH {
-                    return false;
-                }
-            }
-            ']' | '}' => flow = flow.saturating_sub(1),
-            _ => {}
-        }
-    }
-    doc.lines()
-        .all(|l| l.len() - l.trim_start_matches(' ').len() <= MAX_YAML_DEPTH * 2)
-}
-
 /// Shared serde-saphyr options for every untrusted-document ingest point
 /// (`parse_raw_yaml`, subscription/proxy-provider/rule-set payloads). Each
 /// field pins the semantics the previous backend (serde_norway) provided:
@@ -2262,8 +2219,7 @@ pub(crate) fn yaml_within_depth(doc: &str) -> bool {
 ///   dedicated `meow_common::yaml::PARSE_STACK_SIZE` thread: on the 1 MiB
 ///   main thread the fatal depth measured ≈25 — *below* 32 — so an inline
 ///   parse let deep documents abort the process before the budget could
-///   fire (migration review F1). `yaml_within_depth` stays as the cheap
-///   pre-filter for absurd inputs.
+///   fire (migration review F1).
 /// - `merge_keys`/`duplicate_keys` stay at their defaults
 ///   (`Merge`/`Error`): merge expansion replaces `Value::apply_merge` with
 ///   identical precedence, and duplicate keys failing closed is deliberate
@@ -2347,11 +2303,6 @@ fn yaml_ser_options() -> serde_saphyr::SerializerOptions {
 /// order, and `line {l} column {c}`/`field.path` diagnostics a
 /// `serde_json::Value` intermediate had lost (PR #827).
 pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
-    if !yaml_within_depth(content) {
-        return Err(anyhow::anyhow!(
-            "YAML document exceeds {MAX_YAML_DEPTH} levels of nesting"
-        ));
-    }
     // The descend runs on a dedicated `PARSE_STACK_SIZE` thread so the
     // `budget.max_depth` above always trips before the recursion can
     // overflow — callers reach here on the 1 MiB main thread (config test,
@@ -5257,9 +5208,9 @@ async fn rebuild_from_raw_impl_async(
     selection: Option<meow_proxy::SelectorWriter>,
     ctx: meow_rules::ParserContext,
     provider_payloads: Arc<rule_provider::PrefetchedPayloads>,
-    // Caller's registry cell — shared across a multi-pass build so pass-1
-    // adapters retained elsewhere (DNS `#PROXY` handles, provider fetch
-    // contexts) resolve the latest published snapshot (issue #533).
+    // Caller's registry cell — shared into DNS `#PROXY` handles and
+    // rule-provider fetch contexts so every consumer resolves this build's
+    // published snapshot (issue #533).
     registry: meow_proxy::dialer::ProxyRegistry,
     // The live provider-dialer cell newly declared providers share
     // (issue #489) — see `rebuild_from_raw_impl`.
@@ -5267,10 +5218,6 @@ async fn rebuild_from_raw_impl_async(
     // The live-resolver indirection `type: dns` leaves bind (issue #974) —
     // see `rebuild_from_raw_impl`.
     provider_dns_cell: meow_dns::DnsOutboundCell,
-    // Startup's pass-2 shares the provider set already loaded for DNS so
-    // rules, `rule-set:` matchers, and `Config.rule_providers` reference one
-    // object per provider (issue #533 review). `None` = load fresh.
-    shared_providers: Option<HashMap<String, Arc<rule_provider::RuleProvider>>>,
 ) -> Result<RebuildResult, anyhow::Error> {
     spawn_blocking_with_current_dispatcher(move || {
         rebuild_from_raw_impl(
@@ -5284,7 +5231,7 @@ async fn rebuild_from_raw_impl_async(
             &registry,
             &provider_dialer_registry,
             &provider_dns_cell,
-            shared_providers,
+            None,
             false,
             None,
         )
@@ -10290,24 +10237,19 @@ async fn build_config_inner(
         HashMap::new()
     };
 
-    // Two-pass build so DNS can see the proxy registry without a circular
-    // dependency on the resolver itself (issue #67 phase 2, ADR-0012):
+    // Single-pass startup build (ADR-0012):
     //
-    //   1. Build proxies with no resolver injected. Every adapter except
-    //      DIRECT is fully functional here; DIRECT falls back to the OS
-    //      resolver, which would loop if meow-rs were the system DNS.
-    //   2. Build the DNS resolver, passing those proxies as the
-    //      `#PROXY-NAME` registry. The resolver does not call back into
-    //      proxies during construction, so this is safe.
-    //   3. Rebuild proxies with the real resolver attached. The two
-    //      passes only differ in DIRECT's resolver field; nothing else
-    //      depends on the placeholder built in step 1.
-    //
-    // Both passes publish into ONE shared `dialer-proxy` registry: pass-1
-    // adapters may be retained by rule-provider fetch contexts for the
-    // first generation; DNS resolves named proxies through this shared cell,
-    // and the shared cell lets them resolve the pass-2 snapshot rather than
-    // a stale pass-1 map (issue #533).
+    //   1. Create one shared `ResolverSlot` upfront (holding a disabled stub
+    //      until step 3 fills it) and bind `provider_dns_cell` to it.
+    //   2. Build proxies, rule-providers, rules, and sub-rules ONCE with that
+    //      slot attached to DIRECT, COMPATIBLE, and user `type: direct`
+    //      leaves. Rule-provider payloads were already prefetched above, so
+    //      neither step 2 nor step 3 dials DIRECT during construction.
+    //   3. Build the DNS resolver using the published proxy registry and
+    //      loaded rule-providers, then swap the built `ResolverGen` into the
+    //      same `ResolverSlot` so every adapter and `Config.dns.resolver_slot`
+    //      share one generation without rebuilding proxies or re-emitting
+    //      validation warnings.
     let dialer_registry = meow_proxy::dialer::ProxyRegistry::default();
     // Open the persistent selector store (one JSON file in cache_dir).
     // Missing/unreadable files yield an empty store — no fatal errors.
@@ -10378,7 +10320,7 @@ async fn build_config_inner(
     drop(geo_scan_lines);
     drop(prefetch_proxies);
 
-    // Build the parser context once and share across all passes.
+    // Build the parser context once.
     let ctx = build_parser_context_with_geo_async(
         raw.clone(),
         geodata.clone(),
@@ -10386,56 +10328,47 @@ async fn build_config_inner(
     )
     .await?;
 
-    let (proxies, _, _) = {
-        let res = rebuild_from_raw_impl_async(
-            raw.clone(),
-            cache_dir_buf.clone(),
-            None,
-            proxy_providers.clone(),
-            selector_writer.clone(),
-            ctx.clone(),
-            Arc::clone(&provider_payloads),
-            dialer_registry.clone(),
-            provider_dialer_registry.clone(),
-            Arc::clone(&provider_dns_cell),
-            None,
-        )
-        .await?;
-        (res.proxies, res.rules, res.dialer_registry)
-    };
+    let stub_resolver = Arc::new(meow_dns::Resolver::new(
+        vec!["8.8.8.8:53".parse().unwrap()],
+        vec![],
+        meow_common::DnsMode::Normal,
+        meow_trie::DomainTrie::new(),
+        false,
+        general.ipv6,
+    ));
+    let resolver_slot = meow_dns::new_resolver_slot_state(stub_resolver, false);
+    // Bind the dns-outbound cell to this slot upfront so `type: dns` leaves
+    // parsed by proxy-providers or the build below resolve the live generation
+    // once `parse_dns` publishes it below. Until then `enabled: false` serves
+    // SERVFAIL, never a guessed upstream (issue #974).
+    *provider_dns_cell.write() = Some(Arc::clone(&resolver_slot));
 
-    // Load rule-providers before DNS so that `nameserver-policy` `rule-set:`
-    // entries can resolve against them. This uses the step-1 proxy registry;
-    // step-2 only differs in DIRECT's resolver field (see ADR-0012), which
-    // does not affect provider `proxy:` resolution or HTTP fetches.
-    let download_proxy = internal_http::first_named_proxy(raw.proxies.as_deref(), &proxies);
-    let rule_providers = match raw.rule_providers.as_ref() {
-        Some(map) if !map.is_empty() => {
-            let (providers, mut dropped) = load_rule_providers_async(
-                map.clone(),
-                cache_dir_buf.clone(),
-                ctx.clone(),
-                download_proxy,
-                proxies.clone(),
-                Arc::clone(&provider_payloads),
-                Some(dialer_registry.clone()),
-                raw.strict.unwrap_or(false),
-                effective_rule_strict(raw.strict),
-            )
-            .await?;
-            dropped_providers.take_rule(&mut dropped);
-            providers
-        }
-        _ => HashMap::new(),
-    };
+    let mut res = rebuild_from_raw_impl_async(
+        raw.clone(),
+        cache_dir_buf.clone(),
+        Some(Arc::clone(&resolver_slot)),
+        proxy_providers.clone(),
+        selector_writer.clone(),
+        ctx.clone(),
+        Arc::clone(&provider_payloads),
+        dialer_registry.clone(),
+        provider_dialer_registry.clone(),
+        Arc::clone(&provider_dns_cell),
+    )
+    .await?;
+    dropped_providers.take_rule(&mut res.dropped_providers);
+    let proxies = res.proxies;
+    let rules = res.rules;
+    let sub_rules = res.sub_rules;
+    let rule_providers = res.rule_providers;
 
     // DNS — pass the explicit mmdb path so fallback-filter GeoIP uses the
-    // same path as the rule engine, plus the proxy registry from step 1
-    // so #PROXY-tagged nameservers can resolve their referenced adapter.
-    // Bind DNS to the published generation rather than retaining pass-1 groups.
-    // Weak targets avoid a resolver -> DIRECT -> resolver ownership cycle.
+    // same path as the rule engine, plus the proxy registry and loaded
+    // rule-providers so `#PROXY` nameservers and `rule-set:` policies bind the
+    // exact objects `Config` returns. Weak targets avoid a
+    // resolver -> DIRECT -> resolver ownership cycle.
     let dns_proxies = dns_proxy::registry(&proxies, &dialer_registry);
-    let dns_config = dns_parser::parse_dns(
+    let mut dns_config = dns_parser::parse_dns(
         &raw,
         geodata.mmdb_path.as_deref(),
         cache_dir,
@@ -10445,35 +10378,15 @@ async fn build_config_inner(
         None,
     )
     .await?;
-    // Bind the dns-outbound cell to the slot the embedder hands the
-    // tunnel (`Tunnel::new_with_slot(config.dns.resolver_slot)`): `type:
-    // dns` leaves parsed in pass 1 — and provider nodes parsed before
-    // this line — now resolve the live generation from their first
-    // query. A disabled `dns:` still binds: `ResolverGen.enabled` is the
-    // SERVFAIL verdict, not an unbound cell. `install_resolver_everywhere`
-    // re-asserts the same object on every later install (issue #974).
-    *provider_dns_cell.write() = Some(Arc::clone(&dns_config.resolver_slot));
-
-    let (proxies, rules, sub_rules, _) = {
-        let res = rebuild_from_raw_impl_async(
-            raw.clone(),
-            cache_dir_buf.clone(),
-            Some(Arc::clone(&dns_config.resolver_slot)),
-            proxy_providers.clone(),
-            selector_writer.clone(),
-            ctx.clone(),
-            Arc::clone(&provider_payloads),
-            dialer_registry.clone(),
-            provider_dialer_registry.clone(),
-            Arc::clone(&provider_dns_cell),
-            // Share the provider set already loaded for DNS so rules,
-            // `rule-set:` matchers, and `Config.rule_providers` reference
-            // one object per provider (issue #533 review).
-            Some(rule_providers.clone()),
-        )
-        .await?;
-        (res.proxies, res.rules, res.sub_rules, res.dialer_registry)
+    // Populate the shared slot already held by DIRECT, COMPATIBLE, user
+    // `type: direct`, and `type: dns` leaves, and return that exact slot on
+    // `Config.dns.resolver_slot` so the tunnel and every adapter share one
+    // generation handle.
+    *resolver_slot.write() = meow_dns::ResolverGen {
+        resolver: Arc::clone(&dns_config.resolver),
+        enabled: dns_config.enabled,
     };
+    dns_config.resolver_slot = resolver_slot;
 
     // Listener config — `named_listeners`, `tcp_keepalive` and `lan_acl`
     // resolved in the local-gates block above, before the ECH/provider
@@ -16810,34 +16723,35 @@ pub fn extract_health_check_specs(
 #[cfg(test)]
 mod yaml_depth_tests {
     //! Remote YAML (subscriptions, provider payloads, PUT /configs) must not
-    //! drive the recursive `serde_json::Value` deserializer past a bounded
-    //! depth — `[[[[…` or ever-deepening indentation overflows a
-    //! blocking-thread stack inside the fetch-size caps (issue #533 review).
-    //! This module's `yaml_within_depth` is the cheap pre-filter; the hard
-    //! bound is `yaml_options`' `budget.max_depth` inside the parser, made
+    //! drive the recursive deserializers past a bounded depth — `[[[[…` or
+    //! ever-deepening indentation overflows a blocking-thread stack inside the
+    //! fetch-size caps (issue #533 review). The depth bound is enforced by
+    //! `yaml_options`' `budget.max_depth` inside `serde_saphyr`, made
     //! reachable from any caller stack by the dedicated parse thread
     //! (`meow_common::yaml::run_on_parse_stack`).
-    use super::yaml_within_depth;
+    use super::{parse_raw_yaml, parse_yaml_value};
 
     #[test]
     fn deep_flow_nesting_is_rejected() {
-        let doc = format!("k: {}", "[".repeat(500));
-        assert!(!yaml_within_depth(&doc));
+        let doc = format!("k: {}{}", "[".repeat(64), "]".repeat(64));
+        assert!(parse_raw_yaml(&doc).is_err());
+        assert!(parse_yaml_value(&doc).is_err());
     }
 
     #[test]
     fn deep_block_indentation_is_rejected() {
         let mut doc = String::from("a:");
-        for i in 1..200 {
+        for i in 1..64 {
             doc.push('\n');
-            doc.push_str(&" ".repeat(i * 4));
+            doc.push_str(&" ".repeat(i * 2));
             doc.push_str("a:");
         }
-        assert!(!yaml_within_depth(&doc));
+        assert!(parse_raw_yaml(&doc).is_err());
+        assert!(parse_yaml_value(&doc).is_err());
     }
 
     #[test]
-    fn real_config_shapes_pass() {
+    fn real_config_shapes_and_brackets_in_scalars_pass() {
         let doc = r#"
 mixed-port: 7890
 proxies:
@@ -16849,11 +16763,14 @@ proxy-groups:
 rules:
   - MATCH,g
 "#;
-        assert!(yaml_within_depth(doc));
-        // Brackets inside a scalar string count toward flow depth but a few
-        // balanced/unbalanced ones never reach the cap.
-        let scalar = "proxies:\n  - { name: \"[weird] name {x\", type: direct }\n";
-        assert!(yaml_within_depth(scalar));
+        assert!(parse_raw_yaml(doc).is_ok());
+        // Brackets inside a scalar string are data, not YAML nesting — even
+        // >128 openers inside a quoted value must parse cleanly.
+        let scalar = format!(
+            "proxies:\n  - {{ name: \"{}x\", type: direct }}\n",
+            "[".repeat(200)
+        );
+        assert!(parse_raw_yaml(&scalar).is_ok());
     }
 }
 
@@ -18462,5 +18379,83 @@ mod listener_surface_tests {
                 "uuid candidate leaked into parse error: {err}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod single_pass_startup_build_tests {
+    use super::*;
+    use tracing::instrument::WithSubscriber;
+
+    #[tokio::test]
+    async fn startup_build_runs_proxy_and_validation_once_and_shares_resolver_slot() {
+        crate::test_support::install_global_discard_subscriber();
+        #[derive(Clone)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+
+        let yaml = r#"
+not-a-real-startup-key: 1
+dns:
+  enable: true
+  nameserver:
+    - rcode://success
+hosts:
+  single-pass.invalid: 127.0.0.1
+proxies:
+  - name: p1
+    type: direct
+rules:
+  - MATCH,DIRECT
+"#;
+        let cfg = load_config_from_str(yaml)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+
+        // Unknown-key warning must be emitted exactly ONCE (not twice as in the
+        // old two-pass build).
+        let output = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let hits = output.matches("not-a-real-startup-key").count();
+        assert_eq!(
+            hits, 1,
+            "startup build must run validation once, got {hits} warnings:\n{output}"
+        );
+
+        // `Config.dns.resolver_slot` and `provider_dns_cell` must share the
+        // exact same slot populated with the built enabled resolver.
+        let cell_slot = cfg
+            .provider_dns_cell
+            .read()
+            .clone()
+            .expect("provider_dns_cell must be bound");
+        assert!(Arc::ptr_eq(&cell_slot, &cfg.dns.resolver_slot));
+        {
+            let guard = cfg.dns.resolver_slot.read();
+            assert!(guard.enabled);
+            assert!(Arc::ptr_eq(&guard.resolver, &cfg.dns.resolver));
+        }
+        assert!(cfg.proxies.contains_key("DIRECT"));
+        assert!(cfg.proxies.contains_key("p1"));
     }
 }
