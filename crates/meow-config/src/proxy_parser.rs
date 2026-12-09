@@ -8009,7 +8009,7 @@ tls: true
     async fn parse_anytls_rejects_enabled_ech_opts() {
         for extra in ["ech-opts: {enable: true}\n", "ech-opts: {config: QUJD}\n"] {
             let cfg = anytls_config(&format!("{ANYTLS_BASE}{extra}"));
-            let err = parse_proxy(&cfg).err().expect("must reject").to_string();
+            let err = parse_proxy(&cfg).err().expect("must reject");
             assert!(err.contains("ech-opts"), "{err}");
         }
     }
@@ -8026,7 +8026,7 @@ tls: true
     async fn parse_anytls_rejects_client_certificate() {
         for key in ["certificate", "private-key"] {
             let cfg = anytls_config(&format!("{ANYTLS_BASE}{key}: abc\n"));
-            let err = parse_proxy(&cfg).err().expect("must reject").to_string();
+            let err = parse_proxy(&cfg).err().expect("must reject");
             assert!(err.contains(key), "{err}");
         }
     }

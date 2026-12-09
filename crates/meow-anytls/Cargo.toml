@@ -80,7 +80,6 @@ socket2 = "0.6"
 trust-dns-resolver = { version = "0.23", default-features = false, features = ["tokio-runtime"] }
 
 thiserror = "2.0"
-anyhow = "1.0"
 
 notify = { version = "8.2", optional = true }
 x509-parser = { version = "0.18", optional = true }
@@ -97,3 +96,8 @@ libc = "0.2"
 # `test-util` adds tokio::time::pause/advance + `start_paused` for the
 # session watchdog tests (the real 3 s deadline would slow the suite).
 tokio = { version = "1.48", features = ["test-util"] }
+
+# Vendored fork — explicitly opt out of `[workspace.lints]` inheritance so
+# Cargo's `missing_lints_inheritance` lint stays silent without forcing
+# workspace pedantic lints onto upstream code.
+[lints]
