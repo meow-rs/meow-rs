@@ -401,9 +401,11 @@ fn self_signed_client_certificate(key: &PKey<Private>) -> Result<X509, KeyParseE
         .map_err(|_| KeyParseError::Certificate)?;
     // Backdate `not_before` by 24h to tolerate clock skew between client and
     // server; minting fresh on every connection keeps `not_after` rolling.
-    let now_unix = std::time::SystemTime::now()
+    let now_unix: libc::time_t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        .map_or(0, |d| {
+            libc::time_t::try_from(d.as_secs()).unwrap_or(libc::time_t::MAX)
+        });
     let not_before = Asn1Time::from_unix(now_unix.saturating_sub(86_400))
         .map_err(|_| KeyParseError::Certificate)?;
     let not_after = Asn1Time::days_from_now(1).map_err(|_| KeyParseError::Certificate)?;
