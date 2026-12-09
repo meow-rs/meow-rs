@@ -2571,7 +2571,7 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "windows-service",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "x25519-dalek",
  "zstd",
 ]

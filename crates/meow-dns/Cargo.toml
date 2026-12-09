@@ -10,10 +10,8 @@ homepage.workspace = true
 
 [features]
 default = ["encrypted", "doh-h2", "dns-server"]
-# DoT / DoH upstreams. TLS goes through `meow_transport::tls::TlsLayer`, so
-# DNS shares the process-wide backend (BoringSSL when the app is built with
-# `boring-tls` — the default — rustls otherwise) instead of carrying its own
-# rustls client config.
+# DoT / DoH upstreams. TLS goes through `meow_transport::tls::TlsLayer`
+# (BoringSSL, the single runtime crypto backend across the workspace).
 encrypted = ["dep:meow-transport", "dep:tokio-boring"]
 # HTTP/2 for DoH (RFC 8484 §5.2): the client offers `h2` next to `http/1.1`
 # and speaks whichever the server picks, as mihomo does. Without it DoH
@@ -90,7 +88,7 @@ system-configuration-sys = "0.6"
 
 # Windows native adapter DNS enumeration via `GetAdaptersAddresses`.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",

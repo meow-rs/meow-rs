@@ -77,7 +77,7 @@ match_same_arms = "warn"
 if_not_else = "warn"
 unnecessary_wraps = "warn"
 cloned_instead_of_copied = "warn"
-# Allocation-focused lints (ADR-0010 addendum A §A1) — warn only; fixes land in M2.
+# Allocation-focused lints (ADR-0010 addendum A §A1).
 clone_on_ref_ptr = "deny"
 needless_collect = "deny"
 format_push_string = "deny"
@@ -303,7 +303,8 @@ tempfile = "3"
 # Parking lot for sync primitives
 parking_lot = "0.12"
 
-# Wait-free read / atomic swap for hot-path rule-set + proxy-provider refreshes
+# Windows FFI (shared version across workspace crates)
+windows-sys = "0.60"
 
 # BoringSSL — the single TLS/crypto backend for the whole app: meow-transport's
 # `tls` layer and quiche's QUIC (hysteria2). quiche >= 0.30 accepts
