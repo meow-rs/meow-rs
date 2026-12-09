@@ -13,6 +13,7 @@ use crate::session::stream_reader::{
 use crate::session::writer::{
     ControlTicket, StreamWriter, WritePermit, WriteReceiver, WriteRequest,
 };
+use crate::util::net::is_peer_disconnect;
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
 use md5;
@@ -598,13 +599,23 @@ pub struct Session {
 
 impl Session {
     async fn handle_io_error(&self, context: &str, error: std::io::Error) -> AnyTlsError {
-        tracing::error!(
-            session_id = self.id(),
-            ctx = context,
-            "[Session] IO error during {}: {}",
-            context,
-            error
-        );
+        if is_peer_disconnect(&error) {
+            tracing::debug!(
+                session_id = self.id(),
+                ctx = context,
+                "[Session] Peer closed connection during {}: {}",
+                context,
+                error
+            );
+        } else {
+            tracing::error!(
+                session_id = self.id(),
+                ctx = context,
+                "[Session] IO error during {}: {}",
+                context,
+                error
+            );
+        }
         if let Err(close_err) = self.close().await {
             tracing::warn!(
                 session_id = self.id(),
@@ -2861,14 +2872,10 @@ impl Session {
                         tracing::debug!("[Session] recv_loop task completed normally");
                     }
                     Err(AnyTlsError::Io(e)) => {
-                        // Check if this is a close_notify error (normal connection close)
-                        let error_msg = e.to_string();
-                        if error_msg.contains("close_notify")
-                            || error_msg.contains("unexpected EOF")
-                            || e.kind() == std::io::ErrorKind::UnexpectedEof
-                        {
+                        if is_peer_disconnect(&e) {
                             tracing::debug!(
-                                "[Session] recv_loop task ended: Connection closed by peer (no close_notify) - this is normal"
+                                "[Session] recv_loop task ended: peer closed connection: {}",
+                                e
                             );
                         } else {
                             tracing::error!("[Session] recv_loop task error: {}", e);

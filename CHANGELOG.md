@@ -77,6 +77,11 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- AnyTLS no longer logs a server dropping an idle session (connection reset,
+  aborted or broken pipe) as `ERROR` (`[Session] recv_loop task error:
+  Connection reset by peer`); it is logged at debug, as an EOF already was.
+  The error still reaches the session and its streams.
+
 - Direct UDP and `system` DNS queries now keep the socket factory selected
   for the UDP exchange when a truncated response triggers a TCP retry.
 

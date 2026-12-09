@@ -255,14 +255,10 @@ async fn handle_connection(
                     tracing::debug!("[Server] recv_loop task completed normally");
                 }
                 Err(AnyTlsError::Io(e)) => {
-                    // Check if this is a close_notify error (normal connection close)
-                    let error_msg = e.to_string();
-                    if error_msg.contains("close_notify")
-                        || error_msg.contains("unexpected EOF")
-                        || e.kind() == std::io::ErrorKind::UnexpectedEof
-                    {
+                    if crate::util::net::is_peer_disconnect(&e) {
                         tracing::debug!(
-                            "[Server] recv_loop task ended: Connection closed by client (no close_notify) - this is normal"
+                            "[Server] recv_loop task ended: client closed connection: {}",
+                            e
                         );
                     } else {
                         tracing::error!("[Server] recv_loop task error: {}", e);

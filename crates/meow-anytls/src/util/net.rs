@@ -39,3 +39,44 @@ pub fn configure_tcp_stream(stream: &TcpStream, context: &str) {
         }
     }
 }
+
+/// Whether `err` is the peer ending the connection (EOF, TLS without
+/// `close_notify`, RST, or a broken pipe). Servers drop idle pooled
+/// sessions this way routinely, so it is logged at debug, as upstream
+/// (sing-anytls) does not log it at all; the error still propagates.
+pub fn is_peer_disconnect(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+    ) || {
+        let msg = err.to_string();
+        msg.contains("close_notify") || msg.contains("unexpected EOF")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_peer_disconnect;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn peer_disconnects_are_recognised_and_real_errors_are_not() {
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert!(is_peer_disconnect(&Error::from(kind)), "{kind:?}");
+        }
+        assert!(is_peer_disconnect(&Error::other(
+            "peer closed connection without sending TLS close_notify"
+        )));
+        assert!(!is_peer_disconnect(&Error::from(ErrorKind::TimedOut)));
+        assert!(!is_peer_disconnect(&Error::from(ErrorKind::InvalidData)));
+    }
+}
