@@ -29,6 +29,9 @@ use tokio::sync::mpsc::{self, error::SendError, OwnedPermit};
 mod endpoint;
 pub use endpoint::{BatchEndpoint, BridgedEndpoint, Endpoint, ProxyEndpoint};
 
+mod sparse_buf;
+pub use sparse_buf::{alloc_tcp_buffers, SparseSocketBuf, SPARSE_THRESHOLD};
+
 pub mod outbound;
 
 /// actor→conn stream events per TCP flow (≈64 × 64 KiB = 4 MiB of read

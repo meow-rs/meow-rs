@@ -25,8 +25,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::debug;
 
 use crate::{
-    note_count, note_drop, udp_dst_port, ChannelDevice, DropStats, StreamEvent, TcpBufBudget,
-    TcpIo, WgStream, TCP_READ_QUEUE, TCP_WRITE_QUEUE,
+    alloc_tcp_buffers, note_count, note_drop, udp_dst_port, ChannelDevice, DropStats,
+    SparseSocketBuf, StreamEvent, TcpBufBudget, TcpIo, WgStream, TCP_READ_QUEUE, TCP_WRITE_QUEUE,
 };
 
 /// UDP conn-channel depths — the WG-measured values every transport
@@ -196,6 +196,11 @@ pub struct OutboundStack {
     label: &'static str,
     name: String,
     tcp_buf_budget: TcpBufBudget,
+    /// Demand-paged OS VM backings for live TCP sockets.
+    ///
+    /// SAFETY: MUST stay declared after `sockets` so Rust drops every
+    /// `smoltcp::socket::tcp::Socket<'static>` before unmapping its slices.
+    tcp_bufs: HashMap<SocketHandle, SparseSocketBuf>,
     max_tcp: Option<usize>,
     max_udp: Option<usize>,
     udp_max_payload_v4: Option<usize>,
@@ -225,6 +230,7 @@ impl OutboundStack {
             label: config.label,
             name: config.name,
             tcp_buf_budget: TcpBufBudget::new(config.tcp_socket_buf),
+            tcp_bufs: HashMap::new(),
             max_tcp: config.max_tcp,
             max_udp: config.max_udp,
             udp_max_payload_v4: config.udp_max_payload_v4,
@@ -299,10 +305,11 @@ impl OutboundStack {
             return;
         };
         let sock_buf = self.tcp_buf_budget.next_buf_size();
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; sock_buf]),
-            tcp::SocketBuffer::new(vec![0; sock_buf]),
-        );
+        // SAFETY: `self.sockets` is declared before `self.tcp_bufs` (dropped
+        // first on Drop/unwind), and `remove_tcp_socket` drops the removed
+        // `Socket` before releasing its `SparseSocketBuf`.
+        let (rx_buf, tx_buf, backing) = unsafe { alloc_tcp_buffers(sock_buf) };
+        let mut socket = tcp::Socket::new(rx_buf, tx_buf);
         // TCP_NODELAY: a proxy stream wants latency over tinygram batching.
         socket.set_nagle_enabled(false);
         // Delayed-ACK at 1 ms (wg-perf): smoltcp's 10 ms default holds
@@ -318,6 +325,8 @@ impl OutboundStack {
             },
         );
         if let Err(e) = connect {
+            drop(socket);
+            drop(backing);
             self.used_ports.remove(&port);
             let _ = reply.send(Err(MeowError::Proxy(format!(
                 "{} {}: tcp connect {remote}: {e}",
@@ -328,6 +337,10 @@ impl OutboundStack {
         let (read_tx, read_rx) = mpsc::channel(TCP_READ_QUEUE);
         let (write_tx, write_rx) = mpsc::channel(TCP_WRITE_QUEUE);
         let handle = self.sockets.add(socket);
+        if let Some(backing) = backing {
+            let prev = self.tcp_bufs.insert(handle, backing);
+            debug_assert!(prev.is_none(), "recycled SocketHandle leaked prior backing");
+        }
         self.tcp_buf_budget.account_add(sock_buf, sock_buf);
         self.tcp.insert(
             handle,
@@ -541,8 +554,7 @@ impl OutboundStack {
                 // was processed, so `local_endpoint()` is `None` on the
                 // peer-RST path — the one place the port must not leak.
                 self.used_ports.remove(&st.local_port);
-                let removed = self.sockets.remove(handle);
-                self.tcp_buf_budget.account_removed(&removed);
+                self.remove_tcp_socket(handle);
                 if let Some(p) = st.pending.take() {
                     let _ = p.reply.send(Err(MeowError::Proxy(format!(
                         "{} {}: connect aborted",
@@ -551,6 +563,16 @@ impl OutboundStack {
                 }
             }
         }
+    }
+
+    /// Remove a TCP socket from `sockets`, credit its capacity back to
+    /// `tcp_buf_budget`, and drop the `Socket` before releasing any
+    /// demand-paged `SparseSocketBuf` backing it.
+    fn remove_tcp_socket(&mut self, handle: SocketHandle) {
+        let removed = self.sockets.remove(handle);
+        self.tcp_buf_budget.account_removed(&removed);
+        drop(removed);
+        self.tcp_bufs.remove(&handle);
     }
 
     /// Resolve a pending TCP dial (established or refused/timed out).
@@ -1670,6 +1692,7 @@ mod tests {
         );
         assert!(stack.tcp.is_empty());
         assert_eq!(stack.tcp_buf_budget.live_bytes(), 0);
+        assert!(stack.tcp_bufs.is_empty());
         drop(replies);
     }
 
