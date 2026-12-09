@@ -2010,7 +2010,7 @@ async fn test_proxy_parsing_ss_with_gost_plugin() {
         Case {
             label: "nested ech-opts map",
             name: "ss-gost-ech",
-            plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      tls: true\n      ech-opts:\n        enable: true\n        config: \"QUJD\"\n",
+            plugin_block: "    plugin: gost-plugin\n    plugin-opts:\n      mode: websocket\n      mux: false\n      tls: true\n      ech-opts:\n        enable: true\n        config: \"AEH+DQA9AQAgACAREREREREREREREREREREREREREREREREREREREREREQAEAAEAASAOcHVibGljLmV4YW1wbGUAAA==\"\n",
             expect_live: true,
         },
         Case {

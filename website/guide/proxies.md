@@ -340,8 +340,8 @@ Encrypted Client Hello, available with the BoringSSL backend (`boring-tls` featu
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `enable` | bool | `false` | Turn ECH on |
-| `config` | string | — | Base64 ECH config; auto-fetched from DNS HTTPS/SVCB records if omitted |
+| `enable` | bool | `false` | Turn ECH on. When true, a missing or unusable config fails that node's dial instead of sending the real SNI |
+| `config` | string | — | Base64 ECH config; fetched from DNS HTTPS/SVCB records when omitted. A failed lookup leaves the node loaded and fails its dials |
 
 ---
 

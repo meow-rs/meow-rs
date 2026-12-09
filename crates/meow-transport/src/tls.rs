@@ -74,9 +74,10 @@ use boring_backend::{BoringInner, LazyBoringInner};
 /// Source of the ECH config list.
 ///
 /// DNS-sourced ECH (`ech-opts.enable = true` without `ech-opts.config`) is
-/// resolved by `meow_config::ech_dns` before this layer is built — the DNS
-/// HTTPS-record answer lands here as `Config` bytes, so the enum only ever
-/// carries an inline list.
+/// resolved by `meow_config::ech_dns` before this layer is built — a
+/// successful HTTPS-record answer lands here as `Config` bytes. A failed
+/// lookup leaves [`TlsConfig::ech_required`] set and this field empty, so
+/// the dial fails instead of sending a cleartext ClientHello.
 #[derive(Debug, Clone)]
 pub enum EchOpts {
     /// Inline ECH config list bytes, base64-decoded by `meow-config` before
@@ -205,9 +206,18 @@ pub struct TlsConfig {
     /// `Some(EchOpts::Config(bytes))` → inline ECH config list.
     /// DNS-sourced ECH arrives here already resolved; see [`EchOpts`].
     ///
-    /// Applied per connection by BoringSSL; a server `ech_required`
-    /// rejection rotates the stored config to the supplied `retry_configs`.
+    /// Applied per connection by BoringSSL. A server rejection rotates the
+    /// stored config only when the replacement list contains a suite this
+    /// client can offer. BoringSSL otherwise treats an unsupported list as
+    /// success and sends the real SNI in cleartext; this layer refuses
+    /// that handshake.
     pub ech: Option<EchOpts>,
+
+    /// `ech-opts.enable: true` was requested. A dial with no usable
+    /// [`ech`](Self::ech) list fails before any ClientHello is written.
+    /// Unset when ECH was not requested, including a REALITY node whose
+    /// cover SNI makes the option inapplicable.
+    pub ech_required: bool,
 
     /// REALITY authentication options. When present, TLS uses the dedicated
     /// REALITY TLS 1.3 path because the ClientHello session_id must be computed
@@ -233,6 +243,7 @@ impl TlsConfig {
             strip_hybrid_pq: false,
             additional_roots: Vec::new(),
             ech: None,
+            ech_required: false,
             reality: None,
         }
     }

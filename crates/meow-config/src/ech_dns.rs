@@ -162,10 +162,9 @@ async fn fetch_ech_from_clients(name: &str, clients: &[Arc<DnsClient>]) -> Resul
 /// if present, else `server`); on success, the base64 of the wire-format
 /// `ECHConfigList` is written into `ech-opts.config`.
 ///
-/// Failures are logged at warn level and leave the map unchanged — the
-/// downstream parser will then see `enable: true` with no `config:` and
-/// silently skip ECH for that proxy (matches Go upstream behaviour:
-/// "ECH lookup failed, proceed without ECH").
+/// Failures are logged at warn level and leave the map unchanged. The
+/// node still loads, but `enable: true` stays required: the dial fails
+/// until an `ECHConfigList` is available instead of sending the real SNI.
 ///
 /// `strict` (top-level `strict: true`, issue #533): `enable: true` with no
 /// `config:`, no `query-server-name:`, and no `server:` to query is a
@@ -249,7 +248,7 @@ pub async fn preresolve_ech(
                     proxy = %proxy_name,
                     query = %query_name,
                     error = %e,
-                    "ech-opts: DNS lookup failed; continuing without ECH"
+                    "ech-opts: DNS lookup failed; dials fail closed until an ECHConfigList is available"
                 );
             }
         }

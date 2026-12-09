@@ -646,6 +646,9 @@ pub(super) struct BoringInner {
     /// subsequent connect uses the refreshed key, recovering the proxy
     /// without operator intervention.
     ech: std::sync::Mutex<Option<EchOpts>>,
+    /// Copied from [`TlsConfig::ech_required`]. Checked on every dial so a
+    /// DNS miss cannot fall through to a cleartext ClientHello.
+    ech_required: bool,
 }
 
 impl BoringInner {
@@ -678,13 +681,16 @@ impl BoringInner {
         if let Some(EchOpts::Config(bytes)) = &config.ech {
             // ECHConfigList is u16-length-prefixed on the wire; a larger
             // blob is malformed — reject once at construction instead of
-            // re-parsing it on every handshake.
+            // re-parsing it on every handshake. A list BoringSSL would
+            // accept and then ignore (no supported HPKE suite) is also
+            // rejected: that path sends the real SNI in cleartext.
             if bytes.len() > u16::MAX as usize {
                 return Err(TransportError::Config(format!(
                     "ech: ECHConfigList {} bytes exceeds the u16 wire bound",
                     bytes.len()
                 )));
             }
+            ensure_ech_config_list_usable(bytes)?;
         }
         if let Some(verify_name) = &config.verify_name {
             // `X509_VERIFY_PARAM_set1_host` rejects NUL bytes and names
@@ -740,6 +746,7 @@ impl BoringInner {
             min_version: config.min_version.map(TlsVersion::to_ssl),
             max_version: config.max_version.map(TlsVersion::to_ssl),
             ech: std::sync::Mutex::new(config.ech.clone()),
+            ech_required: config.ech_required || config.ech.is_some(),
         })
     }
 
@@ -1034,9 +1041,15 @@ impl BoringInner {
         // is held only across this snapshot — never across the await.
         let ech_snapshot = self.ech.lock().expect("ech mutex poisoned").clone();
         let ech_requested = ech_snapshot.is_some();
+        if self.ech_required && !ech_requested {
+            return Err(ConnectTypedError::Transport(TransportError::Tls(
+                "ECH was required but no ECHConfigList is available; refusing to send a cleartext ClientHello".into(),
+            )));
+        }
 
         // ECH inline path — per-connection setup on ConnectConfiguration.
         if let Some(EchOpts::Config(ech_bytes)) = &ech_snapshot {
+            ensure_ech_config_list_usable(ech_bytes).map_err(ConnectTypedError::Transport)?;
             cfg.set_ech_config_list(ech_bytes)
                 .map_err(|e| TransportError::Config(format!("boring: set_ech_config_list: {e}")))
                 .map_err(ConnectTypedError::Transport)?;
@@ -1149,6 +1162,11 @@ impl BoringInner {
                     session_reused = tls_stream.ssl().session_reused(),
                     "boring TLS handshake complete"
                 );
+                if ech_requested && !ech_accepted {
+                    return Err(ConnectTypedError::Transport(TransportError::Tls(
+                        "boring TLS handshake completed without accepting ECH; refusing the cleartext session".into(),
+                    )));
+                }
                 Ok(tls_stream)
             }
             Err(e) => {
@@ -1182,6 +1200,9 @@ impl BoringInner {
                     {
                         if !retry_configs.is_empty() {
                             let new_bytes = retry_configs.to_vec();
+                            if let Err(err) = ensure_ech_config_list_usable(&new_bytes) {
+                                return Err(ConnectTypedError::Transport(err));
+                            }
                             let hex = new_bytes
                                 .iter()
                                 .map(|b| format!("{b:02x}"))
@@ -1413,6 +1434,140 @@ fn verify_leaf_under_pinned_cert(
         Ok(())
     } else {
         Err(boring::error::ErrorStack::get())
+    }
+}
+
+/// BoringSSL accepts a syntactically valid `ECHConfigList` whose KEM and
+/// cipher suites it does not implement, then sends a cleartext ClientHello.
+/// Refuse that list before the handshake. HPKE X25519 with HKDF-SHA256 and
+/// AES-128-GCM or ChaCha20-Poly1305 is the suite set `ssl_select_ech_config`
+/// will actually offer.
+fn ensure_ech_config_list_usable(bytes: &[u8]) -> Result<()> {
+    match ech_config_list_support(bytes) {
+        EchListSupport::Usable => Ok(()),
+        EchListSupport::Malformed => Err(TransportError::Config(
+            "ech: ECHConfigList is malformed; refusing to send a cleartext ClientHello".into(),
+        )),
+        EchListSupport::Unsupported => Err(TransportError::Config(
+            "ech: ECHConfigList has no HPKE suite this client can offer; refusing to send a cleartext ClientHello".into(),
+        )),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EchListSupport {
+    Usable,
+    Malformed,
+    Unsupported,
+}
+
+fn ech_config_list_support(bytes: &[u8]) -> EchListSupport {
+    let Some((list_len, rest)) = take_u16(bytes) else {
+        return EchListSupport::Malformed;
+    };
+    if list_len == 0 || rest.len() != list_len {
+        return EchListSupport::Malformed;
+    }
+    let mut rest = rest;
+    let mut usable = false;
+    while !rest.is_empty() {
+        let Some((version, after_version)) = take_u16(rest) else {
+            return EchListSupport::Malformed;
+        };
+        let Some((contents_len, after_len)) = take_u16(after_version) else {
+            return EchListSupport::Malformed;
+        };
+        if after_len.len() < contents_len {
+            return EchListSupport::Malformed;
+        }
+        let (contents, next) = after_len.split_at(contents_len);
+        rest = next;
+        if version != 0xfe0d {
+            continue;
+        }
+        match ech_contents_supported(contents) {
+            EchListSupport::Usable => usable = true,
+            EchListSupport::Unsupported => {}
+            EchListSupport::Malformed => return EchListSupport::Malformed,
+        }
+    }
+    if usable {
+        EchListSupport::Usable
+    } else {
+        EchListSupport::Unsupported
+    }
+}
+
+fn ech_contents_supported(bytes: &[u8]) -> EchListSupport {
+    let Some((_config_id, rest)) = take_u8(bytes) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((kem, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((pk_len, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((_pk, rest)) = take_bytes(rest, pk_len) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((suites_len, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    if suites_len < 4 || suites_len % 4 != 0 {
+        return EchListSupport::Malformed;
+    }
+    let Some((suites, rest)) = take_bytes(rest, suites_len) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((_max_name, rest)) = take_u8(rest) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((name_len, rest)) = take_u8(rest) else {
+        return EchListSupport::Malformed;
+    };
+    if name_len == 0 {
+        return EchListSupport::Malformed;
+    }
+    let Some((_name, rest)) = take_bytes(rest, name_len) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((ext_len, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((_ext, rest)) = take_bytes(rest, ext_len) else {
+        return EchListSupport::Malformed;
+    };
+    if !rest.is_empty() {
+        return EchListSupport::Malformed;
+    }
+    let suite_ok = suites.as_chunks::<4>().0.iter().any(|suite| {
+        let kdf = u16::from_be_bytes([suite[0], suite[1]]);
+        let aead = u16::from_be_bytes([suite[2], suite[3]]);
+        kdf == 0x0001 && (aead == 0x0001 || aead == 0x0003)
+    });
+    if kem == 0x0020 && pk_len == 32 && suite_ok {
+        EchListSupport::Usable
+    } else {
+        EchListSupport::Unsupported
+    }
+}
+
+fn take_u8(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let (&first, rest) = bytes.split_first()?;
+    Some((usize::from(first), rest))
+}
+
+fn take_u16(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let (prefix, rest) = take_bytes(bytes, 2)?;
+    Some((u16::from_be_bytes([prefix[0], prefix[1]]) as usize, rest))
+}
+
+fn take_bytes(bytes: &[u8], len: usize) -> Option<(&[u8], &[u8])> {
+    if bytes.len() < len {
+        None
+    } else {
+        Some(bytes.split_at(len))
     }
 }
 
@@ -2772,6 +2927,66 @@ mod tests {
             us(ts[N / 2]),
             us(ts[N * 99 / 100]),
             us(ts.iter().sum::<std::time::Duration>()) / N as u128
+        );
+    }
+
+    fn sample_ech_list(kem: u16) -> Vec<u8> {
+        let mut contents = vec![0x01];
+        contents.extend_from_slice(&kem.to_be_bytes());
+        contents.extend_from_slice(&32u16.to_be_bytes());
+        contents.extend_from_slice(&[0x11; 32]);
+        contents.extend_from_slice(&4u16.to_be_bytes());
+        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.push(32);
+        let name = b"public.example";
+        contents.push(u8::try_from(name.len()).unwrap());
+        contents.extend_from_slice(name);
+        contents.extend_from_slice(&0u16.to_be_bytes());
+        let mut config = Vec::new();
+        config.extend_from_slice(&0xfe0du16.to_be_bytes());
+        config.extend_from_slice(&u16::try_from(contents.len()).unwrap().to_be_bytes());
+        config.extend_from_slice(&contents);
+        let mut list = Vec::new();
+        list.extend_from_slice(&u16::try_from(config.len()).unwrap().to_be_bytes());
+        list.extend_from_slice(&config);
+        list
+    }
+
+    #[test]
+    fn supported_ech_shape_is_accepted_and_an_unknown_kem_is_not() {
+        let mut config = TlsConfig::new("example.com");
+        config.ech = Some(EchOpts::Config(sample_ech_list(0x0020)));
+        BoringInner::validate(&config).expect("X25519 HKDF-SHA256 AES-128-GCM is usable");
+
+        config.ech = Some(EchOpts::Config(sample_ech_list(0xffff)));
+        let err = BoringInner::validate(&config).expect_err("unknown KEM must not fall open");
+        assert!(err.to_string().contains("no HPKE suite"), "{err}");
+
+        config.ech = Some(EchOpts::Config(vec![0, 1, 0xff]));
+        let err = BoringInner::validate(&config).expect_err("truncated list");
+        assert!(err.to_string().contains("malformed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn required_ech_without_config_writes_no_client_hello() {
+        let mut config = TlsConfig::new("example.com");
+        config.ech_required = true;
+        config.skip_cert_verify = true;
+        let inner = BoringInner::new(&config).expect("a missing list is a dial failure");
+        let (client, mut peer) = tokio::io::duplex(32);
+        let err = inner
+            .connect_typed(client)
+            .await
+            .expect_err("dial must fail closed");
+        let message = err.into_transport().to_string();
+        assert!(message.contains("cleartext ClientHello"), "{message}");
+        let mut buf = [0u8; 8];
+        let read = tokio::io::AsyncReadExt::read(&mut peer, &mut buf).await;
+        assert_eq!(
+            read.unwrap(),
+            0,
+            "dropping the dial must not have written a hello"
         );
     }
 }
