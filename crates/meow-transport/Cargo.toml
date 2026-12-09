@@ -45,6 +45,7 @@ boring-tls = ["tls", "reality"]
 reality = [
     "tls",
     "boring/mlkem",
+    "boring/mldsa",
     "dep:rand",
     "dep:x25519-dalek",
     "dep:subtle",

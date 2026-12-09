@@ -4066,6 +4066,24 @@ fn decode_raw_url_base64_lenient(s: &str) -> Option<Vec<u8>> {
     engine.decode(s).ok()
 }
 
+/// ML-DSA-65 public keys arrive as unpadded base64url (`pqv`, the same
+/// family as `pbk`) and sometimes as standard base64. Either alphabet is
+/// accepted; the length check is what decides the key is ML-DSA-65.
+#[cfg(feature = "vless")]
+fn decode_mldsa65_public_key(s: &str) -> Option<Vec<u8>> {
+    decode_raw_url_base64_lenient(s).or_else(|| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .ok()
+            .or_else(|| {
+                base64::engine::general_purpose::STANDARD_NO_PAD
+                    .decode(s)
+                    .ok()
+            })
+    })
+}
+
 /// Default the TLS ALPN by transport when the user configures none:
 /// WebSocket CDNs (notably Cloudflare) route on `http/1.1`; gRPC and h2 run
 /// on HTTP/2 and many servers — xray REALITY in particular — reject a client
@@ -4097,7 +4115,8 @@ fn drop_ech_under_reality(name: &str, tls: &mut meow_transport::tls::TlsConfig) 
 /// Parse VLESS `reality-opts` into transport-layer REALITY parameters.
 ///
 /// Matches mihomo's wire-facing fields: `public-key` is base64 RawURL X25519,
-/// `short-id` is hex-decoded and zero-padded to eight bytes, and
+/// `short-id` is hex-decoded and zero-padded to eight bytes,
+/// `mldsa65-verify` is the optional ML-DSA-65 public key, and
 /// `support-x25519mlkem768` offers an X25519MLKEM768 key share ahead of
 /// X25519. Omitted or null defaults to on: Xray REALITY servers >= 26.9.8
 /// divert a hello without the share, and an older server that understands
@@ -4189,6 +4208,33 @@ fn parse_vless_reality_opts(
         Some(value) => value.as_bool().unwrap_or(false),
     };
 
+    // Absent or null keeps the HMAC-only check. A present value that is
+    // not a 1952-byte ML-DSA-65 public key fails the node: dropping it
+    // would import a pinned server as an unpinned one.
+    let mldsa65_verify = match opts.get("mldsa65-verify") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let text = value.as_str().ok_or_else(|| {
+                "vless: reality-opts.mldsa65-verify must be a base64 ML-DSA-65 public key"
+                    .to_string()
+            })?;
+            let bytes = decode_mldsa65_public_key(text).ok_or_else(|| {
+                "vless: reality-opts.mldsa65-verify must be a base64 ML-DSA-65 public key"
+                    .to_string()
+            })?;
+            if bytes.len() != meow_transport::tls::MLDSA65_PUBLIC_KEY_LEN {
+                return Err(format!(
+                    "vless: reality-opts.mldsa65-verify must be {} bytes, got {}",
+                    meow_transport::tls::MLDSA65_PUBLIC_KEY_LEN,
+                    bytes.len()
+                ));
+            }
+            let mut key = Box::new([0u8; meow_transport::tls::MLDSA65_PUBLIC_KEY_LEN]);
+            key.copy_from_slice(&bytes);
+            Some(key)
+        }
+    };
+
     Ok(Some(meow_transport::tls::RealityConfig {
         public_key,
         short_id,
@@ -4196,6 +4242,7 @@ fn parse_vless_reality_opts(
         // The REALITY timestamp is a protocol field; ride the shared
         // protocol clock so `ntp:` offsets apply (issue #974).
         protocol_clock: Some(meow_common::protocol_now),
+        mldsa65_verify,
     }))
 }
 

@@ -572,7 +572,12 @@ fn parse_vless(rest: &str) -> Result<HashMap<String, Value>, String> {
         if let Some(sid) = params.get("sid") {
             reality.insert("short-id".to_string(), Value::String(sid.clone()));
         }
+        if let Some(pqv) = params.get("pqv").filter(|value| !value.is_empty()) {
+            reality.insert("mldsa65-verify".to_string(), Value::String(pqv.clone()));
+        }
         map.insert("reality-opts".to_string(), Value::Object(reality));
+    } else if params.get("pqv").is_some_and(|value| !value.is_empty()) {
+        return Err("vless link pqv requires security=reality".into());
     }
     apply_tls_common(&mut map, &params, false, "servername")?;
     apply_transport(&mut map, &params);
@@ -852,6 +857,23 @@ mod tests {
             reality.get("short-id").and_then(Value::as_str),
             Some("abcd")
         );
+        assert!(reality.get("mldsa65-verify").is_none());
+    }
+
+    #[test]
+    fn vless_pqv_is_the_mldsa65_public_key() {
+        let link = "vless://22222222-3333-4444-5555-666666666666@1.2.3.4:443\
+                    ?security=reality&pbk=PUBKEY&pqv=PQKEY#pq";
+        let node = single(link);
+        let reality = node.get("reality-opts").and_then(Value::as_object).unwrap();
+        assert_eq!(
+            reality.get("mldsa65-verify").and_then(Value::as_str),
+            Some("PQKEY")
+        );
+        let err =
+            parse_vless("22222222-3333-4444-5555-666666666666@1.2.3.4:443?security=tls&pqv=PQKEY")
+                .unwrap_err();
+        assert!(err.contains("pqv"), "{err}");
     }
 
     #[test]

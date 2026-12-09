@@ -3427,6 +3427,7 @@ async fn capture_t5_production_ch() -> Vec<u8> {
             short_id: SHORT_ID,
             support_x25519_mlkem768: false,
             protocol_clock: None,
+            mldsa65_verify: None,
         }),
         ..TlsConfig::new(REALITY_NAME)
     };

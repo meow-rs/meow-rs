@@ -88,6 +88,10 @@ pub enum EchOpts {
 
 /// REALITY client authentication parameters for TLS-based outbound proxies.
 ///
+/// Raw ML-DSA-65 public key size (FIPS 204). `reality-opts.mldsa65-verify`
+/// and a share link's `pqv` must decode to this many bytes.
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+
 /// Built by `meow-config` from `reality-opts:`. The public key is the server's
 /// X25519 public key, and `short_id` is the decoded, zero-padded short id.
 #[derive(Debug, Clone)]
@@ -95,6 +99,11 @@ pub struct RealityConfig {
     pub public_key: [u8; 32],
     pub short_id: [u8; 8],
     pub support_x25519_mlkem768: bool,
+    /// Server ML-DSA-65 public key from `reality-opts.mldsa65-verify` /
+    /// share-link `pqv`. `None` keeps the HMAC-only REALITY check. `Some`
+    /// requires the leaf's first extension to be a signature over
+    /// `HMAC-SHA512(authKey, ed25519_pub || ClientHello || ServerHello)`.
+    pub mldsa65_verify: Option<Box<[u8; MLDSA65_PUBLIC_KEY_LEN]>>,
     /// Clock for the REALITY auth-payload timestamp. `meow-config` sets
     /// this to the daemon's protocol clock (`meow_common::protocol_now`)
     /// so an `ntp:`-observed offset reaches the one protocol field a

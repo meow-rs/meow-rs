@@ -33,7 +33,7 @@ use crate::{
         build_client_hello, HelloParams, HelloProfile, EXT_KEY_SHARE, GROUP_X25519,
         GROUP_X25519_MLKEM768,
     },
-    tls::{RealityConfig, TlsConfig},
+    tls::{RealityConfig, TlsConfig, MLDSA65_PUBLIC_KEY_LEN},
     Result, Stream, Transport, TransportError,
 };
 
@@ -448,7 +448,13 @@ async fn reality_handshake(
 
     let leaf_cert =
         leaf_cert.ok_or_else(|| TransportError::Tls("Reality TLS: missing certificate".into()))?;
-    let ed25519_pubkey = verify_reality_certificate(&leaf_cert, &reality_auth_key)?;
+    let ed25519_pubkey = verify_reality_certificate(
+        &leaf_cert,
+        &reality_auth_key,
+        &client_hello,
+        &server_hello,
+        reality.mldsa65_verify.as_deref(),
+    )?;
     let certificate_verify = certificate_verify
         .ok_or_else(|| TransportError::Tls("Reality TLS: missing CertificateVerify".into()))?;
     verify_certificate_verify_ed25519(
@@ -1259,23 +1265,51 @@ fn parse_leaf_certificate(body: &[u8]) -> Result<Vec<u8>> {
     Ok(cert)
 }
 
-fn verify_reality_certificate(cert_der: &[u8], auth_key: &[u8; 32]) -> Result<[u8; 32]> {
+fn verify_reality_certificate(
+    cert_der: &[u8],
+    auth_key: &[u8; 32],
+    client_hello: &[u8],
+    server_hello: &[u8],
+    mldsa65_verify: Option<&[u8; MLDSA65_PUBLIC_KEY_LEN]>,
+) -> Result<[u8; 32]> {
     let Some((ed25519_pubkey, cert_signature)) = extract_ed25519_cert_parts(cert_der) else {
         return Err(TransportError::Tls(
             "Reality authentication failed: leaf certificate is not Ed25519".into(),
         ));
     };
+    // Xray's `VerifyPeerCertificate` sums the Ed25519 HMAC without resetting,
+    // then writes the raw ClientHello and ServerHello into the same HMAC
+    // when `Mldsa65Verify` is set. `Sum` does not clear that state.
     let mut h = <HmacSha512 as Mac>::new_from_slice(auth_key)
         .map_err(|e| TransportError::Tls(format!("Reality HMAC-SHA512 init: {e}")))?;
     h.update(&ed25519_pubkey);
-    let expected = h.finalize().into_bytes();
-    if expected.as_slice() == cert_signature.as_slice() {
-        Ok(ed25519_pubkey)
-    } else {
-        Err(TransportError::Tls(
+    let expected = h.clone().finalize().into_bytes();
+    if expected.as_slice() != cert_signature.as_slice() {
+        return Err(TransportError::Tls(
             "Reality authentication failed: certificate signature HMAC mismatch".into(),
-        ))
+        ));
     }
+    let Some(pinned) = mldsa65_verify else {
+        return Ok(ed25519_pubkey);
+    };
+    let Some(extension) = first_cert_extension_value(cert_der) else {
+        return Err(TransportError::Tls(
+            "Reality authentication failed: ML-DSA-65 signature extension is missing".into(),
+        ));
+    };
+    h.update(client_hello);
+    h.update(server_hello);
+    let digest = h.finalize().into_bytes();
+    let key = boring::mldsa::MlDsaPublicKey::from_slice(boring::mldsa::Algorithm::MlDsa65, pinned)
+        .map_err(|e| {
+            TransportError::Tls(format!(
+                "Reality authentication failed: ML-DSA-65 public key: {e}"
+            ))
+        })?;
+    key.verify(digest.as_slice(), &extension).map_err(|_| {
+        TransportError::Tls("Reality authentication failed: ML-DSA-65 signature mismatch".into())
+    })?;
+    Ok(ed25519_pubkey)
 }
 
 struct ParsedCertificateVerify {
@@ -1360,6 +1394,59 @@ fn extract_ed25519_cert_parts(cert: &[u8]) -> Option<([u8; 32], Vec<u8>)> {
     let spki = *children.get(base + 5)?;
     let pubkey = extract_ed25519_spki(spki.value)?;
     Some((pubkey, sig.value[1..].to_vec()))
+}
+
+/// Contents of the first certificate extension (`x509.Extensions[0].Value`).
+/// Xray REALITY writes the ML-DSA-65 signature there and the client checks
+/// that slot, not an OID.
+fn first_cert_extension_value(cert: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0;
+    let cert_seq = der_read(cert, &mut pos)?;
+    if cert_seq.tag != 0x30 {
+        return None;
+    }
+    let mut cpos = 0;
+    let tbs = der_read(cert_seq.value, &mut cpos)?;
+    if tbs.tag != 0x30 {
+        return None;
+    }
+    let mut tpos = 0;
+    while tpos < tbs.value.len() {
+        let child = der_read(tbs.value, &mut tpos)?;
+        if child.tag != 0xa3 {
+            continue;
+        }
+        let mut epos = 0;
+        let extensions = der_read(child.value, &mut epos)?;
+        if extensions.tag != 0x30 || epos != child.value.len() {
+            return None;
+        }
+        let mut xpos = 0;
+        let first = der_read(extensions.value, &mut xpos)?;
+        if first.tag != 0x30 {
+            return None;
+        }
+        return extension_octet_value(first.value);
+    }
+    None
+}
+
+fn extension_octet_value(ext: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0;
+    let oid = der_read(ext, &mut pos)?;
+    if oid.tag != 0x06 {
+        return None;
+    }
+    let next = der_read(ext, &mut pos)?;
+    let octet = if next.tag == 0x01 {
+        der_read(ext, &mut pos)?
+    } else {
+        next
+    };
+    if octet.tag != 0x04 || pos != ext.len() {
+        return None;
+    }
+    Some(octet.value.to_vec())
 }
 
 fn extract_ed25519_spki(spki_value: &[u8]) -> Option<[u8; 32]> {
@@ -1946,6 +2033,7 @@ mod tests {
             short_id: [1, 2, 3, 4, 5, 6, 7, 8],
             support_x25519_mlkem768: false,
             protocol_clock: None,
+            mldsa65_verify: None,
         };
         let random = [7u8; 32];
         let client_public = [3u8; 32];
@@ -2157,6 +2245,14 @@ mod tests {
     /// `BIT STRING` containing `signature`, just enough for
     /// `extract_ed25519_cert_parts` / `verify_reality_certificate`.
     fn build_test_ed25519_cert(pubkey: &[u8; 32], signature: &[u8]) -> Vec<u8> {
+        build_test_ed25519_cert_ext(pubkey, signature, None)
+    }
+
+    fn build_test_ed25519_cert_ext(
+        pubkey: &[u8; 32],
+        signature: &[u8],
+        extension_value: Option<&[u8]>,
+    ) -> Vec<u8> {
         let oid = der(0x06, &[0x2b, 0x65, 0x70]); // 1.3.101.112 (Ed25519)
         let alg = der(0x30, &oid);
         let mut spki_bits = vec![0u8]; // unused-bits count
@@ -2176,6 +2272,14 @@ mod tests {
         tbs_body.extend_from_slice(&der(0x30, &[])); // validity
         tbs_body.extend_from_slice(&der(0x30, &[])); // subject
         tbs_body.extend_from_slice(&spki);
+        if let Some(extension) = extension_value {
+            // [3] EXPLICIT Extensions, one Extension whose OCTET STRING is
+            // the ML-DSA-65 signature. OID is unused; Xray checks slot 0.
+            let mut ext_body = der(0x06, &[0x2a, 0x03]);
+            ext_body.extend_from_slice(&der(0x04, extension));
+            let extensions = der(0x30, &der(0x30, &ext_body));
+            tbs_body.extend_from_slice(&der(0xa3, &extensions));
+        }
         let tbs = der(0x30, &tbs_body);
 
         let mut sig_bits = vec![0u8]; // unused-bits count
@@ -2200,7 +2304,8 @@ mod tests {
         let pubkey = [0x22u8; 32];
         let sig = reality_cert_hmac(&auth_key, &pubkey);
         let cert = build_test_ed25519_cert(&pubkey, &sig);
-        verify_reality_certificate(&cert, &auth_key).expect("authentic Reality cert must verify");
+        verify_reality_certificate(&cert, &auth_key, &[], &[], None)
+            .expect("authentic Reality cert must verify");
     }
 
     #[test]
@@ -2210,13 +2315,88 @@ mod tests {
 
         // Garbage signature is rejected.
         let cert = build_test_ed25519_cert(&pubkey, &[0u8; 64]);
-        assert!(verify_reality_certificate(&cert, &auth_key).is_err());
+        assert!(verify_reality_certificate(&cert, &auth_key, &[], &[], None).is_err());
 
         // A correctly-formed cert verified against the wrong auth key is
         // rejected — this is the anti-MITM property.
         let sig = reality_cert_hmac(&auth_key, &pubkey);
         let cert_ok = build_test_ed25519_cert(&pubkey, &sig);
-        assert!(verify_reality_certificate(&cert_ok, &[0x99u8; 32]).is_err());
+        assert!(verify_reality_certificate(&cert_ok, &[0x99u8; 32], &[], &[], None).is_err());
+    }
+
+    #[test]
+    fn verify_reality_certificate_checks_mldsa65_when_pinned() {
+        assert_eq!(
+            MLDSA65_PUBLIC_KEY_LEN,
+            boring::mldsa::Algorithm::MlDsa65.public_key_bytes()
+        );
+        let auth_key = [0x11u8; 32];
+        let pubkey = [0x22u8; 32];
+        let client_hello = [0x01u8, 0, 0, 1, 0xab];
+        let server_hello = [0x02u8, 0, 0, 1, 0xcd];
+        let (public, private) =
+            boring::mldsa::MlDsaPrivateKey::generate(boring::mldsa::Algorithm::MlDsa65)
+                .expect("ML-DSA-65 key");
+        let encoded = public.to_bytes().expect("encode public key");
+        let mut pinned = Box::new([0u8; MLDSA65_PUBLIC_KEY_LEN]);
+        pinned.copy_from_slice(&encoded);
+
+        let mut mac = <HmacSha512 as Mac>::new_from_slice(&auth_key).unwrap();
+        mac.update(&pubkey);
+        mac.update(&client_hello);
+        mac.update(&server_hello);
+        let digest = mac.finalize().into_bytes();
+        let signature = private.sign(digest.as_slice()).expect("sign");
+        let hmac_sig = reality_cert_hmac(&auth_key, &pubkey);
+        let cert = build_test_ed25519_cert_ext(&pubkey, &hmac_sig, Some(&signature));
+        verify_reality_certificate(
+            &cert,
+            &auth_key,
+            &client_hello,
+            &server_hello,
+            Some(&pinned),
+        )
+        .expect("pinned ML-DSA-65 signature must verify");
+
+        let truncated = build_test_ed25519_cert_ext(&pubkey, &hmac_sig, Some(&[0u8; 8]));
+        let err = verify_reality_certificate(
+            &truncated,
+            &auth_key,
+            &client_hello,
+            &server_hello,
+            Some(&pinned),
+        )
+        .expect_err("truncated signature");
+        assert!(err.to_string().contains("ML-DSA-65"), "{err}");
+
+        let missing = build_test_ed25519_cert(&pubkey, &hmac_sig);
+        let err = verify_reality_certificate(
+            &missing,
+            &auth_key,
+            &client_hello,
+            &server_hello,
+            Some(&pinned),
+        )
+        .expect_err("missing extension");
+        assert!(err.to_string().contains("extension is missing"), "{err}");
+
+        verify_reality_certificate(&missing, &auth_key, &client_hello, &server_hello, None)
+            .expect("an unset pin keeps the HMAC-only path");
+
+        let (other, _) =
+            boring::mldsa::MlDsaPrivateKey::generate(boring::mldsa::Algorithm::MlDsa65)
+                .expect("second key");
+        let mut wrong = Box::new([0u8; MLDSA65_PUBLIC_KEY_LEN]);
+        wrong.copy_from_slice(&other.to_bytes().expect("encode"));
+        let err = verify_reality_certificate(
+            &cert,
+            &auth_key,
+            &client_hello,
+            &server_hello,
+            Some(&wrong),
+        )
+        .expect_err("wrong public key");
+        assert!(err.to_string().contains("signature mismatch"), "{err}");
     }
 
     #[test]
@@ -2369,6 +2549,7 @@ mod tests {
             short_id: [1, 2, 3, 4, 5, 6, 7, 8],
             support_x25519_mlkem768: false,
             protocol_clock: None,
+            mldsa65_verify: None,
         };
         let random = [7u8; 32];
         let client_public = [3u8; 32];
@@ -3324,6 +3505,7 @@ mod tests {
             short_id: [1, 2, 3, 4, 5, 6, 7, 8],
             support_x25519_mlkem768: false,
             protocol_clock: None,
+            mldsa65_verify: None,
         };
 
         let server_task = tokio::spawn(async move {
@@ -3467,6 +3649,7 @@ mod tests {
             short_id,
             support_x25519_mlkem768: hybrid,
             protocol_clock: None,
+            mldsa65_verify: None,
         };
 
         let server_task = tokio::spawn(async move {
@@ -3672,6 +3855,7 @@ mod tests {
             short_id: [1, 2, 3, 4, 5, 6, 7, 8],
             support_x25519_mlkem768: false,
             protocol_clock: None,
+            mldsa65_verify: None,
         };
 
         let server_task = tokio::spawn(async move {
