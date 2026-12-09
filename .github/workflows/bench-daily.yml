@@ -42,15 +42,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: bench-daily-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: bench-daily-${{ runner.os }}-
+          key: bench-daily
+          cache-on-failure: true
 
       - name: Build release binaries
         run: cargo build --release -p meow-app -p meow-bench
@@ -85,16 +81,17 @@ jobs:
         shell: bash
         env:
           DURATION: ${{ github.event.inputs.duration || '30' }}
+          SKIP_BUILD: "1"
           # bench.sh uses `gh release download` to fetch the Go mihomo binary
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p target/bench
-          # The whole target/ dir is cache-restored — drop stale results
-          # so a failed run can't publish yesterday's numbers as today's
-          # artifact (the summary/upload steps below run `if: always()`).
+          # Drop stale results before running so a failed run never publishes
+          # previous numbers as today's artifact (`if: always()` below).
           rm -f target/bench/results.json target/bench/results.md \
             target/bench/reload.json target/bench/idle.json \
-            target/bench/steady.json target/bench/criterion.txt
+            target/bench/steady.json target/bench/criterion.txt \
+            target/bench/compare.txt
           bash bench.sh | tee target/bench/results.md
 
       # Criterion micro-benches (#558): meow-trie / meow-rules / meow-tunnel
@@ -116,27 +113,12 @@ jobs:
             -- --warm-up-time 1 --measurement-time 3 --sample-size 20 \
             | tee target/bench/criterion.txt
 
-      - name: Publish results to run summary
-        if: always()
-        run: |
-          {
-            echo "## Daily benchmark — $(date -u +%F)"
-            echo ""
-            echo '```'
-            cat target/bench/results.md
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Fetch recent runs for day-over-day compare
         # Best-effort: a gh API blip must not fail the benchmark itself.
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # $RUNNER_TEMP, not target/: the actions/cache above persists the
-          # whole target/ dir, so prev/ under it would accumulate run dirs
-          # from days ago and silently widen the median baseline past the
-          # intended 5 most-recent runs.
           PREV="$RUNNER_TEMP/bench-prev"
           # Rebuild from scratch: hosted runners give a fresh temp per
           # job, but self-hosted runners may reuse it — never accumulate.
@@ -144,10 +126,9 @@ jobs:
           gh run list --workflow "Daily Benchmark" --repo "$GITHUB_REPOSITORY" \
             --branch "$GITHUB_REF_NAME" --status success --limit 5 \
             --json databaseId,attempt --jq '.[] | "\(.databaseId) \(.attempt)"' | while read -r id attempt; do
-            # Artifact names carry the run's final attempt number. Download
-            # exactly that artifact rather than globbing every retried attempt.
+            # Artifact directory name matches compare.py's ARTIFACT_DIR_RE.
             gh run download "$id" --repo "$GITHUB_REPOSITORY" \
-              -n "bench-daily-$id-$attempt" -D "$PREV/$id" </dev/null 2>/dev/null || true
+              -n "bench-daily-$id-$attempt" -D "$PREV/bench-daily-$id-$attempt" </dev/null 2>/dev/null || true
           done
 
       - name: Check regression vs recent daily runs
@@ -157,13 +138,37 @@ jobs:
         # compare.py emits regression workflow annotations itself and exits
         # nonzero only for execution errors, which must fail loudly here. The
         # fixed hosted anchor is informational and still compared with empty history.
+        shell: bash
         run: |
           if [ ! -f target/bench/results.json ]; then
             echo "no results.json (bench run failed upstream); skipping compare"
           else
             python3 bench/compare.py "$RUNNER_TEMP/bench-prev" target/bench/results.json --threshold 0.20 \
-              --anchor bench/hosted-anchor.json
+              --anchor bench/hosted-anchor.json | tee target/bench/compare.txt
           fi
+
+      - name: Publish results to run summary
+        if: always()
+        run: |
+          {
+            echo "## Daily benchmark — $(date -u +%F)"
+            echo ""
+            if [ -f target/bench/results.md ]; then
+              echo '```'
+              cat target/bench/results.md
+              echo '```'
+            else
+              echo "_Benchmark harness did not produce results.md._"
+            fi
+            if [ -f target/bench/compare.txt ]; then
+              echo ""
+              echo "### Day-over-day comparison"
+              echo ""
+              echo '```'
+              cat target/bench/compare.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload results
         uses: actions/upload-artifact@v4
@@ -180,4 +185,5 @@ jobs:
             target/bench/idle.json
             target/bench/steady.json
             target/bench/criterion.txt
+            target/bench/compare.txt
           retention-days: 90

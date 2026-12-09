@@ -368,20 +368,33 @@ fn ensure_udp_port_free(addr: SocketAddr, what: &str) -> anyhow::Result<()> {
 }
 
 /// Spawn the proxy under test with bench-standard stdio (quiet stdout,
-/// inherited stderr so config rejection is never silent).
-fn spawn_meow(
+/// inherited stderr so config rejection is never silent), optionally
+/// pinning its home directory via `-d`.
+fn spawn_meow_with_home(
     binary: &Path,
     binary_arg: &str,
+    home_dir: Option<&Path>,
     config: &Path,
 ) -> anyhow::Result<std::process::Child> {
-    Command::new(binary)
-        .arg(binary_arg)
+    let mut cmd = Command::new(binary);
+    if let Some(dir) = home_dir {
+        cmd.arg("-d").arg(dir);
+    }
+    cmd.arg(binary_arg)
         .arg(config.as_os_str())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| anyhow::anyhow!("failed to start {}: {e}", binary.display()))
+}
+
+fn spawn_meow(
+    binary: &Path,
+    binary_arg: &str,
+    config: &Path,
+) -> anyhow::Result<std::process::Child> {
+    spawn_meow_with_home(binary, binary_arg, None, config)
 }
 
 async fn wait_for_udp_port_guarded(
@@ -1284,7 +1297,12 @@ async fn run_reload_test(args: &Args) -> anyhow::Result<()> {
     }
     debug_assert!(swapped, "probe rule line guaranteed by the check above");
     let alt_dir = tempfile::tempdir()?;
+    // Keep both A and B inside the proxy's `-d` home directory so `PUT /configs`
+    // path-containment validation accepts alternating reloads without touching
+    // the user's default `~/.config/meow`.
+    let config_a_path = alt_dir.path().join("config-bench-reload-a.yaml");
     let alt_path = alt_dir.path().join("config-bench-reload-b.yaml");
+    std::fs::write(&config_a_path, &config_text)?;
     std::fs::write(&alt_path, alt_text)?;
 
     // Free-port checks before binding anything — a squatter on the
@@ -1296,10 +1314,11 @@ async fn run_reload_test(args: &Args) -> anyhow::Result<()> {
     let (echo_addr, echo_handle) = echo_server::start_echo_server().await?;
     let (_probe_echo_addr, probe_echo_handle) =
         echo_server::start_echo_server_on(probe_addr).await?;
-    let mut child = ChildGuard::new(spawn_meow(
+    let mut child = ChildGuard::new(spawn_meow_with_home(
         &args.rust_binary,
         &args.binary_arg,
-        &args.reload_config,
+        Some(alt_dir.path()),
+        &config_a_path,
     )?);
 
     wait_for_port_guarded(
@@ -1320,7 +1339,7 @@ async fn run_reload_test(args: &Args) -> anyhow::Result<()> {
             probe_addr,
             api: api_addr,
         },
-        &args.reload_config,
+        &config_a_path,
         &alt_path,
         args.duration,
         args.concurrency,
