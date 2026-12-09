@@ -38,4 +38,4 @@ Collated from engineer completion reports on branch `refactor/cleanup-2026-05`.
 | #41 M2.lints-deny | Lint enforcement | 9 alloc lints at `warn` | 10 lints at `deny` (incl. redundant_clone) | — | — |
 
 The full ADR-0006/0007/0008/0011 gauntlet results (throughput, binary size, dhat re-run) are in
-[m2-exit-summary.md](m2-exit-summary.md) — produced by QA task #43 at M2 close.
+[m2-exit-local.md](m2-exit-local.md).

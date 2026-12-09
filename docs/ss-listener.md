@@ -171,7 +171,7 @@ take the replay window down inside the 30 s header-timestamp tolerance).
 build and the release binaries include it. It costs about 200 KiB of a
 stripped x86_64 binary, since `full` already links the `shadowsocks` crate
 for the `ss` outbound. The `minimal` bundle leaves it out: there it would
-take half the room left under the 8 MiB aarch64 cap (ADR-0007). A build
+take half the room left under the 8.5 MiB aarch64 cap (ADR-0007). A build
 without the feature, such as `minimal`, fails `-t` and startup on a
 `type: shadowsocks` listener and names the feature;
 `--no-default-features --features minimal,listener-shadowsocks` adds it

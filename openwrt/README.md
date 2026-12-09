@@ -1,8 +1,8 @@
 # OpenWrt packaging
 
 Packaging sources for the official OpenWrt `.ipk` and `.apk` release artifacts
-(issues [#284](https://github.com/madeye/meow-rs/issues/284) and
-[#466](https://github.com/madeye/meow-rs/issues/466)).
+(issues [#284](https://github.com/meow-rs/meow-rs/issues/284) and
+[#466](https://github.com/meow-rs/meow-rs/issues/466)).
 
 - `build-ipk.sh` — assembles opkg-format `.ipk` packages from a prebuilt
   static musl binary, without the OpenWrt SDK. Run with no arguments for

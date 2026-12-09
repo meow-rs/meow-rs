@@ -4,7 +4,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-meow-rs is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. It provides rule-based tunneling with support for multiple proxy protocols (Shadowsocks, Trojan, Direct, Reject), transparent proxy (nftables/pf), DNS with snooping (IP→domain reverse table), and a REST API for runtime control. Licensed under MIT.
+meow-rs is a Rust implementation of the [mihomo](https://github.com/MetaCubeX/mihomo) (Clash Meta) proxy kernel. It provides rule-based tunneling with support for multiple proxy protocols (Shadowsocks, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject), transparent proxy (nftables/pf) and TUN, DNS with snooping/FakeIP/DoH/DoT/DoQ, and a REST API for runtime control. Licensed under MIT.
 
 ## Build Commands
 
@@ -144,18 +144,27 @@ Listeners (HTTP/SOCKS5/Mixed/TProxy/TUN/WireGuard/AnyTLS/VLESS)
 
 ### Workspace Crates
 
+The workspace has 17 crates:
+
 | Crate | Purpose |
 |-------|---------|
 | `meow-common` | Core traits and types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`) — the "contracts" crate |
 | `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-proxy` | Proxy protocol implementations (SS, Trojan, Direct, Reject) and groups (Selector, URLTest, Fallback) |
-| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, process, logic composition) |
-| `meow-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), UDP server |
-| `meow-tunnel` | Core routing engine: TCP/UDP relay, rule matching dispatch, connection statistics |
-| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy, plus feature-gated TUN, WireGuard, AnyTLS and VLESS Vision/REALITY server inbounds) |
-| `meow-config` | YAML configuration parsing into typed structs |
-| `meow-api` | REST API server (Axum) for proxies, rules, connections, configs, traffic, DNS query |
-| `meow-app` | CLI entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API |
+| `meow-anytls` | Vendored `anytls-rs` fork (lib name `anytls_rs`) for `Stream::close()`, gated behind `anytls` |
+| `meow-lwip` | Vendored `lwip` fork (lib name `lwip`) for TUN TCP/UDP stack, gated behind `listener-tun` |
+| `meow-wireguard` | Vendored `boringtun` fork (Noise handshake + packet framing) over workspace RustCrypto |
+| `meow-wgstack` | Shared smoltcp/Tokio plumbing for WireGuard outbound and inbound listeners |
+| `meow-transport` | Composable stream transports — BoringSSL TLS/ECH/uTLS, REALITY, WebSocket, gRPC, HTTP/2, HTTP Upgrade |
+| `meow-proxy` | Proxy protocol adapters (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, TrustTunnel, HTTP, SOCKS5, Direct, Reject) and groups (Selector, URLTest, Fallback, LoadBalance, Relay) |
+| `meow-rules` | Rule matching engine and parser (domain, IP-CIDR, GeoIP, GeoSite, ASN, process, logic composition) |
+| `meow-dns` | DNS resolver, cache, DNS snooping (IP→domain reverse table), FakeIP, DoH/DoT/DoQ, UDP/TCP server |
+| `meow-tunnel` | Core routing engine: TCP/UDP relay, compiled rule IR dispatch, connection statistics |
+| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/Redir, plus feature-gated TUN, Shadowsocks, WireGuard, AnyTLS, and VLESS Vision/REALITY server inbounds) |
+| `meow-config` | YAML configuration parsing, validation, subscriptions, and proxy/rule providers |
+| `meow-api` | REST API server (Axum) for proxies, rules, connections, configs, traffic, DNS query, and embedded UI |
+| `meow-app` | Daemon entry point (`main.rs`) — wires config → tunnel → listeners → DNS → API |
+| `meow-bench` | Standalone benchmark harness (`publish = false`) |
+| `meow-cli` | Companion CLI for controlling a running `meow` daemon over its REST API (`publish = false`) |
 
 ### Startup Flow
 
@@ -187,7 +196,8 @@ Feature-gated server inbounds live in `meow-listener`: WireGuard (`listener-wire
 ## Key Dependencies
 
 - **Async runtime**: tokio (multi-threaded)
-- **Proxy protocols**: `shadowsocks` crate for SS; `tokio-rustls`/`rustls` for Trojan TLS
-- **DNS**: `hickory-resolver`/`hickory-server`/`hickory-proto`
+- **TLS / crypto**: BoringSSL (`meow-transport::tls::TlsLayer`, `boring`/`tokio-boring`, plus `quiche` with `boringssl-boring-crate` for QUIC); `rustls` is dev-dependencies only
+- **Proxy protocols**: `shadowsocks` crate for SS; TLS for Trojan/VLESS/VMess/HTTP/SOCKS5 goes through `meow-transport`
+- **DNS**: `hickory-proto` (in-tree client, resolver, FakeIP, and server)
 - **Web framework**: axum + tower
 - **GeoIP**: `maxminddb`

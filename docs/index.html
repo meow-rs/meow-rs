@@ -341,11 +341,11 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
         <div class="row"><span>Idle memory (typ.)</span><span class="v"><b>~9 MB</b><span class="dv">lean</span></span></div>
         <div class="row"><span>Per active connection</span><span class="v"><b>~35 KB</b><span class="dv">steady</span></span></div>
         <div class="row zero"><span>Allocations, hot path</span><span class="v"><b>0</b><span class="dv">0%</span></span></div>
-        <div class="row"><span>Workspace crates</span><span class="v"><b>12</b></span></div>
-        <div class="row"><span>Proxy protocols</span><span class="v"><b>10</b></span></div>
+        <div class="row"><span>Workspace crates</span><span class="v"><b>17</b></span></div>
+        <div class="row"><span>Proxy protocols</span><span class="v"><b>12+</b></span></div>
         <div class="row thick"><span>Telemetry / phone-home</span><span class="v"><b>0</b><span class="dv">none</span></span></div>
       </div>
-      <p class="ing"><b>Ingredients:</b> Rust, Tokio, rustls, hickory-dns, Axum, tower — and a great deal of open-source goodness. <b>Contains:</b> network sockets. <b>Free from:</b> garbage collectors, telemetry, vendor lock-in.</p>
+      <p class="ing"><b>Ingredients:</b> Rust, Tokio, BoringSSL, hickory-proto, Axum, tower — and a great deal of open-source goodness. <b>Contains:</b> network sockets. <b>Free from:</b> garbage collectors, telemetry, vendor lock-in.</p>
       <div class="barcode" aria-hidden="true" id="barcode"></div>
       <p class="foot">* Percent Daily Value is a joke. Measured on aarch64: stripped static binary ~6&nbsp;MiB, idle RSS ~9&nbsp;MB, ~35&nbsp;KB per connection at steady state. Your mileage varies with traffic. MIT.</p>
     </div>
@@ -482,7 +482,7 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
 <section class="crates">
   <div class="wrap">
     <div class="sec-head rv">
-      <span class="eyebrow">Twelve clean cuts</span>
+      <span class="eyebrow">Seventeen clean cuts</span>
       <h2 class="title">A workspace, broken down.</h2>
     </div>
     <div class="rv">
@@ -491,16 +491,21 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
       <tbody>
         <tr><td>meow-common</td><td>Core traits &amp; types — ProxyAdapter, Rule, Metadata, ProxyHealth</td></tr>
         <tr><td>meow-trie</td><td>Domain trie for fast pattern matching</td></tr>
-        <tr><td>meow-transport</td><td>TLS (rustls + BoringSSL ECH), WebSocket, gRPC, H2, HTTPUpgrade</td></tr>
-        <tr><td>meow-proxy</td><td>Protocols (SS, Trojan, VLESS …) &amp; groups (Selector, URLTest, Fallback, Relay)</td></tr>
+        <tr><td>meow-anytls</td><td>Vendored <code>anytls-rs</code> fork with <code>Stream::close()</code> support</td></tr>
+        <tr><td>meow-lwip</td><td>Vendored lwIP stack bindings for TUN TCP/UDP handling</td></tr>
+        <tr><td>meow-wireguard</td><td>Vendored <code>boringtun</code> Noise handshake and WireGuard framing</td></tr>
+        <tr><td>meow-wgstack</td><td>Shared smoltcp/Tokio plumbing for WireGuard outbound &amp; inbound</td></tr>
+        <tr><td>meow-transport</td><td>BoringSSL TLS (ECH + uTLS), REALITY, WebSocket, gRPC, H2, HTTPUpgrade</td></tr>
+        <tr><td>meow-proxy</td><td>Protocols (SS, Trojan, VLESS, VMess, Hysteria2, Snell, AnyTLS, WG, MASQUE, TrustTunnel …) &amp; groups</td></tr>
         <tr><td>meow-rules</td><td>Rule matching engine &amp; parser with logic composition</td></tr>
-        <tr><td>meow-dns</td><td>Resolver, cache, snooping (IP→domain), FakeIP, UDP server</td></tr>
+        <tr><td>meow-dns</td><td>Resolver, cache, snooping (IP→domain), FakeIP, DoH/DoT/DoQ, UDP/TCP server</td></tr>
         <tr><td>meow-tunnel</td><td>Core routing engine, TCP/UDP relay, connection statistics</td></tr>
-        <tr><td>meow-listener</td><td>Inbound handlers — Mixed / HTTP / SOCKS5 / TProxy</td></tr>
-        <tr><td>meow-config</td><td>YAML parsing, subscription fetcher, proxy providers</td></tr>
+        <tr><td>meow-listener</td><td>Inbound handlers — Mixed / HTTP / SOCKS5 / TProxy / TUN &amp; feature-gated server inbounds</td></tr>
+        <tr><td>meow-config</td><td>YAML parsing, subscription fetcher, proxy &amp; rule providers</td></tr>
         <tr><td>meow-api</td><td>REST API (Axum) + embedded web dashboard</td></tr>
-        <tr><td>meow-app</td><td>CLI entry point — health checks, subscription refresh, geodata</td></tr>
-        <tr><td>meow-bench</td><td>Standalone benchmark binary (throughput, latency, conn-rate, DNS, memory, reload, idle/steady footprint, proxied via sing-box)</td></tr>
+        <tr><td>meow-app</td><td>Daemon entry point — health checks, subscription refresh, geodata</td></tr>
+        <tr><td>meow-bench</td><td>Standalone benchmark binary (throughput, latency, conn-rate, DNS, memory, reload, footprint)</td></tr>
+        <tr><td>meow-cli</td><td>Companion CLI for controlling a running daemon over its REST API</td></tr>
       </tbody>
     </table>
     </div>
@@ -515,7 +520,7 @@ h2.title{font-family:var(--display);font-weight:700;font-size:clamp(1.7rem,3.4vw
       <h2 class="title">From clone to connected.</h2>
     </div>
     <div class="steps">
-      <div class="step rv"><h3>Build</h3><p>Requires Rust 1.89+.</p><pre>cargo build --release</pre></div>
+      <div class="step rv"><h3>Build</h3><p>Requires Rust 1.91+.</p><pre>cargo build --release</pre></div>
       <div class="step rv"><h3>Configure</h3><p>Copy the example and add your servers.</p><pre>cp config.example.yaml \
    config.yaml</pre></div>
       <div class="step rv"><h3>Run</h3><p>Start it, then open the dashboard.</p><pre>./target/release/meow \

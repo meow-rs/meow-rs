@@ -2,7 +2,7 @@
 
 Status: Draft (pm 2026-04-18)
 Spec: `docs/specs/metrics-prometheus.md`
-ADR: [ADR-0004](../adr/0004-metrics-cardinality-constraints.md) — label classification and cardinality caps
+ADR: [ADR-0004](../adr/0004-metrics-cardinality.md) — label classification and cardinality caps
 Owner: qa
 Unblocks: engineer task #18 (M1.H-2: Prometheus /metrics endpoint)
 

@@ -395,7 +395,7 @@ to every [release](https://github.com/meow-rs/meow-rs/releases). See
 [docs/openwrt.md](docs/openwrt.md).
 
 **Alpha builds (unstable):** every push to `main` refreshes the rolling
-[`Prerelease-Alpha`](https://github.com/madeye/meow-rs/releases/tag/Prerelease-Alpha)
+[`Prerelease-Alpha`](https://github.com/meow-rs/meow-rs/releases/tag/Prerelease-Alpha)
 prerelease with binaries for all release targets plus OpenWrt `.ipk`s
 (`meow-alpha-<sha7>-<target>.*`), so you can try current `main` without
 compiling. These builds are untested and may break; `meow -v` reports
@@ -575,10 +575,11 @@ bash tests/test_tproxy_docker.sh
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). In short: meow-rs is a client-only
-kernel (no server-side features), new features and config keys should follow
-mihomo mainline, and every PR must pass the full CI test bar and respect the
-ADRs in [`docs/adr/`](docs/adr/).
+See [CONTRIBUTING.md](CONTRIBUTING.md). In short: meow-rs is a client-first
+kernel (feature-gated server inbounds live in `full` and stay out of `minimal`;
+multi-tenant server management is out of scope), new features and config keys
+should follow mihomo mainline, and every PR must pass the full CI test bar and
+respect the ADRs in [`docs/adr/`](docs/adr/).
 
 ## License
 

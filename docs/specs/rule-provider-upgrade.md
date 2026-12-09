@@ -145,7 +145,7 @@ blindly from this spec; the upstream source is the authoritative format spec.
 
 ### Atomic refresh
 
-> **Superseded by [#327](https://github.com/madeye/meow-rs/issues/327)** —
+> **Superseded by [#327](https://github.com/meow-rs/meow-rs/issues/327)** —
 > `arc-swap` was dropped from the workspace: its atomic-ordering correctness
 > on weak-memory targets (ARM) has no formal proof and upstream has
 > reproducible UAF/data-race reports
