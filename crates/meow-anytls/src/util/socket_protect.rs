@@ -6,9 +6,9 @@
 //! deadlock. Android exposes a per-fd hook for this:
 //! `android.net.VpnService.protect(int fd)`. This module is the single
 //! place a host VPN can install that hook; the client-side dial sites in
-//! [`crate::client`] go through [`connect_tcp`] / [`bind_udp`], which
-//! call the installed protector before `connect()` / `bind()` so the very
-//! first SYN / UDP datagram already bypasses the tunnel.
+//! [`crate::client`] go through [`connect_tcp`], which
+//! calls the installed protector before `connect()` so the very
+//! first SYN already bypasses the tunnel.
 //!
 //! The module also hosts the two dialer hooks the client can reach its
 //! server through: [`TcpDialer`], a process-wide replacement for the
@@ -17,13 +17,13 @@
 //! through another proxy for `dialer-proxy` chaining).
 //!
 //! The protector trait and global setter are compiled only on Android. On
-//! every other target [`connect_tcp`] / [`bind_udp`] degrade to the same
+//! every other target [`connect_tcp`] degrades to the same
 //! plain tokio code path used historically — so call sites need no `cfg`
 //! guards.
 
 use std::io;
 
-use tokio::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use tokio::net::{TcpStream, ToSocketAddrs};
 
 #[cfg(any(target_os = "android", target_env = "ohos"))]
 mod android {
@@ -99,26 +99,6 @@ mod android {
         }
         Ok(stream)
     }
-
-    pub(super) fn bind_udp_protected(
-        local: SocketAddr,
-        protector: &dyn SocketProtector,
-    ) -> io::Result<UdpSocket> {
-        use socket2::{Domain, Protocol, Socket, Type};
-
-        let domain = if local.is_ipv4() {
-            Domain::IPV4
-        } else {
-            Domain::IPV6
-        };
-        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        protector.protect(socket.as_raw_fd())?;
-        socket.set_nonblocking(true)?;
-        socket.bind(&local.into())?;
-
-        let std_socket: std::net::UdpSocket = socket.into();
-        UdpSocket::from_std(std_socket)
-    }
 }
 
 #[cfg(any(target_os = "android", target_env = "ohos"))]
@@ -161,25 +141,6 @@ pub async fn connect_tcp<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
         }
     }
     TcpStream::connect(addr).await
-}
-
-/// Bind an outbound UDP socket. On Android, applies the installed
-/// `SocketProtector` (if any) to the socket fd before `bind()`. On every
-/// other target this is equivalent to [`UdpSocket::bind`].
-pub async fn bind_udp<A: ToSocketAddrs>(local: A) -> io::Result<UdpSocket> {
-    #[cfg(any(target_os = "android", target_env = "ohos"))]
-    {
-        if let Some(p) = android::socket_protector() {
-            let resolved = tokio::net::lookup_host(local)
-                .await?
-                .next()
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "bind_udp: no address resolved")
-                })?;
-            return android::bind_udp_protected(resolved, p.as_ref());
-        }
-    }
-    UdpSocket::bind(local).await
 }
 
 /// Pluggable outbound TCP dialer hook.

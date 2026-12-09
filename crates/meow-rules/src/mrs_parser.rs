@@ -1,10 +1,8 @@
 //! Shared mrs (MetaCubeX rule-set / geodata) binary format parser.
 //!
-//! Shared between the geosite loader (this task, M1.D-2) and the forthcoming
-//! rule-provider mrs parser (M1.D-5). Do NOT duplicate this logic — bug fixes
-//! must land in one place.
+//! Used by both the geosite loader and the rule-provider `.mrs` loader.
 //!
-//! # Format (per `docs/specs/rule-provider-upgrade.md` §mrs binary format)
+//! # Format (per `docs/specs/rule-provider-upgrade.md`)
 //!
 //! ```text
 //! Header:
@@ -32,15 +30,9 @@
 //!       domain_bytes: [u8; domain_len]  (UTF-8, lower-cased)
 //! ```
 //!
-//! upstream authoritative reference:
+//! Upstream references:
 //! - `rules/provider/rule_set_mrs.go::Decode` (rule-provider variant)
 //! - `component/geodata/metaresource/metaresource.go::Read` (geosite variant)
-//!
-//! NOTE — upstream source was not available to the engineer at implementation
-//! time. Byte-exact integration tests must regenerate fixtures using
-//! MetaCubeX's `convert-geo` tool (or equivalent) once upstream access is
-//! available. Unit tests here use a round-trip via `write_geosite()` to
-//! confirm the parser reverses its own encoder.
 
 use std::io::{BufReader, Cursor, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};

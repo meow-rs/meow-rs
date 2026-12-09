@@ -10,9 +10,8 @@
 //   and are paid for at task-spawn time (one allocation per task, shared with
 //   everything else in the future), not at relay-call time.
 //
-//   Public API: `copy_bidirectional_buf`, `copy_bidirectional_buf_tracked`,
-//   `copy_bidirectional_buf_tracked_idle`, `RELAY_BUF_SIZE` and
-//   `RELAY_HALF_CLOSE_LINGER`. No new public types exposed — no M2 API break.
+//   Public API: `copy_bidirectional_buf`, `RelayOptions`, `RELAY_BUF_SIZE`
+//   and `RELAY_HALF_CLOSE_LINGER`.
 //
 // Direction fairness (#345):
 //   The two directions are driven by ONE future, so they can never run on two
@@ -32,13 +31,13 @@
 //   instead of the 32 KiB buffer: `splice(2)` moves the bytes socket to
 //   pipe to socket without copying them through userspace, which is how the
 //   Go runtime relays TCP to TCP. Callers opt in through
-//   [`copy_bidirectional_buf_tracked_splice`] and a [`TcpView`] per endpoint.
+//   [`RelayOptions::with_tcp_views`] and a [`TcpView`] per endpoint.
 //
 // Owned-Bytes writers (perf-7 P7-1):
 //   A channel-backed conn — WireGuard's `WgStream`, the only current kind —
 //   carries `Bytes` items to its actor, so copying the relay fill into a
 //   fresh `Bytes` on every `poll_write` was a pure-overhead memcpy. Through
-//   [`copy_bidirectional_buf_tracked_wg`] and its [`WriteBytesView`] probes,
+//   [`RelayOptions::with_write_bytes_views`] and its [`WriteBytesView`] probes,
 //   a direction whose writer exposes [`WriteBytes`] bulk-relays through a
 //   64 KiB `BytesMut`: reads fill uninitialised spare capacity, each fill
 //   freezes into a `Bytes` that moves into the writer untouched.
@@ -174,6 +173,12 @@ pub fn proxy_conn_tcp_view(conn: &dyn ProxyConn) -> Option<&TcpStream> {
 /// borrowed slice — the `Bytes` moves into the writer (WireGuard's
 /// `WgStream`, which channels it to the pump) without a `copy_from_slice`.
 pub type WriteBytesView<T> = for<'x> fn(&'x mut T) -> Option<&'x mut dyn WriteBytes>;
+
+/// [`WriteBytesView`] for endpoints that never expose an owned-`Bytes` write
+/// path (e.g. a plain `TcpStream`).
+pub fn no_write_bytes_view<T: ?Sized>(_conn: &mut T) -> Option<&mut dyn WriteBytes> {
+    None
+}
 
 /// [`WriteBytesView`] of a dialed connection: `Some` only when the
 /// adapter's conn exposes an owned-`Bytes` write path, see
@@ -512,6 +517,104 @@ impl<'buf> HalfCopy<'buf> {
 /// allocation (ADR-0011 T6 / ADR-0008 HP-1 goal).
 ///
 /// Returns `(bytes_a_to_b, bytes_b_to_a)`.
+/// Options configuring a bidirectional buffer relay (`copy_bidirectional_buf`).
+///
+/// Stacks on the caller's future with zero heap allocation (ADR-0008). Callers
+/// opt into byte-progress callbacks, kernel `splice(2)` (`TcpView`), owned-`Bytes`
+/// writers (`WriteBytesView`), and whole-connection idle timeouts via builder
+/// methods, then drive the transfer with [`RelayOptions::run`].
+pub struct RelayOptions<A: ?Sized, B: ?Sized, FA = fn(u64), FB = fn(u64)> {
+    views: Option<(TcpView<A>, TcpView<B>)>,
+    wb_views: Option<(WriteBytesView<A>, WriteBytesView<B>)>,
+    on_a_to_b: FA,
+    on_b_to_a: FB,
+    idle_timeout: Option<Duration>,
+}
+
+impl<A: ?Sized, B: ?Sized> Default for RelayOptions<A, B, fn(u64), fn(u64)> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: ?Sized, B: ?Sized> RelayOptions<A, B, fn(u64), fn(u64)> {
+    /// Create default relay options (no callbacks, no splice/WriteBytes views,
+    /// no whole-connection idle timeout).
+    pub fn new() -> Self {
+        Self {
+            views: None,
+            wb_views: None,
+            on_a_to_b: |_| {},
+            on_b_to_a: |_| {},
+            idle_timeout: None,
+        }
+    }
+}
+
+impl<A: ?Sized, B: ?Sized, FA, FB> RelayOptions<A, B, FA, FB> {
+    /// Attach live byte-progress callbacks invoked after bytes are written in
+    /// each direction (`a -> b`, `b -> a`).
+    pub fn with_callbacks<FA2, FB2>(
+        self,
+        on_a_to_b: FA2,
+        on_b_to_a: FB2,
+    ) -> RelayOptions<A, B, FA2, FB2>
+    where
+        FA2: FnMut(u64),
+        FB2: FnMut(u64),
+    {
+        RelayOptions {
+            views: self.views,
+            wb_views: self.wb_views,
+            on_a_to_b,
+            on_b_to_a,
+            idle_timeout: self.idle_timeout,
+        }
+    }
+
+    /// Supply `TcpView` probes for `a` and `b`. On Linux and Android a
+    /// direction whose endpoints both expose a `TcpStream` upgrades to
+    /// `splice(2)` at the bulk tier.
+    pub fn with_tcp_views(mut self, a: TcpView<A>, b: TcpView<B>) -> Self {
+        self.views = Some((a, b));
+        self
+    }
+
+    /// Supply `WriteBytesView` probes for `a` and `b`. A direction whose
+    /// writer answers `Some` bulk-relays through owned `BytesMut` → `Bytes`
+    /// ownership transfer with no extra copy.
+    pub fn with_write_bytes_views(mut self, a: WriteBytesView<A>, b: WriteBytesView<B>) -> Self {
+        self.wb_views = Some((a, b));
+        self
+    }
+
+    /// Bound total idle time across both directions: when `Some(d)` (`d > 0`)
+    /// and zero bytes move in either direction for `d`, the relay resolves to
+    /// `Err(TimedOut)` ("relay idle timeout"). `Some(Duration::ZERO)` disables
+    /// the bound.
+    pub fn with_idle_timeout(mut self, idle_timeout: Option<Duration>) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    /// Run the bidirectional relay using caller-supplied scratch buffers.
+    pub async fn run(
+        self,
+        a: &mut A,
+        b: &mut B,
+        buf_a_to_b: &mut [u8],
+        buf_b_to_a: &mut [u8],
+    ) -> io::Result<(u64, u64)>
+    where
+        A: AsyncRead + AsyncWrite + Unpin,
+        B: AsyncRead + AsyncWrite + Unpin,
+        FA: FnMut(u64),
+        FB: FnMut(u64),
+    {
+        relay(a, b, buf_a_to_b, buf_b_to_a, self).await
+    }
+}
+
 pub async fn copy_bidirectional_buf<A, B>(
     a: &mut A,
     b: &mut B,
@@ -522,201 +625,15 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    copy_bidirectional_buf_tracked(a, b, buf_a_to_b, buf_b_to_a, |_| {}, |_| {}).await
+    RelayOptions::new().run(a, b, buf_a_to_b, buf_b_to_a).await
 }
 
-/// Tracked variant of [`copy_bidirectional_buf`]. The callbacks run after
-/// bytes are successfully written in each direction, allowing live traffic
-/// and connection statistics without waiting for relay completion.
-pub async fn copy_bidirectional_buf_tracked<A, B, FA, FB>(
-    a: &mut A,
-    b: &mut B,
-    buf_a_to_b: &mut [u8],
-    buf_b_to_a: &mut [u8],
-    on_a_to_b: FA,
-    on_b_to_a: FB,
-) -> io::Result<(u64, u64)>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    FA: FnMut(u64),
-    FB: FnMut(u64),
-{
-    relay(
-        a, b, buf_a_to_b, buf_b_to_a, None, None, on_a_to_b, on_b_to_a, None,
-    )
-    .await
-}
-
-/// [`copy_bidirectional_buf_tracked`] plus a whole-connection idle bound:
-/// when `idle_timeout` is `Some(d)` and the relay moves zero bytes in
-/// EITHER direction for `d`, the relay resolves to `Err(TimedOut)`
-/// ("relay idle timeout") instead of parking forever — the
-/// zombie-connection bound the half-close [`RELAY_HALF_CLOSE_LINGER`]
-/// cannot provide, since the linger only arms once one direction has
-/// already reached EOF. `None` behaves exactly like
-/// [`copy_bidirectional_buf_tracked`]; `Some(Duration::ZERO)` is treated
-/// as `None` (a zero deadline would arm an already-elapsed timer that
-/// kills the relay the first time the idle check is polled).
-pub async fn copy_bidirectional_buf_tracked_idle<A, B, FA, FB>(
-    a: &mut A,
-    b: &mut B,
-    buf_a_to_b: &mut [u8],
-    buf_b_to_a: &mut [u8],
-    on_a_to_b: FA,
-    on_b_to_a: FB,
-    idle_timeout: Option<Duration>,
-) -> io::Result<(u64, u64)>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    FA: FnMut(u64),
-    FB: FnMut(u64),
-{
-    relay(
-        a,
-        b,
-        buf_a_to_b,
-        buf_b_to_a,
-        None,
-        None,
-        on_a_to_b,
-        on_b_to_a,
-        idle_timeout,
-    )
-    .await
-}
-
-/// [`copy_bidirectional_buf_tracked`] for endpoints that may be bare TCP
-/// sockets: `views` (for `a`, then `b`) find each endpoint's socket. A
-/// direction whose two endpoints both have one switches to `splice(2)` at
-/// the bulk tier on Linux and Android, so its bytes never cross into
-/// userspace; elsewhere, and for any other direction, this is
-/// [`copy_bidirectional_buf_tracked`]. The callbacks see the same byte
-/// counts either way.
-pub async fn copy_bidirectional_buf_tracked_splice<A, B, FA, FB>(
-    a: &mut A,
-    b: &mut B,
-    buf_a_to_b: &mut [u8],
-    buf_b_to_a: &mut [u8],
-    views: (TcpView<A>, TcpView<B>),
-    on_a_to_b: FA,
-    on_b_to_a: FB,
-) -> io::Result<(u64, u64)>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    FA: FnMut(u64),
-    FB: FnMut(u64),
-{
-    relay(
-        a,
-        b,
-        buf_a_to_b,
-        buf_b_to_a,
-        Some(views),
-        None,
-        on_a_to_b,
-        on_b_to_a,
-        None,
-    )
-    .await
-}
-
-/// [`copy_bidirectional_buf_tracked_splice`] plus the whole-connection
-/// `idle_timeout` bound of [`copy_bidirectional_buf_tracked_idle`]
-/// (`Some(Duration::ZERO)` likewise treated as `None`).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors copy_bidirectional_buf_tracked_splice's existing signature; idle_timeout cannot be folded into views"
-)]
-pub async fn copy_bidirectional_buf_tracked_splice_idle<A, B, FA, FB>(
-    a: &mut A,
-    b: &mut B,
-    buf_a_to_b: &mut [u8],
-    buf_b_to_a: &mut [u8],
-    views: (TcpView<A>, TcpView<B>),
-    on_a_to_b: FA,
-    on_b_to_a: FB,
-    idle_timeout: Option<Duration>,
-) -> io::Result<(u64, u64)>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    FA: FnMut(u64),
-    FB: FnMut(u64),
-{
-    relay(
-        a,
-        b,
-        buf_a_to_b,
-        buf_b_to_a,
-        Some(views),
-        None,
-        on_a_to_b,
-        on_b_to_a,
-        idle_timeout,
-    )
-    .await
-}
-
-/// [`copy_bidirectional_buf_tracked_splice_idle`] plus owned-`Bytes`
-/// writers (perf-7 P7-1): `wb_views` (for `a`, then `b`) probe each
-/// endpoint's `WriteBytes` path. A direction whose writer answers `Some`
-/// bulk-relays through `BytesMut` → `Bytes` ownership transfer — the
-/// `Bytes` moves into the writer with no `copy_from_slice` — instead of
-/// the splice pipe or the owned buffer. This is the entry the WireGuard
-/// routing paths use; every other caller keeps
-/// [`copy_bidirectional_buf_tracked_splice_idle`].
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors copy_bidirectional_buf_tracked_splice_idle; wb_views cannot be folded into views (mut probes vs shared probes)"
-)]
-pub async fn copy_bidirectional_buf_tracked_wg<A, B, FA, FB>(
-    a: &mut A,
-    b: &mut B,
-    buf_a_to_b: &mut [u8],
-    buf_b_to_a: &mut [u8],
-    views: (TcpView<A>, TcpView<B>),
-    wb_views: (WriteBytesView<A>, WriteBytesView<B>),
-    on_a_to_b: FA,
-    on_b_to_a: FB,
-    idle_timeout: Option<Duration>,
-) -> io::Result<(u64, u64)>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    FA: FnMut(u64),
-    FB: FnMut(u64),
-{
-    relay(
-        a,
-        b,
-        buf_a_to_b,
-        buf_b_to_a,
-        Some(views),
-        Some(wb_views),
-        on_a_to_b,
-        on_b_to_a,
-        idle_timeout,
-    )
-    .await
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "wb_views added for perf-7 P7-1; a relay-options struct would be the right refactor but is out of scope here"
-)]
 async fn relay<A, B, FA, FB>(
     a: &mut A,
     b: &mut B,
     buf_a_to_b: &mut [u8],
     buf_b_to_a: &mut [u8],
-    views: Option<(TcpView<A>, TcpView<B>)>,
-    wb_views: Option<(WriteBytesView<A>, WriteBytesView<B>)>,
-    mut on_a_to_b: FA,
-    mut on_b_to_a: FB,
-    idle_timeout: Option<Duration>,
+    opts: RelayOptions<A, B, FA, FB>,
 ) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -724,6 +641,13 @@ where
     FA: FnMut(u64),
     FB: FnMut(u64),
 {
+    let RelayOptions {
+        views,
+        wb_views,
+        mut on_a_to_b,
+        mut on_b_to_a,
+        idle_timeout,
+    } = opts;
     let views_b_to_a = views.map(|(a_tcp, b_tcp)| (b_tcp, a_tcp));
     // Direction b→a reads `b` and writes `a`: the writer probe it needs is
     // `a`'s — symmetric with `views_b_to_a` above.
@@ -1266,16 +1190,14 @@ mod tests {
 
         // Record the order of write-progress events per direction.
         let events = std::cell::RefCell::new(Vec::new());
-        let (up, down) = copy_bidirectional_buf_tracked(
-            &mut a,
-            &mut b,
-            &mut buf1,
-            &mut buf2,
-            |n| events.borrow_mut().push(('a', n)),
-            |n| events.borrow_mut().push(('b', n)),
-        )
-        .await
-        .unwrap();
+        let (up, down) = RelayOptions::new()
+            .with_callbacks(
+                |n| events.borrow_mut().push(('a', n)),
+                |n| events.borrow_mut().push(('b', n)),
+            )
+            .run(&mut a, &mut b, &mut buf1, &mut buf2)
+            .await
+            .unwrap();
 
         assert_eq!(up as usize, total, "a→b relayed everything");
         assert_eq!(down as usize, total, "b→a relayed everything");
@@ -1378,16 +1300,14 @@ mod tests {
             let relay = async {
                 let mut buf1 = [0u8; RELAY_BUF_SIZE];
                 let mut buf2 = [0u8; RELAY_BUF_SIZE];
-                copy_bidirectional_buf_tracked_splice(
-                    &mut a,
-                    &mut *b,
-                    &mut buf1,
-                    &mut buf2,
-                    (tcp_view, proxy_conn_tcp_view),
-                    |n| up_cb.set(up_cb.get() + n),
-                    |n| down_cb.set(down_cb.get() + n),
-                )
-                .await
+                RelayOptions::new()
+                    .with_tcp_views(tcp_view, proxy_conn_tcp_view)
+                    .with_callbacks(
+                        |n| up_cb.set(up_cb.get() + n),
+                        |n| down_cb.set(down_cb.get() + n),
+                    )
+                    .run(&mut a, &mut *b, &mut buf1, &mut buf2)
+                    .await
             };
             let (up_data, down_data) = (pattern(TOTAL, 0), pattern(TOTAL, 0x5a));
             let (relayed, at_upstream, at_client) = tokio::join!(
@@ -1419,16 +1339,10 @@ mod tests {
             let relay = async {
                 let mut buf1 = [0u8; RELAY_BUF_SIZE];
                 let mut buf2 = [0u8; RELAY_BUF_SIZE];
-                copy_bidirectional_buf_tracked_splice(
-                    &mut a,
-                    &mut b,
-                    &mut buf1,
-                    &mut buf2,
-                    (tcp_view, tcp_view),
-                    |_| {},
-                    |_| {},
-                )
-                .await
+                RelayOptions::new()
+                    .with_tcp_views(tcp_view, tcp_view)
+                    .run(&mut a, &mut b, &mut buf1, &mut buf2)
+                    .await
             };
             let request = pattern(LEN, 1);
             let reply = pattern(LEN, 2);
@@ -1461,16 +1375,10 @@ mod tests {
             let relay = async {
                 let mut buf1 = [0u8; RELAY_BUF_SIZE];
                 let mut buf2 = [0u8; RELAY_BUF_SIZE];
-                copy_bidirectional_buf_tracked_splice(
-                    &mut a,
-                    &mut b,
-                    &mut buf1,
-                    &mut buf2,
-                    (tcp_view, no_socket),
-                    |_| {},
-                    |_| {},
-                )
-                .await
+                RelayOptions::new()
+                    .with_tcp_views(tcp_view, no_socket)
+                    .run(&mut a, &mut b, &mut buf1, &mut buf2)
+                    .await
             };
             let request = pattern(LEN, 3);
             let reply = pattern(LEN, 4);
@@ -1507,16 +1415,10 @@ mod tests {
             let mut buf2 = [0u8; RELAY_BUF_SIZE];
             let err = tokio::time::timeout(
                 IDLE * 4,
-                copy_bidirectional_buf_tracked_splice_idle(
-                    &mut a,
-                    &mut b,
-                    &mut buf1,
-                    &mut buf2,
-                    (tcp_view, tcp_view),
-                    |_| {},
-                    |_| {},
-                    Some(IDLE),
-                ),
+                RelayOptions::new()
+                    .with_tcp_views(tcp_view, tcp_view)
+                    .with_idle_timeout(Some(IDLE))
+                    .run(&mut a, &mut b, &mut buf1, &mut buf2),
             )
             .await
             .expect("spliced relay must resolve within the idle window")
@@ -1547,15 +1449,9 @@ mod tests {
         let mut buf2 = [0u8; RELAY_BUF_SIZE];
         let err = tokio::time::timeout(
             IDLE * 4,
-            copy_bidirectional_buf_tracked_idle(
-                &mut a,
-                &mut b,
-                &mut buf1,
-                &mut buf2,
-                |_| {},
-                |_| {},
-                Some(IDLE),
-            ),
+            RelayOptions::new()
+                .with_idle_timeout(Some(IDLE))
+                .run(&mut a, &mut b, &mut buf1, &mut buf2),
         )
         .await
         .expect("relay must resolve within the idle window, not hang")
@@ -1607,17 +1503,11 @@ mod tests {
 
         let mut buf1 = [0u8; RELAY_BUF_SIZE];
         let mut buf2 = [0u8; RELAY_BUF_SIZE];
-        let (up, down) = copy_bidirectional_buf_tracked_idle(
-            &mut a,
-            &mut b,
-            &mut buf1,
-            &mut buf2,
-            |_| {},
-            |_| {},
-            Some(IDLE),
-        )
-        .await
-        .expect("an active relay must not be truncated by the idle timer");
+        let (up, down) = RelayOptions::new()
+            .with_idle_timeout(Some(IDLE))
+            .run(&mut a, &mut b, &mut buf1, &mut buf2)
+            .await
+            .expect("an active relay must not be truncated by the idle timer");
 
         let drained = feeder.await.unwrap();
         assert_eq!(up, 12, "every client byte was relayed");
@@ -1645,17 +1535,11 @@ mod tests {
 
         let mut buf1 = [0u8; RELAY_BUF_SIZE];
         let mut buf2 = [0u8; RELAY_BUF_SIZE];
-        let (up, down) = copy_bidirectional_buf_tracked_idle(
-            &mut a,
-            &mut b,
-            &mut buf1,
-            &mut buf2,
-            |_| {},
-            |_| {},
-            Some(Duration::ZERO),
-        )
-        .await
-        .expect("a zero bound must disable the timer, not fire it instantly");
+        let (up, down) = RelayOptions::new()
+            .with_idle_timeout(Some(Duration::ZERO))
+            .run(&mut a, &mut b, &mut buf1, &mut buf2)
+            .await
+            .expect("a zero bound must disable the timer, not fire it instantly");
 
         peer.await.unwrap();
         assert_eq!((up, down), (4, 0));

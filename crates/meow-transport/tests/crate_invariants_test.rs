@@ -565,7 +565,7 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
     (
         "crates/meow-anytls/src/util/socket_protect.rs",
         "Socket::new(",
-        2,
+        1,
         "anytls protect helper (Android); session dials go through meow's \
          DialBridge (meow-proxy anytls_adapter.rs install_anytls_bridges)",
     ),
@@ -575,12 +575,6 @@ const RAW_SOCKET_ALLOWLIST: &[(&str, &str, usize, &str)] = &[
         1,
         "fallback only when no TcpDialer is installed; meow installs \
          DialBridge -> meow_common::connect_tcp_host before any dial",
-    ),
-    (
-        "crates/meow-anytls/src/util/socket_protect.rs",
-        "UdpSocket::bind(",
-        1,
-        "only reached via UdpClient::create_udp_proxy, which meow never calls",
     ),
     (
         "crates/meow-anytls/src/server/handler.rs",

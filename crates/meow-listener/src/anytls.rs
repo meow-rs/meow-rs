@@ -47,7 +47,7 @@ const AUTH_PREFACE_TIMEOUT: Duration = DEFAULT_HANDSHAKE_TIMEOUT;
 /// users/certificate pairing/security modes and hands plain values here
 /// (mirroring `WgListenerSpec`'s relationship to `WgListenerConfig`).
 /// `certificate`/`private_key` stay AS WRITTEN (PEM literal or path);
-/// resolution happens in [`AnytlsListener::prepare`].
+/// resolution happens in [`AnytlsListener::new`].
 pub struct AnytlsListenerSpec {
     /// `(username, SHA256(password))` pairs in declaration order. An
     /// empty table is the upstream reject-all state — the listener
@@ -154,9 +154,9 @@ pub fn validate_listener_spec(spec: &AnytlsListenerSpec) -> AnytlsBuildResult<()
 }
 
 impl AnytlsListener {
-    /// Build the listener's non-TLS state. TLS material resolves in
-    /// [`Self::prepare`] so a missing/invalid PEM surfaces eagerly at
-    /// spawn — never inside a detached accept task.
+    /// Build the listener, eagerly resolving TLS material and padding scheme
+    /// so a missing/invalid PEM surfaces at construction time rather than
+    /// inside a detached accept task.
     pub fn new(
         tunnel: Tunnel,
         name: String,
@@ -181,13 +181,6 @@ impl AnytlsListener {
             tcp_keepalive: TcpKeepaliveConfig::default(),
             route_override: None,
         })
-    }
-
-    /// No-op placeholder for parity with other listeners' prepare/step
-    /// split — `new` already resolves TLS eagerly, so there is nothing
-    /// deferred. Kept so the spawn arm reads like its neighbours.
-    pub fn prepare(self) -> Self {
-        self
     }
 
     /// Override the concurrent-inbound cap (default

@@ -8,8 +8,8 @@ use meow_common::{
     with_dial_timeout, ConnType, InboundRouteOverride, Metadata, Network, TcpKeepaliveConfig,
 };
 use meow_tunnel::{
-    copy_bidirectional_buf_tracked_splice_idle, proxy_conn_tcp_view, tcp_view, MatchedRule,
-    ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
+    no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, tcp_view, MatchedRule,
+    RelayOptions, ResolvedTarget, Tunnel, UsingProxy, RELAY_BUF_SIZE,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -957,25 +957,29 @@ async fn handle_tproxy_flow(
                 Ok(mut remote) => {
                     let up = Arc::clone(_guard.counters());
                     let dn = Arc::clone(_guard.counters());
-                    match copy_bidirectional_buf_tracked_splice_idle(
-                        &mut stream,
-                        &mut *remote,
-                        &mut relay_buf_up,
-                        &mut relay_buf_dn,
-                        (tcp_view, proxy_conn_tcp_view),
-                        |n| {
-                            inner
-                                .stats
-                                .record_upload(&up, n as meow_common::atomic::Int);
-                        },
-                        |n| {
-                            inner
-                                .stats
-                                .record_download(&dn, n as meow_common::atomic::Int);
-                        },
-                        inner.tcp_idle_timeout(),
-                    )
-                    .await
+                    match RelayOptions::new()
+                        .with_tcp_views(tcp_view, proxy_conn_tcp_view)
+                        .with_write_bytes_views(no_write_bytes_view, proxy_conn_write_bytes_view)
+                        .with_callbacks(
+                            |n| {
+                                inner
+                                    .stats
+                                    .record_upload(&up, n as meow_common::atomic::Int);
+                            },
+                            |n| {
+                                inner
+                                    .stats
+                                    .record_download(&dn, n as meow_common::atomic::Int);
+                            },
+                        )
+                        .with_idle_timeout(inner.tcp_idle_timeout())
+                        .run(
+                            &mut stream,
+                            &mut *remote,
+                            &mut relay_buf_up,
+                            &mut relay_buf_dn,
+                        )
+                        .await
                     {
                         Ok((up, down)) => {
                             debug!("TProxy relay closed: up={up} down={down}");

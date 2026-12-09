@@ -223,7 +223,13 @@ impl TimeZone {
     /// The Unix second the local day after `unix`'s begins: midnight on the
     /// offset in force then, or the change of offset itself when it skips
     /// past midnight (a zone that springs forward at 00:00).
-    #[cfg_attr(not(feature = "traffic-ledger"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "traffic-ledger"),
+        allow(
+            dead_code,
+            reason = "used by traffic_ledger::store when the traffic-ledger feature is enabled"
+        )
+    )]
     fn next_midnight(&self, unix: i64) -> i64 {
         let start = (i64::from(self.day(unix)) + 1) * 86_400;
         let midnight = start - i64::from(self.offset_at(unix));
@@ -692,13 +698,25 @@ pub fn reconfigure(enable: bool, options: Options) {
 type RowKey = (String, SmolStr, Route, SmolStr);
 
 /// The rows written at a flush: pending counts by [`RowKey`], on one day.
-#[cfg_attr(not(feature = "traffic-ledger"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "traffic-ledger"),
+    allow(
+        dead_code,
+        reason = "used by traffic_ledger::store when the traffic-ledger feature is enabled"
+    )
+)]
 struct Batch {
     day: i32,
     rows: HashMap<RowKey, Counts>,
 }
 
-#[cfg_attr(not(feature = "traffic-ledger"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "traffic-ledger"),
+    allow(
+        dead_code,
+        reason = "used by traffic_ledger::store when the traffic-ledger feature is enabled"
+    )
+)]
 impl Batch {
     /// What is pending, keyed for the rows. With hosts (apps) off, no host
     /// (app) is kept, even one a flow opened before they were turned off

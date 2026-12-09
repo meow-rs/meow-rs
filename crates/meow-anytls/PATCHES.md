@@ -16,12 +16,15 @@ D1 — Stream::close() is the vendoring reason itself
   do not rebase onto upstream `anytls-rs` proper.
   Files: src/session/stream.rs (and the trait surface it hangs off)
 
-D2 — TLS outsourced to the caller (issue #641)
-  `util/cert_reloader.rs` is inert: meow-rs wires TLS through
-  `meow-transport`'s `TlsLayer`, so the vendored cert-reload machinery
-  is compiled but never driven. Keep the module verbatim; callers pass
-  their own `TlsConnect`.
-  Files: src/util/cert_reloader.rs
+D2 — TLS outsourced to the caller & dead client/cert modules pruned (issue #641)
+  meow-rs wires TLS through `meow-transport`'s `TlsLayer`, so callers pass
+  their own `TlsConnect`. The unused standalone client frontends and server
+  cert tooling (`src/client/socks5.rs`, `src/client/udp_client.rs`,
+  `src/util/cert_analyzer.rs`, `src/util/cert_reloader.rs`) and `bind_udp`
+  helper were removed along with their `notify`/`x509-parser`/`time`
+  dependencies. Do not restore them on refresh.
+  Files: src/client/mod.rs, src/util/mod.rs, src/util/socket_protect.rs,
+         Cargo.toml
 
 D3 — Server-side UDP proxy is documented dead code (issue #625)
   `src/server/udp_proxy.rs` and the UDP-over-TCP server path have no
@@ -79,25 +82,12 @@ D5 — Pluggable dialers (meow-rs `dialer-proxy`)
   failure fails the session loudly — the dialer never silently
   falls back to a direct connection.
 
-D6 — Certificate-time formatting uses workspace `time` (RUSTSEC-2026-0543)
-  Upstream formats certificate validity timestamps through chrono, which is
-  unmaintained. meow-rs removes that dependency edge rather than carrying an
-  advisory exception:
-  - `Cargo.toml`: the optional cert-analysis dependency is the workspace
-    `time` crate and the `server` feature enables `dep:time`; do not restore
-    `chrono` when replaying upstream manifest changes.
-  - `src/util/cert_analyzer.rs`: `format_system_time` is rewritten around
-    `::time::OffsetDateTime::from_unix_timestamp` and manual UTC formatting.
-    The leading `::` is required because the x509-parser prelude glob-imports
-    that crate's own `time` module, which shadows the external crate in
-    type-namespace path resolution; never shorten the path when replaying.
-    Returning "Invalid time" outside X.509's four-digit year range is
-    intentional and enforced independently of `time/large-dates` — do not
-    reintroduce upstream's epoch fallback, which would display a false date.
-  - The same test module carries the migration boundary coverage (epoch,
-    midnight/year boundaries, leap years, subsecond truncation, and the
-    year-9999/10000 cutoff).
-  Files: Cargo.toml, src/util/cert_analyzer.rs
+D6 — Superseded by D2 (dead `cert_analyzer.rs` pruned along with `notify`/`x509-parser`/`time`)
+  Previously replaced `chrono` with workspace `time` (RUSTSEC-2026-0543)
+  in `src/util/cert_analyzer.rs`. With `cert_analyzer.rs` and
+  `cert_reloader.rs` removed under D2, none of `chrono`, `time`,
+  `x509-parser`, or `notify` are linked by `meow-anytls`. Do not restore
+  `chrono` on refresh.
 
 D7 — DNS cache hits apply the requesting port (PR #1058)
   The cache key is the bare hostname while the stored `SocketAddr`s

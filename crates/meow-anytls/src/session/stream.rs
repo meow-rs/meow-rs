@@ -1560,7 +1560,10 @@ fn admit_write_core(
 /// Borrowed `AsyncWrite`/`WriteBytes` admission. Pending never stores a real
 /// or partial permit in the handle: only a zero-credit observer keyed by the
 /// needed permit count survives until the handle's next poll or Drop.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper shared by poll_write and poll_write_bytes with caller-owned state references"
+)]
 fn poll_borrowed_write_with<T>(
     write_state: &Arc<Mutex<WriteState>>,
     writer: &StreamWriter,

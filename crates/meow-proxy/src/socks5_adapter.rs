@@ -65,7 +65,7 @@ pub struct Socks5Adapter {
     addr_str: SmolStr,
     /// `Some((username, password))` — both present or neither (ADR-0002 Class A).
     auth: Option<(String, String)>,
-    /// Built once at construction (rustls ClientConfig + root store are
+    /// Built once at construction (BoringSSL `SSL_CTX` + root store are
     /// expensive); `TlsLayer::connect` is safe to call concurrently.
     tls_layer: Option<meow_transport::tls::TlsLayer>,
     /// Whether `udp: true` was configured — gates UDP ASSOCIATE.
@@ -86,9 +86,9 @@ impl Socks5Adapter {
         skip_cert_verify: bool,
         dialer: Arc<dyn crate::dialer::TcpDialer>,
     ) -> Self {
-        // Hoisted out of the dial path: TlsLayer::new clones the webpki root
-        // store and builds verifier + crypto provider — per-adapter, not
-        // per-connection (same pattern as TrojanAdapter::new).
+        // Hoisted out of the dial path: TlsLayer::new builds the BoringSSL
+        // SSL_CTX and root store once per adapter, not per connection
+        // (same pattern as TrojanAdapter::new).
         let tls_layer = tls.then(|| {
             use meow_transport::tls::{TlsConfig, TlsLayer};
             let tls_cfg = TlsConfig {
@@ -139,13 +139,10 @@ impl Socks5Adapter {
     ) -> Result<Box<dyn meow_transport::Stream>> {
         if let Some(tls_layer) = &self.tls_layer {
             use meow_transport::Transport;
-            tls_layer
-                .connect(Box::new(stream))
-                .await
-                .map_err(|e| match e {
-                    meow_transport::TransportError::Io(e) => MeowError::Io(e),
-                    other => MeowError::Proxy(other.to_string()),
-                })
+            tls_layer.connect(stream).await.map_err(|e| match e {
+                meow_transport::TransportError::Io(e) => MeowError::Io(e),
+                other => MeowError::Proxy(other.to_string()),
+            })
         } else {
             Ok(stream)
         }
@@ -917,14 +914,24 @@ impl ProxyAdapter for Socks5Adapter {
     /// upstream: `adapter/outbound/socks5.go` — `DialContextWithDialer`
     async fn connect_over(
         &self,
-        stream: Box<dyn ProxyConn>,
+        mut stream: Box<dyn ProxyConn>,
         metadata: &Metadata,
     ) -> Result<Box<dyn ProxyConn>> {
         debug!(
             "socks5: CONNECT (relay) {}:{} over existing stream",
             metadata.host, metadata.dst_port
         );
-        let mut stream = self.wrap_tls(Box::new(stream)).await?;
+        if self.tls_layer.is_some() {
+            let mut stream = self.wrap_tls(Box::new(stream)).await?;
+            self.run_handshake(
+                &mut stream,
+                &metadata.host,
+                metadata.dst_ip,
+                metadata.dst_port,
+            )
+            .await?;
+            return Ok(Box::new(StreamConn(stream)));
+        }
         self.run_handshake(
             &mut stream,
             &metadata.host,
@@ -932,7 +939,7 @@ impl ProxyAdapter for Socks5Adapter {
             metadata.dst_port,
         )
         .await?;
-        Ok(Box::new(StreamConn(stream)))
+        Ok(stream)
     }
 
     fn health(&self) -> &ProxyHealth {

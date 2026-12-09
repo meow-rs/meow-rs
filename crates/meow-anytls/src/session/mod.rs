@@ -1,4 +1,7 @@
-#[allow(clippy::module_inception)]
+#[allow(
+    clippy::module_inception,
+    reason = "upstream vendored module layout (anytls-rs::session::session)"
+)]
 pub mod session;
 pub mod stream;
 pub mod stream_reader;

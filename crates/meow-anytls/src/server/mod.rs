@@ -1,7 +1,10 @@
 //! Server implementation for AnyTLS protocol
 
 pub mod handler;
-#[allow(clippy::module_inception)]
+#[allow(
+    clippy::module_inception,
+    reason = "upstream vendored module layout (anytls-rs::server::server)"
+)]
 pub mod server;
 pub mod udp_proxy;
 

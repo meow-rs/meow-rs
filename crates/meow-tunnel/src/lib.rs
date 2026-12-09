@@ -92,9 +92,8 @@ pub(crate) fn install_capture_fallback() {
 
 pub use health_check::HealthCheckSupervisor;
 pub use relay::{
-    copy_bidirectional_buf, copy_bidirectional_buf_tracked, copy_bidirectional_buf_tracked_idle,
-    copy_bidirectional_buf_tracked_splice, copy_bidirectional_buf_tracked_splice_idle,
-    proxy_conn_tcp_view, tcp_view, TcpView, RELAY_BUF_SIZE,
+    copy_bidirectional_buf, no_write_bytes_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view,
+    tcp_view, RelayOptions, TcpView, WriteBytesView, RELAY_BUF_SIZE,
 };
 pub use statistics::{ProxyTraffic, Statistics};
 pub use tcp::{route_inbound_tcp, ConnectionGuard};
