@@ -4361,6 +4361,36 @@ fn vmess_alter_id_parses_non_negative_and_rejects_invalid() {
     }
 }
 
+#[cfg(feature = "vless")]
+#[test]
+fn reality_mldsa65_verify_must_be_the_raw_public_key() {
+    use base64::Engine;
+    let node = |extra: &str| {
+        format!(
+            "name: v\ntype: vless\nserver: example.com\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\nclient-fingerprint: chrome\nreality-opts:\n  public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo\n  {extra}"
+        )
+    };
+    let err = parse_proxy(&proxy_config(&node("mldsa65-verify: YQ\n")))
+        .err()
+        .expect("one-byte key");
+    assert!(err.contains("1952"), "{err}");
+    let err = parse_proxy(&proxy_config(&node("mldsa65-verify: 1\n")))
+        .err()
+        .expect("non-string key");
+    assert!(err.contains("base64"), "{err}");
+
+    let raw = vec![0xfb; meow_transport::tls::MLDSA65_PUBLIC_KEY_LEN];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    parse_proxy(&proxy_config(&node(&format!(
+        "mldsa65-verify: \"{b64}\"\n"
+    ))))
+    .expect("standard base64 of a 1952-byte key loads");
+    parse_proxy(&proxy_config(&node("mldsa65-verify: null\n")))
+        .expect("null keeps the HMAC-only check");
+    parse_proxy(&proxy_config(&node("mldsa65-verify: \"\"\n")))
+        .expect("empty string keeps the HMAC-only check");
+}
+
 fn sample_ech_b64(kem: u16) -> String {
     use base64::Engine;
     let mut contents = vec![0x01];
