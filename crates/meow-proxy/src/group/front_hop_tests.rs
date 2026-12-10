@@ -162,7 +162,6 @@ fn a_blocked_pick_gives_way_to_the_next_usable_member() {
             &health,
             &t,
             Arc::clone(pick),
-            None,
             members,
             |p| p.alive(),
             true,
@@ -365,26 +364,25 @@ async fn an_outbound_its_dials_take_down_without_a_front_group_is_not_recorded()
     }
 }
 
-/// A url-test front keeps a target's chains on their carrier while the
-/// fastest member to the test URL changes, and moves them once the carrier
-/// is blocked for the target, which the logbook records under the chained
-/// outbound.
+/// A url-test front keeps a target's chains on their carrier while faster
+/// members stay within `tolerance`, and moves them once the carrier is
+/// blocked or dead, which the logbook records under the chained outbound.
 #[tokio::test]
 async fn a_url_test_front_keeps_chains_on_their_carrier() {
     use super::test_support::{registry_of, StreamProxy, TestLogbook};
     use crate::dialer::{DialerTarget, NamedProxyDialer, TcpDialer as _};
     let book = TestLogbook::install();
     let first = StreamProxy::new("SG-01", "10.0.0.1:443");
-    first.set_delay(20);
+    first.set_delay(40);
     let second = StreamProxy::new("HK-01", "10.0.0.2:443");
-    second.set_delay(30);
+    second.set_delay(60);
     let fast: Arc<dyn Proxy> = Arc::new(UrlTestGroup::new(
         "fast",
         vec![
             Arc::clone(&first) as Arc<dyn Proxy>,
             Arc::clone(&second) as Arc<dyn Proxy>,
         ],
-        0,
+        50,
     ));
     let registry = registry_of(&[&fast]);
     let owner = "carrier-daniel";
@@ -400,7 +398,7 @@ async fn a_url_test_front_keeps_chains_on_their_carrier() {
     let health = fast.chain_health().unwrap();
     assert_eq!(health.carrier(&target()).as_deref(), Some("SG-01"));
 
-    // HK-01 is now the fastest; the chains stay on SG-01.
+    // HK-01 is now faster, but still within tolerance (5 + 50 >= 40): stay on SG-01.
     second.set_delay(5);
     assert_eq!(chain().await, REPLY.len());
     assert_eq!((first.dials(), second.dials()), (2, 0));
@@ -424,6 +422,257 @@ async fn a_url_test_front_keeps_chains_on_their_carrier() {
     meow_common::ProxyAdapter::health(&*first).set_alive(false);
     assert_eq!(chain().await, REPLY.len());
     assert_eq!((first.dials(), second.dials()), (2, 2));
+}
+
+/// A degraded or slower carrier yields once an unblocked member beats it by
+/// more than `tolerance` (exact boundary stays; 1 ms past boundary switches)
+/// and updates the carrier + logbook cleanly.
+#[tokio::test]
+async fn a_url_test_front_switches_carrier_when_faster_member_exceeds_tolerance() {
+    use super::test_support::{registry_of, StreamProxy, TestLogbook};
+    use crate::dialer::{DialerTarget, NamedProxyDialer, TcpDialer as _};
+    let book = TestLogbook::install();
+    let jp = StreamProxy::new("JP-02", "10.0.0.1:443");
+    jp.set_delay(737);
+    let us = StreamProxy::new("US-02", "10.0.0.2:443");
+    us.set_delay(750);
+    let fast: Arc<dyn Proxy> = Arc::new(UrlTestGroup::new(
+        "fast",
+        vec![
+            Arc::clone(&jp) as Arc<dyn Proxy>,
+            Arc::clone(&us) as Arc<dyn Proxy>,
+        ],
+        80,
+    ));
+    let registry = registry_of(&[&fast]);
+    let owner = "carrier-los";
+    let dialer = NamedProxyDialer::new(DialerTarget::new("fast", &registry)).owned_by(owner);
+    let chain = || async {
+        let mut stream = dialer.dial("snell.example.com", 8443, false).await.unwrap();
+        stream.write_all(b"chained header").await.unwrap();
+        let mut buf = [0u8; 128];
+        stream.read(&mut buf).await.unwrap_or(0)
+    };
+
+    assert_eq!(chain().await, REPLY.len());
+    let health = fast.chain_health().unwrap();
+    assert_eq!(health.carrier(&target()).as_deref(), Some("JP-02"));
+
+    // Exact boundary (657 + 80 == 737) stays on JP-02.
+    us.set_delay(657);
+    assert_eq!(chain().await, REPLY.len());
+    assert_eq!((jp.dials(), us.dials()), (2, 0));
+
+    // US-02 improves well past tolerance (335 + 80 < 737): switch immediately.
+    us.set_delay(335);
+    assert_eq!(chain().await, REPLY.len());
+    assert_eq!((jp.dials(), us.dials()), (2, 1));
+    assert_eq!(health.carrier(&target()).as_deref(), Some("US-02"));
+    let entries = book.entries(owner);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(
+        entries[0].message,
+        "'carrier-los' now dials through 'US-02' of 'fast' (was 'JP-02')"
+    );
+}
+
+/// Even when the group's overall pick is blocked for the target, a slow
+/// carrier yields to a faster alive unblocked member beyond `tolerance`, and
+/// the new carrier still gets tolerance hysteresis against minor jitter.
+#[tokio::test]
+async fn a_url_test_front_switches_slow_carrier_even_when_group_pick_is_blocked() {
+    use super::test_support::{registry_of, StreamProxy};
+    use crate::dialer::{DialerTarget, NamedProxyDialer, TcpDialer as _};
+    let hk = StreamProxy::auditing("HK-01", "10.0.0.1:443", 8443);
+    hk.set_delay(50);
+    let jp = StreamProxy::new("JP-02", "10.0.0.2:443");
+    jp.set_delay(737);
+    let us1 = StreamProxy::new("US-01", "10.0.0.3:443");
+    us1.set_delay(300);
+    let us2 = StreamProxy::new("US-02", "10.0.0.4:443");
+    us2.set_delay(335);
+    let fast: Arc<dyn Proxy> = Arc::new(UrlTestGroup::new(
+        "fast",
+        vec![
+            Arc::clone(&hk) as Arc<dyn Proxy>,
+            Arc::clone(&jp) as Arc<dyn Proxy>,
+            Arc::clone(&us1) as Arc<dyn Proxy>,
+            Arc::clone(&us2) as Arc<dyn Proxy>,
+        ],
+        80,
+    ));
+    let health = fast.chain_health().unwrap();
+    health.record_failed(
+        &target(),
+        "HK-01",
+        ChainVerdict::Probe {
+            hold: Duration::from_secs(600),
+        },
+        CLOSED_BEFORE_REPLY,
+    );
+    health.record_reached(&target(), "JP-02");
+
+    let registry = registry_of(&[&fast]);
+    let dialer = NamedProxyDialer::new(DialerTarget::new("fast", &registry)).owned_by("los");
+    let chain = || async {
+        let mut stream = dialer.dial("snell.example.com", 8443, false).await.unwrap();
+        stream.write_all(b"chained header").await.unwrap();
+        let mut buf = [0u8; 128];
+        stream.read(&mut buf).await.unwrap_or(0)
+    };
+
+    // HK-01 is the group's pick (50ms) but blocked; US-01 (300ms) beats JP-02 (737ms).
+    assert_eq!(chain().await, REPLY.len());
+    assert_eq!(health.carrier(&target()).as_deref(), Some("US-01"));
+    assert_eq!(
+        (hk.dials(), jp.dials(), us1.dials(), us2.dials()),
+        (0, 0, 1, 0)
+    );
+
+    // US-02 improves to 260ms, still within 80ms of US-01 (300ms): stay on US-01.
+    us2.set_delay(260);
+    assert_eq!(chain().await, REPLY.len());
+    assert_eq!((us1.dials(), us2.dials()), (2, 0));
+}
+
+/// A carrier recorded before probes finish (`last_delay() == 0`) stays pinned
+/// while all members are unprobed, and immediately yields once a probed
+/// unblocked member appears.
+#[tokio::test]
+async fn a_url_test_front_replaces_unprobed_carrier_once_delays_arrive() {
+    use super::test_support::{registry_of, StreamProxy};
+    use crate::dialer::{DialerTarget, NamedProxyDialer, TcpDialer as _};
+    let jp = StreamProxy::new("JP-02", "10.0.0.1:443");
+    let us = StreamProxy::new("US-02", "10.0.0.2:443");
+    let fast: Arc<dyn Proxy> = Arc::new(UrlTestGroup::new(
+        "fast",
+        vec![
+            Arc::clone(&jp) as Arc<dyn Proxy>,
+            Arc::clone(&us) as Arc<dyn Proxy>,
+        ],
+        80,
+    ));
+    let registry = registry_of(&[&fast]);
+    let dialer = NamedProxyDialer::new(DialerTarget::new("fast", &registry)).owned_by("los");
+    let chain = || async {
+        let mut stream = dialer.dial("snell.example.com", 8443, false).await.unwrap();
+        stream.write_all(b"chained header").await.unwrap();
+        let mut buf = [0u8; 128];
+        stream.read(&mut buf).await.unwrap_or(0)
+    };
+
+    // Startup before any probe completes: JP-02 becomes carrier and stays while all are 0ms.
+    assert_eq!(chain().await, REPLY.len());
+    assert_eq!(chain().await, REPLY.len());
+    assert_eq!((jp.dials(), us.dials()), (2, 0));
+
+    // US-02 gets probed (JP-02 still 0ms): US-02 immediately takes over.
+    us.set_delay(335);
+    assert_eq!(chain().await, REPLY.len());
+    assert_eq!((jp.dials(), us.dials()), (2, 1));
+    assert_eq!(
+        fast.chain_health().unwrap().carrier(&target()).as_deref(),
+        Some("US-02")
+    );
+}
+
+/// When `pick` stays within `tolerance` of an older `carrier` (335 vs 400 with
+/// tolerance 80) and another unblocked member `US-01` (310) stays within
+/// `tolerance` of `pick` yet beats `carrier` beyond `tolerance` (310 + 80 < 400),
+/// the front hop moves to `US-01` instead of staying stuck on `carrier`.
+#[tokio::test]
+async fn a_url_test_front_switches_carrier_across_transitive_tolerance_gap() {
+    use super::test_support::{registry_of, StreamProxy};
+    use crate::dialer::{DialerTarget, NamedProxyDialer, TcpDialer as _};
+    let us2 = StreamProxy::new("US-02", "10.0.0.1:443");
+    us2.set_delay(335);
+    let jp = StreamProxy::new("JP-02", "10.0.0.2:443");
+    jp.set_delay(400);
+    let us1 = StreamProxy::new("US-01", "10.0.0.3:443");
+    us1.set_delay(310);
+    let fast: Arc<dyn Proxy> = Arc::new(UrlTestGroup::new(
+        "fast",
+        vec![
+            Arc::clone(&us2) as Arc<dyn Proxy>,
+            Arc::clone(&jp) as Arc<dyn Proxy>,
+            Arc::clone(&us1) as Arc<dyn Proxy>,
+        ],
+        80,
+    ));
+    // Establish US-02 as `fastest` first (before US-01 improves to 310ms),
+    // and JP-02 as the per-target carrier.
+    us1.set_delay(350);
+    assert_eq!(
+        fast.unwrap_proxy(&Metadata::default(), false)
+            .unwrap()
+            .name(),
+        "US-02"
+    );
+    us1.set_delay(310);
+    fast.chain_health()
+        .unwrap()
+        .record_reached(&target(), "JP-02");
+
+    let registry = registry_of(&[&fast]);
+    let dialer = NamedProxyDialer::new(DialerTarget::new("fast", &registry)).owned_by("los");
+    let mut stream = dialer.dial("snell.example.com", 8443, false).await.unwrap();
+    stream.write_all(b"chained header").await.unwrap();
+    let mut buf = [0u8; 128];
+    assert_eq!(stream.read(&mut buf).await.unwrap(), REPLY.len());
+    assert_eq!(
+        fast.chain_health().unwrap().carrier(&target()).as_deref(),
+        Some("US-01")
+    );
+    assert_eq!((us2.dials(), jp.dials(), us1.dials()), (0, 0, 1));
+}
+
+/// Trying a faster unblocked challenger that turns out to audit the server's
+/// port excuses the chained outbound (`verdict.carrier == false`), blocks the
+/// audited challenger after `PASSIVE_STRIKES`, and falls back to the carrier.
+#[tokio::test]
+async fn a_faster_audited_challenger_does_not_take_down_the_chained_outbound() {
+    use super::fallback::FallbackGroup;
+    use super::test_support::{registry_of, ChainedProxy, StreamProxy};
+    use meow_common::chain_health::PASSIVE_STRIKES;
+
+    let jp = StreamProxy::new("JP-02", "10.0.0.1:443");
+    jp.set_delay(737);
+    let audited = StreamProxy::auditing("HK-audit", "10.0.0.2:443", 8443);
+    audited.set_delay(50);
+    let fast: Arc<dyn Proxy> = Arc::new(UrlTestGroup::new(
+        "fast",
+        vec![
+            Arc::clone(&jp) as Arc<dyn Proxy>,
+            Arc::clone(&audited) as Arc<dyn Proxy>,
+        ],
+        80,
+    ));
+    fast.chain_health()
+        .unwrap()
+        .record_reached(&target(), "JP-02");
+
+    let registry = registry_of(&[&fast]);
+    let daniel: Arc<dyn Proxy> =
+        ChainedProxy::handshaking("daniel", "snell.example.com:8443", "fast", &registry);
+    daniel.health().record_delay(30);
+    let wind: Arc<dyn Proxy> = Arc::new(FallbackGroup::new("风之谷", vec![Arc::clone(&daniel)]));
+
+    for _ in 0..PASSIVE_STRIKES {
+        assert!(wind.dial_tcp(&Metadata::default()).await.is_err());
+    }
+    assert!(
+        daniel.alive(),
+        "failures through an unproven faster challenger must not mark the outbound dead"
+    );
+    assert!(fast
+        .chain_health()
+        .unwrap()
+        .is_blocked(&target(), "HK-audit"));
+
+    // Next dial returns cleanly to JP-02.
+    assert!(wind.dial_tcp(&Metadata::default()).await.is_ok());
+    assert_eq!(jp.dials(), 1);
+    assert_eq!(audited.dials(), usize::from(PASSIVE_STRIKES));
 }
 
 /// A burst of dials through a front member that closes the server's port

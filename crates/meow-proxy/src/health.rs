@@ -298,9 +298,9 @@ pub struct ChainProbeReport {
 /// Members go in the order front hops come back to them: the target's
 /// carrier, then the group's own pick, then the rest fastest first by the
 /// group's URL test, live ones only. A url-test group keeps front hops on
-/// the carrier; a fallback group returns them to its own pick once that is
-/// not blocked. Members blocked for the target are probed too, so a
-/// passing probe clears a block early. The round stops once
+/// the carrier while it stays within the group's tolerance; a fallback group
+/// returns them to its own pick once that is not blocked. Members blocked
+/// for the target are probed too, so a passing probe clears a block early. The round stops once
 /// [`CHAIN_PROBE_PASSES`] members reach the target, or after
 /// [`CHAIN_PROBE_LIMIT`] probes. A member that is an automatic group itself
 /// is skipped: it keeps its own verdicts. When some member reaches the
