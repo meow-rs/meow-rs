@@ -10,6 +10,14 @@ use parking_lot::RwLock;
 use smol_str::SmolStr;
 use std::sync::Arc;
 
+/// Whether a probed challenger strictly beats `incumbent` by more than
+/// `tolerance`. An unprobed member (`0` ms) never beats another member;
+/// any probed member beats an unprobed incumbent.
+fn beats_by_tolerance(challenger_delay: u16, incumbent_delay: u16, tolerance: u16) -> bool {
+    challenger_delay > 0
+        && (incumbent_delay == 0 || challenger_delay.saturating_add(tolerance) < incumbent_delay)
+}
+
 pub struct UrlTestGroup {
     name: SmolStr,
     static_proxies: Vec<Arc<dyn Proxy>>,
@@ -177,7 +185,7 @@ impl UrlTestGroup {
         let mut best_proxy: Option<Arc<dyn Proxy>> = None;
         let mut best_delay: u16 = u16::MAX;
         let mut current_proxy: Option<Arc<dyn Proxy>> = None;
-        let mut current_delay: u16 = u16::MAX;
+        let mut current_delay: u16 = 0;
         let mut current_alive = false;
         let mut first_any: Option<Arc<dyn Proxy>> = None;
 
@@ -194,11 +202,7 @@ impl UrlTestGroup {
                     if let Some(ref n) = current_name {
                         if p.name() == n.as_str() {
                             current_alive = true;
-                            // An unprobed member reports 0 ms; treat it as
-                            // unknown (`u16::MAX`) so probed members can win
-                            // instead of `best_delay + tolerance < 0` staying
-                            // permanently false.
-                            current_delay = if d == 0 { u16::MAX } else { d };
+                            current_delay = d;
                             current_proxy = Some(Arc::clone(p));
                         }
                     }
@@ -221,7 +225,7 @@ impl UrlTestGroup {
         }
 
         if let Some(bp) = best_proxy.as_ref() {
-            if best_delay.saturating_add(self.tolerance) < current_delay || !current_alive {
+            if !current_alive || beats_by_tolerance(best_delay, current_delay, self.tolerance) {
                 *self.fastest.write() = Some(SmolStr::from(bp.name()));
                 return Some(Arc::clone(bp));
             }
@@ -233,9 +237,47 @@ impl UrlTestGroup {
         current_proxy.or(best_proxy).or(first_any)
     }
 
+    /// Single-pass scan for the fastest alive member not blocked for a front
+    /// hop's target, falling back to the first alive unblocked member when
+    /// none have been probed yet. No `Vec` allocation or sort.
+    fn fastest_unblocked(&self, is_blocked: &dyn Fn(&str) -> bool) -> Option<Arc<dyn Proxy>> {
+        let mut best_probed: Option<(u16, Arc<dyn Proxy>)> = None;
+        let mut first_alive: Option<Arc<dyn Proxy>> = None;
+
+        macro_rules! visit {
+            ($p:expr) => {{
+                let p: &Arc<dyn Proxy> = $p;
+                if p.alive() && !is_blocked(p.name()) {
+                    if first_alive.is_none() {
+                        first_alive = Some(Arc::clone(p));
+                    }
+                    let d = p.last_delay();
+                    if d > 0 && best_probed.as_ref().is_none_or(|(best_d, _)| d < *best_d) {
+                        best_probed = Some((d, Arc::clone(p)));
+                    }
+                }
+            }};
+        }
+
+        for p in &self.static_proxies {
+            visit!(p);
+        }
+        for slot in &self.provider_slots {
+            let guard = slot.read();
+            for p in guard.iter() {
+                visit!(p);
+            }
+        }
+
+        best_probed.map(|(_, p)| p).or(first_alive)
+    }
+
     /// [`Self::pick_for_dial`], or for a `dialer-proxy` front hop the
-    /// fastest member not blocked for its target. The incumbent `fastest`
-    /// stays as it is: the swap holds for that target only.
+    /// target's carrier while it is alive, not blocked, and no other alive
+    /// unblocked member beats it by more than `self.tolerance`; otherwise
+    /// the fastest alive unblocked member (falling back to `pick` when every
+    /// alive member is blocked). The incumbent `fastest` stays as it is: the
+    /// override holds for that target only.
     fn pick_for(
         &self,
         metadata: &Metadata,
@@ -246,25 +288,63 @@ impl UrlTestGroup {
             return Some((pick, None));
         };
         let carrier = self.carrier_for(&target);
-        let pick = super::front_hop_pick(
-            &self.name,
-            &self.chain_health,
-            &target,
-            pick,
-            carrier,
-            || {
-                let mut members = self.member_proxy_list();
-                // Fastest first; an unprobed member (delay 0) last.
-                members.sort_by_key(|p| match p.last_delay() {
-                    0 => u16::MAX,
-                    d => d,
-                });
-                members
-            },
-            |p| p.alive(),
-            dial,
-        );
-        Some((pick, Some(target)))
+        let chosen = self.chain_health.with_blocked_check(&target, |is_blocked| {
+            let pick_blocked = is_blocked(pick.name());
+            let carrier = carrier.filter(|c| c.alive() && !is_blocked(c.name()));
+
+            if let Some(carrier) = carrier {
+                // Steady state: carrier is already the group's own pick, which
+                // `pick_for_dial` just checked against `self.tolerance`. Return
+                // `carrier` so we hand back the freshly verified live `Arc`.
+                if carrier.name() == pick.name() {
+                    return carrier;
+                }
+                let carrier_delay = carrier.last_delay();
+                // Converge straight back to `pick` when it is usable and beats
+                // `carrier` beyond `self.tolerance` — avoids a member scan and
+                // keeps front hops aligned with the group's `now`.
+                if !pick_blocked
+                    && pick.alive()
+                    && beats_by_tolerance(pick.last_delay(), carrier_delay, self.tolerance)
+                {
+                    return pick;
+                }
+                // Check whether any alive unblocked member beats `carrier`
+                // beyond `self.tolerance` (covers both a blocked `pick` and a
+                // transitive gap where `best` stayed within tolerance of `pick`
+                // yet beats an older, slower `carrier`).
+                if let Some(best) = self
+                    .fastest_unblocked(is_blocked)
+                    .filter(|b| beats_by_tolerance(b.last_delay(), carrier_delay, self.tolerance))
+                {
+                    if dial && pick_blocked {
+                        super::note_front_hop_reroute(&self.name, &target, &pick, &best);
+                    }
+                    return best;
+                }
+                if dial {
+                    meow_common::conn_note!(
+                        Dial,
+                        "{}: keeping dialer-proxy chains to {target} on {}",
+                        self.name,
+                        carrier.name()
+                    );
+                }
+                return carrier;
+            }
+
+            if !pick_blocked {
+                return pick;
+            }
+            let Some(alternative) = self.fastest_unblocked(is_blocked) else {
+                return pick;
+            };
+            if dial {
+                super::note_front_hop_reroute(&self.name, &target, &pick, &alternative);
+            }
+            alternative
+        });
+        Some((chosen, Some(target)))
     }
 
     /// The member carrying the chains to `target`, unless a member the user
@@ -966,5 +1046,21 @@ mod tests {
         // Once all members die, group reports dead.
         b.set_alive(false);
         assert!(!g.alive());
+    }
+
+    #[test]
+    fn beats_by_tolerance_handles_unprobed_and_saturation() {
+        assert!(!beats_by_tolerance(0, 0, 80));
+        assert!(!beats_by_tolerance(0, 500, 80));
+        assert!(beats_by_tolerance(335, 0, 80));
+        assert!(
+            beats_by_tolerance(u16::MAX - 10, 0, 150),
+            "probed challenger must still beat unprobed incumbent even when delay+tolerance saturates"
+        );
+        assert!(!beats_by_tolerance(657, 737, 80));
+        assert!(beats_by_tolerance(656, 737, 80));
+        assert!(beats_by_tolerance(335, 737, 80));
+        assert!(!beats_by_tolerance(20, 20, 0));
+        assert!(beats_by_tolerance(19, 20, 0));
     }
 }

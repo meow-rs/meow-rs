@@ -42,14 +42,14 @@
 //! A table that tracks carriers ([`ChainHealth::tracking_carriers`]) also
 //! remembers, per target, the member that last carried a chain there. A
 //! url-test group keeps a target's front hops on its carrier while that
-//! member is alive and not blocked, rather than moving them each time the
-//! fastest member to the test URL changes: the chained outbound sits behind
-//! one member that is known to reach its server, and moves only when that
-//! member fails. A fallback group keeps its order, so its front hops return
-//! to an earlier member once that member is no longer blocked; its carrier
-//! still names the member whose failures count against the chained
-//! outbound. When the carrier goes down for its group, the next member to
-//! reach the target takes over.
+//! member is alive, not blocked, and no other alive unblocked member beats
+//! it by more than the group's `tolerance`, rather than moving them on
+//! small URL-test jitter or locking onto a degraded carrier forever. A
+//! fallback group keeps its order, so its front hops return to an earlier
+//! member once that member is no longer blocked; its carrier still names
+//! the member whose failures count against the chained outbound. When the
+//! carrier goes down for its group, the next member to reach the target
+//! takes over.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -321,6 +321,20 @@ impl ChainHealth {
     /// Whether `member` is blocked for `target` now.
     pub fn is_blocked(&self, target: &ChainTarget, member: &str) -> bool {
         self.is_blocked_at(target, member, Instant::now())
+    }
+
+    /// Run `f` with a predicate reporting whether a member is currently
+    /// blocked for `target`, holding a single read lock and clock sample for
+    /// the entire walk with no heap allocation.
+    pub fn with_blocked_check<R>(
+        &self,
+        target: &ChainTarget,
+        f: impl FnOnce(&dyn Fn(&str) -> bool) -> R,
+    ) -> R {
+        let now = Instant::now();
+        let targets = self.targets.read();
+        let state = targets.get(target);
+        f(&|member| state.is_some_and(|s| s.is_blocked_at(member, now)))
     }
 
     fn is_blocked_at(&self, target: &ChainTarget, member: &str, now: Instant) -> bool {
@@ -990,5 +1004,20 @@ mod tests {
         assert_eq!(targets.len(), MAX_TARGETS);
         assert!(!targets.contains(&"s0.example.com:8443".to_string()));
         assert!(targets.contains(&"new.example.com:8443".to_string()));
+    }
+
+    #[test]
+    fn with_blocked_check_matches_is_blocked() {
+        let health = ChainHealth::new();
+        let t = target();
+        health.with_blocked_check(&t, |is_blocked| {
+            assert!(!is_blocked("SG-01"));
+            assert!(!is_blocked("HK-01"));
+        });
+        health.record_failed(&t, "SG-01", PROBE, "timed out");
+        health.with_blocked_check(&t, |is_blocked| {
+            assert!(is_blocked("SG-01"));
+            assert!(!is_blocked("HK-01"));
+        });
     }
 }

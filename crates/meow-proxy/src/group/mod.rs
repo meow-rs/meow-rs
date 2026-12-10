@@ -938,59 +938,54 @@ pub(super) fn front_hop_target(
     Some(hop.target)
 }
 
-/// The member a front hop to `target` uses. `carrier`, the member that
-/// carries the target's chains, when the group keeps them on it: it stays
-/// while `usable` accepts it and it is not blocked. Otherwise `pick`, the
-/// group's own, unless it is blocked for `target`; then the first of
+/// Note on the connection that `pick` cannot reach `target` and `alternative`
+/// is being used instead.
+pub(super) fn note_front_hop_reroute(
+    group: &str,
+    target: &ChainTarget,
+    pick: &Arc<dyn Proxy>,
+    alternative: &Arc<dyn Proxy>,
+) {
+    conn_note!(
+        Dial,
+        "{group}: {} cannot reach {target} as a dialer-proxy front, using {}",
+        pick.name(),
+        alternative.name()
+    );
+}
+
+/// The member an ordered front-hop group (fallback) uses for `target`: `pick`,
+/// the group's own, unless it is blocked for `target`; then the first of
 /// `members` that `usable` accepts and that is not blocked. `members` comes
 /// in the group's preference order. With every usable member blocked the
 /// target itself is the likelier fault, so the group's own pick stands
 /// rather than a dial with nowhere to go, and a failure through it counts
 /// against the chained outbound ([`note_front_hop_member`]). A dial
 /// (`dial`) notes a member other than `pick` on the connection.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one call per group kind; a struct would only name the same values"
-)]
 pub(super) fn front_hop_pick(
     group: &str,
     health: &ChainHealth,
     target: &ChainTarget,
     pick: Arc<dyn Proxy>,
-    carrier: Option<Arc<dyn Proxy>>,
     members: impl FnOnce() -> Vec<Arc<dyn Proxy>>,
     usable: impl Fn(&Arc<dyn Proxy>) -> bool,
     dial: bool,
 ) -> Arc<dyn Proxy> {
-    if let Some(carrier) = carrier.filter(|c| usable(c) && !health.is_blocked(target, c.name())) {
-        if dial && carrier.name() != pick.name() {
-            conn_note!(
-                Dial,
-                "{group}: keeping dialer-proxy chains to {target} on {}",
-                carrier.name()
-            );
+    health.with_blocked_check(target, |is_blocked| {
+        if !is_blocked(pick.name()) {
+            return pick;
         }
-        return carrier;
-    }
-    if !health.is_blocked(target, pick.name()) {
-        return pick;
-    }
-    let blocked = health.blocked(target);
-    let Some(alternative) = members()
-        .into_iter()
-        .find(|p| usable(p) && !blocked.iter().any(|(name, _)| name == p.name()))
-    else {
-        return pick;
-    };
-    if dial {
-        conn_note!(
-            Dial,
-            "{group}: {} cannot reach {target} as a dialer-proxy front, using {}",
-            pick.name(),
-            alternative.name()
-        );
-    }
-    alternative
+        let Some(alternative) = members()
+            .into_iter()
+            .find(|p| usable(p) && !is_blocked(p.name()))
+        else {
+            return pick;
+        };
+        if dial {
+            note_front_hop_reroute(group, target, &pick, &alternative);
+        }
+        alternative
+    })
 }
 
 /// Note on the front hop in flight whether `member`, the member a group is
