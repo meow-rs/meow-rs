@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-10
+
 ### Added
 
 - `--pin-routing-mark` (Linux) keeps the configured `routing-mark` fixed
