@@ -2263,3 +2263,6 @@ mod tests {
         assert_eq!(&buf, b"ef");
     }
 }
+
+#[cfg(test)]
+mod sniff_tests;

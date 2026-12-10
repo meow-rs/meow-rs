@@ -5,16 +5,30 @@ use std::collections::HashMap;
 use tokio::net::TcpStream;
 use tracing::debug;
 
-enum Proto {
-    Tls,
-    Http,
+#[derive(Default)]
+struct TcpProtocols {
+    tls: bool,
+    http: bool,
+}
+
+impl TcpProtocols {
+    fn sniff(&self, buf: &[u8]) -> Option<smol_str::SmolStr> {
+        if self.tls && buf.first() == Some(&0x16) {
+            return sniff_tls(buf);
+        }
+        if self.http {
+            sniff_http(buf)
+        } else {
+            None
+        }
+    }
 }
 
 pub struct SnifferRuntime {
     cfg: SnifferConfig,
     skip: DomainTrie<()>,
     force: DomainTrie<()>,
-    port_map: HashMap<u16, Proto>,
+    port_map: HashMap<u16, TcpProtocols>,
 }
 
 /// Whether `buf` is the start of a TLS handshake record not yet complete:
@@ -53,12 +67,12 @@ impl SnifferRuntime {
         for d in &cfg.force_domain {
             force.insert(d, ());
         }
-        let mut port_map = HashMap::new();
+        let mut port_map = HashMap::<_, TcpProtocols>::new();
         for &p in &cfg.tls_ports {
-            port_map.insert(p, Proto::Tls);
+            port_map.entry(p).or_default().tls = true;
         }
         for &p in &cfg.http_ports {
-            port_map.insert(p, Proto::Http);
+            port_map.entry(p).or_default().http = true;
         }
         Self {
             cfg,
@@ -78,7 +92,7 @@ impl SnifferRuntime {
     /// failure, skip-domain discard) collapse to a silent no-op that leaves
     /// `metadata` unchanged.
     pub async fn sniff(&self, stream: &TcpStream, metadata: &mut Metadata) {
-        let Some(proto) = self.wanted_proto(metadata) else {
+        let Some(protocols) = self.wanted_protocols(metadata) else {
             return;
         };
 
@@ -101,9 +115,8 @@ impl SnifferRuntime {
                         // filters junk that happens to start with 0x16),
                         // and a short or incomplete header/record.
                         // Anything else parses on the first chunk.
-                        let need_more = matches!(proto, Proto::Tls)
-                            && n < buf.len()
-                            && tls_record_incomplete(&buf[..n]);
+                        let need_more =
+                            protocols.tls && n < buf.len() && tls_record_incomplete(&buf[..n]);
                         if !need_more {
                             return Some(n);
                         }
@@ -122,20 +135,17 @@ impl SnifferRuntime {
             return;
         };
 
-        let sniffed = match proto {
-            Proto::Tls => sniff_tls(&buf[..n]),
-            Proto::Http => sniff_http(&buf[..n]),
-        };
+        let sniffed = protocols.sniff(&buf[..n]);
 
         if let Some(host) = sniffed {
             self.maybe_apply_sniff(&host, metadata);
         }
     }
 
-    /// The protocol to sniff `metadata`'s flow for, or `None` when the
+    /// The protocols to sniff `metadata`'s flow for, or `None` when the
     /// sniffer is off, the flow already has a domain (`parse-pure-ip`), or
     /// its port is not listed.
-    fn wanted_proto(&self, metadata: &Metadata) -> Option<&Proto> {
+    fn wanted_protocols(&self, metadata: &Metadata) -> Option<&TcpProtocols> {
         if !self.cfg.enable || !self.is_sniff_eligible(metadata) {
             return None;
         }
@@ -145,7 +155,7 @@ impl SnifferRuntime {
     /// Whether a TCP flow to `metadata` is eligible for TLS SNI sniffing
     /// (enabled, passes `parse-pure-ip`, and `dst_port` is configured for TLS).
     pub fn wants_tls(&self, metadata: &Metadata) -> bool {
-        matches!(self.wanted_proto(metadata), Some(Proto::Tls))
+        self.wanted_protocols(metadata).is_some_and(|p| p.tls)
     }
 
     /// Whether a UDP flow to `metadata` is to be sniffed as QUIC.
@@ -176,13 +186,10 @@ impl SnifferRuntime {
     /// [`Self::sniff`] over bytes the inbound already read (the TUN lwIP
     /// path's sniff-window prefix).
     pub fn sniff_bytes(&self, buf: &[u8], metadata: &mut Metadata) {
-        let Some(proto) = self.wanted_proto(metadata) else {
+        let Some(protocols) = self.wanted_protocols(metadata) else {
             return;
         };
-        let sniffed = match proto {
-            Proto::Tls => sniff_tls(buf),
-            Proto::Http => sniff_http(buf),
-        };
+        let sniffed = protocols.sniff(buf);
         if let Some(host) = sniffed {
             self.maybe_apply_sniff(&host, metadata);
         }
@@ -230,7 +237,7 @@ impl SnifferRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use meow_common::{ConnType, Network};
     use std::net::SocketAddr;
@@ -252,7 +259,7 @@ mod tests {
     }
 
     // Build a minimal TLS ClientHello with the given SNI hostname.
-    fn build_client_hello(hostname: &str) -> Vec<u8> {
+    pub(crate) fn build_client_hello(hostname: &str) -> Vec<u8> {
         let name_bytes = hostname.as_bytes();
         let sni_entry_len = 3 + name_bytes.len();
         let sni_list_len = sni_entry_len;
@@ -474,6 +481,29 @@ mod tests {
         let mut meta = make_metadata("", 443);
         rt.sniff(&server, &mut meta).await;
         assert_eq!(meta.sniff_host, "sni.example.com");
+    }
+
+    #[tokio::test]
+    async fn overlapping_port_peek_gathers_split_tls() {
+        let rt = make_runtime(SnifferConfig {
+            enable: true,
+            tls_ports: vec![443],
+            http_ports: vec![443],
+            timeout: std::time::Duration::from_secs(1),
+            ..Default::default()
+        });
+        let (mut client, server) = make_stream_pair().await;
+        let hello = build_client_hello("peek.test");
+        client.write_all(&hello[..3]).await.unwrap();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            client.write_all(&hello[3..]).await.unwrap();
+        });
+
+        let mut meta = make_metadata("", 443);
+        rt.sniff(&server, &mut meta).await;
+        writer.await.unwrap();
+        assert_eq!(meta.sniff_host, "peek.test");
     }
 
     #[tokio::test]
