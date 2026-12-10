@@ -13,6 +13,7 @@ use crate::session::stream_reader::{
 use crate::session::writer::{
     ControlTicket, StreamWriter, WritePermit, WriteReceiver, WriteRequest,
 };
+use crate::util::net::{is_expected_session_close, is_tls_eof};
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
 use md5;
@@ -597,24 +598,6 @@ pub struct Session {
 }
 
 impl Session {
-    async fn handle_io_error(&self, context: &str, error: std::io::Error) -> AnyTlsError {
-        tracing::error!(
-            session_id = self.id(),
-            ctx = context,
-            "[Session] IO error during {}: {}",
-            context,
-            error
-        );
-        if let Err(close_err) = self.close().await {
-            tracing::warn!(
-                session_id = self.id(),
-                "[Session] Failed to close session after IO error: {}",
-                close_err
-            );
-        }
-        AnyTlsError::Io(error)
-    }
-
     /// Create a new client session
     pub fn new_client<R, W>(
         reader: R,
@@ -1333,30 +1316,26 @@ impl Session {
                     break;
                 }
                 Some(Err(e)) => {
-                    // Check if this is a "close_notify" error (common and harmless)
-                    let error_msg = e.to_string();
-                    let is_close_notify_error = error_msg.contains("close_notify")
-                        || error_msg.contains("unexpected EOF")
-                        || e.kind() == std::io::ErrorKind::UnexpectedEof;
-
-                    if is_close_notify_error {
-                        self.drain_client_deliveries(&mut client_deliveries).await?;
-                        // This is a normal connection close without TLS close_notify
-                        // Many clients (especially HTTP clients) do this
+                    self.drain_client_deliveries(&mut client_deliveries).await?;
+                    if is_tls_eof(&e) {
                         tracing::debug!(
                             session_id = session_id,
-                            "[Session] recv_loop: Connection closed by peer (no close_notify) - this is normal (iteration {})",
+                            "[Session] recv_loop: Connection closed by peer (no close_notify) (iteration {})",
                             iteration
                         );
                         let _ = self.close().await;
                         break;
-                    } else {
-                        self.drain_client_deliveries(&mut client_deliveries).await?;
-                        // This is a real error, ordered behind every payload
-                        // already decoded from the transport.
-                        let err = self.handle_io_error("recv_loop_read", e).await;
-                        return Err(err);
                     }
+                    // Ordered behind every payload already decoded from the transport;
+                    // the spawned recv_loop task logs the returned error once.
+                    if let Err(close_err) = self.close().await {
+                        tracing::warn!(
+                            session_id = session_id,
+                            "[Session] Failed to close session after IO error: {}",
+                            close_err
+                        );
+                    }
+                    return Err(AnyTlsError::Io(e));
                 }
             };
 
@@ -2269,13 +2248,10 @@ impl Session {
                     frame.stream_id
                 );
 
-                // Send HeartResponse immediately
+                // Send HeartResponse immediately; errors propagate to recv_loop's
+                // task logger so disconnects are not double-logged.
                 let response = Frame::control(Command::HeartResponse, frame.stream_id);
-
-                if let Err(e) = self.write_control_frame(response).await {
-                    tracing::error!("[Session] Failed to send HeartResponse: {}", e);
-                    return Err(e);
-                }
+                self.write_control_frame(response).await?;
 
                 tracing::debug!(
                     "[Session] Sent HeartResponse (stream_id={})",
@@ -2860,22 +2836,8 @@ impl Session {
                     Ok(()) => {
                         tracing::debug!("[Session] recv_loop task completed normally");
                     }
-                    Err(AnyTlsError::Io(e)) => {
-                        // Check if this is a close_notify error (normal connection close)
-                        let error_msg = e.to_string();
-                        if error_msg.contains("close_notify")
-                            || error_msg.contains("unexpected EOF")
-                            || e.kind() == std::io::ErrorKind::UnexpectedEof
-                        {
-                            tracing::debug!(
-                                "[Session] recv_loop task ended: Connection closed by peer (no close_notify) - this is normal"
-                            );
-                        } else {
-                            tracing::error!("[Session] recv_loop task error: {}", e);
-                        }
-                    }
-                    Err(AnyTlsError::SessionClosed) => {
-                        tracing::debug!("[Session] recv_loop task ended: Session closed");
+                    Err(e) if is_expected_session_close(&e) => {
+                        tracing::debug!("[Session] recv_loop task ended: {}", e);
                     }
                     Err(e) => {
                         tracing::error!("[Session] recv_loop task error: {}", e);
@@ -2897,10 +2859,16 @@ impl Session {
                 "[Session] process_stream_data task spawned (client={})",
                 session.is_client
             );
-            if let Err(e) = session.process_stream_data().await {
-                tracing::error!("[Session] process_stream_data task error: {}", e);
-            } else {
-                tracing::debug!("[Session] process_stream_data task completed normally");
+            match session.process_stream_data().await {
+                Ok(()) => {
+                    tracing::debug!("[Session] process_stream_data task completed normally");
+                }
+                Err(e) if is_expected_session_close(&e) => {
+                    tracing::debug!("[Session] process_stream_data task ended: {}", e);
+                }
+                Err(e) => {
+                    tracing::error!("[Session] process_stream_data task error: {}", e);
+                }
             }
         });
 
@@ -2971,11 +2939,19 @@ impl Session {
                         .write_control_frame(Frame::control(Command::HeartRequest, 0))
                         .await
                     {
-                        tracing::error!(
-                            session_id = session_id,
-                            "[Session] Failed to send HeartRequest: {}",
-                            e
-                        );
+                        if is_expected_session_close(&e) {
+                            tracing::debug!(
+                                session_id = session_id,
+                                "[Session] HeartRequest stopped on closed connection: {}",
+                                e
+                            );
+                        } else {
+                            tracing::error!(
+                                session_id = session_id,
+                                "[Session] Failed to send HeartRequest: {}",
+                                e
+                            );
+                        }
                         if let Err(close_err) = session.close().await {
                             tracing::warn!(
                                 session_id = session_id,
@@ -3137,9 +3113,19 @@ impl Session {
                 }
             }
             if let Err(error) = &result {
-                tracing::debug!(session_id = self.id(), %error, "AnyTLS session writer failed");
-            }
-            if result.is_err() {
+                if is_expected_session_close(error) {
+                    tracing::debug!(
+                        session_id = self.id(),
+                        %error,
+                        "AnyTLS session writer closed by peer"
+                    );
+                } else {
+                    tracing::error!(
+                        session_id = self.id(),
+                        %error,
+                        "AnyTLS session writer failed"
+                    );
+                }
                 // No writer lock is held here; close() can safely shut it down.
                 self.close().await?;
                 return Err(AnyTlsError::SessionClosed);

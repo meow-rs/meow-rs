@@ -8,6 +8,13 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- AnyTLS no longer logs peer disconnects (`ConnectionReset`,
+  `ConnectionAborted`, `BrokenPipe`, or session close on writer/heartbeat
+  paths) as `ERROR`; they are logged at `debug` while still closing the
+  session as before.
+
 ## [0.31.0] - 2026-12-10
 
 ### Added
