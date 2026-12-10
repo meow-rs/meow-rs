@@ -320,7 +320,10 @@ fn rule_engine_pressure_zero_alloc_free_on_critical_path() {
 fn track_connection_alloc_count() {
     let _guard = serial();
     let stats = Statistics::new();
-    let meta = test_metadata();
+    let meta = Metadata {
+        sniff_host: "sniffed.test".into(),
+        ..test_metadata()
+    };
 
     // Warm up DashMap
     let warmup_id = stats.track_connection(
