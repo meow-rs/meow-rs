@@ -190,6 +190,7 @@ fn vision_reality_adapter(port: u16, uuid: [u8; 16]) -> VlessAdapter {
             short_id: SHORT_ID,
             support_x25519_mlkem768: false,
             protocol_clock: None,
+            mldsa65_verify: None,
         }),
         ..TlsConfig::new("localhost")
     };
@@ -2561,6 +2562,7 @@ async fn capture_reality_client_hello() -> Vec<u8> {
             short_id: SHORT_ID,
             support_x25519_mlkem768: false,
             protocol_clock: None,
+            mldsa65_verify: None,
         }),
         ..TlsConfig::new("localhost")
     };

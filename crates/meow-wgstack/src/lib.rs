@@ -29,6 +29,9 @@ use tokio::sync::mpsc::{self, error::SendError, OwnedPermit};
 mod endpoint;
 pub use endpoint::{BatchEndpoint, BridgedEndpoint, Endpoint, ProxyEndpoint};
 
+mod sparse_buf;
+pub use sparse_buf::{alloc_tcp_buffers, SparseSocketBuf, SPARSE_THRESHOLD};
+
 pub mod outbound;
 
 /// actor→conn stream events per TCP flow (≈64 × 64 KiB = 4 MiB of read
@@ -90,6 +93,137 @@ pub const TCP_SOCKET_BUF: usize = 4 * 1024 * 1024;
 /// permits ~0.45 MB/s per flow at a 140 ms WAN RTT where the pre-fix
 /// behaviour was collapse anyway.
 pub const CHAINED_TCP_SOCK_BUF: usize = 64 * 1024;
+
+/// Lower bound for adaptive per-direction TCP socket buffers under high
+/// concurrency (still a full 16-bit TCP window per direction).
+pub const TCP_SOCKET_BUF_MIN: usize = 64 * 1024;
+
+/// Default aggregate TCP socket buffer budget per stack (RX + TX across all
+/// live smoltcp TCP sockets). Keeps the first 5 concurrent direct WireGuard
+/// flows at the full [`TCP_SOCKET_BUF`] (4 MiB RX + 4 MiB TX) while preventing
+/// 100–256 connection bursts from eagerly allocating 800 MiB–2 GiB.
+pub const DEFAULT_TCP_BUF_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Floor of the RAM-scaled TCP socket buffer budget on memory-constrained
+/// Linux devices (e.g. 64 MiB routers).
+pub const MIN_TCP_BUF_BUDGET: usize = 8 * 1024 * 1024;
+
+/// Derive the aggregate TCP socket buffer budget from host `MemTotal` bytes
+/// (`MemTotal / 8`, clamped to `[MIN_TCP_BUF_BUDGET, DEFAULT_TCP_BUF_BUDGET]`).
+pub fn resolve_tcp_buf_budget(mem_total_bytes: Option<u64>) -> usize {
+    mem_total_bytes.map_or(DEFAULT_TCP_BUF_BUDGET, |m| {
+        usize::try_from(m / 8)
+            .unwrap_or(usize::MAX)
+            .clamp(MIN_TCP_BUF_BUDGET, DEFAULT_TCP_BUF_BUDGET)
+    })
+}
+
+/// Host physical RAM in bytes (Linux `/proc/meminfo`, read once; `None`
+/// elsewhere).
+fn host_mem_total() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        static MEM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        *MEM.get_or_init(|| {
+            let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+            let kb: u64 = s
+                .lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))?
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .ok()?;
+            Some(kb.saturating_mul(1024))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Aggregate TCP socket buffer budget shared by [`outbound::OutboundStack`]
+/// and the WireGuard inbound actor.
+///
+/// Tracks total bytes currently allocated across live smoltcp TCP sockets
+/// (RX + TX) and picks a power-of-two per-direction capacity in
+/// `[min_buf, max_buf]` for each new socket so single- and low-concurrency
+/// flows keep the full RFC 7323 window while bursts stay memory-bounded.
+#[derive(Debug, Clone)]
+pub struct TcpBufBudget {
+    budget_bytes: usize,
+    max_buf: usize,
+    min_buf: usize,
+    live_bytes: usize,
+}
+
+impl TcpBufBudget {
+    /// Construct a budget sized for this host with per-direction ceiling
+    /// `max_buf`. When `max_buf <= TCP_SOCKET_BUF_MIN` (e.g. chained WG or
+    /// unit tests with small fixed buffers), every socket receives `max_buf`.
+    pub fn new(max_buf: usize) -> Self {
+        Self::with_budget(
+            resolve_tcp_buf_budget(host_mem_total()),
+            max_buf,
+            TCP_SOCKET_BUF_MIN.min(max_buf),
+        )
+    }
+
+    /// Deterministic constructor for explicit budgets and unit tests.
+    pub fn with_budget(budget_bytes: usize, max_buf: usize, min_buf: usize) -> Self {
+        Self {
+            budget_bytes,
+            max_buf,
+            min_buf: min_buf.min(max_buf),
+            live_bytes: 0,
+        }
+    }
+
+    /// Per-direction buffer size (bytes) for the next TCP socket to allocate.
+    pub fn next_buf_size(&self) -> usize {
+        if self.max_buf <= self.min_buf {
+            return self.max_buf;
+        }
+        let rem = self.budget_bytes.saturating_sub(self.live_bytes);
+        // Each socket allocates RX + TX (= 2 * per_dir). Spending up to 25% of
+        // remaining budget (rem / 8 per direction) keeps the first 5 concurrent
+        // flows at full 4 MiB RX + 4 MiB TX on a 64 MiB budget, then halves
+        // smoothly down to `min_buf` (64 KiB) under burst concurrency.
+        let raw = rem / 8;
+        if raw <= self.min_buf {
+            return self.min_buf;
+        }
+        let pow2 = 1usize << (usize::BITS - 1 - raw.leading_zeros());
+        pow2.clamp(self.min_buf, self.max_buf)
+    }
+
+    /// Record a newly added TCP socket's RX and TX capacities.
+    pub fn account_add(&mut self, rx_cap: usize, tx_cap: usize) {
+        self.live_bytes = self
+            .live_bytes
+            .saturating_add(rx_cap.saturating_add(tx_cap));
+    }
+
+    /// Credit back a socket removed from `SocketSet`.
+    pub fn account_removed(&mut self, socket: &smoltcp::socket::Socket<'_>) {
+        if let smoltcp::socket::Socket::Tcp(t) = socket {
+            self.live_bytes = self
+                .live_bytes
+                .saturating_sub(t.recv_capacity().saturating_add(t.send_capacity()));
+        }
+    }
+
+    /// Total TCP socket buffer bytes currently accounted as live.
+    pub fn live_bytes(&self) -> usize {
+        self.live_bytes
+    }
+
+    /// Configured aggregate budget ceiling (bytes).
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+}
 
 /// Endpoint→Tunn drain bound per loop iteration; excess waits for the next
 /// wake-up rather than starving the rest of the service pass. Raised
@@ -1786,5 +1920,64 @@ mod tests {
             d.receive(SmolInstant::ZERO).is_some(),
             "uncapped (WG) devices never bound the paired token"
         );
+    }
+
+    #[test]
+    fn tcp_buf_budget_scales_with_ram_and_caps_bursts() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(resolve_tcp_buf_budget(Some(64 * MIB)), MIN_TCP_BUF_BUDGET);
+        assert_eq!(resolve_tcp_buf_budget(Some(256 * MIB)), 32 * 1024 * 1024);
+        assert_eq!(
+            resolve_tcp_buf_budget(Some(4096 * MIB)),
+            DEFAULT_TCP_BUF_BUDGET
+        );
+        assert_eq!(resolve_tcp_buf_budget(None), DEFAULT_TCP_BUF_BUDGET);
+
+        let mut budget =
+            TcpBufBudget::with_budget(DEFAULT_TCP_BUF_BUDGET, TCP_SOCKET_BUF, TCP_SOCKET_BUF_MIN);
+        let mut sizes = Vec::new();
+        for _ in 0..256 {
+            let sz = budget.next_buf_size();
+            assert!(
+                sz.is_power_of_two(),
+                "window scale needs power-of-two: {sz}"
+            );
+            assert!((TCP_SOCKET_BUF_MIN..=TCP_SOCKET_BUF).contains(&sz));
+            budget.account_add(sz, sz);
+            sizes.push(sz);
+        }
+        // First 5 concurrent flows keep full 4 MiB RX + 4 MiB TX.
+        assert_eq!(&sizes[..5], &[TCP_SOCKET_BUF; 5]);
+        // 100 concurrent sockets stay far below the naive 800 MiB allocation.
+        let first_100: usize = sizes[..100].iter().map(|s| s * 2).sum();
+        assert!(
+            first_100 <= 80 * 1024 * 1024,
+            "100 sockets allocated {} MiB",
+            first_100 / (1024 * 1024)
+        );
+        // 256 concurrent sockets stay under 100 MiB (vs 2048 MiB naive).
+        assert!(
+            budget.live_bytes() <= 100 * 1024 * 1024,
+            "256 sockets allocated {} MiB",
+            budget.live_bytes() / (1024 * 1024)
+        );
+        // Removing all sockets restores full 4 MiB sizing immediately.
+        for sz in sizes {
+            let sock = smoltcp::socket::Socket::Tcp(smoltcp::socket::tcp::Socket::new(
+                smoltcp::socket::tcp::SocketBuffer::new(vec![0; sz]),
+                smoltcp::socket::tcp::SocketBuffer::new(vec![0; sz]),
+            ));
+            budget.account_removed(&sock);
+        }
+        assert_eq!(budget.live_bytes(), 0);
+        assert_eq!(budget.next_buf_size(), TCP_SOCKET_BUF);
+    }
+
+    #[test]
+    fn tcp_buf_budget_preserves_small_fixed_caps() {
+        let chained = TcpBufBudget::new(CHAINED_TCP_SOCK_BUF);
+        assert_eq!(chained.next_buf_size(), CHAINED_TCP_SOCK_BUF);
+        let tiny = TcpBufBudget::new(4096);
+        assert_eq!(tiny.next_buf_size(), 4096);
     }
 }

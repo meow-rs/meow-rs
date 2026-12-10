@@ -4360,3 +4360,115 @@ fn vmess_alter_id_parses_non_negative_and_rejects_invalid() {
         );
     }
 }
+
+#[cfg(feature = "vless")]
+#[test]
+fn reality_mldsa65_verify_must_be_the_raw_public_key() {
+    use base64::Engine;
+    let node = |extra: &str| {
+        format!(
+            "name: v\ntype: vless\nserver: example.com\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\nclient-fingerprint: chrome\nreality-opts:\n  public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo\n  {extra}"
+        )
+    };
+    let err = parse_proxy(&proxy_config(&node("mldsa65-verify: YQ\n")))
+        .err()
+        .expect("one-byte key");
+    assert!(err.contains("1952"), "{err}");
+    let err = parse_proxy(&proxy_config(&node("mldsa65-verify: 1\n")))
+        .err()
+        .expect("non-string key");
+    assert!(err.contains("base64"), "{err}");
+
+    let raw = vec![0xfb; meow_transport::tls::MLDSA65_PUBLIC_KEY_LEN];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    parse_proxy(&proxy_config(&node(&format!(
+        "mldsa65-verify: \"{b64}\"\n"
+    ))))
+    .expect("standard base64 of a 1952-byte key loads");
+    parse_proxy(&proxy_config(&node("mldsa65-verify: null\n")))
+        .expect("null keeps the HMAC-only check");
+    parse_proxy(&proxy_config(&node("mldsa65-verify: \"\"\n")))
+        .expect("empty string keeps the HMAC-only check");
+}
+
+fn sample_ech_b64(kem: u16) -> String {
+    use base64::Engine;
+    let mut contents = vec![0x01];
+    contents.extend_from_slice(&kem.to_be_bytes());
+    contents.extend_from_slice(&32u16.to_be_bytes());
+    contents.extend_from_slice(&[0x11; 32]);
+    contents.extend_from_slice(&4u16.to_be_bytes());
+    contents.extend_from_slice(&0x0001u16.to_be_bytes());
+    contents.extend_from_slice(&0x0001u16.to_be_bytes());
+    contents.push(32);
+    let name = b"public.example";
+    contents.push(u8::try_from(name.len()).unwrap());
+    contents.extend_from_slice(name);
+    contents.extend_from_slice(&0u16.to_be_bytes());
+    let mut config = Vec::new();
+    config.extend_from_slice(&0xfe0du16.to_be_bytes());
+    config.extend_from_slice(&u16::try_from(contents.len()).unwrap().to_be_bytes());
+    config.extend_from_slice(&contents);
+    let mut list = Vec::new();
+    list.extend_from_slice(&u16::try_from(config.len()).unwrap().to_be_bytes());
+    list.extend_from_slice(&config);
+    base64::engine::general_purpose::STANDARD.encode(list)
+}
+
+#[test]
+fn http_and_socks5_ech_fails_closed() {
+    parse_proxy(&proxy_config(
+        "name: h\ntype: http\nserver: 1.2.3.4\nport: 443\ntls: true\nech-opts:\n  enable: true\n",
+    ))
+    .expect("a DNS miss stays loadable and fails at dial");
+    let err = parse_proxy(&proxy_config(
+        "name: h\ntype: http\nserver: 1.2.3.4\nport: 8080\nech-opts:\n  enable: true\n",
+    ))
+    .err()
+    .expect("http without tls must refuse ECH");
+    assert!(err.contains("requires tls"), "{err}");
+    parse_proxy(&proxy_config(
+        "name: s\ntype: socks5\nserver: 1.2.3.4\nport: 1080\ntls: true\nech-opts:\n  enable: true\n",
+    ))
+    .expect("socks5 with tls and no list stays loadable");
+    let bad = format!(
+        "name: h\ntype: http\nserver: 1.2.3.4\nport: 443\ntls: true\nech-opts:\n  enable: true\n  config: {}\n",
+        sample_ech_b64(0xffff)
+    );
+    parse_proxy(&proxy_config(
+        "name: h\ntype: http\nserver: 1.2.3.4\nport: 443\ntls: true\nech-opts:\n  enable: true\n  config: null\n",
+    ))
+    .expect("explicit null config stays loadable like omitted config");
+    let err = parse_proxy(&proxy_config(&bad))
+        .err()
+        .expect("an unusable list must fail the node");
+    assert!(err.contains("no HPKE suite"), "{err}");
+}
+
+#[cfg(all(feature = "trojan", feature = "vmess", feature = "vless"))]
+#[test]
+fn tls_proxies_reject_an_unusable_ech_list_and_reality_drops_it() {
+    let usable = sample_ech_b64(0x0020);
+    let trojan = format!(
+        "name: t\ntype: trojan\nserver: t.test\nport: 443\npassword: pw\nech-opts:\n  enable: true\n  config: {usable}\n"
+    );
+    parse_proxy(&proxy_config(&trojan)).expect("trojan accepts a usable list");
+    let vmess = "name: v\ntype: vmess\nserver: v.test\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\nech-opts:\n  enable: true\n";
+    parse_proxy(&proxy_config(vmess)).expect("vmess dns miss stays loadable");
+    let bad = format!(
+        "name: v\ntype: vmess\nserver: v.test\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: false\nech-opts:\n  enable: true\n  config: {}\n",
+        sample_ech_b64(0x0020)
+    );
+    let err = parse_proxy(&proxy_config(&bad))
+        .err()
+        .expect("vmess without tls must refuse ECH");
+    assert!(err.contains("requires tls"), "{err}");
+
+    let direct: std::sync::Arc<dyn meow_proxy::dialer::TcpDialer> =
+        std::sync::Arc::new(meow_proxy::dialer::DirectDialer);
+    let reality = format!(
+        "name: v\ntype: vless\nserver: example.com\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\nclient-fingerprint: chrome\nreality-opts:\n  public-key: hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo\nech-opts:\n  enable: true\n  config: {usable}\n"
+    );
+    parse_proxy_with_dialer_and_fp(&proxy_config(&reality), &direct, false, None, None)
+        .expect("REALITY keeps its cover handshake and ignores ECH");
+}

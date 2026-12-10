@@ -7590,6 +7590,74 @@ async fn get_dns_query_txt_without_upstream_returns_500() {
     assert_eq!(json["message"], "DNS query failed");
 }
 
+/// GET /dns/query for A/AAAA when every upstream fails returns 500 rather than
+/// silently fabricating an HTTP 200 / DNS NOERROR (`Status: 0`) response.
+#[tokio::test]
+async fn get_dns_query_a_upstream_error_returns_500() {
+    use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((len, peer)) = upstream.recv_from(&mut buf).await {
+            let Ok(request) = Message::from_bytes(&buf[..len]) else {
+                continue;
+            };
+            let mut response =
+                Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_queries(request.queries.iter().cloned());
+            response.metadata.response_code = ResponseCode::ServFail;
+            let _ = upstream.send_to(&response.to_bytes().unwrap(), peer).await;
+        }
+    });
+
+    let resolver = Arc::new(Resolver::new(
+        vec![upstream_addr],
+        vec![],
+        DnsMode::Normal,
+        DomainTrie::new(),
+        true,
+        false,
+    ));
+    let tunnel = Tunnel::new(resolver);
+    let mut raw = test_raw_config();
+    raw.dns = Some(serde_saphyr::from_str("enable: true").unwrap());
+    let state = Arc::new(AppState {
+        tunnel,
+        secret: None,
+        config_path: None,
+        raw_config: Arc::new(RwLock::new(raw)),
+        log_tx: test_log_tx(),
+        proxy_providers: Arc::new(DashMap::new()),
+        provider_dialer_registry: Default::default(),
+        ntp_reconcile: None,
+        rule_providers: Arc::new(RwLock::new(HashMap::new())),
+        rule_provider_refresh: Default::default(),
+        proxy_provider_refresh: Default::default(),
+        listeners: vec![],
+        external_ui: None,
+        traffic_feed: Default::default(),
+        dns_server: Default::default(),
+        ui_storage: Default::default(),
+        listener_gate: None,
+        cors: Default::default(),
+    });
+    let app = create_router(state);
+    let resp = app
+        .oneshot(
+            Request::get("/dns/query?name=unreachable.test&type=A")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let json = body_json(resp).await;
+    assert_eq!(json["message"], "DNS query failed");
+}
+
 // ── DNS cache flush ───────────────────────────────────────────────
 
 /// POST /cache/dns/flush returns 204.

@@ -8,6 +8,15 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- AnyTLS no longer logs peer disconnects (`ConnectionReset`,
+  `ConnectionAborted`, `BrokenPipe`, or session close on writer/heartbeat
+  paths) as `ERROR`; they are logged at `debug` while still closing the
+  session as before.
+
+## [0.31.0] - 2026-12-10
+
 ### Added
 
 - `--pin-routing-mark` (Linux) keeps the configured `routing-mark` fixed
@@ -72,15 +81,13 @@ the canonical, in-repo source a release is cut from.
 - Cloudflare WARP WireGuard cannot set a custom pre-shared key, so that path stays pure X25519. `type: masque` is the WARP outbound whose QUIC session key is BoringSSL's default hybrid group; the P-256 key there is only the client certificate.
 - Completed BoringSSL and REALITY handshakes log the negotiated group name (`kex`) at debug, so a classical group is visible without a packet capture. QUIC does not: quiche keeps BoringSSL's default groups but does not expose the negotiated name.
 - Inbound VLESS `reality-config.require-x25519mlkem768` (default `false`) admits only a usable X25519MLKEM768 share when set. Other hellos, including a valid classical REALITY client, are cover-relayed instead of completing a session.
+- VLESS `reality-opts.mldsa65-verify` checks the server's ML-DSA-65 handshake signature. Absent, the REALITY HMAC check is unchanged. Present, a missing or mismatched signature fails the handshake. Share links copy `pqv` into this field; a `pqv` on a non-REALITY link is rejected instead of being dropped.
 
 - **Breaking:** omitted `strict` now uses strict admission for operator-authored routing policy. Malformed or unknown `rules:` entries, unresolved `RULE-SET` references (including nested/logic uses), defective dead-domain or accidental match-all domain payloads, strict-checked `sub-rules:` defects, and malformed local `file:`/`inline:` rule-provider entries now fail config validation instead of being silently skipped. Set `strict: false` explicitly to retain the previous lenient rule behavior. This split does not broaden default strictness for proxies, DNS, provider definitions, remote HTTP payloads/caches, subscriptions, or subscription-contributed rules; `strict: true` keeps its existing broader opt-in meaning. `PUT /configs?force=true` may still degrade unrelated defects, but it no longer persists a candidate whose rules violate the policy that candidate declares, and rejected reloads leave the committed document and live routing untouched. Rule diagnostics now name the source, original one-based item number, quoted item, provider/file, and underlying reason. (#1062)
 
 ### Fixed
 
-- AnyTLS no longer logs a server dropping an idle session (connection reset,
-  aborted or broken pipe) as `ERROR` (`[Session] recv_loop task error:
-  Connection reset by peer`); it is logged at debug, as an EOF already was.
-  The error still reaches the session and its streams.
+- `ech-opts.enable: true` no longer falls back to a cleartext ClientHello. A DNS miss keeps the node loaded and fails its dials; an inline list with no HPKE suite this client can offer is rejected, including a server's `retry_configs`. Trojan, VMess, HTTP and SOCKS5 TLS honor the option. REALITY still ignores it, because that handshake's SNI is a public cover name.
 
 - Direct UDP and `system` DNS queries now keep the socket factory selected
   for the UDP exchange when a truncated response triggers a TCP retry.

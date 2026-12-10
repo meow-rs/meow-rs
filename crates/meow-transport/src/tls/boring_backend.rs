@@ -646,6 +646,9 @@ pub(super) struct BoringInner {
     /// subsequent connect uses the refreshed key, recovering the proxy
     /// without operator intervention.
     ech: std::sync::Mutex<Option<EchOpts>>,
+    /// Copied from [`TlsConfig::ech_required`]. Checked on every dial so a
+    /// DNS miss cannot fall through to a cleartext ClientHello.
+    ech_required: bool,
 }
 
 impl BoringInner {
@@ -678,13 +681,16 @@ impl BoringInner {
         if let Some(EchOpts::Config(bytes)) = &config.ech {
             // ECHConfigList is u16-length-prefixed on the wire; a larger
             // blob is malformed — reject once at construction instead of
-            // re-parsing it on every handshake.
+            // re-parsing it on every handshake. A list BoringSSL would
+            // accept and then ignore (no supported HPKE suite) is also
+            // rejected: that path sends the real SNI in cleartext.
             if bytes.len() > u16::MAX as usize {
                 return Err(TransportError::Config(format!(
                     "ech: ECHConfigList {} bytes exceeds the u16 wire bound",
                     bytes.len()
                 )));
             }
+            ensure_ech_config_list_usable(bytes)?;
         }
         if let Some(verify_name) = &config.verify_name {
             // `X509_VERIFY_PARAM_set1_host` rejects NUL bytes and names
@@ -703,7 +709,9 @@ impl BoringInner {
                 "min_version TLS 1.3 conflicts with max_version TLS 1.2".into(),
             ));
         }
-        if config.ech.is_some() && config.max_version == Some(TlsVersion::Tls12) {
+        if (config.ech.is_some() || config.ech_required)
+            && config.max_version == Some(TlsVersion::Tls12)
+        {
             return Err(TransportError::Config(
                 "ech requires TLS 1.3 but max_version caps at TLS 1.2".into(),
             ));
@@ -728,6 +736,9 @@ impl BoringInner {
                 "TlsLayer requires sni to be Some; None is reserved for non-TLS paths.".into(),
             )
         })?;
+        if let Some(EchOpts::Config(bytes)) = &config.ech {
+            ensure_ech_config_list_usable(bytes)?;
+        }
         let ctx = shared_connector(config, include_system_roots)?;
         Ok(Self {
             ctx,
@@ -740,6 +751,7 @@ impl BoringInner {
             min_version: config.min_version.map(TlsVersion::to_ssl),
             max_version: config.max_version.map(TlsVersion::to_ssl),
             ech: std::sync::Mutex::new(config.ech.clone()),
+            ech_required: config.ech_required || config.ech.is_some(),
         })
     }
 
@@ -1034,6 +1046,11 @@ impl BoringInner {
         // is held only across this snapshot — never across the await.
         let ech_snapshot = self.ech.lock().expect("ech mutex poisoned").clone();
         let ech_requested = ech_snapshot.is_some();
+        if self.ech_required && !ech_requested {
+            return Err(ConnectTypedError::Transport(TransportError::Tls(
+                "ECH was required but no ECHConfigList is available; refusing to send a cleartext ClientHello".into(),
+            )));
+        }
 
         // ECH inline path — per-connection setup on ConnectConfiguration.
         if let Some(EchOpts::Config(ech_bytes)) = &ech_snapshot {
@@ -1050,35 +1067,35 @@ impl BoringInner {
                 .map_err(ConnectTypedError::Transport)?;
         }
 
+        // `verify_name`-only (no pin): `into_ssl` would seed the verify
+        // param with `server_name` (hosts for DNS names, ip for IP
+        // literals), and `check_id` enforces hosts and ip
+        // *independently* — a `host=1.2.3.4; name-cert-verify=example.com`
+        // config would demand a cert matching both, and BoringSSL has no
+        // clear API (`set1_ip(NULL,0)` is rejected, unlike OpenSSL).
+        // Prevent the seed instead: the param stays clean and exactly
+        // one name check is installed below.  The pin arm doesn't need
+        // this — its custom verify callback replaces verification
+        // entirely, so the seeded fields are never consulted.
+        if self.cert_pin.is_none() && self.verify_name.is_some() {
+            cfg.set_verify_hostname(false);
+        }
+
+        // Same path `tokio_boring::connect` takes — `into_ssl` then
+        // `SslStreamBuilder::connect` — split so cached tickets and verify
+        // overrides can be installed on `SSL*`.
+        let mut ssl = cfg
+            .into_ssl(&self.server_name)
+            .map_err(|e| TransportError::Tls(format!("boring: into_ssl: {e}")))
+            .map_err(ConnectTypedError::Transport)?;
+        let session_offered = self.offer_cached_session(&mut ssl);
+
         // `name-cert-verify` (mihomo `NameCertVerify`): the certificate is
         // verified against `verify_name` while SNI keeps `server_name`.
-        // `tokio_boring::connect` couples both to one domain, so this path
-        // builds the `Ssl` by hand and overrides `X509_VERIFY_PARAM`'s host.
-        //
         // `fingerprint` (mihomo SSL pinning) goes further: upstream sets
         // `InsecureSkipVerify` and replaces verification with a SHA-256
-        // pin check, so it installs `SSL_set_custom_verify` instead —
-        // the callback then owns the accept/reject decision entirely.
-        let (handshake, session_offered) = if self.verify_name.is_some() || self.cert_pin.is_some()
-        {
-            // `verify_name`-only (no pin): `into_ssl` would seed the verify
-            // param with `server_name` (hosts for DNS names, ip for IP
-            // literals), and `check_id` enforces hosts and ip
-            // *independently* — a `host=1.2.3.4; name-cert-verify=example.com`
-            // config would demand a cert matching both, and BoringSSL has no
-            // clear API (`set1_ip(NULL,0)` is rejected, unlike OpenSSL).
-            // Prevent the seed instead: the param stays clean and exactly
-            // one name check is installed below.  The pin arm doesn't need
-            // this — its custom verify callback replaces verification
-            // entirely, so the seeded fields are never consulted.
-            if self.cert_pin.is_none() && self.verify_name.is_some() {
-                cfg.set_verify_hostname(false);
-            }
-            let mut ssl = cfg
-                .into_ssl(&self.server_name)
-                .map_err(|e| TransportError::Tls(format!("boring: into_ssl: {e}")))
-                .map_err(ConnectTypedError::Transport)?;
-            let session_offered = self.offer_cached_session(&mut ssl);
+        // pin check via `SSL_set_custom_verify`.
+        if self.verify_name.is_some() || self.cert_pin.is_some() {
             // INVARIANT: every verify-override connection MUST set
             // VERIFY_OVERRIDE — the new-session gate in
             // `build_connector` depends on it; a missed flag lets
@@ -1110,30 +1127,10 @@ impl BoringInner {
                 .map_err(|e| TransportError::Tls(format!("boring: set verify name: {e}")))
                 .map_err(ConnectTypedError::Transport)?;
             }
-            (
-                tokio_boring::SslStreamBuilder::new(ssl, inner)
-                    .connect()
-                    .await,
-                session_offered,
-            )
-        } else {
-            // Same path `tokio_boring::connect` takes — `into_ssl` then
-            // `SslStreamBuilder::connect` — split so a cached ticket can
-            // be offered between them.  An `into_ssl` failure surfaces as
-            // `Transport` rather than `Handshake(SetupFailure)`: equally
-            // streamless either way (setup failures carry no `S`).
-            let mut ssl = cfg
-                .into_ssl(&self.server_name)
-                .map_err(|e| TransportError::Tls(format!("boring: into_ssl: {e}")))
-                .map_err(ConnectTypedError::Transport)?;
-            let session_offered = self.offer_cached_session(&mut ssl);
-            (
-                tokio_boring::SslStreamBuilder::new(ssl, inner)
-                    .connect()
-                    .await,
-                session_offered,
-            )
-        };
+        }
+        let handshake = tokio_boring::SslStreamBuilder::new(ssl, inner)
+            .connect()
+            .await;
 
         match handshake {
             Ok(tls_stream) => {
@@ -1149,6 +1146,11 @@ impl BoringInner {
                     session_reused = tls_stream.ssl().session_reused(),
                     "boring TLS handshake complete"
                 );
+                if ech_requested && !ech_accepted {
+                    return Err(ConnectTypedError::Transport(TransportError::Tls(
+                        "boring TLS handshake completed without accepting ECH; refusing the cleartext session".into(),
+                    )));
+                }
                 Ok(tls_stream)
             }
             Err(e) => {
@@ -1182,6 +1184,9 @@ impl BoringInner {
                     {
                         if !retry_configs.is_empty() {
                             let new_bytes = retry_configs.to_vec();
+                            if let Err(err) = ensure_ech_config_list_usable(&new_bytes) {
+                                return Err(ConnectTypedError::Transport(err));
+                            }
                             let hex = new_bytes
                                 .iter()
                                 .map(|b| format!("{b:02x}"))
@@ -1413,6 +1418,199 @@ fn verify_leaf_under_pinned_cert(
         Ok(())
     } else {
         Err(boring::error::ErrorStack::get())
+    }
+}
+
+/// BoringSSL's `SSL_set1_ech_config_list` accepts syntactically valid
+/// `ECHConfigList`s whose entries it cannot offer (unsupported KEM/AEAD,
+/// invalid `public_name`, unknown mandatory extensions) and silently falls
+/// back to a cleartext ClientHello (`boring-sys 5.2` does not yet expose
+/// `SSL_set_reject_unusable_ech_config`). Refuse those lists eagerly at
+/// construction and `retry_configs` rotation, mirroring BoringSSL's
+/// `encrypted_client_hello.cc` (`parse_ech_config` + `ssl_select_ech_config`:
+/// X25519 + HKDF-SHA256 + AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305).
+fn ensure_ech_config_list_usable(bytes: &[u8]) -> Result<()> {
+    match ech_config_list_support(bytes) {
+        EchListSupport::Usable => Ok(()),
+        EchListSupport::Malformed => Err(TransportError::Config(
+            "ech: ECHConfigList is malformed; refusing to send a cleartext ClientHello".into(),
+        )),
+        EchListSupport::Unsupported => Err(TransportError::Config(
+            "ech: ECHConfigList has no HPKE suite or usable config this client can offer; refusing to send a cleartext ClientHello".into(),
+        )),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EchListSupport {
+    Usable,
+    Malformed,
+    Unsupported,
+}
+
+fn ech_config_list_support(bytes: &[u8]) -> EchListSupport {
+    let Some((list_len, rest)) = take_u16(bytes) else {
+        return EchListSupport::Malformed;
+    };
+    if list_len == 0 || rest.len() != list_len {
+        return EchListSupport::Malformed;
+    }
+    let mut rest = rest;
+    let mut usable = false;
+    while !rest.is_empty() {
+        let Some((version, after_version)) = take_u16(rest) else {
+            return EchListSupport::Malformed;
+        };
+        let Some((contents_len, after_len)) = take_u16(after_version) else {
+            return EchListSupport::Malformed;
+        };
+        if after_len.len() < contents_len {
+            return EchListSupport::Malformed;
+        }
+        let (contents, next) = after_len.split_at(contents_len);
+        rest = next;
+        if version != 0xfe0d {
+            continue;
+        }
+        match ech_contents_supported(contents) {
+            EchListSupport::Usable => usable = true,
+            EchListSupport::Unsupported => {}
+            EchListSupport::Malformed => return EchListSupport::Malformed,
+        }
+    }
+    if usable {
+        EchListSupport::Usable
+    } else {
+        EchListSupport::Unsupported
+    }
+}
+
+fn ech_contents_supported(bytes: &[u8]) -> EchListSupport {
+    let Some((_config_id, rest)) = take_u8(bytes) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((kem, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((pk_len, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    if pk_len == 0 {
+        return EchListSupport::Malformed;
+    }
+    let Some((_pk, rest)) = take_bytes(rest, pk_len) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((suites_len, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    if suites_len < 4 || suites_len % 4 != 0 {
+        return EchListSupport::Malformed;
+    }
+    let Some((suites, rest)) = take_bytes(rest, suites_len) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((_max_name, rest)) = take_u8(rest) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((name_len, rest)) = take_u8(rest) else {
+        return EchListSupport::Malformed;
+    };
+    if name_len == 0 {
+        return EchListSupport::Malformed;
+    }
+    let Some((public_name, rest)) = take_bytes(rest, name_len) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((ext_len, rest)) = take_u16(rest) else {
+        return EchListSupport::Malformed;
+    };
+    let Some((mut ext_rest, rest)) = take_bytes(rest, ext_len) else {
+        return EchListSupport::Malformed;
+    };
+    if !rest.is_empty() {
+        return EchListSupport::Malformed;
+    }
+    // Mirror BoringSSL `parse_ech_config`: validate extension framing (malformed
+    // is a decode error) and skip any config with a mandatory unknown extension
+    // (high bit `0x8000` set — BoringSSL currently implements no ECH extensions).
+    let mut has_mandatory_extension = false;
+    while !ext_rest.is_empty() {
+        let Some((ext_type, after_type)) = take_u16(ext_rest) else {
+            return EchListSupport::Malformed;
+        };
+        let Some((body_len, after_len)) = take_u16(after_type) else {
+            return EchListSupport::Malformed;
+        };
+        let Some((_body, next)) = take_bytes(after_len, body_len) else {
+            return EchListSupport::Malformed;
+        };
+        if (ext_type & 0x8000) != 0 {
+            has_mandatory_extension = true;
+        }
+        ext_rest = next;
+    }
+    if has_mandatory_extension || !is_valid_ech_public_name(public_name) {
+        return EchListSupport::Unsupported;
+    }
+    let suite_ok = suites.as_chunks::<4>().0.iter().any(|suite| {
+        let kdf = u16::from_be_bytes([suite[0], suite[1]]);
+        let aead = u16::from_be_bytes([suite[2], suite[3]]);
+        // Match BoringSSL `kSupportedAEADs`: AES-128-GCM (0x0001),
+        // AES-256-GCM (0x0002), ChaCha20-Poly1305 (0x0003).
+        kdf == 0x0001 && matches!(aead, 0x0001..=0x0003)
+    });
+    if kem == 0x0020 && pk_len == 32 && suite_ok {
+        EchListSupport::Usable
+    } else {
+        EchListSupport::Unsupported
+    }
+}
+
+/// Mirror BoringSSL's `ssl_is_valid_ech_public_name` (RFC 9849 §4 / RFC 5890
+/// LDH labels, no leading/trailing dot, final label neither decimal nor `0x`
+/// hex).
+fn is_valid_ech_public_name(public_name: &[u8]) -> bool {
+    if public_name.is_empty() {
+        return false;
+    }
+    let mut last: &[u8] = &[];
+    for label in public_name.split(|&b| b == b'.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label[0] == b'-'
+            || label[label.len() - 1] == b'-'
+            || !label
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+        last = label;
+    }
+    let is_decimal = !last.is_empty() && last.iter().all(u8::is_ascii_digit);
+    let is_hex = last.len() >= 2
+        && last[0] == b'0'
+        && (last[1] == b'x' || last[1] == b'X')
+        && last[2..].iter().all(u8::is_ascii_hexdigit);
+    !is_decimal && !is_hex
+}
+
+fn take_u8(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let (&first, rest) = bytes.split_first()?;
+    Some((usize::from(first), rest))
+}
+
+fn take_u16(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let (prefix, rest) = take_bytes(bytes, 2)?;
+    Some((u16::from_be_bytes([prefix[0], prefix[1]]) as usize, rest))
+}
+
+fn take_bytes(bytes: &[u8], len: usize) -> Option<(&[u8], &[u8])> {
+    if bytes.len() < len {
+        None
+    } else {
+        Some(bytes.split_at(len))
     }
 }
 
@@ -2772,6 +2970,180 @@ mod tests {
             us(ts[N / 2]),
             us(ts[N * 99 / 100]),
             us(ts.iter().sum::<std::time::Duration>()) / N as u128
+        );
+    }
+
+    fn sample_ech_list_custom(kem: u16, aead: u16, public_name: &[u8], exts: &[u8]) -> Vec<u8> {
+        let mut contents = vec![0x01];
+        contents.extend_from_slice(&kem.to_be_bytes());
+        contents.extend_from_slice(&32u16.to_be_bytes());
+        contents.extend_from_slice(&[0x11; 32]);
+        contents.extend_from_slice(&4u16.to_be_bytes());
+        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.extend_from_slice(&aead.to_be_bytes());
+        contents.push(32);
+        contents.push(u8::try_from(public_name.len()).unwrap());
+        contents.extend_from_slice(public_name);
+        contents.extend_from_slice(&u16::try_from(exts.len()).unwrap().to_be_bytes());
+        contents.extend_from_slice(exts);
+        let mut config = Vec::new();
+        config.extend_from_slice(&0xfe0du16.to_be_bytes());
+        config.extend_from_slice(&u16::try_from(contents.len()).unwrap().to_be_bytes());
+        config.extend_from_slice(&contents);
+        let mut list = Vec::new();
+        list.extend_from_slice(&u16::try_from(config.len()).unwrap().to_be_bytes());
+        list.extend_from_slice(&config);
+        list
+    }
+
+    fn sample_ech_list(kem: u16) -> Vec<u8> {
+        sample_ech_list_custom(kem, 0x0001, b"public.example", &[])
+    }
+
+    #[test]
+    fn supported_ech_shape_is_accepted_and_an_unknown_kem_is_not() {
+        let mut config = TlsConfig::new("example.com");
+        for aead in [0x0001u16, 0x0002, 0x0003] {
+            config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+                0x0020,
+                aead,
+                b"public.example",
+                &[],
+            )));
+            BoringInner::validate(&config).unwrap_or_else(|e| {
+                panic!("X25519 HKDF-SHA256 AEAD 0x{aead:04x} must be usable: {e}")
+            });
+        }
+
+        // Unsupported AEAD.
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0004,
+            b"public.example",
+            &[],
+        )));
+        let err = BoringInner::validate(&config).expect_err("unknown AEAD must not fall open");
+        assert!(err.to_string().contains("no HPKE suite"), "{err}");
+
+        // Unknown KEM.
+        config.ech = Some(EchOpts::Config(sample_ech_list(0xffff)));
+        let err = BoringInner::validate(&config).expect_err("unknown KEM must not fall open");
+        assert!(err.to_string().contains("no HPKE suite"), "{err}");
+
+        // Invalid public_name forms skipped by BoringSSL's `ssl_is_valid_ech_public_name`.
+        for bad_name in [
+            b"public.example.".as_slice(),
+            b"bad_name.example".as_slice(),
+            b"1.2.3.4".as_slice(),
+            b"foo.0x1a".as_slice(),
+        ] {
+            config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+                0x0020,
+                0x0001,
+                bad_name,
+                &[],
+            )));
+            BoringInner::validate(&config).expect_err(&format!(
+                "invalid public_name {bad_name:?} must be rejected"
+            ));
+        }
+
+        // Optional unknown extension (high bit clear) is ignored per RFC 9849;
+        // mandatory unknown extension (high bit set) makes the config unusable.
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0001,
+            b"public.example",
+            &[0x00, 0x01, 0x00, 0x00],
+        )));
+        BoringInner::validate(&config).expect("optional unknown extension is allowed");
+
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0001,
+            b"public.example",
+            &[0x80, 0x01, 0x00, 0x00],
+        )));
+        BoringInner::validate(&config).expect_err("mandatory unknown extension must be rejected");
+
+        // Truncated extension framing is malformed.
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0001,
+            b"public.example",
+            &[0x00, 0x01, 0x00],
+        )));
+        let err = BoringInner::validate(&config).expect_err("truncated extension");
+        assert!(err.to_string().contains("malformed"), "{err}");
+
+        config.ech = Some(EchOpts::Config(vec![0, 1, 0xff]));
+        let err = BoringInner::validate(&config).expect_err("truncated list");
+        assert!(err.to_string().contains("malformed"), "{err}");
+
+        // ech_required with max_version TLS 1.2 is rejected even without an inline list.
+        let mut tls12 = TlsConfig::new("example.com");
+        tls12.ech_required = true;
+        tls12.max_version = Some(TlsVersion::Tls12);
+        BoringInner::validate(&tls12).expect_err("ech_required conflicts with max_version TLS 1.2");
+    }
+
+    #[test]
+    fn boring_inner_new_rejects_unusable_public_name_and_mandatory_ext() {
+        let mut config = TlsConfig::new("example.com");
+        config.skip_cert_verify = true;
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0001,
+            b"public.example.",
+            &[],
+        )));
+        assert!(
+            BoringInner::new(&config).is_err(),
+            "trailing-dot public_name must fail construction"
+        );
+
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0001,
+            b"public.example",
+            &[0x80, 0x01, 0x00, 0x00],
+        )));
+        assert!(
+            BoringInner::new(&config).is_err(),
+            "mandatory unknown extension must fail construction"
+        );
+
+        config.ech = Some(EchOpts::Config(sample_ech_list_custom(
+            0x0020,
+            0x0002,
+            b"public.example",
+            &[],
+        )));
+        assert!(
+            BoringInner::new(&config).is_ok(),
+            "AES-256-GCM ECH config must succeed"
+        );
+    }
+
+    #[tokio::test]
+    async fn required_ech_without_config_writes_no_client_hello() {
+        let mut config = TlsConfig::new("example.com");
+        config.ech_required = true;
+        config.skip_cert_verify = true;
+        let inner = BoringInner::new(&config).expect("a missing list is a dial failure");
+        let (client, mut peer) = tokio::io::duplex(32);
+        let err = inner
+            .connect_typed(client)
+            .await
+            .expect_err("dial must fail closed");
+        let message = err.into_transport().to_string();
+        assert!(message.contains("cleartext ClientHello"), "{message}");
+        let mut buf = [0u8; 8];
+        let read = tokio::io::AsyncReadExt::read(&mut peer, &mut buf).await;
+        assert_eq!(
+            read.unwrap(),
+            0,
+            "dropping the dial must not have written a hello"
         );
     }
 }

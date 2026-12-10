@@ -99,6 +99,17 @@ impl HttpAdapter {
         }
     }
 
+    /// Replace the TLS layer. Used when `ech-opts` must be part of the
+    /// context built at construction; an unusable list fails the node
+    /// instead of panicking on the first dial.
+    pub fn with_tls_config(
+        mut self,
+        config: &meow_transport::tls::TlsConfig,
+    ) -> std::result::Result<Self, meow_transport::TransportError> {
+        self.tls_layer = Some(meow_transport::tls::TlsLayer::new(config)?);
+        Ok(self)
+    }
+
     /// Dial TCP to the proxy server, optionally wrapping in TLS.
     async fn dial_stream(&self, internal: bool) -> Result<Box<dyn meow_transport::Stream>> {
         let tcp = self
