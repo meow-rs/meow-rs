@@ -294,9 +294,10 @@ impl UrlTestGroup {
 
             if let Some(carrier) = carrier {
                 // Steady state: carrier is already the group's own pick, which
-                // `pick_for_dial` just checked against `self.tolerance`.
+                // `pick_for_dial` just checked against `self.tolerance`. Return
+                // `carrier` so we hand back the freshly verified live `Arc`.
                 if carrier.name() == pick.name() {
-                    return pick;
+                    return carrier;
                 }
                 let carrier_delay = carrier.last_delay();
                 // Converge straight back to `pick` when it is usable and beats
