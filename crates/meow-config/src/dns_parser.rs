@@ -99,6 +99,7 @@ async fn parse_dns_with_system_hosts(
         }
     };
 
+    let exclusive = dns.nameserver_policy_exclusive.unwrap_or(true);
     let use_hosts = dns.use_hosts.unwrap_or(true);
     let use_system_hosts = dns.use_system_hosts.unwrap_or(true);
 
@@ -405,7 +406,7 @@ async fn parse_dns_with_system_hosts(
                 // query, no fall-through on failure) — a policy MISS always
                 // falls through to `proxy_server_nameserver` regardless, so
                 // propagating the flag cannot strand uncovered hostnames.
-                .with_exclusive(dns.nameserver_policy_exclusive.unwrap_or(false)),
+                .with_exclusive(exclusive),
             )
         } else {
             None
@@ -475,7 +476,7 @@ async fn parse_dns_with_system_hosts(
             None
         } else {
             let bootstrap_clients = policy_bootstrap_clients.clone();
-            let mut policy = build_nameserver_policy(
+            let policy = build_nameserver_policy(
                 nsp_map,
                 geosite.as_ref(),
                 &bootstrap_clients,
@@ -485,10 +486,7 @@ async fn parse_dns_with_system_hosts(
                 respect_rules,
             )
             .await?;
-            if let Some(exclusive) = dns.nameserver_policy_exclusive {
-                policy = policy.with_exclusive(exclusive);
-            }
-            Some(policy)
+            Some(policy.with_exclusive(exclusive))
         }
     } else {
         None
@@ -515,7 +513,7 @@ async fn parse_dns_with_system_hosts(
                 // upstreams its policy borrows (mihomo hands the direct
                 // resolver the same `[]Policy` slice under
                 // `DirectFollowPolicy`).
-                let mut policy = build_nameserver_policy(
+                let policy = build_nameserver_policy(
                     nsp_map,
                     geosite.as_ref(),
                     &bootstrap_clients,
@@ -525,10 +523,7 @@ async fn parse_dns_with_system_hosts(
                     respect_rules,
                 )
                 .await?;
-                if let Some(exclusive) = dns.nameserver_policy_exclusive {
-                    policy = policy.with_exclusive(exclusive);
-                }
-                Some(policy)
+                Some(policy.with_exclusive(exclusive))
             }
             _ => None,
         };
@@ -2176,7 +2171,7 @@ mod tests {
 
     /// `nameserver-policy-exclusive` reaches the built resolver: a matched
     /// domain answers from its policy nameservers ahead of the
-    /// fallback-filter domain gate, and the flag defaults to off. Every
+    /// fallback-filter domain gate, unless explicitly disabled. Every
     /// tier is an `rcode://` transport — no sockets — so the returned
     /// rcode names the tier that answered.
     #[tokio::test]
@@ -2184,11 +2179,18 @@ mod tests {
         use hickory_proto::op::ResponseCode;
         use hickory_proto::rr::{Name, RecordType};
         for (yaml_flag, expected) in [
-            ("true", ResponseCode::NXDomain),
-            ("false", ResponseCode::Refused),
+            ("", ResponseCode::NXDomain),
+            (
+                "  nameserver-policy-exclusive: true\n",
+                ResponseCode::NXDomain,
+            ),
+            (
+                "  nameserver-policy-exclusive: false\n",
+                ResponseCode::Refused,
+            ),
         ] {
             let raw: RawConfig = serde_saphyr::from_str(&format!(
-                "dns:\n  enable: true\n  nameserver:\n    - rcode://success\n  fallback:\n    - rcode://refused\n  fallback-filter:\n    geoip: false\n    domain:\n      - 'confined.test'\n  nameserver-policy-exclusive: {yaml_flag}\n  nameserver-policy:\n    'confined.test': rcode://name_error\n"
+                "dns:\n  enable: true\n  nameserver:\n    - rcode://success\n  fallback:\n    - rcode://refused\n  fallback-filter:\n    geoip: false\n    domain:\n      - 'confined.test'\n{yaml_flag}  nameserver-policy:\n    'confined.test': rcode://name_error\n"
             ))
             .unwrap();
             let cfg = parse_dns(
@@ -2224,6 +2226,34 @@ mod tests {
                 "flag {yaml_flag}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn default_policy_match_never_contacts_general_upstreams() {
+        use hickory_proto::op::ResponseCode;
+        use hickory_proto::rr::{Name, RecordType};
+        let witness = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = witness.local_addr().unwrap();
+        let cfg = node_policy_config(&format!(
+            "dns:\n  enable: true\n  nameserver: ['{addr}']\n  fallback: ['{addr}']\n  fallback-filter: {{ geoip: false, domain: [confined.test] }}\n  nameserver-policy: {{ confined.test: 'rcode://name_error' }}\n"
+        )).await;
+        let name = Name::from_ascii("confined.test").unwrap();
+        let reply = cfg
+            .resolver
+            .forward_generic("confined.test", &name, RecordType::TXT)
+            .await
+            .unwrap();
+        assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
+        let mut packet = [0u8; 512];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                witness.recv_from(&mut packet)
+            )
+            .await
+            .is_err(),
+            "a general upstream received the confined query"
+        );
     }
 
     /// `direct-nameserver-follow-policy` inherits `nameserver-policy-exclusive`:

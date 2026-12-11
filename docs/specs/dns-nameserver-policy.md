@@ -190,15 +190,10 @@ query(domain, qtype):
      → return result (or error if fallback also fails)
 ```
 
-Note: policy nameservers and global nameservers both pass through
-fallback-filter. A domain-pattern gate in fallback-filter bypasses
-steps 3 and 4 (skips primary entirely) and goes straight to step 5.
-
-Divergence note: upstream `ipExchange` treats a policy match as terminal —
-it returns before the domain gate and the IP filter. meow's default tiers
-defer to `fallback-filter` even on a policy match (the flow above);
-`nameserver-policy-exclusive: true` restores the upstream order for
-matched domains.
+By default a matched policy is terminal, as in upstream `ipExchange`. Only
+its nameservers receive the query, even when the fallback filter also matches.
+Set `nameserver-policy-exclusive: false` to use the legacy flow above for
+matched domains. Unmatched domains continue through the usual fallback tiers.
 
 ### NameserverPolicy struct
 

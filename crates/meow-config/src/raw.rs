@@ -1671,7 +1671,7 @@ pub struct RawDns {
     /// private upstream means trusting that upstream's answers. The flag
     /// is policy-wide (per-key exclusivity is not offered) and also
     /// constrains `direct-nameserver` lookups when
-    /// `direct-nameserver-follow-policy` is on. Defaults to false.
+    /// `direct-nameserver-follow-policy` is on. Defaults to true.
     pub nameserver_policy_exclusive: Option<bool>,
     /// Controls when the `fallback:` nameservers replace the primary result.
     pub fallback_filter: Option<RawFallbackFilter>,
