@@ -966,6 +966,7 @@ tools built for Go mihomo will ignore them.
 | Logbook | `GET\|DELETE /logbook`, `logbook: {enable: true}` | Persistent record of notable engine events, kept 7 days in `<home>/logbook/logbook.db`; not in `minimal` builds ([ADR-0014](adr/0014-logbook.md)) |
 | Traffic ledger | `GET\|DELETE /traffic/ledger`, `traffic-ledger: {enable: true, hosts: true, apps: true}` | Per-day traffic by host, app, policy and interface, kept 62 days in `<home>/traffic/traffic.db`; not in `minimal` builds ([ADR-0015](adr/0015-traffic-ledger.md)) |
 | Inbound socket keepalive + relay idle bound | `tcp-keepalive`, `tcp-keepalive-idle`/`interval`/`probes`, `tcp-idle-timeout` | `SO_KEEPALIVE` + timing on every accepted inbound socket, and an opt-in whole-connection idle bound that reaps relays silent in both directions for `tcp-idle-timeout` seconds (off when absent or `0` — kernel keepalive probes are not relay bytes, so a live-but-silent flow like IMAP `IDLE` is still reaped once opted in); keepalive is a listener-startup snapshot, the idle bound is applied by `PUT /configs` to relays started after the commit |
+| TLS ClientHello fragmentation | Per-proxy `tls-fragment`, `tls-record-fragment` | **meow-rs extension** (no Go mihomo mainline equivalent). Supported on `direct`, `vless` (`tls: true`), `trojan`, and `vmess` (`tls: true`) outbounds. Forms: `tls-fragment: true \| false`, `tls-fragment: { enable?, length?, interval? }`, and `tls-record-fragment: true \| false`. Defaults: `length: "10-50"` bytes (`1..=16384`), `interval: "5-20"` ms for TCP segments / `0` ms for TLS records (`0..=5000` ms); bounds are validated even when `enable: false`. Hard error when combined with `reality-opts` (destroys browser-impersonation cover handshake), `ech-opts` (SNI already encrypted), or plaintext `vless`/`vmess` (`tls: false`). Feature-gated behind `tls-fragment` (in `full`/`default`, excluded from `minimal` per ADR-0007). Switches permanently to zero-allocation passthrough (and restores Linux/Android `splice(2)` on `direct`) after the ClientHello flight |
 
 Keep these under the `/api/` prefix so they do not collide with
 Clash-compatible paths.
@@ -989,6 +990,7 @@ meow-rs uses Cargo feature flags where Go mihomo uses build tags:
 | Traffic ledger (SQLite + public-suffix list) | `meow-app/traffic-ledger` (in `full`, not in `minimal`) | on |
 | Shadowsocks inbound (`listeners:` `type: shadowsocks`) | `meow-app/listener-shadowsocks` (in `full`, not in `minimal`) | on |
 | VLESS Vision inbound (`listeners:` `type: vless`) | `meow-app/listener-vless` (in `full`, not in `minimal`) | on |
+| TLS ClientHello / record fragmentation (`meow-rs` extension) | `meow-app/tls-fragment` (in `full`, not in `minimal`) | on |
 
 MASQUE nodes use the mihomo-style `type: masque` surface with WARP's
 P-256 registration `private-key` and server SPKI `public-key`; they work

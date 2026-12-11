@@ -4472,3 +4472,219 @@ fn tls_proxies_reject_an_unusable_ech_list_and_reality_drops_it() {
     parse_proxy_with_dialer_and_fp(&proxy_config(&reality), &direct, false, None, None)
         .expect("REALITY keeps its cover handshake and ignores ECH");
 }
+
+#[cfg(feature = "tls-fragment")]
+#[test]
+fn direct_tls_fragment_parses_bool_map_and_record_modes() {
+    use meow_transport::tls_fragment::FragmentMode;
+
+    let b = parse_direct(
+        "d-bool",
+        &proxy_config("name: d-bool\ntype: direct\ntls-fragment: true\n"),
+        false,
+        None,
+    )
+    .expect("direct tls-fragment: true must parse");
+    let cfg = b.tls_fragment().expect("fragment config present");
+    assert_eq!(cfg.mode, FragmentMode::TcpSegment);
+
+    let m = parse_direct(
+        "d-map",
+        &proxy_config(
+            "name: d-map\ntype: direct\ntls-fragment:\n  length: 12-40\n  interval: 2-8\n",
+        ),
+        false,
+        None,
+    )
+    .expect("direct tls-fragment mapping must parse");
+    let cfg = m.tls_fragment().expect("fragment config present");
+    assert_eq!(cfg.mode, FragmentMode::TcpSegment);
+    assert_eq!((cfg.length_min, cfg.length_max), (12, 40));
+    assert_eq!(
+        (cfg.interval_min.as_millis(), cfg.interval_max.as_millis()),
+        (2, 8)
+    );
+
+    let r = parse_direct(
+        "d-rec",
+        &proxy_config("name: d-rec\ntype: direct\ntls-record-fragment: true\n"),
+        false,
+        None,
+    )
+    .expect("direct tls-record-fragment: true must parse");
+    assert_eq!(r.tls_fragment().unwrap().mode, FragmentMode::TlsRecord);
+
+    let err = parse_direct(
+        "d-bad",
+        &proxy_config("name: d-bad\ntype: direct\ntls-fragment:\n  length: 50-10\n"),
+        false,
+        None,
+    )
+    .err()
+    .expect("inverted range must fail");
+    assert!(err.contains("exceeds max"), "{err}");
+
+    let err = parse_direct(
+        "d-bad-key",
+        &proxy_config("name: d-bad-key\ntype: direct\ntls-fragment:\n  bogus: 1\n"),
+        false,
+        None,
+    )
+    .err()
+    .expect("unknown key in tls-fragment must fail");
+    assert!(err.contains("unknown key 'bogus'"), "{err}");
+
+    // Even with `enable: false`, malformed bounds fail validation while a valid
+    // disabled mapping succeeds and leaves fragmentation off.
+    let disabled_ok = parse_direct(
+        "d-disabled",
+        &proxy_config("name: d-disabled\ntype: direct\ntls-fragment:\n  enable: false\n"),
+        false,
+        None,
+    )
+    .expect("valid disabled tls-fragment mapping must succeed");
+    assert!(disabled_ok.tls_fragment().is_none());
+
+    let err = parse_direct(
+        "d-disabled-bad",
+        &proxy_config(
+            "name: d-disabled-bad\ntype: direct\ntls-fragment:\n  enable: false\n  length: 50-10\n",
+        ),
+        false,
+        None,
+    )
+    .err()
+    .expect("inverted bounds must still fail even when enable: false");
+    assert!(err.contains("exceeds max"), "{err}");
+}
+
+#[cfg(not(feature = "tls-fragment"))]
+#[test]
+fn tls_fragment_errors_naming_feature_and_enforces_bounds_when_compiled_out() {
+    let err = parse_direct(
+        "d",
+        &proxy_config("name: d\ntype: direct\ntls-fragment: true\n"),
+        false,
+        None,
+    )
+    .err()
+    .expect("tls-fragment must error when compiled out");
+    assert!(err.contains("tls-fragment"), "{err}");
+
+    // Valid disabled mapping succeeds when the feature is compiled out.
+    parse_direct(
+        "d-disabled-ok",
+        &proxy_config(
+            "name: d-disabled-ok\ntype: direct\ntls-fragment:\n  enable: false\n  length: 10-50\n  interval: 5-20\n",
+        ),
+        false,
+        None,
+    )
+    .expect("valid disabled tls-fragment must succeed without feature");
+
+    // Malformed bounds must still fail identically even when `enable: false`
+    // and the feature is compiled out.
+    let bad_len = parse_direct(
+        "d-disabled-bad-len",
+        &proxy_config(
+            "name: d-disabled-bad-len\ntype: direct\ntls-fragment:\n  enable: false\n  length: 50-10\n",
+        ),
+        false,
+        None,
+    )
+    .err()
+    .expect("inverted length must fail even when enable: false without feature");
+    assert!(bad_len.contains("exceeds max"), "{bad_len}");
+
+    let bad_interval = parse_direct(
+        "d-disabled-bad-interval",
+        &proxy_config(
+            "name: d-disabled-bad-interval\ntype: direct\ntls-fragment:\n  enable: false\n  interval: 6000\n",
+        ),
+        false,
+        None,
+    )
+    .err()
+    .expect("over-cap interval must fail even when enable: false without feature");
+    assert!(bad_interval.contains("5000ms cap"), "{bad_interval}");
+}
+
+#[cfg(all(
+    feature = "tls-fragment",
+    feature = "vless",
+    feature = "trojan",
+    feature = "vmess"
+))]
+#[test]
+fn tls_proxies_wire_tls_fragment_and_reject_plaintext_reality_and_ech() {
+    let direct: std::sync::Arc<dyn meow_proxy::dialer::TcpDialer> =
+        std::sync::Arc::new(meow_proxy::dialer::DirectDialer);
+
+    let vless_tls = "name: v\ntype: vless\nserver: example.com\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\ntls-fragment: true\n";
+    parse_proxy_with_dialer_and_fp(&proxy_config(vless_tls), &direct, false, None, None)
+        .expect("vless with tls: true and tls-fragment must parse");
+
+    let vless_plain = "name: v\ntype: vless\nserver: example.com\nport: 80\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: false\ntls-record-fragment: true\n";
+    let err =
+        parse_proxy_with_dialer_and_fp(&proxy_config(vless_plain), &direct, false, None, None)
+            .err()
+            .expect("vless without tls must reject tls-record-fragment");
+    assert!(err.contains("requires tls"), "{err}");
+
+    // REALITY + tls-fragment / tls-record-fragment must fail closed (ADR-0002 Class A).
+    let reality_base = "name: vr\ntype: vless\nserver: example.com\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\nservername: cover.example.test\nclient-fingerprint: chrome\nreality-opts:\n  public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n  short-id: \"01234567\"\n";
+    for frag_line in ["tls-fragment: true\n", "tls-record-fragment: true\n"] {
+        let yaml = format!("{reality_base}{frag_line}");
+        let err = parse_proxy_with_dialer_and_fp(&proxy_config(&yaml), &direct, false, None, None)
+            .err()
+            .expect("REALITY + tls-fragment must be rejected");
+        assert!(err.contains("reality-opts"), "{err}");
+    }
+    // Disabled tls-fragment alongside REALITY stays allowed.
+    let reality_disabled = format!("{reality_base}tls-fragment:\n  enable: false\n");
+    parse_proxy_with_dialer_and_fp(&proxy_config(&reality_disabled), &direct, false, None, None)
+        .expect("REALITY with disabled tls-fragment must succeed");
+
+    // ECH + tls-fragment must be rejected on VLESS, Trojan, and VMess.
+    let vless_ech = "name: ve\ntype: vless\nserver: example.com\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\nech-opts:\n  enable: true\ntls-fragment: true\n";
+    let err = parse_proxy_with_dialer_and_fp(&proxy_config(vless_ech), &direct, false, None, None)
+        .err()
+        .expect("vless + ECH + tls-fragment must be rejected");
+    assert!(err.contains("ech-opts"), "{err}");
+
+    let trojan_ech = "name: te\ntype: trojan\nserver: t.test\nport: 443\npassword: pw\nech-opts:\n  enable: true\ntls-record-fragment: true\n";
+    let err = parse_proxy(&proxy_config(trojan_ech))
+        .err()
+        .expect("trojan + ECH + tls-record-fragment must be rejected");
+    assert!(err.contains("ech-opts"), "{err}");
+
+    let vmess_ech = "name: me\ntype: vmess\nserver: m.test\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\nech-opts:\n  enable: true\ntls-fragment: true\n";
+    let err = parse_proxy(&proxy_config(vmess_ech))
+        .err()
+        .expect("vmess + ECH + tls-fragment must be rejected");
+    assert!(err.contains("ech-opts"), "{err}");
+
+    // Disabled tls-fragment alongside ECH stays allowed.
+    let trojan_ech_disabled = "name: te2\ntype: trojan\nserver: t.test\nport: 443\npassword: pw\nech-opts:\n  enable: true\ntls-fragment:\n  enable: false\n";
+    parse_proxy(&proxy_config(trojan_ech_disabled))
+        .expect("trojan + ECH with disabled tls-fragment must succeed");
+
+    let trojan = "name: t\ntype: trojan\nserver: t.test\nport: 443\npassword: pw\ntls-record-fragment: true\n";
+    parse_proxy(&proxy_config(trojan)).expect("trojan with tls-record-fragment must parse");
+
+    let vmess_plain = "name: m\ntype: vmess\nserver: m.test\nport: 80\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: false\ntls-fragment: true\n";
+    let err = parse_proxy(&proxy_config(vmess_plain))
+        .err()
+        .expect("vmess without tls must reject tls-fragment");
+    assert!(err.contains("requires tls"), "{err}");
+
+    // Keep config-crate caps strictly in sync with meow-transport constants.
+    assert_eq!(
+        TLS_FRAGMENT_MAX_LENGTH,
+        meow_transport::tls_fragment::MAX_FRAGMENT_LENGTH
+    );
+    assert_eq!(
+        TLS_FRAGMENT_MAX_INTERVAL_MS,
+        meow_transport::tls_fragment::MAX_FRAGMENT_INTERVAL_MS
+    );
+}
