@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-11
+
 ### Fixed
 
 - `/connections` reports the sniffed hostname in `metadata.sniffHost` for tracked TCP flows.
