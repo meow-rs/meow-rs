@@ -171,29 +171,8 @@ pub struct ProxyProvider {
     /// provider, not silently keep fetching the old one (issue #533
     /// review).
     def: RawProxyProvider,
-    /// Hash of the last committed payload plus the `strict` flag it was
-    /// parsed under — upstream's `loadBuf` hash dedup: a byte-identical
-    /// refresh skips parse + commit entirely, so `updated_at` tracks the
-    /// last real content change and an unchanged payload doesn't rebuild
-    /// every adapter and derived view each tick. A committed
-    /// `strict`-flip still re-parses the same payload under the new
-    /// strictness (issue #625 review).
     content_hash: Mutex<Option<(u64, bool)>>,
-    /// Bytes of the last committed payload — the content counterpart of
-    /// `content_hash`. A `PUT /configs` that changes only
-    /// `global-client-fingerprint` rebuilds this provider (the adapters
-    /// bake the profile at parse), and the rebuilt object re-parses these
-    /// bytes under the new fingerprint instead of serving an empty slot
-    /// until a fetch lands — with no usable on-disk cache (a
-    /// `--config-string` run, or a cache the payload deadline never
-    /// wrote) that gap would make provider-backed selectors answer "no
-    /// proxy selected" (issue #974 review).
     last_payload: Mutex<Option<String>>,
-    /// Plan usage reported with the payload this provider serves: the
-    /// `subscription-userinfo` header of the last fetch it accepted (`None`
-    /// when that fetch carried none), or, for a payload loaded from the
-    /// on-disk cache, the usage persisted next to it. Kept from the last
-    /// accepted fetch across failed ones, like the payload itself.
     subscription_userinfo: Mutex<Option<SubscriptionUserinfo>>,
 }
 
@@ -844,7 +823,6 @@ impl ProxyProvider {
         }
     }
 
-    /// Persist an accepted HTTP payload atomically for offline fallback.
     async fn write_cache(&self, text: String) {
         if let Vehicle::Http {
             cache_path: Some(cache_path),
@@ -855,9 +833,27 @@ impl ProxyProvider {
         }
     }
 
-    /// The file next to the on-disk cache that keeps the plan usage, so a
-    /// restart serving the cache reports it before the first refetch.
-    /// `None` without an on-disk cache.
+    async fn touch_cache(&self, content: String, now: SystemTime) {
+        if let Vehicle::Http {
+            cache_path: Some(cache_path),
+            ..
+        } = &self.vehicle
+        {
+            if !crate::private_file::touch_cache(cache_path, now).await {
+                crate::private_file::write_cache(cache_path, content.into_bytes()).await;
+            }
+        }
+    }
+
+    fn set_updated_at(&self, at: SystemTime) {
+        if let Ok(age) = at.duration_since(UNIX_EPOCH) {
+            self.updated_at.store(
+                age.as_secs() as meow_common::atomic::Uint,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     fn userinfo_path(&self) -> Option<PathBuf> {
         let Vehicle::Http {
             cache_path: Some(cache_path),
@@ -871,14 +867,10 @@ impl ProxyProvider {
         Some(PathBuf::from(name))
     }
 
-    /// Take the plan usage an accepted fetch reported (`None`: it reported
-    /// none). `true` when that changed it.
     fn set_userinfo(&self, userinfo: Option<SubscriptionUserinfo>) -> bool {
         std::mem::replace(&mut *self.subscription_userinfo.lock(), userinfo) != userinfo
     }
 
-    /// Keep the file next to the on-disk cache in step with `userinfo`,
-    /// removing it when there is none.
     async fn persist_userinfo(&self, userinfo: Option<SubscriptionUserinfo>) {
         let Some(path) = self.userinfo_path() else {
             return;
@@ -893,8 +885,6 @@ impl ProxyProvider {
         }
     }
 
-    /// Read back the plan usage persisted with the on-disk cache, for a
-    /// payload just loaded from it. `None` when nothing was persisted.
     async fn load_cached_userinfo(&self) {
         let Some(path) = self.userinfo_path() else {
             return;
@@ -906,21 +896,6 @@ impl ProxyProvider {
         *self.subscription_userinfo.lock() = userinfo;
     }
 
-    /// Shared acquisition tail: dedup → parse → persist cache → commit.
-    /// `Ok(false)` when the payload is byte-identical to the last commit
-    /// (upstream's hash early-return — `updated_at` only advances on real
-    /// content changes). `source` distinguishes a live fetch from an
-    /// on-disk cache read — cache content is never written back. A fetch
-    /// the provider accepts, changed or not, also sets the plan usage.
-    ///
-    /// `ech` selects the parse's ECH treatment; a commit made under
-    /// [`EchResolution::Defer`] left the DNS preresolve unrun, so
-    /// identical bytes do not dedup until the off-lane pass re-parses
-    /// them (`ech_pending` below). `record` gates the logbook success
-    /// entry the same way it gates [`Self::logbook_failed`] on the
-    /// callers' failure paths: a not-yet-committed candidate load
-    /// ([`Self::initial_load_unrecorded`]) must not write an "Updated"
-    /// entry — the verdict belongs to the rebuild's return value.
     async fn ingest(
         &self,
         content: String,
@@ -931,18 +906,14 @@ impl ProxyProvider {
         let strict = self.strict.load(Ordering::Relaxed);
         let hash = content_hash(&content);
         let from_remote = matches!(source, Source::Fetched(_));
-        // `ech_pending` is read, not consumed: a still-owed resolve bypasses
-        // the dedup so the bytes re-parse under `Resolve`, and the flag is
-        // only cleared by a *successful* re-parse below. Clearing it on the
-        // way in would abandon the deferral whenever that re-parse fails —
-        // every later identical fetch would then dedup and the deferred
-        // lookup would never land.
         if *self.content_hash.lock() == Some((hash, strict))
             && !self.ech_pending.load(Ordering::Relaxed)
         {
             if let Source::Fetched(userinfo) = source {
+                let now = SystemTime::now();
                 self.fetched_remote.store(true, Ordering::Relaxed);
-                // The usage moves on most fetches, the payload on few.
+                self.touch_cache(content, now).await;
+                self.set_updated_at(now);
                 if self.set_userinfo(userinfo) {
                     self.persist_userinfo(userinfo).await;
                 }
@@ -956,8 +927,6 @@ impl ProxyProvider {
         match source {
             Source::Fetched(userinfo) => {
                 self.write_cache(content.clone()).await;
-                // Rewritten with the cache whether it changed or not, so
-                // the two on disk always come from the same fetch.
                 self.set_userinfo(userinfo);
                 self.persist_userinfo(userinfo).await;
             }
@@ -970,14 +939,9 @@ impl ProxyProvider {
         };
         self.commit(proxies);
         *self.content_hash.lock() = Some((hash, strict));
-        // Committed bytes are retained for a fingerprint-only rebuild to
-        // re-parse — the content counterpart of the hash above.
         *self.last_payload.lock() = Some(content);
         self.ech_pending.store(!ech_resolved, Ordering::Relaxed);
         if from_remote {
-            // Not "fetched" while the preresolve is still owed — the
-            // detached post-commit fetch runs it before the initial
-            // retry loop may retire.
             if ech_resolved {
                 self.fetched_remote.store(true, Ordering::Relaxed);
             }
@@ -1062,15 +1026,8 @@ impl ProxyProvider {
             warn!(provider = %self.name, path = ?path, error = %e, "ignoring unparseable provider cache");
             return false;
         }
-        // Report the cache's age, not the load time (upstream sets
-        // `UpdatedAt` to the file's mtime too).
         if let Ok(mtime) = tokio::fs::metadata(path).await.and_then(|m| m.modified()) {
-            if let Ok(age) = mtime.duration_since(UNIX_EPOCH) {
-                self.updated_at.store(
-                    age.as_secs() as meow_common::atomic::Uint,
-                    Ordering::Relaxed,
-                );
-            }
+            self.set_updated_at(mtime);
         }
         info!(provider = %self.name, "proxy-provider loaded from cache; refetching in the background");
         true
@@ -1459,27 +1416,11 @@ impl ProxyProvider {
         Ok((result, ech_resolved))
     }
 
-    /// Publish a freshly parsed node set — shared by `refresh` and the
-    /// strict-gated initial load in [`load_proxy_providers`].
     fn commit(&self, proxies: Vec<Arc<dyn Proxy>>) {
         info!(provider = %self.name, count = proxies.len(), "proxy-provider refreshed");
-        // Main slot first, then the derived views — readers can never
-        // observe new derived contents against a stale main slot.
         *self.slot.write() = proxies;
         self.update_derived(&self.slot.read());
-        self.updated_at.store(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as meow_common::atomic::Uint,
-            Ordering::Relaxed,
-        );
-        // Wake the health-check sweep: upstream probes on `setProxies`,
-        // so a committed payload is checked on arrival instead of one
-        // full interval later. Probe coverage matches upstream — its
-        // `loadBuf` hash-dedups an unchanged payload before `setProxies`
-        // (and the attached `hc.check()`) ever runs, the same early
-        // return `ingest` takes ahead of this commit.
+        self.set_updated_at(SystemTime::now());
         self.members_changed.notify_one();
     }
 
@@ -4387,11 +4328,6 @@ header:
         );
     }
 
-    /// A byte-identical payload must not churn: upstream's `loadBuf` hash
-    /// early-return means `updated_at` and the committed adapters only
-    /// change on real content changes — otherwise every interval tick
-    /// rebuilds every node and derived view for nothing (issue #625
-    /// review).
     #[tokio::test]
     async fn refresh_skips_unchanged_payload() {
         let dir = tempfile::tempdir().unwrap();
@@ -4401,6 +4337,13 @@ header:
             "proxies:\n  - {name: n1, type: socks5, server: 203.0.113.9, port: 1081}\n",
         )
         .unwrap();
+        let stale = SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
         let raw = raw_file_provider("nodes.yaml");
         let p = ProxyProvider::new(
             "test",
@@ -4413,22 +4356,24 @@ header:
         .unwrap();
         p.refresh().await.unwrap();
         let first = p.proxies();
+        p.set_updated_at(stale);
+        let stale_secs = p.updated_at_secs();
 
-        // Identical content (mtime-bumped rewrite) → no re-commit: the
-        // adapter Arcs are literally the same objects.
-        std::fs::write(
-            &path,
-            "proxies:\n  - {name: n1, type: socks5, server: 203.0.113.9, port: 1081}\n",
-        )
-        .unwrap();
         p.refresh().await.unwrap();
         let second = p.proxies();
-        assert!(
-            Arc::ptr_eq(&first[0], &second[0]),
-            "an unchanged payload must not rebuild adapters"
+        assert!(Arc::ptr_eq(&first[0], &second[0]));
+        assert!(p.updated_at_secs() > stale_secs);
+        assert_eq!(
+            std::fs::metadata(&path)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            stale_secs
         );
 
-        // Real content change → fresh commit.
         std::fs::write(
             &path,
             "proxies:\n  - {name: n1, type: socks5, server: 203.0.113.9, port: 1081}\n\
@@ -4437,10 +4382,7 @@ header:
         .unwrap();
         p.refresh().await.unwrap();
         assert_eq!(p.proxies().len(), 2);
-        assert!(
-            !Arc::ptr_eq(&p.proxies()[0], &first[0]),
-            "a changed payload must rebuild adapters"
-        );
+        assert!(!Arc::ptr_eq(&p.proxies()[0], &first[0]));
     }
 
     /// A `dialer-proxy`-carrying node dropped by the provider's own filters
@@ -5243,20 +5185,26 @@ header:
         );
     }
 
-    /// Startup serves the usage persisted with the cache, and the
-    /// background revalidation — whose payload is unchanged — replaces it
-    /// with the usage the feed now reports, on disk too.
     #[tokio::test]
     async fn revalidation_of_an_unchanged_payload_updates_the_usage() {
         let origin = Origin::spawn(Some(ONE_NODE), true).await;
         *origin.userinfo.lock() = Some("upload=8; total=100");
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("provider_p.yaml"), ONE_NODE).unwrap();
+        let cache = dir.path().join("provider_p.yaml");
+        std::fs::write(&cache, ONE_NODE).unwrap();
+        let stale = SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
         let sidecar = dir.path().join("provider_p.yaml.subscription-userinfo");
         std::fs::write(&sidecar, "upload=7; total=100").unwrap();
 
         let providers = load_within(&[("p", &origin.url)], dir.path(), None).await;
         let p = &providers["p"];
+        let stale_secs = p.updated_at_secs();
         assert_eq!(origin.hits(), 0);
         assert_eq!(p.subscription_userinfo(), Some(usage(7, 100)));
 
@@ -5265,11 +5213,66 @@ header:
             p.subscription_userinfo() == Some(usage(8, 100))
         })
         .await;
+        assert!(p.updated_at_secs() > stale_secs);
+        assert!(
+            std::fs::metadata(&cache)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                > stale_secs
+        );
         eventually("the persisted usage", || {
             std::fs::read_to_string(&sidecar).ok().as_deref()
                 == Some("upload=8; download=0; total=100; expire=0")
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn unchanged_http_refresh_advances_updated_at_and_cache_mtime() {
+        let origin = Origin::spawn(Some(ONE_NODE), true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("provider_p.yaml");
+        std::fs::write(&cache, ONE_NODE).unwrap();
+        let stale = SystemTime::now() - Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+
+        let providers = load_within(&[("p", &origin.url)], dir.path(), None).await;
+        let p = &providers["p"];
+        let first = p.proxies();
+        let stale_secs = p.updated_at_secs();
+        assert_eq!(origin.hits(), 0);
+
+        p.refresh().await.unwrap();
+        let refreshed_secs = p.updated_at_secs();
+        assert!(Arc::ptr_eq(&first[0], &p.proxies()[0]));
+        assert!(refreshed_secs > stale_secs);
+        assert_eq!(
+            std::fs::metadata(&cache)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+            refreshed_secs
+        );
+
+        *origin.body.lock() = None;
+        p.set_updated_at(stale);
+        assert!(p.refresh().await.is_err());
+        assert_eq!(p.updated_at_secs(), stale_secs);
+
+        let reloaded = load_within(&[("p", &origin.url)], dir.path(), None).await;
+        assert_eq!(reloaded["p"].updated_at_secs(), refreshed_secs);
     }
 
     /// A fetched payload is persisted together with its usage: a usage
