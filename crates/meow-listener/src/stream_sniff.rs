@@ -23,7 +23,7 @@ pub(crate) const STREAM_SNIFF_WINDOW: Duration = Duration::from_millis(200);
 
 /// Bytes a single sniff read asks for — enough to start a TLS record or
 /// an HTTP request line; longer reads are gathered by the caller's
-/// `tls_record_incomplete` loop instead.
+/// configured sniffer when it needs more bytes.
 const STREAM_FIRST_READ: usize = 256;
 
 /// Upper bound on the prefix the caller may gather while completing a

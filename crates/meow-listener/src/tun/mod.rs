@@ -97,7 +97,7 @@ use futures::StreamExt;
 use ipnet::{Ipv4Net, Ipv6Net};
 use meow_common::{ConnType, Metadata, Network};
 use meow_tunnel::Tunnel;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -106,9 +106,6 @@ use tracing::{debug, info, warn};
 // with the WireGuard inbound's smoltcp path — the aliases keep this file's
 // existing call sites and test imports unchanged.
 use crate::stream_sniff::sniff_first_payload;
-
-/// Bound on the first bytes gathered for a TLS sniff on lwIP flows.
-const TUN_SNIFF_GATHER_MAX: usize = crate::stream_sniff::STREAM_SNIFF_GATHER_MAX;
 
 /// Post-handshake sniff window: how long an accepted TUN TCP flow may stay
 /// silent before it is dialed anyway with an empty prefix (#695).
@@ -1660,22 +1657,7 @@ async fn handle_tcp_flow(
     let mut prefix = prefix;
     if let Some(rt) = sniffer {
         crate::sniffer::prefill_host(&tunnel.inner().resolver(), &mut metadata);
-        // A ClientHello (often 1.5–2 KB) outgrows the first read: gather
-        // the whole record within the sniffer's own timeout only when the
-        // sniffer actually wants TLS on this flow.
-        if rt.wants_tls(&metadata) {
-            let deadline = tokio::time::Instant::now() + rt.timeout();
-            let mut chunk = [0u8; 2048];
-            while prefix.len() < TUN_SNIFF_GATHER_MAX
-                && crate::sniffer::tls_record_incomplete(&prefix)
-            {
-                match tokio::time::timeout_at(deadline, tcp.read(&mut chunk)).await {
-                    Ok(Ok(n)) if n > 0 => prefix.extend_from_slice(&chunk[..n]),
-                    _ => break,
-                }
-            }
-        }
-        rt.sniff_bytes(&prefix, &mut metadata);
+        rt.sniff_stream(&mut tcp, &mut prefix, &mut metadata).await;
     }
 
     // Route directly on the stack-owned `lwip::TcpStream` via `handle_tcp_stream`

@@ -1,3 +1,4 @@
+use super::SniffResult;
 use smol_str::SmolStr;
 
 /// Parse the HTTP `Host:` header from the first request bytes.
@@ -13,12 +14,52 @@ use smol_str::SmolStr;
 /// Returns `SmolStr` so typical hostnames (≤ 23 bytes) are inlined without
 /// a heap allocation per sniffed request.
 pub fn sniff_http(buf: &[u8]) -> Option<SmolStr> {
+    inspect_http(buf).into_host()
+}
+
+pub fn inspect_http(buf: &[u8]) -> SniffResult {
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut req = httparse::Request::new(&mut headers);
     // Both Complete and Partial are fine; an Err means the buffer isn't HTTP.
-    req.parse(buf).ok()?;
+    let Ok(status) = req.parse(buf) else {
+        return SniffResult::NoMatch;
+    };
+    if req
+        .headers
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("host"))
+    {
+        return header_host(req.headers).map_or(SniffResult::NoMatch, SniffResult::Host);
+    }
+    // Do not delay unrelated protocols just because their initial bytes
+    // could still be an unfinished method token.
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"HEAD ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"CONNECT ",
+        b"OPTIONS ",
+        b"TRACE ",
+        b"PATCH ",
+    ];
+    if status.is_partial()
+        && !buf.is_empty()
+        && (req.method.is_some()
+            || METHODS
+                .iter()
+                .any(|m| m.starts_with(buf) || buf.starts_with(m)))
+    {
+        SniffResult::NeedMore
+    } else {
+        SniffResult::NoMatch
+    }
+}
+
+fn header_host(headers: &[httparse::Header<'_>]) -> Option<SmolStr> {
     let mut host_value: Option<SmolStr> = None;
-    for h in req.headers.iter() {
+    for h in headers {
         if h.name.eq_ignore_ascii_case("host") {
             // A second Host header makes the authority ambiguous — the
             // listener refuses it with 400, so the sniffer adopts nothing.
