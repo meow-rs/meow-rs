@@ -1320,6 +1320,8 @@ pub struct RawTun {
     /// hand it to the host kernel (Linux; lwIP elsewhere), anything else
     /// keeps lwIP. Free-form JSON: non-string values warn and keep lwIP.
     pub stack: Option<serde_json::Value>,
+    /// Destination CIDRs excluded from automatic route installation.
+    pub route_exclude_address: Option<serde_json::Value>,
     // Upstream-only fields accepted for forward-compat; warn and ignore.
     pub strict_route: Option<serde_json::Value>,
     pub auto_detect_interface: Option<serde_json::Value>,
@@ -1327,7 +1329,6 @@ pub struct RawTun {
     pub endpoint_independent_nat: Option<serde_json::Value>,
     pub mtu_v6: Option<serde_json::Value>,
     pub route_address: Option<serde_json::Value>,
-    pub route_exclude_address: Option<serde_json::Value>,
     pub include_uid: Option<serde_json::Value>,
     pub exclude_uid: Option<serde_json::Value>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
@@ -1441,6 +1442,8 @@ pub struct RawListener {
     /// `dns.fake-ip-range` like the top-level section.
     pub inet4_address: Option<serde_json::Value>,
     pub inet6_address: Option<serde_json::Value>,
+    /// Destination CIDRs excluded from automatic route installation.
+    pub route_exclude_address: Option<serde_json::Value>,
     // Recognized-but-unsupported named-TUN keys — modeled so their
     // presence produces a specific warn (ADR-0002) instead of landing in
     // `extra` as unknown.
@@ -1451,7 +1454,6 @@ pub struct RawListener {
     pub endpoint_independent_nat: Option<serde_json::Value>,
     pub mtu_v6: Option<serde_json::Value>,
     pub route_address: Option<serde_json::Value>,
-    pub route_exclude_address: Option<serde_json::Value>,
     pub include_uid: Option<serde_json::Value>,
     pub exclude_uid: Option<serde_json::Value>,
     pub gso: Option<serde_json::Value>,

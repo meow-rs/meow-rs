@@ -689,3 +689,80 @@ async fn t20_stack_system_and_mixed_select_the_kernel_tcp_stack() {
         .unwrap();
     assert_eq!(cfg.tun.stack, meow_config::TunStack::Lwip);
 }
+
+#[tokio::test]
+async fn route_exclusions_are_validated_and_normalized() {
+    let cfg = load_config_from_str(
+        "tun: {auto-route: fake-ip, route-exclude-address: [192.0.2.1/25, 192.0.2.128/25]}",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        cfg.tun.route_exclude_address,
+        vec!["192.0.2.0/24".parse::<ipnet::IpNet>().unwrap()]
+    );
+    for yaml in [
+        "tun: {auto-route: false, route-exclude-address: [192.0.2.0/24]}",
+        "tun: {auto-route: fake-ip, route-exclude-address: [invalid]}",
+        "tun: {auto-route: fake-ip, inet4-address: 192.0.2.1/30, route-exclude-address: [192.0.2.2/32]}",
+        "listeners: [{name: test, type: tun, auto-route: false, route-exclude-address: [192.0.2.0/24]}]",
+    ] {
+        assert!(expect_load_err(yaml).await.contains("route-exclude-address"), "{yaml}");
+    }
+    let global =
+        load_config_from_str("tun: {auto-route: true, route-exclude-address: [192.0.2.0/24]}")
+            .await;
+    assert_eq!(global.is_ok(), cfg!(target_os = "linux"));
+}
+
+#[tokio::test]
+async fn route_exclusions_must_leave_fake_ip_pools_intact() {
+    // Pick a device outside the pools so the connected-subnet check alone
+    // would let both the DNS redirect address and allocated addresses escape.
+    for (ranges, excluded, key) in [
+        ("", "198.18.0.2/32", "fake-ip-range"),
+        ("", "198.18.1.0/24", "fake-ip-range"),
+        ("fake-ip-range: 28.1.0.1/16", "28.0.0.0/8", "fake-ip-range"),
+        ("fake-ip-range: 28.1.0.1/16", "28.1.0.0/16", "fake-ip-range"),
+        (
+            "fake-ip-range: fdfe:1::1/64",
+            "fdfe:1::2/128",
+            "fake-ip-range",
+        ),
+        (
+            "fake-ip-range6: fdfe:2::1/64",
+            "fdfe:2::a/128",
+            "fake-ip-range6",
+        ),
+    ] {
+        let dns = format!("dns:\n  enable: true\n  enhanced-mode: fake-ip\n  {ranges}");
+        let fields = format!(
+            "auto-route: fake-ip, inet4-address: 172.19.0.1/30, route-exclude-address: ['{excluded}']"
+        );
+        for (owner, section) in [
+            ("tun", format!("tun: {{enable: true, {fields}}}")),
+            (
+                "listeners[edge]",
+                format!("listeners: [{{name: edge, type: tun, {fields}}}]"),
+            ),
+        ] {
+            let error = expect_load_err(&format!("{dns}\n{section}")).await;
+            assert!(
+                error.contains(&format!("{owner}.route-exclude-address")),
+                "{error}"
+            );
+            assert!(error.contains(&format!("dns.{key}")), "{error}");
+        }
+    }
+    // An adjacent prefix and a range unused by the active DNS mode are safe.
+    for (mode, excluded) in [
+        ("fake-ip", "198.19.0.0/16"),
+        ("redir-host", "198.18.1.0/24"),
+    ] {
+        let yaml = format!(
+            "dns: {{enable: true, enhanced-mode: {mode}}}\n\
+             tun: {{enable: true, auto-route: fake-ip, route-exclude-address: [{excluded}]}}"
+        );
+        load_config_from_str(&yaml).await.unwrap();
+    }
+}

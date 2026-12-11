@@ -45,8 +45,9 @@
 //! (`policy_route.rs`): the replies on connections the host accepted from
 //! another network keep the physical route, and traffic the host forwards
 //! keeps the main table, where the fake-IP range is routed into the
-//! device. Elsewhere — and on a Linux kernel without policy routing —
-//! split default routes go in the main table: `0.0.0.0/1` + `128.0.0.0/1`
+//! device. Excluded destinations skip the policy rules. Without policy
+//! routing, global scope rejects exclusions and otherwise installs
+//! split default routes in the main table: `0.0.0.0/1` + `128.0.0.0/1`
 //! (on macOS an equivalent set that avoids the all-zero destination),
 //! plus `::/1` + `8000::/1`.
 //!
@@ -225,6 +226,8 @@ pub struct TunListenerConfig {
     /// Install routes on startup (removed on shutdown). What gets routed is
     /// selected by `route_scope`.
     pub auto_route: bool,
+    /// Destination CIDRs that automatic routing must bypass.
+    pub route_exclude_address: Vec<ipnet::IpNet>,
     /// Scope of the installed routes (#375).
     pub route_scope: TunRouteScope,
     /// Physical interface outbound sockets bind to in global scope; `None`
@@ -501,6 +504,14 @@ impl TunListener {
         info!("TUN listener '{}' starting...", self.name);
 
         let cfg = &self.cfg;
+        if !cfg.route_exclude_address.is_empty()
+            && (!cfg.auto_route
+                || (cfg.route_scope == TunRouteScope::Global && !cfg!(target_os = "linux")))
+        {
+            return Err(io::Error::other(
+                "route-exclude-address requires fake-IP auto-routing or Linux global policy routing",
+            ).into());
+        }
         // Fake-IP gateway/range geometry is setup-time state: a reload
         // that changes `dns.fake-ip-range*` hands the candidate resolver
         // in via `with_setup_resolver`, which extracts the geometry so
@@ -513,6 +524,8 @@ impl TunListener {
         let geometry = self
             .setup_geometry
             .unwrap_or_else(|| FakeIpGeometry::extract(self.tunnel.resolver().as_ref()));
+
+        geometry.check_exclusions(&cfg.route_exclude_address)?;
 
         // Windows: sidecar wintun.dll next to the exe / in cwd, else extract
         // the official DLL embedded in this binary. Fail before the retry
@@ -729,6 +742,22 @@ impl TunListener {
             v6: cfg.inet6_address,
             nat: None,
         };
+        // The OS creates connected routes even without RouteManager. A device
+        // address chosen on retry can overlap an otherwise valid exclusion.
+        for dev in std::iter::once(ipnet::IpNet::from(tun_net.v4))
+            .chain(tun_net.v6.map(ipnet::IpNet::from))
+        {
+            if cfg
+                .route_exclude_address
+                .iter()
+                .any(|net| net.contains(&dev.network()) || dev.contains(&net.network()))
+            {
+                return Err(io::Error::other(format!(
+                    "route-exclude-address overlaps active TUN subnet {dev}"
+                ))
+                .into());
+            }
+        }
         let fake_ip_nets = fake_ip_route_nets(&geometry, cfg.inet6_address.is_some());
         if cfg.inet6_address.is_none() && geometry.v6_net.is_some() {
             warn!(
@@ -746,12 +775,19 @@ impl TunListener {
         #[cfg(target_os = "linux")]
         let policy_routes = if cfg.auto_route && cfg.route_scope == TunRouteScope::Global {
             let (v4, v6) = (tun_net.v4, tun_net.v6);
+            let excluded = cfg.route_exclude_address.clone();
             match tokio::task::spawn_blocking(move || {
-                policy_route::PolicyRoutes::setup(if_index, v4, v6)
+                policy_route::PolicyRoutes::setup(if_index, v4, v6, &excluded)
             })
             .await
             {
                 Ok(Ok(routes)) => Some(routes),
+                Ok(Err(e)) if !cfg.route_exclude_address.is_empty() => {
+                    return Err(io::Error::other(format!(
+                        "route-exclude-address requires working policy routing: {e}"
+                    ))
+                    .into());
+                }
                 Ok(Err(e)) => {
                     warn!(
                         "tun '{}': policy routing unavailable ({e}); routing everything \
@@ -1452,6 +1488,23 @@ impl FakeIpGeometry {
             v6_net: resolver.fake_ip_v6_net(),
         }
     }
+
+    // Also guard direct API users and compare with the resolver that will
+    // actually serve this generation, before opening any device.
+    fn check_exclusions(&self, excluded: &[ipnet::IpNet]) -> io::Result<()> {
+        for pool in self.v4_net.into_iter().chain(self.v6_net) {
+            if let Some(net) = excluded
+                .iter()
+                .find(|net| net.contains(&pool.network()) || pool.contains(&net.network()))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("route-exclude-address {net} overlaps the active fake-IP pool {pool}"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Main-table fake-IP routes also capture forwarded LAN/container traffic,
@@ -1782,6 +1835,7 @@ mod tests {
                 inet4_address: "172.19.0.1/30".parse().unwrap(),
                 inet6_address: None,
                 auto_route: true,
+                route_exclude_address: vec![],
                 route_scope: super::TunRouteScope::Global,
                 outbound_interface: None,
                 dns_hijack: false,
@@ -2248,3 +2302,31 @@ mod tests {
 
 #[cfg(test)]
 mod sniff_tests;
+
+#[cfg(test)]
+mod route_exclusion_tests {
+    use super::FakeIpGeometry;
+
+    #[test]
+    fn protect_both_pools_before_opening_the_device() {
+        let geometry = FakeIpGeometry {
+            v4_gateway: Some("198.18.0.1".parse().unwrap()),
+            v4_net: Some("198.18.0.1/16".parse().unwrap()),
+            v6_net: Some("fdfe:2::1/64".parse().unwrap()),
+        };
+        for cidr in [
+            "198.18.0.2/32",
+            "198.18.0.0/15",
+            "fdfe:2::7/128",
+            "fdfe::/16",
+        ] {
+            assert!(
+                geometry.check_exclusions(&[cidr.parse().unwrap()]).is_err(),
+                "{cidr}"
+            );
+        }
+        geometry
+            .check_exclusions(&["198.19.0.0/16".parse().unwrap()])
+            .unwrap();
+    }
+}

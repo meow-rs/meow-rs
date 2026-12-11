@@ -10,13 +10,16 @@
 //!
 //! | pref | IPv4 | IPv6 |
 //! |------|------|------|
+//! | 9199 | `to <excluded CIDR> goto 9205` when configured | same |
 //! | 9200 | `not dport 53 lookup main suppress_prefixlength 0` | same |
 //! | 9201 | `iif lo from <device subnet> lookup TABLE` | same |
 //! | 9202 | `iif lo from 0.0.0.0/32 lookup TABLE` | `iif lo from ::/1 goto 9205` |
 //! | 9203 | | `iif lo from 8000::/1 goto 9205` |
 //! | 9204 | | `iif lo lookup TABLE` |
-//! | 9205 | | `nop` |
+//! | 9205 | `nop` when IPv4 exclusions exist | `nop` |
 //!
+//! - Rule 9199 skips all device rules for excluded destinations, including
+//!   DNS queries, so later host rules determine the route.
 //! - 9200: a main-table route more specific than its default — the LAN, a
 //!   Docker bridge, a static route, the fake-IP range — keeps winning,
 //!   except for DNS, so a query to a LAN resolver still reaches
@@ -43,7 +46,7 @@
 //! (`outbound_binding`): their lookup in [`TABLE`] finds no route through
 //! that interface and falls through to the main table.
 //!
-//! Each rule has a priority of its own: the kernel's IPv6 rules treat a
+//! Each source-selection rule has a priority of its own: the kernel's IPv6 rules treat a
 //! rule without a source as a duplicate of one with a source and otherwise
 //! equal fields (`EEXIST` on add), and a delete matches loosely enough to
 //! take the wrong one of two rules sharing a priority.
@@ -70,10 +73,10 @@ use tracing::{debug, warn};
 /// The routing table holding the device's default routes ("meow" in
 /// ASCII; any id above 255 is free of the reserved tables).
 pub(super) const TABLE: u32 = 0x6d65_6f77;
-/// Priority of the first rule. The rules take `PRIORITY..=NOP`, clear of
+/// The base rules take `PRIORITY..=NOP`, with exclusions at `PRIORITY - 1`, clear of
 /// mihomo's and sing-box's default 9000 block.
 const PRIORITY: u32 = 9200;
-/// Priority of the IPv6 `nop` rule the source rules jump to.
+/// Target for IPv6 source-selection jumps and destination exclusions.
 const NOP: u32 = PRIORITY + 5;
 const RT_TABLE_MAIN: u8 = 254;
 
@@ -88,6 +91,7 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 enum Selector {
     /// `not dport 53`
     NotDns,
+    Destination(IpNet),
     /// `iif lo`, plus `from <net>` when given.
     Local(Option<IpNet>),
     /// Every packet.
@@ -145,6 +149,29 @@ fn rules(v4: Ipv4Net, v6: Option<Ipv6Net>) -> Vec<Rule> {
     rules
 }
 
+// Skip our entire rule block, then let the host's later rules choose the path.
+fn add_exclusions(rules: &mut Vec<Rule>, excluded: &[IpNet], has_v6: bool) {
+    if excluded.iter().any(|net| matches!(net, IpNet::V4(_))) {
+        rules.push(Rule {
+            priority: NOP,
+            v6: false,
+            selector: Selector::All,
+            action: Action::Nop,
+        });
+    }
+    for net in excluded {
+        let v6 = matches!(net, IpNet::V6(_));
+        if !v6 || has_v6 {
+            rules.push(Rule {
+                priority: PRIORITY - 1,
+                v6,
+                selector: Selector::Destination(*net),
+                action: Action::SkipDevice,
+            });
+        }
+    }
+}
+
 impl Rule {
     fn message(&self) -> RuleMessage {
         let mut msg = RuleMessage::default();
@@ -165,6 +192,11 @@ impl Rule {
                     msg.header.src_len = net.prefix_len();
                     msg.attributes.push(RuleAttribute::Source(net.network()));
                 }
+            }
+            Selector::Destination(net) => {
+                msg.header.dst_len = net.prefix_len();
+                msg.attributes
+                    .push(RuleAttribute::Destination(net.network()));
             }
             Selector::All => {}
         }
@@ -207,6 +239,14 @@ fn is_ours(msg: &RuleMessage) -> bool {
             RuleAttribute::SuppressPrefixLen(s) => suppress = Some(*s),
             _ => {}
         }
+    }
+    if priority == Some(PRIORITY - 1) {
+        return msg.header.action == RuleAction::Goto
+            && goto == Some(NOP)
+            && msg
+                .attributes
+                .iter()
+                .any(|attr| matches!(attr, RuleAttribute::Destination(_)));
     }
     let Some(priority) = priority.filter(|p| (PRIORITY..=NOP).contains(p)) else {
         return false;
@@ -254,8 +294,13 @@ impl PolicyRoutes {
     /// `v4` (and `v6`). Rules a previous run left behind are replaced.
     /// Fails — with nothing left installed — when the kernel has no policy
     /// routing (`CONFIG_IP_MULTIPLE_TABLES`) or refuses a rule; the caller
-    /// then falls back to split default routes.
-    pub(super) fn setup(if_index: u32, v4: Ipv4Net, v6: Option<Ipv6Net>) -> io::Result<Self> {
+    /// only falls back to split default routes without exclusions.
+    pub(super) fn setup(
+        if_index: u32,
+        v4: Ipv4Net,
+        v6: Option<Ipv6Net>,
+        excluded: &[IpNet],
+    ) -> io::Result<Self> {
         // Open netlink BEFORE claiming `RULES_OWNER`: if `Netlink::open()`
         // fails (e.g. missing CAP_NET_ADMIN), a live earlier `PolicyRoutes`
         // must retain ownership so its `Drop` still cleans up kernel rules.
@@ -280,6 +325,7 @@ impl PolicyRoutes {
         }
         // The `nop` target goes in before the rules that jump to it.
         let mut wanted = rules(v4, v6);
+        add_exclusions(&mut wanted, excluded, v6.is_some());
         wanted.sort_by_key(|r| r.action != Action::Nop);
         for rule in wanted {
             nl.request(
@@ -452,6 +498,33 @@ impl Netlink {
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    #[test]
+    fn destination_bypass_precedes_dns_and_has_an_owned_target() {
+        let nets = [
+            "192.0.2.0/24".parse().unwrap(),
+            "2001:db8::/48".parse().unwrap(),
+        ];
+        let mut plan = rules(v4(), Some(v6()));
+        add_exclusions(&mut plan, &nets, true);
+        for net in nets {
+            let rule = plan
+                .iter()
+                .find(|r| r.selector == Selector::Destination(net))
+                .unwrap();
+            let msg = rule.message();
+            assert!(is_ours(&msg));
+            assert!(rule.priority < PRIORITY);
+            assert_eq!(msg.header.dst_len, net.prefix_len());
+            assert!(msg
+                .attributes
+                .contains(&RuleAttribute::Destination(net.network())));
+            assert!(msg.attributes.contains(&RuleAttribute::Goto(NOP)));
+            assert!(plan
+                .iter()
+                .any(|r| r.v6 == rule.v6 && r.action == Action::Nop && r.priority == NOP));
+        }
+    }
 
     fn v4() -> Ipv4Net {
         "198.18.0.1/30".parse().unwrap()

@@ -11164,6 +11164,34 @@ async fn patch_configs_rejects_malformed_keepalive_values() {
     meow_common::set_outbound_tcp_keepalive(meow_common::OutboundTcpKeepalive::default());
 }
 
+#[tokio::test]
+async fn patch_configs_tun_checks_exclusions_before_commit() {
+    let _globals_lane = process_globals_lane().await;
+    let mut raw = test_raw_config();
+    raw.dns = Some(
+        serde_saphyr::from_str(
+            "enable: true\nenhanced-mode: fake-ip\nfake-ip-range6: fdfe:2::1/64",
+        )
+        .unwrap(),
+    );
+    raw.tun = Some(serde_saphyr::from_str("enable: false\nauto-route: fake-ip").unwrap());
+    let state = test_state(raw);
+
+    let key = "route-exclude-address";
+    for (cidr, status) in [
+        ("192.0.2.0/24", StatusCode::NO_CONTENT),
+        ("198.18.1.0/24", StatusCode::BAD_REQUEST),
+        ("fdfe:2::1/128", StatusCode::BAD_REQUEST),
+    ] {
+        let resp = patch_configs(&state, serde_json::json!({"tun": {(key): [cidr]}})).await;
+        assert_eq!(resp.status(), status, "{cidr}");
+        assert_eq!(
+            get_configs_json(&state).await["tun"][key],
+            serde_json::json!(["192.0.2.0/24"])
+        );
+    }
+}
+
 /// Keys are merged over the committed section: a key the patch omits, or
 /// sends as `null`, keeps its value.
 #[tokio::test]

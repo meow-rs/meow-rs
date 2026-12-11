@@ -1221,6 +1221,9 @@ pub struct TunConfig {
     /// Which routes `auto-route` installs (#375). Only meaningful when
     /// `auto_route` is true.
     pub route_mode: TunRouteMode,
+    /// Destination CIDRs normalized for policy routing.
+    #[serde(default)]
+    pub route_exclude_address: Vec<ipnet::IpNet>,
     /// Physical interface outbound sockets bind to in global mode; `None`
     /// = auto-detect from the default route at listener startup.
     pub outbound_interface: Option<String>,
@@ -1291,6 +1294,7 @@ impl Default for TunConfig {
             inet6_address: None,
             auto_route: true,
             route_mode: TunRouteMode::default(),
+            route_exclude_address: Vec::new(),
             outbound_interface: None,
             dns_hijack: true,
             udp_timeout: std::time::Duration::from_secs(60),
@@ -1382,9 +1386,63 @@ pub fn validate_external_ui_name(name: Option<&str>) -> Result<(), anyhow::Error
     Ok(())
 }
 
+/// Validate a TUN section against the candidate DNS configuration before
+/// committing a reload or stopping the current listener.
+pub fn parse_tun_config_with_dns(
+    tun: Option<&raw::RawTun>,
+    max_connections: Option<usize>,
+    dns: Option<&raw::RawDns>,
+) -> anyhow::Result<TunConfig> {
+    let range = dns.and_then(|d| d.fake_ip_range.as_deref());
+    let tun = parse_tun_config(tun, max_connections, range)?;
+    check_fake_ip_exclusions("tun", &tun.route_exclude_address, dns)?;
+    Ok(tun)
+}
+
+// The allocator and DNS redirect use the whole pool. A hole in the route
+// could send a synthetic address onto the physical network. Match the
+// active pools in dns_parser, including the implicit IPv4 default and a
+// possible IPv6-only primary pool.
+fn check_fake_ip_exclusions(
+    owner: &str,
+    excluded: &[ipnet::IpNet],
+    dns: Option<&raw::RawDns>,
+) -> anyhow::Result<()> {
+    let Some(dns) =
+        dns.filter(|d| d.enable == Some(true) && d.enhanced_mode.as_deref() == Some("fake-ip"))
+    else {
+        return Ok(());
+    };
+    if excluded.is_empty() {
+        return Ok(());
+    }
+    let primary = dns
+        .fake_ip_range
+        .as_deref()
+        .unwrap_or(dns_parser::DEFAULT_FAKE_IP_RANGE_V4);
+    let pools = std::iter::once(("fake-ip-range", primary)).chain(
+        dns.fake_ip_range6
+            .as_deref()
+            .map(|range| ("fake-ip-range6", range)),
+    );
+    for (key, range) in pools {
+        let pool: ipnet::IpNet = range
+            .parse()
+            .map_err(|e| anyhow::anyhow!("dns.{key} '{range}' is not a valid CIDR: {e}"))?;
+        if let Some(net) = excluded
+            .iter()
+            .find(|net| net.contains(&pool.network()) || pool.contains(&net.network()))
+        {
+            anyhow::bail!("{owner}.route-exclude-address {net} overlaps dns.{key} {pool}");
+        }
+    }
+    Ok(())
+}
+
 /// Parse and validate the raw `tun:` block. Returns `TunConfig::default()`
 /// (disabled) when the block is absent. `fake_ip_range` is the config's
-/// `dns.fake-ip-range`, which sets the default `inet4-address`.
+/// `dns.fake-ip-range`, which sets the default `inet4-address`. Use
+/// [`parse_tun_config_with_dns`] for full pool overlap validation.
 pub fn parse_tun_config(
     raw: Option<&raw::RawTun>,
     global_max_connections: Option<usize>,
@@ -1411,7 +1469,6 @@ pub fn parse_tun_config(
         ("endpoint-independent-nat", &r.endpoint_independent_nat),
         ("mtu-v6", &r.mtu_v6),
         ("route-address", &r.route_address),
-        ("route-exclude-address", &r.route_exclude_address),
         ("include-uid", &r.include_uid),
         ("exclude-uid", &r.exclude_uid),
     ] {
@@ -1509,12 +1566,53 @@ pub fn parse_tun_config(
         inet6_address,
         auto_route,
         route_mode,
+        route_exclude_address: parse_route_exclusions(
+            "tun.route-exclude-address",
+            r.route_exclude_address.as_ref(),
+            auto_route,
+            route_mode,
+            inet4_address,
+            inet6_address,
+        )?,
         outbound_interface,
         dns_hijack,
         udp_timeout,
         max_connections: global_max_connections.unwrap_or(defaults.max_connections),
         stack: parse_tun_stack(r.stack.as_ref()),
     })
+}
+
+fn parse_route_exclusions(
+    key: &str,
+    value: Option<&serde_json::Value>,
+    auto_route: bool,
+    scope: TunRouteMode,
+    v4: ipnet::Ipv4Net,
+    v6: Option<ipnet::Ipv6Net>,
+) -> anyhow::Result<Vec<ipnet::IpNet>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let nets: Vec<ipnet::IpNet> = serde_json::from_value(value.clone())
+        .map_err(|error| anyhow::anyhow!("{key}: expected a list of CIDRs: {error}"))?;
+    if nets.is_empty() {
+        return Ok(nets);
+    }
+    anyhow::ensure!(auto_route, "{key} requires auto-route");
+    anyhow::ensure!(
+        scope != TunRouteMode::Global || cfg!(target_os = "linux"),
+        "{key}: global exclusions require Linux policy routing on this platform"
+    );
+    let nets = ipnet::IpNet::aggregate(&nets);
+    for dev in std::iter::once(ipnet::IpNet::from(v4)).chain(v6.map(ipnet::IpNet::from)) {
+        anyhow::ensure!(
+            !nets
+                .iter()
+                .any(|net| net.contains(&dev.network()) || dev.contains(&net.network())),
+            "{key} overlaps the TUN device subnet {dev}"
+        );
+    }
+    Ok(nets)
 }
 
 fn parse_tun_stack(raw: Option<&serde_json::Value>) -> TunStack {
@@ -1590,7 +1688,6 @@ pub fn parse_named_tun_config(
         ("endpoint-independent-nat", &raw_l.endpoint_independent_nat),
         ("mtu-v6", &raw_l.mtu_v6),
         ("route-address", &raw_l.route_address),
-        ("route-exclude-address", &raw_l.route_exclude_address),
         ("include-uid", &raw_l.include_uid),
         ("exclude-uid", &raw_l.exclude_uid),
         ("gso", &raw_l.gso),
@@ -1690,6 +1787,14 @@ pub fn parse_named_tun_config(
         inet6_address,
         auto_route,
         route_mode,
+        route_exclude_address: parse_route_exclusions(
+            &format!("listeners[{name}].route-exclude-address"),
+            raw_l.route_exclude_address.as_ref(),
+            auto_route,
+            route_mode,
+            inet4_address,
+            inet6_address,
+        )?,
         outbound_interface,
         dns_hijack,
         udp_timeout,
@@ -9662,6 +9767,11 @@ fn build_named_listeners(
                 raw_l.rule.as_deref(),
             );
             let tun = parse_named_tun_config(raw_l, global_max_conns, raw.fake_ip_range())?;
+            check_fake_ip_exclusions(
+                &format!("listeners[{}]", raw_l.name),
+                &tun.route_exclude_address,
+                raw.dns.as_ref(),
+            )?;
             add(
                 &raw_l.name,
                 ListenerSpec::Tun(tun),
@@ -10071,7 +10181,7 @@ async fn build_config_inner(
     let (bind_addr, global_tproxy_sni) = listener_bind_inputs(&raw);
     let named_listeners = build_named_listeners(&raw, &bind_addr, global_tproxy_sni)?;
     // TUN inbound (issue #326) — parses `tun:`/`sniffer:` off raw only.
-    let tun = parse_tun_config(raw.tun.as_ref(), raw.max_connections, raw.fake_ip_range())?;
+    let tun = parse_tun_config_with_dns(raw.tun.as_ref(), raw.max_connections, raw.dns.as_ref())?;
     let sniffer = parse_sniffer_config(&raw, raw.strict.unwrap_or(false))?;
     let auth = Arc::new(
         auth::parse_auth_config(

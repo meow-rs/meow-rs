@@ -34,10 +34,10 @@ pub(super) async fn spawn_tun_from_raw(
     binding: Option<OutboundBinding>,
     setup_resolver: &meow_dns::Resolver,
 ) -> Result<Option<meow_tunnel::TunHandle>, String> {
-    let tun_cfg = match meow_config::parse_tun_config(
+    let tun_cfg = match meow_config::parse_tun_config_with_dns(
         raw.tun.as_ref(),
         raw.max_connections,
-        raw.fake_ip_range(),
+        raw.dns.as_ref(),
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -158,9 +158,11 @@ pub(super) fn tun_wants_local_dns_bind(
     raw: &RawConfig,
     setup_resolver: &meow_dns::Resolver,
 ) -> bool {
-    let Ok(tun_cfg) =
-        meow_config::parse_tun_config(raw.tun.as_ref(), raw.max_connections, raw.fake_ip_range())
-    else {
+    let Ok(tun_cfg) = meow_config::parse_tun_config_with_dns(
+        raw.tun.as_ref(),
+        raw.max_connections,
+        raw.dns.as_ref(),
+    ) else {
         return false;
     };
     tun_cfg.dns_hijack && tun_cfg.auto_route && setup_resolver.fake_ip_v4_gateway().is_some()
@@ -1344,12 +1346,12 @@ pub(super) async fn put_configs(
     // parse — leaving TUN down on a 204. `force` degrades to an error log
     // like the dns arm below; the restart's rollback still prevents a
     // false `enable`. This is a raw-level gate (section + `max-connections`
-    // + `fake-ip-range` — no built artifacts), so it runs with the other
+    // + DNS pool settings — no built artifacts), so it runs with the other
     // local gates BEFORE the ECH pre-resolution opens sockets.
-    if let Err(e) = meow_config::parse_tun_config(
+    if let Err(e) = meow_config::parse_tun_config_with_dns(
         raw_config.tun.as_ref(),
         raw_config.max_connections,
-        raw_config.fake_ip_range(),
+        raw_config.dns.as_ref(),
     ) {
         if force {
             tracing::error!("config reload forced despite tun config error: {e}");
