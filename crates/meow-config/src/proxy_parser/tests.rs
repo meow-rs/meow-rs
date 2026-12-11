@@ -4472,3 +4472,111 @@ fn tls_proxies_reject_an_unusable_ech_list_and_reality_drops_it() {
     parse_proxy_with_dialer_and_fp(&proxy_config(&reality), &direct, false, None, None)
         .expect("REALITY keeps its cover handshake and ignores ECH");
 }
+
+#[cfg(feature = "tls-fragment")]
+#[test]
+fn direct_tls_fragment_parses_bool_map_and_record_modes() {
+    use meow_transport::tls_fragment::FragmentMode;
+
+    let b = parse_direct(
+        "d-bool",
+        &proxy_config("name: d-bool\ntype: direct\ntls-fragment: true\n"),
+        false,
+        None,
+    )
+    .expect("direct tls-fragment: true must parse");
+    let cfg = b.tls_fragment().expect("fragment config present");
+    assert_eq!(cfg.mode, FragmentMode::TcpSegment);
+
+    let m = parse_direct(
+        "d-map",
+        &proxy_config(
+            "name: d-map\ntype: direct\ntls-fragment:\n  length: 12-40\n  interval: 2-8\n",
+        ),
+        false,
+        None,
+    )
+    .expect("direct tls-fragment mapping must parse");
+    let cfg = m.tls_fragment().expect("fragment config present");
+    assert_eq!(cfg.mode, FragmentMode::TcpSegment);
+    assert_eq!((cfg.length_min, cfg.length_max), (12, 40));
+    assert_eq!(
+        (cfg.interval_min.as_millis(), cfg.interval_max.as_millis()),
+        (2, 8)
+    );
+
+    let r = parse_direct(
+        "d-rec",
+        &proxy_config("name: d-rec\ntype: direct\ntls-record-fragment: true\n"),
+        false,
+        None,
+    )
+    .expect("direct tls-record-fragment: true must parse");
+    assert_eq!(r.tls_fragment().unwrap().mode, FragmentMode::TlsRecord);
+
+    let err = parse_direct(
+        "d-bad",
+        &proxy_config("name: d-bad\ntype: direct\ntls-fragment:\n  length: 50-10\n"),
+        false,
+        None,
+    )
+    .err()
+    .expect("inverted range must fail");
+    assert!(err.contains("exceeds max"), "{err}");
+
+    let err = parse_direct(
+        "d-bad-key",
+        &proxy_config("name: d-bad-key\ntype: direct\ntls-fragment:\n  bogus: 1\n"),
+        false,
+        None,
+    )
+    .err()
+    .expect("unknown key in tls-fragment must fail");
+    assert!(err.contains("unknown key 'bogus'"), "{err}");
+}
+
+#[cfg(not(feature = "tls-fragment"))]
+#[test]
+fn tls_fragment_errors_naming_feature_when_compiled_out() {
+    let err = parse_direct(
+        "d",
+        &proxy_config("name: d\ntype: direct\ntls-fragment: true\n"),
+        false,
+        None,
+    )
+    .err()
+    .expect("tls-fragment must error when compiled out");
+    assert!(err.contains("tls-fragment"), "{err}");
+}
+
+#[cfg(all(
+    feature = "tls-fragment",
+    feature = "vless",
+    feature = "trojan",
+    feature = "vmess"
+))]
+#[test]
+fn tls_proxies_wire_tls_fragment_and_reject_plaintext() {
+    let direct: std::sync::Arc<dyn meow_proxy::dialer::TcpDialer> =
+        std::sync::Arc::new(meow_proxy::dialer::DirectDialer);
+
+    let vless_tls = "name: v\ntype: vless\nserver: example.com\nport: 443\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: true\ntls-fragment: true\n";
+    parse_proxy_with_dialer_and_fp(&proxy_config(vless_tls), &direct, false, None, None)
+        .expect("vless with tls: true and tls-fragment must parse");
+
+    let vless_plain = "name: v\ntype: vless\nserver: example.com\nport: 80\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: false\ntls-record-fragment: true\n";
+    let err =
+        parse_proxy_with_dialer_and_fp(&proxy_config(vless_plain), &direct, false, None, None)
+            .err()
+            .expect("vless without tls must reject tls-record-fragment");
+    assert!(err.contains("requires tls"), "{err}");
+
+    let trojan = "name: t\ntype: trojan\nserver: t.test\nport: 443\npassword: pw\ntls-record-fragment: true\n";
+    parse_proxy(&proxy_config(trojan)).expect("trojan with tls-record-fragment must parse");
+
+    let vmess_plain = "name: m\ntype: vmess\nserver: m.test\nport: 80\nuuid: b831381d-6324-4d53-ad4f-8cda48b30811\ntls: false\ntls-fragment: true\n";
+    let err = parse_proxy(&proxy_config(vmess_plain))
+        .err()
+        .expect("vmess without tls must reject tls-fragment");
+    assert!(err.contains("requires tls"), "{err}");
+}

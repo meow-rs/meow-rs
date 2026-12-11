@@ -1150,6 +1150,7 @@ pub(crate) fn parse_proxy_with_dialer_and_fp_typed(
             let tls_layer = meow_transport::tls::TlsLayer::new(&tls_cfg)
                 .map_err(|e| format!("trojan: TLS layer error: {e}"))?;
             let mut chain = TransportChain::empty();
+            push_tls_fragment_layer("trojan", config, &mut chain)?;
             chain.push(Box::new(tls_layer));
             let transport_mode = match network {
                 "tcp" => TrojanTransportMode::Tcp,
@@ -2095,7 +2096,232 @@ fn parse_direct(
         adapter = adapter.with_direct_resolver_slot(Arc::clone(slot));
     }
 
+    adapter = apply_direct_tls_fragment(&format!("direct[{name}]"), config, adapter)?;
+
     Ok(adapter)
+}
+
+/// Parse a `u64` or `"min-max"` range string used by `tls-fragment.length` and
+/// `tls-fragment.interval`.
+#[cfg(feature = "tls-fragment")]
+fn parse_u64_range(
+    proto: &str,
+    field: &str,
+    value: &serde_json::Value,
+) -> std::result::Result<(u64, u64), String> {
+    match value {
+        serde_json::Value::Number(n) => {
+            let v = n.as_u64().ok_or_else(|| {
+                format!("{proto}: tls-fragment.{field} must be a non-negative integer or \"min-max\" range")
+            })?;
+            Ok((v, v))
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some((a, b)) = trimmed.split_once('-') {
+                let min = a.trim().parse::<u64>().map_err(|_| {
+                    format!("{proto}: tls-fragment.{field} invalid range '{trimmed}'")
+                })?;
+                let max = b.trim().parse::<u64>().map_err(|_| {
+                    format!("{proto}: tls-fragment.{field} invalid range '{trimmed}'")
+                })?;
+                Ok((min, max))
+            } else {
+                let v = trimmed.parse::<u64>().map_err(|_| {
+                    format!("{proto}: tls-fragment.{field} invalid integer or range '{trimmed}'")
+                })?;
+                Ok((v, v))
+            }
+        }
+        _ => Err(format!(
+            "{proto}: tls-fragment.{field} must be a non-negative integer or \"min-max\" range"
+        )),
+    }
+}
+
+/// Parse `tls-fragment` and `tls-record-fragment` keys from a proxy node map.
+///
+/// Supported forms:
+/// - `tls-fragment: true | false`
+/// - `tls-fragment: { enable?: bool, length?: "10-50" | 20, interval?: "5-20" | 10 }`
+/// - `tls-record-fragment: true | false`
+///
+/// When both `tls-record-fragment: true` and `tls-fragment: { ... }` are
+/// present, `FragmentMode::TlsRecord` is selected and inherits the configured
+/// `length`/`interval` bounds.
+#[cfg(feature = "tls-fragment")]
+fn parse_tls_fragment(
+    proto: &str,
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<Option<meow_transport::tls_fragment::TlsFragmentConfig>, String> {
+    use meow_transport::tls_fragment::{FragmentMode, TlsFragmentConfig};
+    use std::time::Duration;
+
+    let record_flag = match config.get("tls-record-fragment") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(format!("{proto}: tls-record-fragment must be a boolean"));
+        }
+    };
+
+    let mut enabled = record_flag;
+    let mut cfg = if record_flag {
+        TlsFragmentConfig::default_record()
+    } else {
+        TlsFragmentConfig::default_tcp()
+    };
+
+    match config.get("tls-fragment") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Bool(b)) => {
+            if *b {
+                enabled = true;
+            }
+        }
+        Some(serde_json::Value::Object(map)) => {
+            let mut obj_enabled = true;
+            for (k, v) in map {
+                match k.as_str() {
+                    "enable" => {
+                        obj_enabled = v.as_bool().ok_or_else(|| {
+                            format!("{proto}: tls-fragment.enable must be a boolean")
+                        })?;
+                    }
+                    "length" => {
+                        let (min, max) = parse_u64_range(proto, "length", v)?;
+                        cfg.length_min = usize::try_from(min).map_err(|_| {
+                            format!("{proto}: tls-fragment.length min exceeds platform usize")
+                        })?;
+                        cfg.length_max = usize::try_from(max).map_err(|_| {
+                            format!("{proto}: tls-fragment.length max exceeds platform usize")
+                        })?;
+                    }
+                    "interval" => {
+                        let (min, max) = parse_u64_range(proto, "interval", v)?;
+                        cfg.interval_min = Duration::from_millis(min);
+                        cfg.interval_max = Duration::from_millis(max);
+                    }
+                    other => {
+                        return Err(format!(
+                            "{proto}: unknown key '{other}' in tls-fragment (expected enable, length, interval)"
+                        ));
+                    }
+                }
+            }
+            if obj_enabled {
+                enabled = true;
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "{proto}: tls-fragment must be a boolean or mapping"
+            ));
+        }
+    }
+
+    if !enabled {
+        return Ok(None);
+    }
+    if record_flag {
+        cfg.mode = FragmentMode::TlsRecord;
+    }
+    cfg.validate().map_err(|e| format!("{proto}: {e}"))?;
+    Ok(Some(cfg))
+}
+
+#[cfg(not(feature = "tls-fragment"))]
+fn check_tls_fragment_disabled(
+    proto: &str,
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<(), String> {
+    let record_on = match config.get("tls-record-fragment") {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(_) => return Err(format!("{proto}: tls-record-fragment must be a boolean")),
+    };
+    let frag_on = match config.get("tls-fragment") {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(serde_json::Value::Object(map)) => match map.get("enable") {
+            Some(serde_json::Value::Bool(false)) => false,
+            None | Some(serde_json::Value::Bool(true)) => true,
+            Some(_) => return Err(format!("{proto}: tls-fragment.enable must be a boolean")),
+        },
+        Some(_) => {
+            return Err(format!(
+                "{proto}: tls-fragment must be a boolean or mapping"
+            ))
+        }
+    };
+    if record_on || frag_on {
+        return Err(format!(
+            "{proto}: tls-fragment / tls-record-fragment is not compiled into this build \
+             (rebuild with `--features tls-fragment`)"
+        ));
+    }
+    Ok(())
+}
+
+fn apply_direct_tls_fragment(
+    proto: &str,
+    config: &HashMap<String, serde_json::Value>,
+    adapter: DirectAdapter,
+) -> std::result::Result<DirectAdapter, String> {
+    #[cfg(feature = "tls-fragment")]
+    {
+        if let Some(cfg) = parse_tls_fragment(proto, config)? {
+            return Ok(adapter.with_tls_fragment(cfg));
+        }
+        Ok(adapter)
+    }
+    #[cfg(not(feature = "tls-fragment"))]
+    {
+        check_tls_fragment_disabled(proto, config)?;
+        Ok(adapter)
+    }
+}
+
+#[cfg(any(feature = "vless", feature = "trojan", feature = "vmess"))]
+fn push_tls_fragment_layer(
+    proto: &str,
+    config: &HashMap<String, serde_json::Value>,
+    chain: &mut TransportChain,
+) -> std::result::Result<(), String> {
+    #[cfg(feature = "tls-fragment")]
+    {
+        if let Some(cfg) = parse_tls_fragment(proto, config)? {
+            let layer = meow_transport::tls_fragment::TlsFragmentLayer::new(cfg)
+                .map_err(|e| format!("{proto}: {e}"))?;
+            chain.push(Box::new(layer));
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "tls-fragment"))]
+    {
+        let _ = chain;
+        check_tls_fragment_disabled(proto, config)
+    }
+}
+
+#[cfg(any(feature = "vless", feature = "vmess"))]
+fn reject_tls_fragment_without_tls(
+    proto: &str,
+    config: &HashMap<String, serde_json::Value>,
+) -> std::result::Result<(), String> {
+    #[cfg(feature = "tls-fragment")]
+    let requested = parse_tls_fragment(proto, config)?.is_some();
+    #[cfg(not(feature = "tls-fragment"))]
+    let requested = {
+        check_tls_fragment_disabled(proto, config)?;
+        false
+    };
+    if requested {
+        return Err(format!(
+            "{proto}: tls-fragment / tls-record-fragment requires tls: true"
+        ));
+    }
+    Ok(())
 }
 
 /// Parse the TrustTunnel schema shared by static and provider nodes.
@@ -3159,6 +3385,7 @@ fn parse_vless(
     let mut chain = TransportChain::empty();
 
     if tls {
+        push_tls_fragment_layer("vless", config, &mut chain)?;
         use meow_transport::tls::{TlsConfig, TlsLayer};
         let sni = if servername.is_empty() {
             server
@@ -3187,6 +3414,8 @@ fn parse_vless(
         let tls_layer =
             TlsLayer::new(&tls_cfg).map_err(|e| format!("vless: TLS layer error: {e}"))?;
         chain.push(Box::new(tls_layer));
+    } else {
+        reject_tls_fragment_without_tls("vless", config)?;
     }
 
     match network {
@@ -4592,6 +4821,7 @@ fn parse_vmess(
     let mut chain = TransportChain::empty();
 
     if tls {
+        push_tls_fragment_layer("vmess", config, &mut chain)?;
         use meow_transport::tls::{TlsConfig, TlsLayer};
         let sni = if servername.is_empty() {
             server.to_string()
@@ -4606,6 +4836,8 @@ fn parse_vmess(
         let tls_layer =
             TlsLayer::new(&tls_cfg).map_err(|e| format!("vmess: TLS layer error: {e}"))?;
         chain.push(Box::new(tls_layer));
+    } else {
+        reject_tls_fragment_without_tls("vmess", config)?;
     }
 
     match network {

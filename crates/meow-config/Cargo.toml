@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "dns-encrypted"]
+default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "shadow-tls", "restls", "jls", "gost-plugin", "dns-encrypted", "tls-fragment"]
 ss = ["meow-proxy/ss"]
 # Built-in SIP003 plugin transports on the `ss` outbound — opt-in, each
 # implies `ss`; plain `ss` carries none of them. The app `minimal`
@@ -64,6 +64,10 @@ ech-tls-tunnel = ["ss", "meow-proxy/ech-tls-tunnel"]
 # In-process kcptun SS-plugin client (issue #533) — forwarded to meow-proxy;
 # rides the `mux` feature for the smux session layer.
 kcptun = ["ss", "mux", "meow-proxy/kcptun"]
+# TLS ClientHello TCP-segment / TLS-record fragmentation (`tls-fragment` /
+# `tls-record-fragment`). Bundled in `default`/`full`; excluded from `minimal`
+# (ADR-0007 binary-size caps).
+tls-fragment = ["meow-proxy/tls-fragment", "meow-transport/tls-fragment"]
 # sing-mux multiplexing (forwarded to meow-proxy; opt-out in `minimal`).
 mux = ["meow-proxy/mux"]
 # Auto-download + unzip a third-party dashboard from `external-ui-url` (issue

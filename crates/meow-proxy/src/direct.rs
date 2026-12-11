@@ -38,6 +38,11 @@ pub struct DirectAdapter {
     /// SYN retransmit grid). `None` preserves the legacy unbounded
     /// behaviour for downstream consumers that haven't opted in.
     connect_timeout: Option<Duration>,
+    /// Optional TLS ClientHello fragmentation applied to direct TCP dials
+    /// (`tls-fragment` / `tls-record-fragment`). `None` keeps `DirectConn`
+    /// with kernel TCP splice support and zero extra overhead.
+    #[cfg(feature = "tls-fragment")]
+    tls_fragment: Option<meow_transport::tls_fragment::TlsFragmentConfig>,
     health: ProxyHealth,
 }
 
@@ -48,6 +53,8 @@ impl DirectAdapter {
             resolver: None,
             direct_slot: None,
             connect_timeout: None,
+            #[cfg(feature = "tls-fragment")]
+            tls_fragment: None,
             health: ProxyHealth::new(),
         }
     }
@@ -104,6 +111,25 @@ impl DirectAdapter {
     /// `connect-timeout` wiring without dialing anything.
     pub fn connect_timeout(&self) -> Option<Duration> {
         self.connect_timeout
+    }
+
+    /// Enable TLS ClientHello fragmentation on outbound TCP dials from this
+    /// `type: direct` adapter (`tls-fragment` / `tls-record-fragment`).
+    #[cfg(feature = "tls-fragment")]
+    #[must_use]
+    pub fn with_tls_fragment(
+        mut self,
+        config: meow_transport::tls_fragment::TlsFragmentConfig,
+    ) -> Self {
+        self.tls_fragment = Some(config);
+        self
+    }
+
+    /// Read back the configured TLS fragmentation settings, if any.
+    #[cfg(feature = "tls-fragment")]
+    #[must_use]
+    pub fn tls_fragment(&self) -> Option<&meow_transport::tls_fragment::TlsFragmentConfig> {
+        self.tls_fragment.as_ref()
     }
 
     /// Determine the concrete `SocketAddr` candidates to dial for `metadata`,
@@ -585,6 +611,12 @@ impl ProxyAdapter for DirectAdapter {
         })
         .await
         .map_err(MeowError::Io)?;
+        #[cfg(feature = "tls-fragment")]
+        if let Some(cfg) = &self.tls_fragment {
+            let _ = stream.set_nodelay(true);
+            let wrapped = meow_transport::tls_fragment::TlsFragmentStream::new(stream, cfg.clone());
+            return Ok(Box::new(crate::stream_conn::StreamConn(Box::new(wrapped))));
+        }
         Ok(Box::new(DirectConn(stream)))
     }
 

@@ -67,6 +67,9 @@ ech-tls-tunnel = [
 ]
 # sing-mux multiplexing (in `full`; excluded from `minimal` per ADR-0007).
 mux = ["meow-config/mux", "meow-proxy/mux"]
+# TLS ClientHello TCP-segment / TLS-record fragmentation (in `full`; excluded
+# from `minimal` per ADR-0007).
+tls-fragment = ["meow-config/tls-fragment", "meow-proxy/tls-fragment"]
 # Public-suffix-list eTLD+1 keys for load-balance `consistent-hashing`
 # (~500 KB); `minimal` keys on the last two labels instead (ADR-0007).
 public-suffix = ["meow-proxy/public-suffix"]
@@ -145,7 +148,7 @@ listener-vless = ["meow-listener/listener-vless"]
 # Convenience bundles
 minimal = ["ss", "ss-obfs", "trojan", "dns-server", "listener-mixed"]
 full = [
-    "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "wireguard", "masque", "ech-tls-tunnel", "mux", "kcptun",
+    "ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "vmess", "snell", "hysteria2", "anytls", "wireguard", "masque", "ech-tls-tunnel", "mux", "kcptun", "tls-fragment",
     "shadow-tls", "restls", "jls", "gost-plugin",
     "dns-server", "dns-encrypted", "dns-doh-h2", "dns-quic",
     "listener-http", "listener-socks5", "listener-tproxy", "listener-mixed", "listener-tun",
