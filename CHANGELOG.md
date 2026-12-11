@@ -19,6 +19,13 @@ the canonical, in-repo source a release is cut from.
   paths) as `ERROR`; they are logged at `debug` while still closing the
   session as before.
 
+- Non-empty unreachable domain payloads in `rules:` and `sub-rules:` (such as
+  raw non-ASCII domain strings) now warn and load when `strict` is omitted,
+  instead of failing config validation by default. Malformed rules, unknown
+  rule types or `RULE-SET` references, and empty domain payloads remain hard
+  errors unless `strict: false` is set, and `strict: true` still rejects dead
+  domain payloads. (#1143)
+
 ## [0.31.0] - 2026-12-10
 
 ### Added

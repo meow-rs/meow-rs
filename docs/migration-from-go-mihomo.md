@@ -858,11 +858,10 @@ match-all); `Regex::new("")` is a zero-width match, so
 `DOMAIN-REGEX,,X` does the same; and since `rule_host()` is `""` on
 host-less flows, `DOMAIN,,X` / `DOMAIN-SUFFIX,,X` still match every
 IP-literal destination — a host-less match-all, warned as such rather
-than mislabeled "dead". Since issue #1062 these `rules:`/`sub-rules:`
-diagnostics are hard errors when `strict` is omitted or `true`; only an
-explicit `strict: false` keeps the historical behavior (warn, keep the
-successfully parsed defective domain rule, and skip ordinary parse
-failures).
+than mislabeled "dead". Empty domain payloads fail validation when
+`strict` is omitted or `true` (only `strict: false` downgrades them to
+warnings), whereas non-empty dead domain payloads warn and keep the
+parsed rule unless `strict: true` is set explicitly.
 
 ---
 
