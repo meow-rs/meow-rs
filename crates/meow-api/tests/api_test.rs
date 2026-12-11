@@ -14588,3 +14588,103 @@ async fn put_configs_rejects_traversing_external_ui_name() {
         }
     }
 }
+
+#[tokio::test]
+async fn inline_proxy_provider_api_and_put_configs_reload() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+
+    let yaml_v1 = r#"
+mode: rule
+strict: true
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - name: n1
+        type: http
+        server: 127.0.0.1
+        port: 8080
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_v1, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // GET /providers/proxies/inline-nodes reports Inline vehicle and loaded node.
+    let resp = api_call(&state, "GET", "/providers/proxies/inline-nodes").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let info = body_json(resp).await;
+    assert_eq!(info["vehicleType"], "Inline");
+    let proxy_names: Vec<&str> = info["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(proxy_names, vec!["n1"]);
+
+    // PUT /providers/proxies/inline-nodes is a clean 204 no-op.
+    let resp = api_call(&state, "PUT", "/providers/proxies/inline-nodes").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // PUT /configs with updated inline payload replaces the live provider's members.
+    let yaml_v2 = r#"
+mode: rule
+strict: true
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - name: n2
+        type: socks5
+        server: 127.0.0.1
+        port: 1080
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_v2, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let info = body_json(api_call(&state, "GET", "/providers/proxies/inline-nodes").await).await;
+    let proxy_names: Vec<&str> = info["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(proxy_names, vec!["n2"]);
+
+    // PUT /configs adding interval > 0 to a live inline provider under strict fails 400.
+    let yaml_bad = r#"
+mode: rule
+strict: true
+proxy-providers:
+  inline-nodes:
+    type: inline
+    interval: 60
+    payload:
+      - name: n2
+        type: socks5
+        server: 127.0.0.1
+        port: 1080
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_bad, "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}

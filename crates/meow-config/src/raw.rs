@@ -1841,6 +1841,9 @@ pub struct RawProxyProvider {
     /// (issue #489); other keys warn at load time.
     #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
     pub override_: Option<HashMap<String, serde_json::Value>>,
+    /// Inline payload: list of proxy node mappings (only for `type: inline`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Vec<serde_json::Value>>,
     /// Unmodelled keys — warned on by `validation` (issue #974).
     #[serde(flatten)]
     pub extra: BTreeMap<String, UnknownYamlValue>,
