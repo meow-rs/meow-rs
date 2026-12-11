@@ -26,7 +26,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use lwip::UdpSocket;
 use meow_common::{ConnType, Metadata, Network};
 use meow_dns::server::{hex_prefix, DnsServer, LocalAnswer, LocalResponse};
-use meow_tunnel::{udp::UdpFlushWatch, MatchedRule, ResolvedTarget, Tunnel, UsingProxy};
+use meow_tunnel::{udp::UdpFlushWatch, MatchedRule, Tunnel, UsingProxy};
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant};
 use tracing::{debug, info, warn};
@@ -716,24 +716,19 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         }
         target = inner.resolve_proxy_lazy(&mut metadata) => target,
     };
-    let Some(ResolvedTarget {
-        adapter: proxy,
-        rule_name,
-        rule_payload,
-        route: _route,
-    }) = target
-    else {
+    let Some(target) = target else {
         drop_held(&held);
         return Err(format!(
             "no matching rule for {}",
             metadata.remote_address()
         ));
     };
+    let proxy = &target.adapter;
     info!(
         "UDP {} --> {} match {} using {}",
         src,
         metadata.remote_address(),
-        MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
+        MatchedRule::new(&target.rule_name, &target.rule_payload, proxy.name()),
         UsingProxy::new(proxy.as_ref(), &metadata)
     );
 
@@ -746,7 +741,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
             drop_held(&held);
             return Ok(());
         }
-        result = crate::udp_route::dial(inner, &proxy, &mut metadata, Some(dst), hosts_override) => result,
+        result = crate::udp_route::dial(inner, &target, &mut metadata, Some(dst), hosts_override) => result,
     };
     let (conn, dst_addr) = match dialed {
         Ok((conn, dst_addr)) => (
@@ -759,10 +754,10 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         }
     };
     let _conn_guard = crate::udp_guard::ConnGuard(Arc::clone(&conn));
-    // `_route` exists to pin the route-table generation across the dial
+    // `target` pins the route-table generation across the dial
     // only — a long-lived flow must not keep its dial-time generation
     // alive across config reloads.
-    drop(_route);
+    drop(target);
     if flush.is_flushed() {
         drop_held(&held);
         return Ok(());

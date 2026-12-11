@@ -769,16 +769,19 @@ pub(crate) fn udp_pick_with_lease(
 }
 
 tokio::task_local! {
-    /// Set by [`watch_dial_pick`] for one connection's dial.
+    /// Set by [`watch_dial_pick`] or [`watch_dial_chain`] for one connection's dial.
     static DIAL_PICK: DialPick;
 }
+
+// A leaf-only watch never spills, even through nested groups.
+type DialPicks = smallvec::SmallVec<[Arc<dyn Proxy>; 1]>;
 
 struct DialPick {
     /// The `dialer-proxy` nesting depth the dial started at. Groups dialled
     /// deeper are on a front hop's path, not the connection's.
     depth: usize,
-    /// The member the last group dialled on the connection's path took.
-    pick: RefCell<Option<Arc<dyn Proxy>>>,
+    full_chain: bool,
+    picks: RefCell<DialPicks>,
 }
 
 /// Run `dial`, a connection's dial through its rule's outbound, and name the
@@ -795,25 +798,50 @@ struct DialPick {
 /// would change whom a top-level chained outbound's failed front hop is
 /// put down to.
 pub async fn watch_dial_pick<T>(dial: impl Future<Output = T>) -> (T, Option<Arc<dyn Proxy>>) {
+    let (output, mut picks) = watch_dial_members(dial, false).await;
+    (output, picks.pop())
+}
+
+/// Collect the members each group actually dialled, outermost first.
+/// The caller supplies the rule target. A dialer-proxy front hop is
+/// outside this chain, as in [`watch_dial_pick`].
+pub async fn watch_dial_chain<T>(dial: impl Future<Output = T>) -> (T, DialPicks) {
+    watch_dial_members(dial, true).await
+}
+
+async fn watch_dial_members<T>(dial: impl Future<Output = T>, full_chain: bool) -> (T, DialPicks) {
     let watch = DialPick {
         depth: crate::dialer::chain_depth(),
-        pick: RefCell::new(None),
+        full_chain,
+        picks: RefCell::default(),
     };
     DIAL_PICK
         .scope(watch, async {
             let output = dial.await;
-            (output, DIAL_PICK.with(|watch| watch.pick.take()))
+            (output, DIAL_PICK.with(|watch| watch.picks.take()))
         })
         .await
 }
 
-/// A group on the watched connection's path took `member`
-/// ([`watch_dial_pick`]).
-fn note_dial_pick(member: &Arc<dyn Proxy>) {
+/// A group on the watched connection's path took `member`.
+fn note_dial_pick(group: &str, member: &Arc<dyn Proxy>) {
     let _ = DIAL_PICK.try_with(|watch| {
-        if watch.depth == crate::dialer::chain_depth() {
-            watch.pick.replace(Some(Arc::clone(member)));
+        if watch.depth != crate::dialer::chain_depth() {
+            return;
         }
+        let mut picks = watch.picks.borrow_mut();
+        // On a retry, replace the previous choice and all its descendants.
+        // The outermost group (the rule target) is absent from the list.
+        let keep = if watch.full_chain {
+            picks
+                .iter()
+                .rposition(|p| p.name() == group)
+                .map_or(0, |i| i + 1)
+        } else {
+            0
+        };
+        picks.truncate(keep);
+        picks.push(Arc::clone(member));
     });
 }
 
@@ -867,7 +895,7 @@ impl<'a> DialAttempt<'a> {
     ) -> meow_common::Result<T> {
         // The member dial enclosing this one learns which member was taken.
         let _ = MEMBER_DIAL.try_with(|outer| outer.pick.replace(Some(Arc::clone(self.member))));
-        note_dial_pick(self.member);
+        note_dial_pick(self.group_name, self.member);
         let deadline = self.deadline;
         let member = self.member.name();
         let (result, (front_failed, chain)) = MEMBER_DIAL
@@ -1344,6 +1372,39 @@ mod tests {
         let node = MockProxy::new("C");
         let (_, pick) = watch_dial_pick(node.dial_tcp(&meta)).await;
         assert!(pick.is_none());
+    }
+
+    #[tokio::test]
+    async fn dial_chain_follows_nested_udp_picks_and_ignores_front_hops() {
+        use crate::group::selector::SelectorGroup;
+        use crate::group::test_support::MockProxy;
+
+        let inner = Arc::new(SelectorGroup::new(
+            "Inner",
+            vec![MockProxy::new_udp("A"), MockProxy::new_udp("B")],
+        ));
+        let outer = SelectorGroup::new("Outer", vec![Arc::clone(&inner) as Arc<dyn Proxy>]);
+        let front = SelectorGroup::new("Front", vec![MockProxy::new_udp("C")]);
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            ..Metadata::default()
+        };
+        let (_, chain) = watch_dial_chain(async {
+            let _ = outer.dial_udp(&meta).await;
+            assert!(inner.select("B"));
+            let _ = inner.dial_udp(&meta).await;
+            let _ = crate::dialer::scoped_chain_dial(
+                "Front",
+                |_| MeowError::NoProxyAvailable,
+                front.dial_udp(&meta),
+            )
+            .await;
+        })
+        .await;
+        assert_eq!(
+            chain.iter().map(|p| p.name()).collect::<Vec<_>>(),
+            ["Inner", "B"]
+        );
     }
 
     #[test]

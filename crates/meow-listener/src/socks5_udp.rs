@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meow_common::{metadata_ip_literal, ConnType, Metadata, Network};
-use meow_tunnel::{MatchedRule, ResolvedTarget, Tunnel, TunnelInner, UsingProxy};
+use meow_tunnel::{MatchedRule, Tunnel, TunnelInner, UsingProxy};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 use tokio::io::AsyncReadExt;
@@ -603,28 +603,23 @@ async fn run_session(
             .map_err(|e| e.to_string())?;
         // Route by name until a reached IP rule or the selected outbound
         // needs a literal. Keep the route generation alive across the dial.
-        let Some(ResolvedTarget {
-            adapter: proxy,
-            rule_name,
-            rule_payload,
-            route: _route,
-        }) = inner.resolve_proxy_lazy(&mut metadata).await
-        else {
+        let Some(target) = inner.resolve_proxy_lazy(&mut metadata).await else {
             return Err(format!(
                 "no matching rule for {}",
                 metadata.remote_address()
             ));
         };
+        let proxy = &target.adapter;
         info!(
             "UDP {} --> {} match {} using {}",
             client,
             metadata.remote_address(),
-            MatchedRule::new(&rule_name, &rule_payload, proxy.name()),
+            MatchedRule::new(&target.rule_name, &target.rule_payload, proxy.name()),
             UsingProxy::new(proxy.as_ref(), &metadata)
         );
 
         let (conn, dst_addr) =
-            crate::udp_route::dial(&inner, &proxy, &mut metadata, claimed, hosts_override)
+            crate::udp_route::dial(&inner, &target, &mut metadata, claimed, hosts_override)
                 .await
                 .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?;
         Ok::<_, String>((
@@ -1663,6 +1658,13 @@ dns:
             Some(("first", UdpTarget::Addr(target)))
         );
         assoc.reply(target, b"literal retry").await;
+        // Only the successful literal retry gets a row, with the name-based
+        // rule already committed before DNS supplied the address.
+        let rows = assoc.tunnel.statistics().active_connections();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rule.as_str(), "Domain");
+        assert_eq!(rows[0].rule_payload.as_str(), HOST);
+        assert_eq!(rows[0].chains[0].as_ref(), "first");
         assert_no_dns_query(&dns);
     }
 
