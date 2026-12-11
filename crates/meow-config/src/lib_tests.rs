@@ -4048,25 +4048,88 @@ rules:
     }
 
     #[test]
-    fn omitted_strict_rejects_dead_domain_inside_sub_rule() {
+    fn omitted_strict_warns_dead_domain_but_explicit_strict_true_rejects() {
+        use crate::test_support::WarnCapture;
+
         let body = r#"
 sub-rules:
   blk:
     - DOMAIN,x.com.,DIRECT
 rules:
+  - DOMAIN-SUFFIX,bücher.example,DIRECT
   - SUB-RULE,blk
   - MATCH,DIRECT
 "#;
-        for strict in [None, Some(true)] {
-            let Err(err) = rebuild_from_raw(&raw_config(&with_strict(strict, body))) else {
-                panic!("a dead nested domain payload must reject");
-            };
-            let msg = format!("{err:#}");
-            assert!(msg.contains("sub-rules 'blk' item 1"), "unexpected: {msg}");
-            assert!(msg.contains("dead domain payload"), "unexpected: {msg}");
+        for strict in [None, Some(false)] {
+            let raw = raw_config(&with_strict(strict, body));
+            validate_rule_admission_candidate(&raw, None)
+                .expect("force admission must admit non-empty dead domain rules");
+            let cap = WarnCapture::start();
+            let result = rebuild_from_raw(&raw)
+                .expect("omitted/false strict must warn and keep non-empty dead domain rules");
+            let warns = cap.take();
+            assert_eq!(result.rules.len(), 3);
+            assert!(
+                warns.contains("bücher.example") && warns.contains("sub-rules 'blk' item 1"),
+                "expected warnings for both top-level and sub-rule dead payloads, got: {warns}"
+            );
         }
-        rebuild_from_raw(&raw_config(&with_strict(Some(false), body)))
-            .expect("explicit strict false keeps the parsed defective domain rule");
+
+        let strict_raw = raw_config(&with_strict(Some(true), body));
+        let Err(err) = rebuild_from_raw(&strict_raw) else {
+            panic!("explicit strict: true must still reject a dead domain payload");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("sub-rules 'blk' item 1"), "unexpected: {msg}");
+        assert!(msg.contains("dead domain payload"), "unexpected: {msg}");
+        assert!(
+            validate_rule_admission_candidate(&strict_raw, None).is_err(),
+            "force admission must enforce explicit strict: true on dead domain payloads"
+        );
+    }
+
+    #[test]
+    fn omitted_strict_still_rejects_empty_domain_match_all_payloads() {
+        for (rule_line, expected_needle) in [
+            ("DOMAIN,,DIRECT", "IP-literal"),
+            ("DOMAIN-SUFFIX,,DIRECT", "IP-literal"),
+            ("DOMAIN-KEYWORD,,DIRECT", "matches every flow"),
+            ("DOMAIN-REGEX,,DIRECT", "matches every flow"),
+            ("DOMAIN-WILDCARD,,DIRECT", "dead domain payload"),
+        ] {
+            let top_body = format!("rules:\n  - {rule_line}\n  - MATCH,DIRECT\n");
+            for strict in [None, Some(true)] {
+                let raw = raw_config(&with_strict(strict, &top_body));
+                let Err(err) = rebuild_from_raw(&raw) else {
+                    panic!("empty payload {rule_line:?} must reject under strict={strict:?}");
+                };
+                assert!(
+                    format!("{err:#}").contains(expected_needle),
+                    "unexpected error for {rule_line:?}: {err:#}"
+                );
+                assert!(
+                    validate_rule_admission_candidate(&raw, None).is_err(),
+                    "force admission must also reject {rule_line:?} under strict={strict:?}"
+                );
+            }
+            rebuild_from_raw(&raw_config(&with_strict(Some(false), &top_body)))
+                .expect("explicit strict: false keeps legacy warn behavior on empty payloads");
+
+            let sub_body = format!(
+                "sub-rules:\n  blk:\n    - {rule_line}\nrules:\n  - SUB-RULE,blk\n  - MATCH,DIRECT"
+            );
+            for strict in [None, Some(true)] {
+                let raw = raw_config(&with_strict(strict, &sub_body));
+                assert!(
+                    rebuild_from_raw(&raw).is_err(),
+                    "empty sub-rule payload {rule_line:?} must reject under strict={strict:?}"
+                );
+                assert!(
+                    validate_rule_admission_candidate(&raw, None).is_err(),
+                    "force admission must reject empty sub-rule payload {rule_line:?}"
+                );
+            }
+        }
     }
 
     #[test]

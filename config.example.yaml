@@ -47,20 +47,15 @@ mode: rule
 log-level: info
 ipv6: false
 # Rule admission is strict unless explicitly disabled: malformed
-# rules/sub-rules entries, unknown rule types or RULE-SET providers, dead or
-# match-all domain payloads, and malformed local file/inline rule-provider
-# entries fail startup (and reject `PUT /configs`) by default. Uncomment the
-# next line only to restore the historical warn-and-skip rule behavior.
+# rules/sub-rules entries, unknown rule types or RULE-SET providers, empty
+# domain payloads, and malformed local file/inline rule-provider entries fail
+# startup (and reject `PUT /configs`) by default. Non-empty unreachable domain
+# payloads warn by default and error only under `strict: true`.
 # strict: false
 #
-# `strict: true` is a broader opt-in for non-rule operator-authored content:
-# malformed proxies/groups entries, bad provider definitions, dangling `use:`
-# references, and related defects also become hard errors. Remote payloads —
-# http provider and subscription fetches, and the caches they leave — are
-# third-party content: a defect there registers the provider empty and
-# retries in the background, so a feed cannot veto the daemon by serving
-# malformed bytes. `?force=true` can degrade unrelated strict-only defects,
-# but never bypasses the rule-admission policy being persisted.
+# `strict: true` also promotes malformed proxies/groups entries, bad provider
+# definitions, dangling `use:` references, and dead domain keys/payloads to
+# hard errors. Remote http provider and subscription payloads remain lenient.
 # strict: true
 
 # Inbound-socket TCP keepalive — detects silently-dead LAN peers that

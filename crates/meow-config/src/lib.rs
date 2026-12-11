@@ -205,48 +205,22 @@ pub fn effective_tcp_concurrent(raw_tcp_concurrent: Option<bool>) -> bool {
     raw_tcp_concurrent.unwrap_or(true)
 }
 
-/// Effective strictness for operator-authored `rules:`, `sub-rules:`, and
-/// local rule-provider payloads. Issue #1062 deliberately splits this from
-/// the broad `strict` knob: omission is strict for local routing policy,
-/// while only an explicit `strict: false` selects the historical lenient
-/// rule admission. The broad proxy/DNS/provider-feed policy still defaults
-/// to lenient and must keep using `raw.strict.unwrap_or(false)`.
 pub fn effective_rule_strict(raw_strict: Option<bool>) -> bool {
     raw_strict.unwrap_or(true)
 }
 
-/// Override for the effective rule-admission policy of one build, supplied
-/// by the forced API retry so lenient degradation of unrelated sections
-/// cannot launder invalid routing policy into a persisted document
-/// (issue #1062). `strict` is the effective strictness the candidate's own
-/// `strict` key selects; `strict_key_present` preserves whether the
-/// candidate document spelled the key at all — subscription-contributed
-/// rules keep their feed leniency only under the omitted spelling, and the
-/// retry's `strict = Some(false)` clone must not rewrite that provenance
-/// (issue #1062 review).
+pub fn effective_dead_domain_strict(raw_strict: Option<bool>) -> bool {
+    raw_strict.unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RuleAdmissionOverride {
     pub strict: bool,
     pub strict_key_present: bool,
 }
 
-/// Indexes of `rules:` items tracked as subscription contributions. Only an
-/// omitted `strict` key needs this split: explicit `true` historically
-/// strict-checked the merged table and explicit `false` is lenient already.
-/// `strict_key_present` is that spelling decision, threaded explicitly so a
-/// build lane cloning the document with a mutated key (the forced retry)
-/// cannot destroy the provenance.
-///
-/// Attribution is deliberately conservative (issue #1062 review): plain
-/// string matching cannot tell a subscription-contributed copy apart from
-/// an identical operator-authored one, and ownership of a shared string can
-/// shift when rules are edited or deleted. Leniency therefore applies only
-/// when the tracked claims cover EVERY physical copy of a string — no
-/// operator copy can then exist, so nothing operator-authored ever receives
-/// feed leniency. The cost is the reverse coincidence: when the operator
-/// duplicates a feed rule verbatim, the feed's own copies lose leniency
-/// too and the string strict-checks — a fail-closed direction, and the
-/// operator can disambiguate with `strict: false`.
+/// Grant subscription leniency only when tracked claims cover every copy of
+/// a rule string, so ambiguous operator duplicates stay fail-closed.
 fn subscription_lenient_rule_indices(
     raw: &raw::RawConfig,
     strict_key_present: bool,
@@ -320,19 +294,12 @@ fn download_proxy_declared_resolvable(
     }
 }
 
-/// Validate only the operator-authored rule admission policy for a forced
-/// API candidate. The normal rebuild can stop before rule parsing when an
-/// unrelated section is defective; the force fallback uses this independent
-/// check so it cannot persist malformed `rules:`/`sub-rules:` or a malformed
-/// local rule-provider payload under an omitted/`true` `strict` key. Geo
-/// databases are deliberately empty stand-ins here: this is shape admission,
-/// not route semantics, and GEOSITE/GEOIP data availability remains the
-/// loader's existing runtime concern.
 pub fn validate_rule_admission_candidate(
     raw: &raw::RawConfig,
     cache_dir: Option<&Path>,
 ) -> Result<(), anyhow::Error> {
     let rule_strict = effective_rule_strict(raw.strict);
+    let dead_domain_strict = effective_dead_domain_strict(raw.strict);
     let ctx = meow_rules::ParserContext {
         geoip: Some(Arc::new(meow_rules::country_index::CountryIndex::default())),
         asn: Some(Arc::new(meow_rules::asn_index::AsnIndex::default())),
@@ -340,19 +307,8 @@ pub fn validate_rule_admission_candidate(
     };
 
     if let Some(providers) = raw.rule_providers.as_ref() {
-        // The real build rejects escaping payload/cache paths up front for
-        // every provider definition, referenced or not, in every strictness
-        // mode (issue #429). Force admission must propagate that same
-        // document verdict: merely leaving the provider out of the stand-in
-        // registry below is indistinguishable from an unused declaration and
-        // would let the verbatim fallback persist a config the next boot
-        // rejects (issue #1062 BREAKER review).
         rule_provider::validate_paths(providers, cache_dir)?;
 
-        // Parse local user-authored payloads with the same checked builders
-        // as the real load. Broad provider-definition strictness stays
-        // lenient here: force is allowed to bypass unrelated provider
-        // defects, but never the payload policy the document will persist.
         let local: HashMap<_, _> = providers
             .iter()
             .filter(|(_, cfg)| matches!(cfg.provider_type.as_str(), "inline" | "file"))
@@ -377,23 +333,12 @@ pub fn validate_rule_admission_candidate(
         }
     }
 
-    // Rule-provider availability is part of rule shape only insofar as a
-    // minimally well-formed declaration registers a name. File/HTTP
-    // acquisition failures and remote payload defects still register empty
-    // sets; those operational concerns must not make this dry-run reject a
-    // syntactically valid rule.
     let mut rulesets: HashMap<String, Arc<dyn meow_rules::RuleSet>> = HashMap::new();
     if let Some(providers) = raw.rule_providers.as_ref() {
         for (name, cfg) in providers {
             let Ok(behavior) = cfg.behavior.parse::<meow_rules::RuleSetBehavior>() else {
                 continue;
             };
-            // Mirror the real loader's format handling per type (issue
-            // #1062 review): an inline payload is config-authored text the
-            // loader parses regardless of `format:` — the key only reports,
-            // and an unparseable or absent one defaults to yaml — while
-            // file/http treat an unparseable `format:` as a definition
-            // defect that drops the provider leniently at boot.
             let format_ok = match cfg.provider_type.as_str() {
                 "inline" => true,
                 _ => cfg
@@ -401,12 +346,6 @@ pub fn validate_rule_admission_candidate(
                     .as_deref()
                     .is_none_or(|format| format.parse::<meow_rules::RuleSetFormat>().is_ok()),
             };
-            // The boot validates every provider path before any load pass
-            // and fails the whole build on a containment escape (issue
-            // #429) — in every mode, strict or lenient — so a definition
-            // whose path does not resolve can never register. The stand-in
-            // must replicate that gate or a referencing `RULE-SET` waves
-            // through a document the next boot rejects (issue #1062 review).
             let path_ok = rule_provider::resolve_path(cfg, cache_dir, name, false).is_ok();
             let resolves = format_ok
                 && path_ok
@@ -428,9 +367,13 @@ pub fn validate_rule_admission_candidate(
     }
 
     let sub_rules = match raw.sub_rules.as_ref() {
-        Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules(map, &rulesets, &ctx, rule_strict)?
-        }
+        Some(map) if !map.is_empty() => sub_rules_parser::parse_sub_rules_with_policy(
+            map,
+            &rulesets,
+            &ctx,
+            rule_strict,
+            dead_domain_strict,
+        )?,
         _ => HashMap::new(),
     };
     if let Some(raw_rules) = raw.rules.as_deref() {
@@ -441,6 +384,7 @@ pub fn validate_rule_admission_candidate(
             &ctx,
             &sub_rules,
             rule_strict,
+            dead_domain_strict,
             Some(&lenient_items),
         )?;
         for (index, line) in raw_rules.iter().enumerate() {
@@ -4843,22 +4787,7 @@ fn rebuild_from_raw_impl(
     // key the typed schema dropped. Runs on every rebuild pass — startup's
     // `-t`/load passes and `PUT`/`PATCH /configs` rebuilds all re-emit.
     validation::validate_and_warn(raw);
-    // Top-level `strict: true` (issue #533): warn-skipped defects in
-    // *operator-authored* content become hard errors — proxies,
-    // proxy-groups and rules are covered inside
-    // `build_proxy_layer`/`parse_rules_full`; provider definitions, and
-    // `file:`/`inline:` provider payloads, are gated at their load sites
-    // (a `file:` proxy-provider's payload is validated in
-    // `materialize_proxy_providers`, the rule-provider loads are sync).
-    // Remote payload bytes — http provider/subscription GETs and their
-    // on-disk caches — are third-party content: under strict they degrade
-    // to registered-empty + background retry instead of failing the
-    // build, so a remote feed cannot veto the daemon (Option C origin
-    // split).
     let strict = raw.strict.unwrap_or(false);
-    // Issue #1062: omission is strict only for operator-authored routing
-    // policy. Keep the broad lenient default above for proxies, DNS,
-    // provider definitions, and third-party feeds.
     let rule_strict =
         rule_admission_override.map_or_else(|| effective_rule_strict(raw.strict), |o| o.strict);
 
@@ -5043,18 +4972,22 @@ fn rebuild_from_raw_impl(
     };
     let ruleset_map = rule_provider::live_ruleset_map(&rule_providers);
 
-    // Parse sub-rules before top-level rules so that SUB-RULE entries in
-    // `rules:` can resolve against already-built blocks.
+    let strict_key_present =
+        rule_admission_override.map_or_else(|| raw.strict.is_some(), |o| o.strict_key_present);
+    let dead_domain_strict = rule_strict && strict_key_present;
+
     let sub_rules = match raw.sub_rules.as_ref() {
-        Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules(map, &ruleset_map, ctx, rule_strict)
-                .map_err(|e| rule_admission_err(&e))?
-        }
+        Some(map) if !map.is_empty() => sub_rules_parser::parse_sub_rules_with_policy(
+            map,
+            &ruleset_map,
+            ctx,
+            rule_strict,
+            dead_domain_strict,
+        )
+        .map_err(|e| rule_admission_err(&e))?,
         _ => HashMap::new(),
     };
 
-    let strict_key_present =
-        rule_admission_override.map_or_else(|| raw.strict.is_some(), |o| o.strict_key_present);
     let subscription_lenient_items = subscription_lenient_rule_indices(raw, strict_key_present);
     let rules = rule_parser::parse_rules_full_with_lenient_items(
         raw.rules.as_deref().unwrap_or(&[]),
@@ -5062,6 +4995,7 @@ fn rebuild_from_raw_impl(
         ctx,
         &sub_rules,
         rule_strict,
+        dead_domain_strict,
         Some(&subscription_lenient_items),
     )
     .map_err(|e| rule_admission_err(&e))?;
