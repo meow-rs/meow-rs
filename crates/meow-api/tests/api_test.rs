@@ -12125,6 +12125,55 @@ async fn proxy_provider_subscription_info_survives_restart_and_follows_fetches()
     assert_eq!(listed_subscription_info(&state, "usage").await, None);
 }
 
+#[tokio::test]
+async fn proxy_provider_unchanged_refresh_updates_timestamp_across_restart() {
+    let _globals_lane = process_globals_lane().await;
+    let origin = UserinfoOrigin::spawn(OriginReply {
+        status: 200,
+        userinfo: None,
+        body: USERINFO_PAYLOAD,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("provider_sub.yaml");
+    std::fs::write(&cache, USERINFO_PAYLOAD).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&cache)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    let decl = [("sub", format!("type: http\nurl: {}\n", origin.url))];
+
+    let state = state_with_providers(&decl, dir.path()).await;
+    assert_eq!(origin.hits(), 0);
+    let (_, initial_list) = get_json(&state, "/providers/proxies").await;
+    let (_, initial_one) = get_json(&state, "/providers/proxies/sub").await;
+    assert_eq!(
+        initial_list["providers"]["sub"]["updatedAt"],
+        "2023-11-14T22:13:20Z"
+    );
+    assert_eq!(initial_one["updatedAt"], "2023-11-14T22:13:20Z");
+
+    let refreshed = api_call(&state, "PUT", "/providers/proxies/sub").await;
+    assert_eq!(refreshed.status(), StatusCode::NO_CONTENT);
+    let (_, updated_list) = get_json(&state, "/providers/proxies").await;
+    let (_, updated_one) = get_json(&state, "/providers/proxies/sub").await;
+    let updated_at = updated_one["updatedAt"].as_str().unwrap().to_string();
+    assert_ne!(updated_at, "2023-11-14T22:13:20Z");
+    assert_eq!(updated_list["providers"]["sub"]["updatedAt"], updated_at);
+    drop(state);
+
+    origin.set(OriginReply {
+        status: 503,
+        userinfo: None,
+        body: "",
+    });
+    let state = state_with_providers(&decl, dir.path()).await;
+    let (_, restarted_one) = get_json(&state, "/providers/proxies/sub").await;
+    assert_eq!(restarted_one["updatedAt"], updated_at);
+}
+
 // ── Option C: PUT /configs validates local `file:` provider payloads ──
 
 /// Commit `yaml` through `PUT /configs` (`?force=true` when `force`).

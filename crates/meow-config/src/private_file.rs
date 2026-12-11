@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const OWNER_READ_WRITE: u32 = 0o600;
 
@@ -12,8 +13,6 @@ pub(crate) async fn save_config_async(path: &Path, yaml: String) -> anyhow::Resu
     let path = path.to_path_buf();
     let config =
         crate::spawn_blocking_with_current_dispatcher(move || stage_config(&path, &yaml)).await??;
-    // A save cancelled during staging drops the pending files. The caller
-    // only starts publication once staging has completed under its save lane.
     crate::spawn_blocking_with_current_dispatcher(move || config.publish()).await??;
     Ok(())
 }
@@ -30,6 +29,32 @@ pub(crate) async fn write_cache(path: &Path, bytes: Vec<u8>) {
     if let Ok(Ok(staged)) = staged {
         let _ = crate::spawn_blocking_with_current_dispatcher(move || staged.publish()).await;
     }
+}
+
+pub(crate) async fn touch_cache(path: &Path, modified: SystemTime) -> bool {
+    let path = path.to_path_buf();
+    crate::spawn_blocking_with_current_dispatcher(move || touch_file(&path, modified))
+        .await
+        .is_ok_and(|res| res.is_ok())
+}
+
+fn touch_file(path: &Path, modified: SystemTime) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.read(true);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        options.write(true);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    file.set_modified(modified)
 }
 
 struct StagedConfig {

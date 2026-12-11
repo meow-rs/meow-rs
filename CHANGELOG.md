@@ -28,6 +28,10 @@ the canonical, in-repo source a release is cut from.
   errors unless `strict: false` is set, and `strict: true` still rejects dead
   domain payloads. (#1143)
 
+- Proxy providers now advance `updatedAt` (and update the HTTP provider cache
+  file `mtime`) after a successful refresh whose payload is unchanged, while
+  still skipping node re-parsing and adapter rebuilds. (#1142)
+
 ## [0.31.0] - 2026-12-10
 
 ### Added
