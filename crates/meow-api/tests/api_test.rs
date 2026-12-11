@@ -14920,3 +14920,181 @@ rules:
     assert_eq!(after_payload_save.mode.as_deref(), Some("global"));
     assert!(after_payload_save.listeners.is_none());
 }
+
+#[tokio::test]
+async fn inline_proxy_provider_api_and_put_configs_reload() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+
+    let yaml_v1 = r#"
+mode: rule
+strict: true
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - name: n1
+        type: http
+        server: 127.0.0.1
+        port: 8080
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_v1, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // GET /providers/proxies/inline-nodes reports Inline vehicle and loaded node.
+    let resp = api_call(&state, "GET", "/providers/proxies/inline-nodes").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let info = body_json(resp).await;
+    assert_eq!(info["vehicleType"], "Inline");
+    let proxy_names: Vec<&str> = info["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(proxy_names, vec!["n1"]);
+
+    // PUT /providers/proxies/inline-nodes is a clean 204 no-op.
+    let resp = api_call(&state, "PUT", "/providers/proxies/inline-nodes").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // PUT /configs with updated inline payload replaces the live provider's members.
+    let yaml_v2 = r#"
+mode: rule
+strict: true
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - name: n2
+        type: socks5
+        server: 127.0.0.1
+        port: 1080
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_v2, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let info = body_json(api_call(&state, "GET", "/providers/proxies/inline-nodes").await).await;
+    let proxy_names: Vec<&str> = info["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(proxy_names, vec!["n2"]);
+
+    // PUT /configs adding interval > 0 to a live inline provider under strict fails 400.
+    let yaml_bad = r#"
+mode: rule
+strict: true
+proxy-providers:
+  inline-nodes:
+    type: inline
+    interval: 60
+    payload:
+      - name: n2
+        type: socks5
+        server: 127.0.0.1
+        port: 1080
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_bad, "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // PUT /configs with scalar items in inline payload fails 400 even under default lenient mode.
+    let yaml_scalar_payload = r#"
+mode: rule
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - "ss://YWVzLTI1Ni1nY206cGFzcw@127.0.0.1:8388#n1"
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+    let resp = put_configs_payload(&state, yaml_scalar_payload, "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn inline_proxy_provider_strict_escalation_rejects_leniently_degraded_payload() {
+    let _globals_lane = process_globals_lane().await;
+    let state = test_state(test_raw_config());
+
+    let inline_block = r#"
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - name: good-node
+        type: http
+        server: 127.0.0.1
+        port: 8080
+      - name: bad-node
+        type: unknown-proto-xyz
+        server: 127.0.0.1
+        port: 8081
+proxy-groups:
+  - name: G
+    type: select
+    use:
+      - inline-nodes
+rules:
+  - MATCH,G
+"#;
+
+    // 1. Lenient load (default strict: false) warn-skips the malformed node and serves good-node.
+    let yaml_lenient = format!("mode: rule\nstrict: false\n{inline_block}");
+    let resp = put_configs_payload(&state, &yaml_lenient, "").await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    let info = body_json(api_call(&state, "GET", "/providers/proxies/inline-nodes").await).await;
+    let proxy_names: Vec<&str> = info["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(proxy_names, vec!["good-node"]);
+
+    // 2. Flipping strict: true with the exact same inline definition must NOT reuse the
+    // leniently-degraded provider — it must rebuild, run initial_load_blocking(true), and
+    // reject the malformed node with 400 while leaving the live provider intact.
+    let yaml_strict = format!("mode: rule\nstrict: true\n{inline_block}");
+    let resp = put_configs_payload(&state, &yaml_strict, "").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let info_after =
+        body_json(api_call(&state, "GET", "/providers/proxies/inline-nodes").await).await;
+    let proxy_names_after: Vec<&str> = info_after["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(proxy_names_after, vec!["good-node"]);
+}

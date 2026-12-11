@@ -11,6 +11,11 @@ the canonical, in-repo source a release is cut from.
 ### Added
 
 - `dns.fake-ip-filter` now accepts mihomo domain-set imports (`rule-set:name` and `geosite:name`, comma-separated names allowed) in `blacklist` and `whitelist` modes, so filters such as `rule-set:ads,private,cn` match the imported sets instead of sitting dead. Missing or `ipcidr` rule-set providers are hard errors, `classical` providers warn and match their domain rules, and rule-set membership follows provider refreshes.
+- `proxy-providers:` now supports `type: inline` with an embedded `payload:`
+  list of proxy mappings (reporting `vehicleType: "Inline"` in
+  `/providers/proxies`, validating synchronously under `-t` and `strict: true`,
+  treating `PUT /providers/proxies/{name}` as a no-op, and rejecting non-zero
+  `interval:` per ADR-0002, matching `rule-providers`).
 
 ## [0.31.3] - 2026-12-15
 
