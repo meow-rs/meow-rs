@@ -1,30 +1,57 @@
+use super::SniffResult;
 use smol_str::SmolStr;
+use std::borrow::Cow;
 
 /// Parse SNI hostname from raw TLS ClientHello bytes.
 ///
 /// Returns `SmolStr` so typical hostnames (≤ 23 bytes) are inlined without
 /// a heap allocation per sniffed handshake.
 pub fn sniff_tls(buf: &[u8]) -> Option<SmolStr> {
-    // TLS record header: content_type(1) + version(2) + length(2)
-    if buf.len() < 5 {
-        return None;
-    }
-    // content_type must be Handshake (0x16)
-    if buf[0] != 0x16 {
-        return None;
-    }
+    inspect_tls(buf).into_host()
+}
 
-    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    let record = buf.get(5..5 + record_len)?;
-
-    // Handshake header: type(1) + length(3)
-    if record.len() < 4 || record[0] != 0x01 {
-        return None;
+/// A ClientHello is a handshake message; TLS records may split even its
+/// four-byte header. Borrow the first record in the usual single-record case.
+pub fn inspect_tls(mut wire: &[u8]) -> SniffResult {
+    let mut handshake = Cow::Borrowed(&[][..]);
+    // Bound assembly independently of an untrusted 24-bit handshake length.
+    const MAX_HELLO: usize = 64 * 1024;
+    loop {
+        if wire.first().is_some_and(|&b| b != 0x16) || wire.get(1).is_some_and(|&b| b != 3) {
+            return SniffResult::NoMatch;
+        }
+        if wire.len() < 5 {
+            return SniffResult::NeedMore;
+        }
+        let len = usize::from(u16::from_be_bytes([wire[3], wire[4]]));
+        if len == 0 || len > 16384 {
+            return SniffResult::NoMatch;
+        }
+        let Some(record) = wire.get(5..5 + len) else {
+            return SniffResult::NeedMore;
+        };
+        if handshake.is_empty() {
+            handshake = Cow::Borrowed(record);
+        } else {
+            handshake.to_mut().extend_from_slice(record);
+        }
+        if handshake[0] != 1 {
+            return SniffResult::NoMatch;
+        }
+        if let [_, a, b, c, body @ ..] = handshake.as_ref() {
+            let needed = u32::from_be_bytes([0, *a, *b, *c]) as usize;
+            if needed > MAX_HELLO {
+                return SniffResult::NoMatch;
+            }
+            if let Some(hello) = body.get(..needed) {
+                return parse_hello(hello).map_or(SniffResult::NoMatch, SniffResult::Host);
+            }
+        }
+        wire = &wire[5 + len..];
     }
-    let handshake_len =
-        ((record[1] as usize) << 16) | ((record[2] as usize) << 8) | (record[3] as usize);
-    let hello = record.get(4..4 + handshake_len)?;
+}
 
+fn parse_hello(hello: &[u8]) -> Option<SmolStr> {
     // ClientHello: version(2) + random(32) = skip 34 bytes
     if hello.len() < 34 {
         return None;

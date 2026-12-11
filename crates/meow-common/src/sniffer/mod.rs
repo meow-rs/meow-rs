@@ -7,6 +7,22 @@ pub use tls::sniff_tls;
 use smol_str::SmolStr;
 use std::time::Duration;
 
+/// Outcome of inspecting a bounded prefix before choosing an outbound.
+pub enum SniffResult {
+    Host(SmolStr),
+    NeedMore,
+    NoMatch,
+}
+
+impl SniffResult {
+    pub fn into_host(self) -> Option<SmolStr> {
+        match self {
+            Self::Host(host) => Some(host),
+            _ => None,
+        }
+    }
+}
+
 /// Processed sniffer configuration, built by `meow-config` from the
 /// `sniffer:` YAML block and stored in `Config`. Consumed by `SnifferRuntime`
 /// in `meow-listener`.

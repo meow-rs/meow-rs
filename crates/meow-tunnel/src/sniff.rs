@@ -11,7 +11,9 @@
 use std::io;
 use std::time::Duration;
 
-use meow_common::sniffer::{sniff_http, sniff_tls};
+use meow_common::sniffer::{
+    http::inspect_http, sniff_http, sniff_tls, tls::inspect_tls, SniffResult,
+};
 use meow_common::Metadata;
 #[cfg(unix)]
 use tokio::io::Interest;
@@ -78,7 +80,7 @@ where
 /// or allocation when `tunnel.needs_sniffed_name(metadata)` is false; when
 /// true, inspects `prefix` first and only reads more bytes from `conn` (up to
 /// [`SNIFF_CAP`] within [`SNIFF_WINDOW`]) if `prefix` is empty or holds an
-/// incomplete TLS record.
+/// incomplete TLS handshake or HTTP request.
 pub(crate) async fn sniff_unnamed_with_prefix<R>(
     tunnel: &TunnelInner,
     conn: &mut R,
@@ -90,7 +92,7 @@ pub(crate) async fn sniff_unnamed_with_prefix<R>(
     if !tunnel.needs_sniffed_name(metadata) {
         return;
     }
-    if prefix.is_empty() || tls_record_incomplete(prefix) {
+    if prefix.is_empty() || name_incomplete(prefix) {
         read_more_first_bytes(conn, SNIFF_WINDOW, prefix).await;
     }
     if let Some(name) = sniff_tls(prefix).or_else(|| sniff_http(prefix)) {
@@ -148,7 +150,7 @@ async fn peek_first_bytes(conn: &tokio::net::TcpStream) -> Vec<u8> {
                 }
             }
         }
-        if n == buf.len() || !tls_record_incomplete(&buf[..n]) {
+        if n == buf.len() || !name_incomplete(&buf[..n]) {
             break;
         }
         if !wait_for_more(conn, deadline).await {
@@ -255,7 +257,7 @@ async fn peek_first_bytes(conn: &tokio::net::TcpStream) -> Vec<u8> {
         }
         // `n == 0` is only a WouldBlock that saw no data yet — keep
         // polling; a completed gather or full buffer ends it.
-        if n > 0 && (n == buf.len() || !tls_record_incomplete(&buf[..n])) {
+        if n > 0 && (n == buf.len() || !name_incomplete(&buf[..n])) {
             break;
         }
         if tokio::time::timeout_at(deadline, tokio::time::sleep(PEEK_POLL))
@@ -270,8 +272,7 @@ async fn peek_first_bytes(conn: &tokio::net::TcpStream) -> Vec<u8> {
 }
 
 /// Read additional first bytes into `prefix` up to [`SNIFF_CAP`] within
-/// `window`. Keeps reading while `prefix` holds the start of a TLS record
-/// that is not complete yet; any other payload parses on the first chunk.
+/// `window`. Keeps reading while the prefix can still yield a TLS or HTTP name.
 /// A read dropped at the deadline consumes nothing (the `AsyncRead` contract
 /// for `Pending`).
 async fn read_more_first_bytes<R>(conn: &mut R, window: Duration, prefix: &mut Vec<u8>)
@@ -286,7 +287,7 @@ where
             Ok(Ok(0) | Err(_)) | Err(_) => break,
             Ok(Ok(read)) => prefix.extend_from_slice(&chunk[..read]),
         }
-        if !tls_record_incomplete(prefix) {
+        if !name_incomplete(prefix) {
             break;
         }
     }
@@ -294,16 +295,14 @@ where
     prefix.shrink_to_fit();
 }
 
-/// The buffer is a handshake record (0x16, TLS major version 3) whose
-/// header or declared body has not fully arrived.
-fn tls_record_incomplete(buf: &[u8]) -> bool {
-    match buf {
-        [0x16] => true,
-        [0x16, 0x03, rest @ ..] => {
-            rest.len() < 3 || buf.len() < 5 + usize::from(u16::from_be_bytes([buf[3], buf[4]]))
-        }
-        _ => false,
-    }
+/// Only wait when the leading bytes are a plausible, unfinished client request.
+fn name_incomplete(buf: &[u8]) -> bool {
+    let result = if buf.first() == Some(&0x16) {
+        inspect_tls(buf)
+    } else {
+        inspect_http(buf)
+    };
+    matches!(result, SniffResult::NeedMore)
 }
 
 #[cfg(test)]
@@ -729,14 +728,15 @@ mod tests {
     }
 
     #[test]
-    fn tls_record_incomplete_cases() {
+    fn name_incomplete_cases() {
         let hello = client_hello("example.com");
-        assert!(tls_record_incomplete(&hello[..1]));
-        assert!(tls_record_incomplete(&hello[..4]));
-        assert!(tls_record_incomplete(&hello[..hello.len() - 1]));
-        assert!(!tls_record_incomplete(&hello));
-        assert!(!tls_record_incomplete(b"GET / HTTP/1.1\r\n"));
-        assert!(!tls_record_incomplete(&[0x16, 0x01, 0x00]));
+        assert!(name_incomplete(&hello[..1]));
+        assert!(name_incomplete(&hello[..4]));
+        assert!(name_incomplete(&hello[..hello.len() - 1]));
+        assert!(!name_incomplete(&hello));
+        assert!(name_incomplete(b"GET / HTTP/1.1\r\n"));
+        assert!(!name_incomplete(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(!name_incomplete(&[0x16, 0x01, 0x00]));
     }
 
     #[tokio::test]

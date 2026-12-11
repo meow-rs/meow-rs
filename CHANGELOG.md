@@ -10,6 +10,10 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- The TCP sniffer now recognizes both TLS SNI and HTTP Host when their
+  configured port lists overlap. Within the sniff window it also recognizes
+  ClientHellos spanning TLS records and HTTP Host headers arriving in later reads.
+
 - AnyTLS no longer logs peer disconnects (`ConnectionReset`,
   `ConnectionAborted`, `BrokenPipe`, or session close on writer/heartbeat
   paths) as `ERROR`; they are logged at `debug` while still closing the
