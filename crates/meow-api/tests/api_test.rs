@@ -7942,6 +7942,67 @@ async fn rule_provider_format_uses_mihomo_names() {
     }
 }
 
+#[cfg(feature = "listener-tun")]
+#[tokio::test]
+async fn connections_reports_sniffed_http_host() {
+    use meow_common::sniffer::SnifferConfig;
+    use meow_listener::sniffer::SnifferRuntime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: api.test\r\n\r\n";
+
+    let state = test_state_ephemeral(RawConfig {
+        rules: Some(vec!["MATCH,DIRECT".into()]),
+        ..Default::default()
+    });
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = upstream.local_addr().unwrap();
+    let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(inbound.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = inbound.accept().await.unwrap();
+    client.write_all(REQUEST).await.unwrap();
+
+    let mut meta = meow_common::Metadata {
+        dst_ip: Some(dst.ip()),
+        dst_port: dst.port(),
+        ..Default::default()
+    };
+    SnifferRuntime::new(SnifferConfig {
+        enable: true,
+        http_ports: vec![dst.port()],
+        override_destination: false,
+        ..Default::default()
+    })
+    .sniff(&server, &mut meta)
+    .await;
+    assert_eq!(meta.sniff_host, "api.test");
+    let inner = Arc::clone(state.tunnel.inner());
+    let task = tokio::spawn(async move {
+        meow_tunnel::tcp::handle_tcp_socket(&inner, server, meta).await;
+    });
+    let mut remote = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let (mut remote, _) = upstream.accept().await.unwrap();
+        let mut forwarded = [0; REQUEST.len()];
+        remote.read_exact(&mut forwarded).await.unwrap();
+        assert_eq!(&forwarded, REQUEST);
+        remote
+    })
+    .await
+    .expect("request relayed");
+
+    let (status, json) = get_json(&state, "/connections").await;
+    assert_eq!(status, StatusCode::OK);
+    let connections = json["connections"].as_array().unwrap();
+    assert_eq!(connections.len(), 1);
+    assert_eq!(connections[0]["metadata"]["sniffHost"], "api.test");
+    client.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+    task.await.unwrap();
+}
+
 // Exercise actual sockets: an empty statistics map alone cannot prove closure.
 async fn live_connection(
     state: &Arc<AppState>,

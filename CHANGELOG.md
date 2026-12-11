@@ -10,6 +10,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Fixed
 
+- `/connections` reports the sniffed hostname in `metadata.sniffHost` for tracked TCP flows.
+
 - The TCP sniffer now recognizes both TLS SNI and HTTP Host when their
   configured port lists overlap. Within the sniff window it also recognizes
   ClientHellos spanning TLS records and HTTP Host headers arriving in later reads.
