@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-11
+
 ### Fixed
 
 - `/connections` reports the sniffed hostname in `metadata.sniffHost` for tracked TCP flows.
@@ -31,6 +33,11 @@ the canonical, in-repo source a release is cut from.
 - Proxy providers now advance `updatedAt` (and update the HTTP provider cache
   file `mtime`) after a successful refresh whose payload is unchanged, while
   still skipping node re-parsing and adapter rebuilds. (#1142)
+
+- `url-test` groups used as a `dialer-proxy` front hop now apply `tolerance` to
+  a target's current carrier, switching when another alive, unblocked member
+  beats it by more than `tolerance` instead of pinning the carrier
+  unconditionally while alive and unblocked. (#1135)
 
 ## [0.31.0] - 2026-12-10
 
