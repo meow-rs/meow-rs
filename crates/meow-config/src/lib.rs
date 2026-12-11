@@ -9406,12 +9406,6 @@ fn build_named_listeners(
     default_bind: &str,
     global_tproxy_sni: bool,
 ) -> Result<Vec<NamedListener>, anyhow::Error> {
-    // An explicit `sniffer:` block — even `enable: false` — is the newer,
-    // deliberate knob: the deprecated `tproxy-sni` synthesis must not
-    // outlive it (its private runtime survives `with_sniffer`'s off
-    // state, so a global disable would still sniff). Deadens the global
-    // default for the shorthands below; per-listener `tproxy-sni` is
-    // deadened inside `parse_listener_spec`.
     let sniffer_declared = raw.sniffer.is_some();
     let global_tproxy_sni = global_tproxy_sni && !sniffer_declared;
     let mut result: Vec<NamedListener> = Vec::new();

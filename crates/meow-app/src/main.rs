@@ -1481,20 +1481,23 @@ async fn run(
                     // must route back.
                     let bound = socket.local_addr().unwrap_or(addr);
                     nl.port = bound.port();
-                    let listener = TProxyListener::new(
+                    let mut listener = TProxyListener::new(
                         tunnel.clone(),
                         bound,
                         *sni,
                         config.listeners.routing_mark,
                         nl.name.clone(),
-                    )
-                    .with_sniffer(Arc::clone(&sniffer_runtime))
-                    .with_max_connections(nl.max_connections)
-                    .with_firewall(*firewall)
-                    .with_udp(*udp, std::time::Duration::from_secs(*udp_timeout))
-                    .with_tcp_keepalive(config.listeners.tcp_keepalive)
-                    .with_transparent(*transparent)
-                    .with_route_override(nl.route_override.clone());
+                    );
+                    if !*sni || sniffer_runtime.is_enabled() {
+                        listener = listener.with_sniffer(Arc::clone(&sniffer_runtime));
+                    }
+                    let listener = listener
+                        .with_max_connections(nl.max_connections)
+                        .with_firewall(*firewall)
+                        .with_udp(*udp, std::time::Duration::from_secs(*udp_timeout))
+                        .with_tcp_keepalive(config.listeners.tcp_keepalive)
+                        .with_transparent(*transparent)
+                        .with_route_override(nl.route_override.clone());
                     // Firewall rules and the UDP TPROXY socket are fallible
                     // setup — run them eagerly so a failure can't drop the
                     // bound TCP socket inside a detached task (issue #641).

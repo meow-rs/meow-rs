@@ -1,44 +1,14 @@
-//! UDP TPROXY datagram path for the `tproxy` listener (issue #564).
+//! UDP TPROXY datagram path for the `tproxy` listener.
 //!
-//! Linux-only and opt-in (`listeners[].udp: true`); requires
-//! `firewall: false` — meow never installs the PREROUTING TPROXY rules,
-//! the matching `ip rule`/`local` route table, or any sysctl. The
-//! deployment contract is in `docs/tproxy-gateway.md`.
-//!
-//! Plane layout:
-//!
-//! ```text
-//! LAN client ──udp──▶ kernel TPROXY ──▶ listener socket (IP_TRANSPARENT
-//!                                        + IP_RECVORIGDSTADDR)
-//!      ▲                                   │ recvmsg: (payload, client,
-//!      │                                   │           original_dst)
-//!      │                                   ▼
-//!      │                            flow table (client, orig_dst)
-//!      │                                   │  per-flow task: metadata →
-//!      │                                   │  rules → dial_udp → pump
-//!      │                                   ▼
-//!      └─── transparent reply socket ◄── reply dispatch task
-//!           bound to orig_dst (one          (shared cache, one bound
-//!           per original destination)        socket per orig_dst)
-//! ```
-//!
-//! The reply path cannot reuse the listener socket: `IP_PKTINFO` can pick
-//! the source *address* but not an arbitrary source *port*, and the client
-//! expects replies from `original_dst` exactly (incl. a fake-IP). So each
-//! distinct original destination gets one `IP_TRANSPARENT` socket bound to
-//! it, shared across clients. Those sockets never collide with the TPROXY
-//! lookup — the kernel keys that lookup on `--on-port`, i.e. the listener
-//! port — and they are write-only (nothing reads them; anything routed to
-//! them is genuinely addressed to that destination).
-//!
-//! Flow machinery (`relay_udp_flow`, queue bounds) is platform-neutral and
-//! unit-tested on every OS; the socket/`recvmsg` layer is `cfg(linux)`.
+//! Each `(client, orig_dst)` flow owns a connected transparent UDP socket
+//! (`bind(orig_dst)` + `connect(client)`) that sends replies with the exact
+//! original destination identity and receives subsequent packets steered
+//! directly to the 4-tuple by `-m socket --transparent`.
 
-/// Per-flow routing/relay machinery — platform-neutral so the unit tests
-/// below exercise it on every OS. In production it is only reachable from
-/// the Linux socket layer.
 #[cfg(any(target_os = "linux", test))]
 pub(super) mod flow {
+    use std::future::Future;
+    use std::io;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -46,46 +16,173 @@ pub(super) mod flow {
 
     use meow_common::{ConnType, Metadata, Network};
     use meow_tunnel::{MatchedRule, Tunnel, UsingProxy};
+    use tokio::net::UdpSocket;
     use tokio::sync::mpsc;
     use tokio::time::{sleep_until, Instant};
-    use tracing::{debug, info};
+    use tracing::{debug, info, warn};
 
-    /// One datagram payload cap. UDP tops out below 64 KiB.
     pub(super) const DATAGRAM_BUF: usize = 65535;
-    /// Per-flow upstream queue in datagrams — buffers while the flow task
-    /// is routing/dialing; overflow is dropped (UDP semantics).
     pub(super) const FLOW_QUEUE: usize = 64;
+    const SOCKET_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
-    /// `(payload, original_dst, client)` — a reply is sent to `client`
-    /// with `original_dst` as its source identity.
+    #[cfg(test)]
     pub(super) type ReplyMsg = (Vec<u8>, SocketAddr, SocketAddr);
 
-    /// Everything a flow needs that is not the channels — the tuple key,
-    /// its idle timeout, and the listener identity for metadata.
+    pub(super) enum ReplyOutcome {
+        Sent,
+        Dropped,
+        #[cfg_attr(not(test), allow(dead_code, reason = "exercised by channel test peer"))]
+        Closed,
+    }
+
+    pub(super) trait ClientPeer: Send + 'static {
+        fn prepare(&mut self, _orig_dst: SocketAddr, _client: SocketAddr) {}
+
+        fn send_reply(
+            &mut self,
+            data: &[u8],
+            orig_dst: SocketAddr,
+            client: SocketAddr,
+        ) -> impl Future<Output = ReplyOutcome> + Send;
+
+        fn recv_direct(&mut self, buf: &mut [u8]) -> impl Future<Output = usize> + Send;
+    }
+
+    #[cfg(test)]
+    impl ClientPeer for mpsc::Sender<ReplyMsg> {
+        async fn send_reply(
+            &mut self,
+            data: &[u8],
+            orig_dst: SocketAddr,
+            client: SocketAddr,
+        ) -> ReplyOutcome {
+            match self.try_send((data.to_vec(), orig_dst, client)) {
+                Ok(()) => ReplyOutcome::Sent,
+                Err(mpsc::error::TrySendError::Full(_)) => ReplyOutcome::Dropped,
+                Err(mpsc::error::TrySendError::Closed(_)) => ReplyOutcome::Closed,
+            }
+        }
+
+        async fn recv_direct(&mut self, _buf: &mut [u8]) -> usize {
+            std::future::pending().await
+        }
+    }
+
+    pub(super) struct SocketPeer<F> {
+        make_socket: F,
+        socket: Option<UdpSocket>,
+        failed_at: Option<Instant>,
+    }
+
+    impl<F> SocketPeer<F>
+    where
+        F: FnMut(SocketAddr, SocketAddr) -> io::Result<UdpSocket> + Send + 'static,
+    {
+        pub(super) fn new(make_socket: F) -> Self {
+            Self {
+                make_socket,
+                socket: None,
+                failed_at: None,
+            }
+        }
+
+        fn ensure_socket(
+            &mut self,
+            orig_dst: SocketAddr,
+            client: SocketAddr,
+        ) -> Option<&UdpSocket> {
+            if self.socket.is_none() {
+                if self
+                    .failed_at
+                    .is_some_and(|t| t.elapsed() < SOCKET_RETRY_BACKOFF)
+                {
+                    return None;
+                }
+                match (self.make_socket)(orig_dst, client) {
+                    Ok(sock) => {
+                        self.failed_at = None;
+                        self.socket = Some(sock);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "tproxy UDP: cannot open transparent client socket {orig_dst} <-> {client}: {e}"
+                        );
+                        self.failed_at = Some(Instant::now());
+                        return None;
+                    }
+                }
+            }
+            self.socket.as_ref()
+        }
+    }
+
+    impl<F> ClientPeer for SocketPeer<F>
+    where
+        F: FnMut(SocketAddr, SocketAddr) -> io::Result<UdpSocket> + Send + 'static,
+    {
+        fn prepare(&mut self, orig_dst: SocketAddr, client: SocketAddr) {
+            let _ = self.ensure_socket(orig_dst, client);
+        }
+
+        async fn send_reply(
+            &mut self,
+            data: &[u8],
+            orig_dst: SocketAddr,
+            client: SocketAddr,
+        ) -> ReplyOutcome {
+            let Some(sock) = self.ensure_socket(orig_dst, client) else {
+                return ReplyOutcome::Dropped;
+            };
+            match sock.send(data).await {
+                Ok(_) => ReplyOutcome::Sent,
+                Err(e) => {
+                    debug!("tproxy UDP reply {orig_dst} -> {client}: {e}");
+                    ReplyOutcome::Dropped
+                }
+            }
+        }
+
+        async fn recv_direct(&mut self, buf: &mut [u8]) -> usize {
+            loop {
+                let Some(sock) = &self.socket else {
+                    return std::future::pending().await;
+                };
+                match sock.recv(buf).await {
+                    Ok(n) => return n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::ConnectionRefused
+                        ) => {}
+                    Err(e) => {
+                        debug!("tproxy UDP direct recv: {e}");
+                        self.socket = None;
+                        self.failed_at = Some(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) struct FlowCtx {
         pub client: SocketAddr,
         pub orig_dst: SocketAddr,
         pub udp_timeout: Duration,
         pub in_name: String,
         pub in_port: u16,
-        /// The named listener's `proxy:`/`rule:` route override, shared
-        /// with every sibling flow (Arc bump per flow).
         pub route_override: Option<Arc<meow_common::InboundRouteOverride>>,
     }
 
-    /// Route `orig_dst` through the tunnel, dial the outbound, then pump
-    /// datagrams both ways until `udp_timeout` of silence. Mirrors the TUN
-    /// `relay_flow` shape; replies go through `reply_tx` so the caller
-    /// decides how the client-facing transport materialises `original_dst`
-    /// as source.
-    ///
-    /// `queued_bytes` tracks this flow's share of the inbound queue; it is
-    /// decremented as datagrams are dequeued and dies with the flow.
-    pub(super) async fn relay_udp_flow(
+    enum InboundFrame {
+        Queued(Vec<u8>),
+        Direct(usize),
+    }
+
+    pub(super) async fn relay_udp_flow<P: ClientPeer>(
         tunnel: Tunnel,
         mut rx: mpsc::Receiver<Vec<u8>>,
         queued_bytes: Arc<AtomicUsize>,
-        reply_tx: mpsc::Sender<ReplyMsg>,
+        mut peer: P,
         ctx: FlowCtx,
     ) -> Result<(), String> {
         let FlowCtx {
@@ -193,10 +290,8 @@ pub(super) mod flow {
         // TCP path).
         drop(_route);
 
-        // Dedicated reader task holding one persistent buffer — reads are
-        // never cancelled, so a stream-framed conn (e.g. Trojan UoT) cannot
-        // lose a partially consumed frame to a dropped mid-flight read
-        // (issue #514 pattern, same as the TUN path).
+        peer.prepare(orig_dst, client);
+
         let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(FLOW_QUEUE);
         let mut reply_task = tokio::spawn({
             let conn = Arc::clone(&conn);
@@ -206,7 +301,7 @@ pub(super) mod flow {
                     match conn.read_packet(&mut rbuf).await {
                         Ok((n, _from)) => {
                             if up_tx.send(rbuf[..n].to_vec()).await.is_err() {
-                                return Ok(()); // flow gone
+                                return Ok(());
                             }
                         }
                         Err(e) => return Err(format!("downstream read: {e}")),
@@ -216,71 +311,67 @@ pub(super) mod flow {
         });
         let _reply_guard = crate::udp_guard::AbortOnDrop(reply_task.abort_handle());
 
+        let mut direct_buf = vec![0u8; DATAGRAM_BUF];
         let idle = sleep_until(next_deadline(udp_timeout));
         tokio::pin!(idle);
         let result = loop {
-            tokio::select! {
-                () = &mut idle => break Ok(()), // idle-timeout eviction
-                // Outbound sessions flushed (issue #695): end the flow; the
-                // client's next datagram opens a fresh one with a fresh dial.
+            let frame = tokio::select! {
+                () = &mut idle => break Ok(()),
                 () = flush.flushed() => break Ok(()),
                 queued = rx.recv() => match queued {
                     Some(data) => {
                         queued_bytes.fetch_sub(data.len(), Ordering::Relaxed);
-                        // Drive write_packet in a nested select! so idle
-                        // expiry, flush and a dead reply reader can cancel
-                        // a blocked write (PR #893 pattern: write_packet
-                        // must not park the flow's termination signals).
-                        let write_result = tokio::select! {
-                            () = &mut idle => break Ok(()), // idle-timeout during write
-                            () = flush.flushed() => break Ok(()), // flush during write
-                            done = &mut reply_task => break Err(match done {
-                                Ok(Err(e)) => e,
-                                Ok(Ok(())) => "downstream reader exited".into(),
-                                Err(e) => format!("downstream reader task: {e}"),
-                            }),
-                            r = conn.write_packet(&data, &dst_addr) => r,
-                        };
-                        match write_result {
-                            Ok(n) if n == data.len() => {
-                                idle.as_mut().reset(next_deadline(udp_timeout));
-                            }
-                            Ok(n) => {
-                                break Err(format!(
-                                    "upstream write {dst_addr}: short write {n}/{}",
-                                    data.len()
-                                ));
-                            }
-                            Err(e) => {
-                                break Err(format!("upstream write {dst_addr}: {e}"));
-                            }
-                        }
+                        InboundFrame::Queued(data)
                     }
-                    // recv loop gone — listener shutdown.
                     None => break Ok(()),
                 },
-                received = up_rx.recv() => match received {
-                    Some(data) => {
-                        // UDP drop semantics on backpressure: a full reply
-                        // queue drops the datagram rather than stalling the
-                        // flow (and its idle timer) on a slow dispatcher.
-                        match reply_tx.try_send((data, orig_dst, client)) {
-                            Ok(()) => idle.as_mut().reset(next_deadline(udp_timeout)),
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                debug!("tproxy UDP reply queue full: dropping reply to {client}");
+                n = peer.recv_direct(&mut direct_buf) => InboundFrame::Direct(n),
+                received = up_rx.recv() => {
+                    match received {
+                        Some(data) => match peer.send_reply(&data, orig_dst, client).await {
+                            ReplyOutcome::Sent => idle.as_mut().reset(next_deadline(udp_timeout)),
+                            ReplyOutcome::Dropped => {
+                                debug!("tproxy UDP dropped reply {orig_dst} -> {client}");
                             }
-                            // Dispatcher gone — listener shutdown.
-                            Err(mpsc::error::TrySendError::Closed(_)) => break Ok(()),
-                        }
+                            ReplyOutcome::Closed => break Ok(()),
+                        },
+                        None => break Err(match (&mut reply_task).await {
+                            Ok(Err(e)) => e,
+                            Ok(Ok(())) => "downstream reader exited".into(),
+                            Err(e) => format!("downstream reader task: {e}"),
+                        }),
                     }
-                    // The reader task exited — it owns the only `up_tx`. The
-                    // borrow-await keeps the handle usable for the abort below.
-                    None => break Err(match (&mut reply_task).await {
-                        Ok(Err(e)) => e,
-                        Ok(Ok(())) => "downstream reader exited".into(),
-                        Err(e) => format!("downstream reader task: {e}"),
-                    }),
-                },
+                    continue;
+                }
+            };
+
+            let payload: &[u8] = match &frame {
+                InboundFrame::Queued(data) => data,
+                InboundFrame::Direct(n) => &direct_buf[..*n],
+            };
+            let write_result = tokio::select! {
+                () = &mut idle => break Ok(()),
+                () = flush.flushed() => break Ok(()),
+                done = &mut reply_task => break Err(match done {
+                    Ok(Err(e)) => e,
+                    Ok(Ok(())) => "downstream reader exited".into(),
+                    Err(e) => format!("downstream reader task: {e}"),
+                }),
+                r = conn.write_packet(payload, &dst_addr) => r,
+            };
+            match write_result {
+                Ok(n) if n == payload.len() => {
+                    idle.as_mut().reset(next_deadline(udp_timeout));
+                }
+                Ok(n) => {
+                    break Err(format!(
+                        "upstream write {dst_addr}: short write {n}/{}",
+                        payload.len()
+                    ));
+                }
+                Err(e) => {
+                    break Err(format!("upstream write {dst_addr}: {e}"));
+                }
             }
         };
 
@@ -300,7 +391,7 @@ pub(super) mod flow {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::flow::{self, ReplyMsg, DATAGRAM_BUF, FLOW_QUEUE};
+    use super::flow::{self, SocketPeer, DATAGRAM_BUF, FLOW_QUEUE};
     use meow_common::{Metadata, Network};
     use meow_tunnel::Tunnel;
     use std::collections::{HashMap, HashSet};
@@ -317,65 +408,29 @@ mod linux {
     use tokio::time::Instant;
     use tracing::{debug, warn};
 
-    /// First socket-level receive retry delay; doubles to one second. This
-    /// mirrors `ErrorBackoff`'s curve, but the multiplexer stores absolute
-    /// deadlines instead of awaiting inside a selectable branch.
     const RECV_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
     const RECV_BACKOFF_MAX: Duration = Duration::from_secs(1);
-
-    /// Per-flow queued-byte cap, independent of the datagram count — a flood
-    /// of max-size datagrams cannot pin more than ~1 MiB of queue per flow.
     const FLOW_QUEUE_BYTES: usize = 1 << 20;
-    /// Queue feeding the reply dispatcher (flow → client direction).
-    const REPLY_QUEUE: usize = 512;
-    /// Sweep dead flow-table entries every this many received datagrams.
     const SWEEP_INTERVAL: u32 = 256;
-    /// Backoff before retrying a failed transparent-reply bind for the same
-    /// destination, so a bad address cannot spin the datagram loop.
-    const REPLY_BIND_BACKOFF: Duration = Duration::from_secs(1);
-    /// Bound on distinct transparent-reply sockets (one FD per original
-    /// destination) — beyond this, replies for new destinations are dropped.
-    const MAX_REPLY_SOCKETS: usize = 1024;
-    /// Reply sockets idle longer than this are evicted — long-running
-    /// gateways see unbounded distinct destinations otherwise.
-    const REPLY_SOCKET_IDLE: Duration = Duration::from_secs(300);
-    /// Sweep idle reply sockets / stale bind-failure entries every this
-    /// many replies — the cap-only sweep would let a quiet gateway pin
-    /// every FD it ever bound.
-    const REPLY_SWEEP_INTERVAL: u32 = 256;
-    /// Hard bound on the bind-failure backoff map — a spray of failing
-    /// destinations must not grow it at inbound rate.
-    const MAX_REPLY_BIND_FAILURES: usize = 256;
 
-    /// Flow-table entry. `queued_bytes` is shared with the flow task so the
-    /// byte cap survives across channel enqueues (decremented on dequeue).
     struct FlowEntry {
         tx: mpsc::Sender<Vec<u8>>,
         queued_bytes: Arc<AtomicUsize>,
     }
 
-    /// The flow table and inbound dispatch, owned by `run_udp`'s loop so no
-    /// locking is needed.
     struct FlowDispatch {
         flows: HashMap<(SocketAddr, SocketAddr), FlowEntry>,
-        reply_tx: mpsc::Sender<ReplyMsg>,
         max_flows: usize,
         udp_timeout: Duration,
         in_name: String,
         in_port: u16,
-        /// Shared `proxy:`/`rule:` override carried into every spawned
-        /// flow's `FlowCtx`.
         route_override: Option<Arc<meow_common::InboundRouteOverride>>,
         sweep_countdown: u32,
-        /// Last time a flow-cap drop was `warn!`-logged — rate-limited so a
-        /// saturated `max-connections` is visible at default log levels
-        /// without one warn per dropped datagram.
         cap_warned_at: Option<std::time::Instant>,
     }
 
     impl FlowDispatch {
         fn new(
-            reply_tx: mpsc::Sender<ReplyMsg>,
             max_flows: usize,
             udp_timeout: Duration,
             in_name: String,
@@ -384,7 +439,6 @@ mod linux {
         ) -> Self {
             Self {
                 flows: HashMap::new(),
-                reply_tx,
                 max_flows,
                 udp_timeout,
                 in_name,
@@ -512,105 +566,25 @@ mod linux {
                 in_port: self.in_port,
                 route_override: self.route_override.clone(),
             };
-            spawn_flow(tunnel.clone(), rx, queued_bytes, self.reply_tx.clone(), ctx);
+            spawn_flow(tunnel.clone(), rx, queued_bytes, ctx);
             true
         }
     }
 
-    /// Spawn the per-flow task; kept separate so the recv loop stays tiny.
-    /// Dropping the returned `JoinHandle` detaches the task — eviction is
-    /// via the closed channel, not the handle, so no orphan can outlive a
-    /// dead channel entry.
     fn spawn_flow(
         tunnel: Tunnel,
         rx: mpsc::Receiver<Vec<u8>>,
         queued_bytes: Arc<AtomicUsize>,
-        reply_tx: mpsc::Sender<ReplyMsg>,
         ctx: flow::FlowCtx,
     ) {
         let client = ctx.client;
         let orig_dst = ctx.orig_dst;
+        let peer = SocketPeer::new(connect_reply_socket);
         tokio::spawn(async move {
-            if let Err(e) = flow::relay_udp_flow(tunnel, rx, queued_bytes, reply_tx, ctx).await {
+            if let Err(e) = flow::relay_udp_flow(tunnel, rx, queued_bytes, peer, ctx).await {
                 debug!("tproxy UDP {client} -> {orig_dst}: {e}");
             }
         });
-    }
-
-    /// Dispatch client-bound replies through the transparent-reply socket
-    /// cache — one `IP_TRANSPARENT` socket per distinct original
-    /// destination, shared across clients. Owned by this task.
-    async fn reply_dispatch(mut rx: mpsc::Receiver<ReplyMsg>) {
-        // (socket, last_used) — idle entries are evicted so a long-running
-        // gateway doesn't pin one FD per historical destination forever.
-        let mut sockets: HashMap<SocketAddr, (Arc<UdpSocket>, Instant)> = HashMap::new();
-        let mut failed: HashMap<SocketAddr, Instant> = HashMap::new();
-        let mut sweep_countdown = REPLY_SWEEP_INTERVAL;
-        while let Some((data, orig_dst, client)) = rx.recv().await {
-            // Periodic idle sweep — otherwise a gateway that never reaches
-            // the socket cap would pin every FD it ever bound forever.
-            sweep_countdown -= 1;
-            if sweep_countdown == 0 {
-                sweep_countdown = REPLY_SWEEP_INTERVAL;
-                sockets.retain(|_, (_, t)| t.elapsed() < REPLY_SOCKET_IDLE);
-                failed.retain(|_, t| t.elapsed() < REPLY_BIND_BACKOFF * 4);
-            }
-            let sock = match sockets.get_mut(&orig_dst) {
-                Some(entry) => {
-                    entry.1 = Instant::now();
-                    Some(Arc::clone(&entry.0))
-                }
-                None => {
-                    if failed
-                        .get(&orig_dst)
-                        .is_some_and(|t| t.elapsed() < REPLY_BIND_BACKOFF)
-                    {
-                        None
-                    } else {
-                        if sockets.len() >= MAX_REPLY_SOCKETS {
-                            // Reclaim the idle-expired before dropping —
-                            // destinations from an hour ago are almost
-                            // certainly dead flows.
-                            sockets.retain(|_, (_, t)| t.elapsed() < REPLY_SOCKET_IDLE);
-                        }
-                        if sockets.len() >= MAX_REPLY_SOCKETS {
-                            warn!(
-                                "tproxy UDP: reply socket cache full ({MAX_REPLY_SOCKETS}); \
-                                 dropping reply to {client} from {orig_dst}"
-                            );
-                            None
-                        } else {
-                            match bind_reply_socket(orig_dst) {
-                                Ok(s) => {
-                                    let s = Arc::new(s);
-                                    sockets.insert(orig_dst, (Arc::clone(&s), Instant::now()));
-                                    failed.remove(&orig_dst);
-                                    Some(s)
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        "tproxy UDP: cannot bind transparent reply socket to \
-                                         {orig_dst} (replies to {client} dropped): {e}"
-                                    );
-                                    // Keep the backoff map bounded — a
-                                    // spray of failing destinations must
-                                    // not grow it at inbound rate.
-                                    if failed.len() < MAX_REPLY_BIND_FAILURES {
-                                        failed.insert(orig_dst, Instant::now());
-                                    }
-                                    None
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            if let Some(sock) = sock {
-                if let Err(e) = sock.send_to(&data, client).await {
-                    debug!("tproxy UDP reply {orig_dst} -> {client}: {e}");
-                }
-            }
-        }
     }
 
     /// One bound ingress socket plus the address captured at preparation
@@ -680,7 +654,7 @@ mod linux {
     }
 
     fn bind_ingress(addr: SocketAddr) -> io::Result<UdpIngress> {
-        let std_sock = transparent_udp_socket(addr, true)?;
+        let std_sock = transparent_udp_socket(addr, None)?;
         let local_addr = std_sock.local_addr().map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -696,13 +670,8 @@ mod linux {
         })
     }
 
-    /// Bind the client-facing reply socket to `orig_dst` so replies leave
-    /// with the original destination as source address AND port.
-    /// `SO_REUSEADDR` is deliberately absent — a genuine bind conflict
-    /// (local service on that address:port) must surface as an error, not
-    /// silently share the endpoint.
-    pub fn bind_reply_socket(orig_dst: SocketAddr) -> io::Result<UdpSocket> {
-        let std_sock = transparent_udp_socket(orig_dst, false)?;
+    fn connect_reply_socket(orig_dst: SocketAddr, client: SocketAddr) -> io::Result<UdpSocket> {
+        let std_sock = transparent_udp_socket(orig_dst, Some(client))?;
         UdpSocket::from_std(std_sock)
     }
 
@@ -710,9 +679,6 @@ mod linux {
         io::Error::new(io::ErrorKind::InvalidInput, message.into())
     }
 
-    /// The v1 UDP data plane accepts only native-family, unscoped,
-    /// non-link-local IPv6 endpoints. Scope rejection must happen before a
-    /// `SocketAddr` is flattened into `Metadata` (which has no zone field).
     fn validate_udp_socket_addr(addr: SocketAddr) -> io::Result<()> {
         let SocketAddr::V6(v6) = addr else {
             return Ok(());
@@ -740,11 +706,56 @@ mod linux {
         ip.segments()[0] & 0xffc0 == 0xfe80
     }
 
+    fn with_sockaddr(
+        addr: SocketAddr,
+        f: impl FnOnce(*const libc::sockaddr, libc::socklen_t) -> libc::c_int,
+    ) -> libc::c_int {
+        match addr {
+            SocketAddr::V4(v4) => {
+                let sa = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: addr.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                f(
+                    std::ptr::from_ref(&sa).cast::<libc::sockaddr>(),
+                    mem::size_of_val(&sa) as libc::socklen_t,
+                )
+            }
+            SocketAddr::V6(v6) => {
+                let sa = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: addr.port().to_be(),
+                    sin6_flowinfo: 0,
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: v6.ip().octets(),
+                    },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                f(
+                    std::ptr::from_ref(&sa).cast::<libc::sockaddr>(),
+                    mem::size_of_val(&sa) as libc::socklen_t,
+                )
+            }
+        }
+    }
+
     fn transparent_udp_socket(
         addr: SocketAddr,
-        recv_orig_dst: bool,
+        peer: Option<SocketAddr>,
     ) -> io::Result<std::net::UdpSocket> {
         validate_udp_socket_addr(addr)?;
+        if let Some(peer_addr) = peer {
+            validate_udp_socket_addr(peer_addr)?;
+            if addr.is_ipv4() != peer_addr.is_ipv4() {
+                return Err(invalid_udp_addr(
+                    "UDP TPROXY reply socket endpoints must share an address family",
+                ));
+            }
+        }
         unsafe {
             let (domain, family) = match addr {
                 SocketAddr::V4(_) => (libc::AF_INET, "ipv4"),
@@ -758,7 +769,6 @@ mod linux {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // From here on the fd is owned by `sock` — early returns close it.
             let sock = std::net::UdpSocket::from_raw_fd(fd);
 
             let set_opt = |level, opt, opt_name: &'static str| {
@@ -767,7 +777,7 @@ mod linux {
                     fd,
                     level,
                     opt,
-                    &one as *const _ as *const libc::c_void,
+                    std::ptr::from_ref(&one).cast::<libc::c_void>(),
                     mem::size_of_val(&one) as libc::socklen_t,
                 ) == 0
                 {
@@ -781,11 +791,13 @@ mod linux {
                 }
             };
 
+            if peer.is_some() {
+                set_opt(libc::SOL_SOCKET, libc::SO_REUSEADDR, "SO_REUSEADDR")?;
+                set_opt(libc::SOL_SOCKET, libc::SO_REUSEPORT, "SO_REUSEPORT")?;
+            }
             let (level, transparent, recv_orig) = match addr {
                 SocketAddr::V4(_) => (libc::SOL_IP, libc::IP_TRANSPARENT, libc::IP_RECVORIGDSTADDR),
                 SocketAddr::V6(_) => {
-                    // Never depend on net.ipv6.bindv6only: the v6 half of a
-                    // dual-stack listener must leave IPv4 to its own socket.
                     set_opt(libc::SOL_IPV6, libc::IPV6_V6ONLY, "IPV6_V6ONLY")?;
                     (
                         libc::SOL_IPV6,
@@ -803,7 +815,7 @@ mod linux {
                     "IPV6_TRANSPARENT"
                 },
             )?;
-            if recv_orig_dst {
+            if peer.is_none() {
                 set_opt(
                     level,
                     recv_orig,
@@ -815,48 +827,23 @@ mod linux {
                 )?;
             }
 
-            let bind_result = match addr {
-                SocketAddr::V4(v4) => {
-                    let sa = libc::sockaddr_in {
-                        sin_family: libc::AF_INET as libc::sa_family_t,
-                        sin_port: addr.port().to_be(),
-                        sin_addr: libc::in_addr {
-                            s_addr: u32::from_ne_bytes(v4.ip().octets()),
-                        },
-                        sin_zero: [0; 8],
-                    };
-                    libc::bind(
-                        fd,
-                        &sa as *const _ as *const libc::sockaddr,
-                        mem::size_of_val(&sa) as libc::socklen_t,
-                    )
-                }
-                SocketAddr::V6(v6) => {
-                    let sa = libc::sockaddr_in6 {
-                        sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                        sin6_port: addr.port().to_be(),
-                        sin6_flowinfo: 0,
-                        sin6_addr: libc::in6_addr {
-                            s6_addr: v6.ip().octets(),
-                        },
-                        // Zero today by the validation above; propagate the
-                        // field rather than baking that assumption into the
-                        // sockaddr construction.
-                        sin6_scope_id: v6.scope_id(),
-                    };
-                    libc::bind(
-                        fd,
-                        &sa as *const _ as *const libc::sockaddr,
-                        mem::size_of_val(&sa) as libc::socklen_t,
-                    )
-                }
-            };
-            if bind_result != 0 {
+            if with_sockaddr(addr, |sa, len| libc::bind(fd, sa, len)) != 0 {
                 let e = io::Error::last_os_error();
                 return Err(io::Error::new(
                     e.kind(),
                     format!("bind UDP transparent {family} socket {addr}: {e}"),
                 ));
+            }
+            if let Some(peer_addr) = peer {
+                if with_sockaddr(peer_addr, |sa, len| libc::connect(fd, sa, len)) != 0 {
+                    let e = io::Error::last_os_error();
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "connect UDP transparent {family} socket {addr} -> {peer_addr}: {e}"
+                        ),
+                    ));
+                }
             }
             Ok(sock)
         }
@@ -1127,19 +1114,6 @@ mod linux {
     }
 
     use super::super::is_safe_orig_dst;
-
-    /// Binds a spawned task's lifetime to a scope: when the owning task's
-    /// frame is dropped (abort/cancellation — `run_udp` itself never
-    /// returns), the guard aborts the reply dispatcher, which otherwise
-    /// lingered until every flow channel closed, up to `udp_timeout`
-    /// (issue #621).
-    struct AbortOnDrop(tokio::task::AbortHandle);
-
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
 
     /// Per-ingress retry state. Unlike `ErrorBackoff`, the delay is an
     /// absolute deadline recorded before the select loop continues: a
@@ -1429,11 +1403,7 @@ mod linux {
         local_addrs: Option<Arc<HashSet<IpAddr>>>,
         route_override: Option<meow_common::InboundRouteOverride>,
     ) {
-        let (reply_tx, reply_rx) = mpsc::channel::<ReplyMsg>(REPLY_QUEUE);
-        let _dispatcher = AbortOnDrop(tokio::spawn(reply_dispatch(reply_rx)).abort_handle());
-
         let mut dispatch = FlowDispatch::new(
-            reply_tx,
             max_flows,
             udp_timeout,
             in_name.clone(),
@@ -1474,8 +1444,6 @@ mod linux {
                 received = recv_ingress(v6.as_mut(), &in_name, local_addrs), if v6_active => {
                     dispatch_received(&tunnel, &mut dispatch, received);
                 }
-                // The deadline is already persisted in `IngressState`; when
-                // a sibling datagram cancels this sleep nothing is lost.
                 () = wait_retry(v4_wait.unwrap_or(now)), if v4_wait.is_some() => {}
                 () = wait_retry(v6_wait.unwrap_or(now)), if v6_wait.is_some() => {}
             }
@@ -1487,19 +1455,8 @@ mod linux {
         use super::*;
         use crate::tproxy::udp::tests::{mk_tunnel, RecordingProxy, CLIENT, ORIG_DST};
 
-        fn dispatch_with(max_flows: usize) -> (FlowDispatch, mpsc::Receiver<ReplyMsg>) {
-            let (reply_tx, reply_rx) = mpsc::channel(8);
-            (
-                FlowDispatch::new(
-                    reply_tx,
-                    max_flows,
-                    Duration::from_secs(60),
-                    "t".into(),
-                    7894,
-                    None,
-                ),
-                reply_rx,
-            )
+        fn dispatch_with(max_flows: usize) -> FlowDispatch {
+            FlowDispatch::new(max_flows, Duration::from_secs(60), "t".into(), 7894, None)
         }
 
         fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
@@ -1805,46 +1762,39 @@ mod linux {
         #[tokio::test]
         async fn distinct_orig_dst_gets_distinct_flows() {
             let tunnel = mk_tunnel(Some(RecordingProxy::new(false)));
-            let (mut d, _rx) = dispatch_with(0);
+            let mut d = dispatch_with(0);
             let other_dst = v4(203, 0, 113, 5, 53);
             assert!(d.dispatch(&tunnel, b"a".to_vec(), CLIENT, ORIG_DST));
             assert!(d.dispatch(&tunnel, b"b".to_vec(), CLIENT, other_dst));
             assert_eq!(d.flows.len(), 2);
         }
 
-        /// Concurrent first packets of one tuple fold into exactly one
-        /// flow — the second datagram lands on the existing queue.
         #[tokio::test]
         async fn same_tuple_folds_into_one_flow() {
             let tunnel = mk_tunnel(Some(RecordingProxy::new(false)));
-            let (mut d, _rx) = dispatch_with(0);
+            let mut d = dispatch_with(0);
             assert!(d.dispatch(&tunnel, b"a".to_vec(), CLIENT, ORIG_DST));
             assert!(d.dispatch(&tunnel, b"b".to_vec(), CLIENT, ORIG_DST));
             assert_eq!(d.flows.len(), 1);
         }
 
-        /// `max_flows` bounds live+pending flows; `0` is unlimited.
         #[tokio::test]
         async fn max_flows_cap_bounds_new_tuples() {
             let tunnel = mk_tunnel(Some(RecordingProxy::new(false)));
-            let (mut d, _rx) = dispatch_with(1);
+            let mut d = dispatch_with(1);
             assert!(d.dispatch(&tunnel, b"a".to_vec(), CLIENT, ORIG_DST));
             assert!(
                 !d.dispatch(&tunnel, b"b".to_vec(), v4(192, 0, 2, 8, 1000), ORIG_DST),
                 "a second tuple past max_flows must be dropped"
             );
-            // The existing flow still accepts its own datagrams.
             assert!(d.dispatch(&tunnel, b"c".to_vec(), CLIENT, ORIG_DST));
             assert_eq!(d.flows.len(), 1);
         }
 
-        /// The queued-byte bound drops datagrams independently of the
-        /// datagram-count bound — a flow holding a full byte budget cannot
-        /// take even a 1-byte datagram.
         #[tokio::test]
         async fn queued_byte_cap_drops() {
             let tunnel = mk_tunnel(Some(RecordingProxy::new(false)));
-            let (mut d, _rx) = dispatch_with(0);
+            let mut d = dispatch_with(0);
             assert!(d.dispatch(&tunnel, b"a".to_vec(), CLIENT, ORIG_DST));
             let entry = d.flows.get(&(CLIENT, ORIG_DST)).unwrap();
             entry
@@ -1856,14 +1806,10 @@ mod linux {
             );
         }
 
-        /// A flow whose task ended (channel closed) is evicted and a new
-        /// flow created on the next datagram — timeouts/errors permit
-        /// recreation (issue #564 §3).
         #[tokio::test]
         async fn closed_flow_is_recreated() {
             let tunnel = mk_tunnel(Some(RecordingProxy::new(false)));
-            let (mut d, _rx) = dispatch_with(0);
-            // Insert a stale entry whose receiver is already dropped.
+            let mut d = dispatch_with(0);
             let (tx, rx) = mpsc::channel::<Vec<u8>>(FLOW_QUEUE);
             drop(rx);
             d.flows.insert(
@@ -1878,6 +1824,24 @@ mod linux {
                 !d.flows.get(&(CLIENT, ORIG_DST)).unwrap().tx.is_closed(),
                 "the closed entry must have been replaced by a live flow"
             );
+        }
+
+        #[test]
+        fn connect_reply_socket_rejects_mismatched_or_scoped_endpoints() {
+            let v4_dst = v4(203, 0, 113, 9, 53);
+            let v6_client = v6(0x2001, 0xdb8, 0, 7, 41234);
+            let err = connect_reply_socket(v4_dst, v6_client).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+            let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+                "2001:db8::7".parse().unwrap(),
+                41234,
+                0,
+                3,
+            ));
+            let v6_dst = v6(0x2001, 0xdb8, 0, 53, 53);
+            let err = connect_reply_socket(v6_dst, scoped).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
 
         fn v6(a: u16, b: u16, c: u16, d: u16, port: u16) -> SocketAddr {
@@ -2152,13 +2116,13 @@ mod linux {
             let client6 = v6(0x2001, 0xdb8, 0, 7, 41234);
             let dst6 = v6(0x2001, 0xdb8, 0, 53, 53);
             let other6 = v6(0x2001, 0xdb8, 0, 54, 53);
-            let (mut d, _rx) = dispatch_with(0);
+            let mut d = dispatch_with(0);
             assert!(d.dispatch(&tunnel, b"a".to_vec(), client6, dst6));
             assert!(d.dispatch(&tunnel, b"b".to_vec(), client6, dst6));
             assert!(d.dispatch(&tunnel, b"c".to_vec(), client6, other6));
             assert_eq!(d.flows.len(), 2);
 
-            let (mut capped, _rx) = dispatch_with(1);
+            let mut capped = dispatch_with(1);
             assert!(capped.dispatch(&tunnel, b"a".to_vec(), CLIENT, ORIG_DST));
             assert!(
                 !capped.dispatch(&tunnel, b"b".to_vec(), client6, dst6),
@@ -3026,6 +2990,87 @@ mod tests {
             .expect("flow task panicked")
             .expect_err("a dead reader must surface as an error");
         assert!(err.contains("downstream read"), "unexpected: {err}");
+        assert!(conn.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn flow_socket_peer_relays_direct_client_packets_and_replies() {
+        let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_std = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_std.set_nonblocking(true).unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+        let peer_addr = peer_std.local_addr().unwrap();
+        client_sock.connect(peer_addr).await.unwrap();
+        peer_std.connect(client_addr).unwrap();
+
+        let mut peer_opt = Some(tokio::net::UdpSocket::from_std(peer_std).unwrap());
+        let peer = flow::SocketPeer::new(move |_, _| {
+            peer_opt
+                .take()
+                .ok_or_else(|| std::io::Error::other("peer socket already consumed"))
+        });
+
+        let proxy = RecordingProxy::new(false);
+        let tunnel = mk_tunnel(Some(Arc::clone(&proxy)));
+        let (flow_tx, flow_rx) = mpsc::channel::<Vec<u8>>(flow::FLOW_QUEUE);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(flow::relay_udp_flow(
+            tunnel,
+            flow_rx,
+            Arc::clone(&queued),
+            peer,
+            ctx(60),
+        ));
+
+        queued.fetch_add(4, Ordering::SeqCst);
+        flow_tx.send(b"pkt1".to_vec()).await.unwrap();
+        let conn = loop {
+            if let Some(c) = proxy.conns.lock().unwrap().first() {
+                break ConnHandle {
+                    writes: Arc::clone(&c.writes),
+                    wrote: Arc::clone(&c.wrote),
+                    closed: Arc::clone(&c.closed),
+                    reply_tx: c.reply_tx.clone(),
+                };
+            }
+            tokio::time::timeout(Duration::from_secs(2), tokio::task::yield_now())
+                .await
+                .expect("dial_udp never ran");
+        };
+        tokio::time::timeout(Duration::from_secs(2), conn.wrote.notified())
+            .await
+            .expect("pkt1 never reached outbound");
+
+        conn.reply_tx.send(b"rep1".to_vec()).await.unwrap();
+        let mut rbuf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(2), client_sock.recv(&mut rbuf))
+            .await
+            .expect("reply timed out")
+            .unwrap();
+        assert_eq!(&rbuf[..n], b"rep1");
+
+        client_sock.send(b"pkt2").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), conn.wrote.notified())
+            .await
+            .expect("direct pkt2 never reached outbound");
+        client_sock.send(b"pkt3").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), conn.wrote.notified())
+            .await
+            .expect("direct pkt3 never reached outbound");
+        {
+            let writes = conn.writes.lock().unwrap();
+            assert_eq!(writes.len(), 3);
+            assert_eq!(writes[0], (b"pkt1".to_vec(), ORIG_DST));
+            assert_eq!(writes[1], (b"pkt2".to_vec(), ORIG_DST));
+            assert_eq!(writes[2], (b"pkt3".to_vec(), ORIG_DST));
+        }
+
+        drop(flow_tx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("flow did not exit")
+            .expect("flow task panicked")
+            .expect("flow returned error");
         assert!(conn.closed.load(Ordering::SeqCst));
     }
 }

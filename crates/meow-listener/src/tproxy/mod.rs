@@ -136,9 +136,7 @@ impl TProxyListener {
     }
 
     pub fn with_sniffer(mut self, sniffer: Arc<SnifferRuntime>) -> Self {
-        if sniffer.is_enabled() {
-            self.sniffer = Some(sniffer);
-        }
+        self.sniffer = sniffer.is_enabled().then_some(sniffer);
         self
     }
 
@@ -618,10 +616,6 @@ fn collect_proxy_server_ips(tunnel: &Tunnel) -> Vec<IpAddr> {
     result
 }
 
-/// Bind the TCP socket of a tproxy listener. `transparent` sets
-/// `IP_TRANSPARENT` (`IPV6_TRANSPARENT`) so the socket accepts connections
-/// steered to it by an nftables/iptables `TPROXY` rule (Linux, needs
-/// `CAP_NET_ADMIN`); otherwise a plain listener for REDIRECT'd traffic.
 pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListener> {
     let socket = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
@@ -633,31 +627,32 @@ pub fn bind_tcp(addr: SocketAddr, transparent: bool) -> std::io::Result<TcpListe
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
-            let (level, name) = if addr.is_ipv4() {
-                (libc::SOL_IP, libc::IP_TRANSPARENT)
-            } else {
-                (libc::SOL_IPV6, libc::IPV6_TRANSPARENT)
-            };
-            let one: libc::c_int = 1;
-            // SAFETY: valid fd owned by `socket`; `one` outlives the call.
-            let ret = unsafe {
-                libc::setsockopt(
-                    socket.as_raw_fd(),
-                    level,
-                    name,
-                    std::ptr::from_ref(&one).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            if ret != 0 {
-                let e = std::io::Error::last_os_error();
-                if e.raw_os_error() == Some(libc::EPERM) {
-                    return Err(std::io::Error::new(
-                        e.kind(),
-                        format!("IP_TRANSPARENT: {e} (needs CAP_NET_ADMIN)"),
-                    ));
+            let set_transparent = |level: libc::c_int, name: libc::c_int, label: &str| {
+                let one: libc::c_int = 1;
+                let ret = unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        level,
+                        name,
+                        std::ptr::from_ref(&one).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                if ret != 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error() == Some(libc::EPERM) {
+                        return Err(std::io::Error::new(
+                            e.kind(),
+                            format!("{label}: {e} (needs CAP_NET_ADMIN)"),
+                        ));
+                    }
+                    return Err(e);
                 }
-                return Err(e);
+                Ok(())
+            };
+            set_transparent(libc::SOL_IP, libc::IP_TRANSPARENT, "IP_TRANSPARENT")?;
+            if !addr.is_ipv4() {
+                set_transparent(libc::SOL_IPV6, libc::IPV6_TRANSPARENT, "IPV6_TRANSPARENT")?;
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -1466,5 +1461,58 @@ mod tests {
         // but they must stay numerically in sync with the config default of
         // 256 (`meow_config`'s `raw.max_connections.unwrap_or(256)`).
         assert_eq!(DEFAULT_MAX_CONNECTIONS, 256);
+    }
+
+    #[test]
+    fn with_sniffer_disabled_overrides_deprecated_enable_sni() {
+        let resolver = Arc::new(meow_dns::Resolver::new(
+            vec![],
+            vec![],
+            meow_common::DnsMode::Normal,
+            meow_trie::DomainTrie::new(),
+            false,
+            true,
+        ));
+        let tunnel = Tunnel::new(resolver);
+        let listener = TProxyListener::new(
+            tunnel,
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            None,
+            "tp".to_string(),
+        );
+        assert!(listener.sniffer.is_some());
+        let disabled = Arc::new(SnifferRuntime::new(meow_common::SnifferConfig::default()));
+        let listener = listener.with_sniffer(disabled);
+        assert!(listener.sniffer.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bind_tcp_transparent_v6_sets_both_ip_and_ipv6_transparent() {
+        use std::os::unix::io::AsRawFd;
+
+        let listener = match bind_tcp("[::1]:0".parse().unwrap(), true) {
+            Ok(listener) => listener,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("unexpected bind_tcp error: {e}"),
+        };
+        let get_opt = |level: libc::c_int, name: libc::c_int| -> libc::c_int {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let ret = unsafe {
+                libc::getsockopt(
+                    listener.as_raw_fd(),
+                    level,
+                    name,
+                    std::ptr::from_mut(&mut val).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(ret, 0, "getsockopt({level}, {name}) failed");
+            val
+        };
+        assert_ne!(get_opt(libc::SOL_IP, libc::IP_TRANSPARENT), 0);
+        assert_ne!(get_opt(libc::SOL_IPV6, libc::IPV6_TRANSPARENT), 0);
     }
 }

@@ -477,3 +477,33 @@ sniffer:
         vec!["+.y.example".to_string(), "+.z.example".to_string()]
     );
 }
+
+#[tokio::test]
+async fn s23_explicit_sniffer_disables_tproxy_and_redir_sni_synthesis() {
+    use meow_config::ListenerSpec;
+
+    for sniffer_block in ["sniffer:\n  enable: false\n", "sniffer:\n"] {
+        let yaml = format!(
+            "{sniffer_block}tproxy-sni: true\nredir-port: 7892\ntproxy-port: 7893\nlisteners:\n  - name: tp-explicit\n    type: tproxy\n    port: 9898\n    tproxy-sni: true\n"
+        );
+        let cfg = load_config_from_str(&yaml).await.expect("must load");
+        assert!(!cfg.sniffer.enable);
+        for name in ["redir", "tproxy", "tp-explicit"] {
+            let listener = cfg
+                .listeners
+                .named
+                .iter()
+                .find(|nl| nl.name == name)
+                .unwrap_or_else(|| panic!("missing listener {name}"));
+            match listener.spec {
+                ListenerSpec::TProxy { sni, .. } => {
+                    assert!(
+                        !sni,
+                        "listener '{name}' must have sni=false under {sniffer_block:?}"
+                    );
+                }
+                ref other => panic!("expected TProxy spec for '{name}', got {other:?}"),
+            }
+        }
+    }
+}
