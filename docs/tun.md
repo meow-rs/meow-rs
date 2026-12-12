@@ -110,6 +110,14 @@ two scopes, which rule the loop out differently:
   for loop avoidance.
 - **`false`** — no routes; add your own.
 
+On Linux, set `route-exclude-address` to a list of destination CIDRs
+that should follow ordinary host routing in global scope. This also
+applies to named TUN listeners. In fake-ip scope, destinations outside
+the pools already follow ordinary routing. Exclusions must leave the
+device subnets and both active fake-IP pools intact. An exclusion such
+as `198.18.1.0/24` within the default `198.18.0.0/16` would otherwise
+let addresses that DNS still hands out escape the device.
+
 Flow handling is the same in both scopes:
 
 - UDP flows (including QUIC) are captured and routed per-rule.
@@ -154,6 +162,7 @@ as well when the device is given an `inet6-address`:
 tun:
   enable: true
   # auto-route: true                       # the default; `global` is the same
+  # route-exclude-address: [192.0.2.0/24]  # Linux global scope
   # outbound-interface: eth0               # optional; auto-detected from the default route
   # inet6-address: fdfe:dcba:9876::1/126   # optional; also capture IPv6
 ```
@@ -184,13 +193,16 @@ How each loop-avoidance piece works:
 
    | pref | IPv4 | IPv6 |
    |------|------|------|
+   | 9199 | `to <excluded CIDR> goto 9205` when configured | same with `inet6-address` |
    | 9200 | `not dport 53 lookup main suppress_prefixlength 0` | same |
    | 9201 | `iif lo from <device subnet> lookup 1835364215` | same |
    | 9202 | `iif lo from 0.0.0.0 lookup 1835364215` | `iif lo from ::/1 goto 9205` |
    | 9203 | | `iif lo from 8000::/1 goto 9205` |
    | 9204 | | `iif lo lookup 1835364215` |
-   | 9205 | | `nop` |
+   | 9205 | `nop` when IPv4 exclusions exist | `nop` |
 
+   - Rule 9199 skips the device rules for excluded destinations, even
+     on DNS port 53. After 9205, later host rules determine their route.
    - 9200: a main-table route more specific than the default — the LAN, a
      Docker bridge, a static route, the fake-ip range — keeps winning,
      except for DNS: a query to a LAN resolver still reaches `dns-hijack`.
@@ -211,7 +223,8 @@ How each loop-avoidance piece works:
      route is installed. Changing either pool on reload rebuilds these routes.
 
    The rules need a kernel with policy routing (`CONFIG_IP_MULTIPLE_TABLES`)
-   and the `dport` selector (Linux 4.17); without them meow warns and falls
+   and the `dport` selector (Linux 4.17). Without them, meow refuses to
+   start a TUN with exclusions. With no exclusions, it warns and falls
    back to the split routes below.
 
    **macOS and Windows install split default routes**: `0.0.0.0/1` and
@@ -335,7 +348,7 @@ Verification on a Linux host (or VM). Pick targets *off* the local subnet
 ```bash
 sudo ./meow -f config.yaml            # global scope active; the log shows
                                       #   outbound sockets bound to 'eth0'
-ip rule | grep '^92'                  # the policy rules (9200-9202)
+ip rule | grep -E '^(9199|920[0-5]):'  # includes any exclusions
 ip route show table 1835364215        # default dev meow-tun
 ip route get 1.1.1.1                  # dev meow-tun table 1835364215
 curl 1.1.1.1                          # IP literal — captured (check meow logs)
@@ -348,11 +361,11 @@ sudo tcpdump -ni meow-tun src host <eth0 address>          # stays empty
 # inbound: from another network, ssh / curl to the host still connects
 # with tun.inet6-address set:
 ip -6 addr show dev meow-tun          # the configured address
-ip -6 rule | grep '^92'               # 9200-9205
+ip -6 rule | grep -E '^(9199|920[0-5]):'
 curl 'http://[2606:4700:4700::1111]/' # IPv6 literal — captured (the reply needs
                                       #   IPv6 connectivity on the physical interface)
 # teardown: stop meow, then confirm the rules are gone:
-{ ip rule; ip -6 rule; } | grep -c '^92'   # → 0
+{ ip rule; ip -6 rule; } | grep -Ec '^(9199|920[0-5]):'   # → 0
 ```
 
 ### What was verified on Linux
@@ -502,6 +515,7 @@ Get-NetRoute -DestinationPrefix 0.0.0.0/1, 128.0.0.0/1   # after stopping meow: 
 | `inet4-address` | first /30 of `dns.fake-ip-range` (`198.18.0.1/30`) | CIDR assigned to the device — a string, or mihomo's list form (only the first entry is used; `[]` is the default). Like mihomo, the default takes an address the fake-IP pool never hands out, outside LAN and Docker networks. A fixed private subnet can collide with one: a device on a Docker network's gateway address cuts the host off from that network's containers. |
 | `inet6-address` | none | IPv6 CIDR assigned to the device, e.g. `fdfe:dcba:9876::1/126` — a string, or mihomo's list form (only the first entry is used). Only honoured in global scope, where it also captures IPv6 (experimental, see above); ignored with a warning otherwise. An invalid CIDR is a hard error. |
 | `auto-route` | `true` | What to route into the device at startup (removed on shutdown): `true` = everything the host sends, IPv6 too with `inet6-address` (global scope; Linux, macOS and Windows, fake-ip scope elsewhere); `global` = the same; `fake-ip` = the fake-ip range only; `false` = nothing. See *Route scopes*. |
+| `route-exclude-address` | `[]` | IPv4/IPv6 destination CIDRs. Linux global mode bypasses TUN routing for these destinations. In fake-ip scope they already lie outside capture. Nonempty lists require automatic routing and cannot overlap device subnets or active `dns.fake-ip-range` or `dns.fake-ip-range6` pools. Global exclusions on other platforms are rejected. |
 | `outbound-interface` | auto-detect | Physical interface outbound sockets bind to in global scope — the interface name on Linux/macOS (`eth0`, `en0`), the interface alias on Windows (`Ethernet`). Ignored otherwise. |
 | `dns-hijack` | on | In-process answering of UDP and TCP :53 flows entering the device, and in fake-ip mode the OS resolver redirect. Absent = on; a list with any `:53` entry = on; `[]` = off. Non-`:53` entries warn and are ignored. |
 | `stack` | `lwip` | `system` (or `mixed`): TCP is terminated by the host kernel — the pump rewrites each TCP packet's addresses to a kernel listener on the device address and back (a NAT inside the device subnet, so `inet4-address` needs a /31 or wider) — like mihomo's system stack; several times the throughput per CPU, and DIRECT flows splice in the kernel. UDP is parsed and built in the pump for both values — mihomo's `system` also uses the kernel for UDP and its `mixed` uses gVisor, so `mixed` maps to `system` here with a warning; IP fragments and IPv6 extension headers go to lwIP, which reassembles UDP, while fragmented TCP is dropped. Without TSO on TUN the device opens without offload. Linux only (Windows and macOS keep lwIP); `gvisor` and `mips` (mihomo's own stack) fall back to `lwip` with a warning. |

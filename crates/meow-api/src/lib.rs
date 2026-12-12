@@ -60,6 +60,7 @@ pub fn tun_config_to_listener_config(
         inet4_address: tun.inet4_address,
         inet6_address: tun.inet6_address,
         auto_route: tun.auto_route,
+        route_exclude_address: tun.route_exclude_address.clone(),
         route_scope: match tun.route_mode {
             meow_config::TunRouteMode::FakeIp => meow_listener::TunRouteScope::FakeIp,
             meow_config::TunRouteMode::Global => meow_listener::TunRouteScope::Global,

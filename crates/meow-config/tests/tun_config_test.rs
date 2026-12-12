@@ -689,3 +689,146 @@ async fn t20_stack_system_and_mixed_select_the_kernel_tcp_stack() {
         .unwrap();
     assert_eq!(cfg.tun.stack, meow_config::TunStack::Lwip);
 }
+
+#[tokio::test]
+async fn route_exclusions_are_validated_and_normalized() {
+    let cfg = load_config_from_str(
+        "tun: {auto-route: fake-ip, route-exclude-address: [192.0.2.1/25, 192.0.2.128/25]}",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        cfg.tun.route_exclude_address,
+        vec!["192.0.2.0/24".parse::<ipnet::IpNet>().unwrap()]
+    );
+    for yaml in [
+        "tun: {auto-route: false, route-exclude-address: [192.0.2.0/24]}",
+        "tun: {auto-route: fake-ip, route-exclude-address: [invalid]}",
+        "tun: {auto-route: fake-ip, inet4-address: 192.0.2.1/30, route-exclude-address: [192.0.2.2/32]}",
+        "listeners: [{name: test, type: tun, auto-route: false, route-exclude-address: [192.0.2.0/24]}]",
+    ] {
+        assert!(expect_load_err(yaml).await.contains("route-exclude-address"), "{yaml}");
+    }
+    let global =
+        load_config_from_str("tun: {auto-route: true, route-exclude-address: [192.0.2.0/24]}")
+            .await;
+    assert_eq!(global.is_ok(), cfg!(target_os = "linux"));
+}
+
+#[tokio::test]
+async fn route_exclusions_must_leave_fake_ip_pools_intact() {
+    // Pick a device outside the pools so the connected-subnet check alone
+    // would let both the DNS redirect address and allocated addresses escape.
+    for (ranges, excluded, key) in [
+        ("", "198.18.0.2/32", "fake-ip-range"),
+        ("", "198.18.1.0/24", "fake-ip-range"),
+        ("fake-ip-range: 28.1.0.1/16", "28.0.0.0/8", "fake-ip-range"),
+        ("fake-ip-range: 28.1.0.1/16", "28.1.0.0/16", "fake-ip-range"),
+        (
+            "fake-ip-range: fdfe:1::1/64",
+            "fdfe:1::2/128",
+            "fake-ip-range",
+        ),
+        (
+            "fake-ip-range6: fdfe:2::1/64",
+            "fdfe:2::a/128",
+            "fake-ip-range6",
+        ),
+    ] {
+        let dns = format!("dns:\n  enable: true\n  enhanced-mode: fake-ip\n  {ranges}");
+        let fields = format!(
+            "auto-route: fake-ip, inet4-address: 172.19.0.1/30, route-exclude-address: ['{excluded}']"
+        );
+        for (owner, section) in [
+            ("tun", format!("tun: {{enable: true, {fields}}}")),
+            (
+                "listeners[edge]",
+                format!("listeners: [{{name: edge, type: tun, {fields}}}]"),
+            ),
+        ] {
+            let error = expect_load_err(&format!("{dns}\n{section}")).await;
+            assert!(
+                error.contains(&format!("{owner}.route-exclude-address")),
+                "{error}"
+            );
+            assert!(error.contains(&format!("dns.{key}")), "{error}");
+        }
+    }
+    // An adjacent prefix and a range unused by the active DNS mode are safe.
+    for (mode, excluded) in [
+        ("fake-ip", "198.19.0.0/16"),
+        ("redir-host", "198.18.1.0/24"),
+    ] {
+        let yaml = format!(
+            "dns: {{enable: true, enhanced-mode: {mode}}}\n\
+             tun: {{enable: true, auto-route: fake-ip, route-exclude-address: [{excluded}]}}"
+        );
+        load_config_from_str(&yaml).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn route_exclusions_use_only_the_effective_pool_per_family() {
+    for named in [false, true] {
+        let config = |primary: &str, excluded: &str| {
+            let fields = format!("auto-route: fake-ip, inet4-address: 172.19.0.1/30, route-exclude-address: ['{excluded}']");
+            let section = if named {
+                format!("listeners: [{{name: edge, type: tun, {fields}}}]")
+            } else {
+                format!("tun: {{enable: true, {fields}}}")
+            };
+            format!("dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range6: fdfe:2::/64\n  {primary}\n{section}")
+        };
+        // The second v6 range replaces the first, and an explicit v6
+        // primary does not create an implicit IPv4 pool.
+        let primary = "fake-ip-range: fdfe:1::/64";
+        for excluded in ["fdfe:1::/64", "198.18.1.0/24"] {
+            let cfg = load_config_from_str(&config(primary, excluded))
+                .await
+                .unwrap();
+            assert_eq!(cfg.dns.resolver.fake_ip_v4_net(), None);
+            assert_eq!(
+                cfg.dns.resolver.fake_ip_v6_net(),
+                Some("fdfe:2::/64".parse().unwrap())
+            );
+        }
+        for (primary, excluded, field) in [
+            (primary, "fdfe:2::1/128", "fake-ip-range6"),
+            ("", "198.18.1.0/24", "fake-ip-range"),
+            ("fake-ip-range: 28.1.0.1/16", "28.1.0.0/16", "fake-ip-range"),
+        ] {
+            let error = expect_load_err(&config(primary, excluded)).await;
+            assert!(error.contains(&format!("overlaps dns.{field} ")), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn route_exclusions_check_both_pools_of_a_retained_resolver() {
+    let prior = load_config_from_str(
+        "dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range6: 'fdfe:2::/64'}",
+    )
+    .await
+    .unwrap();
+    for (excluded, pool) in [
+        ("198.18.1.0/24", prior.dns.resolver.fake_ip_v4_net()),
+        ("fdfe:2::a/128", prior.dns.resolver.fake_ip_v6_net()),
+        ("fdfe:1::/64", None),
+    ] {
+        let candidate = load_config_from_str(&format!(
+            "tun: {{auto-route: fake-ip, inet4-address: 172.19.0.1/30, route-exclude-address: ['{excluded}']}}",
+        )).await.unwrap();
+        let result = candidate.tun.check_resolver_exclusions(&prior.dns.resolver);
+        if let Some(pool) = pool {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("tun.route-exclude-address")
+                    && error.contains(excluded)
+                    && error.contains(&pool.to_string()),
+                "{error}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}
