@@ -12,6 +12,33 @@ use tokio::net::TcpStream;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{debug, error, info, warn};
 
+#[cfg(target_os = "linux")]
+#[path = "udp_reply.rs"]
+mod udp_reply;
+#[cfg(not(target_os = "linux"))]
+mod udp_reply {
+    use std::{io, net::SocketAddr};
+    use tokio::net::UdpSocket;
+    pub(super) struct Reply(SocketAddr);
+
+    pub(super) async fn recv(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Reply)> {
+        socket
+            .recv_from(buf)
+            .await
+            .map(|(n, peer)| (n, Reply(peer)))
+    }
+
+    impl Reply {
+        pub(super) fn try_send(&self, socket: &UdpSocket, bytes: &[u8]) -> io::Result<usize> {
+            socket.try_send_to(bytes, self.0)
+        }
+
+        pub(super) async fn send(&self, socket: &UdpSocket, bytes: &[u8]) -> io::Result<usize> {
+            socket.send_to(bytes, self.0).await
+        }
+    }
+}
+
 /// TTL stamped on regular (non-fake-IP) A/AAAA answers built by this server.
 const DEFAULT_ANSWER_TTL_SECS: u32 = 60;
 
@@ -1331,7 +1358,7 @@ impl BoundDnsServer {
     }
 
     /// Queries dropped at admission since this server started — for want of
-    /// an in-flight slot or a full local-answer send buffer (issue #515 — a
+    /// an in-flight slot, a truncated datagram, or a full local-answer send buffer (issue #515 — a
     /// drop was previously invisible). A query lost mid-task (e.g. a panic)
     /// is not counted here.
     pub fn dropped_queries(&self) -> u64 {
@@ -1410,12 +1437,21 @@ impl BoundDnsServer {
         let mut buf = vec![0u8; 4096];
         // A persistent recv failure must not spin the loop or flood the log;
         // a transient one must not be delayed meaningfully.
+        #[cfg(target_os = "linux")]
+        udp_reply::enable(&socket)?;
         let mut recv_backoff = meow_common::ErrorBackoff::new();
         loop {
-            let (len, src) = match socket.recv_from(&mut buf).await {
+            let (len, reply) = match udp_reply::recv(&socket, &mut buf).await {
                 Ok(v) => {
                     recv_backoff.succeeded();
                     v
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    // recvmsg consumed one unusable datagram. A later
+                    // query can still succeed immediately.
+                    recv_backoff.succeeded();
+                    dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
                 }
                 Err(e) => {
                     // Loud only when the backoff engaged — per-packet
@@ -1454,11 +1490,11 @@ impl BoundDnsServer {
                             tokio::task::spawn_blocking(move || {
                                 work.run();
                                 if let Some(sock) = sock.upgrade() {
-                                    send_local_answer(&sock, &response, src, &dropped);
+                                    send_local_answer(&sock, &response, &reply, &dropped);
                                 }
                             });
                         }
-                        None => send_local_answer(&socket, &response, src, &dropped),
+                        None => send_local_answer(&socket, &response, &reply, &dropped),
                     }
                     continue;
                 }
@@ -1508,7 +1544,7 @@ impl BoundDnsServer {
                             // Server dropped — exit so the port stays free.
                             return;
                         };
-                        if let Err(e) = sock.send_to(&response, src).await {
+                        if let Err(e) = reply.send(&sock, &response).await {
                             warn!("DNS send error: {}", e);
                         }
                     }
@@ -1992,8 +2028,8 @@ fn fit_udp_response(query: &Message, response: Vec<u8>) -> Vec<u8> {
     msg.to_vec().unwrap_or(response)
 }
 
-/// `try_send_to`, not `send_to().await`: a transient full send buffer
-/// must not head-of-line block every later query behind one slow reply
+/// A nonblocking send avoids waiting on a transiently full buffer, which
+/// would stall every later query behind one slow reply
 /// (UDP semantics — the stub resolver retries). The drop is counted like
 /// the saturation drops so `dropped_queries` stays a truthful
 /// "no response was sent" signal. Called from the serve loop or from a
@@ -2001,10 +2037,10 @@ fn fit_udp_response(query: &Message, response: Vec<u8>) -> Vec<u8> {
 fn send_local_answer(
     socket: &UdpSocket,
     response: &[u8],
-    src: SocketAddr,
+    reply: &udp_reply::Reply,
     dropped: &std::sync::atomic::AtomicU64,
 ) {
-    match socket.try_send_to(response, src) {
+    match reply.try_send(socket, response) {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
             dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }

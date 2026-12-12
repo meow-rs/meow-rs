@@ -8,6 +8,12 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, a wildcard DNS listener now replies to UDP queries from the local
+  address that received each query. This prevents timeouts on hosts with
+  multiple addresses and when a port redirect needs to undo the translation.
+
 ## [0.31.1] - 2026-12-11
 
 ### Fixed
