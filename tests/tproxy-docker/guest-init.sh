@@ -776,12 +776,173 @@ echo "=== nftables state (pre-teardown) ==="
 nft list ruleset 2>/dev/null || echo "(empty)"
 echo "=== end nftables ==="
 
+# ═══ Phase 3b: `transparent: true` dual-stack `[::]` + `socket transparent 1` (#1153) ═══
+echo ""
+echo "=== Real TPROXY dual-stack + socket transparent 1 phase (#1153) ==="
+
+nft delete table ip meow_udp_tproxy 2>/dev/null || true
+nft delete table ip6 meow_udp6_tproxy 2>/dev/null || true
+
+OLD_RP_ALL=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo 0)
+OLD_RP_LO=$(sysctl -n net.ipv4.conf.lo.rp_filter 2>/dev/null || echo 0)
+sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.lo.rp_filter=0 2>/dev/null || true
+
+cat >/tmp/meow-tproxy-real.yaml <<'YAML'
+mixed-port: 7890
+routing-mark: 9527
+mode: rule
+log-level: debug
+ipv6: true
+
+sniffer:
+  enable: false
+
+listeners:
+  - name: real-tproxy
+    type: tproxy
+    listen: "::"
+    port: 7896
+    transparent: true
+    firewall: false
+    udp: true
+    udp-timeout: 30
+
+rules:
+  - "MATCH,DIRECT"
+YAML
+
+nft -f - <<'NFT'
+table ip meow_real_tproxy {
+  chain divert {
+    meta l4proto tcp socket transparent 1 counter meta mark set 0x1 accept
+    meta l4proto udp socket transparent 1 counter meta mark set 0x1 accept
+  }
+  chain pre {
+    type filter hook prerouting priority mangle; policy accept;
+    ip daddr 10.89.0.1 tcp dport 9999 jump divert
+    ip daddr 10.89.0.1 udp dport 9998 jump divert
+    ip daddr 10.89.0.1 tcp dport 9999 tproxy ip to 127.0.0.1:7896 meta mark set 0x1 accept
+    ip daddr 10.89.0.1 udp dport 9998 tproxy ip to 127.0.0.1:7896 meta mark set 0x1 accept
+  }
+  chain out {
+    type route hook output priority mangle; policy accept;
+    meta mark 0x2537 accept
+    tcp sport 9999 accept
+    udp sport 9998 accept
+    ip daddr 10.89.0.1 tcp dport 9999 meta mark set 0x1 accept
+    ip daddr 10.89.0.1 udp dport 9998 meta mark set 0x1 accept
+  }
+}
+table ip6 meow_real6_tproxy {
+  chain divert {
+    meta l4proto udp socket transparent 1 counter meta mark set 0x1 accept
+  }
+  chain pre {
+    type filter hook prerouting priority mangle; policy accept;
+    ip6 daddr fd89::1 udp dport 9998 jump divert
+    ip6 daddr fd89::1 udp dport 9998 tproxy ip6 to [::1]:7896 meta mark set 0x1 accept
+  }
+}
+NFT
+
+meow -f /tmp/meow-tproxy-real.yaml > /tmp/meow-real-tproxy.log 2>&1 &
+REAL_TP_PID=$!
+REAL_TP_READY=0
+for i in $(seq 1 20); do
+    if udp_listening '0.0.0.0:7896' && udp_listening '[::]:7896' \
+        && ss -ltn 2>/dev/null | grep -qF ':7896'; then
+        REAL_TP_READY=1
+        break
+    fi
+    if ! kill -0 "$REAL_TP_PID" 2>/dev/null; then
+        echo "meow (real-tproxy) exited prematurely"
+        break
+    fi
+    sleep 0.5
+done
+
+for i in $(seq 1 20); do
+    ip netns exec srv ss -ltn 2>/dev/null | grep -q ':9999 ' && break
+    sleep 0.1
+done
+
+REAL_V4_TCP=""
+if [ "$REAL_TP_READY" -eq 1 ]; then
+    REAL_V4_TCP=$(ip netns exec lan sh -c \
+        'echo "HELLO" | timeout 5 nc -w 3 10.89.0.1 9999' 2>/dev/null) || true
+fi
+
+REAL_UDP4_RC=1
+if [ "$REAL_TP_READY" -eq 1 ]; then
+    REAL_UDP4_OUT=$(ip netns exec lan /usr/local/bin/tproxy-e2e-helper \
+        client 10.77.0.2 41101 10.89.0.1 9998 REAL4A REAL4B 2>&1)
+    REAL_UDP4_RC=$?
+    printf '%s\n' "$REAL_UDP4_OUT"
+fi
+
+REAL_UDP6_RC=1
+if [ "$REAL_TP_READY" -eq 1 ]; then
+    REAL_UDP6_OUT=$(ip netns exec lan /usr/local/bin/tproxy-e2e-helper \
+        client fd77::2 41102 fd89::1 9998 REAL6A REAL6B 2>&1)
+    REAL_UDP6_RC=$?
+    printf '%s\n' "$REAL_UDP6_OUT"
+fi
+
+HOST_UDP4_RC=1
+if [ "$REAL_TP_READY" -eq 1 ]; then
+    HOST_UDP4_OUT=$(/usr/local/bin/tproxy-e2e-helper \
+        client 10.89.0.254 41103 10.89.0.1 9998 HOST4A HOST4B 2>&1)
+    HOST_UDP4_RC=$?
+    printf '%s\n' "$HOST_UDP4_OUT"
+fi
+
+DIVERT4_DUMP="$(nft list chain ip meow_real_tproxy divert 2>/dev/null)"
+DIVERT6_DUMP="$(nft list chain ip6 meow_real6_tproxy divert 2>/dev/null)"
+printf '=== divert4 ===\n%s\n=== divert6 ===\n%s\n' "$DIVERT4_DUMP" "$DIVERT6_DUMP"
+
+kill -TERM "$REAL_TP_PID" 2>/dev/null || true
+for i in $(seq 1 10); do
+    kill -0 "$REAL_TP_PID" 2>/dev/null || break
+    sleep 0.5
+done
+kill -9 "$REAL_TP_PID" 2>/dev/null || true
+
+if [ "$REAL_V4_TCP" = "ECHO_RESPONSE" ] \
+    && awk '/l4proto (tcp|6) / && /socket transparent 1/ {for (i=1;i<=NF;i++) if ($i=="packets" && $(i+1)+0 > 0) ok=1} END {exit !ok}' <<<"$DIVERT4_DUMP" \
+    && grep -qE -- "10\.89\.0\.1:9999" /tmp/meow-real-tproxy.log; then
+    pass "real_tproxy_dualstack_v4_tcp"
+else
+    fail "real_tproxy_dualstack_v4_tcp"
+fi
+
+if [ "$REAL_UDP4_RC" -eq 0 ] \
+    && awk '/l4proto (udp|17) / && /socket transparent 1/ {for (i=1;i<=NF;i++) if ($i=="packets" && $(i+1)+0 > 0) ok=1} END {exit !ok}' <<<"$DIVERT4_DUMP"; then
+    pass "real_tproxy_udp4_connected_4tuple"
+else
+    fail "real_tproxy_udp4_connected_4tuple"
+fi
+
+if [ "$REAL_UDP6_RC" -eq 0 ] \
+    && awk '/l4proto (udp|17) / && /socket transparent 1/ {for (i=1;i<=NF;i++) if ($i=="packets" && $(i+1)+0 > 0) ok=1} END {exit !ok}' <<<"$DIVERT6_DUMP"; then
+    pass "real_tproxy_udp6_connected_4tuple"
+else
+    fail "real_tproxy_udp6_connected_4tuple"
+fi
+
+if [ "$HOST_UDP4_RC" -eq 0 ]; then
+    pass "real_tproxy_host_output_udp"
+else
+    fail "real_tproxy_host_output_udp"
+fi
+
+nft delete table ip meow_real_tproxy 2>/dev/null || true
+nft delete table ip6 meow_real6_tproxy 2>/dev/null || true
+sysctl -qw "net.ipv4.conf.all.rp_filter=$OLD_RP_ALL" "net.ipv4.conf.lo.rp_filter=$OLD_RP_LO" 2>/dev/null || true
+
 # The harness owns everything external — tear it down explicitly. Kill
 # the fixture processes first so they cannot hold the namespaces open.
 kill "$UDP4_ECHO_PID" "$UDP6_ECHO_PID" "$UDP6_ONLY_ECHO_PID" \
     "$DNS_FIXTURE_PID" "$TCP_SRV_ECHO_PID" 2>/dev/null || true
-nft delete table ip meow_udp_tproxy 2>/dev/null || true
-nft delete table ip6 meow_udp6_tproxy 2>/dev/null || true
 ip rule del fwmark 0x1 lookup 100 2>/dev/null || true
 ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
 ip -6 rule del fwmark 0x1 lookup 100 2>/dev/null || true
@@ -988,6 +1149,10 @@ echo "=== end log ==="
 echo ""
 echo "=== meow log (udp6-only tproxy) ==="
 cat /tmp/meow-udp6only.log 2>/dev/null || echo "(no log)"
+echo "=== end log ==="
+echo ""
+echo "=== meow log (real tproxy) ==="
+cat /tmp/meow-real-tproxy.log 2>/dev/null || echo "(no log)"
 echo "=== end log ==="
 echo ""
 echo "=== meow log (multi-listener, first run) ==="

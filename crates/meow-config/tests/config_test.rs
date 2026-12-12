@@ -4691,7 +4691,6 @@ strict-bogus-key: 1
             "rules",
             "secret",
             "skip-auth-prefixes",
-            "sniffer",
             "socks-port",
             "strict",
             "sub-rules",
@@ -4717,6 +4716,12 @@ strict-bogus-key: 1
             "RawConfig serialized fields changed — confirm a new typed field \
              is deliberate; unknown keys must keep flowing into `extra`"
         );
+        let with_sniffer = serde_json::to_value(meow_config::raw::RawConfig {
+            sniffer: Some(Default::default()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(with_sniffer.as_object().unwrap().contains_key("sniffer"));
     }
 
     /// Unknown keys never block a load — a config carrying several of them

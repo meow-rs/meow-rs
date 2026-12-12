@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Fixed
+
+- Dual-stack `tproxy` TCP listeners (`transparent: true` on IPv6/wildcard addresses) now set both `IP_TRANSPARENT` and `IPV6_TRANSPARENT` so IPv4-mapped flows match `-m socket --transparent`, explicit `sniffer:` blocks (including `enable: false` or an empty `sniffer:` block) disable deprecated `tproxy-sni`/`enable_sni` sniffing on `TProxyListener`, and UDP TPROXY opens per-flow `(client, orig_dst)` connected bidirectional transparent sockets so host-originated and subsequent 4-tuple datagrams relay reliably (#1153).
+
 ## [0.31.1] - 2026-12-11
 
 ### Fixed
