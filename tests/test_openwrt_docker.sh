@@ -372,6 +372,31 @@ rexec 'uci set meow.main.secret=""; uci commit meow'
 check "meow restarted with empty secret" "READY" restart_meow_and_wait
 check "empty secret restricts API to loopback" "LOOPBACK_ONLY" docker exec "$C1" sh -c "if wget -q -T 2 -O /dev/null http://$ROUTER_LAN:9090/configs; then exit 1; else echo LOOPBACK_ONLY; fi"
 
+rexec 'uci set meow.main.low_memory=1; uci add_list meow.main.env="MIMALLOC_GENERIC_COLLECT=1000"; uci add_list meow.main.env="TOKIO_WORKER_THREADS=2"; uci commit meow'
+check "LuCI Settings exposes low_memory flag" "low_memory" bash -c "docker exec $ROUTER cat /www/luci-static/resources/view/meow/settings.js"
+check "meow restarted with low_memory and env overrides" "READY" restart_meow_and_wait
+check "procd passes low_memory and overridden env vars" "ENV_OK" rexec '
+env_dump=$(tr "\0" "\n" < "/proc/$(pidof meow)/environ")
+printf "%s\n" "$env_dump" | grep -qx "MIMALLOC_ALLOW_THP=0" &&
+printf "%s\n" "$env_dump" | grep -qx "MIMALLOC_PURGE_DELAY=0" &&
+printf "%s\n" "$env_dump" | grep -qx "MIMALLOC_GENERIC_COLLECT=1000" &&
+! printf "%s\n" "$env_dump" | grep -qx "MIMALLOC_GENERIC_COLLECT=100" &&
+printf "%s\n" "$env_dump" | grep -qx "TOKIO_WORKER_THREADS=2" &&
+echo ENV_OK
+'
+rexec 'uci add_list meow.main.env="SSL_CERT_FILE=/tmp/ca.pem"; uci commit meow; /etc/init.d/meow restart'
+for _ in $(seq 1 10); do rexec 'pidof meow' >/dev/null 2>&1 || break; sleep 1; done
+check "disallowed main.env variable refused" "REFUSED" rexec '! pidof meow >/dev/null && logread -e meow | grep -q "invalid or unsupported main.env" && echo REFUSED'
+rexec 'uci delete meow.main.env; uci add_list meow.main.env="TOKIO_WORKER_THREADS=0"; uci commit meow; /etc/init.d/meow restart'
+sleep 1
+check "out-of-range TOKIO_WORKER_THREADS refused" "REFUSED" rexec '! pidof meow >/dev/null && echo REFUSED'
+rexec 'uci delete meow.main.env; uci add_list meow.main.env="MIMALLOC_PURGE_DELAY=0; reboot"; uci commit meow; /etc/init.d/meow restart'
+sleep 1
+check "shell injection in main.env refused" "REFUSED" rexec '! pidof meow >/dev/null && echo REFUSED'
+rexec 'uci set meow.main.low_memory=0; uci delete meow.main.env; uci commit meow'
+check "meow recovers after clearing main.env" "READY" restart_meow_and_wait
+check "default env cleared after reset" "CLEARED" rexec '! tr "\0" "\n" < "/proc/$(pidof meow)/environ" | grep -qE "^(MIMALLOC_|TOKIO_WORKER_THREADS=)" && echo CLEARED'
+
 # Both Ethernet and ARP targets must be the selected MAC, never broadcast.
 CLIENT_MAC=$(docker exec "$C1" cat /sys/class/net/eth0/address)
 ROUTER_MAC=$(rexec 'cat /sys/class/net/eth1/address')

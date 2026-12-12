@@ -124,6 +124,75 @@ message via `logger` if validation fails. procd restarts the service when
 either `/etc/config/meow` or the YAML config changes, and respawns it if it
 crashes.
 
+## Low-memory routers
+
+The static musl binaries use `mimalloc` v2 for the Rust heap so periodic churn
+(health probes, provider refreshes) does not ratchet memory upward over long
+uptimes (issues #911, #912). By default, `mimalloc` keeps thread-local segments
+warm across traffic bursts: cross-thread frees from Tokio's work-stealing
+workers queue on the owning worker's delayed-free list until
+`MIMALLOC_GENERIC_COLLECT` slow-path allocations run (`10000` by default) with
+a `10` ms lazy purge delay (`MIMALLOC_PURGE_DELAY`). Those defaults avoid
+repeated `MADV_DONTNEED` page-table teardown and page-fault CPU overhead during
+sustained TLS bursts, but leave post-burst `VmRSS` higher until the next burst
+reuses the pages (issue #1156). C dependencies (BoringSSL TLS buffers and
+SQLite databases) stay on musl's stock `malloc` because `mimalloc` symbol
+override is disabled on static musl links.
+
+On 128–256 MiB RAM routers, enable **Low-memory mode** in LuCI (**Services →
+meow → Settings → Service → Advanced**) or set the upgrade-safe preset in
+`/etc/config/meow` (a conffile preserved across `.ipk`/`.apk` upgrades):
+
+```sh
+uci set meow.main.low_memory='1'
+uci commit meow
+/etc/init.d/meow restart
+```
+
+`option low_memory '1'` passes `MIMALLOC_ALLOW_THP=0`,
+`MIMALLOC_PURGE_DELAY=0`, and `MIMALLOC_GENERIC_COLLECT=100` to `procd`. Note
+that eager synchronous purging trades CPU for lower post-burst RSS during heavy
+TLS concurrency.
+
+For finer tuning, add `list env 'KEY=VALUE'` entries under `config meow 'main'`
+(standalone or together with `low_memory='1'`, where explicit `list env`
+entries override the preset's defaults):
+
+```sh
+uci set meow.main.low_memory='1'
+uci add_list meow.main.env='TOKIO_WORKER_THREADS=2'
+uci add_list meow.main.env='MIMALLOC_GENERIC_COLLECT=1000'
+uci commit meow
+/etc/init.d/meow restart
+```
+
+Because delegated LuCI roles can edit `/etc/config/meow`, `/etc/init.d/meow`
+strictly allowlists `main.env` entries and fails startup closed on any unknown
+key or non-numeric/out-of-range value:
+
+- `TOKIO_WORKER_THREADS` (`1`–`64`, caps Tokio worker threads on multi-core
+  routers to reduce per-thread segment replication and cross-thread frees)
+- Boolean (`0` or `1`): `MIMALLOC_ALLOW_THP`, `MIMALLOC_PURGE_DECOMMITS`,
+  `MIMALLOC_EAGER_COMMIT`, `MIMALLOC_ABANDONED_PAGE_PURGE`,
+  `MIMALLOC_ABANDONED_RECLAIM_ON_FREE`, `MIMALLOC_DISALLOW_ARENA_ALLOC`,
+  `MIMALLOC_SHOW_STATS`, `MIMALLOC_VERBOSE`
+- `MIMALLOC_ARENA_EAGER_COMMIT` (`0`–`2`)
+- `MIMALLOC_PURGE_DELAY` (`-1`, or `0`–`1000000` ms)
+- `MIMALLOC_GENERIC_COLLECT` (`1`–`1000000`)
+- `MIMALLOC_EAGER_COMMIT_DELAY`, `MIMALLOC_TARGET_SEGMENTS_PER_THREAD`,
+  `MIMALLOC_ARENA_PURGE_MULT`, `MIMALLOC_MAX_SEGMENT_RECLAIM` (`0`–`1000000`)
+
+To trim baseline RAM further in `/etc/meow/config.yaml` when persistent event
+history and 62-day per-host traffic accounting are not needed, disable the two
+SQLite stores:
+
+```yaml
+logbook:
+  enable: false
+traffic-ledger:
+  enable: false
+```
+
 ## LuCI app
 
 `luci-app-meow` adds **Services → meow**. Runtime data comes from the
@@ -152,7 +221,8 @@ not reimplement a dashboard:
 - **Clients**: known LAN clients (hostname, IP, MAC) with a per-client proxy
   bypass, plus opt-in ARP-based client steering (see below).
 - **Settings**: Basic/Advanced tabs for the service (enable, panel port,
-  panel password; config path and working directory under Advanced) and the
+  panel password; config path, working directory and low-memory mode under
+  Advanced) and the
   transparent proxy (on/off with live status, TCP+UDP or TCP only, LAN
   interface, DNS handling; ports, IPv6 and bypass networks under Advanced).
   "Proxy IPv6" is supported in both TCP+UDP (`tproxy`) and TCP-only (`redirect`) modes.

@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- **OpenWrt low-memory preset and runtime environment passthrough:** `/etc/config/meow` (`config meow 'main'`) now supports `option low_memory '1'` (`MIMALLOC_ALLOW_THP=0`, `MIMALLOC_PURGE_DELAY=0`, `MIMALLOC_GENERIC_COLLECT=100`, also exposed in LuCI under **Settings → Service → Advanced → Low-memory mode**) and strictly allowlisted `list env 'KEY=VALUE'` overrides (`TOKIO_WORKER_THREADS` and numeric `MIMALLOC_*` tuning options) wired into `procd_set_param env`, with low-memory router tuning documented in `docs/openwrt.md` (#1156).
+
 ### Fixed
 
 - **AnyTLS:** Reap expired idle sessions when more recently returned sessions already satisfy the pool minimum (#1154).
