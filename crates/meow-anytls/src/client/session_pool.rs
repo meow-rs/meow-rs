@@ -646,7 +646,8 @@ impl PoolInner {
             );
             let mut keep = 0usize;
             let mut remove_seqs = Vec::new();
-            for (&seq, &session_id) in &state.idle {
+            // Keep the sessions checkout will reuse, not the oldest expired ones.
+            for (&seq, &session_id) in state.idle.iter().rev() {
                 let Some(entry) = state.live.get(&session_id) else {
                     remove_seqs.push(seq);
                     continue;
@@ -970,6 +971,28 @@ mod tests {
         assert_eq!(pool.idle_len(), 0);
         pool.return_checkout(&busy_checkout);
         assert_eq!(pool.idle_len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_cleanup_keeps_the_newest_session() {
+        let pool = SessionPool::new();
+        pool.stop_cleanup_task().await;
+        let old = test_session();
+        register_idle(&pool, Arc::clone(&old));
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let recent = test_session();
+        register_idle(&pool, Arc::clone(&recent));
+
+        pool.cleanup_expired().await;
+        assert_eq!(pool.idle_len(), 1);
+        tokio::time::timeout(Duration::from_secs(1), old.wait_closed())
+            .await
+            .expect("the unused session is closed");
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        pool.cleanup_expired().await;
+        let checkout = pool.checkout().expect("keep one idle session");
+        assert!(Arc::ptr_eq(&checkout.session, &recent));
     }
 
     #[tokio::test]
