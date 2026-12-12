@@ -328,6 +328,35 @@ async fn discover(excluded_ips: &[IpAddr]) -> PlatformScan {
 }
 
 #[cfg(test)]
+pub(crate) async fn bind_dual_loopback(
+) -> (tokio::net::TcpListener, tokio::net::UdpSocket, SocketAddr) {
+    let mut last_err = None;
+    for attempt in 0..32u32 {
+        let pair = if attempt % 2 == 0 {
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .map(|tcp| (tcp, udp, addr))
+        } else {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            tokio::net::UdpSocket::bind(addr)
+                .await
+                .map(|udp| (tcp, udp, addr))
+        };
+        match pair {
+            Ok(bound) => return bound,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    panic!(
+        "failed to bind dual TCP/UDP loopback port: {}",
+        last_err.unwrap()
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{DnsClient, Resolver};
@@ -338,7 +367,7 @@ mod tests {
     };
     use hickory_proto::serialize::binary::BinEncodable;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, UdpSocket};
+    use tokio::net::UdpSocket;
 
     fn answer(wire: &[u8], data: RData, truncated: bool) -> Vec<u8> {
         let mut reply = Message::from_vec(wire).unwrap();
@@ -355,9 +384,7 @@ mod tests {
     }
 
     async fn local_server(data: RData, truncated: bool) -> SocketAddr {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(address).await.unwrap();
+        let (tcp, udp, address) = bind_dual_loopback().await;
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
