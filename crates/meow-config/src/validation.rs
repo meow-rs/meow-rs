@@ -225,6 +225,8 @@ const TROJAN_NODE_KEYS: &[&str] = &[
     "ws-opts",
     "udp",
     "ech-opts",
+    "tls-fragment",
+    "tls-record-fragment",
     "smux",
     "mux",
 ];
@@ -244,6 +246,8 @@ const VLESS_NODE_KEYS: &[&str] = &[
     "encryption",
     "flow",
     "ech-opts",
+    "tls-fragment",
+    "tls-record-fragment",
     "ws-opts",
     "grpc-opts",
     "h2-opts",
@@ -275,7 +279,12 @@ const SOCKS5_NODE_KEYS: &[&str] = &[
     "ech-opts",
 ];
 
-const DIRECT_NODE_KEYS: &[&str] = &["connect-timeout", "dns"];
+const DIRECT_NODE_KEYS: &[&str] = &[
+    "connect-timeout",
+    "dns",
+    "tls-fragment",
+    "tls-record-fragment",
+];
 
 /// `type: rematch` (issue #974) — a control outbound: no `server`/`port`,
 /// no `udp` (the transition preempts the capability check, so `udp: false`
@@ -428,6 +437,8 @@ const VMESS_NODE_KEYS: &[&str] = &[
     "client-fingerprint",
     "ws-opts",
     "ech-opts",
+    "tls-fragment",
+    "tls-record-fragment",
     "smux",
     "mux",
 ];

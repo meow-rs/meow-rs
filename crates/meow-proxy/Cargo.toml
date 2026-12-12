@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "public-suffix", "shadow-tls", "restls", "jls", "gost-plugin"]
+default = ["ss", "ss-obfs", "ss-v2ray-plugin", "trojan", "vless", "vless-vision", "vless-encryption", "ech-tls-tunnel", "vmess", "snell", "hysteria2", "mux", "kcptun", "public-suffix", "shadow-tls", "restls", "jls", "gost-plugin", "tls-fragment"]
 # The embedded public-suffix list (`psl`) behind load-balance
 # `consistent-hashing`'s eTLD+1 key — about 500 KB of lookup tables, so it
 # is in the app `full` profile and kept out of `minimal` (ADR-0007
@@ -91,6 +91,9 @@ masque = [
     "dep:smoltcp",
     "dep:ipnet",
 ]
+# TLS ClientHello TCP-segment / TLS-record fragmentation (`tls-fragment` /
+# `tls-record-fragment`). In `full`; excluded from `minimal` (ADR-0007).
+tls-fragment = ["meow-transport/tls-fragment"]
 # sing-mux connection multiplexing for VLESS/Trojan/Shadowsocks/VMess. Pulls h2 + yamux +
 # tokio-util/compat — opt-out in `minimal` builds (ADR-0007 binary-size caps).
 mux = ["dep:h2", "dep:yamux", "dep:tokio-util", "meow-transport/h2"]
