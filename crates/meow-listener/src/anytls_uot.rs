@@ -221,13 +221,7 @@ pub(crate) async fn run_uot_stream(
             };
 
             // Deliver or spawn.
-            let deliver = {
-                let table = sessions.lock();
-                table.get(&key).map(|s| {
-                    touch_activity(&s.last_activity);
-                    s.tx.clone()
-                })
-            };
+            let deliver = live_session_sender(&mut sessions.lock(), &key);
             let tx = match deliver {
                 Some(tx) => tx,
                 None => {
@@ -305,6 +299,22 @@ impl Drop for AssociationGuard {
         self.sweeper.abort();
         self.writer.abort();
     }
+}
+
+// A controller DELETE can finish between datagrams. Evict the retired
+// entry before the capacity check so the first packet for that destination
+// starts a new session without evicting a different, live flow.
+fn live_session_sender(
+    sessions: &mut HashMap<UotKey, FlowEntry>,
+    key: &UotKey,
+) -> Option<mpsc::Sender<QueuedPacket>> {
+    let session = sessions.get(key)?;
+    if session.tx.is_closed() {
+        sessions.remove(key);
+        return None;
+    }
+    touch_activity(&session.last_activity);
+    Some(session.tx.clone())
 }
 
 fn spawn_uot_session(
@@ -407,6 +417,7 @@ async fn run_uot_session(
     );
     tokio::pin!(writer);
     tokio::select! {
+        () = conn.controller_closed() => {}
         _ = &mut reply => {}
         _ = &mut writer => {}
     }
@@ -419,6 +430,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize as StdAtomicUsize, Ordering};
     use std::time::Duration;
 
+    #[derive(Clone, Copy)]
+    enum ProbeRead {
+        Dying,
+        Parked,
+        Reply,
+    }
+
     /// Packet conn reporting `close()` through a shared probe; each
     /// direction's behavior is chosen at construction:
     ///  - `Dying`: read fails instantly, write parks — the N01 shape.
@@ -427,19 +445,24 @@ mod tests {
     ///    abort under `panic = "abort"`).
     ///  - `Parked`: both directions park — the N04 shape; aborting the
     ///    session task mid-life must still run `close`.
+    ///  - `Reply`: reply immediately so a full output queue parks the relay.
     struct ProbeConn {
         closed: AtomicBool,
         probe: Arc<AtomicBool>,
-        reply_dies: bool,
+        read: ProbeRead,
     }
 
     #[async_trait::async_trait]
     impl ProxyPacketConn for ProbeConn {
-        async fn read_packet(&self, _buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
-            if self.reply_dies {
-                return Err(meow_common::MeowError::Proxy("upstream closed".into()));
+        async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+            match self.read {
+                ProbeRead::Dying => Err(meow_common::MeowError::Proxy("upstream closed".into())),
+                ProbeRead::Parked => std::future::pending().await,
+                ProbeRead::Reply => {
+                    buf[0] = 42;
+                    Ok((1, "1.2.3.4:443".parse().unwrap()))
+                }
             }
-            std::future::pending().await
         }
         async fn write_packet(
             &self,
@@ -460,7 +483,7 @@ mod tests {
 
     /// One proxy whose every `dial_udp` hands back a fresh `ProbeConn`.
     struct ProbeUdpProxy {
-        reply_dies: bool,
+        read: ProbeRead,
         probe: Arc<AtomicBool>,
         dials: StdAtomicUsize,
         health: meow_common::ProxyHealth,
@@ -494,7 +517,7 @@ mod tests {
             Ok(Box::new(ProbeConn {
                 closed: AtomicBool::new(false),
                 probe: Arc::clone(&self.probe),
-                reply_dies: self.reply_dies,
+                read: self.read,
             }))
         }
         fn health(&self) -> &meow_common::ProxyHealth {
@@ -553,10 +576,10 @@ mod tests {
         }
     }
 
-    fn harness(reply_dies: bool) -> (Arc<ProbeUdpProxy>, meow_tunnel::Tunnel, Arc<AtomicBool>) {
+    fn harness(read: ProbeRead) -> (Arc<ProbeUdpProxy>, meow_tunnel::Tunnel, Arc<AtomicBool>) {
         let probe = Arc::new(AtomicBool::new(false));
         let proxy = Arc::new(ProbeUdpProxy {
-            reply_dies,
+            read,
             probe: Arc::clone(&probe),
             dials: StdAtomicUsize::new(0),
             health: meow_common::ProxyHealth::new(),
@@ -572,7 +595,7 @@ mod tests {
     #[tokio::test]
     async fn reply_side_death_retires_session_and_closes_conn() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (_proxy, tunnel, probe) = harness(true);
+            let (_proxy, tunnel, probe) = harness(ProbeRead::Dying);
             let (_tx, rx) = mpsc::channel::<QueuedPacket>(4);
             let (out_tx, _out_rx) = mpsc::channel::<Bytes>(4);
             let dead = Arc::new(AtomicBool::new(false));
@@ -596,12 +619,70 @@ mod tests {
         .expect("run_uot_session did not retire on reply death");
     }
 
+    /// DELETE must wake the owner even when neither half is in packet I/O:
+    /// the reply is waiting for stream capacity and the writer for ingress.
+    #[tokio::test]
+    async fn controller_delete_closes_backpressured_session() {
+        for all in [false, true] {
+            let (_proxy, tunnel, probe) = harness(ProbeRead::Reply);
+            let stats = tunnel.statistics();
+            let (tx, rx) = mpsc::channel::<QueuedPacket>(1);
+            let (out_tx, out_rx) = mpsc::channel::<Bytes>(1);
+            out_tx.try_send(Bytes::from_static(b"full")).unwrap();
+            let dead = Arc::new(AtomicBool::new(false));
+            let task = tokio::spawn(run_uot_session(
+                Arc::clone(tunnel.inner()),
+                udp_metadata(),
+                None,
+                UotSessionIo {
+                    rx,
+                    out_tx,
+                    reply_form: ReplyForm::Connect,
+                    last_activity: Arc::new(AtomicU::new(now_ms())),
+                    dead: Arc::clone(&dead),
+                },
+            ));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while stats.snapshot().1 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the reply must have left read_packet");
+            assert_eq!(stats.snapshot(), (0, 1));
+            assert!(!task.is_finished());
+            let key = UotKey::Addr("127.0.0.1:443".parse().unwrap());
+            let entry = FlowEntry {
+                tx: tx.clone(),
+                last_activity: Arc::new(AtomicU::new(now_ms())),
+                dead: Arc::clone(&dead),
+                task: task.abort_handle(),
+            };
+            let mut sessions = HashMap::from([(key.clone(), entry)]);
+            assert!(live_session_sender(&mut sessions, &key).is_some());
+            if all {
+                assert_eq!(stats.close_all_connections_counted(), 1);
+            } else {
+                stats.close_connection(stats.active_connections()[0].id);
+            }
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("DELETE must retire the flow without draining either queue")
+                .unwrap();
+            assert!(tx.is_closed() && out_rx.is_closed());
+            assert!(dead.load(Ordering::SeqCst));
+            assert!(probe.load(Ordering::SeqCst), "socket left open");
+            assert!(live_session_sender(&mut sessions, &key).is_none());
+            assert!(sessions.is_empty());
+        }
+    }
+
     /// N04: a session task aborted mid-life must still close its conn —
     /// the guard's Drop covers cancellation, not only the normal tail.
     #[tokio::test]
     async fn aborted_session_task_still_closes_conn() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (proxy, tunnel, probe) = harness(false);
+            let (proxy, tunnel, probe) = harness(ProbeRead::Parked);
             let (_tx, rx) = mpsc::channel::<QueuedPacket>(4);
             let (out_tx, _out_rx) = mpsc::channel::<Bytes>(4);
             let dead = Arc::new(AtomicBool::new(false));

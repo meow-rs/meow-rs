@@ -1,9 +1,8 @@
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 
-use meow_common::{AdapterType, Metadata, ProxyAdapter, ProxyPacketConn};
+use meow_common::{AdapterType, Metadata, ProxyPacketConn};
 use meow_proxy::group::{prime_udp_selection_shape, UdpSelectionLease};
-use meow_tunnel::TunnelInner;
+use meow_tunnel::{ResolvedTarget, TunnelInner};
 
 /// Resolve an explicit `hosts:` override for a name-carrying flow before the
 /// rule scan. Only hosts entries pay here: fixed entries answer locally, while
@@ -43,11 +42,12 @@ pub(crate) async fn resolve_hosts_override(
 /// a literal, resolve it and retry the dial without scanning the rules again.
 pub(crate) async fn dial(
     inner: &TunnelInner,
-    proxy: &Arc<dyn ProxyAdapter>,
+    target: &ResolvedTarget,
     metadata: &mut Metadata,
     claimed: Option<SocketAddr>,
     hosts_override: bool,
 ) -> meow_common::Result<(Box<dyn ProxyPacketConn>, SocketAddr)> {
+    let proxy = &target.adapter;
     // A successful hosts override is authoritative at the terminal dial:
     // the terminal receives the override literal, never the overridden name.
     // Selection, however, is not part of the terminal shape. Clearing the
@@ -62,15 +62,17 @@ pub(crate) async fn dial(
         lease
             .dial(async {
                 prime_udp_selection_shape(proxy.as_ref(), metadata).await;
-                metadata.host = Default::default();
-                inner
-                    .dial_udp_with_literal_retry(proxy.as_ref(), metadata)
-                    .await
+                inner.dial_udp_hosts_override(target, metadata).await
             })
             .await?
     } else {
         inner
-            .dial_udp_with_literal_retry(proxy.as_ref(), metadata)
+            .dial_udp_with_literal_retry_routed(
+                proxy.as_ref(),
+                metadata,
+                &target.rule_name,
+                &target.rule_payload,
+            )
             .await?
     };
 
@@ -90,7 +92,7 @@ pub(crate) async fn dial(
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use meow_common::{MeowError, ProxyConn, ProxyHealth};
+    use meow_common::{MeowError, ProxyAdapter, ProxyConn, ProxyHealth};
     use meow_config::proxy_parser::WrappedProxy;
     use meow_proxy::dialer::UdpTarget;
     use meow_rules::domain::DomainRule;
@@ -409,7 +411,7 @@ mod tests {
             let resolved = tunnel.inner().resolve_proxy(&metadata).await.unwrap();
             let _conn = super::dial(
                 tunnel.inner(),
-                &resolved.adapter,
+                &resolved,
                 &mut metadata,
                 None,
                 hosts_override,
@@ -448,7 +450,7 @@ mod tests {
 
         let mut metadata = host_metadata();
         let resolved = tunnel.inner().resolve_proxy(&metadata).await.unwrap();
-        let _conn = super::dial(tunnel.inner(), &resolved.adapter, &mut metadata, None, true)
+        let _conn = super::dial(tunnel.inner(), &resolved, &mut metadata, None, true)
             .await
             .unwrap();
         assert!(
@@ -512,7 +514,11 @@ mod tests {
         );
 
         let (tunnel, _dns, _fixture_writes) = route_fixture(false, true).await;
-        let adapter: Arc<dyn ProxyAdapter> = Arc::new(group);
+        tunnel.update_proxies(
+            HashMap::from([("lb".into(), Arc::new(group) as _)]),
+            Default::default(),
+        );
+        tunnel.update_rules(vec![Box::new(DomainRule::new(&host, "lb"))]);
         let mut metadata = Metadata {
             network: Network::Udp,
             host: host.as_str().into(),
@@ -520,7 +526,8 @@ mod tests {
             dst_ip: Some(ip),
             ..Default::default()
         };
-        let (conn, dst_addr) = super::dial(tunnel.inner(), &adapter, &mut metadata, None, true)
+        let resolved = tunnel.inner().resolve_proxy(&metadata).await.unwrap();
+        let (conn, dst_addr) = super::dial(tunnel.inner(), &resolved, &mut metadata, None, true)
             .await
             .unwrap();
         assert!(
@@ -582,8 +589,12 @@ mod tests {
         let direct_entry: Arc<dyn Proxy> =
             Arc::new(WrappedProxy::new(Box::new(DirectAdapter::new())));
         let relay = RelayGroup::new("relay-chain", vec![direct_entry, group]);
-        let adapter: Arc<dyn ProxyAdapter> = Arc::new(relay);
         let (tunnel, _dns, _fixture_writes) = route_fixture(false, true).await;
+        tunnel.update_proxies(
+            HashMap::from([("relay-chain".into(), Arc::new(relay) as _)]),
+            Default::default(),
+        );
+        tunnel.update_rules(vec![Box::new(DomainRule::new(&host, "relay-chain"))]);
         let mut metadata = Metadata {
             network: Network::Udp,
             host: host.as_str().into(),
@@ -591,7 +602,8 @@ mod tests {
             dst_ip: Some(ip),
             ..Default::default()
         };
-        let (conn, dst_addr) = super::dial(tunnel.inner(), &adapter, &mut metadata, None, true)
+        let resolved = tunnel.inner().resolve_proxy(&metadata).await.unwrap();
+        let (conn, dst_addr) = super::dial(tunnel.inner(), &resolved, &mut metadata, None, true)
             .await
             .unwrap();
         assert!(metadata.host.is_empty());

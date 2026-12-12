@@ -107,6 +107,14 @@ pub trait ProxyPacketConn: Send + Sync {
     fn local_addr(&self) -> Result<SocketAddr>;
     fn close(&self) -> Result<()>;
 
+    /// A controller can retire the entire flow while its owner is waiting
+    /// on a queue or client socket, outside `read_packet` and `write_packet`.
+    /// Wait once per flow alongside the relay. Untracked connections return
+    /// a zero-sized pending future, which needs no heap allocation.
+    fn controller_closed(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
+
     /// Wait until datagrams accepted before `close` can no longer be
     /// emitted by this conn's internal queues. The default conn hands
     /// writes synchronously to its transport and has no such queue.

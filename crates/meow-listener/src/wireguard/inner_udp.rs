@@ -174,7 +174,7 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
     let mut flush = inner.udp_flush_watch();
     let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(
         inner
-            .dial_udp(proxy.as_ref(), &metadata)
+            .dial_udp_routed(proxy.as_ref(), &metadata, &rule_name, &rule_payload)
             .await
             .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
     );
@@ -211,8 +211,10 @@ pub(super) async fn run_flow(args: FlowArgs, mut rx: mpsc::Receiver<Bytes>) -> R
 
     let idle = sleep_until(next_deadline(udp_timeout));
     tokio::pin!(idle);
+    let mut closed = conn.controller_closed();
     let result = loop {
         tokio::select! {
+            () = &mut closed => break Ok(()),
             () = &mut idle => break Ok(()),
             () = flush.flushed() => break Ok(()),
             queued = rx.recv() => match queued {

@@ -6,8 +6,9 @@ use meow_common::{
     with_dial_timeout, AdapterType, MeowError, Metadata, ProxyAdapter, ProxyPacketConn,
 };
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -76,7 +77,28 @@ fn monotonic_ms() -> u64 {
 // Direction A (ADR-0008 §6): key is a (src, dst) SocketAddr tuple — zero heap
 // allocation on the per-packet fast path, replacing the previous String built
 // by `format!("{}:{}", src, metadata.remote_address())`.
-pub type NatTable = Arc<DashMap<(SocketAddr, SocketAddr), Arc<UdpSession>>>;
+type NatSessions = DashMap<(SocketAddr, SocketAddr), Arc<UdpSession>>;
+pub type NatTable = Arc<NatSessions>;
+
+/// Controller handle for flows with no listener task waiting on a read.
+/// Keep only weak references: the counted socket already owns Statistics.
+pub(crate) struct NatBinding {
+    table: Weak<NatSessions>,
+    key: (SocketAddr, SocketAddr),
+    session: Weak<UdpSession>,
+}
+
+impl NatBinding {
+    pub(crate) fn close(self) {
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
+        if let Some(table) = self.table.upgrade() {
+            table.remove_if(&self.key, |_, current| Arc::ptr_eq(current, &session));
+        }
+        let _ = session.conn.close();
+    }
+}
 
 pub fn new_nat_table() -> NatTable {
     Arc::new(DashMap::new())
@@ -92,18 +114,35 @@ struct CountedPacketConn {
     conn: Box<dyn ProxyPacketConn>,
     stats: Arc<Statistics>,
     counters: Arc<ConnCounters>,
+    id: Option<uuid::Uuid>,
+}
+
+impl CountedPacketConn {
+    async fn until_closed<T>(
+        &self,
+        io: impl std::future::Future<Output = meow_common::Result<T>>,
+    ) -> meow_common::Result<T> {
+        if self.id.is_none() {
+            return io.await;
+        }
+        tokio::select! {
+            biased;
+            () = self.counters.closed() => Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into()),
+            result = io => result,
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for CountedPacketConn {
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
-        let (n, from) = self.conn.read_packet(buf).await?;
+        let (n, from) = self.until_closed(self.conn.read_packet(buf)).await?;
         self.stats.record_download(&self.counters, n as Int);
         Ok((n, from))
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> meow_common::Result<usize> {
-        let n = self.conn.write_packet(buf, addr).await?;
+        let n = self.until_closed(self.conn.write_packet(buf, addr)).await?;
         self.stats.record_upload(&self.counters, n as Int);
         Ok(n)
     }
@@ -114,6 +153,14 @@ impl ProxyPacketConn for CountedPacketConn {
 
     fn close(&self) -> meow_common::Result<()> {
         self.conn.close()
+    }
+
+    fn controller_closed(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        if self.id.is_some() {
+            Box::pin(self.counters.closed())
+        } else {
+            Box::pin(std::future::pending())
+        }
     }
 
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
@@ -127,7 +174,7 @@ impl ProxyPacketConn for CountedPacketConn {
 
 impl Drop for CountedPacketConn {
     fn drop(&mut self) {
-        self.stats.end_udp_flow(&self.counters);
+        self.stats.end_udp_flow(self.id, &self.counters);
     }
 }
 
@@ -139,11 +186,28 @@ impl TunnelInner {
         proxy: &dyn ProxyAdapter,
         metadata: &mut Metadata,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        self.dial_udp_with_literal_retry_routed(proxy, metadata, "", "")
+            .await
+    }
+
+    /// Preserve the original routing decision through a name-to-IP retry.
+    pub async fn dial_udp_with_literal_retry_routed(
+        &self,
+        proxy: &dyn ProxyAdapter,
+        metadata: &mut Metadata,
+        rule_name: &str,
+        rule_payload: &str,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
         if metadata.domain_udp_target().is_none() {
-            return self.dial_udp(proxy, metadata).await;
+            return self
+                .dial_udp_routed(proxy, metadata, rule_name, rule_payload)
+                .await;
         }
         let mut lease = meow_proxy::group::UdpSelectionLease::default();
-        match lease.dial(self.dial_udp(proxy, metadata)).await {
+        match lease
+            .dial(self.dial_udp_routed(proxy, metadata, rule_name, rule_payload))
+            .await
+        {
             Err(err) if err.is_capability_error() => {
                 metadata.dst_ip = self.resolver().resolve_ip_real(&metadata.host).await;
                 if metadata.dst_ip.is_none() {
@@ -152,7 +216,9 @@ impl TunnelInner {
                         metadata.host
                     )));
                 }
-                lease.dial(self.dial_udp(proxy, metadata)).await
+                lease
+                    .dial(self.dial_udp_routed(proxy, metadata, rule_name, rule_payload))
+                    .await
             }
             result => result,
         }
@@ -169,6 +235,52 @@ impl TunnelInner {
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        self.dial_udp_routed(proxy, metadata, "", "").await
+    }
+
+    /// Dial on behalf of an inbound that already matched a rule.
+    pub async fn dial_udp_routed(
+        &self,
+        proxy: &dyn ProxyAdapter,
+        metadata: &Metadata,
+        rule_name: &str,
+        rule_payload: &str,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        self.dial_udp_tracked(proxy, metadata, None, rule_name, rule_payload)
+            .await
+            .map(|(conn, _)| conn)
+    }
+
+    /// Dial a hosts override after the listener has pinned the group picks.
+    /// Only the terminal dial uses the literal. The controller and ledger
+    /// still identify the request by the client's original hostname.
+    pub async fn dial_udp_hosts_override(
+        &self,
+        target: &ResolvedTarget,
+        metadata: &mut Metadata,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        debug_assert!(metadata.dst_ip.is_some());
+        let request = metadata.clone();
+        metadata.host = Default::default();
+        self.dial_udp_tracked(
+            target.adapter.as_ref(),
+            metadata,
+            Some(&request),
+            &target.rule_name,
+            &target.rule_payload,
+        )
+        .await
+        .map(|(conn, _)| conn)
+    }
+
+    async fn dial_udp_tracked(
+        &self,
+        proxy: &dyn ProxyAdapter,
+        metadata: &Metadata,
+        request: Option<&Metadata>,
+        rule_name: &str,
+        rule_payload: &str,
+    ) -> meow_common::Result<(Box<dyn ProxyPacketConn>, Option<uuid::Uuid>)> {
         let counted = udp_leaf(proxy, metadata);
         // The member carrying the leaf's dialer-proxy hop is peeked before
         // the dial, as the leaf is: the dial commits the front's pick, and
@@ -180,11 +292,14 @@ impl TunnelInner {
             },
             _ => None,
         };
-        let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
-            proxy.name(),
-            proxy.dial_udp(metadata),
-        ))
-        .await;
+        let dial = with_dial_timeout(proxy.name(), proxy.dial_udp(metadata));
+        let (dial, pick, path) = if self.stats.is_headless() {
+            let (result, pick) = meow_proxy::group::watch_dial_pick(dial).await;
+            (result, pick, smallvec::SmallVec::new())
+        } else {
+            let (result, path) = meow_proxy::group::watch_dial_chain(dial).await;
+            (result, path.last().cloned(), path)
+        };
         let conn = dial?;
         // The peeks behind `counted`/`via` guessed the leaf the dial would
         // take; the dial commits its own picks — a concurrent dial moves a
@@ -210,14 +325,30 @@ impl TunnelInner {
             None => counted.map(|leaf| (leaf, via)),
         };
         let Some((leaf, via)) = counted else {
-            return Ok(conn);
+            return Ok((conn, None));
         };
         let leaf = leaf.as_deref().map_or(proxy.name(), |leaf| leaf.name());
-        Ok(Box::new(CountedPacketConn {
-            conn,
-            stats: Arc::clone(&self.stats),
-            counters: self.stats.begin_udp_flow(leaf, || via, metadata),
-        }))
+        // The first element is always the accounted leaf. Append the
+        // enclosing groups in reverse dial order, ending at the rule target.
+        let groups = path
+            .iter()
+            .rev()
+            .map(|hop| hop.name())
+            .chain(std::iter::once(proxy.name()))
+            .filter(|name| *name != leaf);
+        let request = request.unwrap_or(metadata);
+        let (id, counters) =
+            self.stats
+                .begin_udp_flow(leaf, || via, request, (rule_name, rule_payload), groups);
+        Ok((
+            Box::new(CountedPacketConn {
+                conn,
+                stats: Arc::clone(&self.stats),
+                id,
+                counters,
+            }),
+            id,
+        ))
     }
 }
 
@@ -438,15 +569,18 @@ pub async fn handle_udp(
     // Bounded like mihomo's `C.DefaultUDPTimeout`. An unbounded dial here is
     // worse than on TCP: the key is still unclaimed (see below), so every
     // datagram of the flow starts its own stalled dial.
-    match tunnel.dial_udp(proxy.as_ref(), &metadata).await {
-        Ok(conn) if flush.is_flushed() => {
+    match tunnel
+        .dial_udp_tracked(proxy.as_ref(), &metadata, None, &rule_name, &rule_payload)
+        .await
+    {
+        Ok((conn, _)) if flush.is_flushed() => {
             debug!(
                 "UDP {} -> {}: sessions flushed during the dial; dropping datagram",
                 src, dst_addr
             );
             let _ = conn.close();
         }
-        Ok(conn) => {
+        Ok((conn, id)) => {
             let session = Arc::new(UdpSession::new(conn, Arc::from(proxy.name())));
             // Claim the key atomically before the first write. The dial above
             // is a long await with the key unclaimed, so two concurrent
@@ -454,17 +588,30 @@ pub async fn handle_udp(
             // reach this point; a blind `insert` here made the second call
             // silently drop — and thereby close — the first session with the
             // reply to its datagram still in flight (issue #432).
-            // `entry().or_insert_with()` takes the shard write lock but has no
-            // `.await` inside, and the guard is dropped before the write
-            // below, so this cannot reintroduce the guard-across-await
-            // deadlock fixed in 1454ef2.
-            let winner = Arc::clone(
-                tunnel
-                    .nat_table
-                    .entry(key)
-                    .or_insert_with(|| Arc::clone(&session))
-                    .value(),
-            );
+            // Install the controller binding before publishing the winner.
+            // A close that already removed the row cannot leave a cancelled
+            // session for the next datagram. A later close observes the
+            // binding and removes this exact session after insertion.
+            use dashmap::mapref::entry::Entry;
+            let winner = match tunnel.nat_table.entry(key) {
+                Entry::Occupied(entry) => Arc::clone(entry.get()),
+                Entry::Vacant(entry) => {
+                    if let Some(id) = id {
+                        let binding = NatBinding {
+                            table: Arc::downgrade(&tunnel.nat_table),
+                            key,
+                            session: Arc::downgrade(&session),
+                        };
+                        if !tunnel.stats.bind_udp_session(id, binding) {
+                            drop(entry);
+                            let _ = session.conn.close();
+                            return;
+                        }
+                    }
+                    entry.insert(Arc::clone(&session));
+                    Arc::clone(&session)
+                }
+            };
             if !Arc::ptr_eq(&winner, &session) {
                 // Lost the claim: a concurrent call installed its session
                 // first. Close the redundant conn and carry this datagram on
@@ -708,6 +855,45 @@ mod tests {
         assert!(tunnel.inner().nat_table.contains_key(&(src, dst)));
         assert_eq!(stats.snapshot(), (4, 6));
         assert_eq!(stats.proxy_traffic(), by_proxy);
+        let rows = stats.active_connections();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.metadata.network, meow_common::Network::Udp);
+        assert_eq!(row.metadata.dst_port, dst.port());
+        assert_eq!(row.chains[0].as_ref(), "DIRECT");
+        assert_eq!(
+            (row.counters.upload_bytes(), row.counters.download_bytes()),
+            (4, 6)
+        );
+        assert_eq!(stats.close_connections_counted_where(|_| true), 0);
+        stats.close_connection(row.id);
+        assert!(stats.active_connections().is_empty());
+        assert!(session.conn.write_packet(b"cancelled", &dst).await.is_err());
+        assert!(session.conn.read_packet(&mut buf).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn udp_tracking_follows_socket_lifetime_and_headless_mode() {
+        for headless in [false, true] {
+            let tunnel = mk_tunnel();
+            let stats = tunnel.statistics();
+            if headless {
+                stats.set_headless();
+            }
+            let proxy = UdpStubProxy {
+                name: "test",
+                conn: StubConnKind::Noop,
+                health: ProxyHealth::default(),
+            };
+            let metadata = mk_metadata(
+                "127.0.0.1:1234".parse().unwrap(),
+                "192.0.2.1:443".parse().unwrap(),
+            );
+            let conn = tunnel.inner().dial_udp(&proxy, &metadata).await.unwrap();
+            assert_eq!(stats.active_connection_count(), usize::from(!headless));
+            drop(conn);
+            assert_eq!(stats.active_connection_count(), 0);
+        }
     }
 
     /// Conn behavior handed out by the UDP stub.
@@ -821,10 +1007,9 @@ mod tests {
         }
     }
 
-    /// A group whose selection changed between the flow's peek and its own
-    /// dial, modelled on a selector over `[rematch, transport]` (a real
-    /// selector does not `note_dial_pick`): the peek reads the rematch
-    /// leaf, the dial commits the transport.
+    /// This stub deliberately skips reporting its pick. The flow peeks
+    /// the rematch leaf, then the stub dials the transport without telling
+    /// the watcher that its selection changed.
     struct FlippedPick {
         leaves: [Arc<dyn Proxy>; 2],
         flipped: AtomicBool,
@@ -1027,6 +1212,15 @@ mod tests {
             .expect("the committed member is a real transport");
         conn.write_packet(b"ping", &dst).await.unwrap();
         let by_proxy = tunnel.statistics().proxy_traffic();
+        let rows = tunnel.statistics().active_connections();
+        assert_eq!(
+            rows[0]
+                .chains
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<&str>>(),
+            ["flip", "sel"]
+        );
         assert_eq!(
             by_proxy.iter().collect::<Vec<_>>(),
             vec![(&Arc::from("flip"), &(4, 0))],
@@ -1358,6 +1552,103 @@ mod tests {
         fn delay_history(&self) -> Vec<DelayHistory> {
             Vec::new()
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controller_close_evicts_nat_and_the_next_datagram_redials() {
+        for all in [false, true] {
+            let tunnel = mk_tunnel();
+            tunnel.set_mode(TunnelMode::Global);
+            let proxy = Arc::new(SlowDialProxy::new());
+            let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+            proxies.insert("GLOBAL".into(), Arc::clone(&proxy) as Arc<dyn Proxy>);
+            tunnel.update_proxies(proxies, Default::default());
+            let src = "127.0.0.1:12500".parse().unwrap();
+            let dst = "192.0.2.1:443".parse().unwrap();
+            let inner = tunnel.inner();
+            handle_udp(inner, b"first", src, mk_metadata(src, dst)).await;
+            let old = Arc::clone(inner.nat_table.get(&(src, dst)).unwrap().value());
+            let id = inner.stats.active_connections()[0].id;
+            if all {
+                assert_eq!(inner.stats.close_all_connections_counted(), 1);
+            } else {
+                inner.stats.close_connection(id);
+            }
+            // No parked reader or sweeper needs to run. A retained session
+            // handle must not keep the socket open or evict its replacement.
+            assert!(inner.nat_table.is_empty());
+            assert!(proxy.conns.lock().unwrap()[0].1.load(Ordering::SeqCst));
+            assert!(old.conn.write_packet(b"closed", &dst).await.is_err());
+            handle_udp(inner, b"next", src, mk_metadata(src, dst)).await;
+            assert_eq!(proxy.dials.load(Ordering::SeqCst), 2);
+            assert_eq!(proxy.conns.lock().unwrap()[1].0.load(Ordering::SeqCst), 1);
+            assert_eq!(inner.stats.snapshot().0, 9);
+            drop(old);
+            assert_eq!(inner.nat_table.len(), 1);
+            assert_ne!(inner.stats.active_connections()[0].id, id);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controller_close_does_not_evict_a_replacement_at_the_same_tuple() {
+        let tunnel = mk_tunnel();
+        let inner = tunnel.inner();
+        let src = "127.0.0.1:12500".parse().unwrap();
+        let dst = "192.0.2.1:443".parse().unwrap();
+        let proxy = Arc::new(SlowDialProxy::new());
+        tunnel.set_mode(TunnelMode::Global);
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("GLOBAL".into(), Arc::clone(&proxy) as Arc<dyn Proxy>);
+        tunnel.update_proxies(proxies, Default::default());
+        handle_udp(inner, b"old", src, mk_metadata(src, dst)).await;
+        let id = inner.stats.active_connections()[0].id;
+        let (_, old) = inner.nat_table.remove(&(src, dst)).unwrap();
+        handle_udp(inner, b"new", src, mk_metadata(src, dst)).await;
+        inner.stats.close_connection(id);
+        drop(old);
+        handle_udp(inner, b"again", src, mk_metadata(src, dst)).await;
+        let conns = proxy.conns.lock().unwrap();
+        assert_eq!(conns.len(), 2);
+        assert!(conns[0].1.load(Ordering::SeqCst));
+        assert!(!conns[1].1.load(Ordering::SeqCst));
+        assert_eq!(conns[1].0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn udp_connection_reports_the_rule_and_nested_proxy_chain() {
+        let tunnel = mk_tunnel();
+        let proxy: Arc<dyn Proxy> = Arc::new(UdpStubProxy {
+            name: "leaf",
+            conn: StubConnKind::Noop,
+            health: ProxyHealth::default(),
+        });
+        let child = Arc::new(meow_proxy::SelectorGroup::new("inner", vec![proxy]));
+        let group = Arc::new(meow_proxy::SelectorGroup::new("outer", vec![child]));
+        let mut proxies: HashMap<SmolStr, Arc<dyn Proxy>> = HashMap::new();
+        proxies.insert("outer".into(), group);
+        tunnel.update_routing(
+            proxies,
+            vec![Box::new(meow_rules::domain::DomainRule::new(
+                "udp.example",
+                "outer",
+            ))],
+            Default::default(),
+            Default::default(),
+        );
+        let src = "127.0.0.1:12345".parse().unwrap();
+        let dst = "192.0.2.1:443".parse().unwrap();
+        let mut metadata = mk_metadata(src, dst);
+        metadata.host = "udp.example".into();
+        handle_udp(tunnel.inner(), b"ping", src, metadata).await;
+        let rows = tunnel.statistics().active_connections();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.rule, "Domain");
+        assert_eq!(row.rule_payload, "udp.example");
+        assert_eq!(
+            row.chains.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
+            ["leaf", "inner", "outer"]
+        );
     }
 
     /// Regression for issue #432 (slow path): two concurrent `handle_udp`

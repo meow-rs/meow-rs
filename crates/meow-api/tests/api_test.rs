@@ -8770,28 +8770,32 @@ async fn put_configs_group_cycle_rejected() {
     );
 }
 
-/// A port bindable over BOTH UDP and TCP — what `DnsServer::bind` needs.
+/// Reserve UDP on a port also bindable over TCP, as `DnsServer::bind` needs.
 /// Windows can exclude a port per protocol (Hyper-V/WINNAT), so either
 /// protocol's allocator can walk into the other's exclusion band;
 /// alternate which one picks the :0 port so both allocators sample
 /// independent counter positions.
-fn dual_proto_port() -> u16 {
+fn bind_udp_on_dual_proto_port() -> std::net::UdpSocket {
     for attempt in 0..16u32 {
         if attempt % 2 == 0 {
             let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let candidate = sock.local_addr().unwrap().port();
-            if std::net::UdpSocket::bind(("127.0.0.1", candidate)).is_ok() {
-                return candidate;
+            if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", candidate)) {
+                return udp;
             }
         } else {
             let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let candidate = sock.local_addr().unwrap().port();
             if std::net::TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-                return candidate;
+                return sock;
             }
         }
     }
     panic!("no port bindable over both UDP and TCP after 16 alternating attempts");
+}
+
+fn dual_proto_port() -> u16 {
+    bind_udp_on_dual_proto_port().local_addr().unwrap().port()
 }
 
 /// Issue #514 review: a `dns.listen` change whose new socket FAILS to bind
@@ -8835,8 +8839,9 @@ async fn put_configs_dns_rebind_failure_keeps_old_listener() {
     );
 
     let prior_resolver = state.tunnel.resolver();
-    // Occupy a second port so the next PUT's bind fails with EADDRINUSE.
-    let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Keep UDP occupied for the failed PUT, but check TCP too so the retry
+    // can bind both protocols once we drop the blocker.
+    let blocker = bind_udp_on_dual_proto_port();
     let port_b = blocker.local_addr().unwrap().port();
     let yaml_b = format!(
         "mode: rule\ndns:\n  enable: true\n  listen: 127.0.0.1:{port_b}\n  nameserver:\n    - 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"

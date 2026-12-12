@@ -10,6 +10,8 @@ the canonical, in-repo source a release is cut from.
 
 ### Added
 
+- Live UDP flows now appear in `/connections` with their matching rule, proxy chain and bidirectional traffic counts. The controller can close a single UDP flow or all connections.
+
 - **OpenWrt low-memory preset and runtime environment passthrough:** `/etc/config/meow` (`config meow 'main'`) now supports `option low_memory '1'` (`MIMALLOC_ALLOW_THP=0`, `MIMALLOC_PURGE_DELAY=0`, `MIMALLOC_GENERIC_COLLECT=100`, also exposed in LuCI under **Settings → Service → Advanced → Low-memory mode**) and strictly allowlisted `list env 'KEY=VALUE'` overrides (`TOKIO_WORKER_THREADS` and numeric `MIMALLOC_*` tuning options) wired into `procd_set_param env`, with low-memory router tuning documented in `docs/openwrt.md` (#1156).
 
 ### Changed

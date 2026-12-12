@@ -199,7 +199,7 @@ pub(crate) async fn establish_udp_flow(
     );
     let conn: Arc<dyn ProxyPacketConn> = Arc::from(
         inner
-            .dial_udp(proxy.as_ref(), metadata)
+            .dial_udp_routed(proxy.as_ref(), metadata, &rule_name, &rule_payload)
             .await
             .map_err(|e| format!("dial_udp via {}: {e}", proxy.name()))?,
     );
