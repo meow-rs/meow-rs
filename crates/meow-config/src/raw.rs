@@ -220,6 +220,15 @@ where
     deserializer.deserialize_option(LanAclList)
 }
 
+fn deserialize_sniffer<'de, D>(deserializer: D) -> Result<Option<RawSniffer>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(
+        Option::<RawSniffer>::deserialize(deserializer)?.unwrap_or_default(),
+    ))
+}
+
 /// `expected-status` accepts either a bare integer (`204`) or a string
 /// (`"204"`, `"200-299"`, `"200,204"`). The docs and upstream mihomo both
 /// allow the unquoted integer form; normalize it to the string form the
@@ -1025,6 +1034,11 @@ pub struct RawConfig {
     /// order decides same-slot collision winners** and round-trips through
     /// the save path — see [`RawHosts`].
     pub hosts: Option<RawHosts>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_sniffer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub sniffer: Option<RawSniffer>,
     /// Named listener array. Each entry defines an explicitly-named proxy
     /// listener instance. Merged with the shorthand port fields at parse time.

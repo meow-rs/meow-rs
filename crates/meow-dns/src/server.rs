@@ -3326,9 +3326,7 @@ mod tests {
         use hickory_proto::rr::rdata::TXT;
         use hickory_proto::rr::{Name, RData};
 
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(("127.0.0.1", addr.port())).await.unwrap();
+        let (tcp, udp, addr) = crate::system::bind_dual_loopback().await;
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             for _ in 0..2 {

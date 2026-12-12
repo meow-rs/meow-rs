@@ -172,6 +172,10 @@ udp6_fake_aaaa
 udp6_fake_unmapped_drop
 udp6_no_rule_no_reply
 udp6_rules_persist
+real_tproxy_dualstack_v4_tcp
+real_tproxy_udp4_connected_4tuple
+real_tproxy_udp6_connected_4tuple
+real_tproxy_host_output_udp
 "
 MISSING_REQUIRED=0
 for test_name in $REQUIRED_V6_TESTS; do

@@ -32,11 +32,32 @@ impl SocketFactory for RejectTcp {
     }
 }
 
+async fn bind_dual_loopback() -> (TcpListener, UdpSocket, SocketAddr) {
+    let mut last_err = None;
+    for attempt in 0..32u32 {
+        let pair = if attempt % 2 == 0 {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            TcpListener::bind(addr).await.map(|tcp| (tcp, udp, addr))
+        } else {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            UdpSocket::bind(addr).await.map(|udp| (tcp, udp, addr))
+        };
+        match pair {
+            Ok(bound) => return bound,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    panic!(
+        "failed to bind dual TCP/UDP loopback port: {}",
+        last_err.unwrap()
+    );
+}
+
 #[tokio::test]
 async fn udp_fallback_keeps_factory_from_start_of_exchange() {
-    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = tcp.local_addr().unwrap();
-    let udp = UdpSocket::bind(addr).await.unwrap();
+    let (tcp, udp, addr) = bind_dual_loopback().await;
     update_system_nameservers(Some(vec![addr]));
     let direct = DnsClient::udp(addr);
     let system = Resolver::build_single_resolver(&NameServerUrl::System, &Default::default());
