@@ -158,10 +158,18 @@ for (const options of [{ invalid: true }, { concurrent: true }, { readError: tru
 test('Settings map synchronizes after parsing and rolls back when UCI save fails', async () => {
   for (const fail of [false, true]) {
     const state = setup();
-    const calls = [];
+    const calls = [], taboptions = [];
     function Map() {}
     const option = () => ({ value() {}, depends() {} });
-    Map.prototype.section = () => ({ option, taboption: option, tab() {} });
+    Map.prototype.section = (_, sectionId) => ({
+      option,
+      taboption: (tab, type, name) => {
+        const opt = option();
+        taboptions.push({ sectionId, tab, type, name, opt });
+        return opt;
+      },
+      tab() {}
+    });
     Map.prototype.render = function() { return this; };
     Map.prototype.save = async function(cb) {
       calls.push('parse');
@@ -170,10 +178,12 @@ test('Settings map synchronizes after parsing and rolls back when UCI save fails
       if (fail) throw new Error('UCI save failed');
     };
     const view = moduleFile('view/meow/settings.js', {
-      view: { extend: x => x }, form: { Map }, uci: state.uci,
+      view: { extend: x => x }, form: { Map, Flag: 'Flag' }, uci: state.uci,
       settings: { save: async () => { calls.push('yaml-save'); return state.helper.save(); } }
     });
     const map = view.render();
+    assert.ok(taboptions.some(t => t.sectionId === 'main' && t.tab === 'advanced' &&
+      t.type === 'Flag' && t.name === 'low_memory' && t.opt.rmempty === false));
     if (fail) {
       await assert.rejects(map.save(), /UCI save failed/);
       assert.equal(state.live(), input);

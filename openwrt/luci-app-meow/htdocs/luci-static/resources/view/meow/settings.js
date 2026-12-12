@@ -89,6 +89,10 @@ return view.extend({
 		o.readonly = true;
 		o.rmempty = false;
 
+		o = s.taboption('advanced', form.Flag, 'low_memory', _('Low-memory mode'),
+			_('Reclaim unused allocator pages eagerly after traffic bursts (for 128–256 MiB RAM routers; trades CPU for lower post-burst memory).'));
+		o.rmempty = false;
+
 		s = m.section(form.NamedSection, 'tproxy', 'transparent', _('Transparent proxy'),
 			_('Proxy LAN devices without configuring each of them: devices that use this ' +
 			  'router as their gateway (and DNS) are proxied automatically. Local and ' +

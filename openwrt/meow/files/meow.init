@@ -26,8 +26,80 @@ validate_with_controller_secret() (
 	"$PROG" "$@" --secret-file "$temp_secret" -t && mv -f "$temp_secret" "$SECRET_FILE"
 )
 
+validate_env_entry() {
+	local entry=$1 key val
+	case "$entry" in
+		*=*)
+			key=${entry%%=*}
+			val=${entry#*=}
+			;;
+		*)
+			return 1
+			;;
+	esac
+	case "$key" in
+		TOKIO_WORKER_THREADS)
+			case "$val" in ''|*[!0-9]*|0?*) return 1 ;; esac
+			[ "${#val}" -le 2 ] && [ "$val" -ge 1 ] && [ "$val" -le 64 ]
+			;;
+		MIMALLOC_ALLOW_THP|\
+		MIMALLOC_PURGE_DECOMMITS|\
+		MIMALLOC_EAGER_COMMIT|\
+		MIMALLOC_ABANDONED_PAGE_PURGE|\
+		MIMALLOC_ABANDONED_RECLAIM_ON_FREE|\
+		MIMALLOC_DISALLOW_ARENA_ALLOC|\
+		MIMALLOC_SHOW_STATS|\
+		MIMALLOC_VERBOSE)
+			case "$val" in 0|1) return 0 ;; *) return 1 ;; esac
+			;;
+		MIMALLOC_ARENA_EAGER_COMMIT)
+			case "$val" in 0|1|2) return 0 ;; *) return 1 ;; esac
+			;;
+		MIMALLOC_PURGE_DELAY)
+			case "$val" in
+				-1) return 0 ;;
+				''|*[!0-9]*|0?*) return 1 ;;
+			esac
+			[ "${#val}" -le 7 ] && [ "$val" -le 1000000 ]
+			;;
+		MIMALLOC_GENERIC_COLLECT)
+			case "$val" in ''|*[!0-9]*|0?*) return 1 ;; esac
+			[ "${#val}" -le 7 ] && [ "$val" -ge 1 ] && [ "$val" -le 1000000 ]
+			;;
+		MIMALLOC_EAGER_COMMIT_DELAY|\
+		MIMALLOC_TARGET_SEGMENTS_PER_THREAD|\
+		MIMALLOC_ARENA_PURGE_MULT|\
+		MIMALLOC_MAX_SEGMENT_RECLAIM)
+			case "$val" in ''|*[!0-9]*|0?*) return 1 ;; esac
+			[ "${#val}" -le 7 ] && [ "$val" -le 1000000 ]
+			;;
+		*)
+			return 1
+			;;
+	esac
+}
+
+upsert_env_token() {
+	local entry=$1 key=${1%%=*} out='' item
+	for item in $service_env; do
+		[ "${item%%=*}" = "$key" ] || out="${out:+$out }$item"
+	done
+	service_env="${out:+$out }$entry"
+}
+
+collect_env_entry() {
+	local entry=$1
+	if ! validate_env_entry "$entry"; then
+		logger -t meow "invalid or unsupported main.env entry '$entry', not starting"
+		env_invalid=1
+		return 1
+	fi
+	upsert_env_token "$entry"
+}
+
 start_service() {
-	local enabled config_file work_dir panel_port secret tproxy controller
+	local enabled config_file work_dir panel_port secret low_memory tproxy controller
+	local service_env='' env_invalid=0
 
 	config_load meow
 	config_get_bool enabled main enabled 0
@@ -35,6 +107,7 @@ start_service() {
 	config_get work_dir main work_dir /etc/meow
 	config_get panel_port main panel_port 9090
 	config_get secret main secret ''
+	config_get_bool low_memory main low_memory 0
 	config_get_bool tproxy tproxy enabled 0
 
 	if [ "$enabled" -ne 1 ]; then
@@ -45,6 +118,12 @@ start_service() {
         logger -t meow 'managed service requires /etc/meow/config.yaml and work_dir /etc/meow'
         return 1
     }
+
+	if [ "$low_memory" -eq 1 ]; then
+		service_env='MIMALLOC_ALLOW_THP=0 MIMALLOC_PURGE_DELAY=0 MIMALLOC_GENERIC_COLLECT=100'
+	fi
+	config_list_foreach main env collect_env_entry
+	[ "$env_invalid" -eq 0 ] || return 1
 
 	controller="127.0.0.1:$panel_port"
 	set -- --no-external-plugins -d "$work_dir" -f "$config_file"
@@ -66,6 +145,7 @@ start_service() {
 
 	procd_open_instance meow
 	procd_set_param command "$PROG" "$@" --ext-ctl "$controller"
+	[ -z "$service_env" ] || procd_set_param env $service_env
 	# Restart when the service settings, YAML, or the effective secret change.
 	procd_set_param file /etc/config/meow "$config_file"
 	[ -z "$secret" ] || procd_append_param file "$SECRET_FILE"
