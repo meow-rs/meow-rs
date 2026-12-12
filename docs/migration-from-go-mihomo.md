@@ -1090,8 +1090,9 @@ Most common format from public providers. Typical issues:
 
 ### Type 4: Proxy provider subscription (`proxy-providers:`)
 
-1. **`proxy-providers:`** — supported in M1.H-1 (http + file sources, health-check,
-   `include-all` shorthand).
+1. **`proxy-providers:`** — supported (`http`, `file`, and `inline` sources,
+   health-check, `include-all` shorthand). `inline` providers require
+   `payload:` and reject non-zero `interval:` (matching `rule-providers`).
 2. **`interval:` refresh** — scheduled for both `http` and `file` proxy
    providers (`http` refetches and rewrites the `path:` cache, `file`
    re-reads). `0`/absent disables the timer; manual

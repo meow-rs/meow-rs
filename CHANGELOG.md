@@ -8,6 +8,14 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- `proxy-providers:` now supports `type: inline` with an embedded `payload:`
+  list of proxy mappings (reporting `vehicleType: "Inline"` in
+  `/providers/proxies`, validating synchronously under `-t` and `strict: true`,
+  treating `PUT /providers/proxies/{name}` as a no-op, and rejecting non-zero
+  `interval:` per ADR-0002, matching `rule-providers`).
+
 ## [0.31.1] - 2026-12-11
 
 ### Fixed
