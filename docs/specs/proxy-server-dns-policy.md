@@ -18,10 +18,11 @@ dns:
 ```
 
 The addresses and domains above are examples, not a deployable configuration.
-Unmatched node domains use `proxy-server-nameserver`. With the existing
-`nameserver-policy-exclusive: true`, a matched policy failure is terminal; it
-never falls through to the node default pool or the ordinary resolver. The
-flag remains off by default, consistent with meow's existing policy behavior.
+Unmatched node domains use `proxy-server-nameserver`.
+`nameserver-policy-exclusive` defaults to `true`, so a matched policy failure
+ends the lookup. Set it to `false` to let the node resolver try
+`proxy-server-nameserver` after a failed policy lookup. Neither setting
+allows a retry through the ordinary resolver.
 
 Policy reordering is a DNS input change. Proxy references also force a resolver
 rebuild when the proxy registry changes; rule-set matchers bind to the candidate

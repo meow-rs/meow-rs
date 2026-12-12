@@ -28,8 +28,9 @@ still used internally so rules and proxies can resolve names.
 | `default-nameserver` | list | `[]` | Bootstrap servers to resolve DoT/DoH hostnames |
 | `proxy-server-nameserver` | list | `[]` | Dedicated upstreams for proxy server hostnames; when unset they use `nameserver` |
 | `nameserver-policy` | map | — | Per-domain upstream routing |
+| `proxy-server-nameserver-policy` | map | — | Per-domain upstreams for proxy hostnames when `proxy-server-nameserver` is configured |
 | `response-rules` | ordered list | `[]` | Query-type-specific local answers (meow extension) |
-| `nameserver-policy-exclusive` | bool | `false` | Confine policy-matched queries to that entry's upstreams |
+| `nameserver-policy-exclusive` | bool | `true` | Confine policy-matched queries to that entry's upstreams |
 | `fallback-filter` | block | — | When to use `fallback` |
 | `fake-ip-range` | string | `198.18.0.1/16` | Fake-IP CIDR pool |
 | `fake-ip-filter` | list | `[]` | Domains excluded/included from FakeIP |
@@ -256,13 +257,18 @@ dns:
 a missing provider is a config error. The matcher reads the provider live, so background
 refreshes apply automatically.
 
-`nameserver-policy-exclusive: true` makes a match terminal: the entry's upstreams
-answer or the query fails — no `fallback-filter` gates (including the `ipcidr`/GeoIP
-answer check) and no `nameserver`/`fallback:` escalation, the same ordering mihomo
-gives a policy hit. It also applies to `direct-nameserver` lookups when
-`direct-nameserver-follow-policy` is on. The default `false` keeps the tiered
-behaviour: a policy negative falls through to `nameserver`, and a policy answer the
-fallback filter rejects goes to `fallback:`.
+`nameserver-policy-exclusive` defaults to `true`. When a policy matches, only
+that entry's upstreams receive the query. Their answer is final, even if it
+would fail the `fallback-filter` domain, `ipcidr` or GeoIP checks. If they
+fail, the query fails. Unmatched names follow the usual resolver order.
+
+This default also applies to `direct-nameserver` when
+`direct-nameserver-follow-policy` is enabled and to the dedicated
+`proxy-server-nameserver-policy` for proxy hostnames.
+
+Set `nameserver-policy-exclusive: false` to restore tiered resolution.
+For example, the main resolver can then try `nameserver` after a policy
+failure or use `fallback` when the filter rejects a policy answer.
 
 ## Fallback filter
 
@@ -339,8 +345,9 @@ It is a self-contained resolver, so a few things differ from the main one:
 
 - **No fallback to `nameserver`.** Once configured it is authoritative for node
   hostnames; if it cannot answer, the dial fails rather than retrying elsewhere.
-- **`nameserver-policy`, `fallback` and `fallback-filter` do not apply** — only the
-  listed upstreams are consulted.
+- **`proxy-server-nameserver-policy` selects upstreams for matching hostnames.**
+  Unmatched names use `proxy-server-nameserver`. The main resolver's
+  `nameserver-policy`, `fallback` and `fallback-filter` do not apply.
 - **`hosts:` still wins**, so a pinned node never reaches these upstreams at all.
 - **Always `normal` mode**, so a node can never be handed a fake IP.
 - **`default-nameserver` still bootstraps it**, so a DoT/DoH entry here needs a plain

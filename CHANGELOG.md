@@ -12,6 +12,10 @@ the canonical, in-repo source a release is cut from.
 
 - **OpenWrt low-memory preset and runtime environment passthrough:** `/etc/config/meow` (`config meow 'main'`) now supports `option low_memory '1'` (`MIMALLOC_ALLOW_THP=0`, `MIMALLOC_PURGE_DELAY=0`, `MIMALLOC_GENERIC_COLLECT=100`, also exposed in LuCI under **Settings → Service → Advanced → Low-memory mode**) and strictly allowlisted `list env 'KEY=VALUE'` overrides (`TOKIO_WORKER_THREADS` and numeric `MIMALLOC_*` tuning options) wired into `procd_set_param env`, with low-memory router tuning documented in `docs/openwrt.md` (#1156).
 
+### Changed
+
+- DNS policy matches now take precedence over fallback filtering by default. Set `nameserver-policy-exclusive: false` to retain the previous behavior.
+
 ### Fixed
 
 - HTTP health-check status errors report the received status and the accepted range or codes.

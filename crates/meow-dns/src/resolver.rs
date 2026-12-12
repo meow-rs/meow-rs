@@ -254,6 +254,9 @@ impl Default for NameserverPolicy {
 }
 
 impl NameserverPolicy {
+    /// Start with tiered resolution for compatibility with programmatic callers.
+    /// The YAML parser defaults `nameserver-policy-exclusive` to `true` and
+    /// applies it via [`Self::with_exclusive`].
     pub fn new() -> Self {
         Self {
             arms: Vec::new(),
