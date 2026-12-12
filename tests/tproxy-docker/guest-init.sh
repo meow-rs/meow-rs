@@ -908,7 +908,7 @@ done
 kill -9 "$REAL_TP_PID" 2>/dev/null || true
 
 if [ "$REAL_V4_TCP" = "ECHO_RESPONSE" ] \
-    && awk '/l4proto tcp/ && /socket transparent 1/ {for (i=1;i<=NF;i++) if ($i=="packets" && $(i+1)+0 > 0) ok=1} END {exit !ok}' <<<"$DIVERT4_DUMP" \
+    && awk '/l4proto (tcp|6) / && /socket transparent 1/ {for (i=1;i<=NF;i++) if ($i=="packets" && $(i+1)+0 > 0) ok=1} END {exit !ok}' <<<"$DIVERT4_DUMP" \
     && grep -qE -- "10\.89\.0\.1:9999" /tmp/meow-real-tproxy.log; then
     pass "real_tproxy_dualstack_v4_tcp"
 else
@@ -916,14 +916,14 @@ else
 fi
 
 if [ "$REAL_UDP4_RC" -eq 0 ] \
-    && awk '/l4proto udp/ && /socket transparent 1/ {for (i=1;i<=NF;i++) if ($i=="packets" && $(i+1)+0 > 0) ok=1} END {exit !ok}' <<<"$DIVERT4_DUMP"; then
+    && awk '/l4proto (udp|17) / && /socket transparent 1/ {for (i=1;i<=NF;i++) if ($i=="packets" && $(i+1)+0 > 0) ok=1} END {exit !ok}' <<<"$DIVERT4_DUMP"; then
     pass "real_tproxy_udp4_connected_4tuple"
 else
     fail "real_tproxy_udp4_connected_4tuple"
 fi
 
 if [ "$REAL_UDP6_RC" -eq 0 ] \
-    && awk '/l4proto udp/ && /socket transparent 1/ {for (i=1;i<=NF;i++) if ($i=="packets" && $(i+1)+0 > 0) ok=1} END {exit !ok}' <<<"$DIVERT6_DUMP"; then
+    && awk '/l4proto (udp|17) / && /socket transparent 1/ {for (i=1;i<=NF;i++) if ($i=="packets" && $(i+1)+0 > 0) ok=1} END {exit !ok}' <<<"$DIVERT6_DUMP"; then
     pass "real_tproxy_udp6_connected_4tuple"
 else
     fail "real_tproxy_udp6_connected_4tuple"
