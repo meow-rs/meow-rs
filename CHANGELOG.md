@@ -18,6 +18,10 @@ the canonical, in-repo source a release is cut from.
 
 - Dual-stack `tproxy` TCP listeners (`transparent: true` on IPv6/wildcard addresses) now set both `IP_TRANSPARENT` and `IPV6_TRANSPARENT` so IPv4-mapped flows match `-m socket --transparent`, explicit `sniffer:` blocks (including `enable: false` or an empty `sniffer:` block) disable deprecated `tproxy-sni`/`enable_sni` sniffing on `TProxyListener`, and UDP TPROXY opens per-flow `(client, orig_dst)` connected bidirectional transparent sockets so host-originated and subsequent 4-tuple datagrams relay reliably (#1153).
 
+- On Linux, a wildcard DNS listener now replies to UDP queries from the local
+  address that received each query. This prevents timeouts on hosts with
+  multiple addresses and when a port redirect needs to undo the translation.
+
 ## [0.31.1] - 2026-12-11
 
 ### Fixed
