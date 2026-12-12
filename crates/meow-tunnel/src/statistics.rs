@@ -479,7 +479,7 @@ pub struct Statistics {
     /// settle reaches them as it reaches the connections.
     udp_flows: DashMap<usize, Arc<ConnCounters>>,
     /// Only controller-visible Tunnel::handle_udp sessions need a handle.
-    /// Listener flows already wake a reader on cancellation.
+    /// Listener-owned flows watch controller cancellation in their relay tasks.
     udp_nat: Mutex<HashMap<Uuid, NatBinding>>,
     /// Proxy names the traffic ledger filed with no
     /// [`Self::proxy_traffic`] entry to share them from: every one while

@@ -780,6 +780,7 @@ async fn run_session(
     // neither should starve the other. The writer arm completes naturally
     // once the queue drains or a write error/short-write retires it.
     tokio::select! {
+        () = conn.controller_closed() => {}
         () = flush.flushed() => {
             debug!("SOCKS5 UDP session to {dst_addr}: outbound sessions flushed; next datagram re-dials");
         }
@@ -1773,6 +1774,12 @@ dns:
         eprintln!("static alias write with zero DNS queries: {write:?}");
         assert_eq!(write, Some(("first", UdpTarget::Addr(dst))));
         assoc.reply(dst, b"hosts").await;
+        // The terminal only sees the override IP, but the controller still
+        // identifies this flow by the name the SOCKS5 client requested.
+        let rows = assoc.tunnel.statistics().active_connections();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metadata.dst_ip, Some(dst.ip()));
+        assert_eq!(rows[0].metadata.host.as_str(), HOST);
     }
 
     /// A hosts alias that leaves the static table uses the ordinary resolver

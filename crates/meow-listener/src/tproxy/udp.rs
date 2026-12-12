@@ -314,8 +314,10 @@ pub(super) mod flow {
         let mut direct_buf = vec![0u8; DATAGRAM_BUF];
         let idle = sleep_until(next_deadline(udp_timeout));
         tokio::pin!(idle);
+        let mut closed = conn.controller_closed();
         let result = loop {
             let frame = tokio::select! {
+                () = &mut closed => break Ok(()),
                 () = &mut idle => break Ok(()),
                 () = flush.flushed() => break Ok(()),
                 queued = rx.recv() => match queued {
@@ -328,13 +330,21 @@ pub(super) mod flow {
                 n = peer.recv_direct(&mut direct_buf) => InboundFrame::Direct(n),
                 received = up_rx.recv() => {
                     match received {
-                        Some(data) => match peer.send_reply(&data, orig_dst, client).await {
-                            ReplyOutcome::Sent => idle.as_mut().reset(next_deadline(udp_timeout)),
-                            ReplyOutcome::Dropped => {
-                                debug!("tproxy UDP dropped reply {orig_dst} -> {client}");
+                        Some(data) => {
+                            let outcome = tokio::select! {
+                                () = &mut closed => break Ok(()),
+                                () = &mut idle => break Ok(()),
+                                () = flush.flushed() => break Ok(()),
+                                result = peer.send_reply(&data, orig_dst, client) => result,
+                            };
+                            match outcome {
+                                ReplyOutcome::Sent => idle.as_mut().reset(next_deadline(udp_timeout)),
+                                ReplyOutcome::Dropped => {
+                                    debug!("tproxy UDP dropped reply {orig_dst} -> {client}");
+                                }
+                                ReplyOutcome::Closed => break Ok(()),
                             }
-                            ReplyOutcome::Closed => break Ok(()),
-                        },
+                        }
                         None => break Err(match (&mut reply_task).await {
                             Ok(Err(e)) => e,
                             Ok(Ok(())) => "downstream reader exited".into(),
@@ -2557,6 +2567,57 @@ mod tests {
             .expect("flow task panicked")
             .expect("flow returned error");
         assert!(conn.closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controller_delete_interrupts_blocked_client_send() {
+        struct StalledPeer(Arc<RecordingProxy>, Arc<Notify>);
+
+        impl flow::ClientPeer for StalledPeer {
+            fn prepare(&mut self, _: SocketAddr, _: SocketAddr) {
+                self.0.conns.lock().unwrap()[0]
+                    .reply_tx
+                    .try_send(vec![1])
+                    .unwrap();
+            }
+
+            async fn send_reply(
+                &mut self,
+                _: &[u8],
+                _: SocketAddr,
+                _: SocketAddr,
+            ) -> flow::ReplyOutcome {
+                self.1.notify_one();
+                std::future::pending().await
+            }
+
+            async fn recv_direct(&mut self, _: &mut [u8]) -> usize {
+                std::future::pending().await
+            }
+        }
+
+        let proxy = RecordingProxy::new(false);
+        let tunnel = mk_tunnel(Some(Arc::clone(&proxy)));
+        let stats = Arc::clone(tunnel.statistics());
+        let sending = Arc::new(Notify::new());
+        let (_tx, rx) = mpsc::channel(flow::FLOW_QUEUE);
+        let task = tokio::spawn(flow::relay_udp_flow(
+            tunnel,
+            rx,
+            Arc::new(AtomicUsize::new(0)),
+            StalledPeer(Arc::clone(&proxy), Arc::clone(&sending)),
+            ctx(60),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), sending.notified())
+            .await
+            .expect("peer never received the upstream reply");
+        stats.close_connection(stats.active_connections()[0].id);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("DELETE must interrupt the client send before idle eviction")
+            .unwrap()
+            .unwrap();
+        assert!(proxy.conns.lock().unwrap()[0].closed.load(Ordering::SeqCst));
     }
 
     /// Fake-IP original destination: `pre_handle_metadata` must reverse the

@@ -62,15 +62,7 @@ pub(crate) async fn dial(
         lease
             .dial(async {
                 prime_udp_selection_shape(proxy.as_ref(), metadata).await;
-                metadata.host = Default::default();
-                inner
-                    .dial_udp_with_literal_retry_routed(
-                        proxy.as_ref(),
-                        metadata,
-                        &target.rule_name,
-                        &target.rule_payload,
-                    )
-                    .await
+                inner.dial_udp_hosts_override(target, metadata).await
             })
             .await?
     } else {

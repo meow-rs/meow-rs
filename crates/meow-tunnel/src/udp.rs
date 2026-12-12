@@ -6,6 +6,7 @@ use meow_common::{
     with_dial_timeout, AdapterType, MeowError, Metadata, ProxyAdapter, ProxyPacketConn,
 };
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -154,6 +155,14 @@ impl ProxyPacketConn for CountedPacketConn {
         self.conn.close()
     }
 
+    fn controller_closed(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        if self.id.is_some() {
+            Box::pin(self.counters.closed())
+        } else {
+            Box::pin(std::future::pending())
+        }
+    }
+
     fn local_udp_destination(&self, requested: SocketAddr) -> Option<SocketAddr> {
         self.conn.local_udp_destination(requested)
     }
@@ -237,15 +246,38 @@ impl TunnelInner {
         rule_name: &str,
         rule_payload: &str,
     ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
-        self.dial_udp_tracked(proxy, metadata, rule_name, rule_payload)
+        self.dial_udp_tracked(proxy, metadata, None, rule_name, rule_payload)
             .await
             .map(|(conn, _)| conn)
+    }
+
+    /// Dial a hosts override after the listener has pinned the group picks.
+    /// Only the terminal dial uses the literal. The controller and ledger
+    /// still identify the request by the client's original hostname.
+    pub async fn dial_udp_hosts_override(
+        &self,
+        target: &ResolvedTarget,
+        metadata: &mut Metadata,
+    ) -> meow_common::Result<Box<dyn ProxyPacketConn>> {
+        debug_assert!(metadata.dst_ip.is_some());
+        let request = metadata.clone();
+        metadata.host = Default::default();
+        self.dial_udp_tracked(
+            target.adapter.as_ref(),
+            metadata,
+            Some(&request),
+            &target.rule_name,
+            &target.rule_payload,
+        )
+        .await
+        .map(|(conn, _)| conn)
     }
 
     async fn dial_udp_tracked(
         &self,
         proxy: &dyn ProxyAdapter,
         metadata: &Metadata,
+        request: Option<&Metadata>,
         rule_name: &str,
         rule_payload: &str,
     ) -> meow_common::Result<(Box<dyn ProxyPacketConn>, Option<uuid::Uuid>)> {
@@ -304,9 +336,10 @@ impl TunnelInner {
             .map(|hop| hop.name())
             .chain(std::iter::once(proxy.name()))
             .filter(|name| *name != leaf);
+        let request = request.unwrap_or(metadata);
         let (id, counters) =
             self.stats
-                .begin_udp_flow(leaf, || via, metadata, (rule_name, rule_payload), groups);
+                .begin_udp_flow(leaf, || via, request, (rule_name, rule_payload), groups);
         Ok((
             Box::new(CountedPacketConn {
                 conn,
@@ -537,7 +570,7 @@ pub async fn handle_udp(
     // worse than on TCP: the key is still unclaimed (see below), so every
     // datagram of the flow starts its own stalled dial.
     match tunnel
-        .dial_udp_tracked(proxy.as_ref(), &metadata, &rule_name, &rule_payload)
+        .dial_udp_tracked(proxy.as_ref(), &metadata, None, &rule_name, &rule_payload)
         .await
     {
         Ok((conn, _)) if flush.is_flushed() => {

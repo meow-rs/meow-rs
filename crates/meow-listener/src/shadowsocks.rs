@@ -1569,6 +1569,7 @@ async fn run_ss_udp_flow<S>(
     // neither should starve the other. The writer arm completes naturally
     // once the queue drains or a write error/short-write retires it.
     tokio::select! {
+        () = conn.controller_closed() => {}
         () = flush.flushed() => {
             debug!("ss udp flow to {dst_addr}: outbound sessions flushed; next datagram re-dials");
         }
