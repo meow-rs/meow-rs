@@ -1420,23 +1420,57 @@ fn check_fake_ip_exclusions(
         .fake_ip_range
         .as_deref()
         .unwrap_or(dns_parser::DEFAULT_FAKE_IP_RANGE_V4);
-    let pools = std::iter::once(("fake-ip-range", primary)).chain(
-        dns.fake_ip_range6
-            .as_deref()
-            .map(|range| ("fake-ip-range6", range)),
-    );
-    for (key, range) in pools {
-        let pool: ipnet::IpNet = range
-            .parse()
-            .map_err(|e| anyhow::anyhow!("dns.{key} '{range}' is not a valid CIDR: {e}"))?;
-        if let Some(net) = excluded
-            .iter()
-            .find(|net| net.contains(&pool.network()) || pool.contains(&net.network()))
-        {
-            anyhow::bail!("{owner}.route-exclude-address {net} overlaps dns.{key} {pool}");
-        }
+    let pool: ipnet::IpNet = primary
+        .parse()
+        .map_err(|e| anyhow::anyhow!("dns.fake-ip-range '{primary}' is not a valid CIDR: {e}"))?;
+
+    // dns_parser installs range6 last, replacing a primary IPv6 pool.
+    // An IPv4 primary (including the default) remains active alongside it.
+    if matches!(pool, ipnet::IpNet::V4(_)) || dns.fake_ip_range6.is_none() {
+        check_excluded_pool(owner, excluded, "dns.fake-ip-range", pool)?;
+    }
+    if let Some(range) = &dns.fake_ip_range6 {
+        let v6: ipnet::Ipv6Net = range.parse().map_err(|e| {
+            anyhow::anyhow!("dns.fake-ip-range6 '{range}' is not a valid IPv6 CIDR: {e}")
+        })?;
+        check_excluded_pool(owner, excluded, "dns.fake-ip-range6", v6.into())?;
     }
     Ok(())
+}
+
+fn check_excluded_pool(
+    owner: &str,
+    excluded: &[ipnet::IpNet],
+    source: &str,
+    pool: ipnet::IpNet,
+) -> anyhow::Result<()> {
+    if let Some(net) = excluded
+        .iter()
+        .find(|net| net.contains(&pool.network()) || pool.contains(&net.network()))
+    {
+        anyhow::bail!("{owner}.route-exclude-address {net} overlaps {source} {pool}");
+    }
+    Ok(())
+}
+
+impl TunConfig {
+    /// A reload may retain the prior resolver. Check the pools that will
+    /// serve queries even when the raw DNS configuration no longer describes them.
+    pub fn check_resolver_exclusions(&self, resolver: &meow_dns::Resolver) -> anyhow::Result<()> {
+        for pool in resolver
+            .fake_ip_v4_net()
+            .into_iter()
+            .chain(resolver.fake_ip_v6_net())
+        {
+            check_excluded_pool(
+                "tun",
+                &self.route_exclude_address,
+                "the active fake-IP pool",
+                pool,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Parse and validate the raw `tun:` block. Returns `TunConfig::default()`

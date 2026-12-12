@@ -766,3 +766,69 @@ async fn route_exclusions_must_leave_fake_ip_pools_intact() {
         load_config_from_str(&yaml).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn route_exclusions_use_only_the_effective_pool_per_family() {
+    for named in [false, true] {
+        let config = |primary: &str, excluded: &str| {
+            let fields = format!("auto-route: fake-ip, inet4-address: 172.19.0.1/30, route-exclude-address: ['{excluded}']");
+            let section = if named {
+                format!("listeners: [{{name: edge, type: tun, {fields}}}]")
+            } else {
+                format!("tun: {{enable: true, {fields}}}")
+            };
+            format!("dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-range6: fdfe:2::/64\n  {primary}\n{section}")
+        };
+        // The second v6 range replaces the first, and an explicit v6
+        // primary does not create an implicit IPv4 pool.
+        let primary = "fake-ip-range: fdfe:1::/64";
+        for excluded in ["fdfe:1::/64", "198.18.1.0/24"] {
+            let cfg = load_config_from_str(&config(primary, excluded))
+                .await
+                .unwrap();
+            assert_eq!(cfg.dns.resolver.fake_ip_v4_net(), None);
+            assert_eq!(
+                cfg.dns.resolver.fake_ip_v6_net(),
+                Some("fdfe:2::/64".parse().unwrap())
+            );
+        }
+        for (primary, excluded, field) in [
+            (primary, "fdfe:2::1/128", "fake-ip-range6"),
+            ("", "198.18.1.0/24", "fake-ip-range"),
+            ("fake-ip-range: 28.1.0.1/16", "28.1.0.0/16", "fake-ip-range"),
+        ] {
+            let error = expect_load_err(&config(primary, excluded)).await;
+            assert!(error.contains(&format!("overlaps dns.{field} ")), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn route_exclusions_check_both_pools_of_a_retained_resolver() {
+    let prior = load_config_from_str(
+        "dns: {enable: true, enhanced-mode: fake-ip, fake-ip-range6: 'fdfe:2::/64'}",
+    )
+    .await
+    .unwrap();
+    for (excluded, pool) in [
+        ("198.18.1.0/24", prior.dns.resolver.fake_ip_v4_net()),
+        ("fdfe:2::a/128", prior.dns.resolver.fake_ip_v6_net()),
+        ("fdfe:1::/64", None),
+    ] {
+        let candidate = load_config_from_str(&format!(
+            "tun: {{auto-route: fake-ip, inet4-address: 172.19.0.1/30, route-exclude-address: ['{excluded}']}}",
+        )).await.unwrap();
+        let result = candidate.tun.check_resolver_exclusions(&prior.dns.resolver);
+        if let Some(pool) = pool {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("tun.route-exclude-address")
+                    && error.contains(excluded)
+                    && error.contains(&pool.to_string()),
+                "{error}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+}

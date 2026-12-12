@@ -248,10 +248,6 @@ pub(super) struct PublishReceipt {
     /// The TUN reconcile outcome — `Err` means the candidate's
     /// `tun.enable` was rolled back inside the committed document.
     pub(super) tun: Result<(), String>,
-    /// Standalone `dns.listen` bind failure before the commit point — when
-    /// `Err`, nothing was committed and the active document, resolver, TUN,
-    /// and existing DNS listener remain untouched (issue #1056).
-    pub(super) dns_bind: Result<(), String>,
 }
 
 /// Run `work` to completion detached from the request's cancellation:
@@ -295,6 +291,10 @@ where
 /// — PATCH supplies the pre-patch document so the rejected request
 /// publishes nothing of the candidate's riding fields; `None` (PUT and
 /// warm lanes) keeps the candidate with `tun.enable` rolled back.
+///
+/// An error here rejects the whole candidate before touching the live
+/// listener or publishing any of its fields. A later spawn failure is a
+/// committed rollback and is reported separately in the receipt.
 pub(super) async fn swap_config_and_reconcile_tun(
     state: &Arc<AppState>,
     mut candidate: RawConfig,
@@ -303,7 +303,7 @@ pub(super) async fn swap_config_and_reconcile_tun(
     mut preinstalled: PreinstalledBinding,
     tracked_tcp: TrackedTcp,
     rollback_doc: Option<RawConfig>,
-) -> PublishReceipt {
+) -> Result<PublishReceipt, (StatusCode, String)> {
     debug_assert!(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
@@ -430,23 +430,6 @@ pub(super) async fn swap_config_and_reconcile_tun(
         )
     };
 
-    // The standalone `dns.listen` bind — fallible socket I/O — belongs
-    // to the candidate-side await phase like every other settle; the
-    // handle itself installs inside the commit section. If the requested
-    // listener cannot bind, abort before touching TUN or committing the
-    // candidate so the active document, resolver, and old listener stay
-    // consistent (issue #1056).
-    let dns_plan = match &publish.dns {
-        Some(dns) => Some(plan_dns_listen(&state.dns_server, dns).await),
-        None => None,
-    };
-    if let Some(DnsListenPlan::BindFailed { addr, error }) = dns_plan {
-        return PublishReceipt {
-            dropped: 0,
-            tun: Ok(()),
-            dns_bind: Err(format!("dns.listen {addr} bind failed: {error}")),
-        };
-    }
     // The TUN listener snapshots both fake-IP pool prefixes, the v4 gateway
     // and DnsGuard when the stack is built; after a resolver swap those are
     // stale — restart it so either fake-ip range or enhanced-mode changes
@@ -469,6 +452,44 @@ pub(super) async fn swap_config_and_reconcile_tun(
         .as_ref()
         .map_or_else(|| state.tunnel.resolver(), |dns| Arc::clone(&dns.resolver));
 
+    // A forced reload can commit new DNS inputs but keep the old
+    // resolver. PATCH and later PUTs with identical inputs then reuse
+    // that resolver. Check the actual pools before releasing either
+    // listener. Unparseable TUN sections retain their force semantics.
+    let tun_will_spawn = new_enable && (!old_enable || fake_ip_changed || tun_changed);
+    if tun_will_spawn
+        && candidate
+            .tun
+            .as_ref()
+            .is_some_and(|t| t.route_exclude_address.is_some())
+    {
+        if let Ok(tun) = meow_config::parse_tun_config(
+            candidate.tun.as_ref(),
+            candidate.max_connections,
+            candidate.fake_ip_range(),
+        ) {
+            tun.check_resolver_exclusions(&setup_resolver)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("tun config error: {e}")))?;
+        }
+    }
+
+    // The standalone `dns.listen` bind — fallible socket I/O — belongs
+    // to the candidate-side await phase like every other settle; the
+    // handle itself installs inside the commit section. If the requested
+    // listener cannot bind, abort before touching TUN or committing the
+    // candidate so the active document, resolver, and old listener stay
+    // consistent (issue #1056).
+    let dns_plan = match &publish.dns {
+        Some(dns) => Some(plan_dns_listen(&state.dns_server, dns).await),
+        None => None,
+    };
+    if let Some(DnsListenPlan::BindFailed { addr, error }) = dns_plan {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("dns.listen {addr} bind failed: {error}"),
+        ));
+    }
+
     // Windows DNS→TUN `:53` handoff (Codex review): a `Remove` plan
     // retires the standalone `dns.listen` socket only inside the commit
     // section — after the spawn — while a spawning TUN whose hijack
@@ -482,7 +503,6 @@ pub(super) async fn swap_config_and_reconcile_tun(
     // hands the port over. On every other target `local_dns::bind` is
     // compiled out — the netstack answers `:53` internally — so nothing
     // collides.
-    let tun_will_spawn = new_enable && (!old_enable || fake_ip_changed || tun_changed);
     let windows_local_dns =
         cfg!(target_os = "windows") && tun_wants_local_dns_bind(&candidate, &setup_resolver);
     let held_listen = state.dns_server.read().as_ref().map(|h| h.listen);
@@ -860,11 +880,10 @@ pub(super) async fn swap_config_and_reconcile_tun(
         meow_common::traffic_ledger::reconfigure(ledger.0, ledger.1);
     })
     .await;
-    PublishReceipt {
+    Ok(PublishReceipt {
         dropped,
         tun: tun_result,
-        dns_bind: Ok(()),
-    }
+    })
 }
 
 /// Record a TUN listener that did not (re)start, at startup or on a config
@@ -1942,8 +1961,8 @@ pub(super) async fn put_configs(
             .await
         })
         .await;
-        if let Err(msg) = receipt.dns_bind {
-            return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, &msg);
+        if let Err((status, msg)) = receipt {
+            return reload_rejected(status, &msg);
         }
         logbook::event(
             logbook::kind::CONFIG_RELOAD,
@@ -2187,9 +2206,10 @@ pub(super) async fn put_configs(
         .await
     })
     .await;
-    if let Err(msg) = receipt.dns_bind {
-        return reload_rejected(StatusCode::SERVICE_UNAVAILABLE, &msg);
-    }
+    let receipt = match receipt {
+        Ok(receipt) => receipt,
+        Err((status, msg)) => return reload_rejected(status, &msg),
+    };
     let reloaded = reload_succeeded(reload_counts, &forced, receipt.dropped);
     reloaded.record();
 

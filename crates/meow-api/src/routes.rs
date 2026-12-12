@@ -1805,6 +1805,10 @@ async fn update_configs(
                 Some(prior),
             )
             .await;
+            let receipt = match receipt {
+                Ok(receipt) => receipt,
+                Err((status, msg)) => return msg_err(status, &msg),
+            };
             if let Err(e) = receipt.tun {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2557,7 +2561,7 @@ async fn commit_raw_candidate(
     // itself is committed.
     let change = change.into();
     let (lane, receipt) = run_owned_mutation(state, lane, |state| async move {
-        let receipt = swap_config_and_reconcile_tun(
+        swap_config_and_reconcile_tun(
             &state,
             candidate,
             publish,
@@ -2566,18 +2570,14 @@ async fn commit_raw_candidate(
             TrackedTcp::Cancel,
             None,
         )
-        .await;
-        if receipt.dns_bind.is_ok() {
-            if let Some(change) = change {
-                change.record();
-            }
+        .await?;
+        if let Some(change) = change {
+            change.record();
         }
-        receipt
+        Ok::<_, (StatusCode, String)>(())
     })
     .await;
-    if let Err(msg) = receipt.dns_bind {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, msg));
-    }
+    receipt?;
     Ok(lane)
 }
 
