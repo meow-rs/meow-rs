@@ -1029,7 +1029,20 @@ fn check_status(status: u16, ranges: &[(u16, u16)]) -> Result<(), String> {
     if ranges.iter().any(|(lo, hi)| status >= *lo && status <= *hi) {
         Ok(())
     } else {
-        Err(format!("unexpected status {status}"))
+        let expected = ranges
+            .iter()
+            .map(|&(lo, hi)| {
+                if lo == hi {
+                    lo.to_string()
+                } else {
+                    format!("{lo}-{hi}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(format!(
+            "unexpected status {status} (expected HTTP {expected})"
+        ))
     }
 }
 
@@ -1530,6 +1543,21 @@ mod tests {
             "ParsedUrl::parse mismatches:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn status_mismatch_reports_received_and_accepted_codes() {
+        let default = parse_expected(None).unwrap();
+        assert_eq!(
+            check_status(302, &default).unwrap_err(),
+            "unexpected status 302 (expected HTTP 200-299)"
+        );
+        let custom = parse_expected(Some("204/301-302")).unwrap();
+        assert_eq!(
+            check_status(200, &custom).unwrap_err(),
+            "unexpected status 200 (expected HTTP 204, 301-302)"
+        );
+        assert!(check_status(302, &custom).is_ok());
     }
 
     #[test]
