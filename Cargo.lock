@@ -2678,7 +2678,6 @@ name = "meow-listener"
 version = "0.31.1"
 dependencies = [
  "aes-gcm 0.10.3",
- "anyhow",
  "async-trait",
  "base64 0.22.1",
  "boring",
