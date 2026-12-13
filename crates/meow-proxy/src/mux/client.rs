@@ -16,7 +16,15 @@ use super::stream::MuxStreamConn;
 use super::yamux;
 use super::{address, Protocol};
 use meow_common::atomic::{AtomicU, Uint};
-use meow_common::{MeowError, Metadata, ProxyConn, ProxyPacketConn, Result};
+#[cfg(any(
+    test,
+    feature = "ss",
+    feature = "trojan",
+    feature = "vless",
+    feature = "vmess"
+))]
+use meow_common::Metadata;
+use meow_common::{MeowError, ProxyConn, ProxyPacketConn, Result};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
@@ -412,10 +420,24 @@ impl MuxClient {
     }
 
     /// Whether UDP should use mux rather than the adapter's plain UDP path.
+    #[cfg(any(
+        test,
+        feature = "ss",
+        feature = "trojan",
+        feature = "vless",
+        feature = "vmess"
+    ))]
     pub(crate) fn supports_udp(&self) -> bool {
         !self.options.only_tcp
     }
 
+    #[cfg(any(
+        test,
+        feature = "ss",
+        feature = "trojan",
+        feature = "vless",
+        feature = "vmess"
+    ))]
     fn metadata_host(metadata: &Metadata, adapter: &str) -> Result<String> {
         if !metadata.host.is_empty() {
             Ok(metadata.host.to_string())
@@ -429,6 +451,12 @@ impl MuxClient {
     }
 
     /// Shared adapter hook for a muxed TCP dial.
+    #[cfg(any(
+        feature = "ss",
+        feature = "trojan",
+        feature = "vless",
+        feature = "vmess"
+    ))]
     pub(crate) async fn open_stream_for(
         self: &Arc<Self>,
         metadata: &Metadata,
@@ -440,6 +468,13 @@ impl MuxClient {
 
     /// Shared adapter hook for UDP.  `None` means `only-tcp` selected the
     /// adapter's existing plain UDP path.
+    #[cfg(any(
+        test,
+        feature = "ss",
+        feature = "trojan",
+        feature = "vless",
+        feature = "vmess"
+    ))]
     pub(crate) async fn open_packet_stream_for(
         self: &Arc<Self>,
         metadata: &Metadata,

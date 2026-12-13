@@ -2825,42 +2825,8 @@ mod tests {
 
     // ─── Probe truncation ─────────────────────────────────────────────────
 
-    /// Scoped WARN capture plus a process-wide fallback that keeps callsite
-    /// interest live across parallel tests — the same pair meow-tunnel's
-    /// `capture_warns`/`install_capture_fallback` provide, duplicated here
-    /// because they are `pub(crate)`-scoped to that crate.
-    fn install_capture_fallback() {
-        use tracing::span::{Attributes, Id, Record};
-        use tracing::subscriber::Interest;
-        use tracing::{Event, Metadata, Subscriber};
-
-        struct Fallback;
-
-        impl Subscriber for Fallback {
-            fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
-                Interest::sometimes()
-            }
-            fn enabled(&self, _: &Metadata<'_>) -> bool {
-                false
-            }
-            fn new_span(&self, _: &Attributes<'_>) -> Id {
-                Id::from_u64(1)
-            }
-            fn record(&self, _: &Id, _: &Record<'_>) {}
-            fn record_follows_from(&self, _: &Id, _: &Id) {}
-            fn event(&self, _: &Event<'_>) {}
-            fn enter(&self, _: &Id) {}
-            fn exit(&self, _: &Id) {}
-        }
-
-        static INSTALL: std::sync::Once = std::sync::Once::new();
-        INSTALL.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(Fallback);
-        });
-    }
-
     fn capture_warns<R>(f: impl FnOnce() -> R) -> (R, String) {
-        install_capture_fallback();
+        crate::install_capture_fallback();
         #[derive(Clone)]
         struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Sink {

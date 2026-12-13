@@ -4087,6 +4087,7 @@ mod tests {
                 .push_back(tagged_outbox_vec(tag, pump.wire.scratch_len));
         }
 
+        crate::install_capture_fallback();
         let warns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let subscriber = tracing_subscriber::registry().with(CountWarns(Arc::clone(&warns)));
         tracing::subscriber::with_default(subscriber, || pump.flush_outbox());

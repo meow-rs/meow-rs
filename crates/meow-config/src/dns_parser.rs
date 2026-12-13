@@ -2418,6 +2418,7 @@ mod tests {
             .build()
             .expect("current_thread runtime");
 
+        crate::test_support::install_global_discard_subscriber();
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(async {
                 for (yaml, expected_pool) in [
@@ -4907,6 +4908,7 @@ mod tests {
             .build()
             .expect("current_thread runtime");
 
+        crate::test_support::install_global_discard_subscriber();
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(async {
                 // UDP bootstrap stub: `A` answers 203.0.113.9, `AAAA` gets
@@ -5023,6 +5025,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("current_thread runtime");
+        crate::test_support::install_global_discard_subscriber();
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(build_policy_resolvers(
                 "geosite:gfw",
@@ -5097,6 +5100,7 @@ mod tests {
             .enable_all()
             .build()
             .expect("current_thread runtime");
+        crate::test_support::install_global_discard_subscriber();
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(parse_dns(
                 &raw,
