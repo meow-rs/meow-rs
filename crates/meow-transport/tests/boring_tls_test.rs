@@ -233,7 +233,8 @@ fn parse_ja3(buf: &[u8]) -> Option<String> {
 
 /// Compute the JA3 MD5 hash from a JA3 string.
 fn ja3_hash(ja3_str: &str) -> String {
-    format!("{:x}", md5::compute(ja3_str))
+    use md5::{Digest as _, Md5};
+    format!("{:x}", Md5::digest(ja3_str.as_bytes()))
 }
 
 /// Extract the signature_algorithms extension (type 0x000D) from a ClientHello record.

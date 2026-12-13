@@ -38,10 +38,10 @@ anyhow = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
-subtle = "2"
+subtle = { workspace = true }
 uuid = { workspace = true }
 time = { workspace = true }
-base64 = "0.22"
+base64 = { workspace = true }
 prometheus-client = "0.22"
 hickory-proto = { workspace = true }
 smol_str = { workspace = true }
@@ -56,7 +56,7 @@ tokio-boring = { workspace = true, optional = true }
 [target.'cfg(unix)'.dependencies]
 # `geteuid` for the unix-socket stale-reclaim ownership check (issue #974);
 # linux's rlimit probe rides the same dep.
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # `external-controller-pipe` installs a per-owner SDDL security descriptor
@@ -68,7 +68,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-sysinfo = { version = "0.32", default-features = false, features = ["system"] }
+sysinfo = { workspace = true }
 
 [dev-dependencies]
 serde-saphyr = { workspace = true }
@@ -80,11 +80,11 @@ meow-common = { workspace = true, features = ["logbook", "traffic-ledger"] }
 meow-config = { workspace = true, features = ["vless", "gost-plugin"] }
 meow-trie = { workspace = true }
 tower = { workspace = true }
-http-body-util = "0.1"
+http-body-util = { workspace = true }
 # Wire-level h2 client for the ALPN-`h2` request test (issue #974).
-h2 = "0.4"
-bytes = "1"
-tempfile = "3"
+h2 = { workspace = true }
+bytes = { workspace = true }
+tempfile = { workspace = true }
 async-trait = { workspace = true }
 smallvec = { workspace = true }
 tokio-tungstenite = { workspace = true }

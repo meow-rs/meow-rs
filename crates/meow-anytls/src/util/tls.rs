@@ -107,7 +107,7 @@ mod server_tls {
 
         // Serialize to DER format
         let cert_der = certified_key.cert.der();
-        let key_der = certified_key.signing_key.serialize_der();
+        let key_der = certified_key.key_pair.serialize_der();
 
         // Convert to rustls types
         // CertificateDer implements From<&[u8]>, but we need 'static lifetime

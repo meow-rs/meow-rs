@@ -187,8 +187,8 @@ tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 parking_lot = { workspace = true }
 dashmap = { workspace = true }
-libc = "0.2"
-log = "0.4"
+libc = { workspace = true }
+log = { workspace = true }
 dhat = { workspace = true, optional = true }
 same-file = { workspace = true }
 
@@ -220,7 +220,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
-tempfile = "3"
+tempfile = { workspace = true }
 zstd = { workspace = true }
 serde-saphyr = { workspace = true }
 serde_json = { workspace = true }
@@ -229,12 +229,12 @@ meow-config = { workspace = true }
 meow-rules = { workspace = true }
 meow-trie = { workspace = true }
 maxminddb = { workspace = true }
-libc = "0.2"
+libc = { workspace = true }
 async-trait = { workspace = true }
 smol_str = { workspace = true }
 meow-transport = { workspace = true, features = ["reality"] }
 x25519-dalek = { workspace = true }
-rcgen = "0.13"
+rcgen = { workspace = true }
 tokio-tungstenite = { workspace = true }
 http = { workspace = true }
 futures-util = { workspace = true }

@@ -159,12 +159,12 @@ futures-util      = { workspace = true, optional = true }
 base64            = { workspace = true, optional = true }
 
 # grpc + h2 features (share the h2 crate; see ADR-0001 §5 note on intentional dep sharing)
-h2   = { version = "0.4", optional = true }
+h2   = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 
 # httpupgrade feature
-httparse = { version = "1", optional = true }
+httparse = { workspace = true, features = ["std"], optional = true }
 
 # reality feature — pure-Rust X25519 for the REALITY handshake.
 x25519-dalek = { workspace = true, optional = true }
@@ -172,7 +172,7 @@ x25519-dalek = { workspace = true, optional = true }
 # and ephemeral X25519 private keys, ECDH/ML-KEM shared secrets, AuthKey, the
 # HKDF chain and Finished intermediates).  zeroize's volatile-write Drop is
 # the part a plain `fill(0)` cannot guarantee the compiler keeps.
-zeroize = { version = "1.9", optional = true }
+zeroize = { workspace = true, optional = true }
 
 # kcptun feature — see the `kcptun` feature comment above for why aes is pinned
 # to the cipher-0.5 line while vmess's aes stays on 0.8.
@@ -228,7 +228,7 @@ webpki-root-certs  = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 
 [dev-dependencies]
-libc = "0.2"
+libc = { workspace = true }
 # `test-util` enables paused-time tests (start_paused / time::advance) —
 # not part of tokio's `full` set.
 tokio        = { workspace = true, features = ["test-util"] }
@@ -236,8 +236,8 @@ tokio        = { workspace = true, features = ["test-util"] }
 # rustls-based. Not linked into any binary.
 tokio-rustls = { workspace = true }
 rustls       = { workspace = true }
-rcgen        = "0.13"
-md5          = "0.8"
+rcgen        = { workspace = true }
+md-5         = { workspace = true }
 # Log-capture strategy: home-rolled MakeWriter in tests/support/log_capture.rs using
 # tracing_subscriber scoped subscribers, documented there.  tracing-test is NOT used
 # because it installs a process-global subscriber that cross-contaminates parallel test

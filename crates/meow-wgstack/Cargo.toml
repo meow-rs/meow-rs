@@ -47,7 +47,7 @@ ipnet = { workspace = true }
 # batched-syscall types/constants in `endpoint.rs`: `sendmmsg`/`recvmmsg` on
 # Linux, `msghdr_x` + `sin_len` for `sendmsg_x`/`recvmsg_x` on macOS.
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 # Demand-paged `VirtualAlloc`/`VirtualFree` TCP socket buffers (`sparse_buf.rs`).
 [target.'cfg(windows)'.dependencies]

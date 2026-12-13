@@ -22,10 +22,12 @@
 #
 # Local delta vs the fork: `rust/udp.rs` uses `io::Error::other(..)` in two
 # places instead of `io::Error::new(ErrorKind::Other, ..)`, to satisfy clippy's
-# `io_other_error` under the workspace `-D warnings` gate; and `rust/core.rs`'s
+# `io_other_error` under the workspace `-D warnings` gate; `rust/core.rs`'s
 # `tcp_recv_cb` hands a fully closed (CLOSING/TIME_WAIT) pcb back to lwIP,
 # because lwIP frees TIME_WAIT pcbs without calling `errf` (issue #695;
-# regression test in `rust/core_tests.rs`). Re-apply when syncing.
+# regression test in `rust/core_tests.rs`); and Cargo dependencies inherit
+# `bytes`/`futures`/`log`/`thiserror` (2.x) from `[workspace.dependencies]`.
+# Re-apply when syncing.
 [package]
 name = "meow-lwip"
 version.workspace = true
@@ -55,10 +57,10 @@ path = "rust/lib.rs"
 libc-malloc = []
 
 [dependencies]
-bytes = "1"
-futures = "0.3"
-log = "0.4"
-thiserror = "1"
+bytes = { workspace = true }
+futures = { workspace = true }
+log = { workspace = true }
+thiserror = { workspace = true }
 tokio = { version = "1", features = [
   "sync",
   "io-util",

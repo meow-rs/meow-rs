@@ -40,7 +40,7 @@ tokio-util = { workspace = true, features = ["io"] }
 
 # The relay splices socket-to-socket traffic (`relay::splice`).
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [[bench]]
 name = "udp_bench"

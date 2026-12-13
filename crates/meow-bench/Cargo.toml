@@ -24,12 +24,12 @@ rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 x25519-dalek = { workspace = true }
 base64 = { workspace = true }
-rcgen = "0.13"
+rcgen = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # RLIMIT_NOFILE raise in `raise_nofile_limit` — conn-heavy workloads need more
 # than the macOS default soft cap of 256.
-libc = "0.2"
+libc = { workspace = true }
 
 [lints]
 workspace = true

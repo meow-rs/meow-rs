@@ -128,7 +128,7 @@ meow-transport = { workspace = true, features = ["tls", "ws"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true, optional = true }
 yamux = { workspace = true, optional = true }
-h2 = { version = "0.4", optional = true }
+h2 = { workspace = true, optional = true }
 meow-anytls = { workspace = true, optional = true }
 # Vendored boringtun 0.7.1 noise module with ring replaced by RustCrypto
 # (`meow-wireguard`), and the smoltcp userspace stack it encrypts for —
@@ -146,7 +146,7 @@ quiche = { workspace = true, optional = true }
 # and the Snell / VMess / VLESS-encryption record AEAD (`src/aead.rs`). Same
 # `boring` crate (and vendored library) meow-transport links.
 boring = { workspace = true, optional = true }
-zeroize = { version = "1.9", optional = true }
+zeroize = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 shadowsocks = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
@@ -160,8 +160,7 @@ base64 = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
-socket2 = { workspace = true }
-libc = "0.2"
+libc = { workspace = true }
 smol_str = { workspace = true }
 smallvec = { workspace = true }
 http = { workspace = true }
@@ -177,7 +176,7 @@ ctr = { workspace = true, optional = true }
 # Pinned exactly: `psl` republishes the embedded public-suffix list on a
 # near-daily cadence, so a caret range would auto-resolve to releases only
 # hours old. Bump deliberately.
-psl = { version = "=2.1.232", optional = true }
+psl = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
@@ -188,8 +187,8 @@ meow-anytls = { workspace = true, features = ["server"] }
 meow-trie = { workspace = true }
 # `reality`: the REALITY leg of `xray_server_docker_integration`.
 meow-transport = { workspace = true, features = ["xhttp", "reality"] }
-rcgen = "0.13"
-http = "1"
+rcgen = { workspace = true }
+http = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 sha2 = { workspace = true }
