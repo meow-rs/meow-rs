@@ -67,6 +67,14 @@ pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
         None
     }
 
+    fn has_owned_tcp_stream(&self) -> bool {
+        false
+    }
+
+    fn into_tcp_stream(self: Box<Self>) -> Option<Box<tokio::net::TcpStream>> {
+        None
+    }
+
     /// The owned-`Bytes` write path of this connection, if it has one —
     /// the write-side counterpart of [`Self::tcp_stream`]. Writers that
     /// must copy a `&[u8]` into their own framing anyway keep the default
@@ -81,12 +89,28 @@ impl ProxyConn for tokio::net::TcpStream {
     fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
         Some(self)
     }
+
+    fn has_owned_tcp_stream(&self) -> bool {
+        true
+    }
+
+    fn into_tcp_stream(self: Box<Self>) -> Option<Box<tokio::net::TcpStream>> {
+        Some(self)
+    }
 }
 
 // Impl for Box<dyn ProxyConn>
 impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
     fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
         (**self).tcp_stream()
+    }
+
+    fn has_owned_tcp_stream(&self) -> bool {
+        (**self).has_owned_tcp_stream()
+    }
+
+    fn into_tcp_stream(self: Box<Self>) -> Option<Box<tokio::net::TcpStream>> {
+        (*self).into_tcp_stream()
     }
 
     fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {

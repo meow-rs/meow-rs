@@ -108,16 +108,34 @@ pub fn new_nat_table() -> NatTable {
 /// totals, its proxy's and the traffic ledger's, as the TCP relay counts a
 /// stream. Wraps the conn rather than the relay loops because the NAT
 /// table's replies are read outside the crate (the mobile FFIs read
-/// `UdpSession::conn`). Costs each datagram one more boxed future
-/// (`async_trait`) than the bare conn.
+/// `UdpSession::conn`). Forwards [`meow_common::PollPacketConn`] so
+/// synchronous-poll callers pay no boxed future per datagram.
 struct CountedPacketConn {
-    conn: Box<dyn ProxyPacketConn>,
+    conn: Arc<dyn ProxyPacketConn>,
+    fast: Option<Arc<dyn meow_common::PollPacketConn>>,
     stats: Arc<Statistics>,
     counters: Arc<ConnCounters>,
     id: Option<uuid::Uuid>,
 }
 
 impl CountedPacketConn {
+    fn new(
+        conn: Box<dyn ProxyPacketConn>,
+        stats: Arc<Statistics>,
+        id: Option<uuid::Uuid>,
+        counters: Arc<ConnCounters>,
+    ) -> Self {
+        let conn: Arc<dyn ProxyPacketConn> = Arc::from(conn);
+        let fast = Arc::clone(&conn).poll_packet_conn();
+        Self {
+            conn,
+            fast,
+            stats,
+            counters,
+            id,
+        }
+    }
+
     async fn until_closed<T>(
         &self,
         io: impl std::future::Future<Output = meow_common::Result<T>>,
@@ -155,6 +173,16 @@ impl ProxyPacketConn for CountedPacketConn {
         self.conn.close()
     }
 
+    async fn writes_quiesced(&self) {
+        self.conn.writes_quiesced().await;
+    }
+
+    fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn meow_common::PollPacketConn>> {
+        self.fast
+            .is_some()
+            .then_some(self as Arc<dyn meow_common::PollPacketConn>)
+    }
+
     fn controller_closed(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         if self.id.is_some() {
             Box::pin(self.counters.closed())
@@ -169,6 +197,71 @@ impl ProxyPacketConn for CountedPacketConn {
 
     fn udp_target_is_delegated(&self) -> bool {
         self.conn.udp_target_is_delegated()
+    }
+}
+
+impl meow_common::PollPacketConn for CountedPacketConn {
+    fn poll_read_packet(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<meow_common::Result<(usize, SocketAddr)>> {
+        if self.id.is_some() && self.counters.is_closed() {
+            return std::task::Poll::Ready(Err(std::io::Error::from(
+                std::io::ErrorKind::ConnectionAborted,
+            )
+            .into()));
+        }
+        let fast = self.fast.as_ref().expect("poll_packet_conn checked fast");
+        match fast.poll_read_packet(cx, buf) {
+            std::task::Poll::Ready(res) => {
+                if let Ok((n, _)) = &res {
+                    self.stats.record_download(&self.counters, *n as Int);
+                }
+                std::task::Poll::Ready(res)
+            }
+            std::task::Poll::Pending => {
+                if self.id.is_some() && self.counters.register_close_waker(0, cx.waker()) {
+                    return std::task::Poll::Ready(Err(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionAborted,
+                    )
+                    .into()));
+                }
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    fn poll_write_packet(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+        addr: &SocketAddr,
+    ) -> std::task::Poll<meow_common::Result<usize>> {
+        if self.id.is_some() && self.counters.is_closed() {
+            return std::task::Poll::Ready(Err(std::io::Error::from(
+                std::io::ErrorKind::ConnectionAborted,
+            )
+            .into()));
+        }
+        let fast = self.fast.as_ref().expect("poll_packet_conn checked fast");
+        match fast.poll_write_packet(cx, buf, addr) {
+            std::task::Poll::Ready(res) => {
+                if let Ok(n) = &res {
+                    self.stats.record_upload(&self.counters, *n as Int);
+                }
+                std::task::Poll::Ready(res)
+            }
+            std::task::Poll::Pending => {
+                if self.id.is_some() && self.counters.register_close_waker(1, cx.waker()) {
+                    return std::task::Poll::Ready(Err(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionAborted,
+                    )
+                    .into()));
+                }
+                std::task::Poll::Pending
+            }
+        }
     }
 }
 
@@ -341,12 +434,12 @@ impl TunnelInner {
             self.stats
                 .begin_udp_flow(leaf, || via, request, (rule_name, rule_payload), groups);
         Ok((
-            Box::new(CountedPacketConn {
+            Box::new(CountedPacketConn::new(
                 conn,
-                stats: Arc::clone(&self.stats),
+                Arc::clone(&self.stats),
                 id,
                 counters,
-            }),
+            )),
             id,
         ))
     }
@@ -2269,5 +2362,86 @@ mod tests {
             .expect("second read delivers");
         assert_eq!(&buf[..n], b"pong");
         assert_eq!(stats.snapshot(), (0, 4));
+    }
+
+    #[tokio::test]
+    async fn counted_poll_packet_conn_wakes_immediately_on_controller_close() {
+        struct PendingPollConn;
+        #[async_trait::async_trait]
+        impl ProxyPacketConn for PendingPollConn {
+            async fn read_packet(
+                &self,
+                _buf: &mut [u8],
+            ) -> meow_common::Result<(usize, SocketAddr)> {
+                std::future::pending().await
+            }
+            async fn write_packet(
+                &self,
+                _buf: &[u8],
+                _addr: &SocketAddr,
+            ) -> meow_common::Result<usize> {
+                std::future::pending().await
+            }
+            fn local_addr(&self) -> meow_common::Result<SocketAddr> {
+                Ok("127.0.0.1:0".parse().unwrap())
+            }
+            fn close(&self) -> meow_common::Result<()> {
+                Ok(())
+            }
+            fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn meow_common::PollPacketConn>> {
+                Some(self)
+            }
+        }
+        impl meow_common::PollPacketConn for PendingPollConn {
+            fn poll_read_packet(
+                &self,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut [u8],
+            ) -> std::task::Poll<meow_common::Result<(usize, SocketAddr)>> {
+                std::task::Poll::Pending
+            }
+            fn poll_write_packet(
+                &self,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+                _addr: &SocketAddr,
+            ) -> std::task::Poll<meow_common::Result<usize>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        let stats = Arc::new(Statistics::new());
+        let meta = Metadata {
+            network: meow_common::Network::Udp,
+            dst_port: 443,
+            host: "example.com".into(),
+            ..Default::default()
+        };
+        let (id, counters) =
+            stats.begin_udp_flow("DIRECT", || None, &meta, ("MATCH", ""), std::iter::empty());
+        let id = id.expect("tracked UDP flow id");
+        let counted: Arc<dyn ProxyPacketConn> = Arc::new(CountedPacketConn::new(
+            Box::new(PendingPollConn),
+            Arc::clone(&stats),
+            Some(id),
+            counters,
+        ));
+        let fast = counted.poll_packet_conn().expect("forwards PollPacketConn");
+
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            std::future::poll_fn(|cx| fast.poll_read_packet(cx, &mut buf)).await
+        });
+        tokio::task::yield_now().await;
+        stats.close_connection(id);
+        let err = tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("parked poll_read_packet must wake on controller close")
+            .unwrap()
+            .expect_err("closed flow must return ConnectionAborted");
+        assert!(matches!(
+            err,
+            meow_common::MeowError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::ConnectionAborted
+        ));
     }
 }

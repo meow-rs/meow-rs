@@ -126,11 +126,21 @@ pub mod kcptun;
 /// we use (`TcpStream`, `TlsStream`, `WsStream`) are `Sync`; the bound
 /// adds no real restriction in practice.
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync + Any {
+    fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn into_any(self: Box<Self>) -> Box<dyn Any>;
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + Any> Stream for T {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
 }

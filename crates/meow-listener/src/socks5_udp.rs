@@ -45,17 +45,13 @@ const NAT_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// Per-session client→upstream queue. Datagrams arriving while a session is
 /// still establishing (resolve + route + `dial_udp`) queue here; overflow is
 /// dropped (UDP semantics — the client retries).
-const SESSION_QUEUE: usize = 64;
-/// Bound on concurrent outbound sessions per association. A unique-tuple
-/// flood must not grow the NAT map without bound; at the cap the
-/// least-recently-active session is evicted (same LRU-idle policy the
-/// sweeper applies on a timer).
+const SESSION_QUEUE: usize = 512;
 const MAX_SESSIONS: usize = 1024;
-/// Inline reply-frame capacity: the datagram shape that stayed inline for an
-/// IPv4/Literal source (1500 B including its 10-byte header) plus the largest
-/// ATYP_DOMAIN header RFC 1928 can carry (262 B). Name-bound replies must not
-/// become a heap allocation per datagram merely because their source is a name.
+const MAX_UDP_HEADER: usize = 262;
+const REPLY_BUF_SIZE: usize = 65_536;
+#[cfg(test)]
 const UDP_FRAME_INLINE_CAP: usize = 1762;
+#[cfg(test)]
 type UdpFrame = SmallVec<[u8; UDP_FRAME_INLINE_CAP]>;
 
 /// NAT key for a per-destination session. Literal-IP destinations key by
@@ -121,6 +117,7 @@ pub async fn handle_udp_associate(
     // address we hand back is reachable by the client.
     let local_ip = control.local_addr()?.ip();
     let relay = Arc::new(UdpSocket::bind(SocketAddr::new(local_ip, 0)).await?);
+    meow_common::enlarge_udp_recv_buffer(&relay);
     // `listeners[].routing-mark` — the relay binds per association, so the
     // listen socket's mark cannot reach it; apply before the reply goes
     // out so every relayed datagram carries it. Same failure contract as
@@ -283,7 +280,7 @@ fn handle_client_datagram_metered(
     if dst_ip.is_none() && host.is_empty() {
         return Err("UDP request with neither IP nor domain".into());
     }
-    let host = Metadata::lower_host(&host);
+    let host = Metadata::lower_host(host);
     let payload = &datagram[data_off..];
     // The destination the client claimed, captured before
     // `pre_handle_metadata` can clear `dst_ip` on a fake-IP rewrite: a
@@ -671,13 +668,25 @@ async fn run_session(
         .domain_udp_target()
         .filter(|_| claimed.is_none())
         .map(|(host, _)| host.clone());
+    let fast_conn = Arc::clone(&conn).poll_packet_conn();
     let mut reply_task = tokio::spawn({
         let conn = Arc::clone(&conn);
+        let fast_rd = fast_conn.as_ref().map(Arc::clone);
         let last_activity_ms = Arc::clone(&last_activity_ms);
         async move {
-            let mut rbuf = vec![0u8; 65535];
-            while let Ok((m, src)) = conn.read_packet(&mut rbuf).await {
-                let mut out: UdpFrame = SmallVec::new();
+            let mut rbuf = vec![0u8; REPLY_BUF_SIZE];
+            loop {
+                let read_res = if let Some(fast) = &fast_rd {
+                    std::future::poll_fn(|cx| {
+                        fast.poll_read_packet(cx, &mut rbuf[MAX_UDP_HEADER..])
+                    })
+                    .await
+                } else {
+                    conn.read_packet(&mut rbuf[MAX_UDP_HEADER..]).await
+                };
+                let Ok((m, src)) = read_res else {
+                    break;
+                };
                 let src_ip = src.ip().to_canonical();
                 let reply_match_ip = if target_delegated {
                     conn.local_udp_destination(dst_addr)
@@ -693,33 +702,30 @@ async fn run_session(
                         None => Some(dst_addr.ip().to_canonical()),
                     }
                 };
-                match (fake_ip, &reply_host) {
-                    // With local evidence of the dialed peer, restore the
-                    // fake-IP source only for that peer. Without evidence the
-                    // association itself is the attribution: a concrete wire
-                    // source may be an alternate STUN address, but echoing it
-                    // back to a fake-IP client blackholes the flow, so restore
-                    // the claimed fake source instead.
+                let hdr_len = match (fake_ip, &reply_host) {
                     (Some(fake), _) if reply_match_ip.is_none_or(|ip| src_ip == ip) => {
-                        encode_udp_header(&mut out, &SocketAddr::new(fake, src.port()));
+                        prepend_udp_header(
+                            &mut rbuf[..MAX_UDP_HEADER],
+                            &SocketAddr::new(fake, src.port()),
+                        )
                     }
-                    // A bound protocol without per-packet source addresses
-                    // can report the name association's wildcard placeholder.
-                    // That absence of wire truth is what the domain form
-                    // restores; a concrete source is preserved instead.
                     (_, Some(host)) if src_ip.is_unspecified() => {
-                        encode_udp_domain_header(&mut out, host, src.port());
+                        prepend_udp_domain_header(&mut rbuf[..MAX_UDP_HEADER], host, src.port())
                     }
-                    // A fake-IP client cannot use a wildcard source, but a
-                    // bound conn's unspecified source is known to mean the
-                    // single association target rather than a foreign sender.
-                    (Some(fake), _) if src_ip.is_unspecified() => {
-                        encode_udp_header(&mut out, &SocketAddr::new(fake, src.port()));
+                    (Some(fake), _) if src_ip.is_unspecified() => prepend_udp_header(
+                        &mut rbuf[..MAX_UDP_HEADER],
+                        &SocketAddr::new(fake, src.port()),
+                    ),
+                    _ => prepend_udp_header(&mut rbuf[..MAX_UDP_HEADER], &src),
+                };
+                if let Err(e) = relay
+                    .send_to(&rbuf[MAX_UDP_HEADER - hdr_len..MAX_UDP_HEADER + m], client)
+                    .await
+                {
+                    if is_transient_reply_send_error(&e) {
+                        debug!("SOCKS5 UDP reply datagram dropped ({} B): {e}", hdr_len + m);
+                        continue;
                     }
-                    _ => encode_udp_header(&mut out, &src),
-                }
-                out.extend_from_slice(&rbuf[..m]);
-                if relay.send_to(&out, client).await.is_err() {
                     break;
                 }
                 last_activity_ms.store(
@@ -731,48 +737,44 @@ async fn run_session(
     });
     let _reply_guard = AbortOnDrop(reply_task.abort_handle());
 
-    // The writer owns the send side. Selecting on the whole future (rather
-    // than awaiting write_packet inside the select! arms) ensures that a
-    // pending write is cancelled — and the poisoned conn is closed — when
-    // either external condition fires first. Any payloads still queued in
-    // `rx` are discarded along with the session; UDP callers retry on the
-    // next datagram. The reader owns its read future across writes,
-    // including reads of partially consumed stream frames.
     let writer = async {
         loop {
             match rx.recv().await {
                 None => {
-                    // All senders dropped — session evicted from the NAT
-                    // table. Normal exit; no re-dial needed.
                     debug!(
                         "SOCKS5 UDP session to {dst_addr}: sender queue closed; session evicted"
                     );
                     break;
                 }
-                Some(queued) => match conn.write_packet(&queued.bytes, &dst_addr).await {
-                    Ok(n) if n == queued.bytes.len() => {
-                        last_activity_ms.store(
-                            monotonic_ms() as meow_common::atomic::Uint,
-                            Ordering::Relaxed,
-                        );
+                Some(queued) => {
+                    let write_res = if let Some(fast) = &fast_conn {
+                        std::future::poll_fn(|cx| {
+                            fast.poll_write_packet(cx, &queued.bytes, &dst_addr)
+                        })
+                        .await
+                    } else {
+                        conn.write_packet(&queued.bytes, &dst_addr).await
+                    };
+                    match write_res {
+                        Ok(n) if n == queued.bytes.len() => {
+                            last_activity_ms.store(
+                                monotonic_ms() as meow_common::atomic::Uint,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        Ok(n) => {
+                            debug!(
+                                "SOCKS5 UDP session to {dst_addr}: short upstream write {n}/{}; next datagram re-dials",
+                                queued.bytes.len()
+                            );
+                            break;
+                        }
+                        Err(e) => {
+                            debug!("SOCKS5 UDP session to {dst_addr}: upstream write: {e}; next datagram re-dials");
+                            break;
+                        }
                     }
-                    Ok(n) => {
-                        // Short writes are not expected from any current
-                        // ProxyPacketConn implementation (datagram
-                        // semantics: the frame is either accepted whole or
-                        // rejected), but the trait contract allows it.
-                        // Retire the session; the next datagram re-dials.
-                        debug!(
-                            "SOCKS5 UDP session to {dst_addr}: short upstream write {n}/{}; next datagram re-dials",
-                            queued.bytes.len()
-                        );
-                        break;
-                    }
-                    Err(e) => {
-                        debug!("SOCKS5 UDP session to {dst_addr}: upstream write: {e}; next datagram re-dials");
-                        break;
-                    }
-                },
+                }
             }
         }
     };
@@ -820,11 +822,10 @@ async fn write_associate_reply(control: &mut TcpStream, bnd: SocketAddr) -> io::
 /// Parse a SOCKS5 UDP request header (RFC 1928 §7):
 /// `RSV(2) FRAG(1) ATYP DST.ADDR DST.PORT DATA`. Returns
 /// `(dst_ip, host, port, data_offset)` — exactly one of `dst_ip`/`host` is set.
-fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, String, u16, usize), String> {
+fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, &str, u16, usize), String> {
     if buf.len() < 4 {
         return Err("short UDP request".into());
     }
-    // RSV(2) ignored. FRAG must be 0 — we don't reassemble fragments.
     if buf[2] != 0 {
         return Err("fragmented UDP datagram not supported".into());
     }
@@ -837,7 +838,7 @@ fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, String, u16, usize),
             }
             let ip = IpAddr::from([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
             pos += 4;
-            (Some(ip), String::new())
+            (Some(ip), "")
         }
         ATYP_IPV6 => {
             if buf.len() < pos + 16 + 2 {
@@ -846,7 +847,7 @@ fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, String, u16, usize),
             let mut o = [0u8; 16];
             o.copy_from_slice(&buf[pos..pos + 16]);
             pos += 16;
-            (Some(IpAddr::from(o)), String::new())
+            (Some(IpAddr::from(o)), "")
         }
         ATYP_DOMAIN => {
             let dlen = *buf.get(4).ok_or("missing domain length")? as usize;
@@ -856,13 +857,9 @@ fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, String, u16, usize),
             }
             let host = std::str::from_utf8(&buf[pos..pos + dlen])
                 .map_err(|_| "non-utf8 domain".to_string())?;
-            // A name the rules match differently from how a peer parses
-            // it (`a@evil.com`, `evil.com/x`) is dropped here, before it
-            // can claim the association or spawn a session (issue #734).
             if !meow_common::is_valid_host(host) {
                 return Err(format!("domain {host:?} is not a hostname"));
             }
-            let host = host.to_string();
             pos += dlen;
             (None, host)
         }
@@ -873,10 +870,66 @@ fn parse_udp_request(buf: &[u8]) -> Result<(Option<IpAddr>, String, u16, usize),
     Ok((dst_ip, host, port, pos))
 }
 
-/// Encode a SOCKS5 UDP reply header for `addr` (RFC 1928 §7):
-/// `RSV(2)=0 FRAG(1)=0 ATYP SRC.ADDR SRC.PORT`. DATA is appended by the caller.
+fn prepend_udp_header(headroom: &mut [u8], addr: &SocketAddr) -> usize {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            let start = headroom.len() - 10;
+            let slot = &mut headroom[start..];
+            slot[0] = 0;
+            slot[1] = 0;
+            slot[2] = 0;
+            slot[3] = ATYP_IPV4;
+            slot[4..8].copy_from_slice(&v4.octets());
+            slot[8..10].copy_from_slice(&addr.port().to_be_bytes());
+            10
+        }
+        IpAddr::V6(v6) => {
+            let start = headroom.len() - 22;
+            let slot = &mut headroom[start..];
+            slot[0] = 0;
+            slot[1] = 0;
+            slot[2] = 0;
+            slot[3] = ATYP_IPV6;
+            slot[4..20].copy_from_slice(&v6.octets());
+            slot[20..22].copy_from_slice(&addr.port().to_be_bytes());
+            22
+        }
+    }
+}
+
+fn prepend_udp_domain_header(headroom: &mut [u8], host: &str, port: u16) -> usize {
+    let hb = host.as_bytes();
+    let len = 7 + hb.len();
+    let start = headroom.len() - len;
+    let slot = &mut headroom[start..];
+    slot[0] = 0;
+    slot[1] = 0;
+    slot[2] = 0;
+    slot[3] = ATYP_DOMAIN;
+    slot[4] = hb.len() as u8;
+    slot[5..5 + hb.len()].copy_from_slice(hb);
+    slot[5 + hb.len()..7 + hb.len()].copy_from_slice(&port.to_be_bytes());
+    len
+}
+
+fn is_transient_reply_send_error(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(10040) {
+        return true;
+    }
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
+    )
+}
+
+#[cfg(test)]
 fn encode_udp_header<const N: usize>(out: &mut SmallVec<[u8; N]>, addr: &SocketAddr) {
-    out.extend_from_slice(&[0, 0, 0]); // RSV(2) + FRAG(1)
+    out.extend_from_slice(&[0, 0, 0]);
     match addr.ip() {
         IpAddr::V4(v4) => {
             out.push(ATYP_IPV4);
@@ -890,6 +943,7 @@ fn encode_udp_header<const N: usize>(out: &mut SmallVec<[u8; N]>, addr: &SocketA
     out.extend_from_slice(&addr.port().to_be_bytes());
 }
 
+#[cfg(test)]
 fn encode_udp_domain_header(out: &mut UdpFrame, host: &str, port: u16) {
     out.extend_from_slice(&[0, 0, 0, ATYP_DOMAIN, host.len() as u8]);
     out.extend_from_slice(host.as_bytes());
@@ -1862,7 +1916,7 @@ dns:
         assert_eq!(relay, assoc.relay.local_addr().unwrap());
         let (source, host, port, offset) = parse_udp_request(&packet).unwrap();
         eprintln!("bound UDP write={write:?}, reply=({source:?}, {host:?}, {port})");
-        assert_eq!((source, host.as_str(), port), (None, HOST, PORT));
+        assert_eq!((source, host, port), (None, HOST, PORT));
         assert_eq!(&packet[offset..], b"bound");
         assert_no_dns_query(&dns);
     }
@@ -3235,7 +3289,8 @@ dns:
                 "writer never consumed the parked datagram"
             );
             for i in 0..SESSION_QUEUE {
-                let payload = vec![b'q', i as u8];
+                let idx = (i as u16).to_be_bytes();
+                let payload = [b'q', idx[0], idx[1]];
                 handle_client_datagram(
                     &inner,
                     &relay,
@@ -3251,13 +3306,11 @@ dns:
                 0,
                 "queue must be full"
             );
-            // Five more datagrams: all dropped, session alive.
             for _ in 0..5 {
                 handle_client_datagram(&inner, &relay, &mut nat, &packet(b"x"), client, &inbound)
                     .unwrap();
             }
             write_open.send(true).unwrap();
-            // The parked write + the 64 queued drain; the 5 extras are gone.
             let want_total = 3 + 1 + SESSION_QUEUE;
             assert!(
                 eventually(Duration::from_secs(2), || {
@@ -3267,9 +3320,13 @@ dns:
                 "queue must drain exactly its capacity, extras dropped"
             );
             let recorded = writes.lock().unwrap();
+            let last_idx = ((SESSION_QUEUE - 1) as u16).to_be_bytes();
             assert_eq!(recorded[3].as_slice(), b"parked");
-            assert_eq!(recorded[4].as_slice(), b"q\x00".as_slice());
-            assert_eq!(recorded[4 + SESSION_QUEUE - 1].as_slice(), &[b'q', 63]);
+            assert_eq!(recorded[4].as_slice(), b"q\x00\x00".as_slice());
+            assert_eq!(
+                recorded[4 + SESSION_QUEUE - 1].as_slice(),
+                &[b'q', last_idx[0], last_idx[1]]
+            );
             assert!(
                 nat.contains_key(&key),
                 "a full queue must not kill the session"
@@ -3519,5 +3576,26 @@ dns:
         })
         .await
         .expect("session termination test timed out");
+    }
+
+    #[test]
+    fn prepend_udp_headers_match_wire_layout() {
+        let mut headroom = [0xAAu8; MAX_UDP_HEADER];
+        let v4: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let n4 = prepend_udp_header(&mut headroom, &v4);
+        assert_eq!(n4, 10);
+        let (ip, host, port, off) = parse_udp_request(&headroom[MAX_UDP_HEADER - n4..]).unwrap();
+        assert_eq!((ip, host, port, off), (Some(v4.ip()), "", 5353, 10));
+
+        let v6: SocketAddr = "[::1]:8443".parse().unwrap();
+        let n6 = prepend_udp_header(&mut headroom, &v6);
+        assert_eq!(n6, 22);
+        let (ip, host, port, off) = parse_udp_request(&headroom[MAX_UDP_HEADER - n6..]).unwrap();
+        assert_eq!((ip, host, port, off), (Some(v6.ip()), "", 8443, 22));
+
+        let nd = prepend_udp_domain_header(&mut headroom, "example.com", 443);
+        assert_eq!(nd, 7 + "example.com".len());
+        let (ip, host, port, off) = parse_udp_request(&headroom[MAX_UDP_HEADER - nd..]).unwrap();
+        assert_eq!((ip, host, port, off), (None, "example.com", 443, nd));
     }
 }

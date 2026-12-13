@@ -22,6 +22,18 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// Wraps a transport-layer stream as a `ProxyConn`.
 pub struct StreamConn(pub Box<dyn Stream>);
 
+impl StreamConn {
+    pub fn boxed(stream: Box<dyn Stream>) -> Box<dyn ProxyConn> {
+        if (*stream).as_any().is::<tokio::net::TcpStream>() {
+            <dyn Stream>::into_any(stream)
+                .downcast::<tokio::net::TcpStream>()
+                .expect("checked TcpStream TypeId")
+        } else {
+            Box::new(Self(stream))
+        }
+    }
+}
+
 impl AsyncRead for StreamConn {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -41,6 +53,18 @@ impl AsyncWrite for StreamConn {
         Pin::new(&mut self.0).poll_write(cx, buf)
     }
 
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.0).poll_flush(cx)
     }
@@ -52,4 +76,18 @@ impl AsyncWrite for StreamConn {
 
 impl Unpin for StreamConn {}
 
-impl ProxyConn for StreamConn {}
+impl ProxyConn for StreamConn {
+    fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        (*self.0).as_any().downcast_ref::<tokio::net::TcpStream>()
+    }
+
+    fn has_owned_tcp_stream(&self) -> bool {
+        (*self.0).as_any().is::<tokio::net::TcpStream>()
+    }
+
+    fn into_tcp_stream(self: Box<Self>) -> Option<Box<tokio::net::TcpStream>> {
+        <dyn Stream>::into_any(self.0)
+            .downcast::<tokio::net::TcpStream>()
+            .ok()
+    }
+}

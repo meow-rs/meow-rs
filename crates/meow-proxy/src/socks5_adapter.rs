@@ -477,10 +477,9 @@ async fn drain_socks5_addr<S: tokio::io::AsyncRead + Unpin>(
             )));
         }
     };
-    // addr bytes + 2-byte port
-    let mut discard = vec![0u8; addr_len + 2];
+    let mut discard = [0u8; 257];
     stream
-        .read_exact(&mut discard)
+        .read_exact(&mut discard[..addr_len + 2])
         .await
         .map_err(MeowError::Io)?;
     Ok(())
@@ -565,11 +564,15 @@ async fn read_relay_addr<S: tokio::io::AsyncRead + Unpin>(
                     "socks5: empty domain in UDP associate reply".into(),
                 ));
             }
-            let mut dbuf = vec![0u8; len[0] as usize + 2];
-            stream.read_exact(&mut dbuf).await.map_err(MeowError::Io)?;
-            let host = std::str::from_utf8(&dbuf[..len[0] as usize])
+            let dlen = len[0] as usize;
+            let mut dbuf = [0u8; 257];
+            stream
+                .read_exact(&mut dbuf[..dlen + 2])
+                .await
+                .map_err(MeowError::Io)?;
+            let host = std::str::from_utf8(&dbuf[..dlen])
                 .map_err(|_| MeowError::Proxy("socks5: non-utf8 bound domain".into()))?;
-            let port = u16::from_be_bytes([dbuf[len[0] as usize], dbuf[len[0] as usize + 1]]);
+            let port = u16::from_be_bytes([dbuf[dlen], dbuf[dlen + 1]]);
             Ok(RelayAddr::Domain {
                 host: smol_str::SmolStr::new(host),
                 port,
@@ -616,6 +619,76 @@ fn encode_udp_header_domain(out: &mut UdpFrame, host: &str, port: u16) {
     out.push(u8::try_from(host.len()).expect("domain length validated at dial"));
     out.extend_from_slice(host.as_bytes());
     out.extend_from_slice(&port.to_be_bytes());
+}
+
+#[cfg(unix)]
+fn encode_udp_header_buf(
+    buf: &mut [u8; 262],
+    write_target: Option<&(SmolStr, u16)>,
+    addr: &SocketAddr,
+) -> usize {
+    buf[0] = 0;
+    buf[1] = 0;
+    buf[2] = 0;
+    if let Some((host, port)) = write_target {
+        let hb = host.as_bytes();
+        buf[3] = ATYP_DOMAIN;
+        buf[4] = u8::try_from(hb.len()).expect("domain length validated at dial");
+        buf[5..5 + hb.len()].copy_from_slice(hb);
+        buf[5 + hb.len()..7 + hb.len()].copy_from_slice(&port.to_be_bytes());
+        7 + hb.len()
+    } else {
+        match addr.ip() {
+            IpAddr::V4(v4) => {
+                buf[3] = ATYP_IPV4;
+                buf[4..8].copy_from_slice(&v4.octets());
+                buf[8..10].copy_from_slice(&addr.port().to_be_bytes());
+                10
+            }
+            IpAddr::V6(v6) => {
+                buf[3] = ATYP_IPV6;
+                buf[4..20].copy_from_slice(&v6.octets());
+                buf[20..22].copy_from_slice(&addr.port().to_be_bytes());
+                22
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_vectored_connected_udp(
+    socket: &UdpSocket,
+    hdr: &[u8],
+    data: &[u8],
+) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let mut iov = [
+        libc::iovec {
+            iov_base: hdr.as_ptr().cast_mut().cast(),
+            iov_len: hdr.len(),
+        },
+        libc::iovec {
+            iov_base: data.as_ptr().cast_mut().cast(),
+            iov_len: data.len(),
+        },
+    ];
+    // SAFETY: zeroed msghdr is valid on all Unix targets (including musl's padded struct);
+    // iov slices remain borrowed for the synchronous sendmsg syscall on the connected UDP fd.
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = iov.as_mut_ptr();
+        msg.msg_iovlen = 2 as _;
+        loop {
+            let rc = libc::sendmsg(socket.as_raw_fd(), &msg, 0);
+            if rc >= 0 {
+                return Ok(rc as usize);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
 }
 
 /// Whether two wire domain names are the same DNS name. DNS comparisons are
@@ -767,7 +840,7 @@ impl ProxyAdapter for Socks5Adapter {
             metadata.dst_port,
         )
         .await?;
-        Ok(Box::new(StreamConn(stream)))
+        Ok(StreamConn::boxed(stream))
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
@@ -891,8 +964,9 @@ impl ProxyAdapter for Socks5Adapter {
                 Err(e) => return Err(map_err(&target, e)),
             };
             debug!("socks5: UDP chained to relay {bound} via {}", self.addr_str);
+            let fast = Arc::clone(&conn).poll_packet_conn();
             return Ok(Box::new(Socks5UdpConn {
-                transport: Socks5UdpTransport::Chained(conn),
+                transport: Socks5UdpTransport::Chained { conn, fast },
                 relay: bound,
                 write_target,
                 _control: ControlGuard::spawn(control),
@@ -943,7 +1017,7 @@ impl ProxyAdapter for Socks5Adapter {
                 metadata.dst_port,
             )
             .await?;
-            return Ok(Box::new(StreamConn(stream)));
+            return Ok(StreamConn::boxed(stream));
         }
         self.run_handshake(
             &mut stream,
@@ -997,84 +1071,84 @@ impl Drop for ControlGuard {
 /// `dial_udp` association under `dialer-proxy`.
 enum Socks5UdpTransport {
     Raw(UdpSocket),
-    Chained(Arc<dyn ProxyPacketConn>),
+    Chained {
+        conn: Arc<dyn ProxyPacketConn>,
+        fast: Option<Arc<dyn meow_common::PollPacketConn>>,
+    },
 }
 
 struct Socks5UdpConn {
     transport: Socks5UdpTransport,
-    /// The advertised relay endpoint: chained datagrams are written to it
-    /// and chained reads are filtered against it (connected-socket parity).
-    /// A [`UdpTarget::Name`] is bound by the front — reads use the front
-    /// conn's actual-write evidence when it exists and otherwise degrade to
-    /// port-only matching, since the wire source can legitimately differ
-    /// from any local resolution of the name (issue #657).
     relay: UdpTarget,
-    /// Set when this adapter fronts a domain-carrying association request:
-    /// every datagram's SOCKS5 DST field stamps the name instead of the
-    /// caller's addr arg.
     write_target: Option<(SmolStr, u16)>,
     _control: ControlGuard,
 }
 
+impl Socks5UdpConn {
+    fn chained_source_mismatch(&self, conn: &dyn ProxyPacketConn, outer_src: SocketAddr) -> bool {
+        let evidence = conn
+            .local_udp_destination(self.relay.write_dst())
+            .or(match self.relay {
+                UdpTarget::Addr(addr) => Some(addr),
+                UdpTarget::Name { .. } => None,
+            });
+        let unspecified = outer_src.ip().to_canonical().is_unspecified();
+        if let Some(peer) = evidence {
+            outer_src.ip().to_canonical() != peer.ip().to_canonical()
+                || outer_src.port() != peer.port()
+        } else if unspecified {
+            outer_src.port() != 0 && outer_src.port() != self.relay.port()
+        } else {
+            true
+        }
+    }
+
+    fn encode_chained_frame(&self, data: &[u8], addr: &SocketAddr) -> Result<UdpFrame> {
+        let mut pkt: UdpFrame = SmallVec::new();
+        if let Some((host, port)) = &self.write_target {
+            encode_udp_header_domain(&mut pkt, host, *port);
+        } else {
+            encode_udp_header(&mut pkt, addr);
+        }
+        pkt.extend_from_slice(data);
+        if pkt.len() > u16::MAX as usize {
+            return Err(MeowError::Proxy(format!(
+                "socks5 udp: {}B datagram exceeds the u16 frame limit",
+                pkt.len()
+            )));
+        }
+        Ok(pkt)
+    }
+}
+
 #[async_trait]
 impl ProxyPacketConn for Socks5UdpConn {
-    // No `local_udp_destination`: encoding an address in the SOCKS5 request
-    // does not attest where the remote proxy sent it. The chained relay
-    // filter uses the front transport's evidence or the literal relay
-    // endpoint instead.
     fn udp_target_is_delegated(&self) -> bool {
         self.write_target.is_some()
     }
 
+    fn poll_packet_conn(self: Arc<Self>) -> Option<Arc<dyn meow_common::PollPacketConn>> {
+        match &self.transport {
+            Socks5UdpTransport::Raw(_) | Socks5UdpTransport::Chained { fast: Some(_), .. } => {
+                Some(self as Arc<dyn meow_common::PollPacketConn>)
+            }
+            Socks5UdpTransport::Chained { fast: None, .. } => None,
+        }
+    }
+
+    async fn writes_quiesced(&self) {
+        if let Socks5UdpTransport::Chained { conn, .. } = &self.transport {
+            conn.writes_quiesced().await;
+        }
+    }
+
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        // A malformed relay datagram is per-datagram: it is already
-        // consumed from the transport, so skip it instead of letting one
-        // junk packet kill the whole association (mihomo propagates the
-        // decode error and tears the session down; dropping is strictly
-        // more resilient and matches this crate's SS arm).
         loop {
             let n = match &self.transport {
                 Socks5UdpTransport::Raw(socket) => socket.recv(buf).await.map_err(MeowError::Io)?,
-                Socks5UdpTransport::Chained(conn) => {
+                Socks5UdpTransport::Chained { conn, .. } => {
                     let (rn, outer_src) = conn.read_packet(buf).await?;
-                    // Per-packet fronts report the real wire source and can
-                    // deliver datagrams from arbitrary remotes — restore the
-                    // connected-socket filter the Raw arm has.  Bound conns
-                    // report `relay` or an unspecified addr (no source info);
-                    // unspecified skips the check rather than breaking them.
-                    // A `Name` relay was resolved by the front. When the
-                    // successful front conn exposes its actual write peer
-                    // (DIRECT's resolved pin), that evidence is stronger
-                    // than the port-only name check: the outer relay hop is
-                    // full IP+port again. The decoded target address inside
-                    // the SOCKS5 header is a different layer and remains
-                    // unenforced, so cross-port target replies still pass.
-                    let evidence =
-                        conn.local_udp_destination(self.relay.write_dst())
-                            .or(match self.relay {
-                                UdpTarget::Addr(addr) => Some(addr),
-                                UdpTarget::Name { .. } => None,
-                            });
-                    let unspecified = outer_src.ip().to_canonical().is_unspecified();
-                    let mismatch = if let Some(peer) = evidence {
-                        // A point-to-point relay has no cross-port outer
-                        // source. Even an unspecified bookkeeping address is
-                        // not evidence when the front says it wrote a
-                        // concrete peer; validate before synthetic-source
-                        // exemptions.
-                        outer_src.ip().to_canonical() != peer.ip().to_canonical()
-                            || outer_src.port() != peer.port()
-                    } else if unspecified {
-                        // A genuinely source-less front may only use the
-                        // association's bookkeeping port. A concrete source
-                        // without endpoint evidence is unverifiable and is
-                        // fail-closed: accepting it by port reopens LAN
-                        // spoofing on the relay port.
-                        outer_src.port() != 0 && outer_src.port() != self.relay.port()
-                    } else {
-                        true
-                    };
-                    if mismatch {
+                    if self.chained_source_mismatch(conn.as_ref(), outer_src) {
                         debug!(
                             "socks5 udp: dropped chained datagram from {outer_src} (expected {})",
                             self.relay
@@ -1096,30 +1170,33 @@ impl ProxyPacketConn for Socks5UdpConn {
     }
 
     async fn write_packet(&self, data: &[u8], addr: &SocketAddr) -> Result<usize> {
-        let mut pkt: UdpFrame = SmallVec::new();
-        if let Some((host, port)) = &self.write_target {
-            encode_udp_header_domain(&mut pkt, host, *port);
-        } else {
-            encode_udp_header(&mut pkt, addr);
-        }
-        pkt.extend_from_slice(data);
         match &self.transport {
             Socks5UdpTransport::Raw(socket) => {
-                socket.send(&pkt).await.map_err(MeowError::Io)?;
-            }
-            Socks5UdpTransport::Chained(conn) => {
-                // The wire destination is always the relay endpoint — the
-                // caller's `addr` already went inside the SOCKS5 header.
-                // For a `Name` relay the write dst is an advisory
-                // placeholder; the name-bound conn stamps its own target.
-                // Reject frames a stream-framed front could not carry
-                // (u16 length prefix) and verify datagram atomicity.
-                if pkt.len() > u16::MAX as usize {
-                    return Err(MeowError::Proxy(format!(
-                        "socks5 udp: {}B datagram exceeds the u16 frame limit",
-                        pkt.len()
-                    )));
+                #[cfg(unix)]
+                {
+                    let mut hdr = [0u8; 262];
+                    let hlen = encode_udp_header_buf(&mut hdr, self.write_target.as_ref(), addr);
+                    socket
+                        .async_io(tokio::io::Interest::WRITABLE, || {
+                            send_vectored_connected_udp(socket, &hdr[..hlen], data)
+                        })
+                        .await
+                        .map_err(MeowError::Io)?;
                 }
+                #[cfg(not(unix))]
+                {
+                    let mut pkt: UdpFrame = SmallVec::new();
+                    if let Some((host, port)) = &self.write_target {
+                        encode_udp_header_domain(&mut pkt, host, *port);
+                    } else {
+                        encode_udp_header(&mut pkt, addr);
+                    }
+                    pkt.extend_from_slice(data);
+                    socket.send(&pkt).await.map_err(MeowError::Io)?;
+                }
+            }
+            Socks5UdpTransport::Chained { conn, .. } => {
+                let pkt = self.encode_chained_frame(data, addr)?;
                 let n = conn.write_packet(&pkt, &self.relay.write_dst()).await?;
                 if n != pkt.len() {
                     return Err(MeowError::Proxy(format!(
@@ -1135,17 +1212,105 @@ impl ProxyPacketConn for Socks5UdpConn {
     fn local_addr(&self) -> Result<SocketAddr> {
         match &self.transport {
             Socks5UdpTransport::Raw(socket) => socket.local_addr().map_err(MeowError::Io),
-            Socks5UdpTransport::Chained(conn) => conn.local_addr(),
+            Socks5UdpTransport::Chained { conn, .. } => conn.local_addr(),
         }
     }
 
     fn close(&self) -> Result<()> {
-        // Closing the control conn ends the association server-side
-        // (RFC 1928 §7) — mihomo's `packetConn.Close()` does the same.
         self._control.0.abort();
         match &self.transport {
-            Socks5UdpTransport::Chained(conn) => conn.close(),
+            Socks5UdpTransport::Chained { conn, .. } => conn.close(),
             Socks5UdpTransport::Raw(_) => Ok(()),
+        }
+    }
+}
+
+impl meow_common::PollPacketConn for Socks5UdpConn {
+    fn poll_read_packet(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<Result<(usize, SocketAddr)>> {
+        loop {
+            let n = match &self.transport {
+                Socks5UdpTransport::Raw(socket) => {
+                    let mut rbuf = tokio::io::ReadBuf::new(buf);
+                    std::task::ready!(socket.poll_recv(cx, &mut rbuf)).map_err(MeowError::Io)?;
+                    rbuf.filled().len()
+                }
+                Socks5UdpTransport::Chained { conn, fast } => {
+                    let fast = fast.as_ref().expect("poll_packet_conn checked fast");
+                    let (rn, outer_src) = std::task::ready!(fast.poll_read_packet(cx, buf))?;
+                    if self.chained_source_mismatch(conn.as_ref(), outer_src) {
+                        debug!(
+                            "socks5 udp: dropped chained datagram from {outer_src} (expected {})",
+                            self.relay
+                        );
+                        continue;
+                    }
+                    rn
+                }
+            };
+            match decode_udp_datagram(
+                buf,
+                n,
+                self.write_target.as_ref().map(|(host, _)| host.as_str()),
+            ) {
+                Ok(ok) => return std::task::Poll::Ready(Ok(ok)),
+                Err(e) => debug!("socks5 udp: dropping malformed relay datagram: {e}"),
+            }
+        }
+    }
+
+    fn poll_write_packet(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+        addr: &SocketAddr,
+    ) -> std::task::Poll<Result<usize>> {
+        match &self.transport {
+            Socks5UdpTransport::Raw(socket) => {
+                #[cfg(unix)]
+                {
+                    let mut hdr = [0u8; 262];
+                    let hlen = encode_udp_header_buf(&mut hdr, self.write_target.as_ref(), addr);
+                    loop {
+                        std::task::ready!(socket.poll_send_ready(cx)).map_err(MeowError::Io)?;
+                        match socket.try_io(tokio::io::Interest::WRITABLE, || {
+                            send_vectored_connected_udp(socket, &hdr[..hlen], data)
+                        }) {
+                            Ok(_) => return std::task::Poll::Ready(Ok(data.len())),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                            Err(e) => return std::task::Poll::Ready(Err(MeowError::Io(e))),
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut pkt: UdpFrame = SmallVec::new();
+                    if let Some((host, port)) = &self.write_target {
+                        encode_udp_header_domain(&mut pkt, host, *port);
+                    } else {
+                        encode_udp_header(&mut pkt, addr);
+                    }
+                    pkt.extend_from_slice(data);
+                    std::task::ready!(socket.poll_send(cx, &pkt)).map_err(MeowError::Io)?;
+                    std::task::Poll::Ready(Ok(data.len()))
+                }
+            }
+            Socks5UdpTransport::Chained { fast, .. } => {
+                let fast = fast.as_ref().expect("poll_packet_conn checked fast");
+                let pkt = self.encode_chained_frame(data, addr)?;
+                let n =
+                    std::task::ready!(fast.poll_write_packet(cx, &pkt, &self.relay.write_dst()))?;
+                if n != pkt.len() {
+                    return std::task::Poll::Ready(Err(MeowError::Proxy(format!(
+                        "socks5 udp: short write on chained conn ({n} < {})",
+                        pkt.len()
+                    ))));
+                }
+                std::task::Poll::Ready(Ok(data.len()))
+            }
         }
     }
 }
@@ -3379,5 +3544,69 @@ mod tests {
             .expect_err("unknown method must error");
         assert!(matches!(err, MeowError::Proxy(_)), "{err:?}");
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plain_tcp_dial_unboxes_bare_tcp_stream_and_udp_exposes_poll_conn() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let udp_relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = udp_relay.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut g = [0u8; 3];
+                s.read_exact(&mut g).await.unwrap();
+                s.write_all(&[VERSION, METHOD_NO_AUTH]).await.unwrap();
+                let mut req = [0u8; 10];
+                s.read_exact(&mut req).await.unwrap();
+                let mut rep = [VERSION, REPLY_SUCCESS, 0x00, ATYP_IPV4, 127, 0, 0, 1, 0, 0];
+                if req[1] == CMD_UDP_ASSOCIATE {
+                    rep[8..10].copy_from_slice(&relay_addr.port().to_be_bytes());
+                    s.write_all(&rep).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                } else {
+                    s.write_all(&rep).await.unwrap();
+                }
+            }
+        });
+
+        let adapter = make_adapter("127.0.0.1", srv_addr.port(), None).with_udp(true);
+
+        let mut meta = Metadata {
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            dst_port: 8080,
+            ..Default::default()
+        };
+        let conn = adapter.dial_tcp(&meta).await.unwrap();
+        assert!(conn.tcp_stream().is_some());
+        assert!(conn.has_owned_tcp_stream());
+        assert!(conn.into_tcp_stream().is_some());
+
+        meta.network = meow_common::Network::Udp;
+        let pkt_conn: Arc<dyn ProxyPacketConn> = Arc::from(adapter.dial_udp(&meta).await.unwrap());
+        let fast = Arc::clone(&pkt_conn)
+            .poll_packet_conn()
+            .expect("raw SOCKS5 UDP must expose PollPacketConn");
+
+        let dst: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let sent = std::future::poll_fn(|cx| fast.poll_write_packet(cx, b"vectored", &dst))
+            .await
+            .unwrap();
+        assert_eq!(sent, 8);
+
+        let mut wire = [0u8; 64];
+        let (wn, peer) = udp_relay.recv_from(&mut wire).await.unwrap();
+        assert_eq!(&wire[10..wn], b"vectored");
+        udp_relay.send_to(&wire[..wn], peer).await.unwrap();
+
+        let mut rbuf = [0u8; 64];
+        let (rn, rsrc) = std::future::poll_fn(|cx| fast.poll_read_packet(cx, &mut rbuf))
+            .await
+            .unwrap();
+        assert_eq!(&rbuf[..rn], b"vectored");
+        assert_eq!(rsrc, dst);
+        let _ = srv.await;
     }
 }

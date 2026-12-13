@@ -258,7 +258,7 @@ impl ProxyAdapter for HttpAdapter {
 
         let mut stream = self.dial_stream(metadata.is_internal()).await?;
         self.run_connect(&mut stream, &target).await?;
-        Ok(Box::new(StreamConn(stream)))
+        Ok(StreamConn::boxed(stream))
     }
 
     async fn dial_udp(&self, _metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
