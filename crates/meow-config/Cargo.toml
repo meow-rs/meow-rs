@@ -105,8 +105,8 @@ fancy-regex = { workspace = true }
 parking_lot = { workspace = true }
 hickory-proto = { workspace = true }
 smol_str = { workspace = true }
-url = "2"
-httparse = "1"
+url = { workspace = true }
+httparse = { workspace = true, features = ["std"] }
 # Optional: only compiled when the `external-ui-download` feature is enabled.
 # `deflate` is the only codec GitHub release zips use; skip the heavier ones.
 zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
@@ -118,13 +118,13 @@ dashmap = { workspace = true }
 x25519-dalek = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 # Unit tests open a logbook.
 meow-common = { workspace = true, features = ["logbook"] }
-tempfile = "3"
+tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 # Throwaway CAs for the internal-HTTPS system-CA tests. Already the
 # workspace TLS/crypto crate; not a new third-party dependency.

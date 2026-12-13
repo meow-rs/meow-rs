@@ -277,7 +277,7 @@ rand = "0.9"
 base64 = "0.22"
 
 # Socket utilities
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 
 # Futures
 futures = "0.3"
@@ -290,8 +290,22 @@ yamux = "0.14"
 # WebSocket
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
 
-# HTTP types
+# HTTP types and codecs
 http = "1"
+http-body-util = "0.1"
+h2 = "0.4"
+httparse = { version = "1", default-features = false }
+url = "2"
+
+# Public Suffix List (pinned for reproducible registrable-domain folds)
+psl = "=2.1.232"
+
+# OS / FFI / system helpers
+libc = "0.2"
+log = "0.4"
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
+zeroize = "1.9"
+rcgen = "0.13"
 
 # Same-file detection (dev+ino / volume+file-index) — convert-ruleset's
 # source/output guard; already in the lock via walkdir.

@@ -93,8 +93,10 @@ impl PaddingFactory {
             sizes.insert(key.clone(), packet_sizes);
         }
 
-        let md5_hash = md5::compute(raw_scheme);
-        let md5 = format!("{:x}", md5_hash);
+        let md5 = {
+            use md5::{Digest as _, Md5};
+            format!("{:x}", Md5::digest(raw_scheme))
+        };
 
         Ok(Self {
             sizes,

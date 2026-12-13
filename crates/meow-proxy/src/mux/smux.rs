@@ -1949,6 +1949,7 @@ mod tests {
 
     /// Thread-local on purpose: a global subscriber races across parallel test binaries.
     fn capture_logs(f: impl FnOnce()) -> String {
+        crate::install_capture_fallback();
         let sink = CaptureSink(Arc::new(std::sync::Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())

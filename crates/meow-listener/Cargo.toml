@@ -10,9 +10,9 @@ homepage.workspace = true
 
 [features]
 default = ["listener-http", "listener-socks5", "listener-mixed", "listener-tproxy"]
-listener-http = []
-listener-socks5 = ["dep:bytes"]
-listener-tproxy = []
+listener-http = ["dep:meow-tunnel"]
+listener-socks5 = ["dep:meow-tunnel", "dep:bytes"]
+listener-tproxy = ["dep:meow-tunnel"]
 listener-mixed = ["listener-http", "listener-socks5"]
 # lwIP from libc malloc instead of static pools (meow-lwip `libc-malloc`).
 # Weak dep — silently inert unless `listener-tun` also pulls lwip in.
@@ -21,6 +21,7 @@ lwip-libc-malloc = ["lwip?/libc-malloc"]
 # tproxy/REDIRECT firewall (Windows). Off by default: pulls in the device,
 # userspace-stack, and route-control deps below.
 listener-tun = [
+    "dep:meow-tunnel",
     "dep:tun-rs",
     "dep:boring",
     "dep:lwip",
@@ -39,6 +40,7 @@ listener-tun = [
 # meow-transport. Off by default in this crate; the app's `full` bundle (the
 # release binaries) turns it on, `minimal` leaves it out.
 listener-shadowsocks = [
+    "dep:meow-tunnel",
     "dep:bytes",
     "dep:shadowsocks",
     "dep:meow-transport",
@@ -55,6 +57,7 @@ listener-shadowsocks = [
 # actor holds Interface/SocketSet/TcpSocket itself rather than going
 # through meow-wgstack.
 listener-wireguard = [
+    "dep:meow-tunnel",
     "dep:meow-wireguard",
     "meow-wireguard/wireguard-boring",
     "dep:meow-wgstack",
@@ -69,6 +72,7 @@ listener-wireguard = [
 # multi-user auth, v1/v2 sessions routed through the tunnel (TCP +
 # UoT v2). Opt-in; `full` carries it, `minimal` does not.
 listener-anytls = [
+    "dep:meow-tunnel",
     "dep:meow-anytls",
     "dep:tokio-boring",
     "dep:boring",
@@ -79,6 +83,7 @@ listener-anytls = [
 # TLS 1.3/REALITY termination, UUID auth and TCP routing through the
 # tunnel. Opt-in; `full` carries it, `minimal` does not.
 listener-vless = [
+    "dep:meow-tunnel",
     "dep:meow-config",
     "dep:meow-transport",
     "meow-transport/tls",
@@ -101,14 +106,14 @@ listener-vless = [
 [dependencies]
 meow-common = { workspace = true }
 meow-trie = { workspace = true }
-meow-tunnel = { workspace = true }
+meow-tunnel = { workspace = true, optional = true }
 base64 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 # Accepted-socket TCP keepalive (`tcp_posture::apply`) — unconditional: the
 # helper is `#[cfg]`-gated internally per platform, not dep-gated.
 socket2 = { workspace = true }
-libc = "0.2"
+libc = { workspace = true }
 smallvec = { workspace = true }
 smol_str = { workspace = true }
 tun-rs = { workspace = true, optional = true }
@@ -147,7 +152,7 @@ meow-transport = { workspace = true, optional = true }
 # narrow codec/adapter features they need (the workspace edge is
 # default-features = false).
 meow-proxy = { workspace = true }
-parking_lot.workspace = true
+parking_lot = { workspace = true }
 
 [dev-dependencies]
 meow-config = { workspace = true }
@@ -168,7 +173,7 @@ smol_str = { workspace = true }
 meow-proxy = { workspace = true, features = ["wireguard"] }
 x25519-dalek = { workspace = true }
 base64 = { workspace = true }
-rcgen = "0.13"
+rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 hex = { workspace = true }

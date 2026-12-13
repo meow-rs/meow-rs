@@ -296,7 +296,14 @@ impl SocketIo for UdpSocket {
             // field inside the TOS byte (`dscp << 2` | ECN); IPv6 sets the
             // traffic class raw. `& 0xff` mirrors the kernel's u8 TOS store
             // for a >63 value.
-            let _ = sock.set_tos(((dscp as u32) << 2) & 0xff);
+            #[cfg(not(any(
+                target_os = "fuchsia",
+                target_os = "redox",
+                target_os = "solaris",
+                target_os = "haiku",
+                target_os = "wasi",
+            )))]
+            let _ = sock.set_tos_v4(((dscp as u32) << 2) & 0xff);
             // socket2 only has `set_tclass_v6` on the targets listed here
             // (not on Windows, iOS or tvOS); elsewhere the IPv6 DSCP is
             // simply not applied (best-effort like the rest). Keep the list

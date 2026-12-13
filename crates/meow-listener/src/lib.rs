@@ -64,7 +64,7 @@ pub(crate) mod udp_assoc;
     feature = "listener-vless",
     feature = "listener-socks5",
     feature = "listener-shadowsocks",
-    feature = "listener-tproxy",
+    all(feature = "listener-tproxy", any(target_os = "linux", test)),
     feature = "listener-tun",
     feature = "listener-wireguard",
 ))]

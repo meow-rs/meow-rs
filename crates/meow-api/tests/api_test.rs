@@ -28,6 +28,36 @@ async fn process_globals_lane() -> tokio::sync::MutexGuard<'static, ()> {
     PROCESS_GLOBALS_LANE.lock().await
 }
 
+fn install_capture_fallback() {
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Metadata, Subscriber};
+
+    struct Fallback;
+
+    impl Subscriber for Fallback {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Fallback);
+    });
+}
+
 fn test_log_tx() -> broadcast::Sender<meow_api::log_stream::LogMessage> {
     broadcast::channel(16).0
 }
@@ -723,6 +753,7 @@ fn put_configs_vless_mimic_equivalence_and_restart_warning() {
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     tracing::subscriber::with_default(subscriber, || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -13338,6 +13369,7 @@ fn put_configs_warns_on_unknown_keys() {
         .with_ansi(false)
         .with_max_level(tracing::Level::WARN)
         .finish();
+    install_capture_fallback();
     let status = tracing::subscriber::with_default(subscriber, || {
         let state = test_state_default();
         let payload = base64::engine::general_purpose::STANDARD

@@ -106,6 +106,17 @@ D7 — DNS cache hits apply the requesting port (PR #1058)
   `cached_address_uses_each_requests_port_and_preserves_scope`, which
   walks three requesting ports against one scope-carrying IPv6 entry.
   Files: src/util/dns_cache.rs
+
+D8 — Unused custom DNS resolver pruned & workspace deps unified
+  meow-rs routes host resolution through `meow-common` / `meow-dns`, so
+  `set_custom_dns_servers` and its `trust-dns-resolver` (`0.23`) stack
+  were dead weight pulling duplicate `hickory`/`lru`/`ipnet`/`socket2`
+  lineages into `Cargo.lock`. Removed `set_custom_dns_servers`, replaced
+  `once_cell::sync::Lazy` with `std::sync::LazyLock`, replaced standalone
+  `md5` (`0.8`) with workspace `md-5`, and inherited `rcgen`, `socket2`,
+  and shared dependencies from `[workspace.dependencies]`.
+  Files: Cargo.toml, src/util/dns_cache.rs, src/util/tls.rs,
+         src/padding/factory.rs, src/session/session.rs
 ```
 
 Invariants every refresh must keep:

@@ -45,7 +45,7 @@ meow-transport = { workspace = true, features = ["tls"], optional = true }
 tokio-boring = { workspace = true, optional = true }
 # HTTP/2 DoH (feature `doh-h2`). Same `h2` 0.4 `meow-transport` uses for
 # its HTTP/2 transports.
-h2 = { version = "0.4", optional = true }
+h2 = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 # QUIC transport for `quic://` and `prefer-h3` (feature `quic-dns`).
@@ -76,7 +76,7 @@ async-trait = { workspace = true }
 
 # `if_nametoindex` for IPv6 zone names in system nameserver discovery.
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 # macOS primary-service DNS and DHCP Option 6 discovery (captive portal support).
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -95,16 +95,16 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-sysinfo = "0.32"
+sysinfo = { workspace = true }
 hickory-proto = { workspace = true }
 # In-process TLS upstreams for the DoT/DoH-over-proxy e2e tests:
 # `boring`/`tokio-boring` serve the handshake, `rcgen` mints the
 # self-signed chain the client's `with_tls_additional_roots` hook trusts.
 boring = { workspace = true }
 tokio-boring = { workspace = true }
-rcgen = "0.13"
+rcgen = { workspace = true }
 # HTTP/2 DoH stub (`proxy_routed_dns`).
-h2 = { version = "0.4" }
+h2 = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
 

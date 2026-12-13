@@ -25,7 +25,7 @@ pub(crate) fn apply(
         return;
     }
     let ka = socket2::TcpKeepalive::new().with_time(cfg.idle);
-    // `with_interval` exists only on the socket2-0.5.10 platform set below
+    // `with_interval` exists only on the socket2 platform set below
     // (its own `#[cfg]` list, copied verbatim); on the remaining unix
     // targets (e.g. OpenBSD/Haiku) keepalive still engages with the OS
     // default interval.
@@ -107,25 +107,25 @@ mod tests {
             sock.keepalive().unwrap(),
             "accepted socket must report SO_KEEPALIVE after apply"
         );
-        // The timing getters are themselves cfg-gated (keepalive_time is
+        // The timing getters are themselves cfg-gated (tcp_keepalive_time is
         // absent on windows/openbsd/haiku/vita); Linux is the deployment
         // target, so pin the full knob set there.
         #[cfg(target_os = "linux")]
         {
             assert_eq!(
-                sock.keepalive_time().unwrap(),
+                sock.tcp_keepalive_time().unwrap(),
                 std::time::Duration::from_secs(
                     meow_common::tcp_opts::DEFAULT_TCP_KEEPALIVE_IDLE_SECS
                 )
             );
             assert_eq!(
-                sock.keepalive_interval().unwrap(),
+                sock.tcp_keepalive_interval().unwrap(),
                 std::time::Duration::from_secs(
                     meow_common::tcp_opts::DEFAULT_TCP_KEEPALIVE_INTERVAL_SECS
                 )
             );
             assert_eq!(
-                sock.keepalive_retries().unwrap(),
+                sock.tcp_keepalive_retries().unwrap(),
                 meow_common::tcp_opts::DEFAULT_TCP_KEEPALIVE_PROBES
             );
         }

@@ -1,14 +1,6 @@
 # cargo-audit configuration.
 #
-# Five advisories are ignored, none applicable to this workspace.
-#
-# Two are pulled transitively via the `anytls-rs` fork's
-# `trust-dns-resolver 0.23` dep:
-#
-# * RUSTSEC-2024-0421 (`idna` 0.4 — privilege escalation via URL hostname
-#   comparison). Our use is DNS resolution, not URL/origin comparison.
-# * RUSTSEC-2025-0017 (`trust-dns-proto` rebrand to `hickory-proto`). Cosmetic,
-#   pending upstream `anytls-rs` migration.
+# Three advisories are ignored, none applicable to this workspace.
 #
 # `rustls-pemfile` is a direct optional dependency of the vendored anytls
 # `server` feature:
@@ -52,8 +44,6 @@
 
 [advisories]
 ignore = [
-    "RUSTSEC-2024-0421",
-    "RUSTSEC-2025-0017",
     "RUSTSEC-2025-0134",
     "RUSTSEC-2024-0436",
     "RUSTSEC-2026-0253",

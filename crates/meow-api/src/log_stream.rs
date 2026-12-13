@@ -218,8 +218,39 @@ mod tests {
         assert_eq!(json["time"], "2026-01-02T03:02:25Z");
     }
 
+    fn install_capture_fallback() {
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::subscriber::Interest;
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct Fallback;
+
+        impl Subscriber for Fallback {
+            fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+                Interest::sometimes()
+            }
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                false
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, _: &Event<'_>) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(Fallback);
+        });
+    }
+
     #[test]
     fn layer_forwards_string_message_event() {
+        install_capture_fallback();
         let (tx, mut rx) = broadcast::channel(8);
         let layer = LogBroadcastLayer { tx };
         let registry = tracing_subscriber::registry().with(layer);
@@ -237,6 +268,7 @@ mod tests {
 
     #[test]
     fn layer_maps_tracing_levels_to_log_levels() {
+        install_capture_fallback();
         let (tx, mut rx) = broadcast::channel(16);
         let layer = LogBroadcastLayer { tx };
         let registry = tracing_subscriber::registry().with(layer);
@@ -268,6 +300,7 @@ mod tests {
             }
         }
 
+        install_capture_fallback();
         let (tx, rx) = broadcast::channel(1);
         drop(rx);
         let layer = LogBroadcastLayer { tx };

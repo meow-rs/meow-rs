@@ -1170,6 +1170,35 @@ mod tests {
                 self.clone()
             }
         }
+        {
+            use tracing::span::{Attributes, Id, Record};
+            use tracing::subscriber::Interest;
+            use tracing::{Event, Metadata, Subscriber};
+
+            struct Fallback;
+
+            impl Subscriber for Fallback {
+                fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+                    Interest::sometimes()
+                }
+                fn enabled(&self, _: &Metadata<'_>) -> bool {
+                    false
+                }
+                fn new_span(&self, _: &Attributes<'_>) -> Id {
+                    Id::from_u64(1)
+                }
+                fn record(&self, _: &Id, _: &Record<'_>) {}
+                fn record_follows_from(&self, _: &Id, _: &Id) {}
+                fn event(&self, _: &Event<'_>) {}
+                fn enter(&self, _: &Id) {}
+                fn exit(&self, _: &Id) {}
+            }
+
+            static INSTALL: std::sync::Once = std::sync::Once::new();
+            INSTALL.call_once(|| {
+                let _ = tracing::subscriber::set_global_default(Fallback);
+            });
+        }
         let sink = Sink(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())

@@ -16,7 +16,6 @@ use crate::session::writer::{
 use crate::util::net::{is_expected_session_close, is_tls_eof};
 use crate::util::{AnyTlsError, Result, StringMap};
 use bytes::{Bytes, BytesMut};
-use md5;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -2214,10 +2213,11 @@ impl Session {
                             *self.padding.write().await = factory;
                         }
                         Err(e) => {
+                            use md5::{Digest as _, Md5};
                             tracing::warn!(
                                 session_id = self.id,
                                 "[Session] Failed to update padding scheme {:x}: {}",
-                                md5::compute(&frame.data),
+                                Md5::digest(&frame.data),
                                 e
                             );
                         }

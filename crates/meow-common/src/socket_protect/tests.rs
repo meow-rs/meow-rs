@@ -356,14 +356,14 @@ mod unix_tests {
         #[cfg(target_os = "linux")]
         {
             assert_eq!(
-                sock.keepalive_time().unwrap(),
+                sock.tcp_keepalive_time().unwrap(),
                 std::time::Duration::from_secs(60)
             );
             assert_eq!(
-                sock.keepalive_interval().unwrap(),
+                sock.tcp_keepalive_interval().unwrap(),
                 std::time::Duration::from_secs(5)
             );
-            assert_eq!(sock.keepalive_retries().unwrap(), 9);
+            assert_eq!(sock.tcp_keepalive_retries().unwrap(), 9);
         }
         drop(stream);
 

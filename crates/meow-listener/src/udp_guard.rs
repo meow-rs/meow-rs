@@ -20,7 +20,7 @@ impl Drop for ConnGuard {
 #[cfg(any(
     feature = "listener-socks5",
     feature = "listener-shadowsocks",
-    feature = "listener-tproxy",
+    all(feature = "listener-tproxy", any(target_os = "linux", test)),
     feature = "listener-wireguard",
 ))]
 pub(crate) struct AbortOnDrop(pub(crate) tokio::task::AbortHandle);
@@ -28,7 +28,7 @@ pub(crate) struct AbortOnDrop(pub(crate) tokio::task::AbortHandle);
 #[cfg(any(
     feature = "listener-socks5",
     feature = "listener-shadowsocks",
-    feature = "listener-tproxy",
+    all(feature = "listener-tproxy", any(target_os = "linux", test)),
     feature = "listener-wireguard",
 ))]
 impl Drop for AbortOnDrop {

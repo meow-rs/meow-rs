@@ -116,6 +116,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for WarnSink {
 
 impl WarnCapture {
     pub(crate) fn start() -> Self {
+        install_global_discard_subscriber();
         let sink = WarnSink(Arc::default());
         let subscriber = tracing_subscriber::fmt()
             .with_writer(sink.clone())
@@ -135,25 +136,37 @@ impl WarnCapture {
     }
 }
 
-/// `tracing` caches per-callsite `Interest` process-globally, and any
-/// `with_default` enter/exit rebuilds that cache. A `warn!` evaluated on
-/// a parallel test thread while no subscriber is active then caches
-/// `Interest::never` — and the event is dropped *even inside a later
-/// `with_default` scope*, which flakes the scoped warn-capture tests.
-/// Installing a discarding GLOBAL default once makes bare threads
-/// register `always`/`never` under it instead, so a `never` can only
-/// stick for callsites this level would filter anyway. `WARN` matches
-/// every capture site; raise it if a test ever captures below WARN.
-/// `set_global_default` is once-per-process — later calls fail and are
-/// ignored.
+/// Keep process-wide callsite interest checked per thread (`sometimes`
+/// with no level hint) so parallel bare-thread events never cache
+/// `Interest::never` before a scoped capture runs.
 pub(crate) fn install_global_discard_subscriber() {
-    let _ = tracing::subscriber::set_global_default(
-        tracing_subscriber::fmt()
-            .with_writer(std::io::sink)
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .finish(),
-    );
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Metadata, Subscriber};
+
+    struct Fallback;
+
+    impl Subscriber for Fallback {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Fallback);
+    });
 }
 
 /// The process-wide logbook, installed in a temporary directory for one

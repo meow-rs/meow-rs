@@ -108,10 +108,41 @@ impl<'a> MakeWriter<'a> for BufMakeWriter {
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 
+fn install_capture_fallback() {
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Metadata};
+
+    struct Fallback;
+
+    impl Subscriber for Fallback {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Fallback);
+    });
+}
+
 /// Build a scoped tracing subscriber that captures all log lines into a
 /// [`LogBuffer`].  Subscriber is active only for the lifetime of the
 /// returned subscriber value; use with [`tracing::subscriber::with_default`].
 pub fn make_capture_subscriber() -> (impl Subscriber + Send + Sync, LogBuffer) {
+    install_capture_fallback();
     let buf = LogBuffer::default();
     let line_buf = Arc::new(Mutex::new(String::new()));
     let make_writer = BufMakeWriter(Arc::clone(&buf.0), line_buf);

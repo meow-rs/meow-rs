@@ -19,7 +19,7 @@ use smol_str::SmolStr;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "listener-vless"))]
 pub(crate) use crate::udp_guard::CONN_QUEUE_BYTES;
 pub(crate) use crate::udp_guard::{ConnGuard, MeterCharge, QueuedPacket};
 
