@@ -8,6 +8,8 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.31.2] - 2026-12-13
+
 ### Added
 
 - Live UDP flows now appear in `/connections` with their matching rule, proxy chain and bidirectional traffic counts. The controller can close a single UDP flow or all connections.
@@ -18,6 +20,10 @@ the canonical, in-repo source a release is cut from.
 ### Changed
 
 - DNS policy matches now take precedence over fallback filtering by default. Set `nameserver-policy-exclusive: false` to retain the previous behavior.
+
+- **Two-hop SOCKS5/HTTP TCP and UDP data-plane acceleration:** TCP relays use a two-phase zero-allocation stack `poll_fn` path promoting sustained streams to `64 KiB` split copies or Linux/Android `splice(2)` owned-TCP relays, plain `Socks5Adapter` and `HttpAdapter` connections hand raw `TcpStream`s directly to the relay without box indirection, mixed/SOCKS5/HTTP handshakes share a single deadline over a stack `HandshakeBuf` feeding `sniff_with_prefix`, and SOCKS5 UDP uses vectored `sendmsg` framing, in-place `64 KiB` reply headers, enlarged `SO_RCVBUF`, and poll-based `PollPacketConn` dispatch (#1160).
+
+- **Workspace dependency deduplication:** Pruned unused `trust-dns-resolver`, `once_cell`, `md5`, and duplicate `rcgen` dependencies from `meow-anytls`, upgraded workspace `socket2` to `0.6` and `meow-lwip` `thiserror` to `2`, unified workspace dependency inheritance, and gated `meow-proxy` `hex` to the features that use it, removing 28 packages from `Cargo.lock` (#1162).
 
 ### Fixed
 
