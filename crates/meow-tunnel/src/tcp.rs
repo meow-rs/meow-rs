@@ -384,11 +384,11 @@ pub async fn handle_tcp_stream<C>(
 /// DIRECT relay splices in the kernel.
 pub async fn handle_tcp_socket(
     tunnel: &TunnelInner,
-    mut conn: tokio::net::TcpStream,
+    conn: tokio::net::TcpStream,
     mut metadata: Metadata,
 ) {
     crate::sniff::sniff_unnamed_peek(tunnel, &conn, &mut metadata).await;
-    route_inbound_tcp(tunnel, &mut conn, metadata, &[]).await;
+    route_inbound_tcp_owned(tunnel, conn, metadata, &[]).await;
 }
 
 /// Route a decrypted inbound TCP connection through the rule engine and relay
@@ -445,6 +445,11 @@ pub async fn handle_tcp_socket(
 /// kernel on Linux and Android (see [`RelayOptions::with_tcp_views`]).
 ///
 /// [`RelayOptions::with_tcp_views`]: crate::RelayOptions::with_tcp_views
+enum InboundStream<'a, C> {
+    Borrowed(&'a mut C),
+    OwnedTcp(tokio::net::TcpStream),
+}
+
 #[doc(hidden)]
 pub async fn route_inbound_tcp<C>(
     inner: &TunnelInner,
@@ -457,7 +462,27 @@ pub async fn route_inbound_tcp<C>(
     let notes = inner.connection_notes();
     ConnNotes::scope(
         notes,
-        route_inbound_tcp_scoped(inner, conn, metadata, prefix),
+        route_inbound_tcp_scoped(inner, InboundStream::Borrowed(conn), metadata, prefix),
+    )
+    .await;
+}
+
+#[doc(hidden)]
+pub async fn route_inbound_tcp_owned(
+    inner: &TunnelInner,
+    conn: tokio::net::TcpStream,
+    metadata: Metadata,
+    prefix: &[u8],
+) {
+    let notes = inner.connection_notes();
+    ConnNotes::scope(
+        notes,
+        route_inbound_tcp_scoped(
+            inner,
+            InboundStream::<tokio::net::TcpStream>::OwnedTcp(conn),
+            metadata,
+            prefix,
+        ),
     )
     .await;
 }
@@ -482,7 +507,7 @@ fn inbound_write_bytes_view<C: 'static>(conn: &mut C) -> Option<&mut dyn WriteBy
 
 async fn route_inbound_tcp_scoped<C>(
     inner: &TunnelInner,
-    conn: &mut C,
+    conn: InboundStream<'_, C>,
     mut metadata: Metadata,
     prefix: &[u8],
 ) where
@@ -601,28 +626,76 @@ async fn route_inbound_tcp_scoped<C>(
                             .stats
                             .record_upload(&up, prefix.len() as meow_common::atomic::Int);
                     }
-                    match RelayOptions::new()
-                        .with_tcp_views(inbound_tcp_view, proxy_conn_tcp_view)
-                        .with_write_bytes_views(
-                            inbound_write_bytes_view,
-                            proxy_conn_write_bytes_view,
-                        )
-                        .with_callbacks(
-                            |n| {
-                                inner
-                                    .stats
-                                    .record_upload(&up, n as meow_common::atomic::Int);
-                            },
-                            |n| {
-                                inner
-                                    .stats
-                                    .record_download(&dn, n as meow_common::atomic::Int);
-                            },
-                        )
-                        .with_idle_timeout(inner.tcp_idle_timeout())
-                        .run(conn, &mut *remote, &mut buf_up, &mut buf_dn)
-                        .await
-                    {
+                    let relay_res = match conn {
+                        InboundStream::OwnedTcp(inbound_tcp) if remote.has_owned_tcp_stream() => {
+                            let outbound_tcp = *remote
+                                .into_tcp_stream()
+                                .expect("has_owned_tcp_stream checked");
+                            let stats_up = Arc::clone(&inner.stats);
+                            let stats_dn = Arc::clone(&inner.stats);
+                            crate::relay::relay_owned_tcp(
+                                inbound_tcp,
+                                outbound_tcp,
+                                &mut buf_up,
+                                &mut buf_dn,
+                                move |n| {
+                                    stats_up.record_upload(&up, n as meow_common::atomic::Int);
+                                },
+                                move |n| {
+                                    stats_dn.record_download(&dn, n as meow_common::atomic::Int);
+                                },
+                                inner.tcp_idle_timeout(),
+                            )
+                            .await
+                        }
+                        InboundStream::OwnedTcp(mut inbound_tcp) => {
+                            RelayOptions::new()
+                                .with_tcp_views(crate::relay::tcp_view, proxy_conn_tcp_view)
+                                .with_write_bytes_views(
+                                    crate::relay::no_write_bytes_view,
+                                    proxy_conn_write_bytes_view,
+                                )
+                                .with_callbacks(
+                                    |n| {
+                                        inner
+                                            .stats
+                                            .record_upload(&up, n as meow_common::atomic::Int);
+                                    },
+                                    |n| {
+                                        inner
+                                            .stats
+                                            .record_download(&dn, n as meow_common::atomic::Int);
+                                    },
+                                )
+                                .with_idle_timeout(inner.tcp_idle_timeout())
+                                .run(&mut inbound_tcp, &mut *remote, &mut buf_up, &mut buf_dn)
+                                .await
+                        }
+                        InboundStream::Borrowed(inbound_conn) => {
+                            RelayOptions::new()
+                                .with_tcp_views(inbound_tcp_view, proxy_conn_tcp_view)
+                                .with_write_bytes_views(
+                                    inbound_write_bytes_view,
+                                    proxy_conn_write_bytes_view,
+                                )
+                                .with_callbacks(
+                                    |n| {
+                                        inner
+                                            .stats
+                                            .record_upload(&up, n as meow_common::atomic::Int);
+                                    },
+                                    |n| {
+                                        inner
+                                            .stats
+                                            .record_download(&dn, n as meow_common::atomic::Int);
+                                    },
+                                )
+                                .with_idle_timeout(inner.tcp_idle_timeout())
+                                .run(inbound_conn, &mut *remote, &mut buf_up, &mut buf_dn)
+                                .await
+                        }
+                    };
+                    match relay_res {
                         Ok((up, down)) => {
                             debug!(
                                 "{} {} relay closed: up={} down={}",

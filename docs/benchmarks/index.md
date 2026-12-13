@@ -13,6 +13,7 @@ refactor/cleanup-2026-05 work (M1 + M2).
 | [m1-addendum-lint-probe.md](m1-addendum-lint-probe.md) | All 9 allocation lints = 0 hits at M2 open (after M1 hygiene work) |
 | [smallvec-audit-findings.md](smallvec-audit-findings.md) | Task #37 null result: all candidates regress; element types ≥ 16 B make SmallVec a size loss |
 | [tcp-throughput-746.md](tcp-throughput-746.md) | Issue #746 harness socket fix and repeated TCP comparisons |
+| [socks5-meow-to-meow.md](socks5-meow-to-meow.md) | Two-hop SOCKS5 (`meow -> meow` vs `mihomo`/`sing`) root-cause analysis and data-plane fixes: owned-TCP dual-task bulk relay, `StreamConn::boxed` unboxing, `HandshakeBuf`, vectored `sendmsg` + page-aligned headroom UDP framing + end-to-end `PollPacketConn`, and enlarged relay `SO_RCVBUF` (`+81.8%` 64 MiB duplex TCP, `+100.0%` UDP duplex, `0%` burst loss, `-53.0%` p99 latency) |
 | [hardware.md](hardware.md) | Reference bench host spec |
 | [methodology.md](methodology.md) | Measurement methodology and workload definitions |
 | [binary-size.md](binary-size.md) | Stripped binary sizes by profile + target (ADR-0007 caps); §Post-mux (#412 stack, issue #426) records the post-mux `default` size and isolates the mux-attributable delta (~173–222 KiB) on aarch64/x86_64 — no cap breached, mipsel blocked by #421 |

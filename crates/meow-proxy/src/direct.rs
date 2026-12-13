@@ -303,6 +303,14 @@ impl ProxyConn for DirectConn {
     fn tcp_stream(&self) -> Option<&TcpStream> {
         Some(&self.0)
     }
+
+    fn has_owned_tcp_stream(&self) -> bool {
+        true
+    }
+
+    fn into_tcp_stream(self: Box<Self>) -> Option<Box<TcpStream>> {
+        Some(Box::new(self.0))
+    }
 }
 
 // UDP wrapper
