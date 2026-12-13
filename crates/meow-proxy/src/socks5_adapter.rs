@@ -2304,7 +2304,8 @@ mod tests {
     /// blackhole every concrete reply later.
     #[tokio::test]
     async fn chained_udp_unattesting_name_fails_setup_without_local_resolution() {
-        let (srv, _server) = spawn_associate_server_domain("relay.internal", 5300).await;
+        let unresolvable = format!("{}.invalid", "a".repeat(64));
+        let (srv, _server) = spawn_associate_server_domain(&unresolvable, 5300).await;
         let (_tx, rx) = tokio::sync::mpsc::channel(8);
         let front = Arc::new(ScriptedFront {
             inbound: tokio::sync::Mutex::new(rx),

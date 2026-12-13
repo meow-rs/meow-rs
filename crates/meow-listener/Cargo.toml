@@ -148,7 +148,6 @@ meow-transport = { workspace = true, optional = true }
 # default-features = false).
 meow-proxy = { workspace = true }
 parking_lot.workspace = true
-anyhow = { workspace = true }
 
 [dev-dependencies]
 meow-config = { workspace = true }

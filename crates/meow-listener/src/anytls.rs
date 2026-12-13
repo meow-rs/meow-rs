@@ -127,9 +127,7 @@ fn acceptor_from_spec(
         (Some(cert), Some(key)) => {
             let (cert_pem, key_pem) = meow_config::load_tls_identity_pair(cert, key, "anytls")
                 .map_err(|e| meow_common::MeowError::Config(e.to_string()))?;
-            Ok(Some(build_tls_acceptor(&cert_pem, &key_pem).map_err(
-                |e| meow_common::MeowError::Config(e.to_string()),
-            )?))
+            Ok(Some(build_tls_acceptor(&cert_pem, &key_pem)?))
         }
         (None, None) if spec.allow_insecure => Ok(None),
         _ => Err(Box::new(meow_common::MeowError::Config(
@@ -609,33 +607,43 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'st
 fn build_tls_acceptor(
     cert_pem: &[u8],
     key_pem: &[u8],
-) -> Result<boring::ssl::SslAcceptor, anyhow::Error> {
-    let certs = boring::x509::X509::stack_from_pem(cert_pem)
-        .map_err(|e| anyhow::anyhow!("anytls certificate: not a valid PEM certificate: {e}"))?;
+) -> meow_common::Result<boring::ssl::SslAcceptor> {
+    let certs = boring::x509::X509::stack_from_pem(cert_pem).map_err(|e| {
+        meow_common::MeowError::Config(format!(
+            "anytls certificate: not a valid PEM certificate: {e}"
+        ))
+    })?;
     if certs.is_empty() {
-        anyhow::bail!("anytls certificate: PEM carries no certificate");
+        return Err(meow_common::MeowError::Config(
+            "anytls certificate: PEM carries no certificate".into(),
+        ));
     }
-    let key = boring::pkey::PKey::private_key_from_pem(key_pem)
-        .map_err(|e| anyhow::anyhow!("anytls private-key: not a valid PEM private key: {e}"))?;
+    let key = boring::pkey::PKey::private_key_from_pem(key_pem).map_err(|e| {
+        meow_common::MeowError::Config(format!(
+            "anytls private-key: not a valid PEM private key: {e}"
+        ))
+    })?;
     let mut builder =
         boring::ssl::SslAcceptor::mozilla_intermediate_v5(boring::ssl::SslMethod::tls())
-            .map_err(|e| anyhow::anyhow!("anytls tls: {e}"))?;
-    let leaf = certs
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("anytls certificate: no certificate"))?;
+            .map_err(|e| meow_common::MeowError::Config(format!("anytls tls: {e}")))?;
+    let leaf = certs.first().ok_or_else(|| {
+        meow_common::MeowError::Config("anytls certificate: no certificate".into())
+    })?;
     builder
         .set_certificate(leaf)
-        .map_err(|e| anyhow::anyhow!("anytls certificate: {e}"))?;
+        .map_err(|e| meow_common::MeowError::Config(format!("anytls certificate: {e}")))?;
     for extra in &certs[1..] {
-        builder
-            .add_extra_chain_cert(extra.clone())
-            .map_err(|e| anyhow::anyhow!("anytls certificate chain: {e}"))?;
+        builder.add_extra_chain_cert(extra.clone()).map_err(|e| {
+            meow_common::MeowError::Config(format!("anytls certificate chain: {e}"))
+        })?;
     }
     builder
         .set_private_key(&key)
-        .map_err(|e| anyhow::anyhow!("anytls private-key: {e}"))?;
+        .map_err(|e| meow_common::MeowError::Config(format!("anytls private-key: {e}")))?;
     builder.check_private_key().map_err(|e| {
-        anyhow::anyhow!("anytls certificate and private-key do not form a pair: {e}")
+        meow_common::MeowError::Config(format!(
+            "anytls certificate and private-key do not form a pair: {e}"
+        ))
     })?;
     Ok(builder.build())
 }
