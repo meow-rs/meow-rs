@@ -11,6 +11,7 @@ the canonical, in-repo source a release is cut from.
 ### Fixed
 
 - Restarting the lwIP TUN listener now releases old TCP connections so new connections can reuse the same addresses and ports.
+- The lwIP TUN listener now keeps queued UDP replies when TCP output temporarily leaves too few slots for a complete reply.
 
 ## [0.31.2] - 2026-12-13
 

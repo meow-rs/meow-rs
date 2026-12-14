@@ -37,6 +37,8 @@ use std::{
 };
 
 use log::*;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use tokio::sync::{
     mpsc::{error::TryRecvError, Receiver, Sender, UnboundedReceiver, UnboundedSender},
     watch,
@@ -159,6 +161,38 @@ pub(crate) struct OutputCtx {
 /// one-live-stack consumer contract.
 pub(crate) static OUTPUT_PTR: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(test)]
+static FULL_TCP: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static FULL_UDP: AtomicU64 = AtomicU64::new(0);
+
+/// IP frames discarded at the full egress queue (TCP, UDP). These totals
+/// span stack generations and never include a closed receiver.
+#[cfg(test)]
+fn egress_full_counts() -> (u64, u64) {
+    (
+        FULL_TCP.load(Ordering::Relaxed),
+        FULL_UDP.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+fn count_egress_full(frame: &[u8]) {
+    // lwIP emits plain IP or its own IPv6 fragment header here.
+    let proto = match frame.first().map(|b| b >> 4) {
+        Some(4) => frame.get(9),
+        Some(6) if frame.get(6) == Some(&44) => frame.get(40),
+        Some(6) => frame.get(6),
+        _ => None,
+    };
+    let count = match proto {
+        Some(6) => &FULL_TCP,
+        Some(17) => &FULL_UDP,
+        _ => return,
+    };
+    count.fetch_add(1, Ordering::Relaxed);
+}
+
 fn output(p: *mut pbuf) -> err_t {
     unsafe {
         let ptr = OUTPUT_PTR.load(Ordering::Acquire);
@@ -172,7 +206,11 @@ fn output(p: *mut pbuf) -> err_t {
         let ctx = &*(ptr as *const OutputCtx);
         // Egress saturation drops the frame (IP is allowed to; TCP
         // retransmits) — blocking here would wedge the whole core.
-        let _ = ctx.egress_tx.try_send(buf);
+        let _sent = ctx.egress_tx.try_send(buf);
+        #[cfg(test)]
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) = _sent {
+            count_egress_full(&frame);
+        }
         err_enum_t_ERR_OK as err_t
     }
 }
@@ -446,6 +484,18 @@ pub(crate) struct UdpOut {
     pub dst: SocketAddr,
 }
 
+/// IP frames lwIP emits for one UDP datagram on this interface, matching
+/// ip4_frag and ip6_frag.
+fn udp_frames(payload: usize, ipv6: bool, mtu: usize) -> usize {
+    let (header, frag_header) = if ipv6 { (40, 8) } else { (20, 0) };
+    let ip_payload = payload + 8;
+    let per_fragment = mtu.saturating_sub(header + frag_header) & !7;
+    if mtu == 0 || header + ip_payload <= mtu || per_fragment == 0 {
+        return 1;
+    }
+    ip_payload.div_ceil(per_fragment)
+}
+
 pub(crate) struct LwipCore {
     streams: HashMap<StreamId, StreamState>,
     listener_pcb: usize,
@@ -454,6 +504,12 @@ pub(crate) struct LwipCore {
     /// Box'd `Sender<UdpPkt>` handed to `udp_recv` as arg.
     udp_arg: usize,
     udp_out_rx: Receiver<UdpOut>,
+    udp_egress: Sender<Vec<u8>>,
+    /// A fragmented reply taken off `udp_out_rx` while the IP queue had
+    /// fewer free slots than it needs. Always sent before the channel.
+    udp_held: Option<UdpOut>,
+    /// Slots needed to resume UDP output, or zero when idle.
+    udp_need: usize,
     output_ctx: usize,
     cmd_rx: UnboundedReceiver<Cmd>,
     /// Core keeps one sender so `cmd_rx` never reports closed while alive.
@@ -497,6 +553,7 @@ impl LwipCore {
         let (udp_out_tx, udp_out_rx) = tokio::sync::mpsc::channel(udp_buffer_size);
         let (done_tx, done_rx) = watch::channel(false);
 
+        let udp_egress = egress_tx.clone();
         let output_ctx = Box::into_raw(Box::new(OutputCtx { egress_tx })) as usize;
         unsafe {
             (*netif_list).output = Some(output_ip4);
@@ -557,6 +614,9 @@ impl LwipCore {
             udp_pcb,
             udp_arg,
             udp_out_rx,
+            udp_egress,
+            udp_held: None,
+            udp_need: 0,
             output_ctx,
             cmd_rx,
             _cmd_tx: cmd_tx.clone(),
@@ -588,6 +648,14 @@ impl LwipCore {
                     Some(f) => self.input(f),
                     None => break,
                 },
+                // Only this core produces frames. Release the permits before
+                // lwIP calls output synchronously. A pending reservation is
+                // cancelled on any other branch, including shutdown.
+                _ = async {
+                    drop(self.udp_egress.reserve_many(self.udp_need).await);
+                }, if self.udp_need != 0 => {
+                    self.drain_udp();
+                }
                 cmd = self.cmd_rx.recv() => {
                     // Never None: we hold `_cmd_tx`.
                     if let Some(cmd) = cmd {
@@ -702,7 +770,8 @@ impl LwipCore {
                     unsafe { drop(Box::from_raw(st.cbctx as *mut CbCtx)) };
                 }
             }
-            Cmd::UdpKick => self.drain_udp(),
+            Cmd::UdpKick if self.udp_need == 0 => self.drain_udp(),
+            Cmd::UdpKick => {} // The capacity wait covers later arrivals.
             Cmd::RemoveUdp => self.remove_udp(),
             Cmd::CloseListener => self.close_listener(),
         }
@@ -832,11 +901,56 @@ impl LwipCore {
     }
 
     fn drain_udp(&mut self) {
+        self.udp_need = 0;
         loop {
-            match self.udp_out_rx.try_recv() {
+            // Leave the bounded channel full so send_to reports WouldBlock.
+            if self.udp_held.is_none()
+                && self.udp_pcb != 0
+                && self.udp_egress.capacity() == 0
+                && !self.udp_egress.is_closed()
+            {
+                // An arrival after the empty check posts its own kick.
+                if !self.udp_out_rx.is_empty() {
+                    self.udp_need = 1;
+                }
+                return;
+            }
+            let next = match self.udp_held.take() {
+                Some(pkt) => Ok(pkt),
+                None => self.udp_out_rx.try_recv(),
+            };
+            match next {
                 Ok(pkt) => {
                     if self.udp_pcb == 0 {
                         continue;
+                    }
+                    // RemoveUdp can race a capacity wake. The core owns
+                    // this boxed sender until remove_udp clears both fields.
+                    let incoming = unsafe { &*(self.udp_arg as *const Sender<super::udp::UdpPkt>) };
+                    if incoming.is_closed() || self.udp_egress.is_closed() {
+                        return;
+                    }
+                    let dst_ip = util::to_ip_addr_t(pkt.dst.ip());
+                    // Match the MTU lookup used by ip6_frag. The sole core
+                    // owns the interface and the IPv6 path cache. Only read
+                    // the IPv6 union field for a converted IPv6 address.
+                    let mtu = unsafe {
+                        if pkt.dst.is_ipv6() {
+                            nd6_get_destination_mtu(&dst_ip.u_addr.ip6, netif_list)
+                        } else {
+                            (*netif_list).mtu
+                        }
+                    };
+                    let need = udp_frames(pkt.data.len(), pkt.dst.is_ipv6(), usize::from(mtu));
+                    if need > self.udp_egress.max_capacity() {
+                        // Only possible with a custom small buffer. Never
+                        // wait forever or send an unreassemblable prefix.
+                        continue;
+                    }
+                    if self.udp_egress.capacity() < need {
+                        self.udp_held = Some(pkt);
+                        self.udp_need = need;
+                        return;
                     }
                     unsafe {
                         let pbuf = pbuf_alloc_reference(
@@ -845,7 +959,6 @@ impl LwipCore {
                             pbuf_type_PBUF_REF,
                         );
                         let src_ip = util::to_ip_addr_t(pkt.src.ip());
-                        let dst_ip = util::to_ip_addr_t(pkt.dst.ip());
                         let err = udp_sendto(
                             self.udp_pcb as *mut udp_pcb,
                             pbuf,
@@ -876,6 +989,12 @@ impl LwipCore {
             }
             self.udp_pcb = 0;
             self.udp_arg = 0;
+            self.udp_need = 0;
+            self.udp_held = None;
+            // Release the blocked prefix without touching the old pcb.
+            for _ in 0..self.udp_out_rx.len() {
+                let _ = self.udp_out_rx.try_recv();
+            }
         }
     }
 

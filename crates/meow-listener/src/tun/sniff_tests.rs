@@ -45,7 +45,7 @@ impl ProxyAdapter for Recorder {
 
 // lwIP's TUN ingress accepts zero checksums. Use a documentation address
 // outside the fake-IP pool so unnamed-flow recovery cannot mask a missed sniff.
-fn segment(port: u16, seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+pub(super) fn segment(port: u16, seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8> {
     let mut packet = vec![0; 40];
     packet[0] = 0x45;
     packet[2..4].copy_from_slice(&(40 + data.len() as u16).to_be_bytes());

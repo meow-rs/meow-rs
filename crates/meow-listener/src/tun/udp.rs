@@ -1456,6 +1456,8 @@ mod cleanup_tests {
 
     #[derive(Default)]
     struct Probe {
+        reply_size: AtomicUsize,
+        replies: AtomicUsize,
         reading: Notify,
         dialing: Notify,
         stall_dial: AtomicBool,
@@ -1486,14 +1488,22 @@ mod cleanup_tests {
     }
     #[async_trait::async_trait]
     impl ProxyPacketConn for Conn {
-        async fn read_packet(&self, _: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+        async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
+            let size = self.0.reply_size.load(Ordering::Relaxed);
+            if size != 0 && self.0.replies.fetch_add(1, Ordering::Relaxed) < 8 {
+                buf[..size].fill(7);
+                return Ok((size, ([192, 0, 2, 1], 443).into()));
+            }
             let _guard = ReadGuard(Arc::clone(&self.0));
             self.0.reading.notify_one();
             self.0.release_read.notified().await;
             Err(std::io::Error::other("fixture reader ended").into())
         }
-        async fn write_packet(&self, _: &[u8], _: &SocketAddr) -> meow_common::Result<usize> {
+        async fn write_packet(&self, data: &[u8], _: &SocketAddr) -> meow_common::Result<usize> {
             self.0.writing.notify_one();
+            if self.0.reply_size.load(Ordering::Relaxed) != 0 {
+                return Ok(data.len());
+            }
             std::future::pending().await
         }
         fn local_addr(&self) -> meow_common::Result<SocketAddr> {
@@ -1589,6 +1599,90 @@ mod cleanup_tests {
             route_override: None,
         };
         (tunnel, spec, tx, probe)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lwip_udp_replies_survive_tcp_pressure() {
+        use super::super::{direct_udp, sniff_tests::segment, PREVIOUS_CORE};
+        use futures::SinkExt;
+        use tokio::time::timeout;
+
+        let mut previous = PREVIOUS_CORE.lock().await;
+        if let Some(done) = previous.as_mut() {
+            done.wait_for(|done| *done).await.unwrap();
+        }
+        timeout(Duration::from_secs(5), async {
+            let mut counts = Vec::new();
+            for (tcp, size, fragments) in [(512, 128, 1), (510, 3000, 3)] {
+                let (tunnel, spec, _tx, probe) = fixture();
+                probe.reply_size.store(size, Ordering::Relaxed);
+                let (mut stack, listener, udp) = lwip::NetStack::with_mtu(1500).unwrap();
+                let mut done = stack.core_done();
+                *previous = Some(done.clone());
+                let task = tokio::spawn(run_udp(
+                    tunnel,
+                    UdpIo::Lwip(udp),
+                    false,
+                    spec.udp_timeout,
+                    spec.in_name,
+                    TunNets {
+                        v4: "198.18.0.1/30".parse().unwrap(),
+                        v6: None,
+                        nat: None,
+                    },
+                    Arc::default(),
+                    None,
+                    None,
+                ));
+                // ACKs without a connection elicit one TCP reset each. Pause
+                // the egress reader with zero or two of 512 slots free.
+                for port in 41000..41000 + tcp {
+                    stack.send(segment(port, 1, 1, 16, &[])).await.unwrap();
+                }
+                let mut query = Vec::new();
+                assert!(direct_udp::build(
+                    &mut query, false, b"x", spec.key.0, spec.key.1, &mut 0
+                ));
+                stack.send(query).await.unwrap();
+                probe.writing.notified().await;
+                // Paused time advances once the flow and reply pump are idle.
+                probe.reading.notified().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                for _ in 0..tcp {
+                    let frame = stack.next().await.unwrap().unwrap();
+                    assert_eq!(frame[9], 6);
+                    assert_ne!(frame[33] & 4, 0);
+                }
+                let mut offset = 0;
+                let mut frames = 0;
+                let mut complete = 0;
+                while frames < 8 * fragments {
+                    let Ok(Some(Ok(frame))) =
+                        timeout(Duration::from_millis(200), stack.next()).await
+                    else {
+                        break;
+                    };
+                    assert_eq!(frame[9], 17);
+                    let fragment = u16::from_be_bytes([frame[6], frame[7]]);
+                    assert_eq!(usize::from(fragment & 0x1fff) * 8, offset);
+                    offset += frame.len() - 20;
+                    frames += 1;
+                    if fragment & 0x2000 == 0 {
+                        assert_eq!(offset, size + 8);
+                        offset = 0;
+                        complete += 1;
+                    }
+                }
+                counts.push((tcp, frames, complete));
+                task.abort();
+                let _ = task.await;
+                drop((stack, listener));
+                done.wait_for(|done| *done).await.unwrap();
+            }
+            assert_eq!(counts, [(512, 8, 8), (510, 24, 8)]);
+        })
+        .await
+        .unwrap();
     }
 
     // Occupancy tests must keep an actual flow alive: REJECT completes

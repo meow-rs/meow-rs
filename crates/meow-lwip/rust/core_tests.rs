@@ -1046,3 +1046,229 @@ async fn tcp_replies_obey_mtu() {
             .unwrap();
     }
 }
+
+/// A stalled TUN can fill the IP queue with TCP. One UDP burst still
+/// fits in the existing UDP channel. Each freed slot must wake the core
+/// without another write, while ordinary control commands keep running.
+#[tokio::test]
+async fn udp_waits_for_full_tcp_egress() {
+    let _serial = STACK_LOCK.lock().await;
+    let (stack, mut listener, udp) = NetStack::with_buffer_size(1, 8).unwrap();
+    let mut done = stack.core_done();
+    let (sink, egress) = stack.split();
+    let mut peer = Peer { sink, egress };
+    peer.handshake(30001).await;
+    let (mut stream, _, _) = timeout(STEP_TIMEOUT, listener.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let (tx, rx) = udp.split();
+    let src = SocketAddr::new(SERVER.into(), SERVER_PORT);
+    let dst = SocketAddr::new(CLIENT.into(), 42000);
+    let before = super::egress_full_counts();
+    for byte in [1, 2] {
+        stream.write_all(&[byte; 128]).await.unwrap();
+        // Core command FIFO barrier. Hold the first frame in the queue.
+        timeout(STEP_TIMEOUT, listener.timewait_count())
+            .await
+            .unwrap();
+    }
+    assert_eq!(super::egress_full_counts(), (before.0 + 1, before.1));
+    for id in 0..8u8 {
+        tx.send_to(&[id; 1200], &src, &dst).unwrap();
+    }
+    timeout(STEP_TIMEOUT, listener.timewait_count())
+        .await
+        .unwrap();
+    assert_eq!(super::egress_full_counts(), (before.0 + 1, before.1));
+    assert_eq!(
+        tx.send_to(b"full", &src, &dst).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let first = timeout(STEP_TIMEOUT, peer.egress.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(parse(&first).unwrap().len, 128);
+    assert_eq!(&first[first.len() - 128..], &[1; 128]);
+    for id in 0..8u8 {
+        check_udp_reply(&mut peer.egress, false, 1500, &[id; 1200]).await;
+    }
+    assert_eq!(super::egress_full_counts(), (before.0 + 1, before.1));
+    drop((tx, rx, stream, listener));
+    peer.sink.close().await.unwrap();
+    timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_udp_does_not_delay_stack_exit() {
+    let _serial = STACK_LOCK.lock().await;
+    let src = SocketAddr::new(SERVER.into(), SERVER_PORT);
+    let dst = SocketAddr::new(CLIENT.into(), 42000);
+    for close_udp in [false, true] {
+        let (mut stack, listener, udp) = NetStack::with_buffer_size(1, 8).unwrap();
+        let mut done = stack.core_done();
+        let (tx, rx) = udp.split();
+        tx.send_to(b"first", &src, &dst).unwrap();
+        tx.send_to(b"blocked", &src, &dst).unwrap();
+        timeout(STEP_TIMEOUT, listener.timewait_count())
+            .await
+            .unwrap();
+        if close_udp {
+            drop(rx);
+            timeout(STEP_TIMEOUT, listener.timewait_count())
+                .await
+                .unwrap();
+        }
+        stack.close().await.unwrap();
+        timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
+            .await
+            .unwrap()
+            .unwrap();
+        let first = stack.next().await.unwrap().unwrap();
+        assert_eq!(&first[28..], b"first");
+        assert!(timeout(STEP_TIMEOUT, stack.next()).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn egress_counters_classify_dropped_ip_frames() {
+    let _serial = STACK_LOCK.lock().await;
+    let before = super::egress_full_counts();
+    for ipv6 in [false, true] {
+        super::count_egress_full(&udp_test_fragments(ipv6, 1280, &[42; 2000])[1]);
+    }
+    super::count_egress_full(&v6_frame(6, &[0; 20]));
+    super::count_egress_full(&v6_frame(17, &[0; 8]));
+    super::count_egress_full(&v6_frame(58, &[0; 8]));
+    super::count_egress_full(&[]);
+    assert_eq!(super::egress_full_counts(), (before.0 + 1, before.1 + 3));
+}
+
+#[test]
+fn udp_frames_match_lwip_fragment_sizes() {
+    use super::udp_frames;
+    assert_eq!(udp_frames(0, false, 1500), 1);
+    assert_eq!(udp_frames(1472, false, 1500), 1);
+    assert_eq!(udp_frames(1473, false, 1500), 2);
+    assert_eq!(udp_frames(2952, false, 1500), 2);
+    assert_eq!(udp_frames(2953, false, 1500), 3);
+    assert_eq!(udp_frames(1452, true, 1500), 1);
+    assert_eq!(udp_frames(1453, true, 1500), 2);
+    assert_eq!(udp_frames(60000, false, 1500), 41);
+    assert_eq!(udp_frames(60000, true, 1500), 42);
+    assert_eq!(udp_frames(60000, true, 1280), 49);
+}
+
+/// A fragmented reply needs one IP queue slot per fragment. Waiting keeps
+/// its tail and the order of later replies.
+#[tokio::test]
+async fn fragmented_udp_waits_for_every_fragment_slot() {
+    let _serial = STACK_LOCK.lock().await;
+    for ipv6 in [false, true] {
+        let (stack, listener, udp) = NetStack::with_buffer_size(3, 8).unwrap();
+        let mut done = stack.core_done();
+        let (sink, egress) = stack.split();
+        let mut peer = Peer { sink, egress };
+        let (tx, rx) = udp.split();
+        let (src, dst) = if ipv6 {
+            (
+                SocketAddr::new(SERVER6.into(), SERVER_PORT),
+                SocketAddr::new(CLIENT6.into(), 42000),
+            )
+        } else {
+            (
+                SocketAddr::new(SERVER.into(), SERVER_PORT),
+                SocketAddr::new(CLIENT.into(), 42000),
+            )
+        };
+        let large = [7; 3000];
+        assert_eq!(super::udp_frames(large.len(), ipv6, 1500), 3);
+        let before = super::egress_full_counts();
+        tx.send_to(b"first", &src, &dst).unwrap();
+        tx.send_to(&large, &src, &dst).unwrap();
+        tx.send_to(b"after", &src, &dst).unwrap();
+        // Core FIFO barrier. Two free slots cannot carry three fragments.
+        timeout(STEP_TIMEOUT, listener.timewait_count())
+            .await
+            .unwrap();
+        assert_eq!(super::egress_full_counts(), before);
+        check_udp_reply(&mut peer.egress, ipv6, 1500, b"first").await;
+        check_udp_reply(&mut peer.egress, ipv6, 1500, &large).await;
+        check_udp_reply(&mut peer.egress, ipv6, 1500, b"after").await;
+        assert_eq!(super::egress_full_counts(), before);
+        drop((tx, rx, listener));
+        peer.sink.close().await.unwrap();
+        timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn udp_resume_observes_receiver_drop() {
+    use futures::FutureExt;
+    let _serial = STACK_LOCK.lock().await;
+    let src = SocketAddr::new(SERVER.into(), SERVER_PORT);
+    let dst = SocketAddr::new(CLIENT.into(), 42000);
+    for older_kick in [false, true] {
+        let (mut stack, listener, udp) = NetStack::with_buffer_size(3, 8).unwrap();
+        let mut done = stack.core_done();
+        let (tx, rx) = udp.split();
+        for _ in 0..3 {
+            tx.send_to(b"first", &src, &dst).unwrap();
+        }
+        tx.send_to(b"blocked", &src, &dst).unwrap();
+        timeout(STEP_TIMEOUT, listener.timewait_count())
+            .await
+            .unwrap();
+        if older_kick {
+            tx.send_to(b"queued", &src, &dst).unwrap();
+        }
+        drop(rx);
+        tx.send_to(b"late", &src, &dst).unwrap();
+        // Keep the core parked until both RemoveUdp and capacity are ready.
+        for _ in 0..3 {
+            let frame = stack.next().now_or_never().unwrap().unwrap().unwrap();
+            assert_eq!(&frame[28..], b"first");
+        }
+        timeout(STEP_TIMEOUT, listener.timewait_count())
+            .await
+            .unwrap();
+        drop((tx, listener));
+        stack.close().await.unwrap();
+        timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(timeout(STEP_TIMEOUT, stack.next()).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn oversized_fragment_batch_does_not_block_a_small_queue() {
+    let _serial = STACK_LOCK.lock().await;
+    let (mut stack, _listener, udp) = NetStack::with_buffer_size(2, 8).unwrap();
+    let mut done = stack.core_done();
+    let (tx, _rx) = udp.split();
+    let src = SocketAddr::new(SERVER.into(), SERVER_PORT);
+    let dst = SocketAddr::new(CLIENT.into(), 42000);
+    tx.send_to(&[7; 3000], &src, &dst).unwrap();
+    tx.send_to(b"next", &src, &dst).unwrap();
+    let frame = timeout(STEP_TIMEOUT, stack.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(&frame[28..], b"next");
+    drop(stack);
+    timeout(STEP_TIMEOUT, done.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+}
