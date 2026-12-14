@@ -18,6 +18,7 @@ pub mod ech_dns;
 pub mod external_ui;
 pub mod geodata;
 pub mod internal_http;
+pub mod persist;
 mod private_file;
 mod provider_payload;
 pub mod proxy_parser;
@@ -52,6 +53,10 @@ mod yaml_tree;
 
 pub use dropped_providers::DroppedProviders;
 pub use geodata::{GeoDataConfig, GeodataEgress};
+pub use persist::{
+    load_raw_config_with_hash, merge_raw_config, persist_raw_config_async, raw_config_exact_eq,
+    sha256_bytes, DiskConfigBaseline,
+};
 
 use meow_common::AuthConfig;
 use meow_common::{AdapterType, Proxy, Rule, SnifferConfig, TunnelMode};
@@ -2249,21 +2254,7 @@ pub async fn load_config(path: &str) -> Result<Config, anyhow::Error> {
 /// document (the TUN global-route interface binding, issue #695) before
 /// the build's provider / geodata / ECH fetches open their first socket.
 pub async fn load_raw_config(path: &str) -> Result<raw::RawConfig, anyhow::Error> {
-    let bytes = tokio::fs::read(path)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to read config file {path}: {e}"))?;
-    // Strip an optional UTF-8 BOM, which YAML 1.2 permits but some
-    // editors (especially on Windows) leave behind.
-    let bytes = bytes
-        .strip_prefix(b"\xEF\xBB\xBF")
-        .unwrap_or(bytes.as_slice());
-    let content = std::str::from_utf8(bytes).map_err(|e| {
-        anyhow::anyhow!(
-            "config file {path} is not valid UTF-8 at byte {}: {e}. Re-save the file with UTF-8 encoding.",
-            e.valid_up_to()
-        )
-    })?;
-    parse_raw_yaml(content)
+    load_raw_config_with_hash(path).await.map(|(raw, _)| raw)
 }
 
 pub async fn load_config_from_str(content: &str) -> Result<Config, anyhow::Error> {
@@ -2430,11 +2421,6 @@ pub(crate) fn unique_scratch_path(path: &Path) -> PathBuf {
 /// *order* is only guaranteed when callers serialize under the
 /// `CONFIG_MUTATION` lane (meow-api) — an unsynchronized pair can still
 /// land an older document's rename last (issue #543).
-///
-/// The output is a full `RawConfig` serialization: serde-saphyr emits
-/// `key: null` for every unset `Option` field that has no
-/// `skip_serializing_if`, so a saved file is noisier than the
-/// hand-edited original (pre-existing shape).
 pub fn save_raw_config(path: &str, raw: &raw::RawConfig) -> Result<(), anyhow::Error> {
     let yaml = serde_saphyr::to_string_with_options(raw, yaml_ser_options())?;
     private_file::save_config(Path::new(path), &yaml)?;

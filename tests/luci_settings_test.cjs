@@ -224,3 +224,13 @@ test('DNS self-references remain unchanged when hijacking is disabled', () => {
   const source = 'dns: {listen: "127.0.0.1:7874", proxy-server-nameserver: ["udp://127.0.0.1:7874"]}\n';
   assert.deepEqual(parse(transform(source, { ...defaults, dns_hijack: '0' })).dns, parse(source).dns);
 });
+
+test('explicit null listeners key from legacy saved configs is normalized instead of rejected', () => {
+  const enabledOut = parse(transform('listeners: null\nrules: []\n', defaults));
+  assert.equal(enabledOut.listeners.length, 1);
+  assert.equal(enabledOut.listeners[0].name, 'tproxy-lan');
+
+  const disabledText = transform('listeners: null\nrules: []\n', { ...defaults, enabled: '0' });
+  assert.equal(parse(disabledText).listeners, undefined);
+  assert.doesNotMatch(disabledText, /listeners:/);
+});

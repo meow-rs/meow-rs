@@ -33,6 +33,10 @@ function transform(content, settings) {
 	doc.set('secret', settings.secret || '');
 
 	var listeners = doc.get('listeners', true), managed;
+	if (config.listeners === null) {
+		doc.delete('listeners');
+		listeners = null;
+	}
 	if (listeners && !yaml.isSeq(listeners))
 		throw new Error(_('listeners must be a YAML sequence.'));
 	if (listeners) {

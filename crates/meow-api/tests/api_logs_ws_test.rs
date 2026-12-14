@@ -39,6 +39,7 @@ fn make_state_with_cap(cap: usize) -> (Arc<AppState>, broadcast::Sender<LogMessa
         secret: None,
         config_path: Some(config_path),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: log_tx.clone(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
