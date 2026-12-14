@@ -883,6 +883,22 @@ impl LwipCore {
         if self.listener_pcb != 0 {
             unsafe {
                 let pcb = self.listener_pcb as *mut tcp_pcb;
+                // tcp_close clears the listener pointer but leaves its
+                // half-open children on the active list. Only this core
+                // can walk it. Remove only this listener's unaccepted
+                // SYNs, before freeing its context. No callback or RST.
+                let mut child = tcp_active_pcbs;
+                while !child.is_null() {
+                    let next = (*child).next;
+                    if (*child).state == tcp_state_SYN_RCVD
+                        && (*child).listener == pcb.cast()
+                        && (*child).callback_arg as usize == self.listener_ctx
+                        && (*child).errf.is_none()
+                    {
+                        tcp_abandon(child, 0);
+                    }
+                    child = next;
+                }
                 tcp_arg(pcb, std::ptr::null_mut());
                 tcp_accept(pcb, None);
                 tcp_close(pcb);
@@ -893,18 +909,85 @@ impl LwipCore {
         }
     }
 
+    fn retire_closing() {
+        // SAFETY: the sole owner has disconnected IP output and finished all
+        // registered streams. A graceful close can leave the FIN with lwIP.
+        // Locate only detached, closing entries on the current list. Never
+        // dereference a saved stream pointer after tcp_close.
+        unsafe {
+            let mut pcb = tcp_active_pcbs;
+            while !pcb.is_null() {
+                let next = (*pcb).next;
+                let state = (*pcb).state;
+                let closing = [
+                    tcp_state_FIN_WAIT_1,
+                    tcp_state_FIN_WAIT_2,
+                    tcp_state_CLOSING,
+                    tcp_state_LAST_ACK,
+                ]
+                .contains(&state)
+                    || ([tcp_state_ESTABLISHED, tcp_state_CLOSE_WAIT].contains(&state)
+                        && u32::from((*pcb).flags) & TF_CLOSEPEND != 0);
+                if closing
+                    && (*pcb).listener.is_null()
+                    && (*pcb).callback_arg.is_null()
+                    && (*pcb).errf.is_none()
+                    && (*pcb).recv.is_none()
+                    && (*pcb).sent.is_none()
+                    && (*pcb).poll.is_none()
+                    && (*pcb).connected.is_none()
+                {
+                    tcp_abandon(pcb, 0);
+                }
+                pcb = next;
+            }
+        }
+    }
+
+    // A detached TIME_WAIT pcb must not intercept SYNs from the next stack.
+    fn retire_time_wait() {
+        // SAFETY: ingress has closed and the sole core has detached its
+        // output hook. No successor may start before core_done. As in
+        // tcp_kill_timewait, tcp_abort frees a TIME_WAIT pcb without
+        // sending a reset or calling back. Re-read the head after each.
+        unsafe {
+            loop {
+                let pcb = tcp_tw_pcbs;
+                if pcb.is_null() {
+                    break;
+                }
+                tcp_abort(pcb);
+            }
+        }
+    }
+
     /// Deterministic full teardown, replacing the old scattered `Drop` impls
     /// (which each took the global lock from whatever thread ran them).
     fn teardown(&mut self) {
         trace!("netstack core teardown");
+        // Ingress has stopped. A final tcp_accept_cb may have queued
+        // NewStream just before ingress closed, ahead of its registration.
+        // Adopt that ownership only. Never run pending writes on stop.
+        self.cmd_rx.close();
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            if let Cmd::NewStream { .. } = cmd {
+                // finish_stream checks dead even if lwIP already freed
+                // or recycled this pcb before the command ran.
+                self.handle_cmd(cmd);
+            }
+        }
         let ids: Vec<StreamId> = self.streams.keys().copied().collect();
         for id in ids {
             self.finish_stream(id);
         }
         self.close_listener();
         self.remove_udp();
-        let _ =
+        let detached =
             OUTPUT_PTR.compare_exchange(self.output_ctx, 0, Ordering::AcqRel, Ordering::Acquire);
+        if detached.is_ok() {
+            Self::retire_closing();
+            Self::retire_time_wait();
+        }
         unsafe {
             drop(Box::from_raw(self.output_ctx as *mut OutputCtx));
         }

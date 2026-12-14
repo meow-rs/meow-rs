@@ -209,3 +209,102 @@ async fn tls_handshake_spans_records() {
 async fn http_host_arrives_after_request_line() {
     check_flow(BOTH, HTTP, b"GET / HTTP/1.1\r\n".len(), "www.video.test").await;
 }
+
+#[tokio::test]
+async fn stop_tun_allows_tuple_reuse_after_core_done() {
+    use tokio::io::AsyncWriteExt;
+
+    let mut previous = PREVIOUS_CORE.lock().await;
+    if let Some(done) = previous.as_mut() {
+        done.wait_for(|done| *done).await.unwrap();
+    }
+    timeout(Duration::from_secs(5), async {
+        let tunnel = crate::test_rule_tunnel();
+        let (mut stack, mut listener, udp) = lwip::NetStack::with_mtu(1500).unwrap();
+        let done = stack.core_done();
+        *previous = Some(done.clone());
+        // Leave TIME_WAIT, an unacknowledged FIN and a half-open child.
+        for port in 41000..=41002 {
+            stack.send(segment(port, 1, 0, 2, &[])).await.unwrap();
+            let syn = stack.next().await.unwrap().unwrap();
+            assert_eq!(syn[33], 0x12);
+            if port == 41002 {
+                break;
+            }
+            let ack = u32::from_be_bytes(syn[24..28].try_into().unwrap()).wrapping_add(1);
+            stack.send(segment(port, 2, ack, 0x10, &[])).await.unwrap();
+            let (next, accepted) = super::accept_lwip(listener, None, &false.into(), "tun").await;
+            listener = next;
+            let ((mut stream, _, _), _) = accepted.unwrap();
+            stream.shutdown().await.unwrap();
+            let fin = stack.next().await.unwrap().unwrap();
+            assert_ne!(fin[33] & 1, 0);
+            if port == 41000 {
+                stack
+                    .send(segment(port, 2, ack.wrapping_add(1), 0x11, &[]))
+                    .await
+                    .unwrap();
+                assert_eq!(stack.next().await.unwrap().unwrap()[33], 0x10);
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+        }
+        let mut tasks = super::TaskGroup::new();
+        // Model the two pumps parked on I/O when the owner is aborted.
+        let (tx, rx) = stack.split();
+        tasks.spawn(async move {
+            let _sink = tx;
+            std::future::pending::<()>().await;
+        });
+        tasks.spawn(async move {
+            let _stream = rx;
+            std::future::pending::<()>().await;
+        });
+        tunnel
+            .set_tun_handle(meow_tunnel::TunHandle {
+                task: tokio::spawn(async move {
+                    let _owner = (tasks, listener, udp);
+                    std::future::pending::<()>().await;
+                }),
+                owner: meow_tunnel::TunOwner::TopLevel,
+                core_done: Some(done.clone()),
+                udp_flows: Arc::default(),
+            })
+            .await;
+        tunnel.stop_tun().await;
+        assert!(*done.borrow());
+
+        let (mut stack, listener, udp) = lwip::NetStack::with_mtu(1500).unwrap();
+        let mut done = stack.core_done();
+        *previous = Some(done.clone());
+        // A fresh fourth tuple marks the end even if a SYN was ignored.
+        for port in 41000..=41003 {
+            stack
+                .send(segment(port, 1_000_001, 0, 2, &[]))
+                .await
+                .unwrap();
+        }
+        let mut replies = Vec::new();
+        loop {
+            let packet = stack.next().await.unwrap().unwrap();
+            let port = u16::from_be_bytes(packet[22..24].try_into().unwrap());
+            replies.push((
+                port,
+                packet[33],
+                u32::from_be_bytes(packet[28..32].try_into().unwrap()),
+            ));
+            if port == 41003 {
+                break;
+            }
+        }
+        drop((stack, listener, udp));
+        done.wait_for(|done| *done).await.unwrap();
+        assert_eq!(
+            replies,
+            (41000..=41003)
+                .map(|p| (p, 0x12, 1_000_002))
+                .collect::<Vec<_>>()
+        );
+    })
+    .await
+    .unwrap();
+}
