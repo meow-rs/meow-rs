@@ -504,7 +504,7 @@ pub(crate) struct LwipCore {
     /// Box'd `Sender<UdpPkt>` handed to `udp_recv` as arg.
     udp_arg: usize,
     udp_out_rx: Receiver<UdpOut>,
-    udp_egress: Sender<Vec<u8>>,
+    udp_egress: Option<Sender<Vec<u8>>>,
     /// A fragmented reply taken off `udp_out_rx` while the IP queue had
     /// fewer free slots than it needs. Always sent before the channel.
     udp_held: Option<UdpOut>,
@@ -553,7 +553,7 @@ impl LwipCore {
         let (udp_out_tx, udp_out_rx) = tokio::sync::mpsc::channel(udp_buffer_size);
         let (done_tx, done_rx) = watch::channel(false);
 
-        let udp_egress = egress_tx.clone();
+        let udp_egress = Some(egress_tx.clone());
         let output_ctx = Box::into_raw(Box::new(OutputCtx { egress_tx })) as usize;
         unsafe {
             (*netif_list).output = Some(output_ip4);
@@ -652,8 +652,10 @@ impl LwipCore {
                 // lwIP calls output synchronously. A pending reservation is
                 // cancelled on any other branch, including shutdown.
                 _ = async {
-                    drop(self.udp_egress.reserve_many(self.udp_need).await);
-                }, if self.udp_need != 0 => {
+                    if let Some(udp_egress) = self.udp_egress.as_ref() {
+                        drop(udp_egress.reserve_many(self.udp_need).await);
+                    }
+                }, if self.udp_need != 0 && self.udp_egress.is_some() => {
                     self.drain_udp();
                 }
                 cmd = self.cmd_rx.recv() => {
@@ -902,12 +904,15 @@ impl LwipCore {
 
     fn drain_udp(&mut self) {
         self.udp_need = 0;
+        let Some(udp_egress) = self.udp_egress.as_ref() else {
+            return;
+        };
         loop {
             // Leave the bounded channel full so send_to reports WouldBlock.
             if self.udp_held.is_none()
                 && self.udp_pcb != 0
-                && self.udp_egress.capacity() == 0
-                && !self.udp_egress.is_closed()
+                && udp_egress.capacity() == 0
+                && !udp_egress.is_closed()
             {
                 // An arrival after the empty check posts its own kick.
                 if !self.udp_out_rx.is_empty() {
@@ -927,7 +932,7 @@ impl LwipCore {
                     // RemoveUdp can race a capacity wake. The core owns
                     // this boxed sender until remove_udp clears both fields.
                     let incoming = unsafe { &*(self.udp_arg as *const Sender<super::udp::UdpPkt>) };
-                    if incoming.is_closed() || self.udp_egress.is_closed() {
+                    if incoming.is_closed() || udp_egress.is_closed() {
                         return;
                     }
                     let dst_ip = util::to_ip_addr_t(pkt.dst.ip());
@@ -942,12 +947,12 @@ impl LwipCore {
                         }
                     };
                     let need = udp_frames(pkt.data.len(), pkt.dst.is_ipv6(), usize::from(mtu));
-                    if need > self.udp_egress.max_capacity() {
+                    if need > udp_egress.max_capacity() {
                         // Only possible with a custom small buffer. Never
                         // wait forever or send an unreassemblable prefix.
                         continue;
                     }
-                    if self.udp_egress.capacity() < need {
+                    if udp_egress.capacity() < need {
                         self.udp_held = Some(pkt);
                         self.udp_need = need;
                         return;
@@ -1107,6 +1112,7 @@ impl LwipCore {
             Self::retire_closing();
             Self::retire_time_wait();
         }
+        self.udp_egress = None;
         unsafe {
             drop(Box::from_raw(self.output_ctx as *mut OutputCtx));
         }

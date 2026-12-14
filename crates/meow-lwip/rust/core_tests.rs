@@ -420,6 +420,7 @@ async fn stop_reclaims_pending_accepts_without_writing() {
     while let Ok(frame) = p.egress_rx.try_recv() {
         assert_eq!(parse(&frame).unwrap().len, 0);
     }
+    assert!(p.egress_rx.is_closed());
     // SAFETY: the test holds STACK_LOCK and no driver was spawned.
     unsafe {
         let mut pcb = crate::lwip::tcp_active_pcbs;
@@ -536,7 +537,10 @@ async fn stop_retires_detached_half_closes() {
     drop(p.ingress_tx);
     p.core.teardown();
     assert!(*p.done_rx.borrow());
-    assert!(p.egress_rx.try_recv().is_err());
+    assert_eq!(
+        p.egress_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+    );
     assert_eq!(states(), []);
 }
 
