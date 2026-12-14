@@ -287,7 +287,7 @@ pub(super) async fn persist_candidate(
 ) -> Result<bool, (StatusCode, String)> {
     match backing_config_path(state) {
         Ok(path) => {
-            meow_config::save_raw_config_async(path, snapshot)
+            meow_config::persist_raw_config_async(path, snapshot, &state.disk_baseline)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             Ok(true)

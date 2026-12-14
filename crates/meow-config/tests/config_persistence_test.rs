@@ -737,3 +737,197 @@ fn raw_config_clone() {
         raw.subscriptions.as_ref().unwrap()[0].name
     );
 }
+
+#[test]
+fn save_omits_unset_null_fields_on_config_and_listeners() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let path_str = path.to_str().unwrap();
+
+    let source = "\
+external-controller: 127.0.0.1:9090
+secret: ''
+mode: rule
+listeners:
+  - name: tproxy-lan
+    type: tproxy
+    listen: 0.0.0.0
+    port: 7893
+    udp: false
+    firewall: false
+    max-connections: 4096
+  - name: ss
+    type: shadowsocks
+    port: 11080
+    listen: '::'
+    password: test
+rules:
+  - MATCH,DIRECT
+";
+    let raw = meow_config::parse_raw_yaml(source).unwrap();
+    save_raw_config(path_str, &raw).unwrap();
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("null"), "{saved}");
+    let reloaded = meow_config::parse_raw_yaml(&saved).unwrap();
+    assert_eq!(reloaded, raw);
+}
+
+#[tokio::test]
+async fn persist_preserves_out_of_band_disk_listeners_across_consecutive_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let path_str = path.to_str().unwrap();
+
+    let initial = "\
+external-controller: 127.0.0.1:9090
+mode: rule
+listeners:
+  - name: tproxy-lan
+    type: tproxy
+    listen: 0.0.0.0
+    port: 7893
+    udp: false
+    firewall: false
+rules:
+  - MATCH,DIRECT
+";
+    std::fs::write(&path, initial).unwrap();
+    let (mut live, hash) = meow_config::load_raw_config_with_hash(path_str)
+        .await
+        .unwrap();
+    let baseline = meow_config::DiskConfigBaseline::from_loaded(live.clone(), hash);
+
+    let with_extra_listener = "\
+external-controller: 127.0.0.1:9090
+mode: rule
+listeners:
+  - name: tproxy-lan
+    type: tproxy
+    listen: 0.0.0.0
+    port: 7893
+    udp: false
+    firewall: false
+  - name: ss
+    type: shadowsocks
+    port: 11080
+    listen: '::'
+    password: test
+rules:
+  - MATCH,DIRECT
+";
+    std::fs::write(&path, with_extra_listener).unwrap();
+
+    live.mode = Some("global".into());
+    meow_config::persist_raw_config_async(path_str, &live, &baseline)
+        .await
+        .unwrap();
+
+    live.log_level = Some("debug".into());
+    meow_config::persist_raw_config_async(path_str, &live, &baseline)
+        .await
+        .unwrap();
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("null"), "{saved}");
+    let reloaded = meow_config::parse_raw_yaml(&saved).unwrap();
+    assert_eq!(reloaded.mode.as_deref(), Some("global"));
+    assert_eq!(reloaded.log_level.as_deref(), Some("debug"));
+    let listeners = reloaded.listeners.unwrap();
+    assert_eq!(listeners.len(), 2);
+    assert_eq!(listeners[0].name, "tproxy-lan");
+    assert_eq!(listeners[1].name, "ss");
+    assert_eq!(listeners[1].listener_type, "shadowsocks");
+    assert_eq!(listeners[1].port, Some(11080));
+    assert_eq!(listeners[1].listen.as_deref(), Some("::"));
+    assert_eq!(listeners[1].password.as_deref(), Some("test"));
+}
+
+#[tokio::test]
+async fn persist_preserves_disk_order_on_hosts_and_nameserver_policy_and_merges_extra_per_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let path_str = path.to_str().unwrap();
+
+    let initial = "\
+hosts:
+  a.example.com: 192.0.2.1
+  b.example.com: 192.0.2.2
+dns:
+  enable: true
+  nameserver-policy:
+    '+.a.example.com': 192.0.2.53
+    '+.b.example.com': 192.0.2.54
+x-kept: from-boot
+x-mutated: old
+";
+    std::fs::write(&path, initial).unwrap();
+    let (mut live, hash) = meow_config::load_raw_config_with_hash(path_str)
+        .await
+        .unwrap();
+    let baseline = meow_config::DiskConfigBaseline::from_loaded(live.clone(), hash);
+
+    let disk_reordered = "\
+hosts:
+  b.example.com: 192.0.2.2
+  a.example.com: 192.0.2.1
+dns:
+  enable: true
+  nameserver-policy:
+    '+.b.example.com': 192.0.2.54
+    '+.a.example.com': 192.0.2.53
+x-kept: from-boot
+x-mutated: old
+x-disk-only: added-on-disk
+";
+    std::fs::write(&path, disk_reordered).unwrap();
+
+    live.extra.insert(
+        "x-mutated".into(),
+        meow_config::raw::UnknownYamlValue(serde_json::json!("new")),
+    );
+    meow_config::persist_raw_config_async(path_str, &live, &baseline)
+        .await
+        .unwrap();
+
+    let reloaded = meow_config::load_raw_config(path_str).await.unwrap();
+    let host_keys: Vec<_> = reloaded.hosts.unwrap().keys().cloned().collect();
+    assert_eq!(host_keys, vec!["b.example.com", "a.example.com"]);
+    let nsp_keys: Vec<_> = reloaded
+        .dns
+        .unwrap()
+        .nameserver_policy
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(nsp_keys, vec!["+.b.example.com", "+.a.example.com"]);
+    assert_eq!(
+        reloaded.extra.get("x-disk-only").map(|v| &v.0),
+        Some(&serde_json::json!("added-on-disk"))
+    );
+    assert_eq!(
+        reloaded.extra.get("x-mutated").map(|v| &v.0),
+        Some(&serde_json::json!("new"))
+    );
+}
+
+#[tokio::test]
+async fn persist_fails_closed_on_malformed_external_yaml_without_clobbering_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yaml");
+    let path_str = path.to_str().unwrap();
+
+    std::fs::write(&path, "mode: rule\n").unwrap();
+    let (mut live, hash) = meow_config::load_raw_config_with_hash(path_str)
+        .await
+        .unwrap();
+    let baseline = meow_config::DiskConfigBaseline::from_loaded(live.clone(), hash);
+
+    std::fs::write(&path, "listeners: [\n").unwrap();
+    live.mode = Some("global".into());
+
+    let err = meow_config::persist_raw_config_async(path_str, &live, &baseline).await;
+    assert!(err.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "listeners: [\n");
+}

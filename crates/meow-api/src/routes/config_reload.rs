@@ -990,7 +990,9 @@ pub(super) fn resolve_api_config_path(
     Err("config path escapes the configured safe roots".to_string())
 }
 
-pub(super) fn read_regular_config_file(path: &std::path::Path) -> Result<String, String> {
+pub(super) fn read_regular_config_file(
+    path: &std::path::Path,
+) -> Result<(String, [u8; 32]), String> {
     use std::io::Read as _;
 
     // Pre-check via `stat` (never blocks on FIFOs) so directories on Windows
@@ -1022,11 +1024,12 @@ pub(super) fn read_regular_config_file(path: &std::path::Path) -> Result<String,
             "config file exceeds maximum size of {MAX_API_CONFIG_BYTES} bytes"
         ));
     }
+    let sha256 = meow_config::sha256_bytes(&bytes);
     let slice = bytes
         .strip_prefix(b"\xEF\xBB\xBF")
         .unwrap_or(bytes.as_slice());
     std::str::from_utf8(slice)
-        .map(ToOwned::to_owned)
+        .map(|s| (s.to_owned(), sha256))
         .map_err(|_| "config file is not valid UTF-8".to_string())
 }
 
@@ -1071,8 +1074,15 @@ pub(super) async fn put_configs(
         (Some(p), _) => {
             tokio::task::spawn_blocking(move || {
                 let resolved = resolve_api_config_path(&p, current_config_path.as_deref())?;
-                let yaml = read_regular_config_file(&resolved)?;
-                meow_config::parse_raw_yaml(&yaml).map_err(|e| format!("config parse error: {e}"))
+                let (yaml, sha256) = read_regular_config_file(&resolved)?;
+                let same_backing = current_config_path
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|cur| std::fs::canonicalize(cur).ok())
+                    .is_some_and(|canon_cur| canon_cur == resolved);
+                let raw = meow_config::parse_raw_yaml(&yaml)
+                    .map_err(|e| format!("config parse error: {e}"))?;
+                Ok((raw, same_backing.then_some(sha256)))
             })
             .await
         }
@@ -1093,7 +1103,9 @@ pub(super) async fn put_configs(
                     .unwrap_or(bytes.as_slice());
                 let yaml = std::str::from_utf8(slice)
                     .map_err(|_| "payload is not valid UTF-8".to_string())?;
-                meow_config::parse_raw_yaml(yaml).map_err(|e| format!("config parse error: {e}"))
+                let raw = meow_config::parse_raw_yaml(yaml)
+                    .map_err(|e| format!("config parse error: {e}"))?;
+                Ok((raw, None))
             })
             .await
         }
@@ -1108,7 +1120,7 @@ pub(super) async fn put_configs(
     // YAML syntax check — always 400 even with force=true (per spec).
     // `parse_raw_yaml` applies the nesting-depth guard and merge-key
     // expansion the file-load path gets (issue #648 review).
-    let mut raw_config: RawConfig = match parsed {
+    let (mut raw_config, source_disk_sha256): (RawConfig, Option<[u8; 32]>) = match parsed {
         Ok(Ok(c)) => c,
         Ok(Err(msg)) => return reload_rejected(StatusCode::BAD_REQUEST, &msg),
         Err(join) => {
@@ -1272,6 +1284,7 @@ pub(super) async fn put_configs(
     // `apply_raw_to_tunnel`) re-resolve this field on every mutation, so
     // persisting the invalid value would make every later unrelated
     // PATCH fail with this same error.
+    let mut disk_parsed_base = source_disk_sha256.map(|_| raw_config.clone());
     let tcp_idle_timeout = match resolve_tcp_idle_timeout(&raw_config) {
         Ok(timeout) => timeout,
         Err(msg) => {
@@ -1416,6 +1429,9 @@ pub(super) async fn put_configs(
             tracing::warn!("config reload: {e}; retrying ECH preresolve leniently under force");
             forced.push(e.to_string());
             let _ = meow_config::ech_dns::preresolve_ech(ps, false).await;
+        }
+        if let Some(base) = disk_parsed_base.as_mut() {
+            base.proxies = Some(ps.clone());
         }
     }
 
@@ -1964,6 +1980,11 @@ pub(super) async fn put_configs(
         if let Err((status, msg)) = receipt {
             return reload_rejected(status, &msg);
         }
+        if let Some((base, sha256)) = disk_parsed_base.zip(source_disk_sha256) {
+            state.disk_baseline.reset_from_disk(base, sha256);
+        } else {
+            state.disk_baseline.mark_full_replace();
+        }
         logbook::event(
             logbook::kind::CONFIG_RELOAD,
             Level::Error,
@@ -2210,6 +2231,11 @@ pub(super) async fn put_configs(
         Ok(receipt) => receipt,
         Err((status, msg)) => return reload_rejected(status, &msg),
     };
+    if let Some((base, sha256)) = disk_parsed_base.zip(source_disk_sha256) {
+        state.disk_baseline.reset_from_disk(base, sha256);
+    } else {
+        state.disk_baseline.mark_full_replace();
+    }
     let reloaded = reload_succeeded(reload_counts, &forced, receipt.dropped);
     reloaded.record();
 

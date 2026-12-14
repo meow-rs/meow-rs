@@ -182,6 +182,7 @@ pub struct AppState {
     /// `--config-string`; persist endpoints refuse then (issue #717).
     pub config_path: Option<String>,
     pub raw_config: Arc<RwLock<RawConfig>>,
+    pub disk_baseline: Arc<meow_config::DiskConfigBaseline>,
     /// Fan-out channel for log events. Each WS client subscribes a Receiver.
     pub log_tx: broadcast::Sender<LogMessage>,
     /// The NTP supervisor's reconcile handle — the commit lane feeds it
@@ -2289,7 +2290,7 @@ async fn save_config(
     // the runtime immediately reverts (issue #543).
     let _mutation = CONFIG_MUTATION.lock().await;
     let raw = state.raw_config.read().clone();
-    meow_config::save_raw_config_async(backing_config_path(&state)?, &raw)
+    meow_config::persist_raw_config_async(backing_config_path(&state)?, &raw, &state.disk_baseline)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::json!({"message": "config saved"})))

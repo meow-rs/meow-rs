@@ -115,6 +115,7 @@ fn test_state_with_backing(raw: RawConfig, config_path: Option<String>) -> Arc<A
         secret: None,
         config_path,
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -158,6 +159,7 @@ fn test_state_with_route(raw: RawConfig, named: Vec<(&str, Arc<dyn Proxy>)>) -> 
         secret: None,
         config_path: Some(config_path),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -208,6 +210,7 @@ fn test_state_with_secret(secret: &str) -> Arc<AppState> {
         secret: Some(secret.to_string()),
         config_path: Some(config_path),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -878,6 +881,7 @@ async fn external_ui_serves_static_directory() {
         secret: None,
         config_path: Some(String::new()),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -5931,6 +5935,7 @@ mod delay_support {
             secret: None,
             config_path: Some(config_path),
             raw_config: Arc::new(RwLock::new(test_raw_config())),
+            disk_baseline: Default::default(),
             log_tx: tokio::sync::broadcast::channel(16).0,
             proxy_providers: Arc::new(DashMap::new()),
             provider_dialer_registry: Default::default(),
@@ -5993,6 +5998,7 @@ mod delay_support {
             secret: Some(secret.to_string()),
             config_path: Some(config_path),
             raw_config: Arc::new(RwLock::new(test_raw_config())),
+            disk_baseline: Default::default(),
             log_tx: tokio::sync::broadcast::channel(16).0,
             proxy_providers: Arc::new(DashMap::new()),
             provider_dialer_registry: Default::default(),
@@ -7382,6 +7388,7 @@ fn test_state_with_hosts_entry() -> Arc<AppState> {
         secret: None,
         config_path: Some(config_path),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -7552,6 +7559,7 @@ async fn get_dns_query_txt_relays_upstream_sections_and_flags() {
         secret: None,
         config_path: Some(config_path),
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -7660,6 +7668,7 @@ async fn get_dns_query_a_upstream_error_returns_500() {
         secret: None,
         config_path: None,
         raw_config: Arc::new(RwLock::new(raw)),
+        disk_baseline: Default::default(),
         log_tx: test_log_tx(),
         proxy_providers: Arc::new(DashMap::new()),
         provider_dialer_registry: Default::default(),
@@ -14725,4 +14734,189 @@ async fn put_configs_rejects_traversing_external_ui_name() {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{yaml} {query}");
         }
     }
+}
+
+#[tokio::test]
+async fn save_config_preserves_out_of_band_listeners_added_on_disk() {
+    let _globals_lane = process_globals_lane().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.yaml");
+    let cfg_path_str = cfg_path.to_str().unwrap().to_string();
+
+    let boot_yaml = "\
+external-controller: 127.0.0.1:9090
+mode: rule
+listeners:
+  - name: tproxy-lan
+    type: tproxy
+    listen: 0.0.0.0
+    port: 7893
+    udp: false
+    firewall: false
+rules:
+  - MATCH,DIRECT
+";
+    std::fs::write(&cfg_path, boot_yaml).unwrap();
+    let (boot_raw, boot_hash) = meow_config::load_raw_config_with_hash(&cfg_path_str)
+        .await
+        .unwrap();
+
+    let state = test_state_with_backing(boot_raw.clone(), Some(cfg_path_str.clone()));
+    state.disk_baseline.reset_from_disk(boot_raw, boot_hash);
+
+    let edited_on_disk = "\
+external-controller: 127.0.0.1:9090
+mode: rule
+listeners:
+  - name: tproxy-lan
+    type: tproxy
+    listen: 0.0.0.0
+    port: 7893
+    udp: false
+    firewall: false
+  - name: ss
+    type: shadowsocks
+    port: 11080
+    listen: '::'
+    password: test
+rules:
+  - MATCH,DIRECT
+";
+    std::fs::write(&cfg_path, edited_on_disk).unwrap();
+
+    let resp = patch_configs(&state, serde_json::json!({"mode": "global"})).await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    for _ in 0..2 {
+        let resp = create_router(Arc::clone(&state))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config/save")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!saved.contains("null"), "{saved}");
+    let parsed = meow_config::parse_raw_yaml(&saved).unwrap();
+    assert_eq!(parsed.mode.as_deref(), Some("global"));
+    let listeners = parsed.listeners.unwrap();
+    assert_eq!(listeners.len(), 2);
+    assert_eq!(listeners[0].name, "tproxy-lan");
+    assert_eq!(listeners[1].name, "ss");
+    assert_eq!(listeners[1].port, Some(11080));
+    assert_eq!(listeners[1].password.as_deref(), Some("test"));
+
+    std::fs::write(&cfg_path, "listeners: [\n").unwrap();
+    let broken_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(broken_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        "listeners: [\n"
+    );
+}
+
+#[tokio::test]
+async fn put_configs_same_path_resets_baseline_while_payload_replaces_disk_on_save() {
+    let _globals_lane = process_globals_lane().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.yaml");
+    let cfg_path_str = cfg_path.to_str().unwrap().to_string();
+
+    let boot_yaml = "mode: rule\nrules:\n  - MATCH,DIRECT\n";
+    std::fs::write(&cfg_path, boot_yaml).unwrap();
+    let (boot_raw, boot_hash) = meow_config::load_raw_config_with_hash(&cfg_path_str)
+        .await
+        .unwrap();
+    let state = test_state_with_backing(boot_raw.clone(), Some(cfg_path_str.clone()));
+    state.disk_baseline.reset_from_disk(boot_raw, boot_hash);
+
+    let reloaded_disk = "\
+mode: rule
+listeners:
+  - name: mixed-in
+    type: mixed
+    port: 17890
+rules:
+  - MATCH,DIRECT
+";
+    std::fs::write(&cfg_path, reloaded_disk).unwrap();
+    let put_path_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/configs")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"path": cfg_path_str}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_path_resp.status(), StatusCode::NO_CONTENT);
+
+    let disk_with_second_listener = "\
+mode: rule
+listeners:
+  - name: mixed-in
+    type: mixed
+    port: 17890
+  - name: socks-in
+    type: socks
+    port: 17891
+rules:
+  - MATCH,DIRECT
+";
+    std::fs::write(&cfg_path, disk_with_second_listener).unwrap();
+    let patch_resp = patch_configs(&state, serde_json::json!({"mode": "direct"})).await;
+    assert_eq!(patch_resp.status(), StatusCode::NO_CONTENT);
+
+    let save_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+    let after_path_save = meow_config::load_raw_config(&cfg_path_str).await.unwrap();
+    assert_eq!(after_path_save.mode.as_deref(), Some("direct"));
+    assert_eq!(after_path_save.listeners.as_ref().unwrap().len(), 2);
+
+    let replacement = "mode: global\nrules:\n  - MATCH,DIRECT\n";
+    let put_payload_resp = put_configs_payload(&state, replacement, "").await;
+    assert_eq!(put_payload_resp.status(), StatusCode::NO_CONTENT);
+
+    let save_replaced_resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/config/save")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_replaced_resp.status(), StatusCode::OK);
+    let after_payload_save = meow_config::load_raw_config(&cfg_path_str).await.unwrap();
+    assert_eq!(after_payload_save.mode.as_deref(), Some("global"));
+    assert!(after_payload_save.listeners.is_none());
 }

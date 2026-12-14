@@ -32,6 +32,7 @@ pub async fn run_loop(
     // (refreshes still apply in-memory; the persist step is skipped with a
     // warning rather than writing a phantom `./config.yaml`, issue #717).
     config_path: Option<String>,
+    disk_baseline: Arc<meow_config::DiskConfigBaseline>,
     dns_server: Arc<RwLock<Option<meow_api::routes::DnsServerHandle>>>,
     rule_providers: Arc<
         RwLock<std::collections::HashMap<String, Arc<meow_config::rule_provider::RuleProvider>>>,
@@ -457,8 +458,12 @@ pub async fn run_loop(
                             // `./config.yaml` (issue #717).
                             match config_path.as_deref().filter(|p| !p.is_empty()) {
                                 Some(path) => {
-                                    if let Err(e) =
-                                        meow_config::save_raw_config_async(path, &candidate).await
+                                    if let Err(e) = meow_config::persist_raw_config_async(
+                                        path,
+                                        &candidate,
+                                        &disk_baseline,
+                                    )
+                                    .await
                                     {
                                         // Runtime and raw committed — disk may
                                         // diverge until the next successful save.

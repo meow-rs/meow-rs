@@ -193,6 +193,7 @@ fn spawn_loop(fx: &Fixture) -> tokio::task::JoinHandle<()> {
         Arc::clone(&fx.raw_config),
         fx.tunnel.clone(),
         Some(fx.config_path.clone()),
+        Default::default(),
         Arc::new(RwLock::new(None)),
         Arc::new(RwLock::new(HashMap::new())),
         Arc::clone(&fx.proxy_providers),
@@ -739,6 +740,7 @@ async fn refresh_without_backing_file_applies_in_memory_only() {
         Arc::clone(&fx.raw_config),
         fx.tunnel.clone(),
         None,
+        Default::default(),
         Arc::new(RwLock::new(None)),
         Arc::new(RwLock::new(HashMap::new())),
         Arc::clone(&fx.proxy_providers),
@@ -955,4 +957,57 @@ async fn strict_subscription_payload_defect_stamps_and_heals() {
         fx.raw_config.read().subscriptions.as_ref().unwrap()[0].applied_proxies,
         vec!["node-2".to_string()]
     );
+}
+
+#[tokio::test]
+async fn refresh_auto_save_preserves_out_of_band_disk_listeners() {
+    let fx =
+        fixture("proxies:\n  - {name: node-1, type: http, server: 127.0.0.1, port: 9}\n").await;
+    meow_config::save_raw_config(&fx.config_path, &fx.raw_config.read()).unwrap();
+    let (boot_raw, boot_hash) = meow_config::load_raw_config_with_hash(&fx.config_path)
+        .await
+        .unwrap();
+    let disk_baseline = Arc::new(meow_config::DiskConfigBaseline::from_loaded(
+        boot_raw, boot_hash,
+    ));
+
+    let mut disk_edited = meow_config::load_raw_config(&fx.config_path).await.unwrap();
+    disk_edited.listeners = Some(
+        serde_saphyr::from_str(
+            "- name: tproxy-lan\n  type: tproxy\n  port: 7893\n  firewall: false\n\
+         - name: ss\n  type: shadowsocks\n  port: 11080\n  listen: '::'\n  password: test\n",
+        )
+        .unwrap(),
+    );
+    meow_config::save_raw_config(&fx.config_path, &disk_edited).unwrap();
+
+    let task = tokio::spawn(meow_app::subscription_refresh::run_loop(
+        Arc::clone(&fx.raw_config),
+        fx.tunnel.clone(),
+        Some(fx.config_path.clone()),
+        disk_baseline,
+        Arc::new(RwLock::new(None)),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::clone(&fx.proxy_providers),
+        fx.provider_dialer_registry.clone(),
+        Arc::new(RefreshSupervisor::default()),
+        Arc::new(meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor::default()),
+        Vec::new(),
+    ));
+    wait_group(&fx.tunnel, "node-1").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let disk = meow_config::load_raw_config(&fx.config_path).await.unwrap();
+            if disk.proxies.as_ref().is_some_and(|p| !p.is_empty()) {
+                assert_eq!(disk.listeners.as_ref().unwrap().len(), 2);
+                assert_eq!(disk.listeners.as_ref().unwrap()[0].name, "tproxy-lan");
+                assert_eq!(disk.listeners.as_ref().unwrap()[1].name, "ss");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
 }

@@ -615,10 +615,11 @@ fn run_application_inner(
         // `tun.auto-route: global` config needs its outbound-interface
         // binding in place before the first of those sockets exists
         // (issue #695) — see `preinstall_global_route_binding`.
-        let raw = if let Some(ref cs) = args.config_string {
-            parse_config_string(cs)?
+        let (raw, startup_disk_sha256) = if let Some(ref cs) = args.config_string {
+            (parse_config_string(cs)?, None)
         } else {
-            meow_config::load_raw_config(&config_path).await?
+            let (raw, sha256) = meow_config::load_raw_config_with_hash(&config_path).await?;
+            (raw, Some(sha256))
         };
 
         // `log-level:` is the deployment's stated level — apply it to the
@@ -738,12 +739,20 @@ fn run_application_inner(
         // The `PUT /configs` persistence gate checks the same feature set.
         meow_api::set_listener_gate(listener_feature_gate);
 
+        let disk_baseline = Arc::new(match startup_disk_sha256 {
+            Some(sha256) => {
+                meow_config::DiskConfigBaseline::from_loaded(config.raw.clone(), sha256)
+            }
+            None => meow_config::DiskConfigBaseline::new(),
+        });
+
         run(
             config,
             // A --config-string run has no backing file: persist paths
             // (PUT/save, subscription write-back) must not invent one
             // (issue #717).
             args.config_string.is_none().then_some(config_path),
+            disk_baseline,
             log_tx,
             shutdown,
             on_ready,
@@ -1069,9 +1078,11 @@ async fn bind_multi_tcp_sockets(
     Ok(sockets)
 }
 
+#[allow(clippy::too_many_arguments, reason = "startup wiring handoff")]
 async fn run(
     config: meow_config::Config,
     config_path: Option<String>,
+    disk_baseline: Arc<meow_config::DiskConfigBaseline>,
     log_tx: tokio::sync::broadcast::Sender<meow_api::log_stream::LogMessage>,
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
@@ -1265,6 +1276,7 @@ async fn run(
         let raw_config = Arc::clone(&raw_config);
         let tunnel = tunnel.clone();
         let config_path = config_path.clone();
+        let disk_baseline = Arc::clone(&disk_baseline);
         let dns_server = Arc::clone(&dns_server_handle);
         let rule_providers = Arc::clone(&rule_providers);
         let proxy_providers = Arc::clone(&proxy_providers);
@@ -1279,6 +1291,7 @@ async fn run(
                 raw_config,
                 tunnel,
                 config_path,
+                disk_baseline,
                 dns_server,
                 rule_providers,
                 proxy_providers,
@@ -1903,6 +1916,7 @@ async fn run(
             config.api.cors.clone(),
             config_path.clone(),
             Arc::clone(&raw_config),
+            Arc::clone(&disk_baseline),
             log_tx.clone(),
             Arc::clone(&proxy_providers),
             Arc::clone(&rule_providers),
