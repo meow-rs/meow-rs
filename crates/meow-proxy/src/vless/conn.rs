@@ -82,9 +82,10 @@ impl VlessConn {
     }
 
     /// Like [`Self::new`], but defers the request header to the first
-    /// write so a wrapping Vision layer can pad it together with the first
-    /// payload (xray expects the request inside the first Vision record).
-    #[cfg(feature = "vless-vision")]
+    /// write so it coalesces with the first payload (and for Vision, rides
+    /// inside the first Vision-padded record). Server-first protocols flush
+    /// the deferred header automatically on the first `poll_read` /
+    /// `poll_flush` / `poll_shutdown`.
     pub async fn new_deferred(
         stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
@@ -167,10 +168,18 @@ impl VlessConn {
                 return Pin::new(&mut *self.inner).poll_write(cx, buf);
             };
             let header_len = header.len();
-            let mut combined = BytesMut::with_capacity(header_len + buf.len());
-            combined.extend_from_slice(&header);
-            combined.extend_from_slice(buf);
-            match Pin::new(&mut *self.inner).poll_write(cx, &combined) {
+            let write_poll = if buf.is_empty() {
+                Pin::new(&mut *self.inner).poll_write(cx, &header)
+            } else if self.inner.is_write_vectored() {
+                let slices = [io::IoSlice::new(&header), io::IoSlice::new(buf)];
+                Pin::new(&mut *self.inner).poll_write_vectored(cx, &slices)
+            } else {
+                let mut combined = BytesMut::with_capacity(header_len + buf.len());
+                combined.extend_from_slice(&header);
+                combined.extend_from_slice(buf);
+                Pin::new(&mut *self.inner).poll_write(cx, &combined)
+            };
+            match write_poll {
                 Poll::Pending => {
                     self.header_pending = Some(header);
                     return Poll::Pending;
@@ -227,6 +236,15 @@ impl VlessConn {
     pub(crate) fn enable_raw_write_passthrough(&mut self) -> bool {
         meow_transport::enable_raw_write_passthrough(&mut *self.inner)
     }
+    /// True once both VLESS framing headers are completely done and the
+    /// underlying transport is a bare `TcpStream` suitable for kernel splice
+    /// or owned-TCP relay handoff. Once true, this never transitions back.
+    fn is_passthrough_tcp(&self) -> bool {
+        !self.response_pending
+            && self.header_pending.is_none()
+            && !self.header_needs_flush
+            && (*self.inner).as_any().is::<tokio::net::TcpStream>()
+    }
 }
 
 // ─── AsyncRead / AsyncWrite pass-through ──────────────────────────────────────
@@ -244,6 +262,61 @@ impl AsyncRead for VlessConn {
         let this = &mut *self;
         ready!(this.poll_flush_deferred_header(cx))?;
         if this.response_pending {
+            // Fast path: read the 2-byte response header and any coalesced
+            // initial payload in a single syscall using caller buffer space.
+            if this.response_pos == 0 && buf.remaining() >= 2 {
+                let unfilled = buf.initialize_unfilled();
+                let mut sub = ReadBuf::new(unfilled);
+                match Pin::new(&mut *this.inner).poll_read(cx, &mut sub) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        let n = sub.filled().len();
+                        if n == 0 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "vless: server closed before response header",
+                            )));
+                        }
+                        if n == 1 {
+                            this.response_buf[0] = unfilled[0];
+                            this.response_pos = 1;
+                        } else {
+                            let version = unfilled[0];
+                            let addon_length = unfilled[1] as usize;
+                            if version != 0x00 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "vless: version mismatch: expected 0x00, got {version:#04x}"
+                                    ),
+                                )));
+                            }
+                            let header_total = 2 + addon_length;
+                            if n >= header_total {
+                                let payload_len = n - header_total;
+                                this.response_pending = false;
+                                tracing::debug!("VLESS: response header consumed lazily");
+                                if payload_len > 0 {
+                                    unfilled.copy_within(header_total..n, 0);
+                                    buf.advance(payload_len);
+                                    return Poll::Ready(Ok(()));
+                                }
+                                // Header arrived alone; read payload now rather than
+                                // returning a spurious 0-byte EOF to the caller.
+                                return Pin::new(&mut self.inner).poll_read(cx, buf);
+                            }
+                            // Partial addon bytes landed in this read; preserve
+                            // them and finish discarding in the incremental loop.
+                            this.response_buf = [version, unfilled[1]];
+                            this.response_addon = vec![0u8; addon_length];
+                            let have = n - 2;
+                            this.response_addon[..have].copy_from_slice(&unfilled[2..n]);
+                            this.response_pos = n;
+                        }
+                    }
+                }
+            }
             while this.response_pos < 2 {
                 let pos = this.response_pos;
                 let mut tmp = ReadBuf::new(&mut this.response_buf[pos..]);
@@ -314,6 +387,26 @@ impl AsyncWrite for VlessConn {
         this.poll_write_deferred(cx, buf)
     }
 
+    fn is_write_vectored(&self) -> bool {
+        self.header_pending.is_none() && self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.header_pending.is_some() {
+            let first = bufs
+                .iter()
+                .find(|b| !b.is_empty())
+                .map_or(&[][..], |b| &**b);
+            return this.poll_write_deferred(cx, first);
+        }
+        Pin::new(&mut *this.inner).poll_write_vectored(cx, bufs)
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         ready!(this.poll_flush_deferred_header(cx))?;
@@ -329,7 +422,30 @@ impl AsyncWrite for VlessConn {
 
 impl Unpin for VlessConn {}
 
-impl ProxyConn for VlessConn {}
+impl ProxyConn for VlessConn {
+    fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
+        self.is_passthrough_tcp()
+            .then(|| {
+                (*self.inner)
+                    .as_any()
+                    .downcast_ref::<tokio::net::TcpStream>()
+            })
+            .flatten()
+    }
+
+    fn has_owned_tcp_stream(&self) -> bool {
+        self.is_passthrough_tcp()
+    }
+
+    fn into_tcp_stream(self: Box<Self>) -> Option<Box<tokio::net::TcpStream>> {
+        if !self.is_passthrough_tcp() {
+            return None;
+        }
+        <dyn Stream>::into_any(self.inner)
+            .downcast::<tokio::net::TcpStream>()
+            .ok()
+    }
+}
 
 // ─── VlessPacketConn (UDP-over-TCP) ──────────────────────────────────────────
 
@@ -1432,5 +1548,302 @@ mod tests {
             "read on a write-poisoned conn must fail fast, got {err:?}"
         );
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_deferred_header_uses_single_vectored_write() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        struct VectoredSpy {
+            written: Arc<Mutex<Vec<u8>>>,
+            vectored_calls: Arc<AtomicUsize>,
+            max_per_call: usize,
+        }
+
+        impl AsyncRead for VectoredSpy {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for VectoredSpy {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let take = buf.len().min(self.max_per_call);
+                self.written.lock().unwrap().extend_from_slice(&buf[..take]);
+                Poll::Ready(Ok(take))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_write_vectored(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.vectored_calls.fetch_add(1, Ordering::Relaxed);
+                let mut rem = self.max_per_call;
+                let mut total = 0;
+                let mut out = self.written.lock().unwrap();
+                for slice in bufs {
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(rem);
+                    out.extend_from_slice(&slice[..take]);
+                    total += take;
+                    rem -= take;
+                }
+                Poll::Ready(Ok(total))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Case 1: full write in one vectored call.
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let vectored_calls = Arc::new(AtomicUsize::new(0));
+        let spy = VectoredSpy {
+            written: Arc::clone(&written),
+            vectored_calls: Arc::clone(&vectored_calls),
+            max_per_call: 4096,
+        };
+        let mut conn = VlessConn::new_deferred(
+            Box::new(spy),
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            443,
+            &VlessAddr::Ipv4([1, 2, 3, 4]),
+        )
+        .await
+        .unwrap();
+        let n = conn.write(b"hello").await.unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(vectored_calls.load(Ordering::Relaxed), 1);
+        let wire = written.lock().unwrap().clone();
+        assert_eq!(&wire[wire.len() - 5..], b"hello");
+
+        // Case 2: partial writes slicing across the header boundary.
+        let written2 = Arc::new(Mutex::new(Vec::new()));
+        let vectored_calls2 = Arc::new(AtomicUsize::new(0));
+        let spy2 = VectoredSpy {
+            written: Arc::clone(&written2),
+            vectored_calls: Arc::clone(&vectored_calls2),
+            max_per_call: 10,
+        };
+        let mut conn2 = VlessConn::new_deferred(
+            Box::new(spy2),
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            443,
+            &VlessAddr::Ipv4([1, 2, 3, 4]),
+        )
+        .await
+        .unwrap();
+        let n2 = conn2.write(b"world").await.unwrap();
+        assert_eq!(n2, 4); // 26B header + 4B of "world" = 30B across 3 calls of 10B
+        assert_eq!(vectored_calls2.load(Ordering::Relaxed), 3);
+        let wire2 = written2.lock().unwrap().clone();
+        assert_eq!(&wire2[wire2.len() - 4..], b"worl");
+    }
+
+    #[tokio::test]
+    async fn tcp_response_fast_path_reads_header_and_payload_in_one_call() {
+        use std::collections::VecDeque;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct ChunkedReader {
+            chunks: VecDeque<Vec<u8>>,
+            read_calls: Arc<AtomicUsize>,
+        }
+
+        impl AsyncRead for ChunkedReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.read_calls.fetch_add(1, Ordering::Relaxed);
+                if let Some(mut chunk) = self.chunks.pop_front() {
+                    let take = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        self.chunks.push_front(chunk.split_off(take));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for ChunkedReader {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Case 1: coalesced [0x00, 0x00, "pong"] consumed in ONE poll_read.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut conn = VlessConn::new_deferred(
+            Box::new(ChunkedReader {
+                chunks: VecDeque::from([b"\x00\x00pong".to_vec()]),
+                read_calls: Arc::clone(&calls),
+            }),
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            80,
+            &VlessAddr::Ipv4([127, 0, 0, 1]),
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 32];
+        let n = conn.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"pong");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Case 2: 1-byte split response header + split non-empty addon.
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let mut conn2 = VlessConn::new_deferred(
+            Box::new(ChunkedReader {
+                chunks: VecDeque::from([vec![0x00, 0x03, 0xAA], vec![0xBB, 0xCC], b"ok!".to_vec()]),
+                read_calls: Arc::clone(&calls2),
+            }),
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            80,
+            &VlessAddr::Ipv4([127, 0, 0, 1]),
+        )
+        .await
+        .unwrap();
+        let mut buf2 = [0u8; 32];
+        let n2 = conn2.read(&mut buf2).await.unwrap();
+        assert_eq!(&buf2[..n2], b"ok!");
+
+        // Case 3: header-only read followed by payload must not yield 0-byte EOF.
+        let calls3 = Arc::new(AtomicUsize::new(0));
+        let mut conn3 = VlessConn::new_deferred(
+            Box::new(ChunkedReader {
+                chunks: VecDeque::from([vec![0x00, 0x00], b"later".to_vec()]),
+                read_calls: Arc::clone(&calls3),
+            }),
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            80,
+            &VlessAddr::Ipv4([127, 0, 0, 1]),
+        )
+        .await
+        .unwrap();
+        let mut buf3 = [0u8; 32];
+        let n3 = conn3.read(&mut buf3).await.unwrap();
+        assert_eq!(&buf3[..n3], b"later");
+
+        // Case 4: invalid version rejected on fast path.
+        let mut conn4 = VlessConn::new_deferred(
+            Box::new(ChunkedReader {
+                chunks: VecDeque::from([vec![0x01, 0x00, b'x']]),
+                read_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            &TEST_UUID,
+            None,
+            Cmd::Tcp,
+            80,
+            &VlessAddr::Ipv4([127, 0, 0, 1]),
+        )
+        .await
+        .unwrap();
+        let mut buf4 = [0u8; 32];
+        assert!(conn4.read(&mut buf4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_conn_exposes_owned_tcp_stream_only_after_headers_complete() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 26 + 4];
+            sock.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[26..], b"ping");
+            sock.write_all(b"\x00\x00pong").await.unwrap();
+            let mut tail = [0u8; 4];
+            sock.read_exact(&mut tail).await.unwrap();
+            assert_eq!(&tail, b"raw!");
+            sock.write_all(b"done").await.unwrap();
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut conn = Box::new(
+            VlessConn::new_deferred(
+                Box::new(tcp),
+                &TEST_UUID,
+                None,
+                Cmd::Tcp,
+                80,
+                &VlessAddr::Ipv4([127, 0, 0, 1]),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(conn.tcp_stream().is_none());
+        assert!(!conn.has_owned_tcp_stream());
+
+        conn.write_all(b"ping").await.unwrap();
+        // Still waiting on response header.
+        assert!(conn.tcp_stream().is_none());
+        assert!(!conn.has_owned_tcp_stream());
+
+        let mut reply = [0u8; 4];
+        conn.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+
+        // Both headers done over bare TcpStream -> raw socket exposed.
+        assert!(conn.tcp_stream().is_some());
+        assert!(conn.has_owned_tcp_stream());
+
+        let mut raw = *conn
+            .into_tcp_stream()
+            .expect("plain TCP VlessConn must unbox into TcpStream");
+        raw.write_all(b"raw!").await.unwrap();
+        let mut done = [0u8; 4];
+        raw.read_exact(&mut done).await.unwrap();
+        assert_eq!(&done, b"done");
+        server.await.unwrap();
     }
 }

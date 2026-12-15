@@ -407,7 +407,13 @@ impl VlessAdapter {
                 Box::new(VisionConn::new(vless, self.uuid_bytes)) as Box<dyn ProxyConn>
             }
             _ => {
-                let conn = VlessConn::new(
+                // Defer the VLESS request header to coalesce with the first
+                // payload write (1 syscall/packet on client-first protocols,
+                // auto-flushed on poll_read/poll_flush for server-first ones),
+                // and box `VlessConn` directly as `ProxyConn` so plain TCP
+                // connections expose `tcp_stream()` / `into_tcp_stream()` to
+                // the tunnel's splice/owned-TCP fast path.
+                let conn = VlessConn::new_deferred(
                     stream,
                     &self.uuid_bytes,
                     flow_str,
@@ -416,7 +422,7 @@ impl VlessAdapter {
                     &addr,
                 )
                 .await?;
-                Box::new(StreamConn(Box::new(conn)))
+                Box::new(conn) as Box<dyn ProxyConn>
             }
         };
         Ok(conn)

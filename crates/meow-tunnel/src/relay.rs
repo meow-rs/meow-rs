@@ -265,6 +265,12 @@ impl<'buf> HalfCopy<'buf> {
         }
     }
 
+    /// True when no unread/unwritten bytes remain buffered in this direction's
+    /// scratch (making a Phase-2 socket handoff lossless).
+    fn is_drained(&self) -> bool {
+        self.pos == self.cap && !matches!(&self.buf, Scratch::BytesMut(_, Some(_), _))
+    }
+
     /// Advance this direction by at most ONE buffer fill+drain cycle.
     ///
     /// The pre-#345 `poll_copy` looped read→write until `Pending`, so a busy
@@ -700,13 +706,165 @@ where
     wr.shutdown().await
 }
 
-pub async fn relay_owned_tcp<FA, FB>(
-    mut a: TcpStream,
-    mut b: TcpStream,
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal phase-1 relay loop passes borrow-split views and upgrade predicate directly"
+)]
+async fn relay_owned_tcp_phase1<B, FA, FB, U>(
+    a: &mut TcpStream,
+    b: &mut B,
     buf_a_to_b: &mut [u8],
     buf_b_to_a: &mut [u8],
-    mut on_a_to_b: FA,
-    mut on_b_to_a: FB,
+    views_ab: Option<(TcpView<TcpStream>, TcpView<B>)>,
+    views_ba: Option<(TcpView<B>, TcpView<TcpStream>)>,
+    wb_b: Option<WriteBytesView<B>>,
+    can_upgrade_owned: U,
+    on_a_to_b: &mut FA,
+    on_b_to_a: &mut FB,
+    idle_timeout: Option<Duration>,
+) -> io::Result<OwnedPhase1>
+where
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    FA: FnMut(u64),
+    FB: FnMut(u64),
+    U: Fn(&B) -> bool,
+{
+    let mut a_to_b = HalfCopy::new(buf_a_to_b);
+    let mut b_to_a = HalfCopy::new(buf_b_to_a);
+    let mut a_done = false;
+    let mut b_done = false;
+
+    let linger = tokio::time::sleep(RELAY_HALF_CLOSE_LINGER);
+    tokio::pin!(linger);
+    let mut linger_armed = false;
+    let mut linger_progress: u64 = 0;
+
+    let idle = idle_timeout.map(tokio::time::sleep);
+    tokio::pin!(idle);
+    let mut idle_progress: u64 = 0;
+
+    poll_fn(|cx| {
+        let mut cycles: u32 = 0;
+        let poll_start_bytes = a_to_b.amt + b_to_a.amt;
+        let mut a_parked = false;
+        let mut b_parked = false;
+        loop {
+            if !a_done
+                && !b_done
+                && (a_to_b.amt >= RELAY_BULK_UPGRADE_BYTES
+                    || b_to_a.amt >= RELAY_BULK_UPGRADE_BYTES)
+                && a_to_b.is_drained()
+                && b_to_a.is_drained()
+                && can_upgrade_owned(b)
+            {
+                return Poll::Ready(Ok(OwnedPhase1::Upgrade(a_to_b.amt, b_to_a.amt)));
+            }
+
+            let mut progressed = false;
+            // Defer inline bulk allocation only when both directions are still
+            // open and the peer is already eligible for the zero-copy Phase-2
+            // socket split; otherwise let inline bulk upgrade proceed normally.
+            let allow_inline_upgrade = a_done || b_done || !can_upgrade_owned(b);
+
+            if !a_done && !a_parked {
+                match a_to_b.poll_cycle(cx, a, b, views_ab, wb_b, allow_inline_upgrade, on_a_to_b) {
+                    Ok(Cycle::Done) => a_done = true,
+                    Ok(Cycle::Progress) => {
+                        progressed = true;
+                        cycles += 1;
+                    }
+                    Ok(Cycle::Pending) => a_parked = true,
+                    Err(e) => {
+                        return Poll::Ready(Err(relay_operation_error("client-to-proxy", &e)))
+                    }
+                }
+            }
+
+            if !b_done && !b_parked {
+                match b_to_a.poll_cycle(cx, b, a, views_ba, None, allow_inline_upgrade, on_b_to_a) {
+                    Ok(Cycle::Done) => b_done = true,
+                    Ok(Cycle::Progress) => {
+                        progressed = true;
+                        cycles += 1;
+                    }
+                    Ok(Cycle::Pending) => b_parked = true,
+                    Err(e) => {
+                        return Poll::Ready(Err(relay_operation_error("proxy-to-client", &e)))
+                    }
+                }
+            }
+
+            if a_done && b_done {
+                return Poll::Ready(Ok(OwnedPhase1::Done(a_to_b.amt, b_to_a.amt)));
+            }
+
+            if !a_done
+                && !b_done
+                && (a_to_b.amt >= RELAY_BULK_UPGRADE_BYTES
+                    || b_to_a.amt >= RELAY_BULK_UPGRADE_BYTES)
+                && a_to_b.is_drained()
+                && b_to_a.is_drained()
+                && can_upgrade_owned(b)
+            {
+                return Poll::Ready(Ok(OwnedPhase1::Upgrade(a_to_b.amt, b_to_a.amt)));
+            }
+
+            if !progressed {
+                break;
+            }
+
+            if cycles >= RELAY_CYCLES_PER_POLL
+                || (a_to_b.amt + b_to_a.amt) - poll_start_bytes >= RELAY_BYTES_PER_POLL
+            {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+
+        if a_done || b_done {
+            let surviving_amt = if a_done { b_to_a.amt } else { a_to_b.amt };
+            if !linger_armed || surviving_amt != linger_progress {
+                linger_armed = true;
+                linger_progress = surviving_amt;
+                linger
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + RELAY_HALF_CLOSE_LINGER);
+            }
+            if linger.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Ok(OwnedPhase1::Done(a_to_b.amt, b_to_a.amt)));
+            }
+        }
+
+        if let Some(dur) = idle_timeout {
+            let progress = a_to_b.amt + b_to_a.amt;
+            if progress != idle_progress {
+                idle_progress = progress;
+                if let Some(sleep) = idle.as_mut().as_pin_mut() {
+                    sleep.reset(tokio::time::Instant::now() + dur);
+                }
+            }
+            if let Some(sleep) = idle.as_mut().as_pin_mut() {
+                if sleep.poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "relay idle timeout",
+                    )));
+                }
+            }
+        }
+
+        Poll::Pending
+    })
+    .await
+}
+
+async fn relay_owned_tcp_phase2<FA, FB>(
+    a: TcpStream,
+    b: TcpStream,
+    init_up: u64,
+    init_down: u64,
+    on_a_to_b: FA,
+    on_b_to_a: FB,
     idle_timeout: Option<Duration>,
 ) -> io::Result<(u64, u64)>
 where
@@ -715,154 +873,6 @@ where
 {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
-
-    let idle_timeout = idle_timeout.filter(|d| !d.is_zero());
-    let phase1 = {
-        let views: Option<(TcpView<TcpStream>, TcpView<TcpStream>)> = Some((tcp_view, tcp_view));
-        let mut a_to_b = HalfCopy::new(buf_a_to_b);
-        let mut b_to_a = HalfCopy::new(buf_b_to_a);
-        let mut a_done = false;
-        let mut b_done = false;
-
-        let linger = tokio::time::sleep(RELAY_HALF_CLOSE_LINGER);
-        tokio::pin!(linger);
-        let mut linger_armed = false;
-        let mut linger_progress: u64 = 0;
-
-        let idle = idle_timeout.map(tokio::time::sleep);
-        tokio::pin!(idle);
-        let mut idle_progress: u64 = 0;
-
-        poll_fn(|cx| {
-            let mut cycles: u32 = 0;
-            let poll_start_bytes = a_to_b.amt + b_to_a.amt;
-            let mut a_parked = false;
-            let mut b_parked = false;
-            loop {
-                if !a_done
-                    && !b_done
-                    && (a_to_b.amt >= RELAY_BULK_UPGRADE_BYTES
-                        || b_to_a.amt >= RELAY_BULK_UPGRADE_BYTES)
-                    && a_to_b.pos == a_to_b.cap
-                    && b_to_a.pos == b_to_a.cap
-                {
-                    return Poll::Ready(Ok(OwnedPhase1::Upgrade(a_to_b.amt, b_to_a.amt)));
-                }
-
-                let mut progressed = false;
-                let allow_inline_upgrade = a_done || b_done;
-
-                if !a_done && !a_parked {
-                    match a_to_b.poll_cycle(
-                        cx,
-                        &mut a,
-                        &mut b,
-                        views,
-                        None,
-                        allow_inline_upgrade,
-                        &mut on_a_to_b,
-                    ) {
-                        Ok(Cycle::Done) => a_done = true,
-                        Ok(Cycle::Progress) => {
-                            progressed = true;
-                            cycles += 1;
-                        }
-                        Ok(Cycle::Pending) => a_parked = true,
-                        Err(e) => {
-                            return Poll::Ready(Err(relay_operation_error("client-to-proxy", &e)))
-                        }
-                    }
-                }
-
-                if !b_done && !b_parked {
-                    match b_to_a.poll_cycle(
-                        cx,
-                        &mut b,
-                        &mut a,
-                        views,
-                        None,
-                        allow_inline_upgrade,
-                        &mut on_b_to_a,
-                    ) {
-                        Ok(Cycle::Done) => b_done = true,
-                        Ok(Cycle::Progress) => {
-                            progressed = true;
-                            cycles += 1;
-                        }
-                        Ok(Cycle::Pending) => b_parked = true,
-                        Err(e) => {
-                            return Poll::Ready(Err(relay_operation_error("proxy-to-client", &e)))
-                        }
-                    }
-                }
-
-                if a_done && b_done {
-                    return Poll::Ready(Ok(OwnedPhase1::Done(a_to_b.amt, b_to_a.amt)));
-                }
-
-                if !a_done
-                    && !b_done
-                    && (a_to_b.amt >= RELAY_BULK_UPGRADE_BYTES
-                        || b_to_a.amt >= RELAY_BULK_UPGRADE_BYTES)
-                    && a_to_b.pos == a_to_b.cap
-                    && b_to_a.pos == b_to_a.cap
-                {
-                    return Poll::Ready(Ok(OwnedPhase1::Upgrade(a_to_b.amt, b_to_a.amt)));
-                }
-
-                if !progressed {
-                    break;
-                }
-
-                if cycles >= RELAY_CYCLES_PER_POLL
-                    || (a_to_b.amt + b_to_a.amt) - poll_start_bytes >= RELAY_BYTES_PER_POLL
-                {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-            }
-
-            if a_done || b_done {
-                let surviving_amt = if a_done { b_to_a.amt } else { a_to_b.amt };
-                if !linger_armed || surviving_amt != linger_progress {
-                    linger_armed = true;
-                    linger_progress = surviving_amt;
-                    linger
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + RELAY_HALF_CLOSE_LINGER);
-                }
-                if linger.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(Ok(OwnedPhase1::Done(a_to_b.amt, b_to_a.amt)));
-                }
-            }
-
-            if let Some(dur) = idle_timeout {
-                let progress = a_to_b.amt + b_to_a.amt;
-                if progress != idle_progress {
-                    idle_progress = progress;
-                    if let Some(sleep) = idle.as_mut().as_pin_mut() {
-                        sleep.reset(tokio::time::Instant::now() + dur);
-                    }
-                }
-                if let Some(sleep) = idle.as_mut().as_pin_mut() {
-                    if sleep.poll(cx).is_ready() {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "relay idle timeout",
-                        )));
-                    }
-                }
-            }
-
-            Poll::Pending
-        })
-        .await?
-    };
-
-    let (init_up, init_down) = match phase1 {
-        OwnedPhase1::Done(up, dn) => return Ok((up, dn)),
-        OwnedPhase1::Upgrade(up, dn) => (up, dn),
-    };
 
     let epoch = tokio::time::Instant::now();
     let shared = Arc::new(SharedCounts {
@@ -1025,6 +1035,109 @@ where
         shared.up.load(Ordering::Relaxed),
         shared.dn.load(Ordering::Relaxed),
     ))
+}
+
+pub async fn relay_owned_tcp<FA, FB>(
+    mut a: TcpStream,
+    mut b: TcpStream,
+    buf_a_to_b: &mut [u8],
+    buf_b_to_a: &mut [u8],
+    mut on_a_to_b: FA,
+    mut on_b_to_a: FB,
+    idle_timeout: Option<Duration>,
+) -> io::Result<(u64, u64)>
+where
+    FA: FnMut(u64) + Send + 'static,
+    FB: FnMut(u64) + Send + 'static,
+{
+    let idle_timeout = idle_timeout.filter(|d| !d.is_zero());
+    let views: Option<(TcpView<TcpStream>, TcpView<TcpStream>)> = Some((tcp_view, tcp_view));
+    let (init_up, init_down) = match relay_owned_tcp_phase1(
+        &mut a,
+        &mut b,
+        buf_a_to_b,
+        buf_b_to_a,
+        views,
+        views,
+        None,
+        |_| true,
+        &mut on_a_to_b,
+        &mut on_b_to_a,
+        idle_timeout,
+    )
+    .await?
+    {
+        OwnedPhase1::Done(up, dn) => return Ok((up, dn)),
+        OwnedPhase1::Upgrade(up, dn) => (up, dn),
+    };
+    relay_owned_tcp_phase2(a, b, init_up, init_down, on_a_to_b, on_b_to_a, idle_timeout).await
+}
+
+/// Relay an owned inbound `TcpStream` against a boxed [`ProxyConn`], upgrading
+/// to the dual-task parallel `splice(2)` engine both when `b` is already a bare
+/// socket (DIRECT) and when `b` transitions into one after its protocol preface
+/// completes (for example plain TCP VLESS once its request/response headers are
+/// consumed).
+pub async fn relay_owned_tcp_conn<FA, FB>(
+    mut a: TcpStream,
+    mut b: Box<dyn ProxyConn>,
+    buf_a_to_b: &mut [u8],
+    buf_b_to_a: &mut [u8],
+    mut on_a_to_b: FA,
+    mut on_b_to_a: FB,
+    idle_timeout: Option<Duration>,
+) -> io::Result<(u64, u64)>
+where
+    FA: FnMut(u64) + Send + 'static,
+    FB: FnMut(u64) + Send + 'static,
+{
+    if b.has_owned_tcp_stream() {
+        let outbound_tcp = *b.into_tcp_stream().expect("has_owned_tcp_stream checked");
+        return relay_owned_tcp(
+            a,
+            outbound_tcp,
+            buf_a_to_b,
+            buf_b_to_a,
+            on_a_to_b,
+            on_b_to_a,
+            idle_timeout,
+        )
+        .await;
+    }
+
+    let idle_timeout = idle_timeout.filter(|d| !d.is_zero());
+    let (init_up, init_down) = match relay_owned_tcp_phase1(
+        &mut a,
+        &mut *b,
+        buf_a_to_b,
+        buf_b_to_a,
+        Some((tcp_view, proxy_conn_tcp_view)),
+        Some((proxy_conn_tcp_view, tcp_view)),
+        Some(proxy_conn_write_bytes_view),
+        ProxyConn::has_owned_tcp_stream,
+        &mut on_a_to_b,
+        &mut on_b_to_a,
+        idle_timeout,
+    )
+    .await?
+    {
+        OwnedPhase1::Done(up, dn) => return Ok((up, dn)),
+        OwnedPhase1::Upgrade(up, dn) => (up, dn),
+    };
+
+    let outbound_tcp = *b
+        .into_tcp_stream()
+        .expect("has_owned_tcp_stream checked before Phase-2 upgrade");
+    relay_owned_tcp_phase2(
+        a,
+        outbound_tcp,
+        init_up,
+        init_down,
+        on_a_to_b,
+        on_b_to_a,
+        idle_timeout,
+    )
+    .await
 }
 
 async fn relay<A, B, FA, FB>(
@@ -2403,6 +2516,156 @@ mod tests {
         assert!(
             elapsed >= Duration::from_secs(29) && elapsed <= Duration::from_secs(31),
             "idle timeout must fire ~30s after last activity, got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_owned_tcp_conn_upgrades_late_tcp_passthrough() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// Simulates a framed protocol (like plain VLESS) that strips a 2-byte
+        /// response header on first read and then exposes the raw `TcpStream`.
+        struct LateTcpConn {
+            inner: TcpStream,
+            preface_pending: bool,
+            preface_buf: [u8; 2],
+            preface_pos: usize,
+            unboxed: Arc<AtomicBool>,
+        }
+
+        impl AsyncRead for LateTcpConn {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                while this.preface_pending && this.preface_pos < 2 {
+                    let pos = this.preface_pos;
+                    let mut rb = ReadBuf::new(&mut this.preface_buf[pos..]);
+                    match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = rb.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "eof before preface",
+                                )));
+                            }
+                            this.preface_pos += n;
+                        }
+                    }
+                }
+                this.preface_pending = false;
+                Pin::new(&mut this.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for LateTcpConn {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        impl ProxyConn for LateTcpConn {
+            fn tcp_stream(&self) -> Option<&TcpStream> {
+                (!self.preface_pending).then_some(&self.inner)
+            }
+            fn has_owned_tcp_stream(&self) -> bool {
+                !self.preface_pending
+            }
+            fn into_tcp_stream(self: Box<Self>) -> Option<Box<TcpStream>> {
+                if self.preface_pending {
+                    return None;
+                }
+                self.unboxed.store(true, Ordering::Relaxed);
+                Some(Box::new(self.inner))
+            }
+        }
+
+        const BULK: usize = 256 * 1024;
+        let (mut client, a) = tcp_loopback_pair().await;
+        let (b, mut server) = tcp_loopback_pair().await;
+        let unboxed = Arc::new(AtomicBool::new(false));
+        let remote: Box<dyn ProxyConn> = Box::new(LateTcpConn {
+            inner: b,
+            preface_pending: true,
+            preface_buf: [0; 2],
+            preface_pos: 0,
+            unboxed: Arc::clone(&unboxed),
+        });
+
+        let relay_fut = tokio::spawn(async move {
+            let mut b1 = [0u8; RELAY_BUF_SIZE];
+            let mut b2 = [0u8; RELAY_BUF_SIZE];
+            relay_owned_tcp_conn(a, remote, &mut b1, &mut b2, |_| {}, |_| {}, None).await
+        });
+
+        // Initial 1-byte sync triggers preface strip; bulk transfer then triggers Phase-2 unbox.
+        let srv = tokio::spawn(async move {
+            let mut sync = [0u8; 1];
+            server.read_exact(&mut sync).await.unwrap();
+            server.write_all(&[0x00, 0x00, sync[0]]).await.unwrap();
+
+            let (mut s_rd, mut s_wr) = server.into_split();
+            let echo = tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let mut total = 0usize;
+                while total < BULK {
+                    let n = s_rd.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    s_wr.write_all(&buf[..n]).await.unwrap();
+                    total += n;
+                }
+                s_wr.shutdown().await.unwrap();
+            });
+            echo.await.unwrap();
+        });
+
+        client.write_all(&[0x5A]).await.unwrap();
+        let mut ack = [0u8; 1];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(ack[0], 0x5A);
+
+        let payload: Vec<u8> = (0..BULK).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let (mut c_rd, mut c_wr) = client.into_split();
+        let wr = tokio::spawn(async move {
+            c_wr.write_all(&payload).await.unwrap();
+            c_wr.shutdown().await.unwrap();
+        });
+        let mut got = vec![0u8; BULK];
+        c_rd.read_exact(&mut got).await.unwrap();
+        wr.await.unwrap();
+        srv.await.unwrap();
+
+        assert_eq!(got, expected);
+        assert_eq!(
+            relay_fut.await.unwrap().unwrap(),
+            ((BULK + 1) as u64, (BULK + 1) as u64)
+        );
+        assert!(
+            unboxed.load(Ordering::Relaxed),
+            "late-exposing ProxyConn must upgrade into Phase-2 owned TCP relay"
         );
     }
 }
