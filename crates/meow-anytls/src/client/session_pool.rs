@@ -52,6 +52,7 @@ struct PoolState {
     /// Idle sessions only, ordered by return seq (newest last).
     idle: BTreeMap<u64, u64>,
     closing_count: usize,
+    closing_waiters: usize,
     next_seq: u64,
     next_checkout: u64,
 }
@@ -77,11 +78,24 @@ pub(crate) struct PoolInner {
     state: Mutex<PoolState>,
     config: SessionPoolConfig,
     this: Weak<PoolInner>,
-    /// Signaled whenever a session returns to `idle`, a closing checkout is
-    /// discarded, or the pool resets — lets `Client::create_stream` reuse a
-    /// session whose FIN is microseconds from committing instead of dialing a
-    /// redundant TLS handshake.
     return_notify: Notify,
+}
+
+pub(crate) struct ClosingWaitGuard(Weak<PoolInner>);
+
+impl Drop for ClosingWaitGuard {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.upgrade() {
+            let mut state = pool.state.lock().unwrap();
+            state.closing_waiters = state.closing_waiters.saturating_sub(1);
+        }
+    }
+}
+
+pub(crate) enum CheckoutAttempt {
+    CheckedOut(Checkout),
+    WaitClosing(ClosingWaitGuard),
+    Dial(Uint),
 }
 
 /// Identity of one exclusive checkout.
@@ -282,6 +296,7 @@ impl SessionPool {
                 live: HashMap::new(),
                 idle: BTreeMap::new(),
                 closing_count: 0,
+                closing_waiters: 0,
                 next_seq: 1,
                 next_checkout: 1,
             }),
@@ -337,8 +352,12 @@ impl SessionPool {
         self.inner.checkout()
     }
 
-    pub(crate) fn has_closing_checkout(&self) -> bool {
-        self.inner.has_closing_checkout()
+    pub(crate) fn checkout_or_claim_closing_wait(&self) -> CheckoutAttempt {
+        self.inner.checkout_or_claim_closing_wait()
+    }
+
+    pub(crate) fn poll_closing_checkout(&self) -> Result<Option<Checkout>, Uint> {
+        self.inner.poll_closing_checkout()
     }
 
     pub(crate) fn return_notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -467,46 +486,86 @@ impl Drop for SessionPool {
 }
 
 impl PoolInner {
+    fn pop_idle_locked(
+        &self,
+        state: &mut PoolState,
+        stale: &mut Vec<Arc<Session>>,
+    ) -> Option<Checkout> {
+        let generation = state.generation;
+        loop {
+            let (seq, session_id) = state.idle.iter().next_back().map(|(&s, &id)| (s, id))?;
+            state.idle.remove(&seq);
+            let closed_or_stale = match state.live.get(&session_id) {
+                Some(entry) => entry.session.is_closed() || entry.generation != generation,
+                None => continue,
+            };
+            if closed_or_stale {
+                if let Some(entry) = state.live.remove(&session_id) {
+                    stale.push(entry.session);
+                }
+                continue;
+            }
+            let checkout_id = state.next_checkout;
+            state.next_checkout = state.next_checkout.wrapping_add(1);
+            let entry = state.live.get_mut(&session_id).expect("live entry");
+            entry.state = LiveState::CheckedOut {
+                checkout_id,
+                closing: false,
+            };
+            tracing::debug!("[SessionPool] Checking out idle session (id={session_id})");
+            return Some(Checkout {
+                session: Arc::clone(&entry.session),
+                generation,
+                session_id,
+                checkout_id,
+                pool: self.this.clone(),
+                armed: true,
+            });
+        }
+    }
+
     fn checkout(&self) -> Result<Checkout, Uint> {
         let mut stale = Vec::new();
         let result = {
             let mut state = self.state.lock().unwrap();
-            let generation = state.generation;
-            loop {
-                let Some((seq, session_id)) =
-                    state.idle.iter().next_back().map(|(&s, &id)| (s, id))
-                else {
-                    break Err(generation);
-                };
-                state.idle.remove(&seq);
-                let closed_or_stale = match state.live.get(&session_id) {
-                    Some(entry) => entry.session.is_closed() || entry.generation != generation,
-                    None => {
-                        continue;
-                    }
-                };
-                if closed_or_stale {
-                    if let Some(entry) = state.live.remove(&session_id) {
-                        stale.push(entry.session);
-                    }
-                    continue;
-                }
-                let checkout_id = state.next_checkout;
-                state.next_checkout = state.next_checkout.wrapping_add(1);
-                let entry = state.live.get_mut(&session_id).expect("live entry");
-                entry.state = LiveState::CheckedOut {
-                    checkout_id,
-                    closing: false,
-                };
-                tracing::debug!("[SessionPool] Checking out idle session (id={session_id})");
-                break Ok(Checkout {
-                    session: Arc::clone(&entry.session),
-                    generation,
-                    session_id,
-                    checkout_id,
-                    pool: self.this.clone(),
-                    armed: true,
-                });
+            self.pop_idle_locked(&mut state, &mut stale)
+                .ok_or(state.generation)
+        };
+        for session in stale {
+            spawn_close(session);
+        }
+        result
+    }
+
+    fn checkout_or_claim_closing_wait(&self) -> CheckoutAttempt {
+        let mut stale = Vec::new();
+        let result = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(checkout) = self.pop_idle_locked(&mut state, &mut stale) {
+                CheckoutAttempt::CheckedOut(checkout)
+            } else if state.closing_count > state.closing_waiters {
+                state.closing_waiters += 1;
+                CheckoutAttempt::WaitClosing(ClosingWaitGuard(self.this.clone()))
+            } else {
+                CheckoutAttempt::Dial(state.generation)
+            }
+        };
+        for session in stale {
+            spawn_close(session);
+        }
+        result
+    }
+
+    fn poll_closing_checkout(&self) -> Result<Option<Checkout>, Uint> {
+        let mut stale = Vec::new();
+        let result = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(checkout) = self.pop_idle_locked(&mut state, &mut stale) {
+                Ok(Some(checkout))
+            } else if state.closing_count == 0 {
+                Err(state.generation)
+            } else {
+                Ok(None)
             }
         };
         for session in stale {
@@ -547,10 +606,6 @@ impl PoolInner {
             pool: self.this.clone(),
             armed: true,
         })
-    }
-
-    fn has_closing_checkout(&self) -> bool {
-        self.state.lock().unwrap().closing_count > 0
     }
 
     fn mark_closing(&self, generation: Uint, session_id: u64, checkout_id: u64) {

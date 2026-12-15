@@ -2614,6 +2614,8 @@ impl Session {
                 combined.extend_from_slice(&buffer);
                 buffer = combined;
                 buf.clear();
+                self.buffer_non_empty
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
         }
 
@@ -3214,9 +3216,11 @@ impl Session {
                     completion,
                 } => {
                     if self.buffering.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.buffer.lock().await.extend_from_slice(&wire);
+                        let mut buffer = self.buffer.lock().await;
+                        buffer.extend_from_slice(&wire);
                         self.buffer_non_empty
                             .store(true, std::sync::atomic::Ordering::Release);
+                        drop(buffer);
                         if let Some(completion) = completion {
                             let _ = completion.send(Ok(()));
                         }
@@ -3444,62 +3448,62 @@ impl Session {
         force_deadline: bool,
     ) -> Result<usize> {
         use std::io::IoSlice;
-        let encoded_len = if buffered.is_empty()
-            && frames.len() == 1
-            && matches!(&frames[0], WireFrame::Wire { .. })
-        {
-            // Fast path for a single headroom-framed `WireFrame::Wire` (the
-            // steady-state 64 KiB bulk relay case): write the contiguous wire
-            // slice directly to TLS without copying it through `encode_scratch`.
-            let WireFrame::Wire { wire, .. } = &frames[0] else {
-                unreachable!("checked above");
-            };
-            self.write_all_progress(writer, wire, force_deadline)
-                .await?;
-            0
-        } else if writer.is_write_vectored() {
-            let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(1 + frames.len() * 2);
-            if !buffered.is_empty() {
-                slices.push(IoSlice::new(buffered));
+        let encoded_len = match (buffered.is_empty(), frames) {
+            (true, [WireFrame::Wire { wire, .. }]) => {
+                self.write_all_progress(writer, wire, force_deadline)
+                    .await?;
+                0
             }
-            for frame in frames {
-                match frame {
-                    WireFrame::Wire { wire, .. } => slices.push(IoSlice::new(wire)),
-                    WireFrame::Split { header, data, .. } => {
-                        slices.push(IoSlice::new(header));
-                        if !data.is_empty() {
-                            slices.push(IoSlice::new(data));
+            (true, [WireFrame::Split { header, data, .. }]) if data.is_empty() => {
+                self.write_all_progress(writer, header, force_deadline)
+                    .await?;
+                0
+            }
+            _ if writer.is_write_vectored() => {
+                let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(1 + frames.len() * 2);
+                if !buffered.is_empty() {
+                    slices.push(IoSlice::new(buffered));
+                }
+                for frame in frames {
+                    match frame {
+                        WireFrame::Wire { wire, .. } => slices.push(IoSlice::new(wire)),
+                        WireFrame::Split { header, data, .. } => {
+                            slices.push(IoSlice::new(header));
+                            if !data.is_empty() {
+                                slices.push(IoSlice::new(data));
+                            }
                         }
                     }
                 }
-            }
-            let mut pending = slices.as_mut_slice();
-            while !pending.is_empty() {
-                let n = self
-                    .drive_io(writer.write_vectored(pending), force_deadline)
-                    .await?;
-                if n == 0 {
-                    return Err(AnyTlsError::Io(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "anytls session writer accepted zero bytes",
-                    )));
+                let mut pending = slices.as_mut_slice();
+                while !pending.is_empty() {
+                    let n = self
+                        .drive_io(writer.write_vectored(pending), force_deadline)
+                        .await?;
+                    if n == 0 {
+                        return Err(AnyTlsError::Io(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "anytls session writer accepted zero bytes",
+                        )));
+                    }
+                    IoSlice::advance_slices(&mut pending, n);
                 }
-                IoSlice::advance_slices(&mut pending, n);
+                0
             }
-            0
-        } else {
-            encode_scratch.clear();
-            let encoded_len =
-                buffered.len() + frames.iter().map(WireFrame::wire_len).sum::<usize>();
-            encode_scratch.reserve(encoded_len);
-            encode_scratch.extend_from_slice(buffered);
-            for frame in frames {
-                frame.encode_into(encode_scratch);
+            _ => {
+                encode_scratch.clear();
+                let encoded_len =
+                    buffered.len() + frames.iter().map(WireFrame::wire_len).sum::<usize>();
+                encode_scratch.reserve(encoded_len);
+                encode_scratch.extend_from_slice(buffered);
+                for frame in frames {
+                    frame.encode_into(encode_scratch);
+                }
+                self.write_all_progress(writer, &encode_scratch[..], force_deadline)
+                    .await?;
+                encode_scratch.clear();
+                encoded_len
             }
-            self.write_all_progress(writer, &encode_scratch[..], force_deadline)
-                .await?;
-            encode_scratch.clear();
-            encoded_len
         };
         self.drive_io(writer.flush(), force_deadline).await?;
         Ok(encoded_len)
@@ -3621,11 +3625,6 @@ impl Session {
         Ok(())
     }
 
-    /// Fire-and-forget variant of [`Self::handshake_success`]: verifies the
-    /// stream instance is still registered and admits the owner-gated
-    /// `SynAck` into the session's single FIFO without blocking on wire flush,
-    /// so server inbound handlers can start routing/dialing immediately while
-    /// preserving strict `SynAck`-before-data ordering and recycled-SID safety.
     pub async fn enqueue_handshake_success(&self, stream: &Arc<Stream>) -> Result<()> {
         {
             let streams = self.streams.read().await;
@@ -3640,12 +3639,20 @@ impl Session {
             }
         }
         if self.peer_version() >= 2 {
-            self.stream_data_tx
-                .enqueue_frame_owned(
+            let result = time::timeout(
+                CONTROL_WRITE_TIMEOUT,
+                self.stream_data_tx.enqueue_frame_owned(
                     Frame::control(Command::SynAck, stream.id()),
                     Some(Arc::downgrade(stream)),
-                )
-                .await?;
+                ),
+            )
+            .await;
+            self.time_driver_proven
+                .store(true, std::sync::atomic::Ordering::Release);
+            match result {
+                Ok(res) => res?,
+                Err(_) => return Err(AnyTlsError::Protocol("control write deadline".into())),
+            }
         }
         Ok(())
     }
@@ -7087,7 +7094,6 @@ mod server_protocol_tests {
         assert_eq!(received.data.len(), payload_len);
         assert!(received.data.iter().all(|&b| b == 0xAB));
 
-        // Direct wire path must not have expanded encode_scratch beyond baseline.
         let (cap, _) = probe_rx.recv().await.unwrap();
         assert!(
             cap <= ENCODE_SCRATCH_BASELINE,
@@ -7096,6 +7102,49 @@ mod server_protocol_tests {
 
         let _ = session.close().await;
         let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enqueue_handshake_success_times_out_when_writer_budget_is_wedged() {
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let (session, mut accept) = Session::new_inbound(io, PaddingFactory::default());
+        let server_session = Arc::clone(&session);
+        let server_task = tokio::spawn(async move { server_session.run_server().await });
+
+        let md5 = PaddingFactory::default().md5().to_owned();
+        write_frame(
+            &mut peer,
+            &Frame::with_data(
+                Command::Settings,
+                0,
+                Bytes::from(format!("v=2\npadding-md5={md5}")),
+            ),
+        )
+        .await;
+        assert_eq!(read_frame(&mut peer).await.cmd, Command::ServerSettings);
+        write_frame(&mut peer, &Frame::control(Command::Syn, 1)).await;
+        let stream = accept.recv().await.unwrap();
+
+        let _held = session
+            .stream_data_tx
+            .budget
+            .try_acquire_many_owned(crate::session::writer::QUEUED_FRAMES as u32)
+            .unwrap();
+
+        let ack_session = Arc::clone(&session);
+        let ack_stream = Arc::clone(&stream);
+        let ack_fut =
+            tokio::spawn(async move { ack_session.enqueue_handshake_success(&ack_stream).await });
+        tokio::task::yield_now().await;
+        assert!(!ack_fut.is_finished());
+
+        time::advance(CONTROL_WRITE_TIMEOUT + Duration::from_millis(1)).await;
+        let err = ack_fut.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("control write deadline"), "{err}");
+
+        drop(peer);
+        let _ = session.close().await;
+        let _ = server_task.await;
     }
 
     #[test]

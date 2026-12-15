@@ -597,15 +597,11 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync + 'st
 {
 }
 
-/// Initial read-ahead capacity underneath BoringSSL: fits one max TLS record
-/// (18 KiB + 5B header) so every record is fetched in 1 `recv()` instead of 2.
 const TLS_INITIAL_READ_AHEAD: usize = 18 * 1024 + 512;
-/// Bulk read-ahead capacity once a read saturates `TLS_INITIAL_READ_AHEAD`:
-/// fits four full 16 KiB TLS records per `recv()`.
 const TLS_BULK_READ_AHEAD: usize = 68 * 1024;
 const TLS_RECORD_PLAINTEXT_CAP: usize = 16 * 1024;
+const TLS_RECORD_OVERHEAD_CAP: usize = 256;
 const TLS_MAX_WRITE_BATCH: usize = 4 * TLS_RECORD_PLAINTEXT_CAP;
-const TLS_WRITE_BATCH_WIRE_CAP: usize = TLS_MAX_WRITE_BATCH + 4 * 256;
 
 #[derive(Debug)]
 struct BufferedTcpIo<S> {
@@ -635,6 +631,14 @@ impl<S> BufferedTcpIo<S> {
 
     fn has_pending_write(&self) -> bool {
         self.write_pos < self.write_buf.len()
+    }
+
+    fn begin_write_batch(&mut self, expected_wire_bytes: usize) {
+        debug_assert!(!self.has_pending_write());
+        self.write_pos = 0;
+        self.write_buf.clear();
+        self.write_buf.reserve(expected_wire_bytes);
+        self.write_batching = true;
     }
 
     fn has_complete_tls_record(&self) -> bool {
@@ -735,19 +739,8 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BufferedTcpIo<S
         use std::task::{ready, Poll};
         let this = self.get_mut();
         if this.write_batching {
-            if this.write_buf.len() + buf.len() <= TLS_WRITE_BATCH_WIRE_CAP {
-                if this.write_buf.capacity() < TLS_WRITE_BATCH_WIRE_CAP {
-                    this.write_buf
-                        .reserve(TLS_WRITE_BATCH_WIRE_CAP - this.write_buf.len());
-                }
-                this.write_buf.extend_from_slice(buf);
-                return Poll::Ready(Ok(buf.len()));
-            }
-            ready!(this.poll_drain_write(cx))?;
-            if buf.len() <= TLS_WRITE_BATCH_WIRE_CAP {
-                this.write_buf.extend_from_slice(buf);
-                return Poll::Ready(Ok(buf.len()));
-            }
+            this.write_buf.extend_from_slice(buf);
+            return Poll::Ready(Ok(buf.len()));
         }
         ready!(this.poll_drain_write(cx))?;
         Pin::new(&mut this.inner).poll_write(cx, buf)
@@ -776,16 +769,21 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for BufferedTcpIo<S
     }
 }
 
-/// BoringSSL server TLS stream for AnyTLS with multi-record bulk decryption
-/// and 64 KiB write batching (AnyTLS never switches to Vision raw passthrough,
-/// so multi-record reads are always safe).
 struct BufferedServerTls<S> {
     tls: tokio_boring::SslStream<BufferedTcpIo<S>>,
+    tls_write_pending: bool,
+    pending_read_err: Option<std::io::Error>,
+    pending_write_err: Option<std::io::Error>,
 }
 
 impl<S> BufferedServerTls<S> {
     fn new(tls: tokio_boring::SslStream<BufferedTcpIo<S>>) -> Self {
-        Self { tls }
+        Self {
+            tls,
+            tls_write_pending: false,
+            pending_read_err: None,
+            pending_write_err: None,
+        }
     }
 }
 
@@ -800,6 +798,12 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncRe
         use std::pin::Pin;
         use std::task::{ready, Poll};
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(err) = this.pending_read_err.take() {
+            return Poll::Ready(Err(err));
+        }
         let before = buf.filled().len();
         ready!(Pin::new(&mut this.tls).poll_read(cx, buf))?;
         if buf.filled().len() == before {
@@ -816,7 +820,10 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncRe
                     }
                 }
                 Poll::Pending => break,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) => {
+                    this.pending_read_err = Some(e);
+                    break;
+                }
             }
         }
         Poll::Ready(Ok(()))
@@ -837,23 +844,39 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
         if this.tls.get_ref().has_pending_write() {
             ready!(this.tls.get_mut().poll_drain_write(cx))?;
         }
+        if let Some(err) = this.pending_write_err.take() {
+            return Poll::Ready(Err(err));
+        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if buf.len() <= TLS_RECORD_PLAINTEXT_CAP {
-            return Pin::new(&mut this.tls).poll_write(cx, buf);
+        if this.tls_write_pending || buf.len() <= TLS_RECORD_PLAINTEXT_CAP {
+            let poll = Pin::new(&mut this.tls).poll_write(cx, buf);
+            this.tls_write_pending = poll.is_pending();
+            return poll;
         }
 
         let chunk_len = buf.len().min(TLS_MAX_WRITE_BATCH);
+        let records = chunk_len.div_ceil(TLS_RECORD_PLAINTEXT_CAP);
+        this.tls
+            .get_mut()
+            .begin_write_batch(chunk_len + records * TLS_RECORD_OVERHEAD_CAP);
         let mut written = 0usize;
-        this.tls.get_mut().write_batching = true;
         while written < chunk_len {
             match Pin::new(&mut this.tls).poll_write(cx, &buf[written..chunk_len]) {
-                Poll::Ready(Ok(0)) | Poll::Pending => break,
+                Poll::Ready(Ok(0)) => break,
+                Poll::Pending => {
+                    this.tls_write_pending = true;
+                    break;
+                }
                 Poll::Ready(Ok(n)) => written += n,
                 Poll::Ready(Err(e)) => {
                     this.tls.get_mut().write_batching = false;
-                    return Poll::Ready(Err(e));
+                    if written == 0 {
+                        return Poll::Ready(Err(e));
+                    }
+                    this.pending_write_err = Some(e);
+                    break;
                 }
             }
         }
@@ -877,6 +900,9 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
         if this.tls.get_ref().has_pending_write() {
             ready!(this.tls.get_mut().poll_drain_write(cx))?;
         }
+        if let Some(err) = this.pending_write_err.take() {
+            return std::task::Poll::Ready(Err(err));
+        }
         Pin::new(&mut this.tls).poll_flush(cx)
     }
 
@@ -889,6 +915,9 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
         let this = self.get_mut();
         if this.tls.get_ref().has_pending_write() {
             ready!(this.tls.get_mut().poll_drain_write(cx))?;
+        }
+        if let Some(err) = this.pending_write_err.take() {
+            return std::task::Poll::Ready(Err(err));
         }
         Pin::new(&mut this.tls).poll_shutdown(cx)
     }
@@ -940,6 +969,7 @@ fn build_tls_acceptor(
             "anytls certificate and private-key do not form a pair: {e}"
         ))
     })?;
+    builder.set_mode(boring::ssl::SslMode::ACCEPT_MOVING_WRITE_BUFFER);
     Ok(builder.build())
 }
 
@@ -1604,5 +1634,104 @@ mod tests {
         cli.read_exact(&mut got).await.unwrap();
         srv.await.unwrap();
         assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn buffered_server_tls_survives_backpressure_and_moving_write_buffers() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let acceptor = build_tls_acceptor(
+            cert.cert.pem().as_bytes(),
+            cert.key_pair.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let mut conn_builder =
+            boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).unwrap();
+        conn_builder.set_verify(boring::ssl::SslVerifyMode::NONE);
+        let connector = conn_builder.build();
+
+        let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+        let payload: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 239) as u8).collect();
+        let expected = payload.clone();
+
+        let srv = tokio::spawn(async move {
+            let tls = tokio_boring::accept(&acceptor, BufferedTcpIo::new(server_io))
+                .await
+                .unwrap();
+            let mut srv_tls = BufferedServerTls::new(tls);
+            let first = &payload[..8 * 1024];
+            let mut pos = 0usize;
+            while pos < first.len() {
+                let moved = first[pos..].to_vec();
+                let poll = std::future::poll_fn(|cx| {
+                    let mut r = Some(Pin::new(&mut srv_tls).poll_write(cx, &moved));
+                    Poll::Ready(r.take().unwrap())
+                })
+                .await;
+                match poll {
+                    Poll::Ready(Ok(n)) => pos += n,
+                    Poll::Pending => tokio::task::yield_now().await,
+                    Poll::Ready(Err(e)) => panic!("moving write failed: {e}"),
+                }
+            }
+            srv_tls.write_all(&payload[8 * 1024..]).await.unwrap();
+            srv_tls.flush().await.unwrap();
+        });
+
+        let cfg = connector.configure().unwrap();
+        let mut cli = tokio_boring::connect(cfg, "localhost", client_io)
+            .await
+            .unwrap();
+        let mut got = Vec::with_capacity(expected.len());
+        let mut chunk = [0u8; 2048];
+        while got.len() < expected.len() {
+            let n = cli.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&chunk[..n]);
+            tokio::task::yield_now().await;
+        }
+        srv.await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn buffered_server_tls_preserves_decrypted_prefix_before_corrupt_record_error() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let acceptor = build_tls_acceptor(
+            cert.cert.pem().as_bytes(),
+            cert.key_pair.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let mut conn_builder =
+            boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls()).unwrap();
+        conn_builder.set_verify(boring::ssl::SslVerifyMode::NONE);
+        let connector = conn_builder.build();
+
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let srv = tokio::spawn(async move {
+            tokio_boring::accept(&acceptor, BufferedTcpIo::new(server_io))
+                .await
+                .map(BufferedServerTls::new)
+                .unwrap()
+        });
+        let cfg = connector.configure().unwrap();
+        let mut cli = tokio_boring::connect(cfg, "localhost", client_io)
+            .await
+            .unwrap();
+        let mut srv_tls = srv.await.unwrap();
+
+        cli.write_all(b"first-record").await.unwrap();
+        cli.flush().await.unwrap();
+        let raw_client = cli.get_mut();
+        raw_client
+            .write_all(&[0x17, 0x03, 0x03, 0x00, 0x20])
+            .await
+            .unwrap();
+        raw_client.write_all(&[0xFF; 0x20]).await.unwrap();
+        raw_client.flush().await.unwrap();
+
+        let mut out = [0u8; 64];
+        let n = srv_tls.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"first-record");
+        assert!(srv_tls.read(&mut out).await.is_err());
     }
 }
