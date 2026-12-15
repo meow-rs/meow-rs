@@ -392,12 +392,43 @@ impl Client {
     /// Internal: callers must go through [`create_proxy_stream`] so a
     /// `CheckoutGuard` owns the exclusive checkout.
     async fn create_stream(&self) -> Result<Checkout> {
+        /// Bounded wait when `idle` is empty solely because an active
+        /// checkout's FIN is already in flight: reusing that warm session saves
+        /// a 2–4 ms TLS 1.3 handshake + AnyTLS auth preface during rapid
+        /// sequential reconnects. Wakes immediately on return or discard; zero
+        /// wait when no session is closing.
+        const CLOSING_RETURN_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
         match self.session_pool.checkout() {
             Ok(checkout) => {
                 tracing::debug!("[Client] Reusing idle session from pool");
                 Ok(checkout)
             }
-            Err(generation) => {
+            Err(mut generation) => {
+                if self.session_pool.has_closing_checkout() {
+                    let notified = self.session_pool.return_notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    match self.session_pool.checkout() {
+                        Ok(checkout) => {
+                            tracing::debug!("[Client] Reusing returning idle session from pool");
+                            return Ok(checkout);
+                        }
+                        Err(g) => generation = g,
+                    }
+                    if self.session_pool.has_closing_checkout() {
+                        let _ = tokio::time::timeout(CLOSING_RETURN_WAIT, notified).await;
+                        match self.session_pool.checkout() {
+                            Ok(checkout) => {
+                                tracing::debug!(
+                                    "[Client] Reused session returned during closing micro-wait"
+                                );
+                                return Ok(checkout);
+                            }
+                            Err(g) => generation = g,
+                        }
+                    }
+                }
                 tracing::debug!("[Client] No idle session found, creating new session");
                 self.create_new_session(generation)
                     .await?
@@ -811,6 +842,7 @@ impl PooledStream {
         if self.state.is_completed() {
             return Poll::Ready(self.shutdown_result());
         }
+        self.state.mark_closing();
         self.stream.close();
         if self.close_wait.is_none() {
             self.close_wait = Some(Self::wait_for_checkout_done(Arc::clone(&self.state)));
@@ -839,6 +871,7 @@ impl PooledStream {
     /// Enqueue FIN and keep the checkout guard alive until owner-end.
     /// A later Drop of this handle is then a no-op.
     pub fn start_close(&mut self) {
+        self.state.mark_closing();
         self.stream.close();
         let Some(guard) = self.guard.take() else {
             return;
@@ -878,6 +911,7 @@ impl PooledStream {
     /// when the Drop guard is still armed; after [`start_close`](Self::start_close)
     /// the spawn owns that guard, so cancel only stops waiting.
     pub async fn close(self) {
+        self.state.mark_closing();
         self.stream.close();
         let notified = self.state.done().notified();
         tokio::pin!(notified);
@@ -2873,6 +2907,34 @@ mod tests {
             second.session().id(),
             first_id,
             "close().await after start_close must settle idle before returning"
+        );
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+        second.close().await;
+        wait_pool(&client, 1, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_checkout_micro_wait_reuses_returning_session() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let mut first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let first_id = first.session().id();
+
+        // Start closing without awaiting completion, then immediately open the
+        // next stream: the closing-checkout micro-wait must catch the returning
+        // session instead of dialing a second TLS connection.
+        first.start_close();
+        let second = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .expect("open racing start_close");
+        assert_eq!(
+            second.session().id(),
+            first_id,
+            "closing micro-wait must reuse the returning warm session"
         );
         assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
         second.close().await;

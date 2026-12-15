@@ -685,6 +685,18 @@ impl StreamWriter {
     /// matching anytls-go's enqueue semantics). A closed session still
     /// fails fast through the budget check.
     pub(crate) async fn enqueue_frame(&self, frame: Frame) -> Result<()> {
+        self.enqueue_frame_owned(frame, None).await
+    }
+
+    /// Fire-and-forget admission with an owner token — see
+    /// [`WriteRequest::Frame::owner`] (used for server `SynAck` so it stays
+    /// strictly ordered ahead of subsequent `Push`/`Fin` frames without
+    /// blocking upstream dialing on a wire flush).
+    pub(crate) async fn enqueue_frame_owned(
+        &self,
+        frame: Frame,
+        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
+    ) -> Result<()> {
         if frame.data.len() > frame_payload_cap(frame.cmd) {
             return Err(AnyTlsError::Protocol(
                 "frame payload exceeds u16 length".into(),
@@ -695,6 +707,14 @@ impl StreamWriter {
             .acquire_owned()
             .await
             .map_err(|_| AnyTlsError::SessionClosed)?;
-        self.enqueue(WriteRequest::frame(frame, Some(permit), None, None))
+        self.enqueue(WriteRequest::Frame {
+            frame,
+            _permit: Some(permit),
+            _control: None,
+            completion: None,
+            owner,
+            abandoned: None,
+            fin_commit: None,
+        })
     }
 }
