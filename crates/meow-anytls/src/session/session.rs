@@ -419,29 +419,16 @@ pub struct Session {
     // client's cell, so a server-pushed scheme reaches sessions opened later.
     padding: SharedPaddingFactory,
 
-    // Client/Server specific
     is_client: bool,
     send_padding: bool,
     pkt_counter: Arc<std::sync::atomic::AtomicU32>,
-
-    // Peer version
     peer_version: Arc<std::sync::atomic::AtomicU8>,
-
-    // Session sequence number (for pool ordering)
     seq: Arc<meow_common::atomic::AtomicU>,
-
-    // Buffering state
     buffering: Arc<std::sync::atomic::AtomicBool>,
     buffer_non_empty: std::sync::atomic::AtomicBool,
     buffer: Arc<tokio::sync::Mutex<Vec<u8>>>,
-
-    // Server callback for new streams (optional)
     on_new_stream: Option<NewStreamCallback>,
-
-    // Optional server settings to send to client
     server_settings: Option<StringMap>,
-
-    // Heartbeat configuration (client side)
     heartbeat: Option<Arc<HeartbeatState>>,
     // Set after an existing control-path timer completes; data-only writes
     // must not create the first timer themselves.

@@ -554,9 +554,6 @@ async fn handle_stream_inner(
     }
 }
 
-/// Map a parsed SOCKS destination + connection context into `Metadata`
-/// for the tunnel (same shape as the shadowsocks builder, `conn_type`
-/// `Anytls` and the authenticated `in_user` stamped).
 fn build_tcp_metadata(
     dest: &uot::UotAddr,
     peer: SocketAddr,
@@ -610,8 +607,6 @@ const TLS_RECORD_PLAINTEXT_CAP: usize = 16 * 1024;
 const TLS_MAX_WRITE_BATCH: usize = 4 * TLS_RECORD_PLAINTEXT_CAP;
 const TLS_WRITE_BATCH_WIRE_CAP: usize = TLS_MAX_WRITE_BATCH + 4 * 256;
 
-/// Adaptive read-ahead + on-demand write-batching adapter underneath
-/// `tokio_boring::SslStream` on the AnyTLS server inbound.
 #[derive(Debug)]
 struct BufferedTcpIo<S> {
     inner: S,

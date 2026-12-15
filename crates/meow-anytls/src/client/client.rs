@@ -241,7 +241,6 @@ impl Client {
         payload: Option<Bytes>,
         owner_end: Option<OwnerEndInstall>,
     ) -> Result<Arc<crate::session::Stream>> {
-        // Open a new stream in the session
         let (stream, synack_rx) = session.open_stream().await?;
         let _open_window = owner_end
             .as_ref()
@@ -252,8 +251,6 @@ impl Client {
         let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
         tracing::debug!("[Client] Opened stream {} in session", stream.id());
 
-        // Write destination address to stream (SOCKS5 format)
-        // Use session's write_data_frame to send data without needing to unwrap Arc<Stream>
         tracing::debug!(
             "[Client] Writing destination address to stream {}: {}:{}",
             stream.id(),
@@ -261,22 +258,18 @@ impl Client {
             destination.1
         );
 
-        // Prepare the SOCKS5 address bytes
         let (addr, port) = destination;
         let mut addr_bytes = Vec::new();
 
         if let Ok(ipv4) = addr.parse::<Ipv4Addr>() {
-            // IPv4
             tracing::trace!("[Client] Writing IPv4 address: {:?}", ipv4);
             addr_bytes.push(0x01); // ATYP_IPV4
             addr_bytes.extend_from_slice(&ipv4.octets());
         } else if let Ok(ipv6) = addr.parse::<Ipv6Addr>() {
-            // IPv6
             tracing::trace!("[Client] Writing IPv6 address: {:?}", ipv6);
             addr_bytes.push(0x04); // ATYP_IPV6
             addr_bytes.extend_from_slice(&ipv6.octets());
         } else {
-            // Domain name
             tracing::trace!("[Client] Writing domain name: {}", addr);
             let domain_bytes = addr.as_bytes();
             if domain_bytes.len() > 255 {
@@ -287,7 +280,6 @@ impl Client {
             addr_bytes.extend_from_slice(domain_bytes);
         }
 
-        // Write port (2 bytes, big-endian)
         tracing::trace!("[Client] Writing port: {}", port);
         addr_bytes.extend_from_slice(&port.to_be_bytes());
 
@@ -2923,9 +2915,6 @@ mod tests {
             .unwrap();
         let first_id = first.session().id();
 
-        // Start closing without awaiting completion, then immediately open the
-        // next stream: the closing-checkout micro-wait must catch the returning
-        // session instead of dialing a second TLS connection.
         first.start_close();
         let second = client
             .create_proxy_stream(("example.com".into(), 443))

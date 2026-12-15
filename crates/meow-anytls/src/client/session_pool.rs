@@ -10,7 +10,6 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, interval};
 use tracing::{field, info_span};
 
-/// Configuration for session pool
 #[derive(Debug, Clone)]
 pub struct SessionPoolConfig {
     /// Interval for checking idle sessions (default: 30s)
@@ -52,8 +51,6 @@ struct PoolState {
     live: HashMap<u64, LiveEntry>,
     /// Idle sessions only, ordered by return seq (newest last).
     idle: BTreeMap<u64, u64>,
-    /// Number of checked-out sessions whose stream has started closing and is
-    /// expected to return to `idle` (or discard) imminently.
     closing_count: usize,
     next_seq: u64,
     next_checkout: u64,
@@ -175,9 +172,7 @@ impl CheckoutState {
         &self.session
     }
 
-    /// Record that this checkout's stream has begun closing (FIN queued) so
-    /// concurrent openers can briefly wait for its imminent return instead of
-    /// dialing a new TLS session. Idempotent.
+    /// Idempotent.
     pub(crate) fn mark_closing(&self) {
         if self.taken.load(Ordering::Acquire) || self.closing_marked.swap(true, Ordering::AcqRel) {
             return;
@@ -276,12 +271,10 @@ impl Default for SessionPool {
 }
 
 impl SessionPool {
-    /// Create a new session pool with default configuration
     pub fn new() -> Self {
         Self::with_config(SessionPoolConfig::default())
     }
 
-    /// Create a new session pool with custom configuration
     pub fn with_config(config: SessionPoolConfig) -> Self {
         let inner = Arc::new_cyclic(|weak| PoolInner {
             state: Mutex::new(PoolState {
@@ -308,7 +301,6 @@ impl SessionPool {
         &self.inner
     }
 
-    /// Get the next sequence number
     #[cfg(test)]
     pub fn next_seq(&self) -> u64 {
         let mut state = self.inner.state.lock().unwrap();
@@ -345,8 +337,6 @@ impl SessionPool {
         self.inner.checkout()
     }
 
-    /// True when at least one checked-out session has started closing and is
-    /// expected to return to `idle` (or discard) imminently.
     pub(crate) fn has_closing_checkout(&self) -> bool {
         self.inner.has_closing_checkout()
     }
@@ -404,13 +394,11 @@ impl SessionPool {
         );
     }
 
-    /// Get current number of idle sessions
     #[cfg(test)]
     pub fn idle_count(&self) -> usize {
         self.inner.idle_count()
     }
 
-    /// Get current number of live (idle + checked-out) sessions
     #[cfg(test)]
     pub fn live_count(&self) -> usize {
         self.inner.live_count()
@@ -424,7 +412,6 @@ impl SessionPool {
         self.inner.live_count()
     }
 
-    /// Clean up expired idle sessions
     #[cfg(test)]
     pub async fn cleanup_expired(&self) {
         self.inner.cleanup_expired().await;
