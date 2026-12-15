@@ -780,6 +780,9 @@ dns:
   (`example.com` matches only `example.com` — same as upstream DomainSet
   semantics); use `+.example.com` for apex + any-depth subdomains, `*.` for
   exactly one label, `.` for any-depth subdomains excluding the apex.
+  `rule-set:` / `geosite:` entries import domain sets (comma-separated names,
+  e.g. `rule-set:ads,private,cn`; `rule-set` providers must be `domain` or
+  `classical`). `fake-ip-filter-mode: rule` is not implemented yet.
 - **AAAA in v4-only configs.** Returns NOERROR-empty so clients fall back
   to IPv4 cleanly. To allocate v6 fake IPs alongside the v4 pool, set
   `fake-ip-range6` (e.g. `fdfe:dcba:9876::/64`) — an IPv6 CIDR in

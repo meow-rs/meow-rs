@@ -8,6 +8,10 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+### Added
+
+- `dns.fake-ip-filter` now accepts mihomo domain-set imports (`rule-set:name` and `geosite:name`, comma-separated names allowed) in `blacklist` and `whitelist` modes, so filters such as `rule-set:ads,private,cn` match the imported sets instead of sitting dead. Missing or `ipcidr` rule-set providers are hard errors, `classical` providers warn and match their domain rules, and rule-set membership follows provider refreshes.
+
 ## [0.31.3] - 2026-12-15
 
 ### Fixed

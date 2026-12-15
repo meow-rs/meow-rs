@@ -33,7 +33,7 @@ still used internally so rules and proxies can resolve names.
 | `nameserver-policy-exclusive` | bool | `true` | Confine policy-matched queries to that entry's upstreams |
 | `fallback-filter` | block | — | When to use `fallback` |
 | `fake-ip-range` | string | `198.18.0.1/16` | Fake-IP CIDR pool |
-| `fake-ip-filter` | list | `[]` | Domains excluded/included from FakeIP |
+| `fake-ip-filter` | list | `[]` | Domains excluded/included from FakeIP; plain wildcard patterns plus `rule-set:` / `geosite:` domain-set imports |
 | `fake-ip-filter-mode` | string | `blacklist` | `blacklist` or `whitelist` |
 | `prefer-h3` | bool | `false` | Let every `https://` upstream prefer HTTP/3, falling back to DoH over HTTP/2 or HTTP/1.1 |
 | `store-fake-ip` | bool | `false` | Persist the fake-IP map across restarts |
@@ -298,7 +298,10 @@ dns:
 - Fake IPs are allocated from `fake-ip-range` (default `198.18.0.0/16`) and recycled LRU.
 - `fake-ip-filter` + `fake-ip-filter-mode` decide which domains skip FakeIP (e.g. keep
   LAN names on real DNS). `blacklist` excludes the listed patterns; `whitelist` means
-  *only* the listed patterns get fake IPs.
+  *only* the listed patterns get fake IPs. Entries accept domain wildcards plus
+  `rule-set:` / `geosite:` domain-set imports (comma-separated names, e.g.
+  `rule-set:ads,private,cn`); `rule-set` providers must use `domain` or `classical`
+  behavior. `fake-ip-filter-mode: rule` is not implemented yet.
 - `store-fake-ip: true` persists allocations (`fakeip-v4.json` / `fakeip-v6.json`) so the
   same domain keeps its fake IP across restarts.
 - Flush at runtime with `POST /cache/fakeip/flush`.

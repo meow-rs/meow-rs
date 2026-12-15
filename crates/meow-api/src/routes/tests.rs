@@ -116,6 +116,27 @@ mod unit_tests {
             && !dns_uses_runtime_refs(&raw_with_ruleset);
         assert!(!unchanged, "a `rule-set:` policy ref must force a rebuild");
 
+        // `fake-ip-filter` rule-set: imports hold provider Arcs too, so they
+        // must force a rebuild and compare the provider set like policy keys.
+        let raw_fakeip_filter: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - 223.5.5.5\n  fake-ip-filter:\n    - 'rule-set:ads'\nrule-providers:\n  ads:\n    type: inline\n    behavior: domain\n    payload: [ads.example]\n",
+        )
+        .unwrap();
+        assert!(!dns_uses_proxy_refs(&raw_fakeip_filter));
+        assert!(dns_uses_runtime_refs(&raw_fakeip_filter));
+        let raw_fakeip_filter_changed: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver:\n    - 223.5.5.5\n  fake-ip-filter:\n    - 'rule-set:ads'\nrule-providers:\n  ads:\n    type: inline\n    behavior: domain\n    payload: [other.example]\n",
+        )
+        .unwrap();
+        assert!(!dns_inputs_equal(
+            &raw_fakeip_filter,
+            &raw_fakeip_filter_changed
+        ));
+        assert!(!dns_inputs_equal(
+            &raw_fakeip_filter_changed,
+            &raw_fakeip_filter
+        ));
+
         let raw_plain: RawConfig =
             serde_saphyr::from_str("dns:\n  enable: true\n  nameserver:\n    - 223.5.5.5\n")
                 .unwrap();
