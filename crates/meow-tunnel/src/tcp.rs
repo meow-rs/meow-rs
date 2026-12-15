@@ -601,8 +601,6 @@ async fn route_inbound_tcp_scoped<C>(
             match dial {
                 Ok(mut remote) => {
                     conn_note!(Dial, "Connected in {} ms", started.elapsed().as_millis());
-                    let up = Arc::clone(guard.counters());
-                    let dn = Arc::clone(guard.counters());
                     // Re-emit any bytes the listener already read past the handshake
                     // (e.g. pipelined TLS ClientHello after a CONNECT 200). Counted
                     // as upload so the connection stats stay accurate. A failure
@@ -610,7 +608,8 @@ async fn route_inbound_tcp_scoped<C>(
                     // must be visible at `warn` — the pre-refactor code propagated
                     // it to the caller instead of swallowing it at `debug`
                     // (review M9).
-                    if !prefix.is_empty() {
+                    let pending_remote_flush = !prefix.is_empty();
+                    if pending_remote_flush {
                         if let Err(e) = remote.write_all(prefix).await {
                             warn!(
                                 "{} {} prefix write error: {}",
@@ -621,15 +620,18 @@ async fn route_inbound_tcp_scoped<C>(
                             conn_note!(Relay, "Writing the buffered request failed: {e}");
                             return;
                         }
-                        inner
-                            .stats
-                            .record_upload(&up, prefix.len() as meow_common::atomic::Int);
+                        inner.stats.record_upload(
+                            guard.counters(),
+                            prefix.len() as meow_common::atomic::Int,
+                        );
                     }
                     let relay_res = match conn {
                         InboundStream::OwnedTcp(inbound_tcp) => {
+                            let up = Arc::clone(guard.counters());
+                            let dn = Arc::clone(guard.counters());
                             let stats_up = Arc::clone(&inner.stats);
                             let stats_dn = Arc::clone(&inner.stats);
-                            crate::relay::relay_owned_tcp_conn(
+                            crate::relay::relay_owned_tcp_conn_with_flush(
                                 inbound_tcp,
                                 remote,
                                 &mut buf_up,
@@ -641,26 +643,30 @@ async fn route_inbound_tcp_scoped<C>(
                                     stats_dn.record_download(&dn, n as meow_common::atomic::Int);
                                 },
                                 inner.tcp_idle_timeout(),
+                                pending_remote_flush,
                             )
                             .await
                         }
                         InboundStream::Borrowed(inbound_conn) => {
+                            let counters = guard.counters();
                             RelayOptions::new()
                                 .with_tcp_views(inbound_tcp_view, proxy_conn_tcp_view)
                                 .with_write_bytes_views(
                                     inbound_write_bytes_view,
                                     proxy_conn_write_bytes_view,
                                 )
+                                .with_pending_a_to_b_flush(pending_remote_flush)
                                 .with_callbacks(
                                     |n| {
                                         inner
                                             .stats
-                                            .record_upload(&up, n as meow_common::atomic::Int);
+                                            .record_upload(counters, n as meow_common::atomic::Int);
                                     },
                                     |n| {
-                                        inner
-                                            .stats
-                                            .record_download(&dn, n as meow_common::atomic::Int);
+                                        inner.stats.record_download(
+                                            counters,
+                                            n as meow_common::atomic::Int,
+                                        );
                                     },
                                 )
                                 .with_idle_timeout(inner.tcp_idle_timeout())

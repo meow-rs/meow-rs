@@ -25,6 +25,7 @@ use tracing::debug;
 
 #[cfg(feature = "mux")]
 use crate::mux::{DialFn, MuxClient, MuxOptions, Protocol};
+#[cfg(feature = "mux")]
 use crate::stream_conn::StreamConn;
 use crate::transport_chain::TransportChain;
 use crate::vless::{addr_from_metadata, Cmd, VlessConn, VlessPacketConn};
