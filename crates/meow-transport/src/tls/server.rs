@@ -70,6 +70,7 @@ impl TlsServer {
             .set_max_proto_version(Some(SslVersion::TLS1_3))
             .map_err(|e| TransportError::Config(format!("TLS server max-version: {e}")))?;
         builder.set_options(SslOptions::NO_TICKET);
+        builder.set_mode(boring::ssl::SslMode::ACCEPT_MOVING_WRITE_BUFFER);
         builder.set_session_cache_mode(SslSessionCacheMode::OFF);
 
         let leaf = certs.first().expect("non-empty checked above");

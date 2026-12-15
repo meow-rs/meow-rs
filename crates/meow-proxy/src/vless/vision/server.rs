@@ -78,9 +78,10 @@ impl VisionServerConn {
         user_uuid: [u8; UUID_LEN],
         mode: VisionServerMode,
     ) -> Self {
-        // Probe once up front: the server never promises DIRECT unless the
-        // transport declared the raw write switch before any frame went out.
         let raw_write_capable = meow_transport::supports_raw_passthrough(&mut *inner);
+        if mode == VisionServerMode::Xudp {
+            meow_transport::enable_bulk_read(&mut *inner);
+        }
         Self {
             inner,
             user_uuid,
@@ -356,9 +357,6 @@ impl VisionServerConn {
         match command {
             PaddingCommand::Continue => Ok(()),
             PaddingCommand::End => {
-                // Client ended Vision padding without switching to DIRECT —
-                // reads stay TLS-encrypted for the connection's lifetime, so
-                // multi-record bulk decryption is permanently safe.
                 meow_transport::enable_bulk_read(&mut *self.inner);
                 Ok(())
             }

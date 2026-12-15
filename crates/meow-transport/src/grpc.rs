@@ -166,7 +166,8 @@ impl Transport for GrpcLayer {
 impl GrpcLayer {
     /// Open the h2 connection and its first stream; `share` keeps the
     /// connection for [`Transport::reuse`].
-    async fn dial(&self, inner: Box<dyn Stream>, share: bool) -> Result<Box<dyn Stream>> {
+    async fn dial(&self, mut inner: Box<dyn Stream>, share: bool) -> Result<Box<dyn Stream>> {
+        crate::enable_bulk_read(&mut *inner);
         // Validate the request before opening the h2 connection.
         self.request()?;
 

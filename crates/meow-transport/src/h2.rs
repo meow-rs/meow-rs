@@ -72,7 +72,8 @@ impl H2Layer {
 
 #[async_trait]
 impl Transport for H2Layer {
-    async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
+    async fn connect(&self, mut inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
+        crate::enable_bulk_read(&mut *inner);
         // Uniform random host selection per connection.
         // upstream: transport/vmess/h2.go — `cfg.Hosts[randv2.IntN(len(cfg.Hosts))]`
         let Some(host) = self.config.hosts.choose(&mut rand::rng()) else {

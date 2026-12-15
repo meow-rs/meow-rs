@@ -763,6 +763,7 @@ impl BoringInner {
     fn build_connector(config: &TlsConfig, include_system_roots: bool) -> Result<SharedConnector> {
         let mut b = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls())
             .map_err(|e| TransportError::Config(format!("boring TLS init: {e}")))?;
+        b.set_mode(boring::ssl::SslMode::ACCEPT_MOVING_WRITE_BUFFER);
 
         // ── Fingerprint shaping ──────────────────────────────────────────────
         // The curve list actually installed, so a later hybrid-group strip

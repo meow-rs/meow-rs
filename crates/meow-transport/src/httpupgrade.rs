@@ -68,6 +68,7 @@ impl HttpUpgradeLayer {
 #[async_trait]
 impl Transport for HttpUpgradeLayer {
     async fn connect(&self, mut inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
+        crate::enable_bulk_read(&mut *inner);
         validate_request_config(&self.config)?;
 
         let host = self.config.host_header.as_deref().unwrap_or("localhost");

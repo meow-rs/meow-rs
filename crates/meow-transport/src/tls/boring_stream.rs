@@ -1,27 +1,6 @@
-//! [`BoringTlsStream`] — the stream [`TlsLayer`](super::TlsLayer) and
-//! [`TlsServer`](super::TlsServer) hand out on the BoringSSL path, with:
-//!
-//! * **Adaptive read-ahead ([`BufferedTlsIo`])** — BoringSSL does not implement
-//!   TLS read-ahead (`SSL_read` asks the BIO for 5 header bytes, then the
-//!   record body).  Buffering the underlying stream turns 8 `recv()` syscalls
-//!   per 64 KiB into 1, starting at 18.5 KiB (one max TLS record) and widening
-//!   to 68 KiB (four full records) once bulk traffic saturates a read.
-//! * **On-demand bulk write coalescing** — small writes (`<= 16 KiB`) pass
-//!   straight through without an extra copy; bulk writes (`> 16 KiB`, up to
-//!   64 KiB) seal multiple TLS records into a reusable scratch buffer and flush
-//!   them to the transport in one `send()` syscall.
-//! * **XTLS-Vision one-way switches to raw passthrough**
-//!   ([`crate::enable_raw_read_passthrough`] /
-//!   [`crate::enable_raw_write_passthrough`]) — BoringSSL still has zero
-//!   internal TLS read-ahead (`SSL_has_pending == 0` at a clean record
-//!   boundary), and any raw bytes read ahead past the switch point remain
-//!   untouched in [`BufferedTlsIo`]'s read buffer and drain verbatim before
-//!   delegating straight to the underlying transport.
-//! * **Opt-in multi-record bulk decryption** ([`crate::enable_bulk_read`]) —
-//!   once a caller guarantees raw read passthrough will never be requested
-//!   (for example Vision after `PaddingCommand::End`, or AnyTLS/Trojan),
-//!   `poll_read` decrypts every complete TLS record already buffered in RAM
-//!   into the caller's `ReadBuf` in one poll.
+//! [`BoringTlsStream`] — BoringSSL stream wrapper providing adaptive
+//! read-ahead, non-blocking bulk write batching, XTLS-Vision raw passthrough
+//! switches, and opt-in multi-record bulk decryption.
 
 use std::io;
 use std::pin::Pin;
@@ -32,25 +11,12 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::Stream;
 
-/// Initial read-ahead allocation: fits the largest legal TLS 1.3 record
-/// (16 KiB plaintext + overhead, up to 18 KiB wire ceiling) in one `recv()`
-/// without inflating idle TLS connections.
 const INITIAL_READ_AHEAD: usize = 18 * 1024 + 512;
-/// Bulk read-ahead capacity once a read saturates `INITIAL_READ_AHEAD`:
-/// holds four full 16 KiB TLS records plus headers/tags in one `recv()`.
 const BULK_READ_AHEAD: usize = 68 * 1024;
-/// Single TLS 1.3 record plaintext ceiling; writes at or below this size go
-/// straight through without activating the coalescing scratch.
 const TLS_RECORD_PLAINTEXT_CAP: usize = 16 * 1024;
-/// Maximum plaintext sealed into one coalesced write batch (four records).
 const MAX_WRITE_BATCH: usize = 4 * TLS_RECORD_PLAINTEXT_CAP;
-/// Hard ceiling on `write_buf` while batching before draining to `inner`
-/// (generous per-record headroom covers both TLS 1.3 AEAD and TLS 1.2 CBC).
-const WRITE_BATCH_WIRE_CAP: usize = MAX_WRITE_BATCH + 4 * 256;
+const TLS_RECORD_OVERHEAD_CAP: usize = 64;
 
-/// Transport wrapper underneath `tokio_boring::SslStream` supplying adaptive
-/// read-ahead and on-demand bulk write coalescing while preserving lossless
-/// raw-passthrough transitions.
 pub(crate) struct BufferedTlsIo<S> {
     inner: S,
     read_buf: Vec<u8>,
@@ -98,17 +64,23 @@ impl<S> BufferedTlsIo<S> {
         }
     }
 
-    fn set_write_batching(&mut self, enabled: bool) {
-        self.write_batching = enabled;
+    fn begin_write_batch(&mut self, expected_wire_bytes: usize) {
+        debug_assert!(!self.has_pending_write());
+        self.write_batching = true;
+        let spare = self.write_buf.capacity() - self.write_buf.len();
+        if spare < expected_wire_bytes {
+            self.write_buf.reserve(expected_wire_bytes - spare);
+        }
+    }
+
+    fn end_write_batch(&mut self) {
+        self.write_batching = false;
     }
 
     fn has_pending_write(&self) -> bool {
         self.write_pos < self.write_buf.len()
     }
 
-    /// True when `read_buf` already holds at least one complete 5-byte-framed
-    /// TLS record in RAM so another `SSL_read` can decrypt without issuing a
-    /// socket `recv()`.
     fn has_complete_tls_record(&self) -> bool {
         let avail = self.read_end - self.read_pos;
         if avail < 5 {
@@ -215,20 +187,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for BufferedTlsIo<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        // Never drain mid-batch: a `Pending` from `BIO_write` after BoringSSL
+        // seals record N would strand ciphertext in `wpend_buf` while
+        // `BoringTlsStream::poll_write` reports only records `0..N` consumed.
         if this.write_batching {
-            if this.write_buf.len() + buf.len() <= WRITE_BATCH_WIRE_CAP {
-                if this.write_buf.capacity() < WRITE_BATCH_WIRE_CAP {
-                    this.write_buf
-                        .reserve(WRITE_BATCH_WIRE_CAP - this.write_buf.len());
-                }
-                this.write_buf.extend_from_slice(buf);
-                return Poll::Ready(Ok(buf.len()));
-            }
-            ready!(this.poll_drain_write(cx))?;
-            if buf.len() <= WRITE_BATCH_WIRE_CAP {
-                this.write_buf.extend_from_slice(buf);
-                return Poll::Ready(Ok(buf.len()));
-            }
+            this.write_buf.extend_from_slice(buf);
+            return Poll::Ready(Ok(buf.len()));
         }
         ready!(this.poll_drain_write(cx))?;
         Pin::new(&mut this.inner).poll_write(cx, buf)
@@ -266,9 +230,12 @@ pub(crate) struct BoringTlsStream {
     raw_read: bool,
     raw_write: bool,
     bulk_read: bool,
-    /// The last TLS `poll_write` returned `Pending`: BoringSSL still holds
-    /// a sealed record that must reach the transport before any raw byte.
+    /// Direct single-record `SSL_write` returned `Pending`; BoringSSL still
+    /// holds that record internally and must finish flushing it before
+    /// batching or switching writes to raw passthrough.
     tls_write_pending: bool,
+    pending_read_err: Option<io::Error>,
+    pending_write_err: Option<io::Error>,
 }
 
 impl BoringTlsStream {
@@ -279,12 +246,11 @@ impl BoringTlsStream {
             raw_write: false,
             bulk_read: false,
             tls_write_pending: false,
+            pending_read_err: None,
+            pending_write_err: None,
         }
     }
 
-    /// Opt in to decrypting multiple already-buffered TLS records per
-    /// `poll_read`. Only safe once the caller commits never to request raw
-    /// read passthrough.
     pub(crate) fn enable_bulk_read(&mut self) -> bool {
         if self.raw_read {
             return false;
@@ -293,10 +259,6 @@ impl BoringTlsStream {
         true
     }
 
-    /// Read from the transport under TLS from now on, after any plaintext
-    /// left over from the current record. Refuses (returns `false`, staying on
-    /// TLS) if [`Self::enable_bulk_read`] is active or if BoringSSL has already
-    /// buffered ciphertext past that record.
     pub(crate) fn enable_raw_read_passthrough(&mut self) -> bool {
         if self.bulk_read {
             tracing::warn!("BoringSSL raw read switch refused: bulk multi-record read enabled");
@@ -317,9 +279,6 @@ impl BoringTlsStream {
         true
     }
 
-    /// Write to the transport under TLS from now on. Refuses (returns `false`)
-    /// while a TLS write is still pending inside BoringSSL. Any already-sealed
-    /// records sitting in `BufferedTlsIo::write_buf` drain ahead of raw writes.
     pub(crate) fn enable_raw_write_passthrough(&mut self) -> bool {
         if self.tls_write_pending {
             tracing::warn!("BoringSSL raw write switch refused: a TLS record is still pending");
@@ -339,12 +298,16 @@ impl AsyncRead for BoringTlsStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        // With plaintext pending, `SSL_read` serves it without touching the
-        // transport; with none, it would pull the next record header —
-        // which, once switched, is the peer's raw data (sitting in
-        // `BufferedTlsIo`'s read buffer or in `inner`).
-        if this.raw_read && this.tls.ssl().pending() == 0 {
-            return Pin::new(this.tls.get_mut()).poll_read(cx, buf);
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.tls.ssl().pending() == 0 {
+            if let Some(err) = this.pending_read_err.take() {
+                return Poll::Ready(Err(err));
+            }
+            if this.raw_read {
+                return Pin::new(this.tls.get_mut()).poll_read(cx, buf);
+            }
         }
 
         let before = buf.filled().len();
@@ -360,14 +323,14 @@ impl AsyncRead for BoringTlsStream {
             match Pin::new(&mut this.tls).poll_read(cx, buf) {
                 Poll::Ready(Ok(())) => {
                     if buf.filled().len() == prev {
-                        // Peer EOF / close_notify after valid plaintext: return
-                        // the plaintext already placed in `buf`; the next call
-                        // will surface EOF cleanly.
                         break;
                     }
                 }
                 Poll::Pending => break,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) => {
+                    this.pending_read_err = Some(e);
+                    break;
+                }
             }
         }
         Poll::Ready(Ok(()))
@@ -384,21 +347,28 @@ impl AsyncWrite for BoringTlsStream {
         if this.tls.get_ref().has_pending_write() {
             ready!(this.tls.get_mut().poll_drain_write(cx))?;
         }
+        if let Some(err) = this.pending_write_err.take() {
+            return Poll::Ready(Err(err));
+        }
         if this.raw_write {
             return Pin::new(this.tls.get_mut()).poll_write(cx, buf);
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if buf.len() <= TLS_RECORD_PLAINTEXT_CAP {
+        if this.tls_write_pending || buf.len() <= TLS_RECORD_PLAINTEXT_CAP {
             let res = Pin::new(&mut this.tls).poll_write(cx, buf);
             this.tls_write_pending = res.is_pending();
             return res;
         }
 
         let chunk_len = buf.len().min(MAX_WRITE_BATCH);
+        let records = chunk_len.div_ceil(TLS_RECORD_PLAINTEXT_CAP);
         let mut written = 0usize;
-        this.tls.get_mut().set_write_batching(true);
+        let mut batch_err = None;
+        this.tls
+            .get_mut()
+            .begin_write_batch(chunk_len + records * TLS_RECORD_OVERHEAD_CAP);
         while written < chunk_len {
             match Pin::new(&mut this.tls).poll_write(cx, &buf[written..chunk_len]) {
                 Poll::Ready(Ok(0)) => break,
@@ -411,20 +381,21 @@ impl AsyncWrite for BoringTlsStream {
                     break;
                 }
                 Poll::Ready(Err(e)) => {
-                    this.tls.get_mut().set_write_batching(false);
                     this.tls_write_pending = false;
-                    return Poll::Ready(Err(e));
+                    batch_err = Some(e);
+                    break;
                 }
             }
         }
-        this.tls.get_mut().set_write_batching(false);
+        this.tls.get_mut().end_write_batch();
 
         if written == 0 {
-            return Poll::Pending;
+            return match batch_err {
+                Some(e) => Poll::Ready(Err(e)),
+                None => Poll::Pending,
+            };
         }
-        // Records are already sealed into `write_buf`; drive the transport now
-        // and report `written` even on `Pending` (next write/flush/shutdown
-        // finishes draining before accepting new bytes).
+        this.pending_write_err = batch_err;
         match this.tls.get_mut().poll_drain_write(cx) {
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             _ => Poll::Ready(Ok(written)),
@@ -440,11 +411,12 @@ impl AsyncWrite for BoringTlsStream {
         if this.tls.get_ref().has_pending_write() {
             ready!(this.tls.get_mut().poll_drain_write(cx))?;
         }
+        if let Some(err) = this.pending_write_err.take() {
+            return Poll::Ready(Err(err));
+        }
         if this.raw_write {
             return Pin::new(this.tls.get_mut()).poll_write_vectored(cx, bufs);
         }
-        // `SslStream` has no vectored path: seal the first non-empty
-        // slice, exactly like tokio's default `poll_write_vectored`.
         let buf = bufs
             .iter()
             .find(|b| !b.is_empty())
@@ -461,6 +433,9 @@ impl AsyncWrite for BoringTlsStream {
         if this.tls.get_ref().has_pending_write() {
             ready!(this.tls.get_mut().poll_drain_write(cx))?;
         }
+        if let Some(err) = this.pending_write_err.take() {
+            return Poll::Ready(Err(err));
+        }
         if this.raw_write {
             return Pin::new(this.tls.get_mut()).poll_flush(cx);
         }
@@ -472,8 +447,9 @@ impl AsyncWrite for BoringTlsStream {
         if this.tls.get_ref().has_pending_write() {
             ready!(this.tls.get_mut().poll_drain_write(cx))?;
         }
-        // The peer now reads this direction raw: a close_notify record
-        // would land in its plaintext, so close the transport directly.
+        if let Some(err) = this.pending_write_err.take() {
+            return Poll::Ready(Err(err));
+        }
         if this.raw_write {
             return Pin::new(this.tls.get_mut()).poll_shutdown(cx);
         }
@@ -484,18 +460,22 @@ impl AsyncWrite for BoringTlsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::server::{TlsServer, TlsServerConfig};
+    use crate::tls::{TlsConfig, TlsLayer};
+    use crate::Transport;
     use std::collections::VecDeque;
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     struct CountingIo {
         reads: VecDeque<Vec<u8>>,
         read_calls: Arc<AtomicUsize>,
         writes: Arc<Mutex<Vec<Vec<u8>>>>,
         max_write: usize,
+        pend_writes: bool,
     }
 
     impl AsyncRead for CountingIo {
@@ -519,9 +499,13 @@ mod tests {
     impl AsyncWrite for CountingIo {
         fn poll_write(
             self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
+            if self.pend_writes {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             let take = buf.len().min(self.max_write);
             self.writes.lock().unwrap().push(buf[..take].to_vec());
             Poll::Ready(Ok(take))
@@ -549,6 +533,7 @@ mod tests {
             read_calls: Arc::clone(&read_calls),
             writes: Arc::new(Mutex::new(Vec::new())),
             max_write: 65536,
+            pend_writes: false,
         });
 
         let mut hdr = [0u8; 5];
@@ -568,24 +553,198 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffered_tls_io_batches_writes_and_drains_in_one_call() {
+    async fn buffered_tls_io_batches_writes_without_draining_mid_batch() {
         let writes = Arc::new(Mutex::new(Vec::new()));
         let mut io = BufferedTlsIo::new(CountingIo {
             reads: VecDeque::new(),
             read_calls: Arc::new(AtomicUsize::new(0)),
             writes: Arc::clone(&writes),
             max_write: 128 * 1024,
+            pend_writes: true,
         });
 
-        io.set_write_batching(true);
-        io.write_all(&[0x11; 16 * 1024]).await.unwrap();
-        io.write_all(&[0x22; 16 * 1024]).await.unwrap();
+        io.begin_write_batch(32 * 1024);
+        for _ in 0..5 {
+            io.write_all(&[0x11; 16 * 1024 + 512]).await.unwrap();
+        }
+        io.end_write_batch();
         assert!(writes.lock().unwrap().is_empty());
-        io.set_write_batching(false);
+        assert_eq!(io.write_buf.len(), 5 * (16 * 1024 + 512));
+
+        io.inner.pend_writes = false;
         io.flush().await.unwrap();
 
         let recorded = writes.lock().unwrap();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].len(), 32 * 1024);
+        assert_eq!(recorded[0].len(), 5 * (16 * 1024 + 512));
+    }
+
+    struct ThrottledDuplex {
+        inner: DuplexStream,
+        throttle_writes: Arc<AtomicBool>,
+        max_write: usize,
+        flip_pend: bool,
+        corrupt_tail: Arc<AtomicBool>,
+    }
+
+    impl AsyncRead for ThrottledDuplex {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            ready!(Pin::new(&mut self.inner).poll_read(cx, buf))?;
+            if self.corrupt_tail.swap(false, Ordering::SeqCst) && buf.filled().len() > before {
+                let last = buf.filled().len() - 1;
+                buf.filled_mut()[last] ^= 0xFF;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ThrottledDuplex {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.throttle_writes.load(Ordering::Relaxed) {
+                self.flip_pend = !self.flip_pend;
+                if self.flip_pend {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let limit = buf.len().min(self.max_write);
+                return Pin::new(&mut self.inner).poll_write(cx, &buf[..limit]);
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    async fn duplex_tls_pair() -> (
+        Box<dyn Stream>,
+        Box<dyn Stream>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    ) {
+        let generated = rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
+        let server = TlsServer::new(&TlsServerConfig {
+            certificate_chain_pem: generated.cert.pem().into_bytes(),
+            private_key_pem: generated.key_pair.serialize_pem().into_bytes(),
+            alpn: vec![],
+        })
+        .unwrap();
+        let client_layer = TlsLayer::new(&TlsConfig {
+            skip_cert_verify: true,
+            ..TlsConfig::new("example.test")
+        })
+        .unwrap();
+
+        let (c_raw, s_raw) = tokio::io::duplex(256 * 1024);
+        let throttle = Arc::new(AtomicBool::new(false));
+        let corrupt = Arc::new(AtomicBool::new(false));
+        let c_wrapped = ThrottledDuplex {
+            inner: c_raw,
+            throttle_writes: Arc::clone(&throttle),
+            max_write: 1024,
+            flip_pend: false,
+            corrupt_tail: Arc::clone(&corrupt),
+        };
+        let (c_res, s_res) = tokio::join!(
+            client_layer.connect(Box::new(c_wrapped)),
+            server.accept(Box::new(s_raw)),
+        );
+        (c_res.unwrap(), s_res.unwrap(), throttle, corrupt)
+    }
+
+    #[tokio::test]
+    async fn boring_stream_batched_and_moving_writes_survive_backpressure() {
+        let (mut client, mut server, throttle, _corrupt) = duplex_tls_pair().await;
+        assert!(crate::enable_bulk_read(&mut *server));
+        throttle.store(true, Ordering::Relaxed);
+
+        let reader = tokio::spawn(async move {
+            let mut received = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = server.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+            }
+            received
+        });
+
+        let mut expected = Vec::new();
+        // 1) 64 KiB batched write followed immediately by a different tiny buffer
+        // while the batch is still draining under backpressure.
+        let big: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        let n = client.write(&big).await.unwrap();
+        assert_eq!(n, big.len());
+        expected.extend_from_slice(&big);
+
+        let tiny = [0x5Au8; 37];
+        client.write_all(&tiny).await.unwrap();
+        expected.extend_from_slice(&tiny);
+
+        // 2) Single-record (`<= 16 KiB`) write retried from a relocated heap buffer
+        // after `Pending` (`ACCEPT_MOVING_WRITE_BUFFER`).
+        let single_data = vec![0xA5u8; 8192];
+        let mut relocated = single_data.clone();
+        let mut written_single = false;
+        std::future::poll_fn(
+            |cx| match Pin::new(&mut *client).poll_write(cx, &relocated) {
+                Poll::Pending => {
+                    let mut moved = Vec::with_capacity(relocated.len() + 64);
+                    moved.extend_from_slice(&relocated);
+                    relocated = moved;
+                    Poll::Pending
+                }
+                Poll::Ready(Ok(n)) => {
+                    assert_eq!(n, 8192);
+                    written_single = true;
+                    Poll::Ready(())
+                }
+                Poll::Ready(Err(e)) => panic!("moving write buffer retry failed: {e}"),
+            },
+        )
+        .await;
+        assert!(written_single);
+        expected.extend_from_slice(&single_data);
+
+        client.shutdown().await.unwrap();
+        let got = reader.await.unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn boring_stream_bulk_read_preserves_valid_prefix_before_corrupt_record_error() {
+        let (mut client, mut server, _throttle, corrupt) = duplex_tls_pair().await;
+        assert!(crate::enable_bulk_read(&mut *client));
+
+        let rec1 = vec![0x31u8; 4096];
+        let rec2 = vec![0x32u8; 4096];
+        server.write_all(&rec1).await.unwrap();
+        server.flush().await.unwrap();
+        server.write_all(&rec2).await.unwrap();
+        server.flush().await.unwrap();
+
+        corrupt.store(true, Ordering::SeqCst);
+        let mut out = vec![0u8; 16 * 1024];
+        let n = client.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], &rec1[..]);
+
+        let err = client.read(&mut out).await.unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::WouldBlock);
     }
 }

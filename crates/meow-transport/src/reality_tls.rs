@@ -508,13 +508,9 @@ async fn reality_handshake(
     })
 }
 
-/// Initial read-ahead capacity: fits the maximum legal TLS 1.3 record
-/// (`18 KiB` payload ceiling + 5-byte header) in one `recv()` without
-/// inflating idle connections.
 const REALITY_INITIAL_READ_AHEAD: usize = 18 * 1024 + 512;
-/// Bulk read-ahead capacity once a read saturates `REALITY_INITIAL_READ_AHEAD`:
-/// fits four full 16 KiB TLS records plus headers/tags in one `recv()`.
 const REALITY_BULK_READ_AHEAD: usize = 68 * 1024;
+const REALITY_MAX_USELESS_RECORDS: u8 = 32;
 
 pub(crate) struct RealityTlsStream {
     inner: Box<dyn Stream>,
@@ -523,22 +519,17 @@ pub(crate) struct RealityTlsStream {
     read_raw_passthrough: bool,
     write_raw_passthrough: bool,
     bulk_read: bool,
-    /// Set once a `TLS_RECORD_ALERT` (e.g. `close_notify`) is observed in bulk
-    /// mode after earlier records already placed plaintext into `buf`, so the
-    /// next `poll_read` immediately surfaces EOF without waiting for TCP FIN.
     eof_alert: bool,
-    /// Adaptive read-ahead wire buffer: unmodified bytes read from `inner`
-    /// live in `wire_buf[wire_pos..wire_end]`. Records are decrypted in-place
-    /// only once all `5 + len` bytes are present, so bytes after the last
-    /// opened record remain raw wire bytes if `enable_raw_read_passthrough`
-    /// fires.
+    useless_records: u8,
+    pending_read_err: Option<io::Error>,
+    /// Unmodified wire bytes read from `inner` live in
+    /// `wire_buf[wire_pos..wire_end]`. Records are decrypted in place only once
+    /// all `5 + len` bytes are buffered so trailing bytes stay raw on a
+    /// passthrough switch.
     wire_buf: Vec<u8>,
     wire_pos: usize,
     wire_end: usize,
     grow_wire_buf: bool,
-    /// Spillover plaintext not yet handed to the caller:
-    /// `read_buf[plain_pos..plain_end]`. Only populated when a caller's
-    /// `ReadBuf` is smaller than an opened record's plaintext.
     read_buf: Vec<u8>,
     plain_pos: usize,
     plain_end: usize,
@@ -562,6 +553,8 @@ impl RealityTlsStream {
             write_raw_passthrough: false,
             bulk_read: false,
             eof_alert: false,
+            useless_records: 0,
+            pending_read_err: None,
             wire_buf: Vec::new(),
             wire_pos: 0,
             wire_end: 0,
@@ -587,10 +580,6 @@ impl RealityTlsStream {
             tracing::warn!("Reality TLS raw read switch refused: bulk multi-record read enabled");
             return false;
         }
-        // Records are opened atomically only once all `5 + len` bytes are in
-        // `wire_buf`, so any bytes remaining in `wire_buf[wire_pos..wire_end]`
-        // after the last opened record are unmodified raw peer bytes that
-        // drain verbatim before delegating straight to `inner`.
         self.read_raw_passthrough = true;
         self.release_drained_read_buf_for_raw();
         self.release_drained_wire_buf_for_raw();
@@ -658,6 +647,30 @@ impl RealityTlsStream {
             self.release_drained_wire_buf_for_raw();
         }
         true
+    }
+
+    fn finish_or_stash_read_err(
+        &mut self,
+        already_filled: bool,
+        err: io::Error,
+    ) -> Poll<io::Result<()>> {
+        self.wire_pos = self.wire_end;
+        if already_filled {
+            self.pending_read_err = Some(err);
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Ready(Err(err))
+        }
+    }
+
+    fn tick_useless_record(&mut self) -> Option<io::Error> {
+        self.useless_records = self.useless_records.saturating_add(1);
+        (self.useless_records > REALITY_MAX_USELESS_RECORDS).then(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Reality TLS: too many consecutive empty or control records",
+            )
+        })
     }
 
     fn poll_fill_wire(
@@ -741,10 +754,11 @@ impl AsyncRead for RealityTlsStream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        // Plaintext already opened from the last record comes before any
-        // raw byte, so it must drain first even after the raw switch.
         if this.drain_read_plain(buf) {
             return Poll::Ready(Ok(()));
+        }
+        if let Some(err) = this.pending_read_err.take() {
+            return Poll::Ready(Err(err));
         }
         if this.eof_alert {
             return Poll::Ready(Ok(()));
@@ -758,14 +772,22 @@ impl AsyncRead for RealityTlsStream {
 
         let filled_before = buf.filled().len();
         loop {
+            let have_plain = buf.filled().len() > filled_before;
             let avail = this.wire_end - this.wire_pos;
             if avail < 5 {
-                if buf.filled().len() > filled_before {
+                if have_plain {
                     return Poll::Ready(Ok(()));
                 }
                 let n = ready!(this.poll_fill_wire(cx, 5))?;
                 if n == 0 {
-                    return Poll::Ready(Ok(()));
+                    if this.wire_pos == this.wire_end {
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.wire_pos = this.wire_end;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Reality TLS: EOF mid record header",
+                    )));
                 }
                 continue;
             }
@@ -779,19 +801,26 @@ impl AsyncRead for RealityTlsStream {
             ];
             let len = u16::from_be_bytes([header[3], header[4]]) as usize;
             if len > 18 * 1024 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("TLS record too large: {len}"),
-                )));
+                return this.finish_or_stash_read_err(
+                    have_plain,
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("TLS record too large: {len}"),
+                    ),
+                );
             }
             let record_total = 5 + len;
             if avail < record_total {
-                if buf.filled().len() > filled_before {
+                if have_plain {
                     return Poll::Ready(Ok(()));
                 }
                 let n = ready!(this.poll_fill_wire(cx, record_total))?;
                 if n == 0 {
-                    return Poll::Ready(Ok(()));
+                    this.wire_pos = this.wire_end;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Reality TLS: EOF mid record body",
+                    )));
                 }
                 continue;
             }
@@ -799,19 +828,50 @@ impl AsyncRead for RealityTlsStream {
             let body_start = this.wire_pos + 5;
             let body_end = this.wire_pos + record_total;
             this.wire_pos = body_end;
-            if header[0] != TLS_RECORD_APPLICATION_DATA {
+            if header[0] == TLS_RECORD_CHANGE_CIPHER_SPEC {
+                if len != 1 || this.wire_buf[body_start] != 1 {
+                    return this.finish_or_stash_read_err(
+                        have_plain,
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Reality TLS: malformed post-handshake CCS record",
+                        ),
+                    );
+                }
+                if let Some(err) = this.tick_useless_record() {
+                    return this.finish_or_stash_read_err(have_plain, err);
+                }
                 continue;
             }
+            if header[0] != TLS_RECORD_APPLICATION_DATA {
+                return this.finish_or_stash_read_err(
+                    have_plain,
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Reality TLS: unexpected post-handshake record type {}",
+                            header[0]
+                        ),
+                    ),
+                );
+            }
 
-            let (inner_type, plain_len) = this
+            let (inner_type, plain_len) = match this
                 .read_key
                 .open_in_place(&header, &mut this.wire_buf[body_start..body_end])
-                .map_err(transport_io_error)?;
+            {
+                Ok(opened) => opened,
+                Err(e) => return this.finish_or_stash_read_err(have_plain, transport_io_error(e)),
+            };
             match inner_type {
                 TLS_RECORD_APPLICATION_DATA => {
                     if plain_len == 0 {
+                        if let Some(err) = this.tick_useless_record() {
+                            return this.finish_or_stash_read_err(have_plain, err);
+                        }
                         continue;
                     }
+                    this.useless_records = 0;
                     let plain = &this.wire_buf[body_start..body_start + plain_len];
                     let direct = plain_len.min(buf.remaining());
                     buf.put_slice(&plain[..direct]);
@@ -823,21 +883,44 @@ impl AsyncRead for RealityTlsStream {
                         this.plain_end = rest.len();
                         return Poll::Ready(Ok(()));
                     }
-                    // In default (Vision-capable) mode, stop at the record
-                    // boundary so a switch command can engage raw passthrough
-                    // before opening the next record. In bulk mode, keep
-                    // opening complete records already sitting in `wire_buf`.
                     if !this.bulk_read || buf.remaining() == 0 {
                         return Poll::Ready(Ok(()));
                     }
                 }
                 TLS_RECORD_ALERT => {
-                    this.eof_alert = true;
-                    return Poll::Ready(Ok(()));
+                    let alert = &this.wire_buf[body_start..body_start + plain_len];
+                    if alert.len() == 2 && alert[1] == 0 {
+                        this.eof_alert = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    if alert.len() == 2 && alert[1] == 90 {
+                        if let Some(err) = this.tick_useless_record() {
+                            return this.finish_or_stash_read_err(have_plain, err);
+                        }
+                        continue;
+                    }
+                    return this.finish_or_stash_read_err(
+                        have_plain,
+                        io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            format!("Reality TLS: peer alert {alert:?}"),
+                        ),
+                    );
                 }
-                // Post-handshake messages (NewSessionTicket) carry
-                // nothing for the stream.
-                _ => {}
+                TLS_RECORD_HANDSHAKE => {
+                    if let Some(err) = this.tick_useless_record() {
+                        return this.finish_or_stash_read_err(have_plain, err);
+                    }
+                }
+                other => {
+                    return this.finish_or_stash_read_err(
+                        have_plain,
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Reality TLS: unexpected inner record type {other}"),
+                        ),
+                    );
+                }
             }
         }
     }
@@ -4298,5 +4381,123 @@ mod tests {
             }
             server_task.await.unwrap();
         }
+    }
+
+    async fn stream_from_wire_bytes(
+        wire: &[u8],
+        secret: &[u8; 32],
+        bulk: bool,
+    ) -> RealityTlsStream {
+        let (mut tx, rx) = tokio::io::duplex(wire.len().max(64));
+        tx.write_all(wire).await.unwrap();
+        drop(tx);
+        let mut stream = RealityTlsStream::new(
+            Box::new(rx),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, secret),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, secret),
+        );
+        if bulk {
+            assert!(stream.enable_bulk_read());
+        }
+        stream
+    }
+
+    #[tokio::test]
+    async fn reality_stream_rejects_mid_header_and_mid_body_truncated_eof() {
+        let secret = [0x44u8; 32];
+        let mut stream =
+            stream_from_wire_bytes(&[TLS_RECORD_APPLICATION_DATA, 0x03, 0x03], &secret, false)
+                .await;
+        let mut buf = [0u8; 16];
+        let err = stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let sealed = sender
+            .seal(TLS_RECORD_APPLICATION_DATA, b"truncated")
+            .unwrap();
+        let mut stream = stream_from_wire_bytes(&sealed[..sealed.len() - 1], &secret, false).await;
+        let err = stream.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn reality_stream_rejects_unauthenticated_outer_records_and_malformed_ccs() {
+        let secret = [0x45u8; 32];
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let mut wire = vec![TLS_RECORD_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0, 1, 1];
+        wire.extend_from_slice(&sender.seal(TLS_RECORD_APPLICATION_DATA, b"ok").unwrap());
+        let mut stream = stream_from_wire_bytes(&wire, &secret, true).await;
+        let mut buf = [0u8; 16];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ok");
+
+        let bad_ccs = [TLS_RECORD_CHANGE_CIPHER_SPEC, 0x03, 0x03, 0, 1, 2];
+        let mut stream = stream_from_wire_bytes(&bad_ccs, &secret, false).await;
+        assert_eq!(
+            stream.read(&mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let forged_plain_alert = [TLS_RECORD_ALERT, 0x03, 0x03, 0, 2, 1, 0];
+        let mut stream = stream_from_wire_bytes(&forged_plain_alert, &secret, false).await;
+        assert_eq!(
+            stream.read(&mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn reality_stream_distinguishes_close_notify_user_canceled_and_fatal_alerts() {
+        let secret = [0x46u8; 32];
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let mut wire = sender.seal(TLS_RECORD_ALERT, &[1, 90]).unwrap();
+        wire.extend_from_slice(
+            &sender
+                .seal(TLS_RECORD_APPLICATION_DATA, b"payload")
+                .unwrap(),
+        );
+        wire.extend_from_slice(&sender.seal(TLS_RECORD_ALERT, &[1, 0]).unwrap());
+        let mut stream = stream_from_wire_bytes(&wire, &secret, true).await;
+        let mut buf = [0u8; 32];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"payload");
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let fatal = sender.seal(TLS_RECORD_ALERT, &[2, 20]).unwrap();
+        let mut stream = stream_from_wire_bytes(&fatal, &secret, false).await;
+        assert_eq!(
+            stream.read(&mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[tokio::test]
+    async fn reality_bulk_read_preserves_prefix_before_error_and_caps_useless_records() {
+        let secret = [0x47u8; 32];
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let mut wire = sender.seal(TLS_RECORD_APPLICATION_DATA, b"prefix").unwrap();
+        let mut corrupt = sender.seal(TLS_RECORD_APPLICATION_DATA, b"bad").unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        wire.extend_from_slice(&corrupt);
+
+        let mut stream = stream_from_wire_bytes(&wire, &secret, true).await;
+        let mut buf = [0u8; 32];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"prefix");
+        assert!(stream.read(&mut buf).await.is_err());
+
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let mut flood = Vec::new();
+        for _ in 0..=REALITY_MAX_USELESS_RECORDS {
+            flood.extend_from_slice(&sender.seal(TLS_RECORD_APPLICATION_DATA, b"").unwrap());
+        }
+        let mut stream = stream_from_wire_bytes(&flood, &secret, true).await;
+        assert_eq!(
+            stream.read(&mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
