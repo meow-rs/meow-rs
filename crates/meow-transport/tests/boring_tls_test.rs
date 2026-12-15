@@ -1580,13 +1580,11 @@ async fn e6_bulk_read_and_write_coalescing_roundtrip() {
         server.flush().await.unwrap();
     });
 
-    // Write in 64 KiB bulk chunks (exercises BoringTlsStream multi-record write batching).
     for chunk in payload.chunks(64 * 1024) {
         within(client.write_all(chunk)).await.unwrap();
     }
     within(client.flush()).await.unwrap();
 
-    // Read in 64 KiB chunks (exercises BufferedTlsIo read-ahead + multi-record SSL_read).
     let mut received = Vec::with_capacity(BULK);
     let mut buf = vec![0u8; 64 * 1024];
     while received.len() < BULK {

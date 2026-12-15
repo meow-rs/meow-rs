@@ -46,7 +46,6 @@ pub struct TlsServer {
 }
 
 impl TlsServer {
-    /// Build the acceptor and validate the certificate/key pair at startup.
     pub fn new(config: &TlsServerConfig) -> Result<Self> {
         let certs =
             boring::x509::X509::stack_from_pem(&config.certificate_chain_pem).map_err(|e| {
@@ -139,7 +138,6 @@ impl TlsServer {
         })
     }
 
-    /// Run the TLS server handshake over one already-connected stream.
     pub async fn accept(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
         let tls = tokio_boring::accept(&self.acceptor, BufferedTlsIo::new(inner))
             .await

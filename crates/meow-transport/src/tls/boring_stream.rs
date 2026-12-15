@@ -294,10 +294,9 @@ impl BoringTlsStream {
     }
 
     /// Read from the transport under TLS from now on, after any plaintext
-    /// left over from the current record.  Refuses (returns `false`,
-    /// staying on TLS) if BoringSSL has already buffered bytes past that
-    /// record — only possible if the caller read beyond the peer's switch
-    /// point, and those bytes could not be handed back.
+    /// left over from the current record. Refuses (returns `false`, staying on
+    /// TLS) if [`Self::enable_bulk_read`] is active or if BoringSSL has already
+    /// buffered ciphertext past that record.
     pub(crate) fn enable_raw_read_passthrough(&mut self) -> bool {
         if self.bulk_read {
             tracing::warn!("BoringSSL raw read switch refused: bulk multi-record read enabled");
@@ -318,8 +317,9 @@ impl BoringTlsStream {
         true
     }
 
-    /// Write to the transport under TLS from now on.  Refuses (returns
-    /// `false`) while a TLS write is still pending inside BoringSSL.
+    /// Write to the transport under TLS from now on. Refuses (returns `false`)
+    /// while a TLS write is still pending inside BoringSSL. Any already-sealed
+    /// records sitting in `BufferedTlsIo::write_buf` drain ahead of raw writes.
     pub(crate) fn enable_raw_write_passthrough(&mut self) -> bool {
         if self.tls_write_pending {
             tracing::warn!("BoringSSL raw write switch refused: a TLS record is still pending");
@@ -353,8 +353,6 @@ impl AsyncRead for BoringTlsStream {
             return Poll::Ready(Ok(()));
         }
 
-        // Multi-record bulk mode: decrypt any additional complete TLS records
-        // already sitting in `BufferedTlsIo`'s RAM buffer (zero extra syscalls).
         while buf.remaining() > 0
             && (this.tls.ssl().pending() > 0 || this.tls.get_ref().has_complete_tls_record())
         {
@@ -398,8 +396,6 @@ impl AsyncWrite for BoringTlsStream {
             return res;
         }
 
-        // Bulk write: seal up to `MAX_WRITE_BATCH` (4 records) into
-        // `BufferedTlsIo::write_buf`, then flush all records in one syscall.
         let chunk_len = buf.len().min(MAX_WRITE_BATCH);
         let mut written = 0usize;
         this.tls.get_mut().set_write_batching(true);
@@ -544,7 +540,6 @@ mod tests {
     async fn buffered_tls_io_read_ahead_coalesces_header_and_body_and_widens() {
         let read_calls = Arc::new(AtomicUsize::new(0));
         let mut wire = Vec::new();
-        // Record 1: 5B header + 100B body, followed immediately by raw tail.
         wire.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 100]);
         wire.extend_from_slice(&[0xAA; 100]);
         wire.extend_from_slice(b"raw-tail");
@@ -562,11 +557,8 @@ mod tests {
         let mut body = [0u8; 100];
         io.read_exact(&mut body).await.unwrap();
         assert_eq!(body, [0xAA; 100]);
-        // Header + body served from a single underlying poll_read.
         assert_eq!(read_calls.load(Ordering::Relaxed), 1);
 
-        // Raw switch must deliver the already-buffered "raw-tail" verbatim and
-        // free the read-ahead buffer once drained.
         io.enter_read_passthrough();
         let mut raw = [0u8; 8];
         io.read_exact(&mut raw).await.unwrap();

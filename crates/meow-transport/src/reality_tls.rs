@@ -660,8 +660,6 @@ impl RealityTlsStream {
         true
     }
 
-    /// Pull more bytes from `inner` into `wire_buf`, compacting or widening
-    /// first as needed. Returns `Ok(0)` on peer EOF.
     fn poll_fill_wire(
         &mut self,
         cx: &mut Context<'_>,
@@ -3198,7 +3196,6 @@ mod tests {
             wire.extend_from_slice(&sender.seal(TLS_RECORD_APPLICATION_DATA, &payload).unwrap());
         }
 
-        // Default mode: 1 record per poll_read, but all 4 records pulled in 1 inner read.
         let calls_default = Arc::new(AtomicUsize::new(0));
         let mut stream_default = RealityTlsStream::new(
             Box::new(CountedSource {
@@ -3213,7 +3210,6 @@ mod tests {
         assert_eq!(n1, 4096, "default mode must stop at record boundary");
         assert_eq!(calls_default.load(Ordering::Relaxed), 1);
 
-        // Bulk mode: all 4 records (16 KiB) decrypted in ONE poll_read and ONE inner read.
         let calls_bulk = Arc::new(AtomicUsize::new(0));
         let mut stream_bulk = RealityTlsStream::new(
             Box::new(CountedSource {
@@ -3234,9 +3230,6 @@ mod tests {
                 .all(|&b| b == 0xA0 + i as u8));
         }
 
-        // Bulk mode: plaintext record followed by close_notify alert in one
-        // read delivers plaintext first, then EOF on the very next poll_read
-        // without blocking on TCP FIN.
         let mut sender2 = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
         let mut wire2 = sender2.seal(TLS_RECORD_APPLICATION_DATA, b"last").unwrap();
         wire2.extend_from_slice(&sender2.seal(TLS_RECORD_ALERT, &[1, 0]).unwrap());

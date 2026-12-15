@@ -175,10 +175,10 @@ pub fn enable_raw_passthrough(stream: &mut dyn Stream) -> bool {
 }
 
 /// Switch a TLS stream's reads, one-way, to the raw transport under it
-/// (XTLS-Vision DIRECT).  Plaintext already decrypted from the current
-/// record is returned first.  `false` if the stream cannot switch (see
-/// [`supports_raw_passthrough`]) or refuses because bytes past the
-/// switch point were already buffered inside TLS.
+/// (XTLS-Vision DIRECT). Plaintext already decrypted from the current record is
+/// returned first. Returns `false` if the stream cannot switch (see
+/// [`supports_raw_passthrough`]), if [`enable_bulk_read`] is already active, or
+/// if bytes past the switch point were already buffered inside TLS.
 pub fn enable_raw_read_passthrough(stream: &mut dyn Stream) -> bool {
     #[cfg(feature = "tls")]
     {
