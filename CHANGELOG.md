@@ -8,10 +8,13 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.31.3] - 2026-12-15
+
 ### Fixed
 
-- Restarting the lwIP TUN listener now releases old TCP connections so new connections can reuse the same addresses and ports.
-- The lwIP TUN listener now keeps queued UDP replies when TCP output temporarily leaves too few slots for a complete reply.
+- Saving runtime configuration changes (`POST /api/config/save` and subscription auto-saves) now preserves out-of-band edits made directly to `config.yaml` on disk (such as extra `listeners:` entries on OpenWrt) via a SHA-256 baseline check and field-level three-way merge, omits unset `Option` keys instead of writing `: null`, and normalizes legacy `listeners: null` entries in `luci-app-meow` (#1165, #1168).
+- Restarting the lwIP TUN listener now releases old TCP connections so new connections can reuse the same addresses and ports (#1166).
+- The lwIP TUN listener now keeps queued UDP replies when TCP output temporarily leaves too few slots for a complete reply, and closes the egress channel before signaling `core_done` on teardown (#1167).
 
 ## [0.31.2] - 2026-12-13
 
