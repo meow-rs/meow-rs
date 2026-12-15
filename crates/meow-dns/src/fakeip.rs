@@ -812,6 +812,7 @@ impl Skipper {
                 warn!("fakeip: skipper ignoring unparsable pattern '{}'", raw);
             }
         }
+        trie.seal();
         let empty = inserted == 0 && matchers.is_empty();
         if empty && mode == SkipperMode::WhiteList {
             warn!(
