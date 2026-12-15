@@ -12,9 +12,13 @@ noisy shared CI runners than comparing against any single day.
 
 Sidecar metrics from idle.json, steady.json, and reload.json are compared
 against the same selected prior-run directories when at least three usable
-prior values exist. `--anchor` additionally compares all performance metrics
-against a fixed hosted-runner reference; anchor drift is informational only
-and never affects the exit status.
+prior values exist. When the unchanged Go reference binary shifts coherently
+across CPU-bound metrics (runner CPU SKU change), paired CPU-bound metrics are
+gated by their exact rational Rust/Go ratio (`SKU-DRIFT (R/G ok)` on slow VMs,
+`REGRESSED (R/G)` for regressions masked by fast VMs); memory, binary size,
+and sidecar metrics always gate on raw values. `--anchor` additionally compares
+all performance metrics against a fixed hosted-runner reference; anchor drift
+is informational only and never affects the exit status.
 
 Exit codes:
     0  comparison completed, including coverage gaps or regressions
@@ -96,8 +100,9 @@ ARTIFACT_DIR_RE = re.compile(r"^bench-daily-(\d+)-(\d+)$")
 # result-leg iteration in compare() and the anchor metric IDs in
 # result_anchor_metrics(). The flattened keys carry only latency and the
 # labeled throughput sample, so unmeasured METRICS paths yield no rows.
-# Only the Rust keys roll — the go_server_* measurements exist for the
-# same-day Markdown comparison, like the direct/proxied Go legs.
+# Only the Rust keys roll; the paired go_server_* measurements (like the
+# direct/proxied Go legs) feed the VM-normalized Rust/Go ratios and whole-VM
+# runner SKU drift detector.
 SERVER_INBOUND_LEGS = [
     ("rust_server_anytls", "server-inbound anytls: "),
     ("rust_server_vless_vision_tls", "server-inbound vless_vision_tls: "),
@@ -112,7 +117,7 @@ class PerfMetric:
     metric_id: str
     source_file: str
     # Self-describing path in the source JSON. results.json paths include
-    # their leg prefix (rust/rust_proxied); extraction strips that prefix.
+    # their leg prefix (rust, rust_proxied, or rust_server_*); extraction strips it.
     path: str
     label: str
     unit: str
@@ -359,8 +364,7 @@ def leg_metrics(key):
 
 
 def load_baseline_rust(baseline, current_path=None, key="rust"):
-    """Return the baseline object (``rust`` / ``rust_proxied``) to compare
-    ``current[key]`` against."""
+    """Return the baseline leg object to compare ``current[key]`` against."""
     p = Path(baseline)
     if not p.is_dir():
         with open(p) as f:
@@ -604,7 +608,7 @@ def compare_leg(
     current=None,
     rust_key=None,
 ):
-    """Append one leg's metric rows; `prefix` labels proxied vs direct."""
+    """Append one leg's metric rows, tagging each label with ``prefix``."""
     for path, label, higher_is_better in metrics:
         base_val = get_nested(base_obj, path)
         curr_val = get_nested(curr_obj, path)
@@ -629,7 +633,6 @@ def compare_leg(
         if is_reg:
             regressions.append(f"{prefix}{label} (R/G)" if ratio_only else f"{prefix}{label}")
 
-    # Throughput
     base_tp = get_throughput(base_obj, THROUGHPUT_LABEL)
     curr_tp = get_throughput(curr_obj, THROUGHPUT_LABEL)
     if base_tp and curr_tp and base_tp != 0:
@@ -1319,7 +1322,6 @@ def compare(baseline_path, current_path, threshold, anchor_path=None):
                 "— checking VM-normalized Rust/Go ratio for hidden regressions"
             )
 
-    # Print table
     print(f"\n{'Metric':<35} {'Baseline':>12} {'Current':>12} {'Delta':>8}  Status")
     print("-" * 80)
     for label, base, curr, pct, flag in rows:

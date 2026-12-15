@@ -1315,7 +1315,6 @@ class CompareTest(unittest.TestCase):
             self.assertIn("SKU-DRIFT (R/G ok)", proc.stdout)
             self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
             self.assertNotIn("::warning", proc.stdout)
-            # Expanded 1 MB x 10 ratio row is present too.
             self.assertIn("throughput 1 MB x 10", proc.stdout)
 
             # Slow runner SKU + real RSS regression (+30%) + real proxied throughput regression (-30% R/G).
