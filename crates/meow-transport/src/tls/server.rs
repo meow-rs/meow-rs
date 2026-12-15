@@ -12,7 +12,7 @@ use std::io;
 
 use boring::ssl::{AlpnError, SslAcceptor, SslMethod, SslOptions, SslSessionCacheMode, SslVersion};
 
-use super::boring_stream::BoringTlsStream;
+use super::boring_stream::{BoringTlsStream, BufferedTlsIo};
 use crate::{Result, Stream, TransportError};
 
 /// Certificate/key and ALPN policy for [`TlsServer`].
@@ -141,7 +141,7 @@ impl TlsServer {
 
     /// Run the TLS server handshake over one already-connected stream.
     pub async fn accept(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
-        let tls = tokio_boring::accept(&self.acceptor, inner)
+        let tls = tokio_boring::accept(&self.acceptor, BufferedTlsIo::new(inner))
             .await
             .map_err(|e| handshake_error(&e))?;
         Ok(Box::new(BoringTlsStream::new(tls)))

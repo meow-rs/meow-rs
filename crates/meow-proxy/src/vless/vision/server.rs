@@ -354,7 +354,14 @@ impl VisionServerConn {
 
     fn finish_inbound_frame(&mut self, command: PaddingCommand) -> io::Result<()> {
         match command {
-            PaddingCommand::Continue | PaddingCommand::End => Ok(()),
+            PaddingCommand::Continue => Ok(()),
+            PaddingCommand::End => {
+                // Client ended Vision padding without switching to DIRECT —
+                // reads stay TLS-encrypted for the connection's lifetime, so
+                // multi-record bulk decryption is permanently safe.
+                meow_transport::enable_bulk_read(&mut *self.inner);
+                Ok(())
+            }
             PaddingCommand::Direct => {
                 if self.mode != VisionServerMode::Tcp || !self.inspector.enable_xtls() {
                     return Err(io::Error::new(

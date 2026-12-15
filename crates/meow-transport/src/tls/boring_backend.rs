@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use tracing::warn;
 
-use super::boring_stream::BoringTlsStream;
+use super::boring_stream::{BoringTlsStream, BufferedTlsIo};
 use super::{ConnectTypedError, EchOpts, TlsConfig, TlsVersion};
 use crate::{Result, Stream, TransportError};
 
@@ -935,7 +935,7 @@ impl BoringInner {
         // behaviour.
         //
         // `BoringTlsStream` adds XTLS-Vision's raw switch (issue #495).
-        self.connect_typed(inner)
+        self.connect_typed(BufferedTlsIo::new(inner))
             .await
             .map(|s| Box::new(BoringTlsStream::new(s)) as Box<dyn Stream>)
             .map_err(ConnectTypedError::into_transport)

@@ -413,6 +413,11 @@ impl AsyncRead for VisionConn {
                             )));
                         }
                         tracing::debug!("XTLS Vision direct passthrough enabled");
+                    } else if command == PaddingCommand::End {
+                        // Server ended Vision padding without switching to DIRECT —
+                        // reads stay TLS-encrypted for the connection's lifetime, so
+                        // multi-record bulk decryption is permanently safe.
+                        meow_transport::enable_bulk_read(&mut *this.inner.inner);
                     }
                     this.reader.complete_frame(command);
                 }

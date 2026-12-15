@@ -224,6 +224,29 @@ pub fn enable_raw_write_passthrough(stream: &mut dyn Stream) -> bool {
     false
 }
 
+/// Opt in to multi-record bulk decryption per `poll_read` on a TLS/REALITY
+/// stream once the caller guarantees [`enable_raw_read_passthrough`] will
+/// never be requested on this connection (for example after Vision's
+/// `PaddingCommand::End`, or on non-Vision TLS connections).
+pub fn enable_bulk_read(stream: &mut dyn Stream) -> bool {
+    #[cfg(feature = "tls")]
+    {
+        let any = stream.as_any_mut();
+        #[cfg(feature = "reality")]
+        {
+            if let Some(reality) = any.downcast_mut::<reality_tls::RealityTlsStream>() {
+                return reality.enable_bulk_read();
+            }
+        }
+        if let Some(boring) = any.downcast_mut::<tls::boring_stream::BoringTlsStream>() {
+            return boring.enable_bulk_read();
+        }
+    }
+
+    let _ = stream;
+    false
+}
+
 /// A transport layer that wraps an inner [`Stream`] and produces a new one.
 ///
 /// Implementations are cheap to clone (typically an `Arc<Config>` inside).
