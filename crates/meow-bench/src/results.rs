@@ -151,31 +151,51 @@ fn fmt_meta_line(meta: &BenchMeta) -> String {
 /// `heading` distinguishes the direct path from a proxied chain.
 fn render_leg(r: &BenchmarkResults, g: Option<&BenchmarkResults>, heading: &str) -> String {
     // `None` when a `--only` run skipped throughput entirely.
+    let tp_1mb = r.throughput.iter().find(|t| t.label.starts_with("1 MB"));
     let headline_tp = r
         .throughput
         .iter()
         .find(|t| t.label.starts_with("64 MB"))
         .or_else(|| r.throughput.last());
-    let rust_tp_str =
-        headline_tp.map_or_else(|| "N/A".to_string(), |t| format!("{:.2} Gbps", t.gbps));
+    let gbps = |t: Option<&ThroughputResult>| {
+        t.map_or_else(|| "N/A".to_string(), |t| format!("{:.2} Gbps", t.gbps))
+    };
+    let rust_tp_str = gbps(headline_tp);
     let us = |v: Option<f64>| v.map_or_else(|| "N/A".to_string(), |v| format!("{v:.0} us"));
     let num = |v: Option<f64>| v.map_or_else(|| "N/A".to_string(), |v| format!("{v:.0}"));
     let lat_p50 = r.latency.as_ref().map(|l| l.p50_us);
+    let lat_p95 = r.latency.as_ref().map(|l| l.p95_us);
     let lat_p99 = r.latency.as_ref().map(|l| l.p99_us);
     let cr = r.conn_rate.as_ref().map(|c| c.connections_per_sec);
 
     if let Some(g) = g {
+        let go_tp_1mb = g.throughput.iter().find(|t| t.label.starts_with("1 MB"));
         let go_tp = g
             .throughput
             .iter()
             .find(|t| t.label.starts_with("64 MB"))
             .or_else(|| g.throughput.last());
-        let go_tp_str = go_tp.map_or_else(|| "N/A".to_string(), |t| format!("{:.2} Gbps", t.gbps));
+        let go_tp_str = gbps(go_tp);
         let tp_delta = match (headline_tp, go_tp) {
             (Some(rt), Some(gt)) => fmt_delta(rt.gbps, gt.gbps, true),
             _ => "N/A".to_string(),
         };
+        let tp_1mb_row = if tp_1mb.is_some() || go_tp_1mb.is_some() {
+            let delta_1mb = match (tp_1mb, go_tp_1mb) {
+                (Some(rt), Some(gt)) => fmt_delta(rt.gbps, gt.gbps, true),
+                _ => "N/A".to_string(),
+            };
+            format!(
+                "| TCP throughput (1 MB x 10) | {} | {} | {} |\n",
+                gbps(go_tp_1mb),
+                gbps(tp_1mb),
+                delta_1mb,
+            )
+        } else {
+            String::new()
+        };
         let go_lat_p50 = g.latency.as_ref().map(|l| l.p50_us);
+        let go_lat_p95 = g.latency.as_ref().map(|l| l.p95_us);
         let go_lat_p99 = g.latency.as_ref().map(|l| l.p99_us);
         let go_cr = g.conn_rate.as_ref().map(|c| c.connections_per_sec);
         let delta = |a: Option<f64>, b: Option<f64>, hib: bool| match (a, b) {
@@ -191,8 +211,9 @@ fn render_leg(r: &BenchmarkResults, g: Option<&BenchmarkResults>, heading: &str)
 | Binary size (stripped) | {} | {} | {} |
 | RSS idle | {} | {} | {} |
 | RSS under load | {} | {} | {} |
-| TCP throughput (64 MB) | {} | {} | {} |
+{}| TCP throughput (64 MB) | {} | {} | {} |
 | Latency p50 | {} | {} | {} |
+| Latency p95 | {} | {} | {} |
 | Latency p99 | {} | {} | {} |
 | Connections/sec | {} | {} | {} |
 {}"#,
@@ -209,12 +230,16 @@ fn render_leg(r: &BenchmarkResults, g: Option<&BenchmarkResults>, heading: &str)
             fmt_bytes(g.rss_load_bytes),
             fmt_bytes(r.rss_load_bytes),
             fmt_delta(r.rss_load_bytes as f64, g.rss_load_bytes as f64, false),
+            tp_1mb_row,
             go_tp_str,
             rust_tp_str,
             tp_delta,
             us(go_lat_p50),
             us(lat_p50),
             delta(lat_p50, go_lat_p50, false),
+            us(go_lat_p95),
+            us(lat_p95),
+            delta(lat_p95, go_lat_p95, false),
             us(go_lat_p99),
             us(lat_p99),
             delta(lat_p99, go_lat_p99, false),
@@ -224,6 +249,9 @@ fn render_leg(r: &BenchmarkResults, g: Option<&BenchmarkResults>, heading: &str)
             fmt_dns_rows(r.dns.as_ref(), g.dns.as_ref()),
         )
     } else {
+        let tp_1mb_row = tp_1mb.map_or_else(String::new, |t| {
+            format!("| TCP throughput (1 MB x 10) | {:.2} Gbps |\n", t.gbps)
+        });
         format!(
             r#"{heading}
 
@@ -232,16 +260,19 @@ fn render_leg(r: &BenchmarkResults, g: Option<&BenchmarkResults>, heading: &str)
 | Binary size (stripped) | {} |
 | RSS idle | {} |
 | RSS under load | {} |
-| TCP throughput (64 MB) | {} |
+{}| TCP throughput (64 MB) | {} |
 | Latency p50 | {} |
+| Latency p95 | {} |
 | Latency p99 | {} |
 | Connections/sec | {} |
 {}"#,
             fmt_bytes(r.binary_size_bytes),
             fmt_bytes(r.rss_idle_bytes),
             fmt_bytes(r.rss_load_bytes),
+            tp_1mb_row,
             rust_tp_str,
             us(lat_p50),
+            us(lat_p95),
             us(lat_p99),
             num(cr),
             fmt_dns_rows_rust_only(r.dns.as_ref()),
@@ -421,5 +452,76 @@ mod tests {
                 last_pos = pos;
             }
         }
+    }
+
+    #[test]
+    fn render_leg_includes_1mb_throughput_and_p95_latency() {
+        let make_leg = |target: &str, gbps_1mb: Option<f64>, gbps_64mb: f64, p95: f64| {
+            let mut throughput = Vec::new();
+            if let Some(g) = gbps_1mb {
+                throughput.push(ThroughputResult {
+                    label: "1 MB x 10".to_string(),
+                    total_bytes: 20_971_520,
+                    elapsed_secs: 0.1,
+                    gbps: g,
+                });
+            }
+            throughput.push(ThroughputResult {
+                label: "64 MB x 1".to_string(),
+                total_bytes: 134_217_728,
+                elapsed_secs: 0.5,
+                gbps: gbps_64mb,
+            });
+            BenchmarkResults {
+                target: target.to_string(),
+                binary_size_bytes: 20 * 1024 * 1024,
+                rss_idle_bytes: 18 * 1024 * 1024,
+                rss_load_bytes: 40 * 1024 * 1024,
+                throughput,
+                latency: Some(LatencyResult {
+                    iterations: 200,
+                    p50_us: 100.0,
+                    p95_us: p95,
+                    p99_us: 200.0,
+                    min_us: 90.0,
+                    max_us: 300.0,
+                }),
+                conn_rate: None,
+                dns: None,
+            }
+        };
+
+        let mut report = empty_report();
+        report.rust = Some(make_leg("rust", Some(8.0), 10.0, 150.0));
+        report.go = Some(make_leg("go", Some(10.0), 10.0, 120.0));
+        let md = render_markdown(&report);
+        assert!(
+            md.contains("| TCP throughput (1 MB x 10) | 10.00 Gbps | 8.00 Gbps | -20% |"),
+            "missing 1 MB x 10 dual-side row:\n{md}"
+        );
+        assert!(
+            md.contains("| Latency p95 | 120 us | 150 us | +25% |"),
+            "missing Latency p95 dual-side row:\n{md}"
+        );
+
+        let mut rust_only = empty_report();
+        rust_only.rust = Some(make_leg("rust", Some(6.25), 7.52, 180.0));
+        let md_only = render_markdown(&rust_only);
+        assert!(
+            md_only.contains("| TCP throughput (1 MB x 10) | 6.25 Gbps |"),
+            "missing 1 MB x 10 rust-only row:\n{md_only}"
+        );
+        assert!(
+            md_only.contains("| Latency p95 | 180 us |"),
+            "missing Latency p95 rust-only row:\n{md_only}"
+        );
+
+        let mut without_1mb = empty_report();
+        without_1mb.rust = Some(make_leg("rust", None, 9.0, 140.0));
+        let md_no_1mb = render_markdown(&without_1mb);
+        assert!(
+            !md_no_1mb.contains("1 MB x 10"),
+            "1 MB x 10 row should be omitted when absent:\n{md_no_1mb}"
+        );
     }
 }

@@ -31,6 +31,7 @@ import statistics
 import sys
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
@@ -67,6 +68,19 @@ CRITERION_TIME_RE = re.compile(
 )
 
 THROUGHPUT_LABEL = "64 MB x 1"
+THROUGHPUT_1MB_LABEL = "1 MB x 10"
+CPU_BOUND_METRIC_PATHS = frozenset({
+    "conn_rate.connections_per_sec",
+    "latency.p50_us",
+    "latency.p99_us",
+    "dns.qps",
+    "dns.p99_us",
+})
+MIN_SKU_GO_METRICS = 3
+SKU_SHIFT_MIN_DELTA = 0.10
+SKU_COHERENCE_RATIO = 2 / 3
+MIN_CRITERION_SKU_BENCHES = 10
+CRITERION_OUTLIER_THRESHOLD = 0.10
 SIDECAR_ROLLING_THRESHOLD = 0.20
 ANCHOR_BYTES_PER_CONN_THRESHOLD = 0.10
 ANCHOR_DEFAULT_THRESHOLD = 0.20
@@ -400,7 +414,196 @@ def load_baseline_rust(baseline, current_path=None, key="rust"):
     return base
 
 
-def compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions, metrics=METRICS):
+@dataclass(frozen=True)
+class SkuShift:
+    direction: str  # "slow" or "fast"
+    median_slowdown: float  # > 1.0 slower VM, < 1.0 faster VM
+    coherent_count: int
+    total_count: int
+
+
+def go_leg_for_rust(rust_key):
+    if rust_key == "rust":
+        return "go"
+    if rust_key == "rust_proxied":
+        return "go_proxied"
+    if rust_key.startswith("rust_"):
+        return "go_" + rust_key[len("rust_"):]
+    return None
+
+
+def exact_ratio(numerator, denominator):
+    num_dec = exact_decimal(numerator)
+    den_dec = exact_decimal(denominator)
+    if num_dec is None or den_dec is None or num_dec <= 0 or den_dec <= 0:
+        return None
+    return Fraction(num_dec) / Fraction(den_dec)
+
+
+def ratio_exceeds_threshold_exactly(current_ratio, reference_ratio, higher_is_better, threshold):
+    """Exact rational boundary check for Rust/Go ratios (no repeating-decimal rounding)."""
+    threshold_dec = exact_decimal(threshold)
+    if (
+        not isinstance(current_ratio, Fraction)
+        or not isinstance(reference_ratio, Fraction)
+        or threshold_dec is None
+        or reference_ratio <= 0
+    ):
+        return False
+    threshold_frac = Fraction(threshold_dec)
+    if higher_is_better:
+        unfavorable = reference_ratio - current_ratio
+    else:
+        unfavorable = current_ratio - reference_ratio
+    return unfavorable > threshold_frac * reference_ratio
+
+
+def paired_ratio_values(prior_docs, current, rust_key, go_key, path, tp_label=None):
+    """Return ``(base_ratio_median, curr_ratio)`` as exact Fractions when paired Go data exists."""
+    curr_r = current.get(rust_key)
+    curr_g = current.get(go_key)
+    if not (isinstance(curr_r, dict) and isinstance(curr_g, dict)):
+        return None, None
+    cr = get_throughput(curr_r, tp_label) if tp_label else get_nested(curr_r, path)
+    cg = get_throughput(curr_g, tp_label) if tp_label else get_nested(curr_g, path)
+    curr_ratio = exact_ratio(cr, cg)
+    if curr_ratio is None:
+        return None, None
+
+    base_ratios = []
+    for doc in prior_docs:
+        br_obj = doc.get(rust_key)
+        bg_obj = doc.get(go_key)
+        if not (isinstance(br_obj, dict) and isinstance(bg_obj, dict)):
+            continue
+        br = get_throughput(br_obj, tp_label) if tp_label else get_nested(br_obj, path)
+        bg = get_throughput(bg_obj, tp_label) if tp_label else get_nested(bg_obj, path)
+        ratio = exact_ratio(br, bg)
+        if ratio is not None:
+            base_ratios.append(ratio)
+    if not base_ratios:
+        return None, None
+    return statistics.median(base_ratios), curr_ratio
+
+
+def load_prior_docs(baseline_path, current_path):
+    prior_docs = []
+    for res_file in prior_result_files(baseline_path, current_path):
+        doc, err = load_json_status(res_file)
+        if err is None and doc is not None:
+            prior_docs.append(doc)
+    return prior_docs
+
+
+def detect_runner_sku_shift(prior_docs, current):
+    """Detect a coherent whole-VM CPU SKU shift using the unchanged Go reference binary."""
+    if not prior_docs:
+        return None
+
+    factors = []
+    leg_keys = ["rust", "rust_proxied", *(key for key, _prefix in SERVER_INBOUND_LEGS)]
+    for rust_key in leg_keys:
+        go_key = go_leg_for_rust(rust_key)
+        if go_key is None:
+            continue
+        curr_g = current.get(go_key)
+        if not isinstance(curr_g, dict):
+            continue
+
+        specs = [
+            (path, None, hib)
+            for path, _label, hib in leg_metrics(rust_key)
+            if path in CPU_BOUND_METRIC_PATHS
+        ]
+        specs.append(("throughput", THROUGHPUT_LABEL, True))
+
+        for path, tp_label, higher_is_better in specs:
+            cv = extract_ratio_value(curr_g, path, tp_label)
+            if cv is None:
+                continue
+            prior_vals = [
+                v
+                for doc in prior_docs
+                if (v := extract_ratio_value(doc.get(go_key), path, tp_label)) is not None
+            ]
+            if not prior_vals:
+                continue
+            bv = statistics.median(prior_vals)
+            slowdown = (bv / cv) if higher_is_better else (cv / bv)
+            factors.append(slowdown)
+
+    if len(factors) < MIN_SKU_GO_METRICS:
+        return None
+
+    median_slowdown = statistics.median(factors)
+    total = len(factors)
+    if median_slowdown >= 1.0 + SKU_SHIFT_MIN_DELTA:
+        coherent = sum(1 for f in factors if f > 1.0)
+        if coherent >= total * SKU_COHERENCE_RATIO:
+            return SkuShift("slow", median_slowdown, coherent, total)
+    elif median_slowdown <= 1.0 / (1.0 + SKU_SHIFT_MIN_DELTA):
+        coherent = sum(1 for f in factors if f < 1.0)
+        if coherent >= total * SKU_COHERENCE_RATIO:
+            return SkuShift("fast", median_slowdown, coherent, total)
+    return None
+
+
+def classify_metric_status(
+    raw_regressed,
+    higher_is_better,
+    threshold,
+    path,
+    tp_label=None,
+    sku_shift=None,
+    prior_docs=None,
+    current=None,
+    rust_key=None,
+):
+    """Return ``(flag, is_regression, ratio_only)`` applying SKU-aware R/G gating when active."""
+    is_cpu_bound = tp_label is not None or path in CPU_BOUND_METRIC_PATHS
+    if (
+        sku_shift is not None
+        and is_cpu_bound
+        and prior_docs
+        and current is not None
+        and rust_key is not None
+    ):
+        go_key = go_leg_for_rust(rust_key)
+        if go_key is not None:
+            base_ratio, curr_ratio = paired_ratio_values(
+                prior_docs, current, rust_key, go_key, path, tp_label
+            )
+            if base_ratio is not None and curr_ratio is not None:
+                ratio_regressed = ratio_exceeds_threshold_exactly(
+                    curr_ratio, base_ratio, higher_is_better, threshold
+                )
+                if sku_shift.direction == "slow":
+                    if raw_regressed and not ratio_regressed:
+                        return "SKU-DRIFT (R/G ok)", False, False
+                    return ("REGRESSED" if raw_regressed else "ok"), raw_regressed, False
+                if sku_shift.direction == "fast":
+                    if raw_regressed:
+                        return "REGRESSED", True, False
+                    if ratio_regressed:
+                        return "REGRESSED (R/G)", True, True
+                    return "ok", False, False
+
+    return ("REGRESSED" if raw_regressed else "ok"), raw_regressed, False
+
+
+def compare_leg(
+    base_obj,
+    curr_obj,
+    prefix,
+    threshold,
+    rows,
+    regressions,
+    metrics=METRICS,
+    sku_shift=None,
+    prior_docs=None,
+    current=None,
+    rust_key=None,
+):
     """Append one leg's metric rows; `prefix` labels proxied vs direct."""
     for path, label, higher_is_better in metrics:
         base_val = get_nested(base_obj, path)
@@ -411,11 +614,20 @@ def compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions, metric
         delta = exact_relative_change(curr_val, base_val)
         if delta is None:
             continue
-        regressed = exceeds_threshold_exactly(curr_val, base_val, higher_is_better, threshold)
-        flag = "REGRESSED" if regressed else "ok"
+        raw_regressed = exceeds_threshold_exactly(curr_val, base_val, higher_is_better, threshold)
+        flag, is_reg, ratio_only = classify_metric_status(
+            raw_regressed,
+            higher_is_better,
+            threshold,
+            path,
+            sku_shift=sku_shift,
+            prior_docs=prior_docs,
+            current=current,
+            rust_key=rust_key,
+        )
         rows.append((f"{prefix}{label}", base_val, curr_val, delta * 100, flag))
-        if regressed:
-            regressions.append(f"{prefix}{label}")
+        if is_reg:
+            regressions.append(f"{prefix}{label} (R/G)" if ratio_only else f"{prefix}{label}")
 
     # Throughput
     base_tp = get_throughput(base_obj, THROUGHPUT_LABEL)
@@ -423,11 +635,25 @@ def compare_leg(base_obj, curr_obj, prefix, threshold, rows, regressions, metric
     if base_tp and curr_tp and base_tp != 0:
         delta = exact_relative_change(curr_tp, base_tp)
         if delta is not None:
-            regressed = exceeds_threshold_exactly(curr_tp, base_tp, True, threshold)
-            flag = "REGRESSED" if regressed else "ok"
+            raw_regressed = exceeds_threshold_exactly(curr_tp, base_tp, True, threshold)
+            flag, is_reg, ratio_only = classify_metric_status(
+                raw_regressed,
+                True,
+                threshold,
+                "throughput",
+                tp_label=THROUGHPUT_LABEL,
+                sku_shift=sku_shift,
+                prior_docs=prior_docs,
+                current=current,
+                rust_key=rust_key,
+            )
             rows.append((f"{prefix}throughput {THROUGHPUT_LABEL} (Gbps)", base_tp, curr_tp, delta * 100, flag))
-            if regressed:
-                regressions.append(f"{prefix}throughput {THROUGHPUT_LABEL}")
+            if is_reg:
+                regressions.append(
+                    f"{prefix}throughput {THROUGHPUT_LABEL} (R/G)"
+                    if ratio_only
+                    else f"{prefix}throughput {THROUGHPUT_LABEL}"
+                )
 
 
 def usable_number(value):
@@ -922,6 +1148,34 @@ def compare_criterion(baseline_path, current_path, threshold):
         f"\nCriterion micro-benches (informational, {len(compared)} benchmarks vs "
         f"{len(prior_maps)} prior run(s); {faster} faster, {slower} slower beyond {threshold * 100:.0f}%):"
     )
+    if len(compared) >= MIN_CRITERION_SKU_BENCHES:
+        sku_scale = statistics.median(curr_ns / base_ns for _, base_ns, curr_ns, _ in compared)
+        norm_rows = [
+            (name, base_ns, curr_ns, delta, (curr_ns / base_ns) / sku_scale - 1.0)
+            for name, base_ns, curr_ns, delta in compared
+        ]
+        outliers = [row for row in norm_rows if abs(row[4]) >= CRITERION_OUTLIER_THRESHOLD]
+        print(
+            f"  runner CPU scale (median): {sku_scale:.2f}x vs prior; "
+            f"{len(outliers)} outlier(s) beyond +/-10% after SKU normalization"
+        )
+        if abs(sku_scale - 1.0) >= SKU_SHIFT_MIN_DELTA:
+            if not outliers:
+                print(
+                    f"  all {len(compared)} micro-benchmarks within +/-10% "
+                    f"after {sku_scale:.2f}x SKU normalization"
+                )
+                return
+            outliers.sort(key=lambda row: abs(row[4]), reverse=True)
+            print(f"{'Benchmark':<44} {'Baseline':>12} {'Current':>12} {'Raw':>8} {'Norm':>8}")
+            print("-" * 89)
+            for name, base_ns, curr_ns, delta, norm_delta in outliers[:25]:
+                print(
+                    f"{name:<44} {format_ns(base_ns):>12} {format_ns(curr_ns):>12} "
+                    f"{delta * 100:>+7.1f}% {norm_delta * 100:>+7.1f}%"
+                )
+            return
+
     movers = [row for row in compared if abs(row[3]) >= min(0.10, threshold)]
     movers.sort(key=lambda row: abs(row[3]), reverse=True)
     if not movers:
@@ -940,26 +1194,28 @@ def extract_ratio_value(leg_obj, path, tp_label=None):
     return float(val) if usable_number(val) and val > 0 else None
 
 
-def compare_rust_go_ratios(baseline_path, current_path, current):
+def compare_rust_go_ratios(baseline_path, current_path, current, prior_docs=None):
     """Print informational same-run Rust/Go ratio deltas to separate code moves from VM variance."""
-    prior_docs = []
-    for res_file in prior_result_files(baseline_path, current_path):
-        doc, err = load_json_status(res_file)
-        if err is None and doc is not None:
-            prior_docs.append(doc)
+    if prior_docs is None:
+        prior_docs = load_prior_docs(baseline_path, current_path)
     if not prior_docs:
         return
 
     pairs = [
         ("rust", "go", "", [
             ("throughput", THROUGHPUT_LABEL, "throughput 64 MB x 1"),
+            ("throughput", THROUGHPUT_1MB_LABEL, "throughput 1 MB x 10"),
             ("conn_rate.connections_per_sec", None, "conn_rate"),
             ("latency.p50_us", None, "latency p50"),
+            ("latency.p99_us", None, "latency p99"),
             ("dns.qps", None, "DNS QPS"),
+            ("dns.p99_us", None, "DNS p99"),
         ]),
         ("rust_proxied", "go_proxied", "proxied: ", [
             ("throughput", THROUGHPUT_LABEL, "throughput 64 MB x 1"),
+            ("throughput", THROUGHPUT_1MB_LABEL, "throughput 1 MB x 10"),
             ("conn_rate.connections_per_sec", None, "conn_rate"),
+            ("latency.p50_us", None, "latency p50"),
             ("latency.p99_us", None, "latency p99"),
             ("rss_load_bytes", None, "RSS load"),
         ]),
@@ -1019,6 +1275,8 @@ def compare(baseline_path, current_path, threshold, anchor_path=None):
 
     regressions = []
     rows = []
+    prior_docs = load_prior_docs(baseline_path, current_path)
+    sku_shift = detect_runner_sku_shift(prior_docs, current)
 
     # Direct leg + (when measured) the proxied-outbound leg (#558), then
     # the five server-inbound matrix legs in matrix order. Prior runs
@@ -1035,6 +1293,10 @@ def compare(baseline_path, current_path, threshold, anchor_path=None):
             rows,
             regressions,
             metrics=leg_metrics(key),
+            sku_shift=sku_shift,
+            prior_docs=prior_docs,
+            current=current,
+            rust_key=key,
         )
         if curr_obj and len(rows) == before:
             print(f"note: '{key}' present in current run but no baseline data — skipped")
@@ -1043,14 +1305,28 @@ def compare(baseline_path, current_path, threshold, anchor_path=None):
 
     compare_sidecar_metrics(baseline_path, current_path, rows, regressions)
 
+    if sku_shift is not None:
+        if sku_shift.direction == "slow":
+            print(
+                f"\nrunner SKU: Go reference slowed {sku_shift.median_slowdown:.2f}x "
+                f"({sku_shift.coherent_count}/{sku_shift.total_count} CPU-bound metrics slower) "
+                "— gating paired CPU-bound metrics by VM-normalized Rust/Go ratio"
+            )
+        else:
+            print(
+                f"\nrunner SKU: Go reference sped up {sku_shift.median_slowdown:.2f}x "
+                f"({sku_shift.coherent_count}/{sku_shift.total_count} CPU-bound metrics faster) "
+                "— checking VM-normalized Rust/Go ratio for hidden regressions"
+            )
+
     # Print table
     print(f"\n{'Metric':<35} {'Baseline':>12} {'Current':>12} {'Delta':>8}  Status")
     print("-" * 80)
     for label, base, curr, pct, flag in rows:
-        marker = " <-- REGRESSION" if flag == "REGRESSED" else ""
+        marker = " <-- REGRESSION" if flag.startswith("REGRESSED") else ""
         print(f"{label:<35} {base:>12.2f} {curr:>12.2f} {pct:>+7.1f}%  {flag}{marker}")
 
-    compare_rust_go_ratios(baseline_path, current_path, current)
+    compare_rust_go_ratios(baseline_path, current_path, current, prior_docs=prior_docs)
     compare_criterion(baseline_path, current_path, threshold)
 
     print()
