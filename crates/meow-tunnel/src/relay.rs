@@ -98,10 +98,6 @@ const RELAY_CYCLES_PER_POLL: u32 = 64;
 
 const RELAY_BYTES_PER_POLL: u64 = 2 * 1024 * 1024;
 
-// ---------------------------------------------------------------------------
-// Internal copy-one-direction state (no heap allocation)
-// ---------------------------------------------------------------------------
-
 /// Outcome of one [`HalfCopy::poll_cycle`] turn.
 enum Cycle {
     /// EOF reached, buffer fully flushed, writer shutdown complete.
@@ -118,13 +114,13 @@ enum Cycle {
 /// have one relays its bulk traffic with `splice(2)` on Linux and Android.
 pub type TcpView<T> = for<'x> fn(&'x T) -> Option<&'x TcpStream>;
 
-/// [`TcpView`] of a bare socket.
 pub fn tcp_view(stream: &TcpStream) -> Option<&TcpStream> {
     Some(stream)
 }
 
-/// [`TcpView`] of a dialed connection: `Some` only when the adapter hands
-/// back the socket itself (DIRECT), see [`ProxyConn::tcp_stream`].
+/// [`TcpView`] of a dialed connection: `Some` when the adapter exposes its
+/// underlying socket (DIRECT immediately, or plain-TCP framed proxies like
+/// VLESS once their protocol preface finishes); see [`ProxyConn::tcp_stream`].
 pub fn proxy_conn_tcp_view(conn: &dyn ProxyConn) -> Option<&TcpStream> {
     conn.tcp_stream()
 }
@@ -378,7 +374,6 @@ impl<'buf> HalfCopy<'buf> {
             }
         }
 
-        // Drain buffered data to the writer.
         while self.pos < self.cap {
             let written = match &mut self.buf {
                 Scratch::Borrowed(buf) => {
@@ -476,19 +471,6 @@ impl<'buf> HalfCopy<'buf> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-/// Bidirectional relay using caller-supplied scratch buffers.
-///
-/// `buf_a_to_b` and `buf_b_to_a` are borrowed for the duration of the copy;
-/// they must be at least 1 byte (typically `RELAY_BUF_SIZE`).
-/// Callers declare these as `[0u8; RELAY_BUF_SIZE]` arrays in the enclosing
-/// async fn so they live in the future's state machine — zero per-relay heap
-/// allocation (ADR-0011 T6 / ADR-0008 HP-1 goal).
-///
-/// Returns `(bytes_a_to_b, bytes_b_to_a)`.
 /// Options configuring a bidirectional buffer relay (`copy_bidirectional_buf`).
 ///
 /// Stacks on the caller's future with zero heap allocation (ADR-0008). Callers
@@ -510,8 +492,6 @@ impl<A: ?Sized, B: ?Sized> Default for RelayOptions<A, B, fn(u64), fn(u64)> {
 }
 
 impl<A: ?Sized, B: ?Sized> RelayOptions<A, B, fn(u64), fn(u64)> {
-    /// Create default relay options (no callbacks, no splice/WriteBytes views,
-    /// no whole-connection idle timeout).
     pub fn new() -> Self {
         Self {
             views: None,
@@ -524,8 +504,6 @@ impl<A: ?Sized, B: ?Sized> RelayOptions<A, B, fn(u64), fn(u64)> {
 }
 
 impl<A: ?Sized, B: ?Sized, FA, FB> RelayOptions<A, B, FA, FB> {
-    /// Attach live byte-progress callbacks invoked after bytes are written in
-    /// each direction (`a -> b`, `b -> a`).
     pub fn with_callbacks<FA2, FB2>(
         self,
         on_a_to_b: FA2,
@@ -569,7 +547,6 @@ impl<A: ?Sized, B: ?Sized, FA, FB> RelayOptions<A, B, FA, FB> {
         self
     }
 
-    /// Run the bidirectional relay using caller-supplied scratch buffers.
     pub async fn run(
         self,
         a: &mut A,
@@ -2620,7 +2597,6 @@ mod tests {
             relay_owned_tcp_conn(a, remote, &mut b1, &mut b2, |_| {}, |_| {}, None).await
         });
 
-        // Initial 1-byte sync triggers preface strip; bulk transfer then triggers Phase-2 unbox.
         let srv = tokio::spawn(async move {
             let mut sync = [0u8; 1];
             server.read_exact(&mut sync).await.unwrap();

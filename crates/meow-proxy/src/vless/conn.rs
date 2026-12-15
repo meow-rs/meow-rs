@@ -1,11 +1,8 @@
-//! `VlessConn` — TCP passthrough connection wrapping a transport-layer stream.
+//! VLESS TCP (`VlessConn`) and UDP-over-TCP (`VlessPacketConn`) connections.
 //!
-//! After construction (`new().await`), the VLESS request header has been sent and
-//! the VLESS response header has been read and validated.  Subsequent `AsyncRead`
-//! and `AsyncWrite` calls pass through to the underlying stream directly.
-//!
-//! `VlessPacketConn` is the UDP-over-TCP variant.  Each datagram is framed with
-//! a 2-byte big-endian length prefix (standard VLESS UDP encoding).
+//! The VLESS response header is always consumed lazily on the first read (servers
+//! only emit it after dialing the destination). `VlessConn::new_deferred` also
+//! defers the request header to coalesce with the first payload write.
 
 use std::io;
 use std::pin::Pin;
@@ -20,40 +17,26 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use super::header::encode_mux_request;
 use super::header::{encode_request, Cmd, VlessAddr};
 
-// ─── VlessConn ────────────────────────────────────────────────────────────────
-
-/// A VLESS TCP connection — request header sent, response header consumed lazily.
-///
-/// The response header is read on the first `poll_read` call, not during
-/// construction. This matches upstream xray-core behavior where the server
-/// only sends the response after connecting to the destination.
+/// VLESS TCP connection whose response header is consumed lazily on the first
+/// `poll_read` (xray/sing-box only send it after dialing the destination).
 pub struct VlessConn {
     pub(crate) inner: Box<dyn Stream>,
-    /// `true` until the 2-byte response header has been consumed.
     pub(crate) response_pending: bool,
-    /// Partial response-header read progress.  Cancel-safe: a Pending
-    /// between the two header bytes must not lose the byte already
-    /// consumed (a local buffer would shift the whole stream by one byte).
+    /// Cancel-safe response-header progress: a `Pending` between the two header
+    /// bytes must retain the first byte instead of shifting the stream.
     pub(crate) response_buf: [u8; 2],
     pub(crate) response_pos: usize,
-    /// Scratch buffer for the response addon bytes (usually empty).
     pub(crate) response_addon: Vec<u8>,
-    /// Pre-encoded request header, written ahead of the first payload.
-    /// `Some` only for deferred-header connections (Vision): the request
-    /// must ride inside the first Vision-padded record, matching
-    /// mihomo/xray, so it is emitted on the first write instead of during
-    /// construction.
+    /// Pre-encoded request header deferred to the first write (coalesces plain
+    /// TCP requests with the first payload, and lets Vision pad the request into
+    /// its first record).
     pub(crate) header_pending: Option<Bytes>,
-    /// Set once the deferred header has reached the inner stream and cleared
-    /// after the next flush.  A read-first protocol must flush the request
-    /// before waiting for the server response.
+    /// Set once the deferred header reaches `inner` and cleared on flush so
+    /// server-first protocols flush the request before waiting to read.
     pub(crate) header_needs_flush: bool,
 }
 
 impl VlessConn {
-    /// Establish a VLESS connection:
-    /// 1. Write the request header.
-    /// 2. Return immediately — response header is read lazily on first read.
     pub async fn new(
         mut stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
@@ -62,7 +45,6 @@ impl VlessConn {
         dst_port: u16,
         addr: &VlessAddr,
     ) -> Result<Self> {
-        // Write the VLESS request header.
         let mut buf = BytesMut::new();
         encode_request(&mut buf, uuid_bytes, flow, cmd, dst_port, addr);
         tracing::debug!("VLESS: writing {} byte request header", buf.len());
@@ -247,23 +229,15 @@ impl VlessConn {
     }
 }
 
-// ─── AsyncRead / AsyncWrite pass-through ──────────────────────────────────────
-
 impl AsyncRead for VlessConn {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // Lazily consume the response header on first read.  Progress lives
-        // in self (response_buf/response_pos): a Pending between the two
-        // header bytes must keep the byte already consumed — a local buffer
-        // would lose it and shift the whole stream by one byte.
         let this = &mut *self;
         ready!(this.poll_flush_deferred_header(cx))?;
         if this.response_pending {
-            // Fast path: read the 2-byte response header and any coalesced
-            // initial payload in a single syscall using caller buffer space.
             if this.response_pos == 0 && buf.remaining() >= 2 {
                 let unfilled = buf.initialize_unfilled();
                 let mut sub = ReadBuf::new(unfilled);
@@ -447,8 +421,6 @@ impl ProxyConn for VlessConn {
     }
 }
 
-// ─── VlessPacketConn (UDP-over-TCP) ──────────────────────────────────────────
-
 /// A VLESS UDP connection over TCP.
 ///
 /// Each datagram is framed as `u16_be(length) + data`.  The VLESS request
@@ -493,9 +465,7 @@ struct VlessUdpReader {
     /// means the response phase is still active.
     hdr: [u8; 2],
     hdr_pos: usize,
-    /// True once the response header (and any addon bytes) were consumed.
     header_done: bool,
-    /// Per-datagram length prefix, big-endian.
     len: [u8; 2],
     len_pos: usize,
     /// Datagram payload (or the response addon bytes mid-discard).
@@ -595,7 +565,6 @@ impl VlessUdpReader {
             }
             self.header_done = true;
         }
-        // Phase 2: per-datagram `u16_be(len)`.
         while self.len_pos < self.len.len() {
             let n = self
                 .stream
@@ -650,14 +619,12 @@ impl VlessUdpReader {
 }
 
 impl VlessPacketConn {
-    /// Create a UDP-over-TCP VLESS connection.
     pub async fn new(
         mut stream: Box<dyn Stream>,
         uuid_bytes: &[u8; 16],
         dst_port: u16,
         addr: &VlessAddr,
     ) -> Result<Self> {
-        // Write request header with Cmd::Udp.
         let mut buf = BytesMut::new();
         encode_request(&mut buf, uuid_bytes, None, Cmd::Udp, dst_port, addr);
         stream.write_all(&buf).await.map_err(MeowError::Io)?;
@@ -699,7 +666,6 @@ impl ProxyPacketConn for VlessPacketConn {
         self.delegated
     }
 
-    /// Write a UDP packet as `u16_be(len) + data`.
     async fn write_packet(&self, buf: &[u8], _addr: &std::net::SocketAddr) -> Result<usize> {
         crate::check_not_desynced(&self.poisoned)?;
         // A `buf.len() > u16::MAX` cast would wrap the length field and
@@ -751,12 +717,9 @@ impl ProxyPacketConn for VlessPacketConn {
     }
 
     fn close(&self) -> Result<()> {
-        // Stream closes when VlessPacketConn is dropped.
         Ok(())
     }
 }
-
-// ─── Unit tests (§F) ─────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -1618,7 +1581,6 @@ mod tests {
             }
         }
 
-        // Case 1: full write in one vectored call.
         let written = Arc::new(Mutex::new(Vec::new()));
         let vectored_calls = Arc::new(AtomicUsize::new(0));
         let spy = VectoredSpy {
@@ -1642,7 +1604,6 @@ mod tests {
         let wire = written.lock().unwrap().clone();
         assert_eq!(&wire[wire.len() - 5..], b"hello");
 
-        // Case 2: partial writes slicing across the header boundary.
         let written2 = Arc::new(Mutex::new(Vec::new()));
         let vectored_calls2 = Arc::new(AtomicUsize::new(0));
         let spy2 = VectoredSpy {
@@ -1716,7 +1677,6 @@ mod tests {
             }
         }
 
-        // Case 1: coalesced [0x00, 0x00, "pong"] consumed in ONE poll_read.
         let calls = Arc::new(AtomicUsize::new(0));
         let mut conn = VlessConn::new_deferred(
             Box::new(ChunkedReader {
@@ -1736,7 +1696,6 @@ mod tests {
         assert_eq!(&buf[..n], b"pong");
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        // Case 2: 1-byte split response header + split non-empty addon.
         let calls2 = Arc::new(AtomicUsize::new(0));
         let mut conn2 = VlessConn::new_deferred(
             Box::new(ChunkedReader {
@@ -1755,7 +1714,6 @@ mod tests {
         let n2 = conn2.read(&mut buf2).await.unwrap();
         assert_eq!(&buf2[..n2], b"ok!");
 
-        // Case 3: header-only read followed by payload must not yield 0-byte EOF.
         let calls3 = Arc::new(AtomicUsize::new(0));
         let mut conn3 = VlessConn::new_deferred(
             Box::new(ChunkedReader {
@@ -1774,7 +1732,6 @@ mod tests {
         let n3 = conn3.read(&mut buf3).await.unwrap();
         assert_eq!(&buf3[..n3], b"later");
 
-        // Case 4: invalid version rejected on fast path.
         let mut conn4 = VlessConn::new_deferred(
             Box::new(ChunkedReader {
                 chunks: VecDeque::from([vec![0x01, 0x00, b'x']]),
@@ -1825,7 +1782,6 @@ mod tests {
         assert!(!conn.has_owned_tcp_stream());
 
         conn.write_all(b"ping").await.unwrap();
-        // Still waiting on response header.
         assert!(conn.tcp_stream().is_none());
         assert!(!conn.has_owned_tcp_stream());
 
@@ -1833,7 +1789,6 @@ mod tests {
         conn.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"pong");
 
-        // Both headers done over bare TcpStream -> raw socket exposed.
         assert!(conn.tcp_stream().is_some());
         assert!(conn.has_owned_tcp_stream());
 

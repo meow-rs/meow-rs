@@ -441,10 +441,9 @@ pub async fn handle_tcp_socket(
 /// the connection's [`ConnNotes`] scope, so the resolver and adapters note
 /// into it too.
 ///
-/// A bare `TcpStream` inbound relayed to a DIRECT remote is spliced in the
-/// kernel on Linux and Android (see [`RelayOptions::with_tcp_views`]).
-///
-/// [`RelayOptions::with_tcp_views`]: crate::RelayOptions::with_tcp_views
+/// A bare `TcpStream` inbound relayed to a socket-backed remote (DIRECT, or a
+/// plain-TCP framed proxy once its preface completes) upgrades to kernel splice
+/// on Linux and Android (see [`crate::relay::relay_owned_tcp_conn`]).
 enum InboundStream<'a, C> {
     Borrowed(&'a mut C),
     OwnedTcp(tokio::net::TcpStream),
