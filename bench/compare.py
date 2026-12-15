@@ -340,7 +340,6 @@ def dedupe_retry_artifacts(files):
 
 
 def candidate_json_files(baseline, current_path):
-    """Return baseline JSON candidates after current-run exclusion and retry dedupe."""
     p = Path(baseline)
     if not p.is_dir():
         return [p] if p.is_file() else []
@@ -364,7 +363,6 @@ def leg_metrics(key):
 
 
 def load_baseline_rust(baseline, current_path=None, key="rust"):
-    """Return the baseline leg object to compare ``current[key]`` against."""
     p = Path(baseline)
     if not p.is_dir():
         with open(p) as f:
@@ -463,7 +461,6 @@ def ratio_exceeds_threshold_exactly(current_ratio, reference_ratio, higher_is_be
 
 
 def paired_ratio_values(prior_docs, current, rust_key, go_key, path, tp_label=None):
-    """Return ``(base_ratio_median, curr_ratio)`` as exact Fractions when paired Go data exists."""
     curr_r = current.get(rust_key)
     curr_g = current.get(go_key)
     if not (isinstance(curr_r, dict) and isinstance(curr_g, dict)):
@@ -563,7 +560,6 @@ def classify_metric_status(
     current=None,
     rust_key=None,
 ):
-    """Return ``(flag, is_regression, ratio_only)`` applying SKU-aware R/G gating when active."""
     is_cpu_bound = tp_label is not None or path in CPU_BOUND_METRIC_PATHS
     if (
         sku_shift is not None
@@ -608,7 +604,6 @@ def compare_leg(
     current=None,
     rust_key=None,
 ):
-    """Append one leg's metric rows, tagging each label with ``prefix``."""
     for path, label, higher_is_better in metrics:
         base_val = get_nested(base_obj, path)
         curr_val = get_nested(curr_obj, path)
@@ -745,7 +740,6 @@ def prior_result_files(baseline, current_path):
 
 
 def exact_decimal(value):
-    """Convert a finite JSON number or Decimal to the decimal value it denotes."""
     if isinstance(value, Decimal):
         return value if value.is_finite() else None
     if not isinstance(value, (int, float)) or isinstance(value, bool):
@@ -762,7 +756,6 @@ def exact_decimal(value):
 
 
 def exact_median(values):
-    """Median of finite JSON numbers, ignoring values outside that domain."""
     decimals = []
     for value in values:
         decimal = exact_decimal(value)
@@ -821,7 +814,6 @@ def rolling_threshold_description(threshold):
 
 
 def compare_sidecar_metrics(baseline_path, current_path, rows, regressions):
-    """Append rolling sidecar rows, with per-metric independent coverage."""
     prior_files = prior_result_files(baseline_path, current_path)
     current_dir = Path(current_path).parent
     cache = {}
@@ -1113,7 +1105,6 @@ def format_ns(ns):
 
 
 def compare_criterion(baseline_path, current_path, threshold):
-    """Print informational day-over-day Criterion micro-bench summary."""
     curr_file = Path(current_path).parent / "criterion.txt"
     curr_benches = parse_criterion_file(curr_file)
     if not curr_benches:

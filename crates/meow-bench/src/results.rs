@@ -147,8 +147,6 @@ fn fmt_meta_line(meta: &BenchMeta) -> String {
     format!("meow-rs {tested}{sha}{rustc}{mihomo}")
 }
 
-/// One per-leg table: `rust` (or the single side) vs optional `go`.
-/// `heading` distinguishes the direct path from a proxied chain.
 fn render_leg(r: &BenchmarkResults, g: Option<&BenchmarkResults>, heading: &str) -> String {
     // `None` when a `--only` run skipped throughput entirely.
     let tp_1mb = r.throughput.iter().find(|t| t.label.starts_with("1 MB"));
@@ -364,7 +362,6 @@ mod tests {
                 "unexpected server-inbound key {key} in an unrequested report"
             );
         }
-        // The direct/proxied legs stay present-but-null.
         for key in ["rust", "rust_proxied", "go", "go_proxied"] {
             assert_eq!(json.get(key), Some(&serde_json::Value::Null));
         }
@@ -378,7 +375,6 @@ mod tests {
             .insert("rust_server_anytls".to_string(), sample_result());
         let json = serde_json::to_value(report).expect("report serializes");
 
-        // Flattened: the key sits at the top level of the report object.
         let leg = json
             .get("rust_server_anytls")
             .expect("flattened rust_server_anytls key");
@@ -408,7 +404,6 @@ mod tests {
         }
         assert_eq!(latency.get("iterations"), Some(&serde_json::json!(200)));
 
-        // No synthetic fields on the leg.
         for absent in ["rss_idle_bytes", "conn_rate", "binary_size_bytes", "dns"] {
             assert!(leg.get(absent).is_none(), "leg must not carry {absent}");
         }

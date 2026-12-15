@@ -1307,7 +1307,6 @@ class CompareTest(unittest.TestCase):
             for i in range(3):
                 write_run(history / f"bench-daily-{300 + i}-1", results=paired_doc(scale=1.0))
 
-            # Pure 1.35x slow runner SKU: both Rust and Go slow identically.
             curr_pure = write_run(root / "curr_pure", results=paired_doc(scale=1.35))
             proc = run_compare(history, curr_pure, "--threshold", "0.20")
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1317,7 +1316,6 @@ class CompareTest(unittest.TestCase):
             self.assertNotIn("::warning", proc.stdout)
             self.assertIn("throughput 1 MB x 10", proc.stdout)
 
-            # Slow runner SKU + real RSS regression (+30%) + real proxied throughput regression (-30% R/G).
             curr_mixed = write_run(
                 root / "curr_mixed",
                 results=paired_doc(scale=1.35, rust_proxied_gbps_mult=0.70, rust_rss_load_mult=1.30),
@@ -1355,8 +1353,6 @@ class CompareTest(unittest.TestCase):
             for i in range(3):
                 write_run(history / f"bench-daily-{400 + i}-1", results=paired_doc())
 
-            # Runner is ~30% faster (scale=0.70): Go throughput jumps 10 -> 14.29 Gbps,
-            # while Rust throughput stays flat at 10.0 Gbps (0% raw delta, -30% R/G ratio).
             curr = write_run(
                 root / "current",
                 results=paired_doc(go_scale=0.70, rust_scale=0.70, rust_tp_override=10.0),
@@ -1381,7 +1377,6 @@ class CompareTest(unittest.TestCase):
                 write_run(run_dir, results=results_doc())
                 (run_dir / "criterion.txt").write_text(base_lines, encoding="utf-8")
 
-            # Case 1: all 12 benchmarks scale uniformly by 1.30x -> 0 outliers.
             curr_uniform = root / "curr_uniform"
             curr_uniform_res = write_run(curr_uniform, results=results_doc())
             (curr_uniform / "criterion.txt").write_text(
@@ -1397,7 +1392,6 @@ class CompareTest(unittest.TestCase):
             self.assertIn("all 12 micro-benchmarks within +/-10% after 1.30x SKU normalization", proc.stdout)
             self.assertNotIn("bench_group/case_00", proc.stdout)
 
-            # Case 2: 11 benchmarks at 1.30x, case_07 regresses to 1.80x (+38.5% normalized).
             curr_outlier = root / "curr_outlier"
             curr_outlier_res = write_run(curr_outlier, results=results_doc())
             lines = [
@@ -1461,13 +1455,11 @@ class CompareTest(unittest.TestCase):
             for i in range(3):
                 write_run(history / f"bench-daily-{600 + i}-1", results=make_doc(1.0, 100.0))
 
-            # Slow SKU (scale=1.5): Go p50 = 45.0; Rust p50 = 180.0 => curr ratio 180/45 = 4 = 1.20 * (100/30).
             curr_exact = write_run(root / "exact", results=make_doc(1.5, 180.0))
             proc = run_compare(history, curr_exact, "--threshold", "0.20")
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
 
-            # A hair past 20%: Rust p50 = 180.001 => ratio strictly > 1.20 * (100/30).
             curr_over = write_run(root / "over", results=make_doc(1.5, 180.001))
             proc2 = run_compare(history, curr_over, "--threshold", "0.20")
             self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
