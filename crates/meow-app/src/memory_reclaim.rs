@@ -17,7 +17,7 @@
 //!    counters and periodic `RssAnon` checks, suppressed during high-throughput
 //!    transfers so benchmarks and bulk downloads see zero interference.
 //! 3. Advancing a packed epoch counter and fanning out probe tasks in a brief
-//!    (`<= 10 ms`) rendezvous so parked workers wake and collect their own
+//!    (`<= 2 ms`) rendezvous so parked workers wake and collect their own
 //!    heaps.
 
 use meow_tunnel::Statistics;
@@ -306,8 +306,9 @@ impl MemoryReclaimer {
         }
     }
 
-    /// Used once on the main thread after startup config/geodata loading
-    /// completes and before parking on the shutdown signal.
+    /// `on_thread_park` and `tokio::spawn` probes only execute on Tokio worker
+    /// threads, never on the `block_on` main thread that parsed config/geodata;
+    /// call once after startup before parking on the shutdown signal.
     pub fn reclaim_current_thread_and_c_heap(&self) {
         (self.inner.on_worker)();
         if let Some(after) = self.inner.after_workers {
@@ -316,7 +317,7 @@ impl MemoryReclaimer {
     }
 
     /// Advance the epoch, collect every Tokio worker (holding probes in a
-    /// `<= 10 ms` rendezvous so Tokio unparks sleeping siblings), and run
+    /// `<= 2 ms` rendezvous so Tokio unparks sleeping siblings), and run
     /// `after_workers` once via `spawn_blocking`.
     pub async fn sweep(&self) -> usize {
         let handle = tokio::runtime::Handle::current();
@@ -330,7 +331,7 @@ impl MemoryReclaimer {
         self.inner.notify_rendezvous();
 
         const MAX_WAVES: usize = 2;
-        const HOLD_TIMEOUT: Duration = Duration::from_millis(10);
+        const HOLD_TIMEOUT: Duration = Duration::from_millis(2);
         const WAVE_GAP: Duration = Duration::from_millis(15);
 
         for wave in 0..MAX_WAVES {
@@ -461,7 +462,6 @@ mod tests {
         s.record_sweep(Some(10_000));
         assert_eq!(rss_reads.get(), 0, "quiet sweep must not read /proc");
 
-        // Next 18 idle ticks: no sweeps; /proc checked once every backstop_ticks.
         for _ in 0..18 {
             assert!(!s.on_tick(0, 0, read_rss));
         }
@@ -490,20 +490,16 @@ mod tests {
         let mut s = ScavengerState::new(test_policy());
         s.record_sweep(Some(10_000));
 
-        // High throughput (> 1024 B/tick) for 10 ticks: never sweeps.
         let mut bytes = 0u64;
         for _ in 0..10 {
             bytes += 4096;
             assert!(!s.on_tick(bytes, 4, || None));
         }
 
-        // Drops to trickle (100 B/tick): backstop fires immediately because
-        // ticks_since_sweep >= backstop_ticks and dirty == true.
         bytes += 100;
         assert!(s.on_tick(bytes, 2, || None));
         s.record_sweep(Some(12_000));
 
-        // Continuous trickle triggers again after backstop_ticks (6).
         for tick in 1..=6 {
             bytes += 100;
             let swept = s.on_tick(bytes, 2, || None);
@@ -516,21 +512,15 @@ mod tests {
         let mut s = ScavengerState::new(test_policy());
         s.record_sweep(Some(10_000));
 
-        // 5 ticks below backstop_ticks: no check.
         for _ in 0..5 {
             assert!(!s.on_tick(0, 0, || Some(20_000)));
         }
-        // Tick 6: RssAnon jumped +3000 KiB (>= 2048 KiB trigger) -> sweeps.
         assert!(s.on_tick(0, 0, || Some(13_000)));
-        // Live heap genuinely stayed at 12_500 KiB after sweep.
         s.record_sweep(Some(12_500));
 
-        // Next backstop window at same 12_500 KiB: must not loop.
         for _ in 0..6 {
             assert!(!s.on_tick(0, 0, || Some(12_500)));
         }
-        // If RSS later drops naturally to 9_000 KiB, baseline ratchets down so a
-        // subsequent jump to 11_500 KiB (+2500 KiB) triggers.
         for _ in 0..6 {
             assert!(!s.on_tick(0, 0, || Some(9_000)));
         }
