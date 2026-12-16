@@ -25,6 +25,7 @@ use tracing::debug;
 
 #[cfg(feature = "mux")]
 use crate::mux::{DialFn, MuxClient, MuxOptions, Protocol};
+#[cfg(feature = "mux")]
 use crate::stream_conn::StreamConn;
 use crate::transport_chain::TransportChain;
 use crate::vless::{addr_from_metadata, Cmd, VlessConn, VlessPacketConn};
@@ -40,17 +41,12 @@ use crate::vless::VisionConn;
 #[cfg(feature = "vless-encryption")]
 use crate::vless::encryption::ClientInstance;
 
-// ─── XTLS flow ────────────────────────────────────────────────────────────────
-
-/// XTLS flow mode for VLESS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VlessFlow {
     /// `flow: xtls-rprx-vision` — Vision TLS-splice mode.
     /// Requires `vless-vision` Cargo feature and an encrypting outer transport.
     XtlsRprxVision,
 }
-
-// ─── Adapter ─────────────────────────────────────────────────────────────────
 
 /// Per-call connect-phase timings of [`VlessAdapter::dial_stream`], in
 /// milliseconds as `f64` (the measured phases are mostly sub-millisecond on
@@ -70,7 +66,6 @@ struct DialPhases {
     reused: bool,
 }
 
-/// VLESS outbound proxy adapter.
 pub struct VlessAdapter {
     name: SmolStr,
     server: SmolStr,
@@ -81,7 +76,6 @@ pub struct VlessAdapter {
     udp: bool,
     transport: Arc<TransportChain>,
     dialer: Arc<dyn crate::dialer::TcpDialer>,
-    /// sing-mux compatible connection multiplexing (optional).
     #[cfg(feature = "mux")]
     mux: Option<Arc<MuxClient>>,
     /// Warn-once latch: a vision node falling back to a bare `Cmd::Udp`
@@ -98,11 +92,6 @@ pub struct VlessAdapter {
 }
 
 impl VlessAdapter {
-    /// Construct a `VlessAdapter`.
-    ///
-    /// `uuid_bytes` — 16-byte binary UUID.
-    /// `transport`  — pre-built chain (TLS, WS, etc.).
-    /// `flow`       — None for plain VLESS, Some(XtlsRprxVision) for Vision.
     #[allow(
         clippy::too_many_arguments,
         reason = "dialer param for pluggable TcpDialer"
@@ -339,7 +328,6 @@ impl VlessAdapter {
         Ok((stream, phases))
     }
 
-    /// The VLESS Encryption handshake, when one is configured.
     async fn encrypt(
         &self,
         stream: Box<dyn meow_transport::Stream>,
@@ -363,8 +351,6 @@ impl VlessAdapter {
         self.encrypt(stream).await
     }
 
-    /// Run the VLESS request exchange targeting `metadata` on `stream`
-    /// (already transport-wrapped).  Shared by `dial_tcp` and `connect_over`.
     async fn handshake_tcp(
         &self,
         stream: Box<dyn meow_transport::Stream>,
@@ -372,7 +358,6 @@ impl VlessAdapter {
     ) -> Result<Box<dyn ProxyConn>> {
         let addr = addr_from_metadata(metadata).map_err(MeowError::NotSupported)?;
 
-        // Choose flow string for the request header addon.
         let flow_str = match self.flow {
             #[cfg(feature = "vless-vision")]
             Some(VlessFlow::XtlsRprxVision) => Some("xtls-rprx-vision"),
@@ -407,7 +392,13 @@ impl VlessAdapter {
                 Box::new(VisionConn::new(vless, self.uuid_bytes)) as Box<dyn ProxyConn>
             }
             _ => {
-                let conn = VlessConn::new(
+                // Defer the VLESS request header to coalesce with the first
+                // payload write (1 syscall/packet on client-first protocols,
+                // auto-flushed on poll_read/poll_flush for server-first ones),
+                // and box `VlessConn` directly as `ProxyConn` so plain TCP
+                // connections expose `tcp_stream()` / `into_tcp_stream()` to
+                // the tunnel's splice/owned-TCP fast path.
+                let conn = VlessConn::new_deferred(
                     stream,
                     &self.uuid_bytes,
                     flow_str,
@@ -416,14 +407,12 @@ impl VlessAdapter {
                     &addr,
                 )
                 .await?;
-                Box::new(StreamConn(Box::new(conn)))
+                Box::new(conn) as Box<dyn ProxyConn>
             }
         };
         Ok(conn)
     }
 }
-
-// ─── ProxyAdapter impl ────────────────────────────────────────────────────────
 
 #[async_trait]
 impl ProxyAdapter for VlessAdapter {
@@ -495,12 +484,9 @@ impl ProxyAdapter for VlessAdapter {
         let (stream, phases) = self.dial_stream(metadata.is_internal()).await?;
         let t1 = Instant::now();
         let conn = self.handshake_tcp(stream, metadata).await?;
-        // Establish breakdown: `tcp_ms` is the raw/front-hop dial
-        // (`dialer-proxy` chains fold their front hop into it), `tls_ms`
-        // the transport chain (BoringSSL handshake for `tls: true`),
-        // `vless_ms` the VLESS request exchange — ~0 under Vision, whose
-        // header is deferred into the first padded write (timed there as
-        // `vision first payload write` / `vision first server data`).
+        // `vless_ms` is ~0 because TCP connections defer the VLESS request
+        // header to the first write (coalesced with the first payload, or
+        // timed under `vision first payload write` for Vision).
         debug!(
             proxy = %self.name,
             dst = %metadata.remote_address(),
@@ -662,8 +648,6 @@ impl ProxyAdapter for VlessAdapter {
         self.transport.tls_fingerprint()
     }
 }
-
-// ─── Crate invariants + struct tests (§E, §I) ────────────────────────────────
 
 #[cfg(test)]
 mod tests {
