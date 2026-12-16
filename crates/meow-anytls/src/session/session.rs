@@ -1065,6 +1065,7 @@ impl Session {
     /// lock. `confirm` runs under that lock (lock order: owner → pool).
     /// Returns `Err(callback)` if the owner is already gone or `confirm`
     /// fails — the caller must then treat open as failed.
+    #[cfg(test)]
     pub(crate) async fn try_install_owner_end(
         &self,
         stream: &Arc<Stream>,
@@ -1241,6 +1242,7 @@ impl Session {
         );
         let mut codec = FrameCodec;
         let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
+        let mut spare_slab = BytesMut::new();
         let mut client_deliveries = VecDeque::new();
         let mut iteration = 0u64;
         let mut total_bytes_in: usize = 0;
@@ -1270,7 +1272,7 @@ impl Session {
             self.wait_client_delivery_window(&mut client_deliveries)
                 .await?;
 
-            prepare_recv_buffer(&mut buffer);
+            prepare_recv_buffer(&mut buffer, &mut spare_slab);
 
             // Race the read against session closure: a writer-side fatal
             // (backpressure, control-write deadline) must not leave the
@@ -2303,6 +2305,50 @@ impl Session {
     pub async fn open_stream(
         self: &Arc<Self>,
     ) -> Result<(Arc<Stream>, tokio::sync::oneshot::Receiver<Result<()>>)> {
+        let (stream, synack_rx, mut guard) = self.register_open_stream(None).await?;
+        let stream_id = stream.id();
+        tracing::trace!("[Session] Sending SYN frame for stream {}", stream_id);
+        let frame = Frame::control(Command::Syn, stream_id);
+        self.stream_data_tx.enqueue_frame(frame).await?;
+        tracing::trace!("[Session] SYN frame queued for stream {}", stream_id);
+        guard.disarm();
+        Ok((stream, synack_rx))
+    }
+
+    /// Open a client proxy stream, optionally installing its owner-end callback
+    /// under the same `streams` write lock, and enqueue `[SYN, addr, (Flush),
+    /// (payload)]` as one FIFO batch with one writer wakeup.
+    pub(crate) async fn open_stream_with_initial_frames(
+        self: &Arc<Self>,
+        addr_bytes: Bytes,
+        payload: Option<Bytes>,
+        owner_end: Option<(OwnerEndCallback, Box<dyn FnOnce() -> bool + Send>)>,
+    ) -> Result<(Arc<Stream>, tokio::sync::oneshot::Receiver<Result<()>>)> {
+        let (stream, synack_rx, mut guard) = self.register_open_stream(owner_end).await?;
+        let stream_id = stream.id();
+        let syn = Frame::control(Command::Syn, stream_id);
+        let addr = Frame::data(stream_id, addr_bytes);
+        let payload_frame = payload
+            .filter(|p| !p.is_empty())
+            .map(|p| Frame::data(stream_id, p));
+        // Only emit the bootstrap Flush marker while `buffering` still holds
+        // (stream 1); reused sessions already have buffering disabled.
+        let flush_after_addr = self.buffering.load(std::sync::atomic::Ordering::Relaxed);
+        self.stream_data_tx
+            .enqueue_open_frames(syn, addr, payload_frame, flush_after_addr)
+            .await?;
+        guard.disarm();
+        Ok((stream, synack_rx))
+    }
+
+    async fn register_open_stream(
+        self: &Arc<Self>,
+        owner_end: Option<(OwnerEndCallback, Box<dyn FnOnce() -> bool + Send>)>,
+    ) -> Result<(
+        Arc<Stream>,
+        tokio::sync::oneshot::Receiver<Result<()>>,
+        crate::session::stream::OpeningStreamGuard,
+    )> {
         #[cfg(test)]
         if self
             .fail_open_stream
@@ -2324,8 +2370,6 @@ impl Session {
             self.is_client
         );
 
-        // Client streams receive marks plus a revocable slot; server
-        // streams keep the metered payload channel unchanged.
         let (reader, rx_kind) = if self.is_client {
             let (receive_tx, receive_rx, slot) = client_receive_channel(Arc::clone(
                 self.client_demux
@@ -2358,21 +2402,42 @@ impl Session {
         };
 
         let (stream, synack_rx) = Stream::new(stream_id, reader, self.stream_data_tx.clone());
-
         let stream = Arc::new(stream);
         stream.bind_self();
 
         // Acquire both locks before mutating either map, in close()'s order.
-        {
+        // Confirming and installing owner_end under this same lock prevents any
+        // gap before SYN enters the wire (lock order: owner -> pool).
+        let mut rejected_callback = None;
+        let registered = {
             let mut streams = self.streams.write().await;
             let mut receive_map = self.stream_receive_tx.write().await;
             if self.is_closed() {
-                return Err(AnyTlsError::SessionClosed);
+                if let Some((callback, _)) = owner_end {
+                    rejected_callback = Some(callback);
+                }
+                false
+            } else if let Some((callback, confirm)) = owner_end {
+                if !confirm() {
+                    rejected_callback = Some(callback);
+                    false
+                } else {
+                    stream.set_owner_end(callback);
+                    receive_map.insert(stream_id, StreamRx { kind: rx_kind });
+                    streams.insert(stream_id, stream.clone());
+                    true
+                }
+            } else {
+                receive_map.insert(stream_id, StreamRx { kind: rx_kind });
+                streams.insert(stream_id, stream.clone());
+                true
             }
-            receive_map.insert(stream_id, StreamRx { kind: rx_kind });
-            streams.insert(stream_id, stream.clone());
+        };
+        drop(rejected_callback);
+        if !registered {
+            return Err(AnyTlsError::SessionClosed);
         }
-        let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
+        let guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
 
         tracing::trace!("[Session] Stream {} stored in session", stream_id);
 
@@ -2429,18 +2494,7 @@ impl Session {
             }
         }
 
-        // Send SYN frame — fire-and-forget into the session's single FIFO
-        // writer (anytls-go `streamWrite` parity): ordering ahead of the
-        // stream's first data frame is all the open needs. Awaiting the
-        // wire write+flush here would cost every stream open one full
-        // writer-queue round-trip on top of the address frame's.
-        tracing::trace!("[Session] Sending SYN frame for stream {}", stream_id);
-        let frame = Frame::control(Command::Syn, stream_id);
-        self.stream_data_tx.enqueue_frame(frame).await?;
-        tracing::trace!("[Session] SYN frame queued for stream {}", stream_id);
-
-        guard.disarm();
-        Ok((stream, synack_rx))
+        Ok((stream, synack_rx, guard))
     }
 
     /// Disable buffering (this will flush buffer on next write)
@@ -2470,6 +2524,7 @@ impl Session {
     /// how the writer task happened to interleave its drains (upstream
     /// `writeConn` parity).
     ///
+    #[cfg(test)]
     pub(crate) fn enqueue_flush_marker(&self) -> Result<()> {
         self.stream_data_tx.enqueue_flush_marker()
     }
@@ -2797,7 +2852,9 @@ impl Session {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.write_frame_inner(frame).await?;
 
-        // Start receive loop in background
+        // Drive read and write cooperatively in one task (matching `run_server`)
+        // so the underlying `tokio::io::split` TLS stream stays hot on one core
+        // instead of bouncing across workers on every `BiLock` handoff.
         let session = Arc::clone(&self);
         let recv_span = info_span!(
             "anytls.session.recv",
@@ -2806,49 +2863,45 @@ impl Session {
             bytes_in = field::Empty,
             iterations = field::Empty
         );
-        tokio::spawn(
-            async move {
-                tracing::debug!(
-                    "[Session] recv_loop task spawned (client={})",
-                    session.is_client
-                );
-                match session.recv_loop().await {
-                    Ok(()) => {
-                        tracing::debug!("[Session] recv_loop task completed normally");
-                    }
-                    Err(e) if is_expected_session_close(&e) => {
-                        tracing::debug!("[Session] recv_loop task ended: {}", e);
-                    }
-                    Err(e) => {
-                        tracing::error!("[Session] recv_loop task error: {}", e);
-                    }
-                }
-                // The read side is gone: mark the session closed so the pool stops
-                // handing it out, its writer half is shut down, and the heartbeat
-                // task exits — otherwise a server-closed session lingered in the
-                // pool (heartbeat keeping its socket open) and leaked its fd.
-                let _ = session.close().await;
-            }
-            .instrument(recv_span),
-        );
-
-        // Start stream data processing in background
-        let session = Arc::clone(&self);
         tokio::spawn(async move {
-            tracing::debug!(
-                "[Session] process_stream_data task spawned (client={})",
-                session.is_client
-            );
-            match session.process_stream_data().await {
-                Ok(()) => {
-                    tracing::debug!("[Session] process_stream_data task completed normally");
+            let log_recv = |res: &Result<()>| match res {
+                Ok(()) => tracing::debug!("[Session] recv_loop task completed normally"),
+                Err(e) if is_expected_session_close(e) => {
+                    tracing::debug!("[Session] recv_loop task ended: {}", e);
                 }
-                Err(e) if is_expected_session_close(&e) => {
+                Err(e) => tracing::error!("[Session] recv_loop task error: {}", e),
+            };
+            let log_writer = |res: &Result<()>| match res {
+                Ok(()) => tracing::debug!("[Session] process_stream_data task completed normally"),
+                Err(e) if is_expected_session_close(e) => {
                     tracing::debug!("[Session] process_stream_data task ended: {}", e);
                 }
-                Err(e) => {
-                    tracing::error!("[Session] process_stream_data task error: {}", e);
+                Err(e) => tracing::error!("[Session] process_stream_data task error: {}", e),
+            };
+            let recv = session.recv_loop().instrument(recv_span);
+            let writer = session.process_stream_data();
+            tokio::pin!(recv);
+            tokio::pin!(writer);
+            let recv_ended = tokio::select! {
+                res = &mut recv => {
+                    log_recv(&res);
+                    true
                 }
+                res = &mut writer => {
+                    log_writer(&res);
+                    false
+                }
+            };
+            // Mark closed before joining the survivor with `close()` so the
+            // remaining half releases its reader/writer lock instead of
+            // deadlocking teardown, and the pool stops handing out the session.
+            session.initiate_close();
+            if recv_ended {
+                let (writer_res, _) = tokio::join!(writer, session.close());
+                log_writer(&writer_res);
+            } else {
+                let (recv_res, _) = tokio::join!(recv, session.close());
+                log_recv(&recv_res);
             }
         });
 
@@ -2988,6 +3041,7 @@ impl Session {
         let mut encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
         let mut scratch_retention_deadline = None;
         let mut scratch_fallback_deadline = None;
+        let mut dirty_flush = false;
         loop {
             let closed = self.close_notify.notified();
             tokio::pin!(closed);
@@ -3050,7 +3104,13 @@ impl Session {
                 // Partial frames may only be abandoned when this entire
                 // session is already closed and will never be pooled again.
                 _ = &mut closed => break,
-                result = self.write_batch(&mut requests, &mut frames, &mut encode_scratch) => result,
+                result = self.write_batch(
+                    &mut requests,
+                    &mut frames,
+                    &mut encode_scratch,
+                    &receiver,
+                    &mut dirty_flush,
+                ) => result,
             };
             requests.clear();
             frames.clear();
@@ -3130,6 +3190,8 @@ impl Session {
         requests: &mut Vec<WriteRequest>,
         frames: &mut Vec<WireFrame>,
         encode_scratch: &mut BytesMut,
+        receiver: &WriteReceiver,
+        dirty_flush: &mut bool,
     ) -> Result<usize> {
         frames.reserve(requests.len());
         let mut flush_waiters: Vec<FlushCommitToken> = Vec::new();
@@ -3238,7 +3300,7 @@ impl Session {
                 .store(false, std::sync::atomic::Ordering::Release);
             std::mem::take(&mut *guard)
         };
-        if buffered.is_empty() && frames.is_empty() && !needs_flush {
+        if buffered.is_empty() && frames.is_empty() && !needs_flush && !*dirty_flush {
             return Ok(0);
         }
         let padding_factory = if self.send_padding {
@@ -3301,10 +3363,15 @@ impl Session {
             }
 
             break if buffered.is_empty() && frames.is_empty() {
-                if needs_flush {
-                    self.drive_io(writer.flush(), force_deadline)
+                if needs_flush || *dirty_flush {
+                    let res = self
+                        .drive_io(writer.flush(), force_deadline)
                         .await
-                        .map(|()| 0)
+                        .map(|()| 0);
+                    if res.is_ok() {
+                        *dirty_flush = false;
+                    }
+                    res
                 } else {
                     Ok(0)
                 }
@@ -3327,14 +3394,23 @@ impl Session {
                     )
                     .await;
                 let _ = encode_scratch.try_reclaim(pre_split_capacity);
+                if result.is_ok() {
+                    *dirty_flush = false;
+                }
                 result.map(|()| encoded_len)
             } else {
+                let must_flush = needs_flush
+                    || !fin_streams.is_empty()
+                    || frames.iter().any(WireFrame::has_completion);
                 self.write_wire_locked(
                     &mut **writer,
                     &buffered,
                     frames,
                     encode_scratch,
                     force_deadline,
+                    must_flush,
+                    receiver,
+                    dirty_flush,
                 )
                 .await
             };
@@ -3422,9 +3498,10 @@ impl Session {
         result
     }
 
-    /// Unpadded batch write under an already-held writer lock + one flush.
-    /// Returns the byte count encoded through scratch; the vectored path
-    /// never uses scratch and reports zero.
+    /// Unpadded batch write under an already-held writer lock, flushing when
+    /// explicitly required or when the queue has drained to idle. Returns the
+    /// byte count encoded through scratch; the vectored path reports zero.
+    #[allow(clippy::too_many_arguments)]
     async fn write_wire_locked(
         &self,
         writer: &mut (dyn AsyncWrite + Send + Unpin),
@@ -3432,6 +3509,9 @@ impl Session {
         frames: &[WireFrame],
         encode_scratch: &mut BytesMut,
         force_deadline: bool,
+        must_flush: bool,
+        receiver: &WriteReceiver,
+        dirty_flush: &mut bool,
     ) -> Result<usize> {
         use std::io::IoSlice;
         let encoded_len = match (buffered.is_empty(), frames) {
@@ -3477,21 +3557,50 @@ impl Session {
                 0
             }
             _ => {
+                // Coalesce small frames (e.g. SYN + addr) into `encode_scratch`
+                // so they share one TLS record, but write pre-framed bulk
+                // `Wire` frames (>= 1 TLS record) directly so multi-frame bulk
+                // batches pay zero extra 64 KiB copies.
+                const DIRECT_WIRE_THRESHOLD: usize = 16 * 1024;
                 encode_scratch.clear();
-                let encoded_len =
-                    buffered.len() + frames.iter().map(WireFrame::wire_len).sum::<usize>();
-                encode_scratch.reserve(encoded_len);
-                encode_scratch.extend_from_slice(buffered);
-                for frame in frames {
-                    frame.encode_into(encode_scratch);
+                let mut total_scratch = 0usize;
+                if !buffered.is_empty() {
+                    encode_scratch.extend_from_slice(buffered);
                 }
-                self.write_all_progress(writer, &encode_scratch[..], force_deadline)
-                    .await?;
-                encode_scratch.clear();
-                encoded_len
+                for frame in frames {
+                    if let WireFrame::Wire { wire, .. } = frame
+                        && wire.len() >= DIRECT_WIRE_THRESHOLD
+                    {
+                        if !encode_scratch.is_empty() {
+                            self.write_all_progress(writer, &encode_scratch[..], force_deadline)
+                                .await?;
+                            total_scratch += encode_scratch.len();
+                            encode_scratch.clear();
+                        }
+                        self.write_all_progress(writer, wire, force_deadline)
+                            .await?;
+                    } else {
+                        frame.encode_into(encode_scratch);
+                    }
+                }
+                if !encode_scratch.is_empty() {
+                    self.write_all_progress(writer, &encode_scratch[..], force_deadline)
+                        .await?;
+                    total_scratch += encode_scratch.len();
+                    encode_scratch.clear();
+                }
+                total_scratch
             }
         };
-        self.drive_io(writer.flush(), force_deadline).await?;
+        // Skip the intermediate flush while another batch is already queued;
+        // explicit Flush markers, FIN commits, completion-awaited frames, and
+        // queue idle still flush immediately. Track `dirty_flush` so a follow-up
+        // batch whose frames are all rejected/abandoned still flushes prior bytes.
+        *dirty_flush = true;
+        if must_flush || receiver.is_empty() {
+            self.drive_io(writer.flush(), force_deadline).await?;
+            *dirty_flush = false;
+        }
         Ok(encoded_len)
     }
 
@@ -3660,17 +3769,38 @@ const RECV_BUF_CHUNK: usize = 2 * RECV_MIN_HEADERLESS_WINDOW;
 
 /// Reclaim or reserve `recv_loop`'s reassembly buffer ahead of `read_buf`.
 ///
-/// Shared partial-frame reserves can allocate a 64 KiB (`65536`) slab because
-/// `BytesMut`'s inline `original_capacity` representation caps at `1 << 16`,
-/// slightly below `RECV_BUF_CHUNK`. Falling back to `RECV_MIN_HEADERLESS_WINDOW`
-/// lets uniquely-owned 64 KiB slabs reclaim in place instead of doubling to
-/// 128 KiB on the next headerless `reserve`.
-fn prepare_recv_buffer(buffer: &mut BytesMut) {
+/// Uniquely-owned slabs reclaim in place (including 64 KiB slabs capped by
+/// `BytesMut`'s inline `original_capacity` representation). When a downstream
+/// consumer still holds a frame on the current slab, `spare_slab` enables
+/// two-slab ping-pong recycling across pipelined bulk frames without repeated
+/// 64 KiB heap allocations.
+fn prepare_recv_buffer(buffer: &mut BytesMut, spare_slab: &mut BytesMut) {
+    debug_assert!(spare_slab.is_empty());
     let len = buffer.len();
     if len < HEADER_OVERHEAD_SIZE {
-        let _ = buffer.try_reclaim(RECV_BUF_CHUNK.saturating_sub(len))
-            || buffer.try_reclaim(RECV_MIN_HEADERLESS_WINDOW.saturating_sub(len));
+        let need_full = RECV_BUF_CHUNK.saturating_sub(len);
+        let need_min = RECV_MIN_HEADERLESS_WINDOW.saturating_sub(len);
+        if !buffer.try_reclaim(need_full) && !buffer.try_reclaim(need_min) {
+            if spare_slab.try_reclaim(RECV_BUF_CHUNK)
+                || spare_slab.try_reclaim(RECV_MIN_HEADERLESS_WINDOW)
+            {
+                if len > 0 {
+                    spare_slab.extend_from_slice(buffer);
+                    buffer.clear();
+                }
+                std::mem::swap(buffer, spare_slab);
+            } else {
+                let mut fresh = BytesMut::with_capacity(RECV_BUF_CHUNK);
+                if len > 0 {
+                    fresh.extend_from_slice(buffer);
+                    buffer.clear();
+                }
+                *spare_slab = std::mem::replace(buffer, fresh);
+                return;
+            }
+        }
     }
+    let len = buffer.len();
     let spare = buffer.capacity() - len;
     let frame_data_len = if len >= HEADER_OVERHEAD_SIZE {
         Some(u16::from_be_bytes([buffer[5], buffer[6]]) as usize)
@@ -3805,6 +3935,14 @@ impl WireFrame {
     fn completion(&mut self) -> &mut Option<oneshot::Sender<Result<()>>> {
         match self {
             WireFrame::Split { completion, .. } | WireFrame::Wire { completion, .. } => completion,
+        }
+    }
+
+    fn has_completion(&self) -> bool {
+        match self {
+            WireFrame::Split { completion, .. } | WireFrame::Wire { completion, .. } => {
+                completion.is_some()
+            }
         }
     }
 }
@@ -4178,6 +4316,244 @@ mod tests {
         }
         assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!bytes.lock().unwrap().is_empty());
+        session.initiate_close();
+        let _ = time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn open_stream_with_initial_frames_coalesces_syn_and_addr_into_one_write() {
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = RecordingWriter {
+            bytes: Arc::clone(&bytes),
+            writes: Arc::clone(&writes),
+            flushes: Arc::clone(&flushes),
+            vectored: false,
+        };
+        let mut session = Session::new_client(
+            tokio::io::empty(),
+            writer,
+            create_test_padding().into_shared(),
+            None,
+        );
+        session.send_padding = false;
+        let session = Arc::new(session);
+        session.disable_buffering();
+
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+
+        let addr = Bytes::from_static(&[0x01, 127, 0, 0, 1, 0x01, 0xbb]);
+        let (stream, _synack) = session
+            .open_stream_with_initial_frames(addr.clone(), None, None)
+            .await
+            .unwrap();
+        time::timeout(Duration::from_secs(2), stream.flush_data())
+            .await
+            .expect("flush must resolve")
+            .unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let mut expected = Vec::new();
+        expected.push(u8::from(Command::Syn));
+        expected.extend_from_slice(&stream.id().to_be_bytes());
+        expected.extend_from_slice(&0u16.to_be_bytes());
+        expected.push(u8::from(Command::Push));
+        expected.extend_from_slice(&stream.id().to_be_bytes());
+        expected.extend_from_slice(&(addr.len() as u16).to_be_bytes());
+        expected.extend_from_slice(&addr);
+        assert_eq!(*bytes.lock().unwrap(), expected);
+
+        session.initiate_close();
+        let _ = time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn multi_frame_large_wire_batch_bypasses_encode_scratch() {
+        let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = RecordingWriter {
+            bytes: Arc::clone(&bytes),
+            writes: Arc::clone(&writes),
+            flushes: Arc::clone(&flushes),
+            vectored: false,
+        };
+        let session = Arc::new(Session::new_server(
+            tokio::io::empty(),
+            writer,
+            create_test_padding(),
+        ));
+        let (scratch_tx, mut scratch_rx) = mpsc::unbounded_channel();
+        *session.scratch_probe.lock().unwrap() = Some(scratch_tx);
+
+        let payload_len = 20 * 1024;
+        let mut wire1 = BytesMut::with_capacity(HEADER_OVERHEAD_SIZE + payload_len);
+        wire1.extend_from_slice(&[u8::from(Command::Push), 0, 0, 0, 1]);
+        wire1.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        wire1.resize(HEADER_OVERHEAD_SIZE + payload_len, 0xaa);
+        let mut wire2 = BytesMut::with_capacity(HEADER_OVERHEAD_SIZE + payload_len);
+        wire2.extend_from_slice(&[u8::from(Command::Push), 0, 0, 0, 1]);
+        wire2.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        wire2.resize(HEADER_OVERHEAD_SIZE + payload_len, 0xbb);
+
+        let w1 = wire1.freeze();
+        let w2 = wire2.freeze();
+        let mut expected = Vec::with_capacity(w1.len() + w2.len());
+        expected.extend_from_slice(&w1);
+        expected.extend_from_slice(&w2);
+
+        let p1 = session.stream_data_tx.budget.acquire_owned().await.unwrap();
+        let p2 = session.stream_data_tx.budget.acquire_owned().await.unwrap();
+        let wake = session
+            .stream_data_tx
+            .submit_data_batch(|q| {
+                q.push_back(WriteRequest::Wire {
+                    wire: w1,
+                    _permit: Some(p1),
+                    completion: None,
+                });
+                q.push_back(WriteRequest::Wire {
+                    wire: w2,
+                    _permit: Some(p2),
+                    completion: None,
+                });
+            })
+            .unwrap();
+        session.stream_data_tx.dispatch(wake);
+
+        let (_rx_sender, rx) = mpsc::unbounded_channel();
+        let (stream, _) = Stream::new(
+            1,
+            crate::session::StreamReader::new(1, rx),
+            session.stream_data_tx.clone(),
+        );
+        let flush = stream.flush_data();
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+        time::timeout(Duration::from_secs(2), flush)
+            .await
+            .expect("flush must resolve")
+            .unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(flushes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(*bytes.lock().unwrap(), expected);
+        let mut observed = false;
+        while let Ok((cap, _)) = scratch_rx.try_recv() {
+            observed = true;
+            assert!(
+                cap <= ENCODE_SCRATCH_BASELINE,
+                "large Wire frames must not grow encode_scratch (got {cap})"
+            );
+        }
+        assert!(observed);
+
+        session.initiate_close();
+        let _ = time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn skipped_flush_followed_by_rejected_frame_still_flushes_writer() {
+        struct GatedFlushWriter {
+            on_first_write: Option<tokio::sync::oneshot::Sender<()>>,
+            allow_finish: Option<tokio::sync::oneshot::Receiver<()>>,
+            flushes: Arc<std::sync::atomic::AtomicUsize>,
+            flushed_notify: Arc<tokio::sync::Notify>,
+            buf: Vec<u8>,
+        }
+
+        impl AsyncWrite for GatedFlushWriter {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                if let Some(tx) = self.on_first_write.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.allow_finish.as_mut() {
+                    match std::pin::Pin::new(rx).poll(cx) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(_) => {
+                            self.allow_finish = None;
+                        }
+                    }
+                }
+                self.buf.extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.flushes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.flushed_notify.notify_waiters();
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flushed_notify = Arc::new(tokio::sync::Notify::new());
+        let writer = GatedFlushWriter {
+            on_first_write: Some(entered_tx),
+            allow_finish: Some(release_rx),
+            flushes: Arc::clone(&flushes),
+            flushed_notify: Arc::clone(&flushed_notify),
+            buf: Vec::new(),
+        };
+        let session = Arc::new(Session::new_server(
+            tokio::io::empty(),
+            writer,
+            create_test_padding(),
+        ));
+
+        session
+            .stream_data_tx
+            .enqueue_frame(Frame::data(1, Bytes::from_static(b"batch-1")))
+            .await
+            .unwrap();
+
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+        entered_rx.await.unwrap();
+
+        // Enqueue an already-abandoned control frame while Batch 1 is mid-write
+        // so Batch 1 sees `!receiver.is_empty()` and skips its flush, then
+        // Batch 2 rejects the abandoned frame and must still flush Batch 1.
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let abandoned_write = session.stream_data_tx.write_frame_cancellable(
+            Frame::control(Command::HeartRequest, 0),
+            None,
+            Some(abandoned),
+        );
+        tokio::pin!(abandoned_write);
+        let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(abandoned_write.as_mut().poll(&mut noop_cx).is_pending());
+
+        let notified = flushed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let _ = release_tx.send(());
+
+        time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("dirty_flush must flush prior batch after follow-up frame is rejected");
+        assert!(abandoned_write.await.is_err());
+        assert_eq!(flushes.load(std::sync::atomic::Ordering::SeqCst), 1);
+
         session.initiate_close();
         let _ = time::timeout(Duration::from_secs(2), task).await;
     }
@@ -7197,18 +7573,21 @@ mod server_protocol_tests {
         drop(buffer.split_to(RECV_BUF_CHUNK - 7).freeze());
         assert_eq!(buffer.len(), 4);
 
-        prepare_recv_buffer(&mut buffer);
+        let mut spare = BytesMut::new();
+        prepare_recv_buffer(&mut buffer, &mut spare);
         assert_eq!(buffer.as_ptr(), base_ptr);
         assert_eq!(buffer.capacity(), base_cap);
 
         let mut small = BytesMut::from(&[1u8, 2, 3, 4][..]);
-        prepare_recv_buffer(&mut small);
+        let mut small_spare = BytesMut::new();
+        prepare_recv_buffer(&mut small, &mut small_spare);
         assert_eq!(small.capacity(), RECV_BUF_CHUNK);
     }
 
     #[test]
     fn shared_partial_reserve_64k_slab_reclaims_without_doubling_to_128k() {
         let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
+        let mut spare = BytesMut::new();
         buffer.resize(40_000, 0x11);
         let held = buffer.split_to(35_000).freeze();
         // Partial 32 KiB frame header + body exceeds remaining spare on the shared slab,
@@ -7223,7 +7602,7 @@ mod server_protocol_tests {
         let spare_before = buffer.capacity() - buffer.len();
         assert!(spare_before < RECV_MIN_HEADERLESS_WINDOW - buffer.len());
 
-        prepare_recv_buffer(&mut buffer);
+        prepare_recv_buffer(&mut buffer, &mut spare);
         assert_eq!(buffer.capacity(), 64 * 1024);
         drop(held);
 
@@ -7234,7 +7613,7 @@ mod server_protocol_tests {
         drop(buffer.split_to(RECV_MIN_HEADERLESS_WINDOW).freeze());
         assert_eq!(buffer.capacity(), 64 * 1024 - RECV_MIN_HEADERLESS_WINDOW);
 
-        prepare_recv_buffer(&mut buffer);
+        prepare_recv_buffer(&mut buffer, &mut spare);
         assert_eq!(buffer.as_ptr(), base_ptr);
         assert_eq!(buffer.capacity(), 64 * 1024);
     }
@@ -7242,18 +7621,53 @@ mod server_protocol_tests {
     #[test]
     fn shared_slab_packs_two_32k_frames_without_reallocating() {
         let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
+        let mut spare = BytesMut::new();
         let base_ptr = buffer.as_ptr();
         buffer.resize(RECV_MIN_HEADERLESS_WINDOW, 0x44);
         let held_first = buffer.split_to(RECV_MIN_HEADERLESS_WINDOW).freeze();
         assert_eq!(buffer.capacity(), RECV_MIN_HEADERLESS_WINDOW);
 
-        prepare_recv_buffer(&mut buffer);
+        prepare_recv_buffer(&mut buffer, &mut spare);
         assert_eq!(
             buffer.as_ptr() as usize,
             base_ptr as usize + RECV_MIN_HEADERLESS_WINDOW
         );
         assert_eq!(buffer.capacity(), RECV_MIN_HEADERLESS_WINDOW);
         drop(held_first);
+    }
+
+    #[test]
+    fn pipelined_64k_frames_ping_pong_between_two_slabs() {
+        let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
+        let mut spare = BytesMut::new();
+        let slab_a = buffer.as_ptr();
+
+        // Frame 1 consumes slab A and stays held by the downstream relay.
+        buffer.resize(64 * 1024, 0x11);
+        let frame1 = buffer.split_to(64 * 1024).freeze();
+
+        // Frame 2 cannot reclaim slab A; allocates slab B and parks slab A in spare.
+        prepare_recv_buffer(&mut buffer, &mut spare);
+        let slab_b = buffer.as_ptr();
+        assert_ne!(slab_b, slab_a);
+        assert_eq!(buffer.capacity(), RECV_BUF_CHUNK);
+        buffer.resize(64 * 1024, 0x22);
+        let frame2 = buffer.split_to(64 * 1024).freeze();
+
+        // Downstream drops frame 1; frame 3 reclaims slab A via spare with zero alloc.
+        drop(frame1);
+        prepare_recv_buffer(&mut buffer, &mut spare);
+        assert_eq!(buffer.as_ptr(), slab_a);
+        assert_eq!(buffer.capacity(), RECV_BUF_CHUNK);
+        buffer.resize(64 * 1024, 0x33);
+        let frame3 = buffer.split_to(64 * 1024).freeze();
+
+        // Downstream drops frame 2; frame 4 reclaims slab B via spare with zero alloc.
+        drop(frame2);
+        prepare_recv_buffer(&mut buffer, &mut spare);
+        assert_eq!(buffer.as_ptr(), slab_b);
+        assert_eq!(buffer.capacity(), RECV_BUF_CHUNK);
+        drop(frame3);
     }
 
     #[tokio::test]

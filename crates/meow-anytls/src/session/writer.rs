@@ -46,12 +46,13 @@ pub(crate) type WriteBudget = Arc<WriteBudgetInner>;
 
 pub(crate) struct WriteBudgetInner {
     semaphore: Arc<Semaphore>,
+    epoch: AtomicUsize,
+    observer_count: AtomicUsize,
     state: Mutex<WriteBudgetState>,
 }
 
 #[derive(Default)]
 struct WriteBudgetState {
-    epoch: usize,
     next_observer: u64,
     observers: BTreeMap<u64, WriteBudgetObserver>,
 }
@@ -66,8 +67,9 @@ impl WriteBudgetInner {
     fn new(permits: usize) -> WriteBudget {
         Arc::new(Self {
             semaphore: Arc::new(Semaphore::new(permits)),
+            epoch: AtomicUsize::new(0),
+            observer_count: AtomicUsize::new(0),
             state: Mutex::new(WriteBudgetState {
-                epoch: 0,
                 next_observer: 1,
                 observers: BTreeMap::new(),
             }),
@@ -94,7 +96,7 @@ impl WriteBudgetInner {
     }
 
     pub(crate) fn epoch(&self) -> usize {
-        self.state.lock().unwrap().epoch
+        self.epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn try_acquire_many_owned(
@@ -124,9 +126,15 @@ impl WriteBudgetInner {
     /// full request can currently be satisfied are detached; wakeup happens
     /// after the registry lock has been released.
     pub(crate) fn publish_change(&self) {
+        // SeqCst pairing with `register_observer`'s observer_count store then
+        // epoch load guarantees a concurrent registration either observes the
+        // bumped epoch (and retries) or is visible to this load.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if self.observer_count.load(Ordering::SeqCst) == 0 {
+            return;
+        }
         let waiters = {
             let mut state = self.state.lock().unwrap();
-            state.epoch = state.epoch.wrapping_add(1);
             let available = self.semaphore.available_permits();
             let closed = self.semaphore.is_closed();
             let keys = state
@@ -135,29 +143,30 @@ impl WriteBudgetInner {
                 .filter(|(_, observer)| closed || observer.needed as usize <= available)
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|id| {
-                    state
-                        .observers
-                        .remove(&id)
-                        .map(|observer| (id, observer.waker))
-                })
-                .collect::<Vec<_>>()
+            let waiters = keys
+                .into_iter()
+                .filter_map(|id| state.observers.remove(&id).map(|observer| observer.waker))
+                .collect::<Vec<_>>();
+            self.observer_count
+                .store(state.observers.len(), Ordering::Release);
+            waiters
         };
-        for (_, waker) in waiters {
+        for waker in waiters {
             waker.wake();
         }
     }
 
     fn close(&self) {
         self.semaphore.close();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let waiters = {
             let mut state = self.state.lock().unwrap();
-            state.epoch = state.epoch.wrapping_add(1);
-            std::mem::take(&mut state.observers)
+            let waiters = std::mem::take(&mut state.observers)
                 .into_values()
                 .map(|observer| observer.waker)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            self.observer_count.store(0, Ordering::Release);
+            waiters
         };
         for waker in waiters {
             waker.wake();
@@ -181,8 +190,6 @@ impl WriteBudgetInner {
             let mut state = self.state.lock().unwrap();
             if self.semaphore.is_closed() {
                 WriteObserverRegister::Closed
-            } else if state.epoch != epoch {
-                WriteObserverRegister::EpochChanged
             } else {
                 let id = if let Some(existing) = registration.as_ref() {
                     existing.id
@@ -191,7 +198,7 @@ impl WriteBudgetInner {
                     state.next_observer = state.next_observer.wrapping_add(1);
                     id
                 };
-                replaced = state.observers.insert(
+                let prev = state.observers.insert(
                     id,
                     WriteBudgetObserver {
                         needed,
@@ -199,7 +206,24 @@ impl WriteBudgetInner {
                         waker,
                     },
                 );
-                WriteObserverRegister::Registered(id)
+                // Publish non-zero observer_count BEFORE re-checking epoch so
+                // `publish_change`'s lock-free fast path cannot miss us.
+                self.observer_count
+                    .store(state.observers.len(), Ordering::SeqCst);
+                if self.epoch.load(Ordering::SeqCst) != epoch {
+                    let evicted = if let Some(prev) = prev {
+                        state.observers.insert(id, prev)
+                    } else {
+                        state.observers.remove(&id)
+                    };
+                    self.observer_count
+                        .store(state.observers.len(), Ordering::Release);
+                    replaced = evicted;
+                    WriteObserverRegister::EpochChanged
+                } else {
+                    replaced = prev;
+                    WriteObserverRegister::Registered(id)
+                }
             }
         };
         drop(replaced);
@@ -215,7 +239,13 @@ impl WriteBudgetInner {
     }
 
     fn unregister_observer(&self, id: u64) {
-        let removed = self.state.lock().unwrap().observers.remove(&id);
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let removed = state.observers.remove(&id);
+            self.observer_count
+                .store(state.observers.len(), Ordering::Release);
+            removed
+        };
         drop(removed);
     }
 
@@ -223,18 +253,20 @@ impl WriteBudgetInner {
     /// stream. Their handles still exist, so this is a wakeup rather than a
     /// budget-epoch publication.
     pub(crate) fn remove_owner_observers(&self, owner: usize) -> Vec<Waker> {
-        {
-            let mut state = self.state.lock().unwrap();
-            let keys = state
-                .observers
-                .iter()
-                .filter(|(_, observer)| observer.owner == owner)
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|id| state.observers.remove(&id).map(|observer| observer.waker))
-                .collect::<Vec<_>>()
-        }
+        let mut state = self.state.lock().unwrap();
+        let keys = state
+            .observers
+            .iter()
+            .filter(|(_, observer)| observer.owner == owner)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        let waiters = keys
+            .into_iter()
+            .filter_map(|id| state.observers.remove(&id).map(|observer| observer.waker))
+            .collect::<Vec<_>>();
+        self.observer_count
+            .store(state.observers.len(), Ordering::Release);
+        waiters
     }
 }
 
@@ -631,6 +663,7 @@ impl StreamWriter {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue_flush_marker(&self) -> Result<()> {
         self.enqueue(WriteRequest::Flush(None))
     }
@@ -675,6 +708,93 @@ impl StreamWriter {
             fin_commit: None,
         })?;
         rx.await.map_err(|_| AnyTlsError::SessionClosed)?
+    }
+
+    /// Enqueue a stream's opening `[SYN, addr, (Flush), (payload)]` sequence
+    /// under one semaphore acquire, one queue lock, and one writer wakeup so
+    /// reused sessions coalesce SYN + destination into a single TLS record.
+    pub(crate) async fn enqueue_open_frames(
+        &self,
+        syn: Frame,
+        addr: Frame,
+        payload: Option<Frame>,
+        flush_after_addr: bool,
+    ) -> Result<()> {
+        if addr.data.len() > frame_payload_cap(addr.cmd) {
+            return Err(AnyTlsError::Protocol(
+                "frame payload exceeds u16 length".into(),
+            ));
+        }
+        if let Some(ref p) = payload
+            && p.data.len() > frame_payload_cap(p.cmd)
+        {
+            return Err(AnyTlsError::Protocol(
+                "frame payload exceeds u16 length".into(),
+            ));
+        }
+        let permit_count = 2 + u32::from(payload.is_some());
+        let mut permits = self
+            .budget
+            .acquire_many_owned(permit_count)
+            .await
+            .map_err(|_| AnyTlsError::SessionClosed)?;
+        let syn_permit = permits.split(1).expect("syn permit");
+        let (addr_permit, payload_permit) = if payload.is_some() {
+            let addr_permit = permits.split(1).expect("addr permit");
+            (addr_permit, Some(permits))
+        } else {
+            (permits, None)
+        };
+
+        let closed = {
+            let mut state = self.queue.state.lock().unwrap();
+            if state.closed {
+                true
+            } else {
+                self.pending_controls.fetch_add(1, Ordering::AcqRel);
+                state.requests.push_back(WriteRequest::Frame {
+                    frame: syn,
+                    _permit: Some(syn_permit),
+                    _control: Some(ControlTicket {
+                        counter: Arc::clone(&self.pending_controls),
+                    }),
+                    completion: None,
+                    owner: None,
+                    abandoned: None,
+                    fin_commit: None,
+                });
+                state.requests.push_back(WriteRequest::Frame {
+                    frame: addr,
+                    _permit: Some(addr_permit),
+                    _control: None,
+                    completion: None,
+                    owner: None,
+                    abandoned: None,
+                    fin_commit: None,
+                });
+                if flush_after_addr {
+                    state.requests.push_back(WriteRequest::Flush(None));
+                }
+                if let Some(p) = payload {
+                    state.requests.push_back(WriteRequest::Frame {
+                        frame: p,
+                        _permit: payload_permit,
+                        _control: None,
+                        completion: None,
+                        owner: None,
+                        abandoned: None,
+                        fin_commit: None,
+                    });
+                }
+                state.ingress_seq = state.ingress_seq.wrapping_add(u64::from(permit_count));
+                false
+            }
+        };
+        if closed {
+            return Err(AnyTlsError::SessionClosed);
+        }
+        self.dispatch(WakeBits { control: true });
+        Ok(())
     }
 
     /// Fire-and-forget admission: the identical budget permit + FIFO
