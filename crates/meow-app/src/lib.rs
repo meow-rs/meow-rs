@@ -1,14 +1,15 @@
 //! CLI and service helpers for the meow-rs proxy kernel.
 //!
 //! Library surface used by the `meow` binary: systemd unit and launchd
-//! plist generation, geodata fetch, and subscription refresh. The binary
-//! wires configuration, the tunnel, listeners, DNS, and the REST API
-//! together.
+//! plist generation, geodata fetch, subscription refresh, log sanitization,
+//! and idle memory reclamation. The binary wires configuration, the tunnel,
+//! listeners, DNS, and the REST API together.
 
 #[cfg(any(target_os = "linux", test))]
 pub mod arp;
 pub mod geodata_fetch;
 pub mod log_sanitizer;
+pub mod memory_reclaim;
 pub mod subscription_refresh;
 
 /// launchd label for the macOS user agent plist.
@@ -74,12 +75,6 @@ fn check_plist_char(field: &str, value: &str) -> anyhow::Result<()> {
 ///
 /// Returns an error when a path contains characters XML 1.0 cannot
 /// represent at all (see `check_plist_char`).
-///
-/// # Arguments
-/// * `exe_path` - Absolute path to the meow binary
-/// * `config_path` - Absolute path to the installed configuration file
-/// * `work_dir` - `WorkingDirectory` for the service
-/// * `log_dir` - Directory receiving `Standard{Out,Error}Path` logs
 pub fn generate_launchd_plist(
     exe_path: &str,
     config_path: &str,
@@ -259,10 +254,6 @@ fn systemd_raw_path(field: &str, value: &str) -> anyhow::Result<String> {
 ///
 /// Returns an error when a path is not absolute/normalized or contains
 /// a character the setting cannot represent.
-///
-/// # Arguments
-/// * `exe_path` - Absolute path to the meow binary
-/// * `config_path` - Absolute path to the configuration file
 pub fn generate_systemd_unit(exe_path: &str, config_path: &str) -> anyhow::Result<String> {
     systemd_check_absolute("exe_path", exe_path)?;
     systemd_check_absolute("config_path", config_path)?;

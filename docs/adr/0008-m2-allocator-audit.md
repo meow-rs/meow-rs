@@ -406,6 +406,24 @@ than written — recording the as-built contract so the ADR stays honest:
 - `dhat-heap` still wins when both features are enabled (profiling must
   measure the system allocator).
 
+**Follow-up adjustment (issues #1156, #1171):** Linux multi-core testing
+against `v0.31.2` disproved the earlier assumption that glibc returns freed
+interior arena pages under Tokio work-stealing (64 MiB-aligned arenas pinned
+`~71 MiB` Anon against a `3.2 MiB` live heap) and showed default 2 MiB THP
+adding `~32 MiB` idle overhead plus uncollected parked-worker `xthread_free`
+queues on `mimalloc` v2:
+
+- `mimalloc` v2 (`features = ["v2", "no_thp"]`) is now **always on for all
+  Linux targets** (`musl` and `gnu`), with `alloc-mimalloc` remaining opt-in
+  on Android. `no_thp` suppresses `MADV_HUGEPAGE` before `main()`, and
+  `PR_SET_THP_DISABLE` blocks `khugepaged` on `always`-mode Linux kernels
+  unless `MIMALLOC_ALLOW_THP=1` is set.
+- `meow-app::memory_reclaim` runs an epoch-gated idle/low-traffic scavenger
+  (quiet post-burst sweep after 15 s, low-traffic backstop every 120 s when
+  throughput is `<= 1 MiB / 5 s`, suppressed during active bulk transfers and
+  benchmarks) that wakes parked Tokio workers for `mi_collect(true)` and calls
+  `malloc_trim(0)` on `linux-gnu` for C-heap arenas (BoringSSL, SQLite).
+
 No user-visible change from this ADR alone.
 
 ## Open questions deferred

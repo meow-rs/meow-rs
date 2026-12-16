@@ -4,20 +4,97 @@
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
-// mimalloc global allocator — always on for musl targets (where the stock
-// allocator retains freed pages under periodic churn — health probes,
-// provider rebuilds — and RSS ratchets upward over long uptimes); opt-in
-// elsewhere via --features alloc-mimalloc. The cfg mirrors the split
-// target-gated deps in Cargo.toml: musl carries the dep unconditionally,
-// other linux/android targets only under the feature (RFC 2957 — the
-// feature alone never activates an inactive platform dep).
+// mimalloc global allocator — always on for Linux (musl and gnu) to avoid both
+// musl's churn-ratchet (#911) and glibc's multi-arena interior fragmentation
+// under Tokio work-stealing (#1171); opt-in on Android via --features
+// alloc-mimalloc. Mirrors the target-gated deps in Cargo.toml (RFC 2957).
 #[cfg(all(
     not(feature = "dhat-heap"),
-    any(target_os = "linux", target_os = "android"),
-    any(feature = "alloc-mimalloc", target_env = "musl")
+    any(
+        target_os = "linux",
+        all(target_os = "android", feature = "alloc-mimalloc")
+    )
 ))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(
+    not(feature = "dhat-heap"),
+    any(
+        target_os = "linux",
+        all(target_os = "android", feature = "alloc-mimalloc")
+    )
+))]
+fn reclaim_mimalloc_worker() {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `mi_collect` is exported by the linked `libmimalloc-sys` static
+    // library and operates strictly on the calling thread's mimalloc heap.
+    unsafe { mi_collect(true) };
+}
+
+#[cfg(all(not(feature = "dhat-heap"), target_os = "linux", target_env = "gnu"))]
+fn reclaim_glibc_c_heap() {
+    extern "C" {
+        fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is a standard glibc call returning interior
+    // free pages in C arenas (BoringSSL, SQLite) to the OS.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "returns None on non-Linux or dhat-heap builds"
+)]
+fn build_memory_reclaimer() -> Option<meow_app::memory_reclaim::MemoryReclaimer> {
+    #[cfg(all(
+        not(feature = "dhat-heap"),
+        any(
+            target_os = "linux",
+            all(target_os = "android", feature = "alloc-mimalloc")
+        )
+    ))]
+    {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let after_workers: Option<fn()> = Some(reclaim_glibc_c_heap);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let after_workers: Option<fn()> = None;
+        Some(meow_app::memory_reclaim::MemoryReclaimer::new(
+            reclaim_mimalloc_worker,
+            after_workers,
+        ))
+    }
+    #[cfg(not(all(
+        not(feature = "dhat-heap"),
+        any(
+            target_os = "linux",
+            all(target_os = "android", feature = "alloc-mimalloc")
+        )
+    )))]
+    {
+        None
+    }
+}
+
+/// Disable transparent huge pages for this process on Linux unless the operator
+/// explicitly requested `MIMALLOC_ALLOW_THP=1`. `mimalloc`'s `no_thp` feature
+/// suppresses `MADV_HUGEPAGE` (covering `madvise`-mode kernels), while
+/// `PR_SET_THP_DISABLE` also blocks `khugepaged` on `always`-mode kernels.
+fn disable_linux_thp_default() {
+    #[cfg(all(target_os = "linux", not(feature = "dhat-heap")))]
+    {
+        if std::env::var_os("MIMALLOC_ALLOW_THP").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            // SAFETY: `PR_SET_THP_DISABLE` takes a boolean flag and trailing zeroes.
+            unsafe {
+                let _ = libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+            }
+        }
+    }
+}
 
 use anyhow::Context as _;
 use anyhow::Result;
@@ -244,6 +321,8 @@ fn main() -> Result<()> {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
 
+    disable_linux_thp_default();
+
     // nyanpasu uses -v to query version (mihomo format)
     if std::env::args_os().any(|a| a == "-v") {
         println!("Meow Meta {}", env!("MEOW_VERSION"));
@@ -276,7 +355,6 @@ fn main() -> Result<()> {
         eprintln!("warning: --ext-ctl-routing-mark is not supported and will be ignored");
     }
 
-    // Handle subcommands before initializing logging/runtime
     if let Some(cmd) = &args.command {
         return handle_subcommand(cmd, &args);
     }
@@ -286,7 +364,6 @@ fn main() -> Result<()> {
 
 #[allow(clippy::unnecessary_wraps)] // WindowsService arm uses `?`
 fn init_logging(target: &LogTarget) -> Result<Logging> {
-    // Initialize logging + log broadcast channel for GET /logs WebSocket.
     // LogBroadcastLayer sits on its own TRACE filter so it receives ALL events
     // (including DEBUG/TRACE) regardless of the fmt layer's EnvFilter. This
     // ensures GET /logs?level=debug works even when the console/file filter is
@@ -431,7 +508,6 @@ fn run_application(
     result
 }
 
-// The "remedy" tail shared by the failure warnings below.
 #[cfg(unix)]
 const NOFILE_REMEDY: &str =
     "raise via ulimit -n / launchd SoftResourceLimits / systemd LimitNOFILE";
@@ -546,7 +622,6 @@ fn run_application_inner(
         meow_common::set_home_dir(std::path::PathBuf::from(dir));
     }
 
-    // Load config
     let config_path = if let Some(dir) = &args.directory {
         let config = std::path::Path::new(&args.config);
         if config.is_absolute() {
@@ -600,10 +675,13 @@ fn run_application_inner(
         return Ok(());
     }
 
-    // Run the async runtime
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let reclaimer = build_memory_reclaimer();
+    let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
+    runtime_builder.enable_all();
+    if let Some(ref reclaimer) = reclaimer {
+        runtime_builder.on_thread_park(reclaimer.park_hook());
+    }
+    let runtime = runtime_builder.build()?;
 
     runtime.block_on(async move {
         let early_binding: EarlyOutboundBinding;
@@ -706,7 +784,6 @@ fn run_application_inner(
         // Set once the config built; PUT /configs re-applies it on commit.
         meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
 
-        // Apply CLI overrides to the loaded config.
         if let Some(secret) = file_secret {
             config.api.secret = Some(secret);
             info!("API secret overridden by --secret-file");
@@ -757,6 +834,7 @@ fn run_application_inner(
             shutdown,
             on_ready,
             early_binding,
+            reclaimer,
         )
         .await
     })
@@ -1004,8 +1082,7 @@ fn parse_config_string(cs: &str) -> anyhow::Result<meow_config::raw::RawConfig> 
         .map_err(|e| anyhow::anyhow!("--config-string: invalid base64: {e}"))?;
     let yaml = String::from_utf8(bytes)
         .map_err(|e| anyhow::anyhow!("--config-string: invalid UTF-8: {e}"))?;
-    // Parity with `load_raw_config`: a UTF-8 BOM must not break parsing —
-    // libyaml otherwise reports a misleading "more than one document".
+    // Parity with `load_raw_config`: strip a leading UTF-8 BOM before YAML parsing.
     let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(&yaml);
     meow_config::parse_raw_yaml(yaml).map_err(|e| anyhow::anyhow!("--config-string: {e}"))
 }
@@ -1087,11 +1164,10 @@ async fn run(
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
     early_binding: EarlyOutboundBinding,
+    reclaimer: Option<meow_app::memory_reclaim::MemoryReclaimer>,
 ) -> Result<()> {
-    // Keep raw config in shared state for runtime mutations
     let raw_config = Arc::new(RwLock::new(config.raw.clone()));
 
-    // Wrap proxy providers in a DashMap for concurrent access.
     let proxy_providers: Arc<DashMap<String, Arc<ProxyProvider>>> = {
         let map = DashMap::new();
         for (name, provider) in config.proxy_providers {
@@ -1100,7 +1176,6 @@ async fn run(
         Arc::new(map)
     };
 
-    // Rule providers in shared state for runtime refresh and API exposure.
     let rule_providers = Arc::new(RwLock::new(config.rule_providers));
 
     // Install the configured resolver as the global host-resolver hook used
@@ -1144,7 +1219,6 @@ async fn run(
         meow_common::clear_host_resolver();
     }
 
-    // Create the tunnel (core routing engine)
     // Share the DNS config's resolver slot so runtime `set_resolver` swaps
     // reach the map's DIRECT adapters built from this slot (issue #514).
     let tunnel = Tunnel::new_with_slot(Arc::clone(&config.dns.resolver_slot));
@@ -1194,6 +1268,12 @@ async fn run(
         config.dialer_registry,
     );
     tunnel.spawn_background_tasks();
+    let _reclaim_guard = reclaimer.as_ref().map(|r| {
+        r.spawn_scavenger(
+            Arc::downgrade(tunnel.statistics()),
+            meow_app::memory_reclaim::ScavengerPolicy::default(),
+        )
+    });
 
     // `dns.respect-rules`: hand the resolver generation its rule-routed
     // dialer directly (listeners and API routes are not yet running).
@@ -1205,16 +1285,14 @@ async fn run(
         );
     }
 
-    // Spawn periodic health checks for fallback / url-test proxy groups.
-    // The supervisor lives on the tunnel so config reloads can reconcile
-    // the task set (issue #514).
+    // The health-check supervisor lives on the tunnel so config reloads can
+    // reconcile the task set (issue #514).
     tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs(
         config.raw.proxy_groups.as_deref().unwrap_or(&[]),
     ));
 
-    // Start DNS server if configured. The handle is shared with the API
-    // layer so `PUT /configs` can hot-swap the resolver or rebind on a
-    // `dns.listen` change (issue #514).
+    // The DNS server handle is shared with the API layer so `PUT /configs` can
+    // hot-swap the resolver or rebind on a `dns.listen` change (issue #514).
     let dns_server_handle = Arc::new(parking_lot::RwLock::new(None));
     if let Some(listen_addr) = config.dns.listen_addr {
         let dns_server = DnsServer::new(Arc::clone(&config.dns.resolver), listen_addr);
@@ -1271,7 +1349,6 @@ async fn run(
     // start at all over a third-party feed being down.
     meow_config::proxy_provider::spawn_deferred_initial_fetches(&proxy_providers);
 
-    // Start subscription background refresh task
     {
         let raw_config = Arc::clone(&raw_config);
         let tunnel = tunnel.clone();
@@ -1342,9 +1419,8 @@ async fn run(
         });
     }
 
-    // Spawn geodata auto-update task if enabled. `geo_needs` is the
-    // startup snapshot of which DBs the config references — the tick
-    // refreshes only those.
+    // `geo_needs` is the startup snapshot of which DBs the config references —
+    // the tick refreshes only those.
     if config.geodata.auto_update {
         let geodata = config.geodata.clone();
         let geo_needs = config.geo_needs;
@@ -1371,7 +1447,6 @@ async fn run(
         });
     }
 
-    // Build shared SnifferRuntime from config (once per startup).
     let sniffer_runtime = Arc::new(SnifferRuntime::new(config.sniffer));
     let auth = config.auth;
     // Suppress unused-variable warnings: sniffer_runtime and auth are
@@ -1382,10 +1457,10 @@ async fn run(
     #[cfg(feature = "listener-tun")]
     let mut early_binding = early_binding;
 
-    // Start listeners. Bind before spawning the accept loops so a `port: 0`
-    // (ephemeral) listener resolves to its OS-assigned port up front; the
-    // resolved ports are patched into `named_listeners`, which feeds the
-    // startup logs and the API snapshot (`GET /listeners`) below.
+    // Bind before spawning the accept loops so a `port: 0` (ephemeral) listener
+    // resolves to its OS-assigned port up front; the resolved ports are patched
+    // into `named_listeners`, which feeds the startup logs and the API snapshot
+    // (`GET /listeners`) below.
     use meow_config::ListenerSpec;
 
     let mut named_listeners = config.listeners.named.clone();
@@ -1850,9 +1925,9 @@ async fn run(
         }
     }
 
-    // Start REST API if configured. Runs after the listener bind phase so the
-    // `GET /listeners` snapshot reports OS-assigned ports for `port: 0`
-    // (ephemeral) listeners rather than the configured `0`.
+    // Runs after the listener bind phase so the `GET /listeners` snapshot
+    // reports OS-assigned ports for `port: 0` (ephemeral) listeners rather than
+    // the configured `0`.
     let mut controller_file = None;
     // Owns the `external-controller-unix` socket-path cleanup for the
     // daemon's lifetime — declared out here so the guard drops at shutdown,
@@ -2149,8 +2224,10 @@ async fn run(
         on_ready()?;
     }
     info!("meow-rs is running");
+    if let Some(ref reclaimer) = reclaimer {
+        reclaimer.reclaim_current_thread_and_c_heap();
+    }
 
-    // Wait for shutdown signal
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
     ntp_supervisor.shutdown().await;
