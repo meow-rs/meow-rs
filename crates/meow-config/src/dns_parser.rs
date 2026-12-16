@@ -2,7 +2,7 @@ use crate::raw::{RawConfig, RawHosts};
 use crate::rule_provider::RuleProvider;
 use crate::DnsConfig;
 use meow_common::DnsMode;
-use meow_dns::fakeip::{FileStore, MemoryStore, Pool, Skipper, SkipperMode, Store};
+use meow_dns::fakeip::{DomainMatcher, FileStore, MemoryStore, Pool, Skipper, SkipperMode, Store};
 use meow_dns::resolver::{
     FallbackFilter, HostEntry, NameserverPolicy, NameserverPolicyMatcher, PolicyEntry,
 };
@@ -587,7 +587,8 @@ async fn parse_dns_with_system_hosts(
         // once for both family pools so a spelling flip can't leave v4/v6
         // disagreeing about persistence (issue #974).
         let persist = crate::resolve_profile(raw).store_fake_ip;
-        install_fakeip(&mut resolver, dns, cache_dir, prior, strict, persist).await?;
+        let skipper = build_fakeip_skipper(dns, geosite.as_ref(), rule_providers, strict)?;
+        install_fakeip(&mut resolver, dns, cache_dir, prior, persist).await?;
         if let Some(range) = &dns.fake_ip_range6 {
             let prefix: ipnet::Ipv6Net = range.parse().map_err(|e| {
                 anyhow::anyhow!("dns.fake-ip-range6 '{range}' is not a valid IPv6 CIDR: {e}")
@@ -600,8 +601,9 @@ async fn parse_dns_with_system_hosts(
             }
             let mut v6 = dns.clone();
             v6.fake_ip_range = Some(prefix.to_string());
-            install_fakeip(&mut resolver, &v6, cache_dir, prior, strict, persist).await?;
+            install_fakeip(&mut resolver, &v6, cache_dir, prior, persist).await?;
         }
+        resolver.set_fakeip_skipper(skipper);
     } else {
         // Dead-key observability for the fake-IP ranges: a user who pairs
         // them with `enhanced-mode: redir-host` (or a typo) otherwise gets a
@@ -639,12 +641,173 @@ async fn parse_dns_with_system_hosts(
     })
 }
 
+/// Build the fake-IP skipper: plain domain patterns feed the trie while
+/// `rule-set:` / `geosite:` entries compile into matcher closures, matching
+/// mihomo's `parseDomain` domain-set imports (comma-separated names;
+/// provider names are case-sensitive; `rule-set:` must be domain/classical).
+fn build_fakeip_skipper(
+    dns: &crate::raw::RawDns,
+    geosite: Option<&Arc<meow_rules::geosite::GeositeDB>>,
+    rule_providers: &HashMap<String, Arc<RuleProvider>>,
+    strict: bool,
+) -> Result<Skipper, anyhow::Error> {
+    let patterns = dns.fake_ip_filter.as_deref().unwrap_or(&[]);
+    let skipper_mode = match dns.fake_ip_filter_mode.as_deref() {
+        Some("whitelist") | Some("white-list") => SkipperMode::WhiteList,
+        Some("blacklist") | Some("black-list") | None => SkipperMode::BlackList,
+        Some(other) => {
+            warn!(
+                "dns.fake-ip-filter-mode '{}' unknown; using 'blacklist'",
+                other
+            );
+            SkipperMode::BlackList
+        }
+    };
+
+    let mut domain_patterns = Vec::new();
+    let mut matchers: Vec<DomainMatcher> = Vec::new();
+    let mut warned_missing_geosite = false;
+    let mut warned_unsupported_prefix = false;
+    for raw in patterns {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.starts_with("rule-set:") || lower.starts_with("geosite:") {
+            let expanded_keys = expand_policy_keys(raw);
+            if expanded_keys.is_empty() {
+                if strict {
+                    anyhow::bail!(
+                        "dns.fake-ip-filter: '{raw}' has no domain-set names (strict mode)"
+                    );
+                }
+                warn!("dns.fake-ip-filter: '{raw}' has no domain-set names; skipping");
+                continue;
+            }
+            for expanded in expanded_keys {
+                let expanded_lower = expanded.to_ascii_lowercase();
+                if expanded_lower.starts_with("geosite:") {
+                    let category = expanded["geosite:".len()..].trim();
+                    // `geosite:@cn` has no base category, so `resolve_keys`
+                    // reports it as an absent bucket. That is a config defect,
+                    // not a DB gap — surface it instead of silently no-matching.
+                    let base = category.split('@').next().unwrap_or("").trim();
+                    if base.is_empty() {
+                        if strict {
+                            anyhow::bail!(
+                                "dns.fake-ip-filter: 'geosite:{category}' has an empty \
+                                 category (strict mode)"
+                            );
+                        }
+                        warn!(
+                            "dns.fake-ip-filter: 'geosite:{category}' has an empty category; \
+                             skipping"
+                        );
+                        matchers.push(Arc::new(|_| false));
+                        continue;
+                    }
+                    let Some(db) = geosite else {
+                        if strict {
+                            anyhow::bail!(
+                                "dns.fake-ip-filter: 'geosite:{category}' requires a loaded \
+                                 geosite DB (strict mode); set `geodata:` / fix the database \
+                                 files, or drop the entry"
+                            );
+                        }
+                        if !warned_missing_geosite {
+                            warn!(
+                                "dns.fake-ip-filter: geosite: entries require a loaded geosite \
+                                 DB; skipping geosite entries"
+                            );
+                            warned_missing_geosite = true;
+                            // An unloaded DB no-matches every `geosite:` entry.
+                            // Keep that as a configured-but-never-matching
+                            // filter entry: a whitelist whose only entries are
+                            // unloaded buckets must stay "matches nothing", not
+                            // collapse into an empty filter that fakes every
+                            // host until the background retry lands the DB.
+                            matchers.push(Arc::new(|_| false));
+                        }
+                        continue;
+                    };
+                    let category_lower = category.to_ascii_lowercase();
+                    let Some(keys) = db.resolve_keys(&category_lower) else {
+                        // A valid entry naming a bucket absent from the DB can
+                        // never match, but it still counts as a configured
+                        // filter entry for whitelist-mode emptiness checks.
+                        matchers.push(Arc::new(|_| false));
+                        continue;
+                    };
+                    let db = Arc::clone(db);
+                    matchers.push(Arc::new(move |domain: &str| {
+                        keys.iter().all(|key| db.lookup_resolved(key, domain))
+                    }));
+                    continue;
+                }
+
+                // Provider names are case-sensitive — extract from the
+                // original-case expanded key, not `expanded_lower`.
+                let name = expanded["rule-set:".len()..].trim();
+                let provider = rule_providers.get(name).ok_or_else(|| {
+                    anyhow::anyhow!("dns.fake-ip-filter: not found rule-set: {name}")
+                })?;
+                match provider.behavior {
+                    RuleSetBehavior::IpCidr => {
+                        anyhow::bail!(
+                            "dns.fake-ip-filter: rule-set '{name}' behavior is IpCidr, \
+                             expected domain or classical"
+                        );
+                    }
+                    RuleSetBehavior::Classical => {
+                        warn!(
+                            "dns.fake-ip-filter: rule-set '{name}' is classical; \
+                             only domain rules within it will be matched"
+                        );
+                    }
+                    RuleSetBehavior::Domain => {}
+                }
+                let provider = Arc::clone(provider);
+                matchers.push(Arc::new(move |domain: &str| {
+                    provider.matches_domain(domain)
+                }));
+            }
+            continue;
+        }
+        if lower.contains(':') {
+            // A misspelled or unsupported prefix would otherwise land in the
+            // trie as a dead literal hostname; mirror `nameserver-policy`.
+            if strict {
+                anyhow::bail!(
+                    "dns.fake-ip-filter: unsupported prefixed key '{raw}' (strict mode); \
+                     supported prefixes: geosite:, rule-set:"
+                );
+            }
+            if !warned_unsupported_prefix {
+                warn!(
+                    "dns.fake-ip-filter: unsupported prefixed patterns containing ':' \
+                     will be skipped"
+                );
+                warned_unsupported_prefix = true;
+            }
+            continue;
+        }
+        // Dead trie keys by the same shape as `hosts:` — an empty label
+        // strands an unreachable node, and an all-dots/prefix-only body is
+        // refused by `Skipper`'s own insert (issue #822 shape). Surface
+        // both rather than let the entry sit silently dead.
+        check_domain_key("dns.fake-ip-filter", raw, strict)?;
+        domain_patterns.push(raw.clone());
+    }
+
+    Ok(Skipper::with_matchers(
+        &domain_patterns,
+        skipper_mode,
+        matchers,
+    ))
+}
+
 async fn install_fakeip(
     resolver: &mut Resolver,
     dns: &crate::raw::RawDns,
     cache_dir: Option<&std::path::Path>,
     prior: Option<&Resolver>,
-    strict: bool,
     // The profile-resolved persistence flag — `profile.store-fake-ip`
     // already folded over `dns.store-fake-ip` by the caller (issue #974).
     persist: bool,
@@ -721,28 +884,6 @@ async fn install_fakeip(
         ipnet::IpNet::V4(_) => resolver.set_fakeip_v4(pool),
         ipnet::IpNet::V6(_) => resolver.set_fakeip_v6(pool),
     }
-
-    // Skipper: fake-ip-filter patterns + optional fake-ip-filter-mode.
-    let patterns = dns.fake_ip_filter.clone().unwrap_or_default();
-    for p in &patterns {
-        // Dead trie keys by the same shape as `hosts:` — an empty label
-        // strands an unreachable node, and an all-dots/prefix-only body is
-        // refused by `Skipper`'s own insert (issue #822 shape). Surface
-        // both rather than let the entry sit silently dead.
-        check_domain_key("dns.fake-ip-filter", p, strict)?;
-    }
-    let skipper_mode = match dns.fake_ip_filter_mode.as_deref() {
-        Some("whitelist") | Some("white-list") => SkipperMode::WhiteList,
-        Some("blacklist") | Some("black-list") | None => SkipperMode::BlackList,
-        Some(other) => {
-            warn!(
-                "dns.fake-ip-filter-mode '{}' unknown; using 'blacklist'",
-                other
-            );
-            SkipperMode::BlackList
-        }
-    };
-    resolver.set_fakeip_skipper(Skipper::new(&patterns, skipper_mode));
     Ok(())
 }
 
@@ -955,7 +1096,9 @@ pub fn dns_needs_rule_providers(raw: &crate::raw::RawConfig) -> bool {
         .any(|key| key.to_ascii_lowercase().starts_with("rule-set:"))
 }
 
-/// Domain conditions that require candidate-generation provider/geosite state.
+/// Domain conditions that require candidate-generation provider/geosite state
+/// (`nameserver-policy`, `proxy-server-nameserver-policy`, `response-rules`,
+/// and active `fake-ip-filter` domain-set imports).
 pub(crate) fn dns_policy_keys(raw: &crate::raw::RawConfig) -> impl Iterator<Item = &str> {
     raw.dns.iter().flat_map(|dns| {
         dns.nameserver_policy
@@ -968,7 +1111,24 @@ pub(crate) fn dns_policy_keys(raw: &crate::raw::RawConfig) -> impl Iterator<Item
                     .flatten()
                     .map(|rule| rule.matcher.as_str()),
             )
+            .chain(
+                active_fake_ip_filter(raw)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            )
     })
+}
+
+/// `fake-ip-filter` is only built when DNS is enabled and the resolver runs in
+/// fake-IP mode; in every other mode its domain-set imports are dead config
+/// and must not trigger provider/geosite discovery or resolver rebuilds.
+fn active_fake_ip_filter(raw: &RawConfig) -> Option<&[String]> {
+    let dns = raw.dns.as_ref()?;
+    if !dns.enable.unwrap_or(false) || dns.enhanced_mode.as_deref() != Some("fake-ip") {
+        return None;
+    }
+    dns.fake_ip_filter.as_deref()
 }
 
 /// Like mihomo, this map is inert without an enabled, dedicated node resolver.
@@ -4497,6 +4657,444 @@ mod tests {
         .err()
         .expect("strict must hard-error on an empty label");
         assert!(err.to_string().contains("empty label"), "got: {err}");
+    }
+
+    #[test]
+    fn fake_ip_filter_domain_sets_count_as_provider_and_geosite_refs() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter:\n    - 'rule-set:ads,private,cn'\n    - 'geosite:cn'\n",
+        )
+        .unwrap();
+        assert!(dns_needs_rule_providers(&raw));
+        let keys: Vec<&str> = dns_policy_keys(&raw).collect();
+        assert!(keys.contains(&"rule-set:ads,private,cn"), "{keys:?}");
+        assert!(keys.contains(&"geosite:cn"), "{keys:?}");
+    }
+
+    #[test]
+    fn fake_ip_filter_domain_sets_ignored_unless_fake_ip_active() {
+        for yaml in [
+            "dns:\n  enable: true\n  enhanced-mode: normal\n  nameserver: [223.5.5.5]\n  fake-ip-filter:\n    - 'rule-set:ads'\n    - 'geosite:cn'\n",
+            "dns:\n  enable: true\n  enhanced-mode: redir-host\n  nameserver: [223.5.5.5]\n  fake-ip-filter:\n    - 'rule-set:ads'\n    - 'geosite:cn'\n",
+            "dns:\n  enable: false\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter:\n    - 'rule-set:ads'\n    - 'geosite:cn'\n",
+        ] {
+            let raw: RawConfig = serde_saphyr::from_str(yaml).unwrap();
+            assert!(
+                !dns_needs_rule_providers(&raw),
+                "dead fake-ip-filter must not require rule providers: {yaml}"
+            );
+            assert!(
+                !crate::dns_policy_uses_geosite(&raw),
+                "dead fake-ip-filter must not require geosite: {yaml}"
+            );
+            assert_eq!(
+                dns_policy_keys(&raw).count(),
+                0,
+                "dead fake-ip-filter keys must not be scanned: {yaml}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_rule_set_skips_fake_ip_end_to_end() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter:\n    - 'rule-set:ads,private,cn'\n",
+        )
+        .unwrap();
+        let providers = inline_rule_providers(&[
+            ("ads", "domain", vec!["ads.example".to_string()]),
+            ("private", "domain", vec!["+.lan".to_string()]),
+            ("cn", "domain", vec!["cn.example".to_string()]),
+        ]);
+        let dns = parse_dns(&raw, None, None, &HashMap::new(), None, &providers, None)
+            .await
+            .unwrap();
+        for host in ["ads.example", "x.lan", "lan", "cn.example"] {
+            assert!(
+                !dns.resolver.fake_ip_active_for(host),
+                "{host} must bypass fake-ip"
+            );
+        }
+        assert!(dns.resolver.fake_ip_active_for("example.com"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_rule_set_whitelist_keeps_members_fake() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter: ['rule-set:keep']\n",
+        )
+        .unwrap();
+        let providers =
+            inline_rule_providers(&[("keep", "domain", vec!["keep.example".to_string()])]);
+        let dns = parse_dns(&raw, None, None, &HashMap::new(), None, &providers, None)
+            .await
+            .unwrap();
+        assert!(dns.resolver.fake_ip_active_for("keep.example"));
+        assert!(!dns.resolver.fake_ip_active_for("other.example"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_rule_set_classical_matches_domain_rules() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['rule-set:cls']\n",
+        )
+        .unwrap();
+        let providers = inline_rule_providers(&[(
+            "cls",
+            "classical",
+            vec!["DOMAIN-SUFFIX,example.com".to_string()],
+        )]);
+        let dns = parse_dns(&raw, None, None, &HashMap::new(), None, &providers, None)
+            .await
+            .unwrap();
+        assert!(!dns.resolver.fake_ip_active_for("mail.example.com"));
+        assert!(dns.resolver.fake_ip_active_for("example.org"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_rule_set_rejects_missing_and_ipcidr_providers() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['rule-set:missing']\n",
+        )
+        .unwrap();
+        let err = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("missing rule-set provider must fail");
+        assert!(err.to_string().contains("not found rule-set"), "{err}");
+
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['rule-set:ips']\n",
+        )
+        .unwrap();
+        let providers = inline_rule_providers(&[("ips", "ipcidr", vec!["10.0.0.0/8".to_string()])]);
+        let err = parse_dns(&raw, None, None, &HashMap::new(), None, &providers, None)
+            .await
+            .err()
+            .expect("ipcidr rule-set must fail");
+        assert!(err.to_string().contains("IpCidr"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_rejects_unknown_scheme_prefix() {
+        let lenient: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['ruleset:ads']\n",
+        )
+        .unwrap();
+        let cap = WarnCapture::start();
+        let dns = parse_dns(
+            &lenient,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let warns = cap.take();
+        assert!(
+            warns.contains("unsupported prefixed"),
+            "lenient mode must warn about a dead prefixed entry, got: {warns}"
+        );
+        assert!(dns.resolver.fake_ip_active_for("example.com"));
+
+        let strict: RawConfig = serde_saphyr::from_str(
+            "strict: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['ruleset:ads']\n",
+        )
+        .unwrap();
+        let err = parse_dns(
+            &strict,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("strict mode must reject an unsupported prefix");
+        assert!(
+            err.to_string()
+                .contains("unsupported prefixed key 'ruleset:ads'"),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("supported prefixes: geosite:, rule-set:"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_geosite_pre_resolves_case_and_attrs() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['geosite:CN,category-ads@cn']\n",
+        )
+        .unwrap();
+        let mut db = meow_rules::geosite::GeositeDB::empty();
+        db.insert("cn", "example.cn");
+        db.insert("category-ads@cn", "ads.example.cn");
+        let db = Arc::new(db);
+        let dns = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            Some(db),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!dns.resolver.fake_ip_active_for("example.cn"));
+        assert!(!dns.resolver.fake_ip_active_for("ads.example.cn"));
+        assert!(dns.resolver.fake_ip_active_for("example.com"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_geosite_absent_bucket_keeps_whitelist_filter_live() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter: ['geosite:missing']\n",
+        )
+        .unwrap();
+        let db = Arc::new(meow_rules::geosite::GeositeDB::empty());
+        let cap = WarnCapture::start();
+        let dns = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            Some(db),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let warns = cap.take();
+        assert!(
+            !warns.contains("bypasses ALL hosts"),
+            "a configured geosite entry must not look like an empty filter: {warns}"
+        );
+        // Whitelist mode with a configured entry that matches nothing skips
+        // fake-IP for every host rather than inverting to fake-IP for all.
+        assert!(!dns.resolver.fake_ip_active_for("example.com"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_geosite_unloaded_db_keeps_whitelist_filter_live() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter: ['geosite:cn']\n",
+        )
+        .unwrap();
+        // Lenient mode, geosite DB not loaded yet (cold start before
+        // `missing_geosite_retry_loop` lands it).
+        let cap = WarnCapture::start();
+        let dns = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let warns = cap.take();
+        assert!(
+            !warns.contains("bypasses ALL hosts"),
+            "an unloaded geosite entry must not look like an empty filter: {warns}"
+        );
+        // An unloaded DB no-matches, so whitelist mode keeps fake-IP for
+        // nothing — it must not invert into fake-IP for every host.
+        assert!(!dns.resolver.fake_ip_active_for("example.com"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_geosite_empty_base_category_warns_and_errors_strict() {
+        let mut db = meow_rules::geosite::GeositeDB::empty();
+        db.insert("cn", "example.cn");
+        let db = Arc::new(db);
+
+        let lenient: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['geosite:@cn']\n",
+        )
+        .unwrap();
+        let cap = WarnCapture::start();
+        let dns = parse_dns(
+            &lenient,
+            None,
+            None,
+            &HashMap::new(),
+            Some(Arc::clone(&db)),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let warns = cap.take();
+        assert!(
+            warns.contains("empty category"),
+            "an empty base category must be surfaced, got: {warns}"
+        );
+        // The entry still counts as configured-but-never-matching.
+        assert!(dns.resolver.fake_ip_active_for("example.cn"));
+
+        let whitelist: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter: ['geosite:@cn']\n",
+        )
+        .unwrap();
+        let cap = WarnCapture::start();
+        let dns = parse_dns(
+            &whitelist,
+            None,
+            None,
+            &HashMap::new(),
+            Some(Arc::clone(&db)),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let warns = cap.take();
+        assert!(
+            !warns.contains("bypasses ALL hosts"),
+            "an empty base category must not collapse the filter: {warns}"
+        );
+        assert!(!dns.resolver.fake_ip_active_for("example.cn"));
+
+        let strict: RawConfig = serde_saphyr::from_str(
+            "strict: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['geosite:@cn']\n",
+        )
+        .unwrap();
+        let err = parse_dns(
+            &strict,
+            None,
+            None,
+            &HashMap::new(),
+            Some(db),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("strict mode must reject an empty base category");
+        assert!(err.to_string().contains("empty category"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_rule_set_follows_live_provider_refresh() {
+        use crate::raw::RawRuleProvider;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.yaml");
+        std::fs::write(&path, "payload:\n  - 'old.example.com'\n").unwrap();
+        let raw_providers = HashMap::from([(
+            "live".to_string(),
+            RawRuleProvider {
+                provider_type: "file".to_string(),
+                behavior: "domain".to_string(),
+                format: None,
+                url: None,
+                path: Some(path.to_string_lossy().to_string()),
+                interval: None,
+                proxy: None,
+                header: None,
+                payload: None,
+                extra: Default::default(),
+            },
+        )]);
+        let providers = crate::rule_provider::load_providers(
+            &raw_providers,
+            Some(dir.path()),
+            &meow_rules::ParserContext::empty(),
+            None,
+            false,
+        )
+        .expect("file provider loads");
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['rule-set:live']\n",
+        )
+        .unwrap();
+        let dns = parse_dns(&raw, None, None, &HashMap::new(), None, &providers, None)
+            .await
+            .unwrap();
+        assert!(!dns.resolver.fake_ip_active_for("old.example.com"));
+        assert!(dns.resolver.fake_ip_active_for("new.example.com"));
+
+        std::fs::write(&path, "payload:\n  - 'new.example.com'\n").unwrap();
+        providers["live"].refresh().await.expect("refresh succeeds");
+        assert!(dns.resolver.fake_ip_active_for("old.example.com"));
+        assert!(!dns.resolver.fake_ip_active_for("new.example.com"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_geosite_matches_loaded_db_and_strict_requires_it() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['geosite:CN,private']\n",
+        )
+        .unwrap();
+        let mut db = meow_rules::geosite::GeositeDB::empty();
+        db.insert("cn", "example.cn");
+        db.insert("private", "lan");
+        let db = Arc::new(db);
+        let dns = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            Some(db),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!dns.resolver.fake_ip_active_for("example.cn"));
+        assert!(!dns.resolver.fake_ip_active_for("lan"));
+        assert!(dns.resolver.fake_ip_active_for("example.com"));
+
+        // Lenient mode without a loaded geosite DB skips the entry; strict
+        // mode refuses the dead config instead.
+        let dns = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(dns.resolver.fake_ip_active_for("example.cn"));
+
+        let strict_raw: RawConfig = serde_saphyr::from_str(
+            "strict: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['geosite:cn']\n",
+        )
+        .unwrap();
+        let err = parse_dns(
+            &strict_raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("strict geosite filter without DB must fail");
+        assert!(err.to_string().contains("geosite"), "{err}");
     }
 
     // --- nameserver-policy `#PROXY` fragments -----------------------------

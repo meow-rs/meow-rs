@@ -10,10 +10,11 @@
 //!   semantics (per-family bucket, host↔ip bidirectional, cursor + cycle
 //!   sentinel survive restart) are identical.
 //! - `Skipper` uses our `DomainTrie` (which already supports `+.suffix`,
-//!   `*.suffix`, exact match) rather than the upstream `DomainMatcher` slice.
-//! - The full "rules-mode" skipper (`UseFakeIP` / `UseRealIP` action constants)
-//!   is not implemented — the BlackList domain-trie path is what every real
-//!   config uses. WhiteList mode is supported.
+//!   `*.suffix`, exact match) for plain patterns, plus matcher closures for
+//!   mihomo's `rule-set:` / `geosite:` domain-set imports.
+//! - The full "rules-mode" skipper (`fake-ip-filter-mode: rule` with
+//!   `UseFakeIP` / `UseRealIP` ordered rules) is not implemented — the
+//!   BlackList/WhiteList paths (with domain-set imports) are supported.
 //!
 //! Invariants preserved from upstream:
 //! - `.0` (network), `.1` (gateway), `.2`, `.3` reserved; first allocatable
@@ -749,10 +750,18 @@ pub enum SkipperMode {
     WhiteList,
 }
 
+/// Predicate for one `rule-set:` / `geosite:` entry in `fake-ip-filter`.
+/// Holds the provider/DB handle itself so refreshes are observed without
+/// rebuilding the skipper.
+pub type DomainMatcher = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Decides whether a hostname should bypass fake-IP synthesis and resolve
 /// normally instead.
 pub struct Skipper {
     trie: DomainTrie<()>,
+    /// Domain-set matchers (`rule-set:` / `geosite:`) evaluated alongside
+    /// the trie; any match counts as a filter match.
+    matchers: Vec<DomainMatcher>,
     mode: SkipperMode,
     /// `+.*` covers any single-label apex and all its subdomains.
     match_all: bool,
@@ -764,6 +773,18 @@ pub struct Skipper {
 
 impl Skipper {
     pub fn new(patterns: &[String], mode: SkipperMode) -> Self {
+        Self::with_matchers(patterns, mode, Vec::new())
+    }
+
+    /// Build a skipper from plain domain patterns plus already-compiled
+    /// domain-set matchers (mihomo `parseDomain` parity). Blacklist mode
+    /// skips when either source matches; whitelist mode skips when neither
+    /// does.
+    pub fn with_matchers(
+        patterns: &[String],
+        mode: SkipperMode,
+        matchers: Vec<DomainMatcher>,
+    ) -> Self {
         let mut trie: DomainTrie<()> = DomainTrie::new();
         let mut inserted = 0usize;
         let mut match_all = false;
@@ -791,7 +812,8 @@ impl Skipper {
                 warn!("fakeip: skipper ignoring unparsable pattern '{}'", raw);
             }
         }
-        let empty = inserted == 0;
+        trie.seal();
+        let empty = inserted == 0 && matchers.is_empty();
         if empty && mode == SkipperMode::WhiteList {
             warn!(
                 "fakeip: fake-ip-filter-mode=whitelist with empty filter bypasses ALL hosts; \
@@ -800,6 +822,7 @@ impl Skipper {
         }
         Self {
             trie,
+            matchers,
             mode,
             match_all,
             empty,
@@ -812,8 +835,16 @@ impl Skipper {
             // Empty filter ⇒ never skip (BlackList semantics by default).
             return false;
         }
-        let matched = (self.match_all && !host.trim_end_matches('.').is_empty())
-            || self.trie.search(host).is_some();
+        // An empty or root-only name is never a filter hit: `match_all` and
+        // `DomainTrie::search` already exclude it, but a `NOT` or
+        // `DOMAIN-REGEX,.*` matcher would read the raw input as a match.
+        let host = host.trim().trim_end_matches('.');
+        if host.is_empty() {
+            return matches!(self.mode, SkipperMode::WhiteList);
+        }
+        let matched = self.match_all
+            || self.trie.search(host).is_some()
+            || self.matchers.iter().any(|matcher| matcher(host));
         match self.mode {
             SkipperMode::BlackList => matched,
             SkipperMode::WhiteList => !matched,
@@ -1114,6 +1145,67 @@ mod tests {
             !bare.should_skip("example.com"),
             "bare * must stay distinct from the +.* all-domain form"
         );
+    }
+
+    #[test]
+    fn skipper_matchers_combine_with_trie_in_both_modes() {
+        let matcher = |host_name: &'static str| -> DomainMatcher {
+            Arc::new(move |host: &str| host.eq_ignore_ascii_case(host_name))
+        };
+
+        let black = Skipper::with_matchers(
+            &["+.local".to_string()],
+            SkipperMode::BlackList,
+            vec![matcher("ads.example")],
+        );
+        assert!(black.should_skip("ads.example"));
+        assert!(black.should_skip("x.local"));
+        assert!(!black.should_skip("other.example"));
+
+        let white = Skipper::with_matchers(
+            &["+.keep.example".to_string()],
+            SkipperMode::WhiteList,
+            vec![matcher("ads.example")],
+        );
+        assert!(
+            !white.should_skip("ads.example"),
+            "a matcher hit must keep fake-IP in whitelist mode"
+        );
+        assert!(!white.should_skip("x.keep.example"));
+        assert!(
+            white.should_skip("other.example"),
+            "an unmatched host must skip fake-IP in whitelist mode"
+        );
+
+        // Matchers alone count as configured filter entries: whitelist must
+        // not hit the empty-filter guard and bypass every host.
+        let white_only =
+            Skipper::with_matchers(&[], SkipperMode::WhiteList, vec![matcher("keep.example")]);
+        assert!(!white_only.should_skip("keep.example"));
+        assert!(white_only.should_skip("other.example"));
+    }
+
+    #[test]
+    fn skipper_empty_and_root_hosts_never_hit_matchers() {
+        // The matcher shape a `NOT` / `DOMAIN-REGEX,.*` classical rule-set
+        // compiles to reads any input as a hit; an empty or root-only name
+        // must not reach it.
+        let always: DomainMatcher = Arc::new(|_: &str| true);
+        for mode in [SkipperMode::BlackList, SkipperMode::WhiteList] {
+            let skipper = Skipper::with_matchers(&[], mode, vec![Arc::clone(&always)]);
+            for host in ["", ".", "..."] {
+                assert_eq!(
+                    skipper.should_skip(host),
+                    mode == SkipperMode::WhiteList,
+                    "{mode:?}: {host:?}"
+                );
+            }
+            assert_eq!(
+                skipper.should_skip("example.com"),
+                mode == SkipperMode::BlackList,
+                "{mode:?}: a real host still matches"
+            );
+        }
     }
 
     /// Table-driven merge of the former `skipper_blacklist_skips_matched`,
