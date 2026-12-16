@@ -508,6 +508,7 @@ async fn reality_handshake(
     })
 }
 
+const REALITY_MAX_RECORD_WIRE: usize = 5 + 16 * 1024 + 17;
 const REALITY_INITIAL_READ_AHEAD: usize = 18 * 1024 + 512;
 const REALITY_BULK_READ_AHEAD: usize = 68 * 1024;
 const REALITY_MAX_USELESS_RECORDS: u8 = 32;
@@ -520,17 +521,18 @@ pub(crate) struct RealityTlsStream {
     write_raw_passthrough: bool,
     bulk_read: bool,
     eof_alert: bool,
+    read_failed: bool,
     useless_records: u8,
     pending_read_err: Option<io::Error>,
-    /// Unmodified wire bytes read from `inner` live in
-    /// `wire_buf[wire_pos..wire_end]`. Records are decrypted in place only once
-    /// all `5 + len` bytes are buffered so trailing bytes stay raw on a
-    /// passthrough switch.
+    /// Unmodified wire bytes live in `wire_buf[wire_pos..wire_end]`; leftover
+    /// decrypted plaintext from an opened record whose length exceeded the
+    /// caller's `ReadBuf` lives in place at `wire_buf[plain_pos..plain_end]`
+    /// (disjoint from `wire_pos..wire_end` and drained before any `poll_fill_wire`
+    /// mutates `wire_buf`).
     wire_buf: Vec<u8>,
     wire_pos: usize,
     wire_end: usize,
     grow_wire_buf: bool,
-    read_buf: Vec<u8>,
     plain_pos: usize,
     plain_end: usize,
     /// Sealed ciphertext of the in-flight write batch; the bytes not yet
@@ -553,13 +555,13 @@ impl RealityTlsStream {
             write_raw_passthrough: false,
             bulk_read: false,
             eof_alert: false,
+            read_failed: false,
             useless_records: 0,
             pending_read_err: None,
             wire_buf: Vec::new(),
             wire_pos: 0,
             wire_end: 0,
             grow_wire_buf: false,
-            read_buf: Vec::new(),
             plain_pos: 0,
             plain_end: 0,
             write_frame: Vec::new(),
@@ -576,12 +578,13 @@ impl RealityTlsStream {
     }
 
     pub(crate) fn enable_raw_read_passthrough(&mut self) -> bool {
-        if self.bulk_read {
-            tracing::warn!("Reality TLS raw read switch refused: bulk multi-record read enabled");
+        if self.bulk_read || self.read_failed {
+            tracing::warn!(
+                "Reality TLS raw read switch refused: bulk read enabled or read stream poisoned"
+            );
             return false;
         }
         self.read_raw_passthrough = true;
-        self.release_drained_read_buf_for_raw();
         self.release_drained_wire_buf_for_raw();
         tracing::debug!("Reality TLS raw read passthrough enabled");
         true
@@ -606,16 +609,13 @@ impl RealityTlsStream {
         true
     }
 
-    fn release_drained_read_buf_for_raw(&mut self) {
-        if self.read_raw_passthrough && self.plain_pos == self.plain_end {
+    fn release_drained_wire_buf_for_raw(&mut self) {
+        if self.read_raw_passthrough
+            && self.plain_pos == self.plain_end
+            && self.wire_pos == self.wire_end
+        {
             self.plain_pos = 0;
             self.plain_end = 0;
-            self.read_buf = Vec::new();
-        }
-    }
-
-    fn release_drained_wire_buf_for_raw(&mut self) {
-        if self.read_raw_passthrough && self.wire_pos == self.wire_end {
             self.wire_pos = 0;
             self.wire_end = 0;
             self.wire_buf = Vec::new();
@@ -627,10 +627,12 @@ impl RealityTlsStream {
             return false;
         }
         let n = buf.remaining().min(self.plain_end - self.plain_pos);
-        buf.put_slice(&self.read_buf[self.plain_pos..self.plain_pos + n]);
+        buf.put_slice(&self.wire_buf[self.plain_pos..self.plain_pos + n]);
         self.plain_pos += n;
         if self.plain_pos == self.plain_end {
-            self.release_drained_read_buf_for_raw();
+            self.plain_pos = 0;
+            self.plain_end = 0;
+            self.release_drained_wire_buf_for_raw();
         }
         true
     }
@@ -649,12 +651,22 @@ impl RealityTlsStream {
         true
     }
 
+    fn poison_read(&mut self) {
+        debug_assert_eq!(self.plain_pos, self.plain_end);
+        self.read_failed = true;
+        self.wire_pos = 0;
+        self.wire_end = 0;
+        self.plain_pos = 0;
+        self.plain_end = 0;
+        self.wire_buf = Vec::new();
+    }
+
     fn finish_or_stash_read_err(
         &mut self,
         already_filled: bool,
         err: io::Error,
     ) -> Poll<io::Result<()>> {
-        self.wire_pos = self.wire_end;
+        self.poison_read();
         if already_filled {
             self.pending_read_err = Some(err);
             Poll::Ready(Ok(()))
@@ -678,25 +690,28 @@ impl RealityTlsStream {
         cx: &mut Context<'_>,
         min_total: usize,
     ) -> Poll<io::Result<usize>> {
+        debug_assert_eq!(self.plain_pos, self.plain_end);
         if self.wire_pos == self.wire_end {
             self.wire_pos = 0;
             self.wire_end = 0;
-            if self.wire_buf.is_empty() {
-                self.wire_buf.resize(REALITY_INITIAL_READ_AHEAD, 0);
-            } else if self.grow_wire_buf && self.wire_buf.len() < REALITY_BULK_READ_AHEAD {
-                self.wire_buf.resize(REALITY_BULK_READ_AHEAD, 0);
-                self.grow_wire_buf = false;
-            }
         } else if self.wire_pos > 0
-            && (self.wire_buf.len() - self.wire_pos < min_total
-                || self.wire_end == self.wire_buf.len())
+            && (self.wire_buf.len() - self.wire_pos < min_total.max(REALITY_MAX_RECORD_WIRE)
+                || self.wire_end == self.wire_buf.len()
+                || self.wire_pos >= self.wire_buf.len() / 2)
         {
             self.wire_buf.copy_within(self.wire_pos..self.wire_end, 0);
             self.wire_end -= self.wire_pos;
             self.wire_pos = 0;
         }
 
-        if self.wire_buf.len() < min_total {
+        if self.wire_buf.is_empty() {
+            self.wire_buf
+                .resize(REALITY_INITIAL_READ_AHEAD.max(min_total), 0);
+        } else if self.grow_wire_buf && self.wire_buf.len() < REALITY_BULK_READ_AHEAD {
+            self.wire_buf
+                .resize(REALITY_BULK_READ_AHEAD.max(min_total), 0);
+            self.grow_wire_buf = false;
+        } else if self.wire_buf.len() < min_total {
             self.wire_buf.resize(min_total, 0);
         }
 
@@ -754,23 +769,37 @@ impl AsyncRead for RealityTlsStream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if this.drain_read_plain(buf) {
+        let filled_before = buf.filled().len();
+        if this.drain_read_plain(buf)
+            && (!this.bulk_read || this.read_raw_passthrough || buf.remaining() == 0)
+        {
             return Poll::Ready(Ok(()));
         }
-        if let Some(err) = this.pending_read_err.take() {
-            return Poll::Ready(Err(err));
-        }
-        if this.eof_alert {
-            return Poll::Ready(Ok(()));
-        }
-        if this.read_raw_passthrough {
-            if this.drain_wire_raw(buf) {
+        if buf.filled().len() > filled_before {
+            if this.pending_read_err.is_some() || this.read_failed || this.eof_alert {
                 return Poll::Ready(Ok(()));
             }
-            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        } else {
+            if let Some(err) = this.pending_read_err.take() {
+                return Poll::Ready(Err(err));
+            }
+            if this.read_failed {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Reality TLS: read stream poisoned by prior fatal error",
+                )));
+            }
+            if this.eof_alert {
+                return Poll::Ready(Ok(()));
+            }
+            if this.read_raw_passthrough {
+                if this.drain_wire_raw(buf) {
+                    return Poll::Ready(Ok(()));
+                }
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
         }
 
-        let filled_before = buf.filled().len();
         loop {
             let have_plain = buf.filled().len() > filled_before;
             let avail = this.wire_end - this.wire_pos;
@@ -783,7 +812,7 @@ impl AsyncRead for RealityTlsStream {
                     if this.wire_pos == this.wire_end {
                         return Poll::Ready(Ok(()));
                     }
-                    this.wire_pos = this.wire_end;
+                    this.poison_read();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "Reality TLS: EOF mid record header",
@@ -816,7 +845,7 @@ impl AsyncRead for RealityTlsStream {
                 }
                 let n = ready!(this.poll_fill_wire(cx, record_total))?;
                 if n == 0 {
-                    this.wire_pos = this.wire_end;
+                    this.poison_read();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "Reality TLS: EOF mid record body",
@@ -876,11 +905,8 @@ impl AsyncRead for RealityTlsStream {
                     let direct = plain_len.min(buf.remaining());
                     buf.put_slice(&plain[..direct]);
                     if direct < plain_len {
-                        let rest = &plain[direct..];
-                        this.read_buf.clear();
-                        this.read_buf.extend_from_slice(rest);
-                        this.plain_pos = 0;
-                        this.plain_end = rest.len();
+                        this.plain_pos = body_start + direct;
+                        this.plain_end = body_start + plain_len;
                         return Poll::Ready(Ok(()));
                     }
                     if !this.bulk_read || buf.remaining() == 0 {
@@ -3199,19 +3225,14 @@ mod tests {
         stream.read_exact(&mut first).await.unwrap();
         assert_eq!(&first, b"ab");
         assert!(
-            stream.read_buf.capacity() > 0,
-            "the opened record must have allocated plaintext storage"
+            stream.wire_buf.capacity() > 0,
+            "the opened record must keep leftover plaintext in wire_buf"
         );
 
         assert!(stream.enable_raw_read_passthrough());
         let mut remaining = [0u8; 4];
         stream.read_exact(&mut remaining).await.unwrap();
         assert_eq!(&remaining, b"cdef");
-        assert_eq!(
-            stream.read_buf.capacity(),
-            0,
-            "raw read mode must release the record buffer once plaintext drains"
-        );
 
         let mut raw = [0u8; 3];
         stream.read_exact(&mut raw).await.unwrap();
@@ -3219,8 +3240,89 @@ mod tests {
         assert_eq!(
             stream.wire_buf.capacity(),
             0,
-            "raw read mode must release the wire read-ahead buffer once drained"
+            "raw read mode must release wire_buf once plaintext and raw bytes drain"
         );
+    }
+
+    #[tokio::test]
+    async fn reality_bulk_read_continues_after_small_prefix_without_extra_inner_read() {
+        use std::collections::VecDeque;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::AsyncReadExt;
+
+        struct CountedSource {
+            chunks: VecDeque<Vec<u8>>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for CountedSource {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if let Some(mut c) = self.chunks.pop_front() {
+                    let take = c.len().min(buf.remaining());
+                    buf.put_slice(&c[..take]);
+                    if take < c.len() {
+                        self.chunks.push_front(c.split_off(take));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for CountedSource {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let secret = [0x44u8; 32];
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let mut wire = sender
+            .seal(TLS_RECORD_APPLICATION_DATA, &vec![0x11u8; 4096])
+            .unwrap();
+        wire.extend_from_slice(
+            &sender
+                .seal(TLS_RECORD_APPLICATION_DATA, &vec![0x22u8; 4096])
+                .unwrap(),
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut stream = RealityTlsStream::new(
+            Box::new(CountedSource {
+                chunks: VecDeque::from([wire]),
+                calls: Arc::clone(&calls),
+            }),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+        );
+        assert!(stream.enable_bulk_read());
+
+        let mut hdr = [0u8; 18];
+        let n0 = stream.read(&mut hdr).await.unwrap();
+        assert_eq!(n0, 18);
+        assert!(hdr.iter().all(|&b| b == 0x11));
+
+        let mut rest = vec![0u8; 8192];
+        let n1 = stream.read(&mut rest).await.unwrap();
+        assert_eq!(n1, 8192 - 18);
+        assert!(rest[..4096 - 18].iter().all(|&b| b == 0x11));
+        assert!(rest[4096 - 18..n1].iter().all(|&b| b == 0x22));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -4499,5 +4601,211 @@ mod tests {
             stream.read(&mut buf).await.unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[tokio::test]
+    async fn reality_wire_buf_grows_to_bulk_with_trailing_partial_record() {
+        let secret = [0x48u8; 32];
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let mut wire = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0u8..5 {
+            let chunk = vec![0xA0u8.wrapping_add(i); 16 * 1024];
+            expected.extend_from_slice(&chunk);
+            wire.extend_from_slice(&sender.seal(TLS_RECORD_APPLICATION_DATA, &chunk).unwrap());
+        }
+
+        let mut stream = stream_from_wire_bytes(&wire, &secret, true).await;
+        let mut got = Vec::with_capacity(expected.len());
+        let mut buf = vec![0u8; 64 * 1024];
+        while got.len() < expected.len() {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, expected);
+        assert_eq!(stream.wire_buf.len(), REALITY_BULK_READ_AHEAD);
+    }
+
+    #[tokio::test]
+    async fn reality_fatal_read_error_poisons_stream_and_refuses_raw_passthrough() {
+        let secret = [0x49u8; 32];
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let mut corrupt = sender.seal(TLS_RECORD_APPLICATION_DATA, b"bad").unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        let valid_after = sender.seal(TLS_RECORD_APPLICATION_DATA, b"after").unwrap();
+
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        tx.write_all(&corrupt).await.unwrap();
+        tx.write_all(&valid_after).await.unwrap();
+        let mut stream = RealityTlsStream::new(
+            Box::new(rx),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+        );
+        let mut buf = [0u8; 16];
+        assert!(stream.read(&mut buf).await.is_err());
+        assert!(!stream.enable_raw_read_passthrough());
+        assert_eq!(
+            stream.read(&mut buf).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn reality_initial_read_ahead_compacts_sub_half_offset_for_full_record() {
+        use std::collections::VecDeque;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct ChunkedSource {
+            chunks: VecDeque<Vec<u8>>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for ChunkedSource {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if let Some(mut c) = self.chunks.pop_front() {
+                    let take = c.len().min(buf.remaining());
+                    buf.put_slice(&c[..take]);
+                    if take < c.len() {
+                        self.chunks.push_front(c.split_off(take));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for ChunkedSource {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let secret = [0x4Au8; 32];
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let rec1 = sender
+            .seal(TLS_RECORD_APPLICATION_DATA, &vec![0x11u8; 8 * 1024])
+            .unwrap();
+        let rec2 = sender
+            .seal(TLS_RECORD_APPLICATION_DATA, &vec![0x22u8; 16 * 1024])
+            .unwrap();
+        let mut first_burst = rec1;
+        first_burst.extend_from_slice(&rec2[..4]);
+        let second_burst = rec2[4..].to_vec();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut stream = RealityTlsStream::new(
+            Box::new(ChunkedSource {
+                chunks: VecDeque::from([first_burst, second_burst]),
+                calls: Arc::clone(&calls),
+            }),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+        );
+        let mut buf = vec![0u8; 32 * 1024];
+        let n1 = stream.read(&mut buf).await.unwrap();
+        assert_eq!(n1, 8 * 1024);
+        let n2 = stream.read(&mut buf).await.unwrap();
+        assert_eq!(n2, 16 * 1024);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn reality_small_offset_with_room_for_full_record_does_not_shift_wire_buf() {
+        use std::collections::VecDeque;
+
+        struct PauseSource {
+            chunks: VecDeque<Vec<u8>>,
+            pending_next: bool,
+        }
+        impl AsyncRead for PauseSource {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pending_next {
+                    self.pending_next = false;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                if let Some(c) = self.chunks.pop_front() {
+                    buf.put_slice(&c);
+                    if !self.chunks.is_empty() {
+                        self.pending_next = true;
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for PauseSource {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let secret = [0x4Bu8; 32];
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let small_rec = sender.seal(TLS_RECORD_APPLICATION_DATA, b"hi").unwrap();
+        let big_plain = vec![0x77u8; 16 * 1024];
+        let big_rec = sender
+            .seal(TLS_RECORD_APPLICATION_DATA, &big_plain)
+            .unwrap();
+        let small_len = small_rec.len();
+        let split = 8 * 1024;
+        let mut first = small_rec;
+        first.extend_from_slice(&big_rec[..split]);
+        let second = big_rec[split..].to_vec();
+
+        let mut stream = RealityTlsStream::new(
+            Box::new(PauseSource {
+                chunks: VecDeque::from([first, second]),
+                pending_next: false,
+            }),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+        );
+        let mut out = vec![0u8; 32 * 1024];
+        let n1 = stream.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n1], b"hi");
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut rb = ReadBuf::new(&mut out);
+        assert!(Pin::new(&mut stream)
+            .poll_read(&mut cx, &mut rb)
+            .is_pending());
+        assert_eq!(stream.wire_pos, small_len);
+        assert_eq!(stream.wire_end, small_len + split);
+
+        assert!(Pin::new(&mut stream).poll_read(&mut cx, &mut rb).is_ready());
+        assert_eq!(rb.filled(), big_plain.as_slice());
     }
 }
