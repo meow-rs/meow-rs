@@ -12,7 +12,7 @@ use std::io;
 
 use boring::ssl::{AlpnError, SslAcceptor, SslMethod, SslOptions, SslSessionCacheMode, SslVersion};
 
-use super::boring_stream::BoringTlsStream;
+use super::boring_stream::{BoringTlsStream, BufferedTlsIo};
 use crate::{Result, Stream, TransportError};
 
 /// Certificate/key and ALPN policy for [`TlsServer`].
@@ -46,7 +46,6 @@ pub struct TlsServer {
 }
 
 impl TlsServer {
-    /// Build the acceptor and validate the certificate/key pair at startup.
     pub fn new(config: &TlsServerConfig) -> Result<Self> {
         let certs =
             boring::x509::X509::stack_from_pem(&config.certificate_chain_pem).map_err(|e| {
@@ -71,6 +70,7 @@ impl TlsServer {
             .set_max_proto_version(Some(SslVersion::TLS1_3))
             .map_err(|e| TransportError::Config(format!("TLS server max-version: {e}")))?;
         builder.set_options(SslOptions::NO_TICKET);
+        builder.set_mode(boring::ssl::SslMode::ACCEPT_MOVING_WRITE_BUFFER);
         builder.set_session_cache_mode(SslSessionCacheMode::OFF);
 
         let leaf = certs.first().expect("non-empty checked above");
@@ -139,9 +139,8 @@ impl TlsServer {
         })
     }
 
-    /// Run the TLS server handshake over one already-connected stream.
     pub async fn accept(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
-        let tls = tokio_boring::accept(&self.acceptor, inner)
+        let tls = tokio_boring::accept(&self.acceptor, BufferedTlsIo::new(inner))
             .await
             .map_err(|e| handshake_error(&e))?;
         Ok(Box::new(BoringTlsStream::new(tls)))

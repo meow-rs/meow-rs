@@ -1559,3 +1559,39 @@ async fn e5_plain_streams_cannot_switch() {
     assert!(!meow_transport::enable_raw_read_passthrough(&mut tcp));
     assert!(!meow_transport::enable_raw_write_passthrough(&mut tcp));
 }
+
+#[tokio::test]
+async fn e6_bulk_read_and_write_coalescing_roundtrip() {
+    let (mut client, mut server) = raw_switch_pair().await;
+    assert!(meow_transport::enable_bulk_read(&mut *client));
+    assert!(
+        !meow_transport::enable_raw_read_passthrough(&mut *client),
+        "raw read switch must be refused once bulk multi-record read is enabled"
+    );
+
+    const BULK: usize = 256 * 1024;
+    let payload: Vec<u8> = (0..BULK).map(|i| (i % 251) as u8).collect();
+    let expected = payload.clone();
+
+    let srv = tokio::spawn(async move {
+        let mut got = vec![0u8; BULK];
+        server.read_exact(&mut got).await.unwrap();
+        server.write_all(&got).await.unwrap();
+        server.flush().await.unwrap();
+    });
+
+    for chunk in payload.chunks(64 * 1024) {
+        within(client.write_all(chunk)).await.unwrap();
+    }
+    within(client.flush()).await.unwrap();
+
+    let mut received = Vec::with_capacity(BULK);
+    let mut buf = vec![0u8; 64 * 1024];
+    while received.len() < BULK {
+        let n = within(client.read(&mut buf)).await.unwrap();
+        assert!(n > 0);
+        received.extend_from_slice(&buf[..n]);
+    }
+    srv.await.unwrap();
+    assert_eq!(received, expected);
+}

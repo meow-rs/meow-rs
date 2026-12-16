@@ -192,7 +192,8 @@ impl WsLayer {
 
 #[async_trait]
 impl Transport for WsLayer {
-    async fn connect(&self, inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
+    async fn connect(&self, mut inner: Box<dyn Stream>) -> Result<Box<dyn Stream>> {
+        crate::enable_bulk_read(&mut *inner);
         // Invariant: host_header is Some — enforced by WsLayer::new.
         let host = self
             .config

@@ -252,7 +252,8 @@ impl Transport for XhttpLayer {
 impl XhttpLayer {
     /// Open the h2 connection and its first stream; `share` keeps the
     /// connection for [`Transport::reuse`].
-    async fn dial(&self, inner: Box<dyn Stream>, share: bool) -> Result<Box<dyn Stream>> {
+    async fn dial(&self, mut inner: Box<dyn Stream>, share: bool) -> Result<Box<dyn Stream>> {
+        crate::enable_bulk_read(&mut *inner);
         // Configuration errors surface before the h2 handshake.
         self.request()?;
 

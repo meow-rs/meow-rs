@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use tracing::warn;
 
-use super::boring_stream::BoringTlsStream;
+use super::boring_stream::{BoringTlsStream, BufferedTlsIo};
 use super::{ConnectTypedError, EchOpts, TlsConfig, TlsVersion};
 use crate::{Result, Stream, TransportError};
 
@@ -763,6 +763,7 @@ impl BoringInner {
     fn build_connector(config: &TlsConfig, include_system_roots: bool) -> Result<SharedConnector> {
         let mut b = boring::ssl::SslConnector::builder(boring::ssl::SslMethod::tls())
             .map_err(|e| TransportError::Config(format!("boring TLS init: {e}")))?;
+        b.set_mode(boring::ssl::SslMode::ACCEPT_MOVING_WRITE_BUFFER);
 
         // ── Fingerprint shaping ──────────────────────────────────────────────
         // The curve list actually installed, so a later hybrid-group strip
@@ -935,7 +936,7 @@ impl BoringInner {
         // behaviour.
         //
         // `BoringTlsStream` adds XTLS-Vision's raw switch (issue #495).
-        self.connect_typed(inner)
+        self.connect_typed(BufferedTlsIo::new(inner))
             .await
             .map(|s| Box::new(BoringTlsStream::new(s)) as Box<dyn Stream>)
             .map_err(ConnectTypedError::into_transport)

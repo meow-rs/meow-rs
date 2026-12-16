@@ -173,8 +173,6 @@ impl VisionConn {
         }
     }
 
-    /// One-shot `first_write_ms` marker — the first caller payload bytes
-    /// accepted by the inner stream (deferred VLESS header included).
     fn note_first_write(&mut self) {
         if !self.logged_first_write {
             self.logged_first_write = true;
@@ -185,8 +183,6 @@ impl VisionConn {
         }
     }
 
-    /// One-shot `first_read_ms` marker — the first server bytes delivered
-    /// to the caller.
     fn note_first_read(&mut self) {
         if !self.logged_first_read {
             self.logged_first_read = true;
@@ -413,6 +409,8 @@ impl AsyncRead for VisionConn {
                             )));
                         }
                         tracing::debug!("XTLS Vision direct passthrough enabled");
+                    } else if command == PaddingCommand::End {
+                        meow_transport::enable_bulk_read(&mut *this.inner.inner);
                     }
                     this.reader.complete_frame(command);
                 }

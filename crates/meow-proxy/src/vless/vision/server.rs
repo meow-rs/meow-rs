@@ -78,9 +78,10 @@ impl VisionServerConn {
         user_uuid: [u8; UUID_LEN],
         mode: VisionServerMode,
     ) -> Self {
-        // Probe once up front: the server never promises DIRECT unless the
-        // transport declared the raw write switch before any frame went out.
         let raw_write_capable = meow_transport::supports_raw_passthrough(&mut *inner);
+        if mode == VisionServerMode::Xudp {
+            meow_transport::enable_bulk_read(&mut *inner);
+        }
         Self {
             inner,
             user_uuid,
@@ -354,7 +355,11 @@ impl VisionServerConn {
 
     fn finish_inbound_frame(&mut self, command: PaddingCommand) -> io::Result<()> {
         match command {
-            PaddingCommand::Continue | PaddingCommand::End => Ok(()),
+            PaddingCommand::Continue => Ok(()),
+            PaddingCommand::End => {
+                meow_transport::enable_bulk_read(&mut *self.inner);
+                Ok(())
+            }
             PaddingCommand::Direct => {
                 if self.mode != VisionServerMode::Tcp || !self.inspector.enable_xtls() {
                     return Err(io::Error::new(
