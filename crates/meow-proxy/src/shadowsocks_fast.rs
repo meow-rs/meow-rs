@@ -38,6 +38,9 @@ use shadowsocks::relay::Address;
 /// upper bits reserved).
 const MAX_PAYLOAD: usize = 0x3FFF;
 
+/// Wire size of a maximal AEAD v1 record (2-byte length + `MAX_PAYLOAD` + two 16-byte tags).
+const SS_MAX_RECORD_WIRE: usize = 2 + MAX_PAYLOAD + 2 * 16;
+
 /// Maximum caller bytes consumed (and sealed) per `poll_write` call.
 /// Matches `meow-tunnel`'s 64 KiB bulk relay buffer so each bulk turn
 /// seals and flushes in one write instead of splitting across two.
@@ -187,6 +190,16 @@ impl DecState {
         }
     }
 
+    fn poison(&mut self) {
+        self.poisoned = true;
+        self.wire_pos = 0;
+        self.wire_end = 0;
+        self.wire_buf = Vec::new();
+        self.carry = Vec::new();
+        self.carry_pos = 0;
+        self.pending_err = None;
+    }
+
     #[cfg(test)]
     fn wire_buffered_len(&self) -> usize {
         self.wire_end - self.wire_pos
@@ -306,7 +319,11 @@ fn ensure_wire_bytes<S: AsyncRead + Unpin>(
         if dec.wire_pos == dec.wire_end {
             dec.wire_pos = 0;
             dec.wire_end = 0;
-        } else if dec.wire_pos > 0 {
+        } else if dec.wire_pos > 0
+            && (dec.wire_buf.len() - dec.wire_pos < need.max(SS_MAX_RECORD_WIRE)
+                || dec.wire_end == dec.wire_buf.len()
+                || dec.wire_pos >= dec.wire_buf.len() / 2)
+        {
             dec.wire_buf.copy_within(dec.wire_pos..dec.wire_end, 0);
             dec.wire_end -= dec.wire_pos;
             dec.wire_pos = 0;
@@ -369,10 +386,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         filled_at_entry: usize,
         e: io::Error,
     ) -> Poll<io::Result<()>> {
-        dec.poisoned = true;
-        dec.wire_pos = 0;
-        dec.wire_end = 0;
-        dec.wire_buf = Vec::new();
+        dec.poison();
         fail_io(dec, buf, filled_at_entry, e)
     }
 
@@ -857,10 +871,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastServerStream<S> {
             fn drop(&mut self) {
                 if !self.1 {
                     self.0.handshaked = false;
-                    self.0.dec.poisoned = true;
-                    self.0.dec.wire_pos = 0;
-                    self.0.dec.wire_end = 0;
-                    self.0.dec.wire_buf = Vec::new();
+                    self.0.dec.poison();
                 }
             }
         }
@@ -3446,5 +3457,84 @@ mod tests {
         let n2 = cli.read(&mut buf).await.unwrap();
         assert_eq!(n2, MAX_PAYLOAD);
         assert_eq!(cli.inner.calls, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn split_payload_after_length_chunk_does_not_shift_wire_buf() {
+        use std::collections::VecDeque;
+
+        struct PauseBetweenChunks {
+            chunks: VecDeque<Vec<u8>>,
+            pending_next: bool,
+        }
+        impl AsyncRead for PauseBetweenChunks {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pending_next {
+                    self.pending_next = false;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                if let Some(c) = self.chunks.pop_front() {
+                    buf.put_slice(&c);
+                    if !self.chunks.is_empty() {
+                        self.pending_next = true;
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for PauseBetweenChunks {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let kind = CipherKind::AES_128_GCM;
+        let ctx_s = Context::new_shared(ServerType::Server);
+        let ctx_c = Context::new_shared(ServerType::Local);
+        let rec = vec![0x33u8; MAX_PAYLOAD];
+        let wire = server_wire(&ctx_s, kind, KEY, &[&rec]);
+        let split = kind.salt_len() + (2 + kind.tag_len()) + 8 * 1024;
+        let io = PauseBetweenChunks {
+            chunks: VecDeque::from([wire[..split].to_vec(), wire[split..].to_vec()]),
+            pending_next: false,
+        };
+        let mut salt = vec![0u8; kind.salt_len()];
+        ctx_c.generate_nonce(kind, &mut salt, false);
+        let addr = Address::SocketAddress("127.0.0.1:80".parse().unwrap());
+        let mut cli = SsFastStream::new(io, kind, KEY, &salt, ctx_c, &addr);
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut out = vec![0u8; 32 * 1024];
+        let mut rb = ReadBuf::new(&mut out);
+        assert!(Pin::new(&mut cli).poll_read(&mut cx, &mut rb).is_pending());
+        // Salt + length chunk were consumed, leaving a non-zero offset well below half
+        // with room for a full record; ensure_wire_bytes must not shift the 8 KiB payload.
+        assert_eq!(cli.dec.wire_pos, kind.salt_len() + 2 + kind.tag_len());
+        assert_eq!(cli.dec.wire_end, split);
+
+        assert!(Pin::new(&mut cli).poll_read(&mut cx, &mut rb).is_ready());
+        assert_eq!(rb.filled(), rec.as_slice());
     }
 }

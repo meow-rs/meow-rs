@@ -508,6 +508,7 @@ async fn reality_handshake(
     })
 }
 
+const REALITY_MAX_RECORD_WIRE: usize = 5 + 16 * 1024 + 17;
 const REALITY_INITIAL_READ_AHEAD: usize = 18 * 1024 + 512;
 const REALITY_BULK_READ_AHEAD: usize = 68 * 1024;
 const REALITY_MAX_USELESS_RECORDS: u8 = 32;
@@ -651,14 +652,13 @@ impl RealityTlsStream {
     }
 
     fn poison_read(&mut self) {
+        debug_assert_eq!(self.plain_pos, self.plain_end);
         self.read_failed = true;
         self.wire_pos = 0;
         self.wire_end = 0;
-        if self.plain_pos == self.plain_end {
-            self.plain_pos = 0;
-            self.plain_end = 0;
-            self.wire_buf = Vec::new();
-        }
+        self.plain_pos = 0;
+        self.plain_end = 0;
+        self.wire_buf = Vec::new();
     }
 
     fn finish_or_stash_read_err(
@@ -694,7 +694,11 @@ impl RealityTlsStream {
         if self.wire_pos == self.wire_end {
             self.wire_pos = 0;
             self.wire_end = 0;
-        } else if self.wire_pos > 0 {
+        } else if self.wire_pos > 0
+            && (self.wire_buf.len() - self.wire_pos < min_total.max(REALITY_MAX_RECORD_WIRE)
+                || self.wire_end == self.wire_buf.len()
+                || self.wire_pos >= self.wire_buf.len() / 2)
+        {
             self.wire_buf.copy_within(self.wire_pos..self.wire_end, 0);
             self.wire_end -= self.wire_pos;
             self.wire_pos = 0;
@@ -4721,5 +4725,87 @@ mod tests {
         let n2 = stream.read(&mut buf).await.unwrap();
         assert_eq!(n2, 16 * 1024);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn reality_small_offset_with_room_for_full_record_does_not_shift_wire_buf() {
+        use std::collections::VecDeque;
+
+        struct PauseSource {
+            chunks: VecDeque<Vec<u8>>,
+            pending_next: bool,
+        }
+        impl AsyncRead for PauseSource {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.pending_next {
+                    self.pending_next = false;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                if let Some(c) = self.chunks.pop_front() {
+                    buf.put_slice(&c);
+                    if !self.chunks.is_empty() {
+                        self.pending_next = true;
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for PauseSource {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let secret = [0x4Bu8; 32];
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let small_rec = sender.seal(TLS_RECORD_APPLICATION_DATA, b"hi").unwrap();
+        let big_plain = vec![0x77u8; 16 * 1024];
+        let big_rec = sender
+            .seal(TLS_RECORD_APPLICATION_DATA, &big_plain)
+            .unwrap();
+        let small_len = small_rec.len();
+        let split = 8 * 1024;
+        let mut first = small_rec;
+        first.extend_from_slice(&big_rec[..split]);
+        let second = big_rec[split..].to_vec();
+
+        let mut stream = RealityTlsStream::new(
+            Box::new(PauseSource {
+                chunks: VecDeque::from([first, second]),
+                pending_next: false,
+            }),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+            RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+        );
+        let mut out = vec![0u8; 32 * 1024];
+        let n1 = stream.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n1], b"hi");
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut rb = ReadBuf::new(&mut out);
+        assert!(Pin::new(&mut stream)
+            .poll_read(&mut cx, &mut rb)
+            .is_pending());
+        assert_eq!(stream.wire_pos, small_len);
+        assert_eq!(stream.wire_end, small_len + split);
+
+        assert!(Pin::new(&mut stream).poll_read(&mut cx, &mut rb).is_ready());
+        assert_eq!(rb.filled(), big_plain.as_slice());
     }
 }
