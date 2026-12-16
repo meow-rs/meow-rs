@@ -13,7 +13,6 @@ impl Decoder for FrameCodec {
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         use bytes::Buf;
 
-        // Need at least header size to decode
         if src.len() < HEADER_OVERHEAD_SIZE {
             tracing::trace!(
                 "[FrameCodec] decode: Not enough data for header (have {}, need {})",
@@ -23,11 +22,7 @@ impl Decoder for FrameCodec {
             return Ok(None);
         }
 
-        // Save position before parsing header
         let before_header = src.len();
-
-        // Parse header WITHOUT consuming bytes (use peek methods)
-        // We'll only consume them if we have enough payload
         let mut header_reader = &src[..HEADER_OVERHEAD_SIZE];
         let cmd_byte = header_reader.get_u8();
         let cmd = Command::from(cmd_byte);
@@ -60,10 +55,8 @@ impl Decoder for FrameCodec {
             return Ok(None);
         }
 
-        // Now consume the header and payload
         src.advance(HEADER_OVERHEAD_SIZE);
 
-        // Extract data
         let data = if data_len > 0 {
             src.split_to(data_len).freeze()
         } else {
@@ -97,15 +90,11 @@ impl Encoder<Frame> for FrameCodec {
             ));
         }
 
-        // Reserve space: header + data
         dst.reserve(HEADER_OVERHEAD_SIZE + data_len);
-
-        // Write header
         dst.put_u8(item.cmd.into());
         dst.put_u32(item.stream_id);
         dst.put_u16(data_len as u16);
 
-        // Write data
         if !item.data.is_empty() {
             dst.extend_from_slice(&item.data);
         }
@@ -158,7 +147,7 @@ mod tests {
     #[tokio::test]
     async fn test_decode_incomplete_frame() {
         let mut codec = FrameCodec;
-        let mut buf = BytesMut::from(&[1u8, 0, 0, 0, 0][..]); // Only 5 bytes, need 7
+        let mut buf = BytesMut::from(&[1u8, 0, 0, 0, 0][..]);
 
         assert!(codec.decode(&mut buf).unwrap().is_none());
     }
