@@ -2257,17 +2257,12 @@ mod tests {
         assert_eq!(&out, b"abcd");
     }
 
-    /// Regression: a direct-decrypt payload read that is interrupted by
-    /// a retriable `Interrupted` error must rescue the ciphertext it
-    /// already consumed. Otherwise the retried read starts the record
-    /// again at the middle of the wire stream and EOFs or fails its tag.
+    /// A retriable `Interrupted` error mid-payload must preserve the ciphertext
+    /// already buffered in `wire_buf` without poisoning the stream.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn interrupted_direct_payload_read_resumes_from_rescued_ciphertext() {
         let kind = CipherKind::AES_128_GCM;
         let ctx_s = Context::new_shared(ServerType::Server);
-        // The caller buffer must fit ciphertext ‖ tag for the direct
-        // path, so the read_exact target is `100 + tag_len`; the second
-        // record supplies the trailing plaintext bytes.
         let first = vec![0x5Cu8; 100];
         let second = vec![0x6Du8; kind.tag_len()];
         let wire = server_wire(&ctx_s, kind, KEY, &[&first, &second]);
