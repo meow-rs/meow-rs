@@ -1271,6 +1271,9 @@ impl Session {
             self.wait_client_delivery_window(&mut client_deliveries)
                 .await?;
 
+            if buffer.is_empty() {
+                let _ = buffer.try_reclaim(RECV_BUF_CHUNK);
+            }
             // Codec-aware reserve: size the reserve to what the incomplete
             // frame actually needs instead of unconditionally charging a
             // whole new frame — see `pre_read_reserve_additional`.
@@ -3671,24 +3674,15 @@ fn fire_owner_ends(ends: Vec<(OwnerEndCallback, OwnerEnd)>) {
 /// The decode loop drains every complete frame after each read, so the
 /// reassembly buffer only ever holds bytes of the first incomplete frame.
 /// Once its header is complete, the exact number of missing bytes is known
-/// and there is nothing to gain by reserving beyond them: bytes are read
-/// back one TLS record at a time regardless, and an oversized reserve
-/// forces `BytesMut` to grow or abandon the backing while it is still full
-/// of partial-frame bytes — a copy whose volume scales with how much of
-/// the frame has already arrived. Sizing the reserve to exactly the
-/// frame's missing bytes instead defers the backing transition until the
-/// frame completes and `len` collapses, so the copy cost collapses with
-/// it. While the header itself is incomplete the frame size is unknown,
-/// but `len` is at most 6 there — backing transitions copy almost nothing
-/// — so reserve a whole max-frame chunk up front, which also keeps reads
-/// from fragmenting below one TLS record.
+/// and an oversized reserve would force `BytesMut` to copy the partial frame.
+/// While the header itself is incomplete (`len <= 6`), reserving a full
+/// max-frame window copies at most 6 bytes (0 when empty) and lets bulk
+/// multi-record TLS reads assemble a 64 KiB frame in one `read_buf` call.
 pub(crate) fn pre_read_reserve_additional(
     len: usize,
     spare: usize,
     frame_data_len: Option<usize>,
 ) -> usize {
-    /// One TLS record of plaintext — the most a single read can deliver.
-    const TLS_RECORD: usize = 16 * 1024;
     const MAX_FRAME_WIRE: usize = 64 * 1024 + HEADER_OVERHEAD_SIZE;
     match frame_data_len {
         Some(data_len) => {
@@ -3696,7 +3690,7 @@ pub(crate) fn pre_read_reserve_additional(
             if spare < missing { missing } else { 0 }
         }
         None => {
-            if spare < TLS_RECORD {
+            if spare < MAX_FRAME_WIRE {
                 MAX_FRAME_WIRE
             } else {
                 0
@@ -7149,13 +7143,12 @@ mod server_protocol_tests {
 
     #[test]
     fn pre_read_reserve_defers_to_frame_tail() {
-        // Header incomplete: frame size unknown — charge a full max-frame
-        // chunk when spare can't hold one TLS record, nothing otherwise.
+        const MAX_FRAME_WIRE: usize = 64 * 1024 + HEADER_OVERHEAD_SIZE;
         assert_eq!(
-            pre_read_reserve_additional(0, 16 * 1024 - 1, None),
-            64 * 1024 + HEADER_OVERHEAD_SIZE
+            pre_read_reserve_additional(0, MAX_FRAME_WIRE - 1, None),
+            MAX_FRAME_WIRE
         );
-        assert_eq!(pre_read_reserve_additional(6, 16 * 1024, None), 0);
+        assert_eq!(pre_read_reserve_additional(6, MAX_FRAME_WIRE, None), 0);
 
         // Header complete, frame nearly done: spare already covers the
         // missing tail — no reserve even though spare is far below one
