@@ -685,6 +685,24 @@ fn build_fakeip_skipper(
                 let expanded_lower = expanded.to_ascii_lowercase();
                 if expanded_lower.starts_with("geosite:") {
                     let category = expanded["geosite:".len()..].trim();
+                    // `geosite:@cn` has no base category, so `resolve_keys`
+                    // reports it as an absent bucket. That is a config defect,
+                    // not a DB gap — surface it instead of silently no-matching.
+                    let base = category.split('@').next().unwrap_or("").trim();
+                    if base.is_empty() {
+                        if strict {
+                            anyhow::bail!(
+                                "dns.fake-ip-filter: 'geosite:{category}' has an empty \
+                                 category (strict mode)"
+                            );
+                        }
+                        warn!(
+                            "dns.fake-ip-filter: 'geosite:{category}' has an empty category; \
+                             skipping"
+                        );
+                        matchers.push(Arc::new(|_| false));
+                        continue;
+                    }
                     let Some(db) = geosite else {
                         if strict {
                             anyhow::bail!(
@@ -699,6 +717,13 @@ fn build_fakeip_skipper(
                                  DB; skipping geosite entries"
                             );
                             warned_missing_geosite = true;
+                            // An unloaded DB no-matches every `geosite:` entry.
+                            // Keep that as a configured-but-never-matching
+                            // filter entry: a whitelist whose only entries are
+                            // unloaded buckets must stay "matches nothing", not
+                            // collapse into an empty filter that fakes every
+                            // host until the background retry lands the DB.
+                            matchers.push(Arc::new(|_| false));
                         }
                         continue;
                     };
@@ -4864,6 +4889,108 @@ mod tests {
         // Whitelist mode with a configured entry that matches nothing skips
         // fake-IP for every host rather than inverting to fake-IP for all.
         assert!(!dns.resolver.fake_ip_active_for("example.com"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_geosite_unloaded_db_keeps_whitelist_filter_live() {
+        let raw: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter: ['geosite:cn']\n",
+        )
+        .unwrap();
+        // Lenient mode, geosite DB not loaded yet (cold start before
+        // `missing_geosite_retry_loop` lands it).
+        let cap = WarnCapture::start();
+        let dns = parse_dns(
+            &raw,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let warns = cap.take();
+        assert!(
+            !warns.contains("bypasses ALL hosts"),
+            "an unloaded geosite entry must not look like an empty filter: {warns}"
+        );
+        // An unloaded DB no-matches, so whitelist mode keeps fake-IP for
+        // nothing — it must not invert into fake-IP for every host.
+        assert!(!dns.resolver.fake_ip_active_for("example.com"));
+    }
+
+    #[tokio::test]
+    async fn fake_ip_filter_geosite_empty_base_category_warns_and_errors_strict() {
+        let mut db = meow_rules::geosite::GeositeDB::empty();
+        db.insert("cn", "example.cn");
+        let db = Arc::new(db);
+
+        let lenient: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['geosite:@cn']\n",
+        )
+        .unwrap();
+        let cap = WarnCapture::start();
+        let dns = parse_dns(
+            &lenient,
+            None,
+            None,
+            &HashMap::new(),
+            Some(Arc::clone(&db)),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let warns = cap.take();
+        assert!(
+            warns.contains("empty category"),
+            "an empty base category must be surfaced, got: {warns}"
+        );
+        // The entry still counts as configured-but-never-matching.
+        assert!(dns.resolver.fake_ip_active_for("example.cn"));
+
+        let whitelist: RawConfig = serde_saphyr::from_str(
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter: ['geosite:@cn']\n",
+        )
+        .unwrap();
+        let cap = WarnCapture::start();
+        let dns = parse_dns(
+            &whitelist,
+            None,
+            None,
+            &HashMap::new(),
+            Some(Arc::clone(&db)),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let warns = cap.take();
+        assert!(
+            !warns.contains("bypasses ALL hosts"),
+            "an empty base category must not collapse the filter: {warns}"
+        );
+        assert!(!dns.resolver.fake_ip_active_for("example.cn"));
+
+        let strict: RawConfig = serde_saphyr::from_str(
+            "strict: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  nameserver: [223.5.5.5]\n  fake-ip-filter: ['geosite:@cn']\n",
+        )
+        .unwrap();
+        let err = parse_dns(
+            &strict,
+            None,
+            None,
+            &HashMap::new(),
+            Some(db),
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("strict mode must reject an empty base category");
+        assert!(err.to_string().contains("empty category"), "{err}");
     }
 
     #[tokio::test]

@@ -835,7 +835,14 @@ impl Skipper {
             // Empty filter ⇒ never skip (BlackList semantics by default).
             return false;
         }
-        let matched = (self.match_all && !host.trim_end_matches('.').is_empty())
+        // An empty or root-only name is never a filter hit: `match_all` and
+        // `DomainTrie::search` already exclude it, but a `NOT` or
+        // `DOMAIN-REGEX,.*` matcher would read the raw input as a match.
+        let host = host.trim().trim_end_matches('.');
+        if host.is_empty() {
+            return matches!(self.mode, SkipperMode::WhiteList);
+        }
+        let matched = self.match_all
             || self.trie.search(host).is_some()
             || self.matchers.iter().any(|matcher| matcher(host));
         match self.mode {
@@ -1176,6 +1183,29 @@ mod tests {
             Skipper::with_matchers(&[], SkipperMode::WhiteList, vec![matcher("keep.example")]);
         assert!(!white_only.should_skip("keep.example"));
         assert!(white_only.should_skip("other.example"));
+    }
+
+    #[test]
+    fn skipper_empty_and_root_hosts_never_hit_matchers() {
+        // The matcher shape a `NOT` / `DOMAIN-REGEX,.*` classical rule-set
+        // compiles to reads any input as a hit; an empty or root-only name
+        // must not reach it.
+        let always: DomainMatcher = Arc::new(|_: &str| true);
+        for mode in [SkipperMode::BlackList, SkipperMode::WhiteList] {
+            let skipper = Skipper::with_matchers(&[], mode, vec![Arc::clone(&always)]);
+            for host in ["", ".", "..."] {
+                assert_eq!(
+                    skipper.should_skip(host),
+                    mode == SkipperMode::WhiteList,
+                    "{mode:?}: {host:?}"
+                );
+            }
+            assert_eq!(
+                skipper.should_skip("example.com"),
+                mode == SkipperMode::BlackList,
+                "{mode:?}: a real host still matches"
+            );
+        }
     }
 
     /// Table-driven merge of the former `skipper_blacklist_skips_matched`,
