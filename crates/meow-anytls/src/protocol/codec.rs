@@ -50,7 +50,6 @@ impl Decoder for FrameCodec {
             data_len
         );
 
-        // Check if we have enough data (header + payload)
         let total_needed = HEADER_OVERHEAD_SIZE + data_len;
         if src.len() < total_needed {
             tracing::trace!(
@@ -58,8 +57,6 @@ impl Decoder for FrameCodec {
                 src.len(),
                 total_needed
             );
-            // Reserve space for the remaining data
-            src.reserve(total_needed - src.len());
             return Ok(None);
         }
 
@@ -169,13 +166,19 @@ mod tests {
     #[tokio::test]
     async fn test_decode_incomplete_data() {
         let mut codec = FrameCodec;
-        let mut buf = BytesMut::new();
+        let mut buf = BytesMut::with_capacity(32);
+        buf.extend_from_slice(&[Command::Push as u8, 0, 0, 0, 1, 0, 1, b'x']);
+        let held = codec.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(held.data.as_ref(), b"x");
+
         buf.put_u8(Command::Push as u8);
         buf.put_u32(789);
-        buf.put_u16(100); // Claims 100 bytes data
-        buf.put_u8(0); // But only 1 byte available
+        buf.put_u16(100);
+        buf.put_u8(0);
+        let ptr_before = buf.as_ptr();
 
-        let result = codec.decode(&mut buf);
-        assert!(result.unwrap().is_none()); // Should return None, not error
+        assert!(codec.decode(&mut buf).unwrap().is_none());
+        assert_eq!(buf.as_ptr(), ptr_before);
+        drop(held);
     }
 }

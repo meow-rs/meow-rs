@@ -288,7 +288,6 @@ impl ProxyAdapter for AnytlsAdapter {
                     meow_transport::TransportError::Io(e) => MeowError::Io(e),
                     other => MeowError::Proxy(format!("anytls relay tls: {other}")),
                 })?;
-        // AnyTLS never switches to raw passthrough, so multi-record bulk TLS reads are always safe.
         meow_transport::enable_bulk_read(&mut *tls_stream);
         let (stream, session) = self
             .client
