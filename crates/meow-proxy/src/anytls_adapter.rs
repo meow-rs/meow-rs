@@ -490,6 +490,14 @@ impl WriteBytes for AnytlsConn {
     fn want_write_headroom(&self) -> usize {
         self.stream.want_write_headroom()
     }
+
+    fn take_write_buf(&mut self, min_cap: usize) -> Option<BytesMut> {
+        self.stream.take_write_buf(min_cap)
+    }
+
+    fn recycles_write_bufs(&self) -> bool {
+        true
+    }
 }
 
 impl AsyncWrite for AnytlsConn {

@@ -56,6 +56,10 @@ const SS_MAX_RECORD_WIRE: usize = 2 + MAX_PAYLOAD + 2 * 16;
 /// seals and flushes in one write instead of splitting across two.
 const WRITE_BATCH_MAX: usize = 64 * 1024;
 
+/// Slab size for bulk `WriteBytes` allocations: matches AnyTLS's 64 KiB
+/// return-pool minimum so every sealed bulk batch recycles cleanly.
+const SS_WB_SLAB_CAP: usize = 64 * 1024;
+
 /// Threshold above which `out_buf` reserves full batch capacity up front.
 /// Short requests and idle connections keep a minimal allocation.
 const LAZY_BULK_WRITE_THRESHOLD: usize = 4 * 1024;
@@ -104,12 +108,11 @@ struct EncState {
     /// Non-`None` when `inner` exposes a zero-copy `WriteBytes` path; carries
     /// the writer's required headroom prefix (e.g. 7 bytes for AnyTLS).
     wb_headroom: Option<usize>,
+    /// Cached `WriteBytes::recycles_write_bufs()` for `inner`.
+    wb_recycles: bool,
     /// Sealed `BytesMut` batch (led by `wb_headroom` zero bytes) awaiting
     /// acceptance by `inner`'s `WriteBytes` path.
     pending_wb: Option<BytesMut>,
-    /// Second slab for ping-pong reclamation when `inner`'s `WriteBytes`
-    /// consumer still holds the prior frame's backing.
-    spare_out: BytesMut,
     /// SOCKS-encoded target `Address`, prepended to the first record's
     /// plaintext (the upstream "header coalesces first payload" write).
     /// `None` for the server role — its plaintext stream carries no header.
@@ -668,7 +671,7 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
 
     if let Some(headroom) = enc.wb_headroom {
         // Compute exact sealed batch size so steady-state 65,392 B bulk writes
-        // plus 7 B AnyTLS headroom (65,535 B) stay inside a single 64 KiB slab.
+        // plus 7 B AnyTLS headroom (65,535 B) fit inside a recycled 64 KiB slab.
         let tag_len = enc.cipher.tag_len();
         let salt_len = enc.salt.as_ref().map_or(0, |s| s.len());
         let hdr_len = enc.pending_header.as_ref().map_or(0, Bytes::len);
@@ -677,12 +680,15 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
         let needed = headroom + salt_len + plain_len + records * (2 + 2 * tag_len);
         enc.out_buf.clear();
         if enc.out_buf.capacity() < needed && !enc.out_buf.try_reclaim(needed) {
-            if enc.spare_out.try_reclaim(needed) {
-                std::mem::swap(&mut enc.out_buf, &mut enc.spare_out);
+            enc.out_buf = if needed > LAZY_BULK_WRITE_THRESHOLD {
+                let alloc_cap = needed.max(SS_WB_SLAB_CAP);
+                wb_view
+                    .and_then(|view| view(inner))
+                    .and_then(|wb| wb.take_write_buf(needed))
+                    .unwrap_or_else(|| BytesMut::with_capacity(alloc_cap))
             } else {
-                let fresh = BytesMut::with_capacity(needed);
-                enc.spare_out = std::mem::replace(&mut enc.out_buf, fresh);
-            }
+                BytesMut::with_capacity(needed)
+            };
         }
         if headroom > 0 {
             enc.out_buf.put_bytes(0, headroom);
@@ -739,7 +745,13 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
     };
 
     if enc.wb_headroom.is_some() {
-        enc.pending_wb = Some(enc.out_buf.split());
+        enc.pending_wb = if enc.wb_recycles {
+            // Move `out_buf` whole so it stays uniquely owned (no Arc promotion)
+            // and the downstream WriteBytes pool can recycle the 64 KiB slab.
+            Some(std::mem::take(&mut enc.out_buf))
+        } else {
+            Some(enc.out_buf.split())
+        };
     }
 
     let _ = flush_write_side(enc, inner, wb_view, cx);
@@ -828,9 +840,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastStream<S> {
         addr: &Address,
         wb_view: Option<InnerWriteBytesView<S>>,
     ) -> Self {
-        let wb_headroom = wb_view
+        let (wb_headroom, wb_recycles) = wb_view
             .and_then(|view| view(&mut inner))
-            .map(|wb| wb.want_write_headroom());
+            .map_or((None, false), |wb| {
+                (Some(wb.want_write_headroom()), wb.recycles_write_bufs())
+            });
         let mut header = BytesMut::with_capacity(addr.serialized_len());
         addr.write_to_buf(&mut header);
 
@@ -843,8 +857,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastStream<S> {
                 out_buf: BytesMut::new(),
                 flush_pos: 0,
                 wb_headroom,
+                wb_recycles,
                 pending_wb: None,
-                spare_out: BytesMut::new(),
                 pending_header: Some(header.freeze()),
                 parked_write_waker: None,
             },
@@ -939,8 +953,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastServerStream<S> {
                 out_buf: BytesMut::new(),
                 flush_pos: 0,
                 wb_headroom: None,
+                wb_recycles: false,
                 pending_wb: None,
-                spare_out: BytesMut::new(),
                 pending_header: None,
                 parked_write_waker: None,
             },
@@ -3279,8 +3293,8 @@ mod tests {
             pending_header: None,
             parked_write_waker: None,
             wb_headroom: None,
+            wb_recycles: false,
             pending_wb: None,
-            spare_out: BytesMut::new(),
         }
     }
 
@@ -3682,7 +3696,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_bytes_path_delivers_headroom_backpressure_and_reuses_two_slabs() {
+    async fn write_bytes_path_delivers_headroom_backpressure_and_reuses_pooled_slabs() {
         use meow_common::WriteBytes;
 
         struct HeadroomMock {
@@ -3690,6 +3704,7 @@ mod tests {
             pend_once: bool,
             partial_limit: Option<usize>,
             received: Vec<BytesMut>,
+            pool: Vec<BytesMut>,
             flushed: usize,
             shutdowns: usize,
         }
@@ -3732,6 +3747,17 @@ mod tests {
             fn want_write_headroom(&self) -> usize {
                 self.headroom
             }
+            fn take_write_buf(&mut self, min_cap: usize) -> Option<BytesMut> {
+                while let Some(buf) = self.pool.pop() {
+                    if buf.capacity() >= min_cap {
+                        return Some(buf);
+                    }
+                }
+                None
+            }
+            fn recycles_write_bufs(&self) -> bool {
+                true
+            }
             fn poll_write_bytes(
                 self: Pin<&mut Self>,
                 _cx: &mut std::task::Context<'_>,
@@ -3773,6 +3799,7 @@ mod tests {
             pend_once: true,
             partial_limit: Some(12),
             received: Vec::new(),
+            pool: Vec::new(),
             flushed: 0,
             shutdowns: 0,
         };
@@ -3813,12 +3840,12 @@ mod tests {
             Pin::new(&mut stream).poll_write(&mut cx, &bulk),
             Poll::Ready(Ok(n)) if n == SS_PREFERRED_BULK_WRITE
         ));
-        let f1 = stream.inner.received.pop().unwrap();
+        let mut f1 = stream.inner.received.pop().unwrap();
         assert_eq!(f1.len(), 7 + 4 * (SS_BULK_RECORD_PAYLOAD + 34));
         let ptr_a = f1.as_ptr();
         wire.extend_from_slice(&f1[7..]);
 
-        // Hold f1 while writing f2 -> allocates slab B and parks slab A in spare_out.
+        // Hold f1 while writing f2 -> allocates slab B and drops empty handle to A.
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut cx, &bulk),
             Poll::Ready(Ok(n)) if n == SS_PREFERRED_BULK_WRITE
@@ -3828,8 +3855,10 @@ mod tests {
         assert_ne!(ptr_b, ptr_a);
         wire.extend_from_slice(&f2[7..]);
 
-        // Release f1 while holding f2 -> f3 reclaims slab A with zero allocation.
-        drop(f1);
+        // Downstream reclaims slab A (full 64 KiB) and returns it to the pool -> f3 reuses A.
+        f1.clear();
+        assert!(f1.try_reclaim(SS_WB_SLAB_CAP));
+        stream.inner.pool.push(f1);
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut cx, &bulk),
             Poll::Ready(Ok(n)) if n == SS_PREFERRED_BULK_WRITE
