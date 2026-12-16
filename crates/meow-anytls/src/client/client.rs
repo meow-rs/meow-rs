@@ -243,108 +243,45 @@ impl Client {
         payload: Option<Bytes>,
         owner_end: Option<OwnerEndInstall>,
     ) -> Result<Arc<crate::session::Stream>> {
-        let (stream, synack_rx) = session.open_stream().await?;
+        let (addr, port) = destination;
+        let mut stack_buf = [0u8; 1 + 1 + 255 + 2];
+        let addr_len = if let Ok(ipv4) = addr.parse::<Ipv4Addr>() {
+            stack_buf[0] = 0x01; // ATYP_IPV4
+            stack_buf[1..5].copy_from_slice(&ipv4.octets());
+            stack_buf[5..7].copy_from_slice(&port.to_be_bytes());
+            7
+        } else if let Ok(ipv6) = addr.parse::<Ipv6Addr>() {
+            stack_buf[0] = 0x04; // ATYP_IPV6
+            stack_buf[1..17].copy_from_slice(&ipv6.octets());
+            stack_buf[17..19].copy_from_slice(&port.to_be_bytes());
+            19
+        } else {
+            let domain_bytes = addr.as_bytes();
+            if domain_bytes.len() > 255 {
+                return Err(AnyTlsError::Protocol("Domain name too long".to_string()));
+            }
+            let len = domain_bytes.len();
+            stack_buf[0] = 0x03; // ATYP_DOMAIN
+            stack_buf[1] = len as u8;
+            stack_buf[2..2 + len].copy_from_slice(domain_bytes);
+            stack_buf[2 + len..4 + len].copy_from_slice(&port.to_be_bytes());
+            4 + len
+        };
+        let addr_bytes = Bytes::copy_from_slice(&stack_buf[..addr_len]);
+
         let _open_window = owner_end
             .as_ref()
             .map(|install| OwnerEndOpenWindow(Arc::clone(&install.gate)));
         let handoff_state = owner_end
             .as_ref()
             .map(|install| install.handoff_state.clone());
-        let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
-        tracing::debug!("[Client] Opened stream {} in session", stream.id());
+        let owner_end_pair = owner_end.map(|install| (install.callback, install.confirm));
 
-        tracing::debug!(
-            "[Client] Writing destination address to stream {}: {}:{}",
-            stream.id(),
-            destination.0,
-            destination.1
-        );
-
-        let (addr, port) = destination;
-        let mut addr_bytes = Vec::new();
-
-        if let Ok(ipv4) = addr.parse::<Ipv4Addr>() {
-            tracing::trace!("[Client] Writing IPv4 address: {:?}", ipv4);
-            addr_bytes.push(0x01); // ATYP_IPV4
-            addr_bytes.extend_from_slice(&ipv4.octets());
-        } else if let Ok(ipv6) = addr.parse::<Ipv6Addr>() {
-            tracing::trace!("[Client] Writing IPv6 address: {:?}", ipv6);
-            addr_bytes.push(0x04); // ATYP_IPV6
-            addr_bytes.extend_from_slice(&ipv6.octets());
-        } else {
-            tracing::trace!("[Client] Writing domain name: {}", addr);
-            let domain_bytes = addr.as_bytes();
-            if domain_bytes.len() > 255 {
-                return Err(AnyTlsError::Protocol("Domain name too long".to_string()));
-            }
-            addr_bytes.push(0x03); // ATYP_DOMAIN
-            addr_bytes.push(domain_bytes.len() as u8);
-            addr_bytes.extend_from_slice(domain_bytes);
-        }
-
-        tracing::trace!("[Client] Writing port: {}", port);
-        addr_bytes.extend_from_slice(&port.to_be_bytes());
-
-        // Install before the first post-SYN open frame: the peer cannot
-        // answer the open before the address, so the owner-end callback is
-        // in place before SYNACK/data/FIN can evict the stream. Local input
-        // validation above still discards the checkout without racing a
-        // callback-mediated return.
-        if let Some(install) = owner_end {
-            session
-                .try_install_owner_end(&stream, install.callback, install.confirm)
-                .await
-                .map_err(|_| AnyTlsError::SessionClosed)?;
-        }
-
-        // Queue the address bytes through the session's single FIFO
-        // writer — fire-and-forget like upstream anytls-go (`streamWrite`
-        // never awaited the wire write). The SYN the open just enqueued
-        // precedes it on the wire; awaiting the queue round-trip here was
-        // pure latency on every stream open.
-        let stream_id = stream.id();
-        tracing::debug!(
-            "[Client] Writing destination address ({} bytes) to stream {}",
-            addr_bytes.len(),
-            stream_id
-        );
-
-        // Queue the address bytes while `buffering` still holds, then a
-        // Flush marker immediately behind them in the session FIFO — the
-        // queue-ordered form of upstream's `buffering = false` after the
-        // address write. The marker, not a plain `disable_buffering()`
-        // here, is what pins the atomic image: while the flag holds, the
-        // session writer accumulates [Settings+SYN+addr] without touching
-        // the wire, and the marker's drain clears the flag inside the
-        // batch so the whole image goes out as ONE padded packet —
-        // independent of how drains interleaved. The eager payload
-        // (below) queues behind the marker and rides the same batch.
-        session
-            .enqueue_data_frame(stream_id, Bytes::from(addr_bytes))
+        let (stream, synack_rx) = session
+            .open_stream_with_initial_frames(addr_bytes, payload, owner_end_pair)
             .await?;
+        let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
 
-        // Fire-and-forget barrier: the marker's own waiter resolves when
-        // the batch is written; the open needs only its FIFO position.
-        session.enqueue_flush_marker()?;
-
-        tracing::debug!(
-            "[Client] Successfully queued destination address for stream {}",
-            stream_id
-        );
-
-        // Eager payload (e.g. the udp-over-tcp request) goes out in its own
-        // frame — same byte order on the wire as the reference client's
-        // lazy first write.
-        if let Some(payload) = payload
-            && !payload.is_empty()
-        {
-            tracing::debug!(
-                "[Client] Writing {} eager payload bytes to stream {}",
-                payload.len(),
-                stream_id
-            );
-            session.enqueue_data_frame(stream_id, payload).await?;
-        }
         #[cfg(test)]
         session.wait_proxy_open_tail_if_armed().await;
         // Validate while owner-end settlement is still gated. Once this
@@ -359,23 +296,11 @@ impl Client {
         }) {
             return Err(AnyTlsError::SessionClosed);
         }
-        // Hand the stream back now rather than after SYNACK, as the
-        // reference clients do (anytls-go / sing-anytls / mihomo
-        // `CreateProxy`: write the address, return the conn). Waiting here
-        // made every stream pay one extra round trip before the caller
-        // could send its first byte. A refused open still closes the
-        // stream: the session's SynAck arm evicts and closes it on an
-        // error payload, so the caller's next read sees EOF and its next
-        // write fails; the `open_stream` watchdog bounds a silent peer
-        // only for v2+ sessions at sid >= 2 — any SynAck disarms it, so a
-        // sid-1 or sibling-disarmed open has no session-level bound
-        // (upstream `synDone` parity).
+        // Hand the stream back without waiting for SYNACK (anytls-go parity).
+        // A refused open closes the stream on the error SynAck so the caller's
+        // next read sees EOF and next write fails.
         guard.disarm();
         drop(synack_rx);
-        tracing::debug!(
-            "[Client] Stream {} opened, not waiting for SYNACK",
-            stream_id
-        );
         Ok(stream)
     }
 
