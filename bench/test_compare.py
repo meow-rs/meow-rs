@@ -1704,6 +1704,56 @@ class CompareTest(unittest.TestCase):
             self.assertIn("FAIL: 1 regression(s) beyond 20% threshold:", proc2.stdout)
             self.assertIn("  - throughput 64 MB x 1", proc2.stdout)
 
+    def test_neutral_vm_moderate_p99_jitter_does_not_trigger_ratio_false_alarm(self):
+        def paired_doc(scale=1.0, go_dns_p99=50.0, rust_dns_p99=50.0):
+            def make_leg(target, dns_p99_val):
+                return {
+                    "target": target,
+                    "rss_idle_bytes": 10000.0,
+                    "rss_load_bytes": 20000.0,
+                    "throughput": [{"label": "64 MB x 1", "gbps": 10.0 / scale}],
+                    "latency": {"p50_us": 100.0 * scale, "p99_us": 200.0 * scale},
+                    "conn_rate": {"connections_per_sec": 1000.0 / scale},
+                    "dns": {"qps": 20000.0 / scale, "p99_us": dns_p99_val},
+                }
+
+            return {
+                "meta": {"platform": "linux-x86_64", "duration_secs": 30},
+                "rust": make_leg("rust", rust_dns_p99),
+                "go": make_leg("go", go_dns_p99),
+                "rust_proxied": make_leg("rust-proxied", 50.0 * scale),
+                "go_proxied": make_leg("go-proxied", 50.0 * scale),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"bench-daily-{630 + i}-1", results=paired_doc())
+
+            # Neutral VM: Go DNS p99 is 1.12x faster (ordinary tail jitter, <= 1.20x)
+            # and Rust is +9% (within 20%), so R/G (+22.5%) must not fire REGRESSED (R/G).
+            curr_jitter = write_run(
+                root / "curr_jitter",
+                results=paired_doc(scale=1.0, go_dns_p99=44.5, rust_dns_p99=54.5),
+            )
+            proc = run_compare(history, curr_jitter, "--threshold", "0.20")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotIn("runner SKU:", proc.stdout)
+            self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
+            self.assertNotIn("REGRESSED", proc.stdout)
+
+            # On a confirmed fast VM, the same 1.12x (> 1.10x) Go speedup DOES fire.
+            curr_fast_vm = write_run(
+                root / "curr_fast_vm",
+                results=paired_doc(scale=0.80, go_dns_p99=44.5, rust_dns_p99=54.5),
+            )
+            proc2 = run_compare(history, curr_fast_vm, "--threshold", "0.20")
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertIn("runner SKU: Go reference sped up 0.80x", proc2.stdout)
+            self.assertIn("FAIL: 1 regression(s) beyond 20% threshold:", proc2.stdout)
+            self.assertIn("  - DNS p99 (µs) (R/G)", proc2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
