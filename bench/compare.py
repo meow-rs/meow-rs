@@ -12,11 +12,12 @@ noisy shared CI runners than comparing against any single day.
 
 Sidecar metrics from idle.json, steady.json, and reload.json are compared
 against the same selected prior-run directories when at least three usable
-prior values exist. When the unchanged Go reference binary shifts coherently
-across CPU-bound metrics (runner CPU SKU change), paired CPU-bound metrics are
-gated by their exact rational Rust/Go ratio (`SKU-DRIFT (R/G ok)` on slow VMs,
-`REGRESSED (R/G)` for regressions masked by fast VMs); memory, binary size,
-and sidecar metrics always gate on raw values. `--anchor` additionally compares
+prior values exist. Paired CPU-bound metrics use the unchanged Go reference
+binary on that metric to separate runner SKU/kernel drift from code changes,
+gating by their exact rational Rust/Go ratio (`SKU-DRIFT (R/G ok)` when Go
+slows meaningfully, `REGRESSED (R/G)` when a meaningful Go speedup masks a
+Rust regression); memory, binary size, and sidecar metrics always gate on raw
+values. `--anchor` additionally compares
 all performance metrics against a fixed hosted-runner reference; anchor drift
 is informational only and never affects the exit status.
 
@@ -84,6 +85,7 @@ MIN_SKU_GO_METRICS = 3
 SKU_SHIFT_MIN_DELTA = 0.10
 SKU_COHERENCE_RATIO = 2 / 3
 PER_METRIC_GO_DRIFT_MIN = 0.05
+PER_METRIC_GO_SPEEDUP_MIN = SKU_SHIFT_MIN_DELTA
 MIN_CRITERION_SKU_BENCHES = 10
 CRITERION_OUTLIER_THRESHOLD = 0.10
 SIDECAR_ROLLING_THRESHOLD = 0.20
@@ -550,27 +552,46 @@ def detect_runner_sku_shift(prior_docs, current):
     return None
 
 
-def paired_go_slowed(prior_docs, current, go_key, path, tp_label, higher_is_better):
+def paired_go_values(prior_docs, current, rust_key, go_key, path, tp_label=None):
+    curr_r = current.get(rust_key)
     curr_g = current.get(go_key)
-    if not isinstance(curr_g, dict):
-        return False
+    if not (isinstance(curr_r, dict) and isinstance(curr_g, dict)):
+        return None, None
     cg = get_throughput(curr_g, tp_label) if tp_label else get_nested(curr_g, path)
     cg_dec = exact_decimal(cg)
     if cg_dec is None or cg_dec <= 0:
-        return False
+        return None, None
     prior_go = []
     for doc in prior_docs:
+        br_obj = doc.get(rust_key)
         bg_obj = doc.get(go_key)
-        if not isinstance(bg_obj, dict):
+        if not (isinstance(br_obj, dict) and isinstance(bg_obj, dict)):
             continue
+        br = get_throughput(br_obj, tp_label) if tp_label else get_nested(br_obj, path)
         bg = get_throughput(bg_obj, tp_label) if tp_label else get_nested(bg_obj, path)
+        br_dec = exact_decimal(br)
         bg_dec = exact_decimal(bg)
-        if bg_dec is not None and bg_dec > 0:
+        if br_dec is not None and br_dec > 0 and bg_dec is not None and bg_dec > 0:
             prior_go.append(bg_dec)
     base_go = exact_median(prior_go)
     if base_go is None or base_go <= 0:
-        return False
-    return exceeds_threshold_exactly(cg, base_go, higher_is_better, PER_METRIC_GO_DRIFT_MIN)
+        return None, None
+    return base_go, cg_dec
+
+
+def paired_go_slowed(base_go, curr_go, higher_is_better, threshold):
+    min_drift = (
+        min(PER_METRIC_GO_DRIFT_MIN, threshold)
+        if usable_number(threshold) and threshold > 0
+        else PER_METRIC_GO_DRIFT_MIN
+    )
+    return exceeds_threshold_exactly(curr_go, base_go, higher_is_better, min_drift)
+
+
+def paired_go_sped_up(base_go, curr_go, higher_is_better):
+    if higher_is_better:
+        return exceeds_threshold_exactly(curr_go, base_go, False, PER_METRIC_GO_SPEEDUP_MIN)
+    return exceeds_threshold_exactly(base_go, curr_go, False, PER_METRIC_GO_SPEEDUP_MIN)
 
 
 def classify_metric_status(
@@ -584,6 +605,7 @@ def classify_metric_status(
     current=None,
     rust_key=None,
 ):
+    _ = sku_shift
     is_cpu_bound = tp_label is not None or path in CPU_BOUND_METRIC_PATHS
     if (
         is_cpu_bound
@@ -596,20 +618,27 @@ def classify_metric_status(
             base_ratio, curr_ratio = paired_ratio_values(
                 prior_docs, current, rust_key, go_key, path, tp_label
             )
-            if base_ratio is not None and curr_ratio is not None:
+            base_go, curr_go = paired_go_values(
+                prior_docs, current, rust_key, go_key, path, tp_label
+            )
+            if (
+                base_ratio is not None
+                and curr_ratio is not None
+                and base_go is not None
+                and curr_go is not None
+            ):
                 ratio_regressed = ratio_exceeds_threshold_exactly(
                     curr_ratio, base_ratio, higher_is_better, threshold
                 )
                 if raw_regressed:
-                    if not ratio_regressed and (
-                        (sku_shift is not None and sku_shift.direction == "slow")
-                        or paired_go_slowed(
-                            prior_docs, current, go_key, path, tp_label, higher_is_better
-                        )
+                    if not ratio_regressed and paired_go_slowed(
+                        base_go, curr_go, higher_is_better, threshold
                     ):
                         return "SKU-DRIFT (R/G ok)", False, False
                     return "REGRESSED", True, False
-                if sku_shift is not None and sku_shift.direction == "fast" and ratio_regressed:
+                if ratio_regressed and paired_go_sped_up(
+                    base_go, curr_go, higher_is_better
+                ):
                     return "REGRESSED (R/G)", True, True
                 return "ok", False, False
 
