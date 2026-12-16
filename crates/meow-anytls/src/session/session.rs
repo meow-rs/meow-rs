@@ -419,28 +419,16 @@ pub struct Session {
     // client's cell, so a server-pushed scheme reaches sessions opened later.
     padding: SharedPaddingFactory,
 
-    // Client/Server specific
     is_client: bool,
     send_padding: bool,
     pkt_counter: Arc<std::sync::atomic::AtomicU32>,
-
-    // Peer version
     peer_version: Arc<std::sync::atomic::AtomicU8>,
-
-    // Session sequence number (for pool ordering)
     seq: Arc<meow_common::atomic::AtomicU>,
-
-    // Buffering state
     buffering: Arc<std::sync::atomic::AtomicBool>,
+    buffer_non_empty: std::sync::atomic::AtomicBool,
     buffer: Arc<tokio::sync::Mutex<Vec<u8>>>,
-
-    // Server callback for new streams (optional)
     on_new_stream: Option<NewStreamCallback>,
-
-    // Optional server settings to send to client
     server_settings: Option<StringMap>,
-
-    // Heartbeat configuration (client side)
     heartbeat: Option<Arc<HeartbeatState>>,
     // Set after an existing control-path timer completes; data-only writes
     // must not create the first timer themselves.
@@ -645,6 +633,7 @@ impl Session {
             peer_version: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             seq: Arc::new(meow_common::atomic::AtomicU::new(0)),
             buffering: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            buffer_non_empty: std::sync::atomic::AtomicBool::new(false),
             buffer: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             on_new_stream: None,
             server_settings: None,
@@ -726,6 +715,7 @@ impl Session {
             peer_version: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             seq: Arc::new(meow_common::atomic::AtomicU::new(0)),
             buffering: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            buffer_non_empty: std::sync::atomic::AtomicBool::new(false),
             buffer: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             on_new_stream: None,
             server_settings: None,
@@ -2589,6 +2579,8 @@ impl Session {
             let mut buf = self.buffer.lock().await;
             let old_len = buf.len();
             buf.extend_from_slice(&buffer);
+            self.buffer_non_empty
+                .store(true, std::sync::atomic::Ordering::Release);
             tracing::debug!(
                 "[Session] write_frame: Buffered frame (buffer size: {} -> {})",
                 old_len,
@@ -2622,6 +2614,8 @@ impl Session {
                 combined.extend_from_slice(&buffer);
                 buffer = combined;
                 buf.clear();
+                self.buffer_non_empty
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
         }
 
@@ -3195,6 +3189,8 @@ impl Session {
                         let mut buffer = self.buffer.lock().await;
                         buffer.extend_from_slice(&header);
                         buffer.extend_from_slice(&frame.data);
+                        self.buffer_non_empty
+                            .store(true, std::sync::atomic::Ordering::Release);
                         drop(buffer);
                         if let Some(completion) = completion {
                             let _ = completion.send(Ok(()));
@@ -3220,7 +3216,11 @@ impl Session {
                     completion,
                 } => {
                     if self.buffering.load(std::sync::atomic::Ordering::Relaxed) {
-                        self.buffer.lock().await.extend_from_slice(&wire);
+                        let mut buffer = self.buffer.lock().await;
+                        buffer.extend_from_slice(&wire);
+                        self.buffer_non_empty
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        drop(buffer);
                         if let Some(completion) = completion {
                             let _ = completion.send(Ok(()));
                         }
@@ -3240,17 +3240,25 @@ impl Session {
             }
         }
 
-        let buffered = if self.buffering.load(std::sync::atomic::Ordering::Relaxed) {
+        let buffered = if self.buffering.load(std::sync::atomic::Ordering::Relaxed)
+            || !self
+                .buffer_non_empty
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
             Vec::new()
         } else {
-            std::mem::take(&mut *self.buffer.lock().await)
+            let mut guard = self.buffer.lock().await;
+            self.buffer_non_empty
+                .store(false, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *guard)
         };
         if buffered.is_empty() && frames.is_empty() && !needs_flush {
             return Ok(0);
         }
         let padding_factory = if self.send_padding {
-            let pf = self.padding.read().await.clone();
-            (self.pkt_counter.load(std::sync::atomic::Ordering::Relaxed) < pf.stop()).then_some(pf)
+            let guard = self.padding.read().await;
+            (self.pkt_counter.load(std::sync::atomic::Ordering::Relaxed) < guard.stop())
+                .then(|| Arc::clone(&*guard))
         } else {
             None
         };
@@ -3440,49 +3448,62 @@ impl Session {
         force_deadline: bool,
     ) -> Result<usize> {
         use std::io::IoSlice;
-        let encoded_len = if writer.is_write_vectored() {
-            let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(1 + frames.len() * 2);
-            if !buffered.is_empty() {
-                slices.push(IoSlice::new(buffered));
+        let encoded_len = match (buffered.is_empty(), frames) {
+            (true, [WireFrame::Wire { wire, .. }]) => {
+                self.write_all_progress(writer, wire, force_deadline)
+                    .await?;
+                0
             }
-            for frame in frames {
-                match frame {
-                    WireFrame::Wire { wire, .. } => slices.push(IoSlice::new(wire)),
-                    WireFrame::Split { header, data, .. } => {
-                        slices.push(IoSlice::new(header));
-                        if !data.is_empty() {
-                            slices.push(IoSlice::new(data));
+            (true, [WireFrame::Split { header, data, .. }]) if data.is_empty() => {
+                self.write_all_progress(writer, header, force_deadline)
+                    .await?;
+                0
+            }
+            _ if writer.is_write_vectored() => {
+                let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(1 + frames.len() * 2);
+                if !buffered.is_empty() {
+                    slices.push(IoSlice::new(buffered));
+                }
+                for frame in frames {
+                    match frame {
+                        WireFrame::Wire { wire, .. } => slices.push(IoSlice::new(wire)),
+                        WireFrame::Split { header, data, .. } => {
+                            slices.push(IoSlice::new(header));
+                            if !data.is_empty() {
+                                slices.push(IoSlice::new(data));
+                            }
                         }
                     }
                 }
-            }
-            let mut pending = slices.as_mut_slice();
-            while !pending.is_empty() {
-                let n = self
-                    .drive_io(writer.write_vectored(pending), force_deadline)
-                    .await?;
-                if n == 0 {
-                    return Err(AnyTlsError::Io(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "anytls session writer accepted zero bytes",
-                    )));
+                let mut pending = slices.as_mut_slice();
+                while !pending.is_empty() {
+                    let n = self
+                        .drive_io(writer.write_vectored(pending), force_deadline)
+                        .await?;
+                    if n == 0 {
+                        return Err(AnyTlsError::Io(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "anytls session writer accepted zero bytes",
+                        )));
+                    }
+                    IoSlice::advance_slices(&mut pending, n);
                 }
-                IoSlice::advance_slices(&mut pending, n);
+                0
             }
-            0
-        } else {
-            encode_scratch.clear();
-            let encoded_len =
-                buffered.len() + frames.iter().map(WireFrame::wire_len).sum::<usize>();
-            encode_scratch.reserve(encoded_len);
-            encode_scratch.extend_from_slice(buffered);
-            for frame in frames {
-                frame.encode_into(encode_scratch);
+            _ => {
+                encode_scratch.clear();
+                let encoded_len =
+                    buffered.len() + frames.iter().map(WireFrame::wire_len).sum::<usize>();
+                encode_scratch.reserve(encoded_len);
+                encode_scratch.extend_from_slice(buffered);
+                for frame in frames {
+                    frame.encode_into(encode_scratch);
+                }
+                self.write_all_progress(writer, &encode_scratch[..], force_deadline)
+                    .await?;
+                encode_scratch.clear();
+                encoded_len
             }
-            self.write_all_progress(writer, &encode_scratch[..], force_deadline)
-                .await?;
-            encode_scratch.clear();
-            encoded_len
         };
         self.drive_io(writer.flush(), force_deadline).await?;
         Ok(encoded_len)
@@ -3600,6 +3621,38 @@ impl Session {
                 Some(Arc::downgrade(stream)),
             )
             .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn enqueue_handshake_success(&self, stream: &Arc<Stream>) -> Result<()> {
+        {
+            let streams = self.streams.read().await;
+            match streams.get(&stream.id()) {
+                Some(current) if Arc::ptr_eq(current, stream) => {}
+                _ => {
+                    return Err(AnyTlsError::Protocol(format!(
+                        "stream {} already retired before SynAck",
+                        stream.id()
+                    )));
+                }
+            }
+        }
+        if self.peer_version() >= 2 {
+            let result = time::timeout(
+                CONTROL_WRITE_TIMEOUT,
+                self.stream_data_tx.enqueue_frame_owned(
+                    Frame::control(Command::SynAck, stream.id()),
+                    Some(Arc::downgrade(stream)),
+                ),
+            )
+            .await;
+            self.time_driver_proven
+                .store(true, std::sync::atomic::Ordering::Release);
+            match result {
+                Ok(res) => res?,
+                Err(_) => return Err(AnyTlsError::Protocol("control write deadline".into())),
+            }
         }
         Ok(())
     }
@@ -6935,6 +6988,163 @@ mod server_protocol_tests {
 
         drop(peer);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enqueue_handshake_success_orders_synack_ahead_of_data() {
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let (session, mut accept) = Session::new_inbound(io, PaddingFactory::default());
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.run_server().await });
+
+        let md5 = PaddingFactory::default().md5().to_owned();
+        write_frame(
+            &mut peer,
+            &Frame::with_data(
+                Command::Settings,
+                0,
+                Bytes::from(format!("v=2\npadding-md5={md5}")),
+            ),
+        )
+        .await;
+        write_frame(&mut peer, &Frame::control(Command::Syn, 1)).await;
+
+        let stream = accept.recv().await.unwrap();
+        session.enqueue_handshake_success(&stream).await.unwrap();
+        stream
+            .send_data(Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+
+        let mut f1 = read_frame(&mut peer).await;
+        while f1.cmd == Command::ServerSettings || f1.cmd == Command::UpdatePaddingScheme {
+            f1 = read_frame(&mut peer).await;
+        }
+        assert_eq!(f1, Frame::control(Command::SynAck, 1));
+        let f2 = read_frame(&mut peer).await;
+        assert_eq!(f2.cmd, Command::Push);
+        assert_eq!(f2.stream_id, 1);
+        assert_eq!(&f2.data[..], b"hello");
+
+        drop(peer);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn single_wire_frame_bypasses_encode_scratch_on_non_vectored_writer() {
+        struct NonVectoredWriter<W>(W);
+
+        impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for NonVectoredWriter<W> {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+
+        let (io, mut peer) = tokio::io::duplex(256 * 1024);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_server(
+            reader,
+            NonVectoredWriter(writer),
+            PaddingFactory::default(),
+        ));
+        let (probe_tx, mut probe_rx) = tokio::sync::mpsc::unbounded_channel();
+        *session.scratch_probe.lock().unwrap() = Some(probe_tx);
+
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+
+        let payload_len = 32 * 1024;
+        let mut wire = BytesMut::with_capacity(HEADER_OVERHEAD_SIZE + payload_len);
+        wire.extend_from_slice(&[Command::Push as u8, 0, 0, 0, 7]);
+        wire.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        wire.resize(HEADER_OVERHEAD_SIZE + payload_len, 0xAB);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let wake = session
+            .stream_data_tx
+            .submit(WriteRequest::Wire {
+                wire: wire.freeze(),
+                _permit: None,
+                completion: Some(tx),
+            })
+            .ok()
+            .unwrap();
+        session.stream_data_tx.dispatch(wake);
+        rx.await.unwrap().unwrap();
+
+        let received = read_frame(&mut peer).await;
+        assert_eq!(received.cmd, Command::Push);
+        assert_eq!(received.stream_id, 7);
+        assert_eq!(received.data.len(), payload_len);
+        assert!(received.data.iter().all(|&b| b == 0xAB));
+
+        let (cap, _) = probe_rx.recv().await.unwrap();
+        assert!(
+            cap <= ENCODE_SCRATCH_BASELINE,
+            "single WireFrame::Wire must bypass encode_scratch, cap={cap}"
+        );
+
+        let _ = session.close().await;
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enqueue_handshake_success_times_out_when_writer_budget_is_wedged() {
+        let (io, mut peer) = tokio::io::duplex(64 * 1024);
+        let (session, mut accept) = Session::new_inbound(io, PaddingFactory::default());
+        let server_session = Arc::clone(&session);
+        let server_task = tokio::spawn(async move { server_session.run_server().await });
+
+        let md5 = PaddingFactory::default().md5().to_owned();
+        write_frame(
+            &mut peer,
+            &Frame::with_data(
+                Command::Settings,
+                0,
+                Bytes::from(format!("v=2\npadding-md5={md5}")),
+            ),
+        )
+        .await;
+        assert_eq!(read_frame(&mut peer).await.cmd, Command::ServerSettings);
+        write_frame(&mut peer, &Frame::control(Command::Syn, 1)).await;
+        let stream = accept.recv().await.unwrap();
+
+        let _held = session
+            .stream_data_tx
+            .budget
+            .try_acquire_many_owned(crate::session::writer::QUEUED_FRAMES as u32)
+            .unwrap();
+
+        let ack_session = Arc::clone(&session);
+        let ack_stream = Arc::clone(&stream);
+        let ack_fut =
+            tokio::spawn(async move { ack_session.enqueue_handshake_success(&ack_stream).await });
+        tokio::task::yield_now().await;
+        assert!(!ack_fut.is_finished());
+
+        time::advance(CONTROL_WRITE_TIMEOUT + Duration::from_millis(1)).await;
+        let err = ack_fut.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("control write deadline"), "{err}");
+
+        drop(peer);
+        let _ = session.close().await;
+        let _ = server_task.await;
     }
 
     #[test]

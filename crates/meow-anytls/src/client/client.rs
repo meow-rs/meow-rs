@@ -1,6 +1,8 @@
 //! AnyTLS Client implementation
 
-use crate::client::session_pool::{Checkout, CheckoutState, SessionPool, SessionPoolConfig};
+use crate::client::session_pool::{
+    Checkout, CheckoutAttempt, CheckoutState, SessionPool, SessionPoolConfig,
+};
 use crate::padding::{PaddingFactory, SharedPaddingFactory};
 use crate::session::stream::{OwnerEnd, OwnerEndCallback};
 use crate::session::{Session, SessionHeartbeatConfig, Stream};
@@ -241,7 +243,6 @@ impl Client {
         payload: Option<Bytes>,
         owner_end: Option<OwnerEndInstall>,
     ) -> Result<Arc<crate::session::Stream>> {
-        // Open a new stream in the session
         let (stream, synack_rx) = session.open_stream().await?;
         let _open_window = owner_end
             .as_ref()
@@ -252,8 +253,6 @@ impl Client {
         let mut guard = crate::session::stream::OpeningStreamGuard::new(Arc::clone(&stream));
         tracing::debug!("[Client] Opened stream {} in session", stream.id());
 
-        // Write destination address to stream (SOCKS5 format)
-        // Use session's write_data_frame to send data without needing to unwrap Arc<Stream>
         tracing::debug!(
             "[Client] Writing destination address to stream {}: {}:{}",
             stream.id(),
@@ -261,22 +260,18 @@ impl Client {
             destination.1
         );
 
-        // Prepare the SOCKS5 address bytes
         let (addr, port) = destination;
         let mut addr_bytes = Vec::new();
 
         if let Ok(ipv4) = addr.parse::<Ipv4Addr>() {
-            // IPv4
             tracing::trace!("[Client] Writing IPv4 address: {:?}", ipv4);
             addr_bytes.push(0x01); // ATYP_IPV4
             addr_bytes.extend_from_slice(&ipv4.octets());
         } else if let Ok(ipv6) = addr.parse::<Ipv6Addr>() {
-            // IPv6
             tracing::trace!("[Client] Writing IPv6 address: {:?}", ipv6);
             addr_bytes.push(0x04); // ATYP_IPV6
             addr_bytes.extend_from_slice(&ipv6.octets());
         } else {
-            // Domain name
             tracing::trace!("[Client] Writing domain name: {}", addr);
             let domain_bytes = addr.as_bytes();
             if domain_bytes.len() > 255 {
@@ -287,7 +282,6 @@ impl Client {
             addr_bytes.extend_from_slice(domain_bytes);
         }
 
-        // Write port (2 bytes, big-endian)
         tracing::trace!("[Client] Writing port: {}", port);
         addr_bytes.extend_from_slice(&port.to_be_bytes());
 
@@ -392,18 +386,44 @@ impl Client {
     /// Internal: callers must go through [`create_proxy_stream`] so a
     /// `CheckoutGuard` owns the exclusive checkout.
     async fn create_stream(&self) -> Result<Checkout> {
-        match self.session_pool.checkout() {
-            Ok(checkout) => {
+        const CLOSING_RETURN_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
+        let generation = match self.session_pool.checkout_or_claim_closing_wait() {
+            CheckoutAttempt::CheckedOut(checkout) => {
                 tracing::debug!("[Client] Reusing idle session from pool");
-                Ok(checkout)
+                return Ok(checkout);
             }
-            Err(generation) => {
-                tracing::debug!("[Client] No idle session found, creating new session");
-                self.create_new_session(generation)
-                    .await?
-                    .ok_or(AnyTlsError::SessionClosed)
+            CheckoutAttempt::Dial(generation) => generation,
+            CheckoutAttempt::WaitClosing(_wait_guard) => {
+                let deadline = tokio::time::Instant::now() + CLOSING_RETURN_WAIT;
+                loop {
+                    let notified = self.session_pool.return_notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    match self.session_pool.poll_closing_checkout() {
+                        Ok(Some(checkout)) => {
+                            tracing::debug!(
+                                "[Client] Reused session returned during closing micro-wait"
+                            );
+                            return Ok(checkout);
+                        }
+                        Err(generation) => break generation,
+                        Ok(None) => {}
+                    }
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        match self.session_pool.checkout() {
+                            Ok(checkout) => return Ok(checkout),
+                            Err(generation) => break generation,
+                        }
+                    }
+                }
             }
-        }
+        };
+
+        tracing::debug!("[Client] No idle session found, creating new session");
+        self.create_new_session(generation)
+            .await?
+            .ok_or(AnyTlsError::SessionClosed)
     }
 
     fn owner_end_install(state: &Arc<CheckoutState>) -> OwnerEndInstall {
@@ -811,6 +831,7 @@ impl PooledStream {
         if self.state.is_completed() {
             return Poll::Ready(self.shutdown_result());
         }
+        self.state.mark_closing();
         self.stream.close();
         if self.close_wait.is_none() {
             self.close_wait = Some(Self::wait_for_checkout_done(Arc::clone(&self.state)));
@@ -839,6 +860,7 @@ impl PooledStream {
     /// Enqueue FIN and keep the checkout guard alive until owner-end.
     /// A later Drop of this handle is then a no-op.
     pub fn start_close(&mut self) {
+        self.state.mark_closing();
         self.stream.close();
         let Some(guard) = self.guard.take() else {
             return;
@@ -878,6 +900,7 @@ impl PooledStream {
     /// when the Drop guard is still armed; after [`start_close`](Self::start_close)
     /// the spawn owns that guard, so cancel only stops waiting.
     pub async fn close(self) {
+        self.state.mark_closing();
         self.stream.close();
         let notified = self.state.done().notified();
         tokio::pin!(notified);
@@ -2876,6 +2899,104 @@ mod tests {
         );
         assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
         second.close().await;
+        wait_pool(&client, 1, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_checkout_micro_wait_reuses_returning_session() {
+        let stats = DialStats::new();
+        let client = pooled_client(&stats);
+        let mut first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let first_id = first.session().id();
+
+        first.start_close();
+        let second = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .expect("open racing start_close");
+        assert_eq!(
+            second.session().id(),
+            first_id,
+            "closing micro-wait must reuse the returning warm session"
+        );
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+        second.close().await;
+        wait_pool(&client, 1, 1).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_checkout_discard_wakes_waiter_to_redial() {
+        let stats = DialStats::new();
+        let client = Arc::new(pooled_client(&stats));
+        let mut first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let first_id = first.session().id();
+
+        stats.pause_writes.store(true, Ordering::SeqCst);
+        first.start_close();
+        stats.saw_pause.notified().await;
+
+        let waiter_client = Arc::clone(&client);
+        let waiter = tokio::spawn(async move {
+            waiter_client
+                .create_proxy_stream(("example.com".into(), 443))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        stats.pause_writes.store(false, Ordering::SeqCst);
+        let _ = first.session().close().await;
+
+        let second = waiter.await.unwrap().unwrap();
+        assert_ne!(second.session().id(), first_id);
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 2);
+        second.close().await;
+        wait_pool(&client, 1, 1).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_opens_beyond_closing_count_bypass_micro_wait() {
+        let stats = DialStats::new();
+        let client = Arc::new(pooled_client(&stats));
+        let mut first = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        let first_id = first.session().id();
+
+        stats.pause_writes.store(true, Ordering::SeqCst);
+        first.start_close();
+        tokio::time::timeout(Duration::from_secs(2), stats.saw_pause.notified())
+            .await
+            .unwrap();
+
+        let attempt = client.session_pool().checkout_or_claim_closing_wait();
+        let CheckoutAttempt::WaitClosing(_claimed) = attempt else {
+            panic!("expected WaitClosing slot for the single closing session");
+        };
+        assert!(matches!(
+            client.session_pool().checkout_or_claim_closing_wait(),
+            CheckoutAttempt::Dial(_)
+        ));
+        drop(_claimed);
+
+        stats.pause_writes.store(false, Ordering::SeqCst);
+        if let Some(waker) = stats.pause_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+        let reused = client
+            .create_proxy_stream(("example.com".into(), 443))
+            .await
+            .unwrap();
+        assert_eq!(reused.session().id(), first_id);
+        assert_eq!(stats.dials.load(Ordering::SeqCst), 1);
+        reused.close().await;
         wait_pool(&client, 1, 1).await;
     }
 }
