@@ -116,6 +116,7 @@ export BINDGEN_EXTRA_CLANG_ARGS="--target=${TARGET} --sysroot=${TARGET_HOME} -I$
 # C++) are then undefined. --allow-multiple-definition silences libgcc's own
 # definitions of those symbols clashing with Rust's compiler_builtins.
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-lgcc -C link-arg=-lgcc_eh -C link-arg=-Wl,--allow-multiple-definition"
+export DEP_ATOMIC=atomic
 
 # A slow link drops crate downloads long before the real timeout, so cargo
 # needs to be told that a slow response is not a dead one.

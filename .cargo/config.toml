@@ -33,3 +33,6 @@ CFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind
 CXXFLAGS_aarch64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
 CFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables"
 CXXFLAGS_x86_64_unknown_linux_musl = "-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-exceptions"
+# libmimalloc-sys defaults DEP_ATOMIC to "atomic" on 32-bit linux/arm (for armv6),
+# but armv7 lowers atomics in hardware and Zig's glibc sysroot ships no libatomic.so.
+DEP_ATOMIC = "c"
