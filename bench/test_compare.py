@@ -1276,6 +1276,195 @@ class CompareTest(unittest.TestCase):
             # Criterion is informational and must not fail the main PASS status.
             self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
 
+    def test_slow_sku_shift_suppresses_cpu_bound_false_alarms_but_keeps_rss_and_ratio_regressions(self):
+        def paired_doc(scale=1.0, rust_proxied_gbps_mult=1.0, rust_rss_load_mult=1.0):
+            # scale > 1.0 simulates a slower runner CPU SKU.
+            def make_leg(target, gbps_mult=1.0, rss_mult=1.0):
+                return {
+                    "target": target,
+                    "rss_idle_bytes": 10000.0,
+                    "rss_load_bytes": 20000.0 * rss_mult,
+                    "throughput": [
+                        {"label": "1 MB x 10", "gbps": (8.0 / scale) * gbps_mult},
+                        {"label": "64 MB x 1", "gbps": (10.0 / scale) * gbps_mult},
+                    ],
+                    "latency": {"p50_us": 100.0 * scale, "p99_us": 200.0 * scale},
+                    "conn_rate": {"connections_per_sec": 1000.0 / scale},
+                    "dns": {"qps": 20000.0 / scale, "p99_us": 50.0 * scale},
+                }
+
+            return {
+                "meta": {"platform": "linux-x86_64", "duration_secs": 30},
+                "rust": make_leg("rust", rss_mult=rust_rss_load_mult),
+                "go": make_leg("go"),
+                "rust_proxied": make_leg("rust-proxied", gbps_mult=rust_proxied_gbps_mult),
+                "go_proxied": make_leg("go-proxied"),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"bench-daily-{300 + i}-1", results=paired_doc(scale=1.0))
+
+            curr_pure = write_run(root / "curr_pure", results=paired_doc(scale=1.35))
+            proc = run_compare(history, curr_pure, "--threshold", "0.20")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("runner SKU: Go reference slowed 1.35x", proc.stdout)
+            self.assertIn("SKU-DRIFT (R/G ok)", proc.stdout)
+            self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
+            self.assertNotIn("::warning", proc.stdout)
+            self.assertIn("throughput 1 MB x 10", proc.stdout)
+
+            curr_mixed = write_run(
+                root / "curr_mixed",
+                results=paired_doc(scale=1.35, rust_proxied_gbps_mult=0.70, rust_rss_load_mult=1.30),
+            )
+            proc2 = run_compare(history, curr_mixed, "--threshold", "0.20")
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertIn("FAIL: 2 regression(s) beyond 20% threshold:", proc2.stdout)
+            self.assertIn("  - RSS load (bytes)", proc2.stdout)
+            self.assertIn("  - proxied: throughput 64 MB x 1", proc2.stdout)
+            self.assertIn("::warning::benchmark regression", proc2.stdout)
+
+    def test_fast_sku_shift_catches_hidden_rust_regression_via_ratio(self):
+        def paired_doc(go_scale=1.0, rust_scale=1.0, rust_tp_override=None):
+            def make_leg(target, scale, tp_override=None):
+                return {
+                    "target": target,
+                    "rss_idle_bytes": 10000.0,
+                    "rss_load_bytes": 20000.0,
+                    "throughput": [{"label": "64 MB x 1", "gbps": tp_override if tp_override is not None else 10.0 / scale}],
+                    "latency": {"p50_us": 100.0 * scale, "p99_us": 200.0 * scale},
+                    "conn_rate": {"connections_per_sec": 1000.0 / scale},
+                }
+
+            return {
+                "meta": {"platform": "linux-x86_64", "duration_secs": 30},
+                "rust": make_leg("rust", rust_scale, tp_override=rust_tp_override),
+                "go": make_leg("go", go_scale),
+                "rust_proxied": make_leg("rust-proxied", rust_scale),
+                "go_proxied": make_leg("go-proxied", go_scale),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"bench-daily-{400 + i}-1", results=paired_doc())
+
+            curr = write_run(
+                root / "current",
+                results=paired_doc(go_scale=0.70, rust_scale=0.70, rust_tp_override=10.0),
+            )
+            proc = run_compare(history, curr, "--threshold", "0.20")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("runner SKU: Go reference sped up 0.70x", proc.stdout)
+            self.assertIn("REGRESSED (R/G) <-- REGRESSION", proc.stdout)
+            self.assertIn("  - throughput 64 MB x 1 (R/G)", proc.stdout)
+            self.assertIn("::warning::benchmark regression", proc.stdout)
+
+    def test_criterion_sku_normalization_suppresses_uniform_shift_and_highlights_outlier(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            base_lines = "\n".join(
+                f"bench_group/case_{i:02d}  time:   [9.50 ns 10.00 ns 10.50 ns]"
+                for i in range(12)
+            ) + "\n"
+            for i in range(3):
+                run_dir = history / f"bench-daily-{500 + i}-1"
+                write_run(run_dir, results=results_doc())
+                (run_dir / "criterion.txt").write_text(base_lines, encoding="utf-8")
+
+            curr_uniform = root / "curr_uniform"
+            curr_uniform_res = write_run(curr_uniform, results=results_doc())
+            (curr_uniform / "criterion.txt").write_text(
+                "\n".join(
+                    f"bench_group/case_{i:02d}  time:   [12.50 ns 13.00 ns 13.50 ns]"
+                    for i in range(12)
+                ) + "\n",
+                encoding="utf-8",
+            )
+            proc = run_compare(history, curr_uniform_res, "--threshold", "0.20")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("runner CPU scale (median): 1.30x vs prior; 0 outlier(s) beyond +/-10% after SKU normalization", proc.stdout)
+            self.assertIn("all 12 micro-benchmarks within +/-10% after 1.30x SKU normalization", proc.stdout)
+            self.assertNotIn("bench_group/case_00", proc.stdout)
+
+            curr_outlier = root / "curr_outlier"
+            curr_outlier_res = write_run(curr_outlier, results=results_doc())
+            lines = [
+                f"bench_group/case_{i:02d}  time:   [17.50 ns 18.00 ns 18.50 ns]"
+                if i == 7
+                else f"bench_group/case_{i:02d}  time:   [12.50 ns 13.00 ns 13.50 ns]"
+                for i in range(12)
+            ]
+            (curr_outlier / "criterion.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            proc2 = run_compare(history, curr_outlier_res, "--threshold", "0.20")
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertIn("1 outlier(s) beyond +/-10% after SKU normalization", proc2.stdout)
+            self.assertIn("bench_group/case_07", proc2.stdout)
+            self.assertNotIn("bench_group/case_00", proc2.stdout)
+
+    def test_committed_hosted_anchor_covers_all_anchor_metrics(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "empty-history"
+            history.mkdir()
+            current_dir = root / "current"
+            doc = results_doc(inbound=server_inbound_doc())
+            current = write_run(
+                current_dir,
+                results=doc,
+                idle=SIDECAR_NEUTRAL["idle"],
+                steady=SIDECAR_NEUTRAL["steady"],
+                reload=SIDECAR_NEUTRAL["reload"],
+            )
+            anchor_path = ROOT / "bench" / "hosted-anchor.json"
+            proc = run_compare(history, current, "--anchor", str(anchor_path))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("anchor: compared 34 metric(s);", proc.stdout)
+            self.assertNotIn("anchor coverage:", proc.stdout)
+
+    def test_ratio_threshold_boundary_is_exact_for_repeating_decimals(self):
+        # Base ratio 10/3 vs current ratio 12/3 is an exact +20% increase on a
+        # lower-is-better metric (must not regress due to decimal truncation).
+        def make_doc(scale, rust_p50):
+            def leg(target, p50, tp):
+                return {
+                    "target": target,
+                    "rss_idle_bytes": 10000.0,
+                    "rss_load_bytes": 20000.0,
+                    "throughput": [{"label": "64 MB x 1", "gbps": tp}],
+                    "latency": {"p50_us": p50, "p99_us": 200.0 * scale},
+                    "conn_rate": {"connections_per_sec": 1000.0 / scale},
+                }
+
+            return {
+                "meta": {"platform": "linux-x86_64", "duration_secs": 30},
+                "rust": leg("rust", rust_p50, 10.0 / scale),
+                "go": leg("go", 30.0 * scale, 10.0 / scale),
+                "rust_proxied": leg("rust-proxied", 100.0 * scale, 10.0 / scale),
+                "go_proxied": leg("go-proxied", 100.0 * scale, 10.0 / scale),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"bench-daily-{600 + i}-1", results=make_doc(1.0, 100.0))
+
+            curr_exact = write_run(root / "exact", results=make_doc(1.5, 180.0))
+            proc = run_compare(history, curr_exact, "--threshold", "0.20")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
+
+            curr_over = write_run(root / "over", results=make_doc(1.5, 180.001))
+            proc2 = run_compare(history, curr_over, "--threshold", "0.20")
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertIn("  - latency p50 (µs)", proc2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
