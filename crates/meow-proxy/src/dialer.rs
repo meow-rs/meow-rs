@@ -1525,6 +1525,7 @@ pub(crate) fn count_hop(
     }
 }
 
+#[cfg(any(test, feature = "ss"))]
 pub(crate) fn stream_write_bytes(
     stream: &mut dyn meow_transport::Stream,
 ) -> Option<&mut dyn meow_common::WriteBytes> {
