@@ -11,6 +11,16 @@ the canonical, in-repo source a release is cut from.
 ### Added
 
 - `dns.fake-ip-filter` now accepts mihomo domain-set imports (`rule-set:name` and `geosite:name`, comma-separated names allowed) in `blacklist` and `whitelist` modes, so filters such as `rule-set:ads,private,cn` match the imported sets instead of sitting dead. Missing or `ipcidr` rule-set providers are hard errors, `classical` providers warn and match their domain rules, and rule-set membership follows provider refreshes.
+- Optional `tls-fragment` / `tls-record-fragment` TLS ClientHello fragmentation
+  (**meow-rs extension**, not defined in upstream Go mihomo mainline) on
+  `direct`, `vless` (`tls: true`), `trojan`, and `vmess` (`tls: true`)
+  outbounds (SNI-aware TCP-segment and TLS-record splitting via
+  `meow-transport::tls_fragment`, default `length: 10-50` bytes capped at
+  `16384`, `interval: 5-20` ms for TCP / `0` ms for TLS records capped at
+  `5000` ms, mutually exclusive with `reality-opts` and `ech-opts`,
+  feature-gated behind `tls-fragment` in `full`/`default` and excluded from
+  `minimal` per ADR-0007; zero-allocation passthrough and Linux/Android
+  `splice(2)` handover on `direct` after the ClientHello flight per ADR-0008).
 
 ## [0.31.3] - 2026-12-15
 

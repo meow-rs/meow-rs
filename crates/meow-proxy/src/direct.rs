@@ -38,6 +38,11 @@ pub struct DirectAdapter {
     /// SYN retransmit grid). `None` preserves the legacy unbounded
     /// behaviour for downstream consumers that haven't opted in.
     connect_timeout: Option<Duration>,
+    /// Optional TLS ClientHello fragmentation applied to direct TCP dials
+    /// (`tls-fragment` / `tls-record-fragment`). `None` keeps `DirectConn`
+    /// with kernel TCP splice support and zero extra overhead.
+    #[cfg(feature = "tls-fragment")]
+    tls_fragment: Option<meow_transport::tls_fragment::TlsFragmentConfig>,
     health: ProxyHealth,
 }
 
@@ -48,6 +53,8 @@ impl DirectAdapter {
             resolver: None,
             direct_slot: None,
             connect_timeout: None,
+            #[cfg(feature = "tls-fragment")]
+            tls_fragment: None,
             health: ProxyHealth::new(),
         }
     }
@@ -104,6 +111,25 @@ impl DirectAdapter {
     /// `connect-timeout` wiring without dialing anything.
     pub fn connect_timeout(&self) -> Option<Duration> {
         self.connect_timeout
+    }
+
+    /// Enable TLS ClientHello fragmentation on outbound TCP dials from this
+    /// `type: direct` adapter (`tls-fragment` / `tls-record-fragment`).
+    #[cfg(feature = "tls-fragment")]
+    #[must_use]
+    pub fn with_tls_fragment(
+        mut self,
+        config: meow_transport::tls_fragment::TlsFragmentConfig,
+    ) -> Self {
+        self.tls_fragment = Some(config);
+        self
+    }
+
+    /// Read back the configured TLS fragmentation settings, if any.
+    #[cfg(feature = "tls-fragment")]
+    #[must_use]
+    pub fn tls_fragment(&self) -> Option<&meow_transport::tls_fragment::TlsFragmentConfig> {
+        self.tls_fragment.as_ref()
     }
 
     /// Determine the concrete `SocketAddr` candidates to dial for `metadata`,
@@ -310,6 +336,81 @@ impl ProxyConn for DirectConn {
 
     fn into_tcp_stream(self: Box<Self>) -> Option<Box<TcpStream>> {
         Some(Box::new(self.0))
+    }
+}
+
+/// Direct TCP connection with initial TLS ClientHello fragmentation that hands
+/// the underlying [`TcpStream`] back to kernel `splice(2)` (`tcp_stream` /
+/// `has_owned_tcp_stream` / `into_tcp_stream`) as soon as
+/// [`TlsFragmentStream`] transitions permanently into passthrough.
+#[cfg(feature = "tls-fragment")]
+struct FragmentedDirectConn(meow_transport::tls_fragment::TlsFragmentStream<TcpStream>);
+
+#[cfg(feature = "tls-fragment")]
+impl tokio::io::AsyncRead for FragmentedDirectConn {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "tls-fragment")]
+impl tokio::io::AsyncWrite for FragmentedDirectConn {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+#[cfg(feature = "tls-fragment")]
+impl Unpin for FragmentedDirectConn {}
+
+#[cfg(feature = "tls-fragment")]
+impl ProxyConn for FragmentedDirectConn {
+    fn tcp_stream(&self) -> Option<&TcpStream> {
+        self.0.is_passthrough().then(|| self.0.get_ref())
+    }
+
+    fn has_owned_tcp_stream(&self) -> bool {
+        self.0.is_passthrough()
+    }
+
+    fn into_tcp_stream(self: Box<Self>) -> Option<Box<TcpStream>> {
+        self.0
+            .is_passthrough()
+            .then(|| Box::new(self.0.into_inner()))
     }
 }
 
@@ -593,6 +694,12 @@ impl ProxyAdapter for DirectAdapter {
         })
         .await
         .map_err(MeowError::Io)?;
+        #[cfg(feature = "tls-fragment")]
+        if let Some(cfg) = &self.tls_fragment {
+            let _ = stream.set_nodelay(true);
+            let wrapped = meow_transport::tls_fragment::TlsFragmentStream::new(stream, cfg.clone());
+            return Ok(Box::new(FragmentedDirectConn(wrapped)));
+        }
         Ok(Box::new(DirectConn(stream)))
     }
 
@@ -1722,5 +1829,59 @@ mod tests {
             err.is_local_resource_error(),
             "the classifier must see local resource pressure: {err:?}"
         );
+    }
+
+    #[cfg(feature = "tls-fragment")]
+    #[tokio::test]
+    async fn fragmented_direct_conn_exposes_tcp_stream_for_splice_after_passthrough() {
+        use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await.unwrap();
+            buf
+        });
+
+        let adapter = DirectAdapter::new().with_tls_fragment(
+            meow_transport::tls_fragment::TlsFragmentConfig {
+                mode: meow_transport::tls_fragment::FragmentMode::TcpSegment,
+                length_min: 10,
+                length_max: 20,
+                interval_min: Duration::ZERO,
+                interval_max: Duration::ZERO,
+            },
+        );
+        let md = Metadata {
+            dst_ip: Some(addr.ip()),
+            dst_port: addr.port(),
+            ..Default::default()
+        };
+        let mut conn = adapter.dial_tcp(&md).await.unwrap();
+
+        // Before the first write, the TCP stream stays hidden so splice cannot bypass fragmentation.
+        assert!(conn.tcp_stream().is_none());
+        assert!(!conn.has_owned_tcp_stream());
+
+        // Plain non-TLS traffic immediately switches to passthrough and restores splice access.
+        conn.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        assert!(conn.tcp_stream().is_some());
+        assert!(conn.has_owned_tcp_stream());
+        assert_eq!(
+            conn.is_write_vectored(),
+            conn.tcp_stream().unwrap().is_write_vectored()
+        );
+
+        let mut owned = conn
+            .into_tcp_stream()
+            .expect("FragmentedDirectConn must unwrap to TcpStream after passthrough");
+        owned.write_all(b"spliced-tail").await.unwrap();
+        owned.shutdown().await.unwrap();
+        drop(owned);
+
+        let received = server.await.unwrap();
+        assert_eq!(received, b"GET / HTTP/1.1\r\n\r\nspliced-tail");
     }
 }
