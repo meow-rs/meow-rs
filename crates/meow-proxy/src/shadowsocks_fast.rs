@@ -1,5 +1,5 @@
 //! Fast-path Shadowsocks AEAD-v1 stream codec (`aes-128-gcm`, `aes-256-gcm`,
-//! `chacha20-ietf-poly1305`) for TCP client ([`SsFastStream`]) and server
+//! `chacha20-ietf-poly1305`) for TCP client (`SsFastStream`) and server
 //! ([`SsFastServerStream`]) streams.
 //!
 //! Upstream `shadowsocks` moves at most one `0x3FFF`-byte record per poll and
@@ -125,8 +125,9 @@ struct DecState {
     /// salts cannot flood the filter.
     pending_salt: Option<Box<[u8]>>,
     /// Hard error parked while already-decrypted plaintext was delivered
-    /// first (see `fail` in `poll_decrypt`); surfaced on the next call.
+    /// first (see `poll_decrypt`); surfaced on the next call.
     pending_err: Option<io::Error>,
+    poisoned: bool,
 }
 
 impl EncState {
@@ -182,6 +183,7 @@ impl DecState {
             carry_pos: 0,
             pending_salt: None,
             pending_err: None,
+            poisoned: false,
         }
     }
 
@@ -304,11 +306,7 @@ fn ensure_wire_bytes<S: AsyncRead + Unpin>(
         if dec.wire_pos == dec.wire_end {
             dec.wire_pos = 0;
             dec.wire_end = 0;
-        } else if dec.wire_pos > 0
-            && (dec.wire_buf.len() - dec.wire_pos < need
-                || dec.wire_end == dec.wire_buf.len()
-                || dec.wire_pos >= dec.wire_buf.len() / 2)
-        {
+        } else if dec.wire_pos > 0 {
             dec.wire_buf.copy_within(dec.wire_pos..dec.wire_end, 0);
             dec.wire_end -= dec.wire_pos;
             dec.wire_pos = 0;
@@ -326,14 +324,8 @@ fn ensure_wire_bytes<S: AsyncRead + Unpin>(
         match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
             Poll::Pending => return Ok(false),
             Poll::Ready(Ok(())) if rb.filled().is_empty() => {
-                if dec.wire_pos == dec.wire_end {
-                    *eof = true;
-                    return Ok(false);
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "ss: EOF inside record",
-                ));
+                *eof = true;
+                return Ok(false);
             }
             Poll::Ready(Ok(())) => {
                 dec.wire_end += rb.filled().len();
@@ -357,7 +349,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
     cx: &mut Context<'_>,
     buf: &mut ReadBuf<'_>,
 ) -> Poll<io::Result<()>> {
-    fn fail(
+    fn fail_io(
         dec: &mut DecState,
         buf: &ReadBuf<'_>,
         filled_at_entry: usize,
@@ -369,6 +361,19 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         } else {
             Poll::Ready(Err(e))
         }
+    }
+
+    fn fail_fatal(
+        dec: &mut DecState,
+        buf: &ReadBuf<'_>,
+        filled_at_entry: usize,
+        e: io::Error,
+    ) -> Poll<io::Result<()>> {
+        dec.poisoned = true;
+        dec.wire_pos = 0;
+        dec.wire_end = 0;
+        dec.wire_buf = Vec::new();
+        fail_io(dec, buf, filled_at_entry, e)
     }
 
     let filled_at_entry = buf.filled().len();
@@ -391,6 +396,12 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
     if let Some(e) = dec.pending_err.take() {
         return Poll::Ready(Err(e));
     }
+    if dec.poisoned {
+        return Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ss: stream poisoned by prior framing or AEAD error",
+        )));
+    }
 
     let mut eof = false;
 
@@ -398,10 +409,10 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         let salt_len = dec.kind.salt_len();
         let allow_io = buf.filled().len() == filled_at_entry;
         match ensure_wire_bytes(dec, inner, salt_len, allow_io, cx, &mut eof) {
-            Err(e) => return fail(dec, buf, filled_at_entry, e),
+            Err(e) => return fail_io(dec, buf, filled_at_entry, e),
             Ok(false) => {
                 return if eof {
-                    fail(
+                    fail_fatal(
                         dec,
                         buf,
                         filled_at_entry,
@@ -443,9 +454,24 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
             let need = 2 + tag_len;
             let allow_io = buf.filled().len() == filled_at_entry;
             match ensure_wire_bytes(dec, inner, need, allow_io, cx, &mut eof) {
-                Err(e) => return fail(dec, buf, filled_at_entry, e),
+                Err(e) => return fail_io(dec, buf, filled_at_entry, e),
                 Ok(false) => {
-                    return if buf.filled().len() > filled_at_entry || eof {
+                    if eof {
+                        return if dec.wire_pos < dec.wire_end {
+                            fail_fatal(
+                                dec,
+                                buf,
+                                filled_at_entry,
+                                io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "ss: EOF inside record",
+                                ),
+                            )
+                        } else {
+                            Poll::Ready(Ok(()))
+                        };
+                    }
+                    return if buf.filled().len() > filled_at_entry {
                         Poll::Ready(Ok(()))
                     } else {
                         Poll::Pending
@@ -456,7 +482,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
             let start = dec.wire_pos;
             let cipher = dec.cipher.as_mut().expect("ss: decrypt cipher missing");
             if !cipher.decrypt_packet(&mut dec.wire_buf[start..start + need]) {
-                return fail(
+                return fail_fatal(
                     dec,
                     buf,
                     filled_at_entry,
@@ -469,7 +495,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
             let plen = u16::from_be_bytes([dec.wire_buf[start], dec.wire_buf[start + 1]]) as usize;
             dec.wire_pos += need;
             if plen > MAX_PAYLOAD {
-                return fail(
+                return fail_fatal(
                     dec,
                     buf,
                     filled_at_entry,
@@ -489,10 +515,10 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         let allow_io = buf.filled().len() == filled_at_entry;
 
         match ensure_wire_bytes(dec, inner, need, allow_io, cx, &mut eof) {
-            Err(e) => return fail(dec, buf, filled_at_entry, e),
+            Err(e) => return fail_io(dec, buf, filled_at_entry, e),
             Ok(false) => {
                 return if eof {
-                    fail(
+                    fail_fatal(
                         dec,
                         buf,
                         filled_at_entry,
@@ -509,7 +535,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         let start = dec.wire_pos;
         let cipher = dec.cipher.as_mut().expect("ss: decrypt cipher missing");
         if !cipher.decrypt_packet(&mut dec.wire_buf[start..start + need]) {
-            return fail(
+            return fail_fatal(
                 dec,
                 buf,
                 filled_at_entry,
@@ -525,7 +551,7 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
         // First authenticated record: register the salt in the replay filter (#442).
         if let Some(salt) = dec.pending_salt.take() {
             if let Err(e) = dec.context.check_nonce_replay(dec.kind, &salt) {
-                return fail(
+                return fail_fatal(
                     dec,
                     buf,
                     filled_at_entry,
@@ -820,8 +846,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastServerStream<S> {
         if self.handshaked {
             return Err(io::Error::other("stream is already handshaked"));
         }
+        if self.dec.poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ss: stream handshake poisoned",
+            ));
+        }
+        struct HandshakeGuard<'a, S>(&'a mut SsFastServerStream<S>, bool);
+        impl<S> Drop for HandshakeGuard<'_, S> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.handshaked = false;
+                    self.0.dec.poisoned = true;
+                    self.0.dec.wire_pos = 0;
+                    self.0.dec.wire_end = 0;
+                    self.0.dec.wire_buf = Vec::new();
+                }
+            }
+        }
         self.handshaked = true;
-        let addr = Address::read_from(self).await?;
+        let mut guard = HandshakeGuard(self, false);
+        let addr = Address::read_from(&mut *guard.0).await?;
+        guard.1 = true;
         Ok(addr)
     }
 }
@@ -3259,5 +3305,146 @@ mod tests {
         ] {
             assert!(!is_aead_v1(k));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replayed_or_cancelled_handshake_poisons_server_stream() {
+        use shadowsocks::config::ReplayAttackPolicy;
+
+        let kind = CipherKind::AES_128_GCM;
+        let cfg = server_cfg();
+        let mut raw_ctx = Context::new(ServerType::Server);
+        raw_ctx.set_replay_attack_policy(ReplayAttackPolicy::Reject);
+        let ctx_s = SharedContext::new(raw_ctx);
+
+        let salt = vec![0xCDu8; kind.salt_len()];
+        let addr = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
+        let build_wire = |payload: &[u8]| {
+            let mut wire = salt.clone();
+            let mut cipher = Cipher::new(kind, cfg.key(), &wire);
+            let mut hdr = BytesMut::with_capacity(addr.serialized_len());
+            addr.write_to_buf(&mut hdr);
+            wire_record(&mut cipher, &hdr, &mut wire);
+            wire_record(&mut cipher, payload, &mut wire);
+            wire
+        };
+
+        {
+            let (mut c, s) = tokio::io::duplex(1 << 16);
+            let mut srv = SsFastServerStream::new(s, kind, cfg.key(), Arc::clone(&ctx_s));
+            c.write_all(&build_wire(b"legit")).await.unwrap();
+            drop(c);
+            assert_eq!(srv.handshake().await.unwrap(), addr);
+        }
+
+        // Replaying the multi-record burst must poison the stream so trailing
+        // records buffered in wire_buf can never be read after handshake fails.
+        {
+            let (mut c, s) = tokio::io::duplex(1 << 16);
+            let mut srv = SsFastServerStream::new(s, kind, cfg.key(), Arc::clone(&ctx_s));
+            c.write_all(&build_wire(b"replayed-tail")).await.unwrap();
+            drop(c);
+            assert_eq!(
+                srv.handshake().await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(!srv.handshaked);
+            let mut leak = [0u8; 32];
+            assert!(srv.read(&mut leak).await.is_err());
+            assert!(srv.write(b"x").await.is_err());
+            assert!(srv.handshake().await.is_err());
+        }
+
+        // Cancelled handshake mid-address must roll back `handshaked` and poison.
+        {
+            let (mut c, s) = tokio::io::duplex(1 << 16);
+            let mut srv = SsFastServerStream::new(s, kind, cfg.key(), Arc::clone(&ctx_s));
+            let mut partial_salt = vec![0xEEu8; kind.salt_len()];
+            ctx_s.generate_nonce(kind, &mut partial_salt, false);
+            let mut cipher = Cipher::new(kind, cfg.key(), &partial_salt);
+            let mut wire = partial_salt;
+            wire_record(&mut cipher, &[0x03, 11, b'e', b'x'], &mut wire);
+            c.write_all(&wire).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), srv.handshake())
+                    .await
+                    .is_err()
+            );
+            assert!(!srv.handshaked);
+            let mut buf = [0u8; 16];
+            assert!(srv.read(&mut buf).await.is_err());
+            assert!(srv.handshake().await.is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn initial_read_ahead_compacts_sub_half_offset_for_max_record() {
+        use std::collections::VecDeque;
+
+        struct ChunkedIo {
+            chunks: VecDeque<Vec<u8>>,
+            calls: usize,
+        }
+        impl AsyncRead for ChunkedIo {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.calls += 1;
+                if let Some(mut c) = self.chunks.pop_front() {
+                    let take = c.len().min(buf.remaining());
+                    buf.put_slice(&c[..take]);
+                    if take < c.len() {
+                        self.chunks.push_front(c.split_off(take));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for ChunkedIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let kind = CipherKind::AES_128_GCM;
+        let ctx_s = Context::new_shared(ServerType::Server);
+        let ctx_c = Context::new_shared(ServerType::Local);
+        let rec1 = vec![0x11u8; 8 * 1024];
+        let rec2 = vec![0x22u8; MAX_PAYLOAD];
+        let wire = server_wire(&ctx_s, kind, KEY, &[&rec1, &rec2]);
+        let split = kind.salt_len() + (2 + kind.tag_len()) + (rec1.len() + kind.tag_len()) + 4;
+        let io = ChunkedIo {
+            chunks: VecDeque::from([wire[..split].to_vec(), wire[split..].to_vec()]),
+            calls: 0,
+        };
+        let mut salt = vec![0u8; kind.salt_len()];
+        ctx_c.generate_nonce(kind, &mut salt, false);
+        let addr = Address::SocketAddress("127.0.0.1:80".parse().unwrap());
+        let mut cli = SsFastStream::new(io, kind, KEY, &salt, ctx_c, &addr);
+
+        let mut buf = vec![0u8; 32 * 1024];
+        let n1 = cli.read(&mut buf).await.unwrap();
+        assert_eq!(n1, 8 * 1024);
+        let n2 = cli.read(&mut buf).await.unwrap();
+        assert_eq!(n2, MAX_PAYLOAD);
+        assert_eq!(cli.inner.calls, 2);
     }
 }
