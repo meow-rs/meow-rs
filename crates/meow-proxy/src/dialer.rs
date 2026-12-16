@@ -1520,9 +1520,26 @@ pub(crate) fn count_hop(
     counters: Option<Arc<ProxyTraffic>>,
 ) -> Box<dyn ProxyConn> {
     match counters {
-        Some(traffic) => Box::new(CountedHopConn { conn, traffic }),
+        Some(traffic) => Box::new(CountedHopConn::new(conn, traffic)),
         None => conn,
     }
+}
+
+pub(crate) fn stream_write_bytes(
+    stream: &mut dyn meow_transport::Stream,
+) -> Option<&mut dyn meow_common::WriteBytes> {
+    let any = stream.as_any_mut();
+    if any.is::<ConnStream>() {
+        return any
+            .downcast_mut::<ConnStream>()
+            .and_then(|conn| conn.0.write_bytes());
+    }
+    if any.is::<Box<dyn ProxyConn>>() {
+        return any
+            .downcast_mut::<Box<dyn ProxyConn>>()
+            .and_then(|conn| conn.write_bytes());
+    }
+    None
 }
 
 /// Build the `Metadata` for a chained front-hop dial by `host`/`port`.
@@ -2302,7 +2319,19 @@ impl Unpin for ConnStream {}
 /// stays out of the manager totals (`pushToManager` false).
 struct CountedHopConn {
     conn: Box<dyn ProxyConn>,
+    wb_headroom: Option<usize>,
     traffic: Arc<ProxyTraffic>,
+}
+
+impl CountedHopConn {
+    fn new(mut conn: Box<dyn ProxyConn>, traffic: Arc<ProxyTraffic>) -> Self {
+        let wb_headroom = conn.write_bytes().map(|wb| wb.want_write_headroom());
+        Self {
+            conn,
+            wb_headroom,
+            traffic,
+        }
+    }
 }
 
 impl tokio::io::AsyncRead for CountedHopConn {
@@ -2368,9 +2397,53 @@ impl tokio::io::AsyncWrite for CountedHopConn {
     }
 }
 
+impl meow_common::WriteBytes for CountedHopConn {
+    fn poll_write_bytes(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &mut Option<bytes::BytesMut>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let Some(wb) = this.conn.write_bytes() else {
+            return std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "counted hop inner lost WriteBytes path",
+            )));
+        };
+        let headroom = this.wb_headroom.unwrap_or(0);
+        let before = bytes
+            .as_ref()
+            .map_or(0, |b| b.len().saturating_sub(headroom));
+        let poll = std::pin::Pin::new(wb).poll_write_bytes(cx, bytes);
+        if matches!(poll, std::task::Poll::Ready(Ok(()))) {
+            let after = bytes
+                .as_ref()
+                .map_or(0, |b| b.len().saturating_sub(headroom));
+            let sent = before.saturating_sub(after);
+            if sent > 0 {
+                this.traffic.add_upload(sent as Int);
+            }
+        }
+        poll
+    }
+
+    fn want_write_headroom(&self) -> usize {
+        self.wb_headroom.unwrap_or(0)
+    }
+}
+
 impl ProxyConn for CountedHopConn {
     fn remote_destination(&self) -> String {
         self.conn.remote_destination()
+    }
+
+    fn write_bytes(&mut self) -> Option<&mut dyn meow_common::WriteBytes> {
+        self.wb_headroom
+            .map(|_| self as &mut dyn meow_common::WriteBytes)
+    }
+
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        self.conn.preferred_bulk_write_size()
     }
 }
 
@@ -6238,5 +6311,123 @@ mod tests {
                 panic!("expected Dial error")
             }
         }
+    }
+
+    #[test]
+    fn counted_hop_conn_forwards_write_bytes_and_bulk_size_and_counts_payload_only() {
+        use bytes::{BufMut, BytesMut};
+        use meow_common::WriteBytes;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct FakeWbConn {
+            headroom: usize,
+            partial_limit: Option<usize>,
+            preferred_bulk: Option<usize>,
+            received: Vec<Vec<u8>>,
+        }
+
+        impl tokio::io::AsyncRead for FakeWbConn {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl tokio::io::AsyncWrite for FakeWbConn {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl WriteBytes for FakeWbConn {
+            fn want_write_headroom(&self) -> usize {
+                self.headroom
+            }
+            fn poll_write_bytes(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bytes: &mut Option<BytesMut>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                let Some(mut buf) = bytes.take() else {
+                    return Poll::Ready(Ok(()));
+                };
+                if let Some(limit) = this.partial_limit.take() {
+                    if buf.len() > this.headroom + limit {
+                        let chunk = buf.split_to(this.headroom + limit);
+                        this.received.push(chunk[this.headroom..].to_vec());
+                        let mut rem = BytesMut::with_capacity(this.headroom + buf.len());
+                        rem.put_bytes(0, this.headroom);
+                        rem.extend_from_slice(&buf);
+                        *bytes = Some(rem);
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                this.received.push(buf[this.headroom..].to_vec());
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl ProxyConn for FakeWbConn {
+            fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+                Some(self)
+            }
+            fn preferred_bulk_write_size(&self) -> Option<usize> {
+                self.preferred_bulk
+            }
+        }
+
+        let traffic = Arc::new(ProxyTraffic::default());
+        let counted: Box<dyn ProxyConn> = count_hop(
+            Box::new(FakeWbConn {
+                headroom: 7,
+                partial_limit: Some(10),
+                preferred_bulk: Some(65_392),
+                received: Vec::new(),
+            }),
+            Some(Arc::clone(&traffic)),
+        );
+        assert_eq!(counted.preferred_bulk_write_size(), Some(65_392));
+
+        let mut stream: Box<dyn meow_transport::Stream> = Box::new(ConnStream(counted));
+        let wb = stream_write_bytes(&mut *stream).expect("ConnStream exposes WriteBytes");
+        assert_eq!(wb.want_write_headroom(), 7);
+
+        let mut slot = BytesMut::with_capacity(7 + 25);
+        slot.put_bytes(0, 7);
+        slot.extend_from_slice(&[0xABu8; 25]);
+        let mut pending = Some(slot);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Partial acceptance: 10 payload bytes counted, headroom excluded.
+        assert!(matches!(
+            Pin::new(&mut *wb).poll_write_bytes(&mut cx, &mut pending),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(traffic.upload_bytes(), 10);
+        assert!(pending.is_some());
+
+        // Remainder acceptance: remaining 15 payload bytes counted.
+        assert!(matches!(
+            Pin::new(&mut *wb).poll_write_bytes(&mut cx, &mut pending),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(pending.is_none());
+        assert_eq!(traffic.upload_bytes(), 25);
     }
 }

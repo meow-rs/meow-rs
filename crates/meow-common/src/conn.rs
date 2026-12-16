@@ -82,6 +82,14 @@ pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
         None
     }
+
+    /// Preferred bulk write chunk size for `meow-tunnel`'s relay scratch, or
+    /// `None` for the default 64 KiB bulk buffer. AEAD/framed codecs can use
+    /// this so each bulk fill aligns cleanly to whole records without trailing
+    /// runt records or outer TLS/AnyTLS batch overflow.
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        None
+    }
 }
 
 // Blanket impl for TcpStream etc.
@@ -115,6 +123,10 @@ impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
 
     fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
         (**self).write_bytes()
+    }
+
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        (**self).preferred_bulk_write_size()
     }
 }
 

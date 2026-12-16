@@ -38,6 +38,16 @@ use shadowsocks::relay::Address;
 /// upper bits reserved).
 const MAX_PAYLOAD: usize = 0x3FFF;
 
+/// Bulk per-record plaintext cap: 16,348 B plaintext + 34 B AEAD v1 framing
+/// (2 B length + two 16 B tags) = 16,382 B wire, so four records fit one
+/// 65,529 B AnyTLS frame and one 64 KiB (4 x 16 KiB) outer TLS write batch
+/// with zero trailing runt records.
+pub const SS_BULK_RECORD_PAYLOAD: usize = 16_348;
+
+/// Preferred bulk relay fill size for AEAD v1 streams (`4 * 16,348 = 65,392` B
+/// plaintext -> `65,528` B wire).
+pub const SS_PREFERRED_BULK_WRITE: usize = 4 * SS_BULK_RECORD_PAYLOAD;
+
 /// Wire size of a maximal AEAD v1 record (2-byte length + `MAX_PAYLOAD` + two 16-byte tags).
 const SS_MAX_RECORD_WIRE: usize = 2 + MAX_PAYLOAD + 2 * 16;
 
@@ -91,6 +101,15 @@ struct EncState {
     out_buf: BytesMut,
     /// Bytes of `out_buf` already accepted by `inner`.
     flush_pos: usize,
+    /// Non-`None` when `inner` exposes a zero-copy `WriteBytes` path; carries
+    /// the writer's required headroom prefix (e.g. 7 bytes for AnyTLS).
+    wb_headroom: Option<usize>,
+    /// Sealed `BytesMut` batch (led by `wb_headroom` zero bytes) awaiting
+    /// acceptance by `inner`'s `WriteBytes` path.
+    pending_wb: Option<BytesMut>,
+    /// Second slab for ping-pong reclamation when `inner`'s `WriteBytes`
+    /// consumer still holds the prior frame's backing.
+    spare_out: BytesMut,
     /// SOCKS-encoded target `Address`, prepended to the first record's
     /// plaintext (the upstream "header coalesces first payload" write).
     /// `None` for the server role — its plaintext stream carries no header.
@@ -102,6 +121,12 @@ struct EncState {
     /// stale waker (cancelled write future) costs at most one spurious
     /// wake, which every task must already tolerate.
     parked_write_waker: Option<Waker>,
+}
+
+impl EncState {
+    fn has_pending_write(&self) -> bool {
+        self.pending_wb.is_some() || self.flush_pos < self.out_buf.len()
+    }
 }
 
 struct DecState {
@@ -206,14 +231,36 @@ impl DecState {
     }
 }
 
-/// Drain `enc.out_buf` into `inner`. `Ready(Ok)` when fully written.
-/// Waiter release is the caller's responsibility: read-side and write-side
-/// completions have different self-wake rules.
+pub(crate) type InnerWriteBytesView<S> = fn(&mut S) -> Option<&mut dyn meow_common::WriteBytes>;
+
+/// Drain `enc.out_buf` (or `enc.pending_wb` on `WriteBytes` transports) into
+/// `inner`. `Ready(Ok)` when fully written. Waiter release is the caller's
+/// responsibility: read-side and write-side completions have different
+/// self-wake rules.
 fn flush_internal<S: AsyncWrite + Unpin>(
     enc: &mut EncState,
     inner: &mut S,
+    wb_view: Option<InnerWriteBytesView<S>>,
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<()>> {
+    if enc.pending_wb.is_some() {
+        let Some(wb) = wb_view.and_then(|view| view(inner)) else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ss: transport lost WriteBytes path",
+            )));
+        };
+        while let Some(before) = enc.pending_wb.as_ref().map(BytesMut::len) {
+            ready!(Pin::new(&mut *wb).poll_write_bytes(cx, &mut enc.pending_wb))?;
+            if enc.pending_wb.as_ref().map(BytesMut::len) == Some(before) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "ss: WriteBytes transport accepted zero bytes",
+                )));
+            }
+        }
+        return Poll::Ready(Ok(()));
+    }
     while enc.flush_pos < enc.out_buf.len() {
         let n = ready!(Pin::new(&mut *inner).poll_write(cx, &enc.out_buf[enc.flush_pos..]))?;
         if n == 0 {
@@ -232,9 +279,10 @@ fn flush_internal<S: AsyncWrite + Unpin>(
 fn flush_write_side<S: AsyncWrite + Unpin>(
     enc: &mut EncState,
     inner: &mut S,
+    wb_view: Option<InnerWriteBytesView<S>>,
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<()>> {
-    let r = flush_internal(enc, inner, cx);
+    let r = flush_internal(enc, inner, wb_view, cx);
     if matches!(r, Poll::Ready(Ok(()))) {
         wake_parked_write_waker_write_side(enc, cx);
     }
@@ -605,20 +653,39 @@ fn poll_decrypt<S: AsyncRead + Unpin>(
 fn poll_encrypt<S: AsyncWrite + Unpin>(
     enc: &mut EncState,
     inner: &mut S,
+    wb_view: Option<InnerWriteBytesView<S>>,
     cx: &mut Context<'_>,
     buf: &[u8],
 ) -> Poll<io::Result<usize>> {
-    // Admission control: `out_buf` holds at most one batch, so a new
-    // batch may only seal into an empty buffer. On an empty buffer this
-    // is a no-op fallthrough. A task parked here is released by its own
-    // writable wake, by fan-out from a read-driven registration, or by a
-    // terminal drain handoff.
-    match flush_write_side(enc, inner, cx) {
+    match flush_write_side(enc, inner, wb_view, cx) {
         Poll::Ready(Ok(())) => {}
         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
         Poll::Pending => {
             park_write_waker(enc, cx);
             return Poll::Pending;
+        }
+    }
+
+    if let Some(headroom) = enc.wb_headroom {
+        // Compute exact sealed batch size so steady-state 65,392 B bulk writes
+        // plus 7 B AnyTLS headroom (65,535 B) stay inside a single 64 KiB slab.
+        let tag_len = enc.cipher.tag_len();
+        let salt_len = enc.salt.as_ref().map_or(0, |s| s.len());
+        let hdr_len = enc.pending_header.as_ref().map_or(0, Bytes::len);
+        let plain_len = buf.len().min(WRITE_BATCH_MAX) + hdr_len;
+        let records = plain_len.max(1).div_ceil(MAX_PAYLOAD);
+        let needed = headroom + salt_len + plain_len + records * (2 + 2 * tag_len);
+        enc.out_buf.clear();
+        if enc.out_buf.capacity() < needed && !enc.out_buf.try_reclaim(needed) {
+            if enc.spare_out.try_reclaim(needed) {
+                std::mem::swap(&mut enc.out_buf, &mut enc.spare_out);
+            } else {
+                let fresh = BytesMut::with_capacity(needed);
+                enc.spare_out = std::mem::replace(&mut enc.out_buf, fresh);
+            }
+        }
+        if headroom > 0 {
+            enc.out_buf.put_bytes(0, headroom);
         }
     }
 
@@ -634,7 +701,7 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
         }
         0
     } else {
-        if buf.len() > LAZY_BULK_WRITE_THRESHOLD {
+        if enc.wb_headroom.is_none() && buf.len() > LAZY_BULK_WRITE_THRESHOLD {
             let cap = out_buf_capacity(
                 enc.salt.as_ref().map_or(0, |s| s.len()),
                 enc.cipher.tag_len(),
@@ -653,9 +720,17 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
             enc.seal_record_parts(&hdr, &buf[..cap]);
             consumed = cap;
         }
+        let batch_cap = (buf.len() - consumed).min(WRITE_BATCH_MAX - consumed);
+        let record_cap = if batch_cap > MAX_PAYLOAD
+            && batch_cap.div_ceil(SS_BULK_RECORD_PAYLOAD) == batch_cap.div_ceil(MAX_PAYLOAD)
+        {
+            SS_BULK_RECORD_PAYLOAD
+        } else {
+            MAX_PAYLOAD
+        };
         while consumed < buf.len() && consumed < WRITE_BATCH_MAX {
             let cap = (buf.len() - consumed)
-                .min(MAX_PAYLOAD)
+                .min(record_cap)
                 .min(WRITE_BATCH_MAX - consumed);
             enc.seal_record(&buf[consumed..consumed + cap]);
             consumed += cap;
@@ -663,16 +738,11 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
         consumed
     };
 
-    // Opportunistic flush: in the common no-backpressure case the batch
-    // leaves in this same poll, so wire timing is identical to a blocking
-    // codec. Under backpressure the report no longer waits for the tail —
-    // the accepted count is final either way, and the socket-writable
-    // wakes that a blocking write would have spent re-polling the write
-    // future instead drive the drain through the next write/flush, one
-    // batch of read-ahead overlap with zero extra syscall or wake count.
-    // `Pending` and `Err` both leave the backlog in `out_buf` — the
-    // drain-chain reasoning above covers why neither is reported here.
-    let _ = flush_write_side(enc, inner, cx);
+    if enc.wb_headroom.is_some() {
+        enc.pending_wb = Some(enc.out_buf.split());
+    }
+
+    let _ = flush_write_side(enc, inner, wb_view, cx);
     Poll::Ready(Ok(consumed))
 }
 
@@ -702,14 +772,15 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
 fn drive_drain_from_read<S: AsyncWrite + Unpin>(
     enc: &mut EncState,
     inner: &mut S,
+    wb_view: Option<InnerWriteBytesView<S>>,
     cx: &mut Context<'_>,
 ) {
-    if enc.flush_pos < enc.out_buf.len() {
+    if enc.has_pending_write() {
         let r = if let Some(fanout) = drain_fanout_waker(enc, cx) {
             let mut fanout_cx = Context::from_waker(&fanout);
-            flush_internal(enc, inner, &mut fanout_cx)
+            flush_internal(enc, inner, wb_view, &mut fanout_cx)
         } else {
-            flush_internal(enc, inner, cx)
+            flush_internal(enc, inner, wb_view, cx)
         };
         if matches!(r, Poll::Ready(Ok(())) | Poll::Ready(Err(_))) {
             wake_parked_write_waker_read_side(enc);
@@ -730,11 +801,13 @@ fn park_write_waker(enc: &mut EncState, cx: &mut Context<'_>) {
 /// `AsyncRead + AsyncWrite` AEAD-v1 codec over any transport `S`.
 pub(crate) struct SsFastStream<S> {
     inner: S,
+    wb_view: Option<InnerWriteBytesView<S>>,
     enc: EncState,
     dec: DecState,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SsFastStream<S> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         inner: S,
         kind: CipherKind,
@@ -743,16 +816,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastStream<S> {
         context: SharedContext,
         addr: &Address,
     ) -> Self {
+        Self::new_with_write_bytes(inner, kind, key, outbound_salt, context, addr, None)
+    }
+
+    pub(crate) fn new_with_write_bytes(
+        mut inner: S,
+        kind: CipherKind,
+        key: &[u8],
+        outbound_salt: &[u8],
+        context: SharedContext,
+        addr: &Address,
+        wb_view: Option<InnerWriteBytesView<S>>,
+    ) -> Self {
+        let wb_headroom = wb_view
+            .and_then(|view| view(&mut inner))
+            .map(|wb| wb.want_write_headroom());
         let mut header = BytesMut::with_capacity(addr.serialized_len());
         addr.write_to_buf(&mut header);
 
         Self {
             inner,
+            wb_view: wb_headroom.and(wb_view),
             enc: EncState {
                 cipher: Cipher::new(kind, key, outbound_salt),
                 salt: Some(outbound_salt.into()),
                 out_buf: BytesMut::new(),
                 flush_pos: 0,
+                wb_headroom,
+                pending_wb: None,
+                spare_out: BytesMut::new(),
                 pending_header: Some(header.freeze()),
                 parked_write_waker: None,
             },
@@ -768,7 +860,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsFastStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        drive_drain_from_read(&mut this.enc, &mut this.inner, cx);
+        drive_drain_from_read(&mut this.enc, &mut this.inner, this.wb_view, cx);
         poll_decrypt(&mut this.dec, &mut this.inner, cx, buf)
     }
 }
@@ -780,12 +872,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsFastStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        poll_encrypt(&mut this.enc, &mut this.inner, cx, buf)
+        poll_encrypt(&mut this.enc, &mut this.inner, this.wb_view, cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        match flush_write_side(&mut this.enc, &mut this.inner, cx) {
+        match flush_write_side(&mut this.enc, &mut this.inner, this.wb_view, cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => {
@@ -798,7 +890,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsFastStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        match flush_write_side(&mut this.enc, &mut this.inner, cx) {
+        match flush_write_side(&mut this.enc, &mut this.inner, this.wb_view, cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => {
@@ -846,6 +938,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SsFastServerStream<S> {
                 salt: Some(salt.into_boxed_slice()),
                 out_buf: BytesMut::new(),
                 flush_pos: 0,
+                wb_headroom: None,
+                pending_wb: None,
+                spare_out: BytesMut::new(),
                 pending_header: None,
                 parked_write_waker: None,
             },
@@ -893,7 +988,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SsFastServerStream<S> {
         if !this.handshaked {
             return Poll::Ready(Err(io::Error::other("stream is not handshaked yet")));
         }
-        drive_drain_from_read(&mut this.enc, &mut this.inner, cx);
+        drive_drain_from_read(&mut this.enc, &mut this.inner, None, cx);
         poll_decrypt(&mut this.dec, &mut this.inner, cx, buf)
     }
 }
@@ -908,12 +1003,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsFastServerStream<S> {
         if !this.handshaked {
             return Poll::Ready(Err(io::Error::other("stream is not handshaked yet")));
         }
-        poll_encrypt(&mut this.enc, &mut this.inner, cx, buf)
+        poll_encrypt(&mut this.enc, &mut this.inner, None, cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        match flush_write_side(&mut this.enc, &mut this.inner, cx) {
+        match flush_write_side(&mut this.enc, &mut this.inner, None, cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => {
@@ -926,7 +1021,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsFastServerStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        match flush_write_side(&mut this.enc, &mut this.inner, cx) {
+        match flush_write_side(&mut this.enc, &mut this.inner, None, cx) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => {
@@ -935,6 +1030,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for SsFastServerStream<S> {
             }
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> meow_common::ProxyConn
+    for SsFastServerStream<S>
+{
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        Some(SS_PREFERRED_BULK_WRITE)
     }
 }
 
@@ -2442,7 +2545,7 @@ mod tests {
         let mut cx = std::task::Context::from_waker(&waker);
 
         for round in 0..2 {
-            let r = poll_encrypt(&mut enc, &mut writer, &mut cx, &[]);
+            let r = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &[]);
             assert!(
                 matches!(r, Poll::Ready(Ok(0))),
                 "empty write round {round} must complete: {r:?}"
@@ -2521,7 +2624,7 @@ mod tests {
 
         // The wire takes only 11 bytes before stalling, yet the batch is
         // accepted whole: the report must be the input's own length.
-        let first = poll_encrypt(&mut enc, &mut writer, &mut cx, &input1);
+        let first = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &input1);
         assert!(
             matches!(first, Poll::Ready(Ok(100))),
             "backpressured first write must still accept synchronously: {first:?}"
@@ -2535,7 +2638,7 @@ mod tests {
         // While the backlog is still stuck, a second write pends. tokio
         // permits cancelling it there; nothing of it may be consumed.
         let input2 = [0x55u8; 10];
-        let pended = poll_encrypt(&mut enc, &mut writer, &mut cx, &input2);
+        let pended = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &input2);
         assert!(
             pended.is_pending(),
             "admission must pend while the backlog cannot drain: {pended:?}"
@@ -2550,7 +2653,7 @@ mod tests {
         // retries with entirely different bytes once the wire unblocks.
         let input2b = [0x77u8; 6];
         writer.budget = 1 << 20;
-        let retried = poll_encrypt(&mut enc, &mut writer, &mut cx, &input2b);
+        let retried = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &input2b);
         assert!(
             matches!(retried, Poll::Ready(Ok(6))),
             "retried write must report exactly its own input: {retried:?}"
@@ -2583,7 +2686,7 @@ mod tests {
         let waker = futures::task::noop_waker();
         let mut cx = std::task::Context::from_waker(&waker);
 
-        let empty = poll_encrypt(&mut enc, &mut writer, &mut cx, &[]);
+        let empty = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &[]);
         assert!(
             matches!(empty, Poll::Ready(Ok(0))),
             "empty write must complete synchronously even mid-flush: {empty:?}"
@@ -2593,7 +2696,7 @@ mod tests {
         // cancelled-era empty write must yield its own count, never 0.
         let payload = [0x42u8; 7];
         writer.budget = 1 << 20;
-        let written = poll_encrypt(&mut enc, &mut writer, &mut cx, &payload);
+        let written = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &payload);
         assert!(
             matches!(written, Poll::Ready(Ok(7))),
             "non-empty write after an empty record must not write-zero: {written:?}"
@@ -2631,7 +2734,7 @@ mod tests {
                 budget: 8,
             };
             assert!(matches!(
-                poll_encrypt(&mut enc, &mut writer, &mut cx, &input1),
+                poll_encrypt(&mut enc, &mut writer, None, &mut cx, &input1),
                 Poll::Ready(Ok(40))
             ));
             assert_eq!(
@@ -2640,7 +2743,7 @@ mod tests {
                 "test writer must stall the first batch mid-flush"
             );
 
-            let stuck = poll_encrypt(&mut enc, &mut writer, &mut cx, &retry);
+            let stuck = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &retry);
             assert!(
                 stuck.is_pending(),
                 "len {}: admission must pend while the wire is blocked",
@@ -2648,7 +2751,7 @@ mod tests {
             );
 
             writer.budget = 1 << 20;
-            let retried = poll_encrypt(&mut enc, &mut writer, &mut cx, &retry);
+            let retried = poll_encrypt(&mut enc, &mut writer, None, &mut cx, &retry);
             assert!(
                 matches!(retried, Poll::Ready(Ok(n)) if n == retry.len()),
                 "len {}: retry must report its own length: {retried:?}",
@@ -3175,6 +3278,9 @@ mod tests {
             flush_pos: 0,
             pending_header: None,
             parked_write_waker: None,
+            wb_headroom: None,
+            pending_wb: None,
+            spare_out: BytesMut::new(),
         }
     }
 
@@ -3531,5 +3637,223 @@ mod tests {
 
         assert!(Pin::new(&mut cli).poll_read(&mut cx, &mut rb).is_ready());
         assert_eq!(rb.filled(), rec.as_slice());
+    }
+
+    #[test]
+    fn bulk_preferred_write_seals_four_aligned_records_no_runt() {
+        let kind = CipherKind::AES_128_GCM;
+        let key = vec![0x33u8; kind.key_len()];
+        let salt = vec![0x44u8; kind.salt_len()];
+        let mut enc = test_enc(kind, &key, &salt);
+        let mut writer = LimitedWriter {
+            sink: Vec::new(),
+            max_chunk: usize::MAX,
+            total: 0,
+            pend_at_total: None,
+        };
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        // First write emits the salt + handshake probe.
+        assert!(matches!(
+            poll_encrypt(&mut enc, &mut writer, None, &mut cx, b"init"),
+            Poll::Ready(Ok(4))
+        ));
+        let wire_before = writer.sink.len();
+
+        // Steady-state preferred bulk chunk (65,392 B) must seal as exactly
+        // 4 records of 16,348 B = 65,528 wire bytes (zero trailing runt record).
+        let bulk = vec![0x5Au8; SS_PREFERRED_BULK_WRITE];
+        assert!(matches!(
+            poll_encrypt(&mut enc, &mut writer, None, &mut cx, &bulk),
+            Poll::Ready(Ok(n)) if n == SS_PREFERRED_BULK_WRITE
+        ));
+        assert_eq!(
+            writer.sink.len() - wire_before,
+            4 * (SS_BULK_RECORD_PAYLOAD + 34)
+        );
+        let decoded = decode_wire(kind, &key, &writer.sink);
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded[0], b"init");
+        for rec in &decoded[1..] {
+            assert_eq!(rec.len(), SS_BULK_RECORD_PAYLOAD);
+        }
+        assert_eq!(decoded[1..].concat(), bulk);
+    }
+
+    #[tokio::test]
+    async fn write_bytes_path_delivers_headroom_backpressure_and_reuses_two_slabs() {
+        use meow_common::WriteBytes;
+
+        struct HeadroomMock {
+            headroom: usize,
+            pend_once: bool,
+            partial_limit: Option<usize>,
+            received: Vec<BytesMut>,
+            flushed: usize,
+            shutdowns: usize,
+        }
+
+        impl AsyncRead for HeadroomMock {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for HeadroomMock {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                panic!("WriteBytes path must not fall back to poll_write");
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.get_mut().flushed += 1;
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.get_mut().shutdowns += 1;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl WriteBytes for HeadroomMock {
+            fn want_write_headroom(&self) -> usize {
+                self.headroom
+            }
+            fn poll_write_bytes(
+                self: Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                bytes: &mut Option<BytesMut>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                if this.pend_once {
+                    this.pend_once = false;
+                    return Poll::Pending;
+                }
+                let Some(mut buf) = bytes.take() else {
+                    return Poll::Ready(Ok(()));
+                };
+                assert!(buf.len() >= this.headroom);
+                assert!(buf[..this.headroom].iter().all(|&b| b == 0));
+                if let Some(limit) = this.partial_limit.take() {
+                    if buf.len() > this.headroom + limit {
+                        let chunk = buf.split_to(this.headroom + limit);
+                        this.received.push(chunk);
+                        let mut rem = BytesMut::with_capacity(this.headroom + buf.len());
+                        rem.put_bytes(0, this.headroom);
+                        rem.extend_from_slice(&buf);
+                        *bytes = Some(rem);
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                this.received.push(buf);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let kind = CipherKind::AES_128_GCM;
+        let ctx_c = Context::new_shared(ServerType::Local);
+        let addr = Address::SocketAddress("127.0.0.1:8080".parse().unwrap());
+        let mut salt = vec![0u8; kind.salt_len()];
+        ctx_c.generate_nonce(kind, &mut salt, false);
+        let mock = HeadroomMock {
+            headroom: 7,
+            pend_once: true,
+            partial_limit: Some(12),
+            received: Vec::new(),
+            flushed: 0,
+            shutdowns: 0,
+        };
+        let mut stream = SsFastStream::new_with_write_bytes(
+            mock,
+            kind,
+            KEY,
+            &salt,
+            ctx_c,
+            &addr,
+            Some(|s: &mut HeadroomMock| Some(s as &mut dyn WriteBytes)),
+        );
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        // First write pends on opportunistic drain; flush completes partial + tail.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"hello-wb"),
+            Poll::Ready(Ok(8))
+        ));
+        assert!(stream.inner.received.is_empty());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(stream.inner.received.len(), 2);
+        assert_eq!(stream.inner.flushed, 1);
+
+        // Steady-state 65,392 B bulk writes fit in a 65,535 B slab and ping-pong
+        // between two slabs when downstream holds the previous frame.
+        let bulk = vec![0x7Cu8; SS_PREFERRED_BULK_WRITE];
+        let mut wire = Vec::new();
+        for frame in stream.inner.received.drain(..) {
+            wire.extend_from_slice(&frame[7..]);
+        }
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &bulk),
+            Poll::Ready(Ok(n)) if n == SS_PREFERRED_BULK_WRITE
+        ));
+        let f1 = stream.inner.received.pop().unwrap();
+        assert_eq!(f1.len(), 7 + 4 * (SS_BULK_RECORD_PAYLOAD + 34));
+        let ptr_a = f1.as_ptr();
+        wire.extend_from_slice(&f1[7..]);
+
+        // Hold f1 while writing f2 -> allocates slab B and parks slab A in spare_out.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &bulk),
+            Poll::Ready(Ok(n)) if n == SS_PREFERRED_BULK_WRITE
+        ));
+        let f2 = stream.inner.received.pop().unwrap();
+        let ptr_b = f2.as_ptr();
+        assert_ne!(ptr_b, ptr_a);
+        wire.extend_from_slice(&f2[7..]);
+
+        // Release f1 while holding f2 -> f3 reclaims slab A with zero allocation.
+        drop(f1);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &bulk),
+            Poll::Ready(Ok(n)) if n == SS_PREFERRED_BULK_WRITE
+        ));
+        let f3 = stream.inner.received.pop().unwrap();
+        assert_eq!(f3.as_ptr(), ptr_a);
+        wire.extend_from_slice(&f3[7..]);
+        drop(f2);
+        drop(f3);
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(stream.inner.shutdowns, 1);
+
+        let decoded = decode_wire(kind, KEY, &wire);
+        let mut expected_hdr = BytesMut::new();
+        addr.write_to_buf(&mut expected_hdr);
+        let mut expected = expected_hdr.to_vec();
+        expected.extend_from_slice(b"hello-wb");
+        expected.extend_from_slice(&bulk);
+        expected.extend_from_slice(&bulk);
+        expected.extend_from_slice(&bulk);
+        assert_eq!(decoded.concat(), expected);
     }
 }

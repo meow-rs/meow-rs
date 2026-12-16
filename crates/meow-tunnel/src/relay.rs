@@ -146,10 +146,16 @@ pub fn no_write_bytes_view<T: ?Sized>(_conn: &mut T) -> Option<&mut dyn WriteByt
 /// The explicit `+ 'static` object bound matches `Box<dyn ProxyConn>`'s —
 /// a `&mut dyn Trait` infers the borrow's lifetime instead, which is not
 /// the `WriteBytesView<dyn ProxyConn>` shape the call site passes.
+pub type BulkSizeView<T> = fn(&T) -> Option<usize>;
+
 pub fn proxy_conn_write_bytes_view<'a>(
     conn: &'a mut (dyn ProxyConn + 'static),
 ) -> Option<&'a mut (dyn WriteBytes + 'a)> {
     conn.write_bytes()
+}
+
+pub fn proxy_conn_bulk_size_view(conn: &(dyn ProxyConn + 'static)) -> Option<usize> {
+    conn.preferred_bulk_write_size()
 }
 
 /// Per-direction scratch storage: the caller's stack array until the
@@ -161,32 +167,23 @@ enum Scratch<'buf> {
     Owned(Box<[u8]>),
     #[cfg(any(target_os = "linux", target_os = "android"))]
     Pipe(splice::Pipe),
-    /// Owned-buffer zero-copy path: reads land in the `BytesMut`'s
-    /// uninitialized spare capacity; each fill is `split_to`'d into a
-    /// `BytesMut` that moves into the writer via
-    /// [`WriteBytes::poll_write_bytes`] with no `copy_from_slice`. The
-    /// `Option<BytesMut>` slot holds the buffer the stream did not
-    /// accept on the last poll — the caller retains ownership across
-    /// `Pending` (see the `WriteBytes` contract), which is what keeps
-    /// the write arm driving the retry. The trailing `usize` is the
-    /// writer's requested headroom
-    /// ([`WriteBytes::want_write_headroom`]): nonzero values reserve
-    /// that many zero bytes ahead of every read so the writer can
-    /// overlay its framing in place (AnyTLS's 7-byte frame header),
-    /// turning each fill into one contiguous wire frame.
-    BytesMut(BytesMut, Option<BytesMut>, usize),
+    /// Owned-buffer zero-copy path: `(active_slab, spare_slab, pending_slot,
+    /// headroom)`. Keeping one `spare_slab` lets pipelined bulk writers
+    /// ping-pong between two 64 KiB slabs without per-frame heap alloc/free.
+    BytesMut(BytesMut, BytesMut, Option<BytesMut>, usize),
 }
 
 /// The bulk tier for a direction (#386, perf-7 P7-1): a `BytesMut`
 /// scratch when the writer accepts owned `Bytes`, else a splice pipe
 /// when the platform has `splice(2)` and both endpoints are bare sockets,
 /// otherwise (or when the pipe cannot be created, e.g. at the fd limit)
-/// the owned [`RELAY_BULK_BUF_SIZE`] buffer.
+/// the owned bulk buffer sized by `bulk_size_writer` (default 64 KiB).
 fn bulk_scratch<'buf, R: ?Sized, W: ?Sized>(
     reader: &R,
     writer: &mut W,
     views: Option<(TcpView<R>, TcpView<W>)>,
     wb_writer: Option<WriteBytesView<W>>,
+    bulk_size_writer: Option<BulkSizeView<W>>,
 ) -> Scratch<'buf> {
     if let Some(view) = wb_writer {
         if let Some(wb) = view(writer) {
@@ -196,6 +193,7 @@ fn bulk_scratch<'buf, R: ?Sized, W: ?Sized>(
             let headroom = wb.want_write_headroom();
             return Scratch::BytesMut(
                 BytesMut::with_capacity(RELAY_BULK_BUF_SIZE_WG),
+                BytesMut::new(),
                 None,
                 headroom,
             );
@@ -210,8 +208,13 @@ fn bulk_scratch<'buf, R: ?Sized, W: ?Sized>(
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let _ = (reader, writer, views);
-    Scratch::Owned(vec![0u8; RELAY_BULK_BUF_SIZE].into_boxed_slice())
+    let _ = (reader, views);
+    let owned_size = bulk_size_writer
+        .and_then(|view| view(writer))
+        .map_or(RELAY_BULK_BUF_SIZE, |n| {
+            n.clamp(RELAY_BUF_SIZE, RELAY_BULK_BUF_SIZE)
+        });
+    Scratch::Owned(vec![0u8; owned_size].into_boxed_slice())
 }
 
 fn poll_read_into<R: AsyncRead + Unpin + ?Sized>(
@@ -264,7 +267,7 @@ impl<'buf> HalfCopy<'buf> {
     /// True when no unread/unwritten bytes remain buffered in this direction's
     /// scratch (making a Phase-2 socket handoff lossless).
     fn is_drained(&self) -> bool {
-        self.pos == self.cap && !matches!(&self.buf, Scratch::BytesMut(_, Some(_), _))
+        self.pos == self.cap && !matches!(&self.buf, Scratch::BytesMut(_, _, Some(_), _))
     }
 
     fn poll_flush_pending<W: AsyncWrite + Unpin + ?Sized>(
@@ -302,6 +305,7 @@ impl<'buf> HalfCopy<'buf> {
         writer: &mut W,
         views: Option<(TcpView<R>, TcpView<W>)>,
         wb_writer: Option<WriteBytesView<W>>,
+        bulk_size_writer: Option<BulkSizeView<W>>,
         allow_upgrade: bool,
         on_progress: &mut F,
     ) -> io::Result<Cycle>
@@ -314,7 +318,13 @@ impl<'buf> HalfCopy<'buf> {
             if allow_upgrade {
                 if let Scratch::Borrowed(buf) = &self.buf {
                     if wants_bulk_upgrade(self.amt, buf.len()) {
-                        self.buf = bulk_scratch(&*reader, &mut *writer, views, wb_writer);
+                        self.buf = bulk_scratch(
+                            &*reader,
+                            &mut *writer,
+                            views,
+                            wb_writer,
+                            bulk_size_writer,
+                        );
                     }
                 }
             }
@@ -326,38 +336,20 @@ impl<'buf> HalfCopy<'buf> {
                     Some(src) => pipe.poll_fill(cx, src),
                     None => Poll::Ready(Err(splice::lost_socket())),
                 },
-                Scratch::BytesMut(bm, _, headroom) => {
-                    // Restore the read window to the full buffer. `bm`
-                    // must be empty before the headroom goes on: a
-                    // `poll_read_buf` `Pending` leaves the headroom
-                    // prefix (and only it) sitting in `bm`, and a queued
-                    // slot sharing the allocation can turn `reserve`'s
-                    // content-preserving copy into a stale-tail prefix
-                    // for the next fill — either way the buffer re-arms
-                    // from scratch. `clear` keeps the allocation so
-                    // `try_reclaim` can still re-widen it once every
-                    // shipped `BytesMut` is gone downstream (the steady
-                    // state: one allocation for the whole direction);
-                    // while one is still queued in the stream's channel
-                    // this allocates instead — the same one allocation
-                    // per fill `copy_from_slice` paid, minus the copy.
-                    // `poll_read_buf` fills uninitialized spare — no
-                    // per-fill memset.
+                Scratch::BytesMut(bm, spare, _, headroom) => {
+                    // `bm` must be cleared before reserving headroom so a prior
+                    // `Pending` fill cannot stack duplicate headroom prefixes.
                     bm.clear();
                     if bm.capacity() < RELAY_BULK_BUF_SIZE_WG
                         && !bm.try_reclaim(RELAY_BULK_BUF_SIZE_WG)
                     {
-                        bm.reserve(RELAY_BULK_BUF_SIZE_WG);
+                        if spare.try_reclaim(RELAY_BULK_BUF_SIZE_WG) {
+                            std::mem::swap(bm, spare);
+                        } else {
+                            let fresh = BytesMut::with_capacity(RELAY_BULK_BUF_SIZE_WG);
+                            *spare = std::mem::replace(bm, fresh);
+                        }
                     }
-                    // The writer's framing headroom leads the fill:
-                    // `poll_read_buf` only fills spare capacity, so the
-                    // payload lands after these reserved bytes — which
-                    // the writer (AnyTLS) overwrites with its frame
-                    // header in place. The reservation shrinks the read
-                    // window to `RELAY_BULK_BUF_SIZE_WG - headroom`,
-                    // which for a 7-byte header is exactly
-                    // `MAX_FRAME_PAYLOAD` — one fill, one frame, no
-                    // tail fragment.
                     if *headroom > 0 {
                         bm.put_bytes(0, *headroom);
                     }
@@ -399,7 +391,7 @@ impl<'buf> HalfCopy<'buf> {
                     Some(dst) => pipe.poll_drain(cx, dst, self.cap - self.pos),
                     None => Poll::Ready(Err(splice::lost_socket())),
                 },
-                Scratch::BytesMut(bm, pending, headroom) => {
+                Scratch::BytesMut(bm, _, pending, headroom) => {
                     // Split this fill — headroom prefix and all — into
                     // the caller-held `BytesMut` slot: an ownership move
                     // on the same allocation, not a copy. `pos` does NOT
@@ -492,6 +484,7 @@ impl<'buf> HalfCopy<'buf> {
 pub struct RelayOptions<A: ?Sized, B: ?Sized, FA = fn(u64), FB = fn(u64)> {
     views: Option<(TcpView<A>, TcpView<B>)>,
     wb_views: Option<(WriteBytesView<A>, WriteBytesView<B>)>,
+    bulk_size_views: Option<(BulkSizeView<A>, BulkSizeView<B>)>,
     on_a_to_b: FA,
     on_b_to_a: FB,
     idle_timeout: Option<Duration>,
@@ -509,6 +502,7 @@ impl<A: ?Sized, B: ?Sized> RelayOptions<A, B, fn(u64), fn(u64)> {
         Self {
             views: None,
             wb_views: None,
+            bulk_size_views: None,
             on_a_to_b: |_| {},
             on_b_to_a: |_| {},
             idle_timeout: None,
@@ -530,6 +524,7 @@ impl<A: ?Sized, B: ?Sized, FA, FB> RelayOptions<A, B, FA, FB> {
         RelayOptions {
             views: self.views,
             wb_views: self.wb_views,
+            bulk_size_views: self.bulk_size_views,
             on_a_to_b,
             on_b_to_a,
             idle_timeout: self.idle_timeout,
@@ -550,6 +545,13 @@ impl<A: ?Sized, B: ?Sized, FA, FB> RelayOptions<A, B, FA, FB> {
     /// ownership transfer with no extra copy.
     pub fn with_write_bytes_views(mut self, a: WriteBytesView<A>, b: WriteBytesView<B>) -> Self {
         self.wb_views = Some((a, b));
+        self
+    }
+
+    /// Supply `BulkSizeView` probes for `a` and `b` so framed/AEAD writers can
+    /// align the owned bulk scratch buffer to their natural record batch size.
+    pub fn with_bulk_size_views(mut self, a: BulkSizeView<A>, b: BulkSizeView<B>) -> Self {
+        self.bulk_size_views = Some((a, b));
         self
     }
 
@@ -715,6 +717,7 @@ async fn relay_owned_tcp_phase1<A, B, FA, FB, U>(
     views_ab: Option<(TcpView<A>, TcpView<B>)>,
     views_ba: Option<(TcpView<B>, TcpView<A>)>,
     wb_b: Option<WriteBytesView<B>>,
+    bulk_size_b: Option<BulkSizeView<B>>,
     can_upgrade_owned: U,
     on_a_to_b: &mut FA,
     on_b_to_a: &mut FB,
@@ -785,7 +788,16 @@ where
             let allow_inline_upgrade = a_done || b_done || !can_upgrade_owned(b);
 
             if !a_done && !a_parked {
-                match a_to_b.poll_cycle(cx, a, b, views_ab, wb_b, allow_inline_upgrade, on_a_to_b) {
+                match a_to_b.poll_cycle(
+                    cx,
+                    a,
+                    b,
+                    views_ab,
+                    wb_b,
+                    bulk_size_b,
+                    allow_inline_upgrade,
+                    on_a_to_b,
+                ) {
                     Ok(Cycle::Done) => a_done = true,
                     Ok(Cycle::Progress) => cycles += 1,
                     Ok(Cycle::Pending) => a_parked = true,
@@ -796,7 +808,16 @@ where
             }
 
             if !b_done && !b_parked {
-                match b_to_a.poll_cycle(cx, b, a, views_ba, None, allow_inline_upgrade, on_b_to_a) {
+                match b_to_a.poll_cycle(
+                    cx,
+                    b,
+                    a,
+                    views_ba,
+                    None,
+                    None,
+                    allow_inline_upgrade,
+                    on_b_to_a,
+                ) {
                     Ok(Cycle::Done) => b_done = true,
                     Ok(Cycle::Progress) => cycles += 1,
                     Ok(Cycle::Pending) => b_parked = true,
@@ -1046,6 +1067,7 @@ where
         views,
         views,
         None,
+        None,
         |_| true,
         &mut on_a_to_b,
         &mut on_b_to_a,
@@ -1136,6 +1158,7 @@ where
         Some((tcp_view, proxy_conn_tcp_view)),
         Some((proxy_conn_tcp_view, tcp_view)),
         Some(proxy_conn_write_bytes_view),
+        Some(proxy_conn_bulk_size_view),
         ProxyConn::has_owned_tcp_stream,
         &mut on_a_to_b,
         &mut on_b_to_a,
@@ -1179,6 +1202,7 @@ where
     let RelayOptions {
         views,
         wb_views,
+        bulk_size_views,
         mut on_a_to_b,
         mut on_b_to_a,
         idle_timeout,
@@ -1188,6 +1212,7 @@ where
     // Direction b→a reads `b` and writes `a`: the writer probe it needs is
     // `a`'s — symmetric with `views_b_to_a` above.
     let wb_views_b_to_a = wb_views.map(|(a_wb, b_wb)| (b_wb, a_wb));
+    let bulk_size_b_to_a = bulk_size_views.map(|(a_bs, _)| a_bs);
     let mut a_to_b = HalfCopy::new(buf_a_to_b);
     a_to_b.need_flush = pending_a_to_b_flush;
     let mut b_to_a = HalfCopy::new(buf_b_to_a);
@@ -1251,6 +1276,7 @@ where
                     &mut *b,
                     views,
                     wb_views.map(|(_, b_wb)| b_wb),
+                    bulk_size_views.map(|(_, b_bs)| b_bs),
                     true,
                     &mut on_a_to_b,
                 ) {
@@ -1273,6 +1299,7 @@ where
                     &mut *a,
                     views_b_to_a,
                     wb_views_b_to_a.map(|(_, a_wb)| a_wb),
+                    bulk_size_b_to_a,
                     true,
                     &mut on_b_to_a,
                 ) {
@@ -2155,6 +2182,7 @@ mod tests {
             &mut b_side,
             None,
             Some(no_write_bytes::<tokio::io::DuplexStream>),
+            None,
         ) {
             Scratch::Owned(_) => {}
             Scratch::BytesMut(..) => {
@@ -2172,8 +2200,8 @@ mod tests {
     fn relay_wg_bulk_buf_is_64k() {
         let (a_side, _unused) = duplex(64);
         let mut sink = BytesSink::default();
-        match bulk_scratch(&a_side, &mut sink, None, Some(bytes_sink_view)) {
-            Scratch::BytesMut(bm, _, headroom) => {
+        match bulk_scratch(&a_side, &mut sink, None, Some(bytes_sink_view), None) {
+            Scratch::BytesMut(bm, _, _, headroom) => {
                 assert_eq!(bm.capacity(), RELAY_BULK_BUF_SIZE_WG);
                 assert_eq!(headroom, 0, "a plain Bytes sink asks no headroom");
             }
@@ -2190,8 +2218,8 @@ mod tests {
             headroom: 7,
             ..Default::default()
         };
-        match bulk_scratch(&a_side, &mut sink, None, Some(bytes_sink_view)) {
-            Scratch::BytesMut(_, _, headroom) => assert_eq!(headroom, 7),
+        match bulk_scratch(&a_side, &mut sink, None, Some(bytes_sink_view), None) {
+            Scratch::BytesMut(_, _, _, headroom) => assert_eq!(headroom, 7),
             _ => panic!("a WriteBytes writer must get the BytesMut scratch"),
         }
     }
@@ -2214,7 +2242,7 @@ mod tests {
         let mut hc = HalfCopy::new(&mut buf);
         // Jump straight to the BytesMut tier — `bulk_scratch` is the code
         // the real upgrade path runs, the 128 KiB warm-up only gates WHEN.
-        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view));
+        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view), None);
 
         // One poll cycle with the fill already readable — the read arm
         // never parks, so a oneshot cx drives it to completion.
@@ -2226,6 +2254,7 @@ mod tests {
                 &mut sink,
                 None,
                 Some(bytes_sink_view),
+                None,
                 true,
                 &mut |_| {},
             )
@@ -2236,7 +2265,7 @@ mod tests {
         let received = sink.received.pop().unwrap();
         assert_eq!(&received[..], &payload[..], "payload intact");
         match &hc.buf {
-            Scratch::BytesMut(bm, _, _) => {
+            Scratch::BytesMut(bm, _, _, _) => {
                 assert_eq!(
                     bm.as_ptr() as usize,
                     received.as_ptr() as usize + received.len(),
@@ -2265,7 +2294,7 @@ mod tests {
         };
         let mut buf = [0u8; RELAY_BUF_SIZE];
         let mut hc = HalfCopy::new(&mut buf);
-        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view));
+        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view), None);
 
         let mut progressed = 0u64;
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -2276,6 +2305,7 @@ mod tests {
                 &mut sink,
                 None,
                 Some(bytes_sink_view),
+                None,
                 true,
                 &mut |n| progressed += n,
             )
@@ -2312,7 +2342,7 @@ mod tests {
         };
         let mut buf = [0u8; RELAY_BUF_SIZE];
         let mut hc = HalfCopy::new(&mut buf);
-        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view));
+        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view), None);
 
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let cycle = hc
@@ -2322,6 +2352,7 @@ mod tests {
                 &mut sink,
                 None,
                 Some(bytes_sink_view),
+                None,
                 true,
                 &mut |_| {},
             )
@@ -2335,6 +2366,7 @@ mod tests {
                 &mut sink,
                 None,
                 Some(bytes_sink_view),
+                None,
                 true,
                 &mut |_| {},
             )
@@ -2349,6 +2381,7 @@ mod tests {
                 &mut sink,
                 None,
                 Some(bytes_sink_view),
+                None,
                 true,
                 &mut |_| {},
             )
@@ -3012,6 +3045,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 |s: &BufferedPrefaceDuplex| !s.preface_pending,
                 &mut |_| {},
                 &mut |_| {},
@@ -3028,5 +3062,108 @@ mod tests {
             !b.dirty_write,
             "pending write must be flushed before phase-2 upgrade"
         );
+    }
+
+    #[test]
+    fn bulk_scratch_clamps_preferred_write_size() {
+        let (a_side, mut b_side) = duplex(64);
+        match bulk_scratch(&a_side, &mut b_side, None, None, Some(|_| Some(65_392))) {
+            Scratch::Owned(buf) => assert_eq!(buf.len(), 65_392),
+            _ => panic!("expected owned scratch"),
+        }
+        match bulk_scratch(&a_side, &mut b_side, None, None, Some(|_| Some(128))) {
+            Scratch::Owned(buf) => assert_eq!(buf.len(), RELAY_BUF_SIZE),
+            _ => panic!("expected owned scratch"),
+        }
+        match bulk_scratch(&a_side, &mut b_side, None, None, Some(|_| Some(256 * 1024))) {
+            Scratch::Owned(buf) => assert_eq!(buf.len(), RELAY_BULK_BUF_SIZE),
+            _ => panic!("expected owned scratch"),
+        }
+    }
+
+    #[test]
+    fn bytes_mut_scratch_ping_pongs_two_slabs_when_downstream_holds_previous() {
+        struct ChunkReader(Vec<Vec<u8>>);
+        impl AsyncRead for ChunkReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                if this.0.is_empty() {
+                    return Poll::Pending;
+                }
+                let next = this.0.remove(0);
+                buf.put_slice(&next);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let fill = vec![0x42u8; RELAY_BULK_BUF_SIZE_WG - 7];
+        let mut rd = ChunkReader(vec![fill.clone(), fill.clone(), fill]);
+        let mut sink = BytesSink {
+            headroom: 7,
+            ..Default::default()
+        };
+        let mut buf = [0u8; RELAY_BUF_SIZE];
+        let mut hc = HalfCopy::new(&mut buf);
+        hc.buf = bulk_scratch(&rd, &mut sink, None, Some(bytes_sink_view), None);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        // Fill 1 occupies slab A; keep it held in `f1`.
+        assert!(matches!(
+            hc.poll_cycle(
+                &mut cx,
+                &mut rd,
+                &mut sink,
+                None,
+                Some(bytes_sink_view),
+                None,
+                true,
+                &mut |_| {}
+            ),
+            Ok(Cycle::Progress)
+        ));
+        let f1 = sink.received.pop().unwrap();
+        let ptr_a = f1.as_ptr();
+
+        // Fill 2 while f1 is held -> allocates slab B and parks slab A in spare.
+        assert!(matches!(
+            hc.poll_cycle(
+                &mut cx,
+                &mut rd,
+                &mut sink,
+                None,
+                Some(bytes_sink_view),
+                None,
+                true,
+                &mut |_| {}
+            ),
+            Ok(Cycle::Progress)
+        ));
+        let f2 = sink.received.pop().unwrap();
+        let ptr_b = f2.as_ptr();
+        assert_ne!(ptr_b, ptr_a);
+
+        // Release f1 while holding f2 -> fill 3 reclaims slab A with zero alloc.
+        drop(f1);
+        assert!(matches!(
+            hc.poll_cycle(
+                &mut cx,
+                &mut rd,
+                &mut sink,
+                None,
+                Some(bytes_sink_view),
+                None,
+                true,
+                &mut |_| {}
+            ),
+            Ok(Cycle::Progress)
+        ));
+        let f3 = sink.received.pop().unwrap();
+        assert_eq!(f3.as_ptr(), ptr_a);
+        drop(f2);
+        drop(f3);
     }
 }
