@@ -83,6 +83,7 @@ CPU_BOUND_METRIC_PATHS = frozenset({
 MIN_SKU_GO_METRICS = 3
 SKU_SHIFT_MIN_DELTA = 0.10
 SKU_COHERENCE_RATIO = 2 / 3
+PER_METRIC_GO_DRIFT_MIN = 0.05
 MIN_CRITERION_SKU_BENCHES = 10
 CRITERION_OUTLIER_THRESHOLD = 0.10
 SIDECAR_ROLLING_THRESHOLD = 0.20
@@ -549,6 +550,29 @@ def detect_runner_sku_shift(prior_docs, current):
     return None
 
 
+def paired_go_slowed(prior_docs, current, go_key, path, tp_label, higher_is_better):
+    curr_g = current.get(go_key)
+    if not isinstance(curr_g, dict):
+        return False
+    cg = get_throughput(curr_g, tp_label) if tp_label else get_nested(curr_g, path)
+    cg_dec = exact_decimal(cg)
+    if cg_dec is None or cg_dec <= 0:
+        return False
+    prior_go = []
+    for doc in prior_docs:
+        bg_obj = doc.get(go_key)
+        if not isinstance(bg_obj, dict):
+            continue
+        bg = get_throughput(bg_obj, tp_label) if tp_label else get_nested(bg_obj, path)
+        bg_dec = exact_decimal(bg)
+        if bg_dec is not None and bg_dec > 0:
+            prior_go.append(bg_dec)
+    base_go = exact_median(prior_go)
+    if base_go is None or base_go <= 0:
+        return False
+    return exceeds_threshold_exactly(cg, base_go, higher_is_better, PER_METRIC_GO_DRIFT_MIN)
+
+
 def classify_metric_status(
     raw_regressed,
     higher_is_better,
@@ -562,8 +586,7 @@ def classify_metric_status(
 ):
     is_cpu_bound = tp_label is not None or path in CPU_BOUND_METRIC_PATHS
     if (
-        sku_shift is not None
-        and is_cpu_bound
+        is_cpu_bound
         and prior_docs
         and current is not None
         and rust_key is not None
@@ -577,16 +600,18 @@ def classify_metric_status(
                 ratio_regressed = ratio_exceeds_threshold_exactly(
                     curr_ratio, base_ratio, higher_is_better, threshold
                 )
-                if sku_shift.direction == "slow":
-                    if raw_regressed and not ratio_regressed:
+                if raw_regressed:
+                    if not ratio_regressed and (
+                        (sku_shift is not None and sku_shift.direction == "slow")
+                        or paired_go_slowed(
+                            prior_docs, current, go_key, path, tp_label, higher_is_better
+                        )
+                    ):
                         return "SKU-DRIFT (R/G ok)", False, False
-                    return ("REGRESSED" if raw_regressed else "ok"), raw_regressed, False
-                if sku_shift.direction == "fast":
-                    if raw_regressed:
-                        return "REGRESSED", True, False
-                    if ratio_regressed:
-                        return "REGRESSED (R/G)", True, True
-                    return "ok", False, False
+                    return "REGRESSED", True, False
+                if sku_shift is not None and sku_shift.direction == "fast" and ratio_regressed:
+                    return "REGRESSED (R/G)", True, True
+                return "ok", False, False
 
     return ("REGRESSED" if raw_regressed else "ok"), raw_regressed, False
 
@@ -1310,7 +1335,7 @@ def compare(baseline_path, current_path, threshold, anchor_path=None):
             print(
                 f"\nrunner SKU: Go reference sped up {sku_shift.median_slowdown:.2f}x "
                 f"({sku_shift.coherent_count}/{sku_shift.total_count} CPU-bound metrics faster) "
-                "— checking VM-normalized Rust/Go ratio for hidden regressions"
+                "— gating paired CPU-bound metrics by VM-normalized Rust/Go ratio"
             )
 
     print(f"\n{'Metric':<35} {'Baseline':>12} {'Current':>12} {'Delta':>8}  Status")
