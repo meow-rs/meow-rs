@@ -3041,6 +3041,7 @@ impl Session {
         let mut encode_scratch = BytesMut::with_capacity(ENCODE_SCRATCH_BASELINE);
         let mut scratch_retention_deadline = None;
         let mut scratch_fallback_deadline = None;
+        let mut dirty_flush = false;
         loop {
             let closed = self.close_notify.notified();
             tokio::pin!(closed);
@@ -3103,7 +3104,13 @@ impl Session {
                 // Partial frames may only be abandoned when this entire
                 // session is already closed and will never be pooled again.
                 _ = &mut closed => break,
-                result = self.write_batch(&mut requests, &mut frames, &mut encode_scratch, &receiver) => result,
+                result = self.write_batch(
+                    &mut requests,
+                    &mut frames,
+                    &mut encode_scratch,
+                    &receiver,
+                    &mut dirty_flush,
+                ) => result,
             };
             requests.clear();
             frames.clear();
@@ -3184,6 +3191,7 @@ impl Session {
         frames: &mut Vec<WireFrame>,
         encode_scratch: &mut BytesMut,
         receiver: &WriteReceiver,
+        dirty_flush: &mut bool,
     ) -> Result<usize> {
         frames.reserve(requests.len());
         let mut flush_waiters: Vec<FlushCommitToken> = Vec::new();
@@ -3292,7 +3300,7 @@ impl Session {
                 .store(false, std::sync::atomic::Ordering::Release);
             std::mem::take(&mut *guard)
         };
-        if buffered.is_empty() && frames.is_empty() && !needs_flush {
+        if buffered.is_empty() && frames.is_empty() && !needs_flush && !*dirty_flush {
             return Ok(0);
         }
         let padding_factory = if self.send_padding {
@@ -3355,10 +3363,15 @@ impl Session {
             }
 
             break if buffered.is_empty() && frames.is_empty() {
-                if needs_flush {
-                    self.drive_io(writer.flush(), force_deadline)
+                if needs_flush || *dirty_flush {
+                    let res = self
+                        .drive_io(writer.flush(), force_deadline)
                         .await
-                        .map(|()| 0)
+                        .map(|()| 0);
+                    if res.is_ok() {
+                        *dirty_flush = false;
+                    }
+                    res
                 } else {
                     Ok(0)
                 }
@@ -3381,9 +3394,14 @@ impl Session {
                     )
                     .await;
                 let _ = encode_scratch.try_reclaim(pre_split_capacity);
+                if result.is_ok() {
+                    *dirty_flush = false;
+                }
                 result.map(|()| encoded_len)
             } else {
-                let must_flush = needs_flush || frames.iter().any(WireFrame::has_completion);
+                let must_flush = needs_flush
+                    || !fin_streams.is_empty()
+                    || frames.iter().any(WireFrame::has_completion);
                 self.write_wire_locked(
                     &mut **writer,
                     &buffered,
@@ -3392,6 +3410,7 @@ impl Session {
                     force_deadline,
                     must_flush,
                     receiver,
+                    dirty_flush,
                 )
                 .await
             };
@@ -3492,6 +3511,7 @@ impl Session {
         force_deadline: bool,
         must_flush: bool,
         receiver: &WriteReceiver,
+        dirty_flush: &mut bool,
     ) -> Result<usize> {
         use std::io::IoSlice;
         let encoded_len = match (buffered.is_empty(), frames) {
@@ -3573,10 +3593,13 @@ impl Session {
             }
         };
         // Skip the intermediate flush while another batch is already queued;
-        // explicit Flush markers, completion-awaited frames, and queue idle
-        // still flush immediately.
+        // explicit Flush markers, FIN commits, completion-awaited frames, and
+        // queue idle still flush immediately. Track `dirty_flush` so a follow-up
+        // batch whose frames are all rejected/abandoned still flushes prior bytes.
+        *dirty_flush = true;
         if must_flush || receiver.is_empty() {
             self.drive_io(writer.flush(), force_deadline).await?;
+            *dirty_flush = false;
         }
         Ok(encoded_len)
     }
@@ -4426,6 +4449,110 @@ mod tests {
             );
         }
         assert!(observed);
+
+        session.initiate_close();
+        let _ = time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn skipped_flush_followed_by_rejected_frame_still_flushes_writer() {
+        struct GatedFlushWriter {
+            on_first_write: Option<tokio::sync::oneshot::Sender<()>>,
+            allow_finish: Option<tokio::sync::oneshot::Receiver<()>>,
+            flushes: Arc<std::sync::atomic::AtomicUsize>,
+            flushed_notify: Arc<tokio::sync::Notify>,
+            buf: Vec<u8>,
+        }
+
+        impl AsyncWrite for GatedFlushWriter {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                if let Some(tx) = self.on_first_write.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.allow_finish.as_mut() {
+                    match std::pin::Pin::new(rx).poll(cx) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(_) => {
+                            self.allow_finish = None;
+                        }
+                    }
+                }
+                self.buf.extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.flushes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.flushed_notify.notify_waiters();
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flushed_notify = Arc::new(tokio::sync::Notify::new());
+        let writer = GatedFlushWriter {
+            on_first_write: Some(entered_tx),
+            allow_finish: Some(release_rx),
+            flushes: Arc::clone(&flushes),
+            flushed_notify: Arc::clone(&flushed_notify),
+            buf: Vec::new(),
+        };
+        let session = Arc::new(Session::new_server(
+            tokio::io::empty(),
+            writer,
+            create_test_padding(),
+        ));
+
+        session
+            .stream_data_tx
+            .enqueue_frame(Frame::data(1, Bytes::from_static(b"batch-1")))
+            .await
+            .unwrap();
+
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+        entered_rx.await.unwrap();
+
+        // Enqueue an already-abandoned control frame while Batch 1 is mid-write
+        // so Batch 1 sees `!receiver.is_empty()` and skips its flush, then
+        // Batch 2 rejects the abandoned frame and must still flush Batch 1.
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let abandoned_write = session.stream_data_tx.write_frame_cancellable(
+            Frame::control(Command::HeartRequest, 0),
+            None,
+            Some(abandoned),
+        );
+        tokio::pin!(abandoned_write);
+        let mut noop_cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(abandoned_write.as_mut().poll(&mut noop_cx).is_pending());
+
+        let notified = flushed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let _ = release_tx.send(());
+
+        time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("dirty_flush must flush prior batch after follow-up frame is rejected");
+        assert!(abandoned_write.await.is_err());
+        assert_eq!(flushes.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         session.initiate_close();
         let _ = time::timeout(Duration::from_secs(2), task).await;
