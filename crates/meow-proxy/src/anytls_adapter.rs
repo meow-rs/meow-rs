@@ -1743,7 +1743,6 @@ mod tests {
         let worker = Arc::clone(&session);
         tokio::spawn(async move { worker.process_stream_data().await });
 
-        // 慢速解码对端：按帧读并校验 payload 纯度
         let verifier = tokio::spawn(async move {
             let mut bad = 0usize;
             let mut pushes = 0usize;

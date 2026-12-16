@@ -1317,7 +1317,6 @@ impl Session {
 
             if n == 0 {
                 self.drain_client_deliveries(&mut client_deliveries).await?;
-                // Connection closed
                 tracing::debug!(
                     session_id = session_id,
                     "[Session] recv_loop: Connection closed (read 0 bytes, iteration {})",
