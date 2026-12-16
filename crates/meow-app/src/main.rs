@@ -4,20 +4,93 @@
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
-// mimalloc global allocator — always on for musl targets (where the stock
-// allocator retains freed pages under periodic churn — health probes,
-// provider rebuilds — and RSS ratchets upward over long uptimes); opt-in
-// elsewhere via --features alloc-mimalloc. The cfg mirrors the split
-// target-gated deps in Cargo.toml: musl carries the dep unconditionally,
-// other linux/android targets only under the feature (RFC 2957 — the
-// feature alone never activates an inactive platform dep).
+// mimalloc global allocator — always on for Linux (musl and gnu) to avoid both
+// musl's churn-ratchet (#911) and glibc's multi-arena interior fragmentation
+// under Tokio work-stealing (#1171); opt-in on Android via --features
+// alloc-mimalloc. Mirrors the target-gated deps in Cargo.toml (RFC 2957).
 #[cfg(all(
     not(feature = "dhat-heap"),
-    any(target_os = "linux", target_os = "android"),
-    any(feature = "alloc-mimalloc", target_env = "musl")
+    any(
+        target_os = "linux",
+        all(target_os = "android", feature = "alloc-mimalloc")
+    )
 ))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(
+    not(feature = "dhat-heap"),
+    any(
+        target_os = "linux",
+        all(target_os = "android", feature = "alloc-mimalloc")
+    )
+))]
+fn reclaim_mimalloc_worker() {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `mi_collect` is exported by the linked `libmimalloc-sys` static
+    // library and operates strictly on the calling thread's mimalloc heap.
+    unsafe { mi_collect(true) };
+}
+
+#[cfg(all(not(feature = "dhat-heap"), target_os = "linux", target_env = "gnu"))]
+fn reclaim_glibc_c_heap() {
+    extern "C" {
+        fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is a standard glibc call returning interior
+    // free pages in C arenas (BoringSSL, SQLite) to the OS.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+fn build_memory_reclaimer() -> Option<meow_app::memory_reclaim::MemoryReclaimer> {
+    #[cfg(all(
+        not(feature = "dhat-heap"),
+        any(
+            target_os = "linux",
+            all(target_os = "android", feature = "alloc-mimalloc")
+        )
+    ))]
+    {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let after_workers: Option<fn()> = Some(reclaim_glibc_c_heap);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let after_workers: Option<fn()> = None;
+        Some(meow_app::memory_reclaim::MemoryReclaimer::new(
+            reclaim_mimalloc_worker,
+            after_workers,
+        ))
+    }
+    #[cfg(not(all(
+        not(feature = "dhat-heap"),
+        any(
+            target_os = "linux",
+            all(target_os = "android", feature = "alloc-mimalloc")
+        )
+    )))]
+    {
+        None
+    }
+}
+
+/// Disable transparent huge pages for this process on Linux unless the operator
+/// explicitly requested `MIMALLOC_ALLOW_THP=1`. `mimalloc`'s `no_thp` feature
+/// suppresses `MADV_HUGEPAGE` (covering `madvise`-mode kernels), while
+/// `PR_SET_THP_DISABLE` also blocks `khugepaged` on `always`-mode kernels.
+fn disable_linux_thp_default() {
+    #[cfg(all(target_os = "linux", not(feature = "dhat-heap")))]
+    {
+        if std::env::var_os("MIMALLOC_ALLOW_THP").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            // SAFETY: `PR_SET_THP_DISABLE` takes a boolean flag and trailing zeroes.
+            unsafe {
+                let _ = libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+            }
+        }
+    }
+}
 
 use anyhow::Context as _;
 use anyhow::Result;
@@ -243,6 +316,8 @@ fn main() -> Result<()> {
     // Writes dh_out.json on drop. Active only when compiled with --features dhat-heap.
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
+
+    disable_linux_thp_default();
 
     // nyanpasu uses -v to query version (mihomo format)
     if std::env::args_os().any(|a| a == "-v") {
@@ -600,10 +675,13 @@ fn run_application_inner(
         return Ok(());
     }
 
-    // Run the async runtime
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let reclaimer = build_memory_reclaimer();
+    let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
+    runtime_builder.enable_all();
+    if let Some(ref reclaimer) = reclaimer {
+        runtime_builder.on_thread_park(reclaimer.park_hook());
+    }
+    let runtime = runtime_builder.build()?;
 
     runtime.block_on(async move {
         let early_binding: EarlyOutboundBinding;
@@ -757,6 +835,7 @@ fn run_application_inner(
             shutdown,
             on_ready,
             early_binding,
+            reclaimer,
         )
         .await
     })
@@ -1087,6 +1166,7 @@ async fn run(
     shutdown: ShutdownSignal,
     on_ready: Option<ReadyCallback>,
     early_binding: EarlyOutboundBinding,
+    reclaimer: Option<meow_app::memory_reclaim::MemoryReclaimer>,
 ) -> Result<()> {
     // Keep raw config in shared state for runtime mutations
     let raw_config = Arc::new(RwLock::new(config.raw.clone()));
@@ -1194,6 +1274,12 @@ async fn run(
         config.dialer_registry,
     );
     tunnel.spawn_background_tasks();
+    let _reclaim_guard = reclaimer.as_ref().map(|r| {
+        r.spawn_scavenger(
+            Arc::downgrade(tunnel.statistics()),
+            meow_app::memory_reclaim::ScavengerPolicy::default(),
+        )
+    });
 
     // `dns.respect-rules`: hand the resolver generation its rule-routed
     // dialer directly (listeners and API routes are not yet running).
@@ -2149,8 +2235,10 @@ async fn run(
         on_ready()?;
     }
     info!("meow-rs is running");
+    if let Some(ref reclaimer) = reclaimer {
+        reclaimer.reclaim_current_thread_and_c_heap();
+    }
 
-    // Wait for shutdown signal
     let by = shutdown.wait().await?;
     info!("Shutting down ({by})...");
     ntp_supervisor.shutdown().await;

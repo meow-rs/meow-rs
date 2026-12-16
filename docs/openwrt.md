@@ -126,22 +126,23 @@ crashes.
 
 ## Low-memory routers
 
-The static musl binaries use `mimalloc` v2 for the Rust heap so periodic churn
-(health probes, provider refreshes) does not ratchet memory upward over long
-uptimes (issues #911, #912). By default, `mimalloc` keeps thread-local segments
-warm across traffic bursts: cross-thread frees from Tokio's work-stealing
-workers queue on the owning worker's delayed-free list until
-`MIMALLOC_GENERIC_COLLECT` slow-path allocations run (`10000` by default) with
-a `10` ms lazy purge delay (`MIMALLOC_PURGE_DELAY`). Those defaults avoid
-repeated `MADV_DONTNEED` page-table teardown and page-fault CPU overhead during
-sustained TLS bursts, but leave post-burst `VmRSS` higher until the next burst
-reuses the pages (issue #1156). C dependencies (BoringSSL TLS buffers and
-SQLite databases) stay on musl's stock `malloc` because `mimalloc` symbol
-override is disabled on static musl links.
+The static musl binaries use `mimalloc` v2 (`no_thp`) for the Rust heap so
+periodic churn (health probes, provider refreshes) does not ratchet memory
+upward over long uptimes (issues #911, #912). Transparent huge pages are
+disabled by default, and a built-in idle/low-traffic scavenger wakes parked
+Tokio workers after bursts subside (15 s quiet window, or 120 s low-traffic
+backstop) to drain cross-thread `xthread_free` lists via `mi_collect(true)`
+without adding hot-path CPU overhead (issues #1156, #1171). During active
+bursts, `mimalloc` still keeps thread-local segments warm (`MIMALLOC_GENERIC_COLLECT=10000`,
+`MIMALLOC_PURGE_DELAY=10` ms) to avoid repeated `MADV_DONTNEED` page-fault
+overhead. C dependencies (BoringSSL TLS buffers and SQLite databases) stay on
+musl's stock `malloc` because `mimalloc` symbol override is disabled on static
+musl links.
 
-On 128–256 MiB RAM routers, enable **Low-memory mode** in LuCI (**Services →
-meow → Settings → Service → Advanced**) or set the upgrade-safe preset in
-`/etc/config/meow` (a conffile preserved across `.ipk`/`.apk` upgrades):
+On 128–256 MiB RAM routers that need tighter **in-burst peak (`VmHWM`)** caps,
+enable **Low-memory mode** in LuCI (**Services → meow → Settings → Service →
+Advanced**) or set the upgrade-safe preset in `/etc/config/meow` (a conffile
+preserved across `.ipk`/`.apk` upgrades):
 
 ```sh
 uci set meow.main.low_memory='1'

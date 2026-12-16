@@ -9,6 +9,7 @@
 pub mod arp;
 pub mod geodata_fetch;
 pub mod log_sanitizer;
+pub mod memory_reclaim;
 pub mod subscription_refresh;
 
 /// launchd label for the macOS user agent plist.
