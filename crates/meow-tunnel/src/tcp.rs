@@ -1,5 +1,6 @@
 use crate::relay::{
-    proxy_conn_tcp_view, proxy_conn_write_bytes_view, RelayOptions, RELAY_BUF_SIZE,
+    proxy_conn_bulk_size_view, proxy_conn_tcp_view, proxy_conn_write_bytes_view, RelayOptions,
+    RELAY_BUF_SIZE,
 };
 use crate::statistics::Statistics;
 use crate::tunnel::{MatchedRule, ResolvedTarget, TunnelInner, UsingProxy};
@@ -504,6 +505,12 @@ fn inbound_write_bytes_view<C: 'static>(conn: &mut C) -> Option<&mut dyn WriteBy
         .and_then(|c| c.write_bytes())
 }
 
+fn inbound_bulk_size_view<C: 'static>(conn: &C) -> Option<usize> {
+    (conn as &dyn std::any::Any)
+        .downcast_ref::<Box<dyn ProxyConn>>()
+        .and_then(ProxyConn::preferred_bulk_write_size)
+}
+
 async fn route_inbound_tcp_scoped<C>(
     inner: &TunnelInner,
     conn: InboundStream<'_, C>,
@@ -654,6 +661,10 @@ async fn route_inbound_tcp_scoped<C>(
                                 .with_write_bytes_views(
                                     inbound_write_bytes_view,
                                     proxy_conn_write_bytes_view,
+                                )
+                                .with_bulk_size_views(
+                                    inbound_bulk_size_view,
+                                    proxy_conn_bulk_size_view,
                                 )
                                 .with_pending_a_to_b_flush(pending_remote_flush)
                                 .with_callbacks(

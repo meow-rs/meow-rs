@@ -458,11 +458,32 @@ impl ShadowsocksListener {
             let route_override = self.route_override.clone();
             tokio::spawn(async move {
                 match ss {
-                    AcceptedStream::Upstream(ss) => {
-                        handle_ss_conn(ss, peer, tunnel, name, in_port, route_override).await;
+                    AcceptedStream::Upstream(mut ss) => {
+                        if let Some(metadata) = handshake_and_build_metadata(
+                            &mut ss,
+                            peer,
+                            &name,
+                            in_port,
+                            route_override.as_ref(),
+                        )
+                        .await
+                        {
+                            route_inbound_tcp(tunnel.inner(), &mut ss, metadata, &[]).await;
+                        }
                     }
-                    AcceptedStream::FastV1(ss) => {
-                        handle_ss_conn(ss, peer, tunnel, name, in_port, route_override).await;
+                    AcceptedStream::FastV1(mut ss) => {
+                        if let Some(metadata) = handshake_and_build_metadata(
+                            &mut ss,
+                            peer,
+                            &name,
+                            in_port,
+                            route_override.as_ref(),
+                        )
+                        .await
+                        {
+                            let mut conn: Box<dyn meow_common::ProxyConn> = Box::new(ss);
+                            route_inbound_tcp(tunnel.inner(), &mut conn, metadata, &[]).await;
+                        }
                     }
                 }
                 drop(permit);
@@ -510,32 +531,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SsHandshake for SsFastServerStrea
     }
 }
 
-/// Per-connection handler: SS handshake (decrypt + read target address) then
-/// route+relay. Generic over the inner stream type `S` (bare `TcpStream` or
-/// an obfs wrapper) so the relay is monomorphised per concrete type.
-async fn handle_ss_conn<S>(
-    mut ss: S,
+/// Run the SS handshake (decrypt + read target address) and build the
+/// tunnel `Metadata`, returning `None` on handshake failure/timeout or
+/// invalid target host.
+async fn handshake_and_build_metadata<S>(
+    ss: &mut S,
     peer: SocketAddr,
-    tunnel: Tunnel,
-    in_name: String,
+    in_name: &str,
     in_port: u16,
-    route_override: Option<meow_common::InboundRouteOverride>,
-) where
-    S: SsHandshake + AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    route_override: Option<&meow_common::InboundRouteOverride>,
+) -> Option<Metadata>
+where
+    S: SsHandshake + AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    // `handshake()` — same contract on `ProxyServerStream` and
-    // `SsFastServerStream` — decrypts the SS header and returns the SOCKS
-    // target address. Bound the wait so a silent peer can't hold a
-    // concurrency slot forever.
+    // Bound the wait so a silent peer can't hold a concurrency slot forever.
     let target = match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, ss.handshake()).await {
         Ok(Ok(addr)) => addr,
         Ok(Err(e)) => {
             debug!("ss listener handshake from {peer} failed: {e}");
-            return;
+            return None;
         }
         Err(_) => {
             debug!("ss listener handshake from {peer} timed out");
-            return;
+            return None;
         }
     };
 
@@ -544,15 +562,13 @@ async fn handle_ss_conn<S>(
     if let Address::DomainNameAddress(d, _) = &target {
         if !meow_common::is_valid_host(d) {
             debug!("ss listener from {peer}: target {d:?} is not a hostname");
-            return;
+            return None;
         }
     }
 
-    let metadata = build_metadata(peer, &target, &in_name, in_port, route_override.as_ref());
+    let metadata = build_metadata(peer, &target, in_name, in_port, route_override);
     debug!("ss listener {} -> {}", peer, metadata.remote_address());
-
-    let inner = tunnel.inner();
-    route_inbound_tcp(inner, &mut ss, metadata, &[]).await;
+    Some(metadata)
 }
 
 /// Map an SS target `Address` + peer into a `Metadata` for the tunnel.
