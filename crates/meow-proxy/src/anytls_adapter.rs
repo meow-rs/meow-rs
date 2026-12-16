@@ -280,14 +280,15 @@ impl ProxyAdapter for AnytlsAdapter {
     ) -> Result<Box<dyn ProxyConn>> {
         let host = anytls_tcp_destination(metadata)?;
         let port = metadata.dst_port;
-        let tls_stream = self
-            .tls_layer
-            .connect(Box::new(stream))
-            .await
-            .map_err(|e| match e {
-                meow_transport::TransportError::Io(e) => MeowError::Io(e),
-                other => MeowError::Proxy(format!("anytls relay tls: {other}")),
-            })?;
+        let mut tls_stream =
+            self.tls_layer
+                .connect(Box::new(stream))
+                .await
+                .map_err(|e| match e {
+                    meow_transport::TransportError::Io(e) => MeowError::Io(e),
+                    other => MeowError::Proxy(format!("anytls relay tls: {other}")),
+                })?;
+        meow_transport::enable_bulk_read(&mut *tls_stream);
         let (stream, session) = self
             .client
             .create_proxy_stream_on_tls(tls_stream, (host, port))
@@ -797,7 +798,7 @@ struct MeowTlsConnect {
 impl TlsConnect for MeowTlsConnect {
     fn connect(&self, tcp: TcpStream) -> TlsConnectFuture<'_> {
         Box::pin(async move {
-            let stream = self.layer.connect(Box::new(tcp)).await.map_err(|e| {
+            let mut stream = self.layer.connect(Box::new(tcp)).await.map_err(|e| {
                 // Keep the socket io error verbatim — `anytls_err` maps
                 // `Io` back to `MeowError::Io`, so errno survives to the
                 // group dead-mark classifiers (issue #668); same arm the
@@ -807,6 +808,7 @@ impl TlsConnect for MeowTlsConnect {
                     other => anytls_rs::AnyTlsError::Tls(format!("TLS handshake failed: {other}")),
                 }
             })?;
+            meow_transport::enable_bulk_read(&mut *stream);
             Ok(Box::new(stream) as Box<dyn AsyncStream>)
         })
     }
@@ -817,7 +819,7 @@ impl TlsConnect for MeowTlsConnect {
     /// `connect_over` proves on a relay-supplied stream.
     fn connect_stream(&self, stream: Box<dyn SyncStream>) -> TlsConnectFuture<'_> {
         Box::pin(async move {
-            let stream = self
+            let mut stream = self
                 .layer
                 .connect(Box::new(stream))
                 .await
@@ -825,6 +827,7 @@ impl TlsConnect for MeowTlsConnect {
                     meow_transport::TransportError::Io(e) => anytls_rs::AnyTlsError::Io(e),
                     other => anytls_rs::AnyTlsError::Tls(format!("TLS handshake failed: {other}")),
                 })?;
+            meow_transport::enable_bulk_read(&mut *stream);
             Ok(Box::new(stream) as Box<dyn AsyncStream>)
         })
     }
@@ -1740,7 +1743,6 @@ mod tests {
         let worker = Arc::clone(&session);
         tokio::spawn(async move { worker.process_stream_data().await });
 
-        // 慢速解码对端：按帧读并校验 payload 纯度
         let verifier = tokio::spawn(async move {
             let mut bad = 0usize;
             let mut pushes = 0usize;

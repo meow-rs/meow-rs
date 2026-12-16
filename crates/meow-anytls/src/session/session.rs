@@ -1233,7 +1233,6 @@ impl Session {
     /// `Entered` guard across `.await` leaks this span onto whatever task the
     /// worker thread polls while this loop is parked.
     pub async fn recv_loop(&self) -> Result<()> {
-        const RECV_BUF_CHUNK: usize = 64 * 1024 + HEADER_OVERHEAD_SIZE;
         let session_id = self.id();
         tracing::debug!(
             session_id = session_id,
@@ -1271,19 +1270,7 @@ impl Session {
             self.wait_client_delivery_window(&mut client_deliveries)
                 .await?;
 
-            // Codec-aware reserve: size the reserve to what the incomplete
-            // frame actually needs instead of unconditionally charging a
-            // whole new frame — see `pre_read_reserve_additional`.
-            let spare = buffer.capacity() - buffer.len();
-            let frame_data_len = if buffer.len() >= HEADER_OVERHEAD_SIZE {
-                Some(u16::from_be_bytes([buffer[5], buffer[6]]) as usize)
-            } else {
-                None
-            };
-            let additional = pre_read_reserve_additional(buffer.len(), spare, frame_data_len);
-            if additional > 0 {
-                buffer.reserve(additional);
-            }
+            prepare_recv_buffer(&mut buffer);
 
             // Race the read against session closure: a writer-side fatal
             // (backpressure, control-write deadline) must not leave the
@@ -1330,7 +1317,6 @@ impl Session {
 
             if n == 0 {
                 self.drain_client_deliveries(&mut client_deliveries).await?;
-                // Connection closed
                 tracing::debug!(
                     session_id = session_id,
                     "[Session] recv_loop: Connection closed (read 0 bytes, iteration {})",
@@ -3664,40 +3650,59 @@ fn fire_owner_ends(ends: Vec<(OwnerEndCallback, OwnerEnd)>) {
     }
 }
 
-/// Spare capacity the recv loop must guarantee before the next read,
-/// expressed as the `additional` argument for `BytesMut::reserve` — or 0
-/// when the current spare already suffices.
+/// Minimum spare window before rolling a shared `recv_loop` slab: fits one
+/// 32 KiB Go `io.Copy` Push frame (two TLS records).
+const RECV_MIN_HEADERLESS_WINDOW: usize = 32 * 1024 + HEADER_OVERHEAD_SIZE;
+
+/// Target `recv_loop` slab capacity: fits two 32 KiB Go `io.Copy` Push frames
+/// or one max-size (`u16::MAX`) frame without tail spillover.
+const RECV_BUF_CHUNK: usize = 2 * RECV_MIN_HEADERLESS_WINDOW;
+
+/// Reclaim or reserve `recv_loop`'s reassembly buffer ahead of `read_buf`.
 ///
-/// The decode loop drains every complete frame after each read, so the
-/// reassembly buffer only ever holds bytes of the first incomplete frame.
-/// Once its header is complete, the exact number of missing bytes is known
-/// and there is nothing to gain by reserving beyond them: bytes are read
-/// back one TLS record at a time regardless, and an oversized reserve
-/// forces `BytesMut` to grow or abandon the backing while it is still full
-/// of partial-frame bytes — a copy whose volume scales with how much of
-/// the frame has already arrived. Sizing the reserve to exactly the
-/// frame's missing bytes instead defers the backing transition until the
-/// frame completes and `len` collapses, so the copy cost collapses with
-/// it. While the header itself is incomplete the frame size is unknown,
-/// but `len` is at most 6 there — backing transitions copy almost nothing
-/// — so reserve a whole max-frame chunk up front, which also keeps reads
-/// from fragmenting below one TLS record.
+/// Shared partial-frame reserves can allocate a 64 KiB (`65536`) slab because
+/// `BytesMut`'s inline `original_capacity` representation caps at `1 << 16`,
+/// slightly below `RECV_BUF_CHUNK`. Falling back to `RECV_MIN_HEADERLESS_WINDOW`
+/// lets uniquely-owned 64 KiB slabs reclaim in place instead of doubling to
+/// 128 KiB on the next headerless `reserve`.
+fn prepare_recv_buffer(buffer: &mut BytesMut) {
+    let len = buffer.len();
+    if len < HEADER_OVERHEAD_SIZE {
+        let _ = buffer.try_reclaim(RECV_BUF_CHUNK.saturating_sub(len))
+            || buffer.try_reclaim(RECV_MIN_HEADERLESS_WINDOW.saturating_sub(len));
+    }
+    let spare = buffer.capacity() - len;
+    let frame_data_len = if len >= HEADER_OVERHEAD_SIZE {
+        Some(u16::from_be_bytes([buffer[5], buffer[6]]) as usize)
+    } else {
+        None
+    };
+    let additional = pre_read_reserve_additional(len, spare, frame_data_len);
+    if additional > 0 {
+        buffer.reserve(additional);
+    }
+}
+
+/// Spare capacity `recv_loop` guarantees before `read_buf`.
+///
+/// Uniquely-owned buffers reclaim via `try_reclaim` in `prepare_recv_buffer`.
+/// When queued payloads keep the current slab shared, headerless reads reuse it
+/// down to `RECV_MIN_HEADERLESS_WINDOW` before rolling to a fresh
+/// `RECV_BUF_CHUNK` slab so small and 32 KiB frames pack without stranding
+/// half-empty slabs.
 pub(crate) fn pre_read_reserve_additional(
     len: usize,
     spare: usize,
     frame_data_len: Option<usize>,
 ) -> usize {
-    /// One TLS record of plaintext — the most a single read can deliver.
-    const TLS_RECORD: usize = 16 * 1024;
-    const MAX_FRAME_WIRE: usize = 64 * 1024 + HEADER_OVERHEAD_SIZE;
     match frame_data_len {
         Some(data_len) => {
             let missing = (HEADER_OVERHEAD_SIZE + data_len).saturating_sub(len);
             if spare < missing { missing } else { 0 }
         }
         None => {
-            if spare < TLS_RECORD {
-                MAX_FRAME_WIRE
+            if spare < RECV_MIN_HEADERLESS_WINDOW.saturating_sub(len) {
+                RECV_BUF_CHUNK.saturating_sub(len)
             } else {
                 0
             }
@@ -7149,42 +7154,161 @@ mod server_protocol_tests {
 
     #[test]
     fn pre_read_reserve_defers_to_frame_tail() {
-        // Header incomplete: frame size unknown — charge a full max-frame
-        // chunk when spare can't hold one TLS record, nothing otherwise.
         assert_eq!(
-            pre_read_reserve_additional(0, 16 * 1024 - 1, None),
-            64 * 1024 + HEADER_OVERHEAD_SIZE
+            pre_read_reserve_additional(0, RECV_MIN_HEADERLESS_WINDOW, None),
+            0
         );
-        assert_eq!(pre_read_reserve_additional(6, 16 * 1024, None), 0);
+        assert_eq!(
+            pre_read_reserve_additional(0, RECV_MIN_HEADERLESS_WINDOW - 1, None),
+            RECV_BUF_CHUNK
+        );
+        assert_eq!(
+            pre_read_reserve_additional(6, RECV_MIN_HEADERLESS_WINDOW - 6, None),
+            0
+        );
+        assert_eq!(
+            pre_read_reserve_additional(6, RECV_MIN_HEADERLESS_WINDOW - 7, None),
+            RECV_BUF_CHUNK - 6
+        );
 
-        // Header complete, frame nearly done: spare already covers the
-        // missing tail — no reserve even though spare is far below one
-        // TLS record. This is the deferral the whole mechanism exists for:
-        // the frame completes, len collapses, and the backing transition
-        // happens at near-zero copy cost instead of copying the partial.
         assert_eq!(pre_read_reserve_additional(65536, 6, Some(65535)), 0);
         assert_eq!(pre_read_reserve_additional(65536, 7, Some(65535)), 0);
-        // One byte short of the tail: reserve exactly the missing count.
         assert_eq!(pre_read_reserve_additional(65536, 5, Some(65535)), 6);
 
-        // Young frame, backing too small for it: exact missing bytes, not
-        // a byte more — len is still small, so the transition is cheap.
         assert_eq!(
             pre_read_reserve_additional(100, 20_000, Some(65535)),
             HEADER_OVERHEAD_SIZE + 65535 - 100
         );
-        // Young frame, backing already fits it: nothing to do.
         assert_eq!(pre_read_reserve_additional(100, 65_500, Some(65535)), 0);
 
-        // Boundary: spare == missing is sufficient (strict less-than).
-        // len 7 + data_len 100 → missing is exactly 100.
         assert_eq!(pre_read_reserve_additional(7, 100, Some(100)), 0);
         assert_eq!(pre_read_reserve_additional(7, 99, Some(100)), 100);
 
-        // Defensive: len covering the whole frame can't persist past the
-        // decode drain, but must never panic or reserve.
         assert_eq!(pre_read_reserve_additional(8, 0, Some(0)), 0);
         assert_eq!(pre_read_reserve_additional(20, 0, Some(10)), 0);
+    }
+
+    #[test]
+    fn split_header_reclaims_unique_slab_without_capacity_doubling() {
+        let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
+        let base_ptr = buffer.as_ptr();
+        let base_cap = buffer.capacity();
+        buffer.resize(RECV_BUF_CHUNK - 3, 0x5a);
+        drop(buffer.split_to(RECV_BUF_CHUNK - 7).freeze());
+        assert_eq!(buffer.len(), 4);
+
+        prepare_recv_buffer(&mut buffer);
+        assert_eq!(buffer.as_ptr(), base_ptr);
+        assert_eq!(buffer.capacity(), base_cap);
+
+        let mut small = BytesMut::from(&[1u8, 2, 3, 4][..]);
+        prepare_recv_buffer(&mut small);
+        assert_eq!(small.capacity(), RECV_BUF_CHUNK);
+    }
+
+    #[test]
+    fn shared_partial_reserve_64k_slab_reclaims_without_doubling_to_128k() {
+        let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
+        buffer.resize(40_000, 0x11);
+        let held = buffer.split_to(35_000).freeze();
+        // Partial 32 KiB frame header + body exceeds remaining spare on the shared slab,
+        // forcing BytesMut::reserve onto a new slab capped at original_capacity (65536).
+        buffer.clear();
+        let mut hdr = [0u8; HEADER_OVERHEAD_SIZE];
+        hdr[0] = u8::from(Command::Push);
+        hdr[1..5].copy_from_slice(&1u32.to_be_bytes());
+        hdr[5..7].copy_from_slice(&(32 * 1024u16).to_be_bytes());
+        buffer.extend_from_slice(&hdr);
+        buffer.resize(16 * 1024, 0x22);
+        let spare_before = buffer.capacity() - buffer.len();
+        assert!(spare_before < RECV_MIN_HEADERLESS_WINDOW - buffer.len());
+
+        prepare_recv_buffer(&mut buffer);
+        assert_eq!(buffer.capacity(), 64 * 1024);
+        drop(held);
+
+        // Complete and drop the frame so the 65536-byte slab becomes uniquely owned
+        // with spare below RECV_MIN_HEADERLESS_WINDOW.
+        buffer.resize(RECV_MIN_HEADERLESS_WINDOW, 0x33);
+        let base_ptr = buffer.as_ptr();
+        drop(buffer.split_to(RECV_MIN_HEADERLESS_WINDOW).freeze());
+        assert_eq!(buffer.capacity(), 64 * 1024 - RECV_MIN_HEADERLESS_WINDOW);
+
+        prepare_recv_buffer(&mut buffer);
+        assert_eq!(buffer.as_ptr(), base_ptr);
+        assert_eq!(buffer.capacity(), 64 * 1024);
+    }
+
+    #[test]
+    fn shared_slab_packs_two_32k_frames_without_reallocating() {
+        let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
+        let base_ptr = buffer.as_ptr();
+        buffer.resize(RECV_MIN_HEADERLESS_WINDOW, 0x44);
+        let held_first = buffer.split_to(RECV_MIN_HEADERLESS_WINDOW).freeze();
+        assert_eq!(buffer.capacity(), RECV_MIN_HEADERLESS_WINDOW);
+
+        prepare_recv_buffer(&mut buffer);
+        assert_eq!(
+            buffer.as_ptr() as usize,
+            base_ptr as usize + RECV_MIN_HEADERLESS_WINDOW
+        );
+        assert_eq!(buffer.capacity(), RECV_MIN_HEADERLESS_WINDOW);
+        drop(held_first);
+    }
+
+    #[tokio::test]
+    async fn shared_slab_packs_small_push_frames_into_single_allocation() {
+        let (io, mut peer) = duplex(1 << 20);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_server(reader, writer, test_padding()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let budget = Arc::new(PendingBudget {
+            stream: std::sync::atomic::AtomicUsize::new(0),
+            frames: std::sync::atomic::AtomicUsize::new(0),
+            session: Arc::clone(&session.pending_in),
+        });
+        session.stream_receive_tx.write().await.insert(
+            1,
+            StreamRx {
+                kind: StreamRxKind::Server { tx, budget },
+            },
+        );
+        let recv_session = Arc::clone(&session);
+        let recv_task = tokio::spawn(async move { recv_session.recv_loop().await });
+
+        for i in 0..MAX_STREAM_PENDING_FRAMES {
+            let mut wire = [0u8; 8];
+            wire[0] = u8::from(Command::Push);
+            wire[1..5].copy_from_slice(&1u32.to_be_bytes());
+            wire[5..7].copy_from_slice(&1u16.to_be_bytes());
+            wire[7] = (i % 251) as u8;
+            peer.write_all(&wire).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+
+        let mut items = Vec::with_capacity(MAX_STREAM_PENDING_FRAMES);
+        for i in 0..MAX_STREAM_PENDING_FRAMES {
+            let item = time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("small frame delivery stalled")
+                .unwrap();
+            assert_eq!(&item[..], &[(i % 251) as u8]);
+            items.push(item);
+        }
+        let slab_start = (items[0].as_ptr() as usize) - HEADER_OVERHEAD_SIZE;
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(
+                item.as_ptr() as usize,
+                slab_start + i * 8 + HEADER_OVERHEAD_SIZE,
+                "frame {i} abandoned the shared 64 KiB slab"
+            );
+        }
+        assert!(items.last().unwrap().as_ptr() as usize - slab_start < RECV_BUF_CHUNK);
+
+        drop(items);
+        drop(peer);
+        session.close().await.unwrap();
+        let _ = recv_task.await;
     }
 
     /// Encode frames to their wire image so the feed can fragment the byte
