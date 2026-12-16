@@ -55,25 +55,36 @@ SERVER_INBOUND_SLUGS = [
 INBOUND_NEUTRAL = {"p50": 100.0, "p99": 200.0, "gbps": 10.0}
 
 
-def server_inbound_doc(p50=INBOUND_NEUTRAL["p50"], p99=INBOUND_NEUTRAL["p99"], gbps=INBOUND_NEUTRAL["gbps"]):
+def server_inbound_doc(
+    p50=INBOUND_NEUTRAL["p50"],
+    p99=INBOUND_NEUTRAL["p99"],
+    gbps=INBOUND_NEUTRAL["gbps"],
+    *,
+    go_p50=None,
+    go_p99=None,
+    go_gbps=None,
+):
     """The ten flattened server-inbound matrix keys in measured shape."""
     doc = {}
     for slug in SERVER_INBOUND_SLUGS:
         for side in ("rust", "go"):
+            side_p50 = p50 if side == "rust" or go_p50 is None else go_p50
+            side_p99 = p99 if side == "rust" or go_p99 is None else go_p99
+            side_gbps = gbps if side == "rust" or go_gbps is None else go_gbps
             doc[f"{side}_server_{slug}"] = {
                 "throughput": [
                     {
                         "label": "64 MB x 1",
                         "total_bytes": 134217728,
                         "elapsed_secs": 1.0,
-                        "gbps": gbps,
+                        "gbps": side_gbps,
                     }
                 ],
                 "latency": {
                     "iterations": 200,
-                    "p50_us": p50,
+                    "p50_us": side_p50,
                     "p95_us": 150.0,
-                    "p99_us": p99,
+                    "p99_us": side_p99,
                     "min_us": 90.0,
                     "max_us": 300.0,
                 },
@@ -1107,7 +1118,17 @@ class CompareTest(unittest.TestCase):
                 root = Path(td)
                 baseline = root / "baseline.json"
                 write_json(baseline, results_doc(inbound=server_inbound_doc(**base_kwargs)))
-                current = write_run(root / "current", results=results_doc(inbound=server_inbound_doc(**curr_kwargs)))
+                current = write_run(
+                    root / "current",
+                    results=results_doc(
+                        inbound=server_inbound_doc(
+                            **curr_kwargs,
+                            go_p50=base_kwargs.get("p50", INBOUND_NEUTRAL["p50"]),
+                            go_p99=base_kwargs.get("p99", INBOUND_NEUTRAL["p99"]),
+                            go_gbps=base_kwargs.get("gbps", INBOUND_NEUTRAL["gbps"]),
+                        )
+                    ),
+                )
 
                 proc = run_compare(baseline, current)
 
@@ -1364,6 +1385,120 @@ class CompareTest(unittest.TestCase):
             self.assertIn("  - throughput 64 MB x 1 (R/G)", proc.stdout)
             self.assertIn("::warning::benchmark regression", proc.stdout)
 
+    def test_fast_sku_heterogeneous_metric_drift_uses_ratio_gating(self):
+        # Heterogeneous runner: faster overall (median Go 0.80x) on bulk/conn_rate,
+        # but slower on a specific metric (DNS p99) for both Go and Rust.
+        def paired_doc(scale=1.0, go_dns_p99=50.0, rust_dns_p99=50.0):
+            def make_leg(target, dns_p99):
+                return {
+                    "target": target,
+                    "rss_idle_bytes": 10000.0,
+                    "rss_load_bytes": 20000.0,
+                    "throughput": [{"label": "64 MB x 1", "gbps": 10.0 / scale}],
+                    "latency": {"p50_us": 100.0 * scale, "p99_us": 200.0 * scale},
+                    "conn_rate": {"connections_per_sec": 1000.0 / scale},
+                    "dns": {"qps": 20000.0 / scale, "p99_us": dns_p99},
+                }
+
+            return {
+                "meta": {"platform": "linux-x86_64", "duration_secs": 30},
+                "rust": make_leg("rust", rust_dns_p99),
+                "go": make_leg("go", go_dns_p99),
+                "rust_proxied": make_leg("rust-proxied", rust_dns_p99),
+                "go_proxied": make_leg("go-proxied", go_dns_p99),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"bench-daily-{450 + i}-1", results=paired_doc())
+
+            # Both Go (+25%) and Rust (+35%) slowed on DNS p99 -> R/G +8% <= 20% -> SKU-DRIFT.
+            curr_drift = write_run(
+                root / "curr_drift",
+                results=paired_doc(scale=0.80, go_dns_p99=62.5, rust_dns_p99=67.5),
+            )
+            proc = run_compare(history, curr_drift, "--threshold", "0.20")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("runner SKU: Go reference sped up 0.80x", proc.stdout)
+            self.assertIn("DNS p99 (µs)", proc.stdout)
+            self.assertIn("SKU-DRIFT (R/G ok)", proc.stdout)
+            self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
+            self.assertNotIn("::warning", proc.stdout)
+
+            # Real Rust regression (+65% vs Go +25% -> R/G +32% > 20%) still flags REGRESSED.
+            curr_reg = write_run(
+                root / "curr_reg",
+                results=paired_doc(scale=0.80, go_dns_p99=62.5, rust_dns_p99=82.5),
+            )
+            proc2 = run_compare(history, curr_reg, "--threshold", "0.20")
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertIn("FAIL: 1 regression(s) beyond 20% threshold:", proc2.stdout)
+            self.assertIn("  - DNS p99 (µs)", proc2.stdout)
+            self.assertIn("::warning::benchmark regression", proc2.stdout)
+
+    def test_per_metric_go_drift_gates_without_whole_vm_sku_shift(self):
+        # Mixed runner where overall Go median stays near 1.0x (no global SKU shift),
+        # while DNS p99 slows for both Go and Rust.
+        def paired_doc(go_dns_p99=50.0, rust_dns_p99=50.0):
+            def make_leg(target, dns_p99):
+                return {
+                    "target": target,
+                    "rss_idle_bytes": 10000.0,
+                    "rss_load_bytes": 20000.0,
+                    "throughput": [{"label": "64 MB x 1", "gbps": 10.0}],
+                    "latency": {"p50_us": 100.0, "p99_us": 200.0},
+                    "conn_rate": {"connections_per_sec": 1000.0},
+                    "dns": {"qps": 20000.0, "p99_us": dns_p99},
+                }
+
+            return {
+                "meta": {"platform": "linux-x86_64", "duration_secs": 30},
+                "rust": make_leg("rust", rust_dns_p99),
+                "go": make_leg("go", go_dns_p99),
+                "rust_proxied": make_leg("rust-proxied", rust_dns_p99),
+                "go_proxied": make_leg("go-proxied", go_dns_p99),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"bench-daily-{460 + i}-1", results=paired_doc())
+
+            # Go slowed +20% (> 5%) and Rust slowed +30% -> R/G +8.3% <= 20% -> SKU-DRIFT.
+            curr_drift = write_run(
+                root / "curr_drift",
+                results=paired_doc(go_dns_p99=60.0, rust_dns_p99=65.0),
+            )
+            proc = run_compare(history, curr_drift, "--threshold", "0.20")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotIn("runner SKU:", proc.stdout)
+            self.assertIn("SKU-DRIFT (R/G ok)", proc.stdout)
+            self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
+            self.assertNotIn("::warning", proc.stdout)
+
+            # Tiny Go noise (+3% <= 5%) must NOT suppress a +22% Rust regression (R/G +18.4%).
+            curr_small_go = write_run(
+                root / "curr_small_go",
+                results=paired_doc(go_dns_p99=51.5, rust_dns_p99=61.0),
+            )
+            proc2 = run_compare(history, curr_small_go, "--threshold", "0.20")
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertIn("FAIL: 1 regression(s) beyond 20% threshold:", proc2.stdout)
+            self.assertIn("  - DNS p99 (µs)", proc2.stdout)
+
+            # Real Rust regression (+50% vs Go +20% -> R/G +25% > 20%) still flags REGRESSED.
+            curr_real = write_run(
+                root / "curr_real",
+                results=paired_doc(go_dns_p99=60.0, rust_dns_p99=75.0),
+            )
+            proc3 = run_compare(history, curr_real, "--threshold", "0.20")
+            self.assertEqual(proc3.returncode, 0, proc3.stdout + proc3.stderr)
+            self.assertIn("FAIL: 1 regression(s) beyond 20% threshold:", proc3.stdout)
+            self.assertIn("  - DNS p99 (µs)", proc3.stdout)
+
     def test_criterion_sku_normalization_suppresses_uniform_shift_and_highlights_outlier(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1464,6 +1599,160 @@ class CompareTest(unittest.TestCase):
             proc2 = run_compare(history, curr_over, "--threshold", "0.20")
             self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
             self.assertIn("  - latency p50 (µs)", proc2.stdout)
+
+    def test_heterogeneous_fast_metric_catches_masked_regression_under_slow_or_neutral_vm(self):
+        def paired_doc(scale=1.0, go_tp=None, rust_tp=None):
+            def make_leg(target, tp_override=None):
+                tp = tp_override if tp_override is not None else 10.0 / scale
+                return {
+                    "target": target,
+                    "rss_idle_bytes": 10000.0,
+                    "rss_load_bytes": 20000.0,
+                    "throughput": [{"label": "64 MB x 1", "gbps": tp}],
+                    "latency": {"p50_us": 100.0 * scale, "p99_us": 200.0 * scale},
+                    "conn_rate": {"connections_per_sec": 1000.0 / scale},
+                    "dns": {"qps": 20000.0 / scale, "p99_us": 50.0 * scale},
+                }
+
+            return {
+                "meta": {"platform": "linux-x86_64", "duration_secs": 30},
+                "rust": make_leg("rust", tp_override=rust_tp),
+                "go": make_leg("go", tp_override=go_tp),
+                "rust_proxied": make_leg("rust-proxied"),
+                "go_proxied": make_leg("go-proxied"),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"bench-daily-{610 + i}-1", results=paired_doc())
+
+            curr_neutral = write_run(
+                root / "curr_neutral",
+                results=paired_doc(scale=1.0, go_tp=14.0, rust_tp=10.5),
+            )
+            proc = run_compare(history, curr_neutral, "--threshold", "0.20")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotIn("runner SKU:", proc.stdout)
+            self.assertIn("FAIL: 1 regression(s) beyond 20% threshold:", proc.stdout)
+            self.assertIn("  - throughput 64 MB x 1 (R/G)", proc.stdout)
+
+            curr_slow_vm = write_run(
+                root / "curr_slow_vm",
+                results=paired_doc(scale=1.30, go_tp=14.0, rust_tp=10.5),
+            )
+            proc2 = run_compare(history, curr_slow_vm, "--threshold", "0.20")
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertIn("runner SKU: Go reference slowed 1.30x", proc2.stdout)
+            self.assertIn("SKU-DRIFT (R/G ok)", proc2.stdout)
+            self.assertIn("FAIL: 1 regression(s) beyond 20% threshold:", proc2.stdout)
+            self.assertIn("  - throughput 64 MB x 1 (R/G)", proc2.stdout)
+
+    def test_heterogeneous_flat_metric_avoids_false_ratio_alarm_and_false_sku_excuse(self):
+        def paired_doc(scale=1.0, go_dns_p99=None, rust_dns_p99=None, go_tp=None, rust_tp=None):
+            def make_leg(target, dns_p99_val, tp_val):
+                return {
+                    "target": target,
+                    "rss_idle_bytes": 10000.0,
+                    "rss_load_bytes": 20000.0,
+                    "throughput": [{"label": "64 MB x 1", "gbps": tp_val}],
+                    "latency": {"p50_us": 100.0 * scale, "p99_us": 200.0 * scale},
+                    "conn_rate": {"connections_per_sec": 1000.0 / scale},
+                    "dns": {"qps": 20000.0 / scale, "p99_us": dns_p99_val},
+                }
+
+            return {
+                "meta": {"platform": "linux-x86_64", "duration_secs": 30},
+                "rust": make_leg(
+                    "rust",
+                    50.0 * scale if rust_dns_p99 is None else rust_dns_p99,
+                    10.0 / scale if rust_tp is None else rust_tp,
+                ),
+                "go": make_leg(
+                    "go",
+                    50.0 * scale if go_dns_p99 is None else go_dns_p99,
+                    10.0 / scale if go_tp is None else go_tp,
+                ),
+                "rust_proxied": make_leg("rust-proxied", 50.0 * scale, 10.0 / scale),
+                "go_proxied": make_leg("go-proxied", 50.0 * scale, 10.0 / scale),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"bench-daily-{620 + i}-1", results=paired_doc())
+
+            curr_fast_flat = write_run(
+                root / "curr_fast_flat",
+                results=paired_doc(scale=0.80, go_dns_p99=49.0, rust_dns_p99=59.5),
+            )
+            proc = run_compare(history, curr_fast_flat, "--threshold", "0.20")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("runner SKU: Go reference sped up 0.80x", proc.stdout)
+            self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
+            self.assertNotIn("REGRESSED", proc.stdout)
+
+            curr_slow_flat = write_run(
+                root / "curr_slow_flat",
+                results=paired_doc(scale=1.30, go_tp=9.90, rust_tp=7.95),
+            )
+            proc2 = run_compare(history, curr_slow_flat, "--threshold", "0.20")
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertIn("runner SKU: Go reference slowed 1.30x", proc2.stdout)
+            self.assertIn("FAIL: 1 regression(s) beyond 20% threshold:", proc2.stdout)
+            self.assertIn("  - throughput 64 MB x 1", proc2.stdout)
+
+    def test_neutral_vm_moderate_p99_jitter_does_not_trigger_ratio_false_alarm(self):
+        def paired_doc(scale=1.0, go_dns_p99=50.0, rust_dns_p99=50.0):
+            def make_leg(target, dns_p99_val):
+                return {
+                    "target": target,
+                    "rss_idle_bytes": 10000.0,
+                    "rss_load_bytes": 20000.0,
+                    "throughput": [{"label": "64 MB x 1", "gbps": 10.0 / scale}],
+                    "latency": {"p50_us": 100.0 * scale, "p99_us": 200.0 * scale},
+                    "conn_rate": {"connections_per_sec": 1000.0 / scale},
+                    "dns": {"qps": 20000.0 / scale, "p99_us": dns_p99_val},
+                }
+
+            return {
+                "meta": {"platform": "linux-x86_64", "duration_secs": 30},
+                "rust": make_leg("rust", rust_dns_p99),
+                "go": make_leg("go", go_dns_p99),
+                "rust_proxied": make_leg("rust-proxied", 50.0 * scale),
+                "go_proxied": make_leg("go-proxied", 50.0 * scale),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            history = root / "history"
+            for i in range(3):
+                write_run(history / f"bench-daily-{630 + i}-1", results=paired_doc())
+
+            # Neutral VM: Go DNS p99 is 1.12x faster (ordinary tail jitter, <= 1.20x)
+            # and Rust is +9% (within 20%), so R/G (+22.5%) must not fire REGRESSED (R/G).
+            curr_jitter = write_run(
+                root / "curr_jitter",
+                results=paired_doc(scale=1.0, go_dns_p99=44.5, rust_dns_p99=54.5),
+            )
+            proc = run_compare(history, curr_jitter, "--threshold", "0.20")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotIn("runner SKU:", proc.stdout)
+            self.assertIn("PASS: no regressions beyond 20% threshold.", proc.stdout)
+            self.assertNotIn("REGRESSED", proc.stdout)
+
+            # On a confirmed fast VM, the same 1.12x (> 1.10x) Go speedup DOES fire.
+            curr_fast_vm = write_run(
+                root / "curr_fast_vm",
+                results=paired_doc(scale=0.80, go_dns_p99=44.5, rust_dns_p99=54.5),
+            )
+            proc2 = run_compare(history, curr_fast_vm, "--threshold", "0.20")
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertIn("runner SKU: Go reference sped up 0.80x", proc2.stdout)
+            self.assertIn("FAIL: 1 regression(s) beyond 20% threshold:", proc2.stdout)
+            self.assertIn("  - DNS p99 (µs) (R/G)", proc2.stdout)
 
 
 if __name__ == "__main__":
