@@ -257,14 +257,11 @@ pub type SplitStream = (
 /// `stream` into independent read and write halves without locking.
 pub fn can_split_stream(stream: &dyn Stream) -> bool {
     let any = stream.as_any();
-    if any.is::<tokio::net::TcpStream>() {
-        return true;
-    }
     #[cfg(all(feature = "tls", feature = "reality"))]
     if let Some(reality) = any.downcast_ref::<reality_tls::RealityTlsStream>() {
         return reality.can_split();
     }
-    false
+    any.is::<tokio::net::TcpStream>()
 }
 
 /// Split `stream` into lock-free read and write halves when its transport layer

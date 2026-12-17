@@ -939,6 +939,8 @@ where
         loop {
             if !a_done
                 && !b_done
+                && !a_to_b.read_done
+                && !b_to_a.read_done
                 && (a_to_b.amt >= RELAY_BULK_UPGRADE_BYTES
                     || b_to_a.amt >= RELAY_BULK_UPGRADE_BYTES)
                 && a_to_b.is_drained()
@@ -974,7 +976,11 @@ where
             // Defer inline bulk allocation only when both directions are still
             // open and the endpoints are already eligible for Phase-2 split;
             // otherwise let inline bulk upgrade proceed normally.
-            let allow_inline_upgrade = a_done || b_done || !can_upgrade_owned(a, b);
+            let allow_inline_upgrade = a_done
+                || b_done
+                || a_to_b.read_done
+                || b_to_a.read_done
+                || !can_upgrade_owned(a, b);
 
             if !a_done && !a_parked {
                 match a_to_b.poll_cycle(
@@ -1448,7 +1454,9 @@ where
     if b.has_owned_tcp_stream() {
         if up_need_flush {
             use tokio::io::AsyncWriteExt;
-            b.flush().await?;
+            b.flush()
+                .await
+                .map_err(|e| relay_operation_error("client-to-proxy", &e))?;
         }
         let outbound_tcp = *b
             .into_tcp_stream()
@@ -1584,10 +1592,14 @@ where
     if a.has_owned_tcp_stream() && b.has_owned_tcp_stream() {
         use tokio::io::AsyncWriteExt;
         if up_need_flush {
-            b.flush().await?;
+            b.flush()
+                .await
+                .map_err(|e| relay_operation_error("client-to-proxy", &e))?;
         }
         if down_need_flush {
-            a.flush().await?;
+            a.flush()
+                .await
+                .map_err(|e| relay_operation_error("proxy-to-client", &e))?;
         }
         let a_tcp = *a
             .into_tcp_stream()
@@ -4076,5 +4088,116 @@ mod tests {
         assert!(wb_calls.load(std::sync::atomic::Ordering::Relaxed) > 0);
         assert!(pool_hits.load(std::sync::atomic::Ordering::Relaxed) > 0);
         drop(cli);
+    }
+
+    #[tokio::test]
+    async fn relay_owned_conn_does_not_split_while_shutdown_pending() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct PendingShutdownConn {
+            inner: tokio::io::DuplexStream,
+            allow_shutdown: Arc<AtomicBool>,
+            shutdown_waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+            split_calls: Arc<AtomicUsize>,
+        }
+        impl AsyncRead for PendingShutdownConn {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for PendingShutdownConn {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                if !self.allow_shutdown.load(Ordering::Acquire) {
+                    *self.shutdown_waker.lock().unwrap() = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+        impl ProxyConn for PendingShutdownConn {
+            fn can_split(&self) -> bool {
+                true
+            }
+            fn into_split(self: Box<Self>) -> Option<SplitConn> {
+                self.split_calls.fetch_add(1, Ordering::Relaxed);
+                let (r, w) = tokio::io::split(self.inner);
+                let w: Box<dyn AsyncWrite + Unpin + Send> = Box::new(w);
+                Some((Box::new(r), Box::new(w)))
+            }
+        }
+
+        let (mut cli, a_side) = tokio::io::duplex(256 * 1024);
+        let (b_side, mut srv) = tokio::io::duplex(256 * 1024);
+        let allow_shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_waker = Arc::new(std::sync::Mutex::new(None));
+        let split_calls = Arc::new(AtomicUsize::new(0));
+
+        let conn_a: Box<dyn ProxyConn> = Box::new(PendingShutdownConn {
+            inner: a_side,
+            allow_shutdown: Arc::new(AtomicBool::new(true)),
+            shutdown_waker: Arc::new(std::sync::Mutex::new(None)),
+            split_calls: Arc::clone(&split_calls),
+        });
+        let conn_b: Box<dyn ProxyConn> = Box::new(PendingShutdownConn {
+            inner: b_side,
+            allow_shutdown: Arc::clone(&allow_shutdown),
+            shutdown_waker: Arc::clone(&shutdown_waker),
+            split_calls: Arc::clone(&split_calls),
+        });
+
+        let relay = tokio::spawn(async move {
+            let mut b1 = [0u8; RELAY_BUF_SIZE];
+            let mut b2 = [0u8; RELAY_BUF_SIZE];
+            relay_owned_conn(conn_a, conn_b, &mut b1, &mut b2, |_| {}, |_| {}, None).await
+        });
+
+        // Client immediately half-closes its write half; `conn_b::poll_shutdown`
+        // stays `Pending`, so `a_to_b.read_done == true` while `!a_done`.
+        cli.shutdown().await.unwrap();
+        tokio::task::yield_now().await;
+
+        // Server streams 64 KiB (> 32 KiB threshold) back to client while
+        // `conn_b`'s shutdown is still pending. Phase 1 must NOT split.
+        let payload = vec![0x42u8; 64 * 1024];
+        let payload_exp = payload.clone();
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            cli.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        srv.write_all(&payload).await.unwrap();
+        srv.shutdown().await.unwrap();
+
+        assert_eq!(reader.await.unwrap(), payload_exp);
+        allow_shutdown.store(true, Ordering::Release);
+        if let Some(w) = shutdown_waker.lock().unwrap().take() {
+            w.wake();
+        }
+        let (up, dn) = relay.await.unwrap().unwrap();
+        assert_eq!(up, 0);
+        assert_eq!(dn, payload_exp.len() as u64);
+        assert_eq!(
+            split_calls.load(Ordering::Relaxed),
+            0,
+            "must not upgrade to Phase-2 split once either direction has hit EOF"
+        );
     }
 }
