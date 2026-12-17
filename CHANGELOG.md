@@ -8,14 +8,27 @@ the canonical, in-repo source a release is cut from.
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-17
+
 ### Added
 
-- `dns.fake-ip-filter` now accepts mihomo domain-set imports (`rule-set:name` and `geosite:name`, comma-separated names allowed) in `blacklist` and `whitelist` modes, so filters such as `rule-set:ads,private,cn` match the imported sets instead of sitting dead. Missing or `ipcidr` rule-set providers are hard errors, `classical` providers warn and match their domain rules, and rule-set membership follows provider refreshes.
+- `dns.fake-ip-filter` now accepts mihomo domain-set imports (`rule-set:name` and `geosite:name`, comma-separated names allowed) in `blacklist` and `whitelist` modes, so filters such as `rule-set:ads,private,cn` match the imported sets instead of sitting dead. Missing or `ipcidr` rule-set providers are hard errors, `classical` providers warn and match their domain rules, and rule-set membership follows provider refreshes (#1170).
 - `proxy-providers:` now supports `type: inline` with an embedded `payload:`
   list of proxy mappings (reporting `vehicleType: "Inline"` in
   `/providers/proxies`, validating synchronously under `-t` and `strict: true`,
   treating `PUT /providers/proxies/{name}` as a no-op, and rejecting non-zero
-  `interval:` per ADR-0002, matching `rule-providers`).
+  `interval:` per ADR-0002, matching `rule-providers`) (#1147).
+- **`external-ui-download` enabled in `full` / release builds:** Configuring `external-ui-url` now automatically downloads and extracts third-party dashboards (stripping common GitHub archive top-level directories) into `external-ui` / `external-ui-name` when the target directory is absent or empty. `minimal` builds continue to exclude it under ADR-0007 binary-size caps, and mobile targets keep it compile-time disabled (#1192).
+
+### Changed
+
+- **Data-plane and server-inbound throughput/latency optimizations:** Added lock-free `ProxyConn` read/write splitting with general Phase-2 dual-task relay (#1184), plain VLESS header coalescing and owned-TCP `splice(2)` (#1172), adaptive TLS/REALITY read-ahead with write batching and bulk multi-record reads (#1173, #1177), Shadowsocks AEAD bulk alignment with `WriteBytes` chaining and recycled relay slabs (#1182, #1183), and AnyTLS client/server hot-path improvements including unified session I/O, zero-copy wire frames, server TLS buffering, non-blocking `SynAck`, closing-session reuse, and reduced per-stream timer/waker churn (#1174, #1176, #1181, #1190).
+
+### Fixed
+
+- **Linux memory reclaim and THP mitigation:** Enabled `mimalloc` (`v2`, `no_thp`) across all Linux builds (glibc and musl) and added idle worker memory reclaim to prevent steady-state RSS growth under sustained connection churn (#1179, fixes #1171, #1156).
+- **Local `external-ui` deployment and mihomo compatibility:** Fixed blank-page failures on dashboards with relative asset paths (such as `metacubexd`) by redirecting `/ui` → `/ui/` and preserving the `/ui` mount prefix on subdirectory redirects, resolved relative `external-ui` paths against `-d` / the config directory instead of process CWD, kept `external-ui-name` separate under `/ui/` with a mihomo-compatible directory index when no root `index.html` or default subdirectory matches, and fixed `/ui/` on the built-in panel fallback (#1192, fixes #1185).
+- Fixed `armv7-unknown-linux-gnueabihf` zigbuild binaries linking against a missing `libatomic.so` (#1180).
 
 ## [0.31.3] - 2026-12-15
 
