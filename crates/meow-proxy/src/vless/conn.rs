@@ -490,6 +490,21 @@ impl ProxyConn for VlessConn {
             .downcast::<tokio::net::TcpStream>()
             .ok()
     }
+
+    fn can_split(&self) -> bool {
+        !self.response_pending
+            && self.header_pending.is_none()
+            && !self.header_needs_flush
+            && meow_transport::can_split_stream(&*self.inner)
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+        if !self.can_split() {
+            return None;
+        }
+        let (r, w) = meow_transport::try_split_stream(self.inner).ok()?;
+        Some((Box::new(r), Box::new(w)))
+    }
 }
 
 /// A VLESS UDP connection over TCP.

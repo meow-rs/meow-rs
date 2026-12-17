@@ -357,7 +357,7 @@ pub async fn handle_tcp(
     mut metadata: Metadata,
 ) {
     let prefix = crate::sniff::sniff_unnamed(tunnel, &mut conn, &mut metadata).await;
-    route_inbound_tcp(tunnel, &mut conn, metadata, &prefix).await;
+    route_inbound_tcp_conn(tunnel, conn, metadata, &prefix).await;
 }
 
 /// [`handle_tcp`] for an inbound that hands over a concrete netstack stream
@@ -448,6 +448,7 @@ pub async fn handle_tcp_socket(
 enum InboundStream<'a, C> {
     Borrowed(&'a mut C),
     OwnedTcp(tokio::net::TcpStream),
+    OwnedConn(Box<dyn ProxyConn>),
 }
 
 #[doc(hidden)]
@@ -480,6 +481,26 @@ pub async fn route_inbound_tcp_owned(
         route_inbound_tcp_scoped(
             inner,
             InboundStream::<tokio::net::TcpStream>::OwnedTcp(conn),
+            metadata,
+            prefix,
+        ),
+    )
+    .await;
+}
+
+#[doc(hidden)]
+pub async fn route_inbound_tcp_conn(
+    inner: &TunnelInner,
+    conn: Box<dyn ProxyConn>,
+    metadata: Metadata,
+    prefix: &[u8],
+) {
+    let notes = inner.connection_notes();
+    ConnNotes::scope(
+        notes,
+        route_inbound_tcp_scoped(
+            inner,
+            InboundStream::<tokio::net::TcpStream>::OwnedConn(conn),
             metadata,
             prefix,
         ),
@@ -640,6 +661,27 @@ async fn route_inbound_tcp_scoped<C>(
                             let stats_dn = Arc::clone(&inner.stats);
                             crate::relay::relay_owned_tcp_conn_with_flush(
                                 inbound_tcp,
+                                remote,
+                                &mut buf_up,
+                                &mut buf_dn,
+                                move |n| {
+                                    stats_up.record_upload(&up, n as meow_common::atomic::Int);
+                                },
+                                move |n| {
+                                    stats_dn.record_download(&dn, n as meow_common::atomic::Int);
+                                },
+                                inner.tcp_idle_timeout(),
+                                pending_remote_flush,
+                            )
+                            .await
+                        }
+                        InboundStream::OwnedConn(inbound_conn) => {
+                            let up = Arc::clone(guard.counters());
+                            let dn = Arc::clone(guard.counters());
+                            let stats_up = Arc::clone(&inner.stats);
+                            let stats_dn = Arc::clone(&inner.stats);
+                            crate::relay::relay_owned_conn_with_flush(
+                                inbound_conn,
                                 remote,
                                 &mut buf_up,
                                 &mut buf_dn,

@@ -247,6 +247,52 @@ pub fn enable_bulk_read(stream: &mut dyn Stream) -> bool {
     false
 }
 
+/// Owned, lock-free read and write halves returned by [`try_split_stream`].
+pub type SplitStream = (
+    Box<dyn AsyncRead + Unpin + Send>,
+    Box<dyn AsyncWrite + Unpin + Send>,
+);
+
+/// Side-effect-free predicate reporting whether [`try_split_stream`] can split
+/// `stream` into independent read and write halves without locking.
+pub fn can_split_stream(stream: &dyn Stream) -> bool {
+    let any = stream.as_any();
+    if any.is::<tokio::net::TcpStream>() {
+        return true;
+    }
+    #[cfg(all(feature = "tls", feature = "reality"))]
+    if let Some(reality) = any.downcast_ref::<reality_tls::RealityTlsStream>() {
+        return reality.can_split();
+    }
+    false
+}
+
+/// Split `stream` into lock-free read and write halves when its transport layer
+/// keeps read and write state disjoint (`TcpStream`, `RealityTlsStream`).
+/// Returns `Err(stream)` untouched when the stream cannot be split.
+pub fn try_split_stream(
+    stream: Box<dyn Stream>,
+) -> std::result::Result<SplitStream, Box<dyn Stream>> {
+    // Deref explicitly: `Box<dyn Stream>` itself implements `Stream` via the
+    // blanket impl, so `stream.as_any()` / `stream.into_any()` without `(*stream)`
+    // / `<dyn Stream>::into_any` would inspect the `Box` type instead of the inner stream.
+    if (*stream).as_any().is::<tokio::net::TcpStream>() {
+        let tcp = <dyn Stream>::into_any(stream)
+            .downcast::<tokio::net::TcpStream>()
+            .expect("type checked above");
+        let (r, w) = tcp.into_split();
+        return Ok((Box::new(r), Box::new(w)));
+    }
+    #[cfg(all(feature = "tls", feature = "reality"))]
+    if (*stream).as_any().is::<reality_tls::RealityTlsStream>() {
+        let reality = <dyn Stream>::into_any(stream)
+            .downcast::<reality_tls::RealityTlsStream>()
+            .expect("type checked above");
+        return reality.into_split();
+    }
+    Err(stream)
+}
+
 /// A transport layer that wraps an inner [`Stream`] and produces a new one.
 ///
 /// Implementations are cheap to clone (typically an `Arc<Config>` inside).

@@ -8,6 +8,8 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use meow_common::ProxyConn;
@@ -46,6 +48,15 @@ fn write_terminated_error() -> io::Error {
     )
 }
 
+/// Shared counters updated atomically when [`VisionServerConn`] switches a
+/// direction to raw passthrough, so listener metrics remain accurate even when
+/// `into_split` unwraps the connection before the relay ends.
+#[derive(Default)]
+pub struct VisionRawSwitchCounters {
+    pub read: AtomicUsize,
+    pub write: AtomicUsize,
+}
+
 /// Server-side Vision codec for one authenticated VLESS connection.
 ///
 /// Construction starts after the VLESS request header has been consumed
@@ -70,6 +81,7 @@ pub struct VisionServerConn {
     read_raw: bool,
     write_raw: bool,
     write_terminated: bool,
+    raw_switch_counters: Option<Arc<VisionRawSwitchCounters>>,
 }
 
 impl VisionServerConn {
@@ -105,7 +117,13 @@ impl VisionServerConn {
             read_raw: false,
             write_raw: false,
             write_terminated: false,
+            raw_switch_counters: None,
         }
+    }
+
+    pub fn with_raw_switch_counters(mut self, counters: Arc<VisionRawSwitchCounters>) -> Self {
+        self.raw_switch_counters = Some(counters);
+        self
     }
 
     pub fn read_switched_to_raw(&self) -> bool {
@@ -228,7 +246,12 @@ impl VisionServerConn {
                         "vision server: DIRECT promised but transport cannot switch writes to raw",
                     )));
                 }
-                self.write_raw = true;
+                if !self.write_raw {
+                    self.write_raw = true;
+                    if let Some(counters) = &self.raw_switch_counters {
+                        counters.write.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 tracing::debug!("XTLS Vision server direct write passthrough enabled");
             }
         }
@@ -373,7 +396,12 @@ impl VisionServerConn {
                         "vision server: client sent DIRECT but transport cannot switch reads to raw",
                     ));
                 }
-                self.read_raw = true;
+                if !self.read_raw {
+                    self.read_raw = true;
+                    if let Some(counters) = &self.raw_switch_counters {
+                        counters.read.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 tracing::debug!("XTLS Vision server direct read passthrough enabled");
                 Ok(())
             }
@@ -595,7 +623,24 @@ impl AsyncWrite for VisionServerConn {
 
 impl Unpin for VisionServerConn {}
 
-impl ProxyConn for VisionServerConn {}
+impl ProxyConn for VisionServerConn {
+    fn can_split(&self) -> bool {
+        self.reader.phase() == PaddingReadPhase::Through
+            && !self.write_padding
+            && self.pending_write.is_none()
+            && !self.response_pending
+            && !self.write_terminated
+            && meow_transport::can_split_stream(&*self.inner)
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+        if !self.can_split() {
+            return None;
+        }
+        let (r, w) = meow_transport::try_split_stream(self.inner).ok()?;
+        Some((Box::new(r), Box::new(w)))
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1621,5 +1666,114 @@ mod tests {
         let mut got = vec![0u8; payload.len()];
         client.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, payload);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vision_client_and_server_split_after_padding_end() {
+        use crate::vless::conn::VlessConn;
+        use crate::vless::vision::client::VisionConn;
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cli_tcp, srv_tcp) = tokio::try_join!(tokio::net::TcpStream::connect(addr), async {
+            listener.accept().await.map(|(s, _)| s)
+        })
+        .unwrap();
+
+        let vless = VlessConn {
+            inner: Box::new(cli_tcp),
+            response_pending: true,
+            response_buf: [0; 2],
+            response_pos: 0,
+            response_addon: Vec::new(),
+            header_pending: None,
+            header_needs_flush: false,
+        };
+        let mut client = VisionConn::new(vless, UUID);
+        let counters = Arc::new(VisionRawSwitchCounters::default());
+        let mut server = VisionServerConn::new(Box::new(srv_tcp), UUID, VisionServerMode::Tcp)
+            .with_raw_switch_counters(Arc::clone(&counters));
+
+        assert!(
+            !client.can_split(),
+            "cannot split before Vision padding ends"
+        );
+        assert!(
+            !server.can_split(),
+            "cannot split before Vision padding ends"
+        );
+
+        // Exchange one non-TLS message in each direction so both codecs emit
+        // and consume `COMMAND_PADDING_END` and transition to `Through`.
+        client.write_all(b"ping-from-client").await.unwrap();
+        client.flush().await.unwrap();
+        let mut buf = [0u8; 16];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping-from-client");
+
+        // Non-TLS server traffic ends padding after the inspector packet budget.
+        for _ in 0..8 {
+            if !server.padding_write_active() {
+                break;
+            }
+            server.write_all(b"pong-from-server").await.unwrap();
+            server.flush().await.unwrap();
+            let mut r = [0u8; 16];
+            client.read_exact(&mut r).await.unwrap();
+            assert_eq!(&r, b"pong-from-server");
+        }
+        // Drain each END frame's trailing padding so both `PaddingReader`s
+        // transition into `Through`.
+        client.write_all(b"c-ready").await.unwrap();
+        client.flush().await.unwrap();
+        let mut c_ready = [0u8; 7];
+        server.read_exact(&mut c_ready).await.unwrap();
+        assert_eq!(&c_ready, b"c-ready");
+
+        server.write_all(b"s-ready").await.unwrap();
+        server.flush().await.unwrap();
+        let mut s_ready = [0u8; 7];
+        client.read_exact(&mut s_ready).await.unwrap();
+        assert_eq!(&s_ready, b"s-ready");
+
+        assert!(client.can_split(), "client VisionConn splittable after END");
+        assert!(
+            server.can_split(),
+            "server VisionServerConn splittable after END"
+        );
+        assert_eq!(counters.read.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.write.load(Ordering::Relaxed), 0);
+
+        let (mut cr, mut cw) = Box::new(client).into_split().expect("client split");
+        let (mut sr, mut sw) = Box::new(server).into_split().expect("server split");
+
+        let up: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let dn: Vec<u8> = (0..128 * 1024).map(|i| ((i * 5) % 251) as u8).collect();
+        let up_exp = up.clone();
+        let dn_exp = dn.clone();
+
+        let t_cw = tokio::spawn(async move {
+            cw.write_all(&up).await.unwrap();
+            cw.shutdown().await.unwrap();
+        });
+        let t_sw = tokio::spawn(async move {
+            sw.write_all(&dn).await.unwrap();
+            sw.shutdown().await.unwrap();
+        });
+        let t_sr = tokio::spawn(async move {
+            let mut got = Vec::new();
+            sr.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let t_cr = tokio::spawn(async move {
+            let mut got = Vec::new();
+            cr.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        t_cw.await.unwrap();
+        t_sw.await.unwrap();
+        assert_eq!(t_sr.await.unwrap(), up_exp);
+        assert_eq!(t_cr.await.unwrap(), dn_exp);
     }
 }

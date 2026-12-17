@@ -70,6 +70,29 @@ pub trait WriteBytes: Unpin {
     }
 }
 
+/// Read half of a lock-free split [`ProxyConn`].
+pub trait ConnReadHalf: AsyncRead + Unpin + Send {}
+impl<T: AsyncRead + Unpin + Send> ConnReadHalf for T {}
+
+/// Write half of a lock-free split [`ProxyConn`], preserving optional
+/// [`WriteBytes`] slab-recycling and bulk-sizing hints across the split.
+pub trait ConnWriteHalf: AsyncWrite + Unpin + Send {
+    fn write_bytes(&mut self) -> Option<&mut dyn WriteBytes> {
+        None
+    }
+
+    fn preferred_bulk_write_size(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl ConnWriteHalf for tokio::net::tcp::OwnedWriteHalf {}
+
+impl ConnWriteHalf for Box<dyn AsyncWrite + Unpin + Send> {}
+
+/// Independent read and write halves returned by [`ProxyConn::into_split`].
+pub type SplitConn = (Box<dyn ConnReadHalf>, Box<dyn ConnWriteHalf>);
+
 pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn remote_destination(&self) -> String {
         String::new()
@@ -107,9 +130,21 @@ pub trait ProxyConn: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn preferred_bulk_write_size(&self) -> Option<usize> {
         None
     }
+
+    /// Whether [`Self::into_split`] can separate this connection into lock-free
+    /// read and write halves right now. Wrappers with in-flight handshake or
+    /// padding state must return `false` until that phase drains.
+    fn can_split(&self) -> bool {
+        false
+    }
+
+    /// Consume this connection into independent read and write halves. Callers
+    /// must check [`Self::can_split`] first; returning `None` drops `self`.
+    fn into_split(self: Box<Self>) -> Option<SplitConn> {
+        None
+    }
 }
 
-// Blanket impl for TcpStream etc.
 impl ProxyConn for tokio::net::TcpStream {
     fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
         Some(self)
@@ -122,9 +157,17 @@ impl ProxyConn for tokio::net::TcpStream {
     fn into_tcp_stream(self: Box<Self>) -> Option<Box<tokio::net::TcpStream>> {
         Some(self)
     }
+
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn into_split(self: Box<Self>) -> Option<SplitConn> {
+        let (r, w) = (*self).into_split();
+        Some((Box::new(r), Box::new(w)))
+    }
 }
 
-// Impl for Box<dyn ProxyConn>
 impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
     fn tcp_stream(&self) -> Option<&tokio::net::TcpStream> {
         (**self).tcp_stream()
@@ -144,6 +187,14 @@ impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
 
     fn preferred_bulk_write_size(&self) -> Option<usize> {
         (**self).preferred_bulk_write_size()
+    }
+
+    fn can_split(&self) -> bool {
+        (**self).can_split()
+    }
+
+    fn into_split(self: Box<Self>) -> Option<SplitConn> {
+        (*self).into_split()
     }
 }
 

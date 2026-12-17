@@ -8,5 +8,5 @@ pub mod stream_reader;
 pub mod writer;
 
 pub use session::{PendingBytes, Session, SessionHeartbeatConfig};
-pub use stream::{Stream, StreamIo};
+pub use stream::{Stream, StreamIo, StreamReadHalf, StreamWriteHalf};
 pub use stream_reader::StreamReader;

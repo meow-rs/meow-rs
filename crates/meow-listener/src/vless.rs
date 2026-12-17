@@ -5,7 +5,7 @@
 //! standard TLS 1.3 accept or REALITY classification/handshake →
 //! bounded VLESS request decode → UUID authentication → command dispatch.
 //! TCP commands are wrapped in the server Vision codec and routed through
-//! [`route_inbound_tcp`] with the authenticated username in
+//! [`route_inbound_tcp_conn`] with the authenticated username in
 //! `Metadata.in_user`; Mux commands run the XUDP association in
 //! `vless_xudp` over the same codec in XUDP mode. REALITY
 //! classification failures are transparently relayed to the configured
@@ -13,20 +13,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use meow_common::{ConnType, Metadata, Network, TcpKeepaliveConfig};
 use meow_proxy::vless_inbound::{
-    read_vless_request, VisionServerConn, VisionServerMode, VlessAddr, VlessRequestCommand,
+    read_vless_request, VisionRawSwitchCounters, VisionServerConn, VisionServerMode, VlessAddr,
+    VlessRequestCommand,
 };
 use meow_transport::reality_server::{
     CoverBandwidthLimit, RealityServer, RealityServerAccept, RealityServerConfig,
 };
 use meow_transport::tls::server::{TlsServer, TlsServerConfig};
 use meow_transport::Stream;
-use meow_tunnel::{route_inbound_tcp, Tunnel};
+use meow_tunnel::{route_inbound_tcp_conn, Tunnel};
 use smol_str::SmolStr;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -201,8 +202,7 @@ pub struct VlessListener {
     tcp_keepalive: TcpKeepaliveConfig,
     route_override: Option<meow_common::InboundRouteOverride>,
     bound_endpoints: Arc<EndpointSet>,
-    vision_raw_read_switches: AtomicUsize,
-    vision_raw_write_switches: AtomicUsize,
+    vision_raw_switches: Arc<VisionRawSwitchCounters>,
 }
 
 fn build_security_runtime(
@@ -342,8 +342,7 @@ impl VlessListener {
             tcp_keepalive: TcpKeepaliveConfig::default(),
             route_override: None,
             bound_endpoints,
-            vision_raw_read_switches: AtomicUsize::new(0),
-            vision_raw_write_switches: AtomicUsize::new(0),
+            vision_raw_switches: Arc::new(VisionRawSwitchCounters::default()),
         })
     }
 
@@ -383,8 +382,8 @@ impl VlessListener {
     /// DIRECT from the END fallback.
     pub fn vision_raw_switch_counts(&self) -> (usize, usize) {
         (
-            self.vision_raw_read_switches.load(Ordering::Relaxed),
-            self.vision_raw_write_switches.load(Ordering::Relaxed),
+            self.vision_raw_switches.read.load(Ordering::Relaxed),
+            self.vision_raw_switches.write.load(Ordering::Relaxed),
         )
     }
 
@@ -691,17 +690,10 @@ impl VlessListener {
                     username,
                     metadata.remote_address()
                 );
-                let mut conn = VisionServerConn::new(stream, request.uuid, VisionServerMode::Tcp);
+                let conn = VisionServerConn::new(stream, request.uuid, VisionServerMode::Tcp)
+                    .with_raw_switch_counters(Arc::clone(&self.vision_raw_switches));
                 let inner = Arc::clone(self.tunnel.inner());
-                route_inbound_tcp(&inner, &mut conn, metadata, &[]).await;
-                if conn.read_switched_to_raw() {
-                    self.vision_raw_read_switches
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                if conn.write_switched_to_raw() {
-                    self.vision_raw_write_switches
-                        .fetch_add(1, Ordering::Relaxed);
-                }
+                route_inbound_tcp_conn(&inner, Box::new(conn), metadata, &[]).await;
             }
             VlessRequestCommand::Mux => {
                 // `udp: false` refuses Mux at the VLESS header layer — the
@@ -1112,6 +1104,7 @@ fn endpoint_is_self(
 mod tests {
     use super::*;
     use meow_transport::Transport;
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::AsyncReadExt;
 
     thread_local! {

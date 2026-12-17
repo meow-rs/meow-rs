@@ -90,4 +90,13 @@ impl ProxyConn for StreamConn {
             .downcast::<tokio::net::TcpStream>()
             .ok()
     }
+
+    fn can_split(&self) -> bool {
+        meow_transport::can_split_stream(&*self.0)
+    }
+
+    fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+        let (r, w) = meow_transport::try_split_stream(self.0).ok()?;
+        Some((Box::new(r), Box::new(w)))
+    }
 }
