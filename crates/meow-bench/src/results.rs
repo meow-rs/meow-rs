@@ -45,8 +45,8 @@ pub struct BenchMeta {
     pub duration_secs: u64,
 }
 
-/// One server-inbound pair measurement: exactly one `64 MB x 1` bulk
-/// sample and the 200-iteration latency series. Serialized under the
+/// One server-inbound leg measurement: the cross-round median `64 MB x 1`
+/// bulk sample and the pooled latency series. Serialized under the
 /// flattened `rust_server_*`/`go_server_*` keys with the existing field
 /// names — no synthetic RSS, conn-rate, binary-size or DNS fields.
 #[derive(Debug, serde::Serialize)]

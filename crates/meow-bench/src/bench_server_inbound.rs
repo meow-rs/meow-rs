@@ -28,17 +28,21 @@ use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 
-use crate::bench_latency::{bench_latency, LatencyResult};
-use crate::bench_throughput::bench_bulk_sample;
+use crate::bench_latency::{
+    collect_latency_samples, summarize_latency_samples, LatencyResult, LATENCY_WARMUP,
+};
+use crate::bench_throughput::{
+    bench_bulk_sample_with_rounds, select_median_throughput, ThroughputResult,
+};
 use crate::echo_server::start_echo_server;
 use crate::results::ServerInboundResult;
 use crate::socks5_client::socks5_connect;
 use crate::{ensure_port_free, wait_for_port_guarded, ChildGuard};
 
 /// Hard wall deadline per pair, startup through graceful shutdown. A
-/// healthy pair finishes in low single-digit seconds; the deadline only
-/// fires on a wedged binary or datapath.
-const PAIR_DEADLINE: Duration = Duration::from_secs(25);
+/// healthy pair finishes in a few seconds; the deadline only fires on a
+/// wedged binary or datapath.
+const PAIR_DEADLINE: Duration = Duration::from_secs(45);
 /// Per-role readiness bound for `wait_for_port_guarded`.
 const ROLE_READY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Per-round-trip bound for each pre-timing echo probe.
@@ -46,9 +50,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// TCP readiness proves neither auth nor routing: this many consecutive
 /// SOCKS5 echo round-trips must succeed before any timing starts.
 const PROBE_ROUNDS: usize = 3;
-/// W2 iterations per pair — fixed by the matrix, independent of
-/// `--latency-iterations` (which keeps applying to the W1–W3 legs only).
-const LATENCY_ITERATIONS: usize = 200;
+/// Number of alternating meow/mihomo rounds executed per matrix leg. Odd
+/// count so cross-round throughput aggregation selects an exact median.
+const SERVER_INBOUND_ROUNDS: usize = 3;
+/// Untimed bulk transfers per pair before recording W1 throughput samples.
+const PAIR_BULK_WARMUP: usize = 1;
+/// Measured bulk transfers per pair (3 rounds × 3 samples = 9 total per impl).
+const PAIR_BULK_SAMPLES: usize = 3;
+/// W2 iterations per pair (3 rounds × 500 = 1500 pooled samples per impl) —
+/// fixed by the matrix, independent of `--latency-iterations`.
+const LATENCY_ITERATIONS: usize = 500;
 /// log-level warning mode rule etc. shared by every generated config.
 const CONFIG_HEADER: &str = "log-level: warning\nmode: rule\nallow-lan: false\nipv6: false\n";
 const VLESS_UUID: &str = "9b2e0d8a-0000-4000-8000-00000000b1e5";
@@ -79,9 +90,9 @@ pub(crate) struct Leg {
     chained: bool,
 }
 
-/// The five matrix rows in mandatory run order. Within each row meow
-/// (implementation index 0) runs before mihomo (index 1), never two
-/// pairs concurrently.
+/// The five matrix rows in mandatory run order. Within each row, rounds
+/// alternate starting implementation (meow→mihomo on even rounds,
+/// mihomo→meow on odd rounds), never two pairs concurrently.
 pub(crate) const LEGS: &[Leg] = &[
     Leg {
         slug: "anytls",
@@ -110,11 +121,24 @@ pub(crate) const LEGS: &[Leg] = &[
     },
 ];
 
-/// `M`/`O`/`S` for one pair: implementation index `j` (0 meow, 1 mihomo)
-/// of leg index `i`. Unchained legs never bind `S`.
-fn ports(leg_index: usize, impl_index: usize) -> (u16, u16, u16) {
+/// Alternating implementation order per round: even rounds run meow (0)
+/// before mihomo (1); odd rounds reverse the order to cancel directional
+/// runner drift.
+fn round_impl_order(round_index: usize) -> [usize; 2] {
+    if round_index.is_multiple_of(2) {
+        [0, 1]
+    } else {
+        [1, 0]
+    }
+}
+
+/// `M`/`O`/`S` for one pair: leg `leg_index`, round `round_index`, and
+/// implementation `impl_index` (0 meow, 1 mihomo). Unchained legs never
+/// bind `S`. Distinct port triples per round avoid TIME_WAIT collisions.
+fn ports(leg_index: usize, round_index: usize, impl_index: usize) -> (u16, u16, u16) {
     #[allow(clippy::cast_possible_truncation)]
-    let m = 17900 + 3 * (2 * leg_index as u16 + impl_index as u16);
+    let slot = ((leg_index * SERVER_INBOUND_ROUNDS + round_index) * 2 + impl_index) as u16;
+    let m = 17900 + 3 * slot;
     (m, m + 1, m + 2)
 }
 
@@ -424,6 +448,7 @@ struct PairContext<'a> {
     binary_arg: &'a str,
     leg: &'static Leg,
     leg_index: usize,
+    round_index: usize,
     impl_index: usize,
     key_prefix: &'static str,
     identity: &'a RunIdentity,
@@ -432,8 +457,42 @@ struct PairContext<'a> {
 
 impl PairContext<'_> {
     fn label(&self) -> String {
-        format!("{}_server_{}", self.key_prefix, self.leg.slug)
+        format!(
+            "{}_server_{}[r{}]",
+            self.key_prefix,
+            self.leg.slug,
+            self.round_index + 1
+        )
     }
+}
+
+struct PairMeasurement {
+    throughput: ThroughputResult,
+    latency_samples: Vec<f64>,
+    latency_summary: LatencyResult,
+}
+
+fn aggregate_leg_rounds(
+    throughputs: Vec<ThroughputResult>,
+    latency_samples: Vec<f64>,
+) -> anyhow::Result<ServerInboundResult> {
+    anyhow::ensure!(
+        throughputs.len() == SERVER_INBOUND_ROUNDS,
+        "expected {SERVER_INBOUND_ROUNDS} throughput rounds, got {}",
+        throughputs.len()
+    );
+    let expected_latencies = SERVER_INBOUND_ROUNDS * LATENCY_ITERATIONS;
+    anyhow::ensure!(
+        latency_samples.len() == expected_latencies,
+        "expected {expected_latencies} pooled latency samples, got {}",
+        latency_samples.len()
+    );
+    let throughput = select_median_throughput(throughputs)?;
+    let latency = summarize_latency_samples(latency_samples)?;
+    Ok(ServerInboundResult {
+        throughput: [throughput],
+        latency,
+    })
 }
 
 /// Last pair phase reached by the timed future. The cell is shared with
@@ -464,10 +523,10 @@ async fn run_pair_inner(
     echo_addr: SocketAddr,
     cover_addr: Option<SocketAddr>,
     phase: &PairPhase,
-) -> anyhow::Result<ServerInboundResult> {
+) -> anyhow::Result<PairMeasurement> {
     set_pair_phase(phase, "setup");
     let leg = ctx.leg;
-    let (m, o, s) = ports(ctx.leg_index, ctx.impl_index);
+    let (m, o, s) = ports(ctx.leg_index, ctx.round_index, ctx.impl_index);
     let mixed_addr = loopback(m);
     let outer_addr = loopback(o);
     let ss_addr = loopback(s);
@@ -576,18 +635,23 @@ async fn run_pair_inner(
         .with_context(|| format!("{name}: readiness probe round {round}"))?;
     }
 
-    // W1 — one fixed-byte bulk sample; W2 — 200 serial one-byte echoes.
+    // W1 — steady-state bulk sample median; W2 — raw serial one-byte echoes
+    // after warmup discard (pooled across rounds in `run_suite`).
     // TLS/session reuse within the pair follows the implementations'
     // defaults; this measures observed setup plus first echo, not a
     // cold-handshake microbenchmark.
     set_pair_phase(phase, "w1");
-    let throughput = bench_bulk_sample(mixed_addr, echo_addr)
-        .await
-        .with_context(|| format!("{name}: W1 bulk sample"))?;
+    let throughput =
+        bench_bulk_sample_with_rounds(mixed_addr, echo_addr, PAIR_BULK_WARMUP, PAIR_BULK_SAMPLES)
+            .await
+            .with_context(|| format!("{name}: W1 bulk sample"))?;
     set_pair_phase(phase, "w2");
-    let latency = bench_latency(mixed_addr, echo_addr, LATENCY_ITERATIONS)
-        .await
-        .with_context(|| format!("{name}: W2 latency"))?;
+    let latency_samples =
+        collect_latency_samples(mixed_addr, echo_addr, LATENCY_WARMUP, LATENCY_ITERATIONS)
+            .await
+            .with_context(|| format!("{name}: W2 latency"))?;
+    let latency_summary = summarize_latency_samples(latency_samples.clone())
+        .with_context(|| format!("{name}: W2 latency summary"))?;
 
     // Never serialize a zero/null score: a short transfer, timeout or
     // missing sample must already have failed above; what remains is
@@ -605,16 +669,16 @@ async fn run_pair_inner(
         2 * crate::bench_throughput::BULK_SIZE as u64
     );
     anyhow::ensure!(
-        latency.iterations == LATENCY_ITERATIONS,
+        latency_summary.iterations == LATENCY_ITERATIONS,
         "{name}: latency iterations {} != {LATENCY_ITERATIONS}",
-        latency.iterations
+        latency_summary.iterations
     );
     for (field, value) in [
-        ("p50_us", latency.p50_us),
-        ("p95_us", latency.p95_us),
-        ("p99_us", latency.p99_us),
-        ("min_us", latency.min_us),
-        ("max_us", latency.max_us),
+        ("p50_us", latency_summary.p50_us),
+        ("p95_us", latency_summary.p95_us),
+        ("p99_us", latency_summary.p99_us),
+        ("min_us", latency_summary.min_us),
+        ("max_us", latency_summary.max_us),
     ] {
         anyhow::ensure!(
             value.is_finite() && value > 0.0,
@@ -645,9 +709,10 @@ async fn run_pair_inner(
         guard.shutdown().await;
     }
 
-    Ok(ServerInboundResult {
-        throughput: [throughput],
-        latency,
+    Ok(PairMeasurement {
+        throughput,
+        latency_samples,
+        latency_summary,
     })
 }
 
@@ -658,7 +723,7 @@ async fn run_pair_inner(
 /// here: their task handles move out of the timed future as soon as
 /// they exist, so they can still be stopped and awaited after child
 /// teardown even when the deadline fires.
-async fn measure_pair(ctx: &PairContext<'_>) -> anyhow::Result<ServerInboundResult> {
+async fn measure_pair(ctx: &PairContext<'_>) -> anyhow::Result<PairMeasurement> {
     let deadline = tokio::time::Instant::now() + PAIR_DEADLINE;
     let phase: PairPhase = Arc::new(Mutex::new("setup"));
     let mut echo_task = None;
@@ -729,10 +794,10 @@ async fn measure_pair(ctx: &PairContext<'_>) -> anyhow::Result<ServerInboundResu
     }
 }
 
-/// The full matrix: five legs in order, meow before mihomo within each
-/// row, one fresh pair per implementation — never concurrent. Returns
-/// the ten flattened report keys; any pair failure aborts the suite
-/// (the caller exits nonzero without writing a report).
+/// The full matrix: five legs in order, `SERVER_INBOUND_ROUNDS` alternating
+/// rounds per row, one fresh pair per implementation — never concurrent.
+/// Returns the ten flattened report keys (cross-round median throughput and
+/// pooled latency percentiles); any pair failure aborts the suite.
 pub(crate) async fn run_suite(
     rust_binary: &Path,
     go_binary: &Path,
@@ -741,30 +806,63 @@ pub(crate) async fn run_suite(
     let identity = generate_identity()?;
     let suite_dir = tempfile::tempdir().context("server-inbound suite tempdir")?;
     let mut results = BTreeMap::new();
+    let impls = [(rust_binary, "rust"), (go_binary, "go")];
 
     for (leg_index, leg) in LEGS.iter().enumerate() {
-        for (impl_index, (binary, key_prefix)) in [(rust_binary, "rust"), (go_binary, "go")]
-            .into_iter()
-            .enumerate()
-        {
-            let ctx = PairContext {
-                binary,
-                binary_arg,
-                leg,
-                leg_index,
-                impl_index,
-                key_prefix,
-                identity: &identity,
-                pair_dir: suite_dir.path().join(format!("l{leg_index}i{impl_index}")),
-            };
-            let name = ctx.label();
-            eprintln!("[server-inbound] {name}: starting pair");
-            let result = measure_pair(&ctx).await?;
+        let mut throughputs = [
+            Vec::with_capacity(SERVER_INBOUND_ROUNDS),
+            Vec::with_capacity(SERVER_INBOUND_ROUNDS),
+        ];
+        let mut latencies = [
+            Vec::with_capacity(SERVER_INBOUND_ROUNDS * LATENCY_ITERATIONS),
+            Vec::with_capacity(SERVER_INBOUND_ROUNDS * LATENCY_ITERATIONS),
+        ];
+
+        for round_index in 0..SERVER_INBOUND_ROUNDS {
+            for impl_index in round_impl_order(round_index) {
+                let (binary, key_prefix) = impls[impl_index];
+                let ctx = PairContext {
+                    binary,
+                    binary_arg,
+                    leg,
+                    leg_index,
+                    round_index,
+                    impl_index,
+                    key_prefix,
+                    identity: &identity,
+                    pair_dir: suite_dir
+                        .path()
+                        .join(format!("l{leg_index}r{round_index}i{impl_index}")),
+                };
+                let name = ctx.label();
+                eprintln!("[server-inbound] {name}: starting pair");
+                let measurement = measure_pair(&ctx).await?;
+                eprintln!(
+                    "[server-inbound] {name}: {:.2} Gbps, p50 {:.0}us p99 {:.0}us ({} iters)",
+                    measurement.throughput.gbps,
+                    measurement.latency_summary.p50_us,
+                    measurement.latency_summary.p99_us,
+                    measurement.latency_summary.iterations,
+                );
+                throughputs[impl_index].push(measurement.throughput);
+                latencies[impl_index].extend(measurement.latency_samples);
+            }
+        }
+
+        let [rust_tp, go_tp] = throughputs;
+        let [rust_lat, go_lat] = latencies;
+        for (key_prefix, tp, lat) in [("rust", rust_tp, rust_lat), ("go", go_tp, go_lat)] {
+            let key = format!("{key_prefix}_server_{}", leg.slug);
+            let aggregated = aggregate_leg_rounds(tp, lat)
+                .with_context(|| format!("{key}: aggregate {SERVER_INBOUND_ROUNDS} rounds"))?;
             eprintln!(
-                "[server-inbound] {name}: {:.2} Gbps, p50 {:.0}us over {} iterations",
-                result.throughput[0].gbps, result.latency.p50_us, result.latency.iterations
+                "[server-inbound] {key} (median/{SERVER_INBOUND_ROUNDS} rounds): {:.2} Gbps, p50 {:.0}us p99 {:.0}us over {} iterations",
+                aggregated.throughput[0].gbps,
+                aggregated.latency.p50_us,
+                aggregated.latency.p99_us,
+                aggregated.latency.iterations,
             );
-            results.insert(name, result);
+            results.insert(key, aggregated);
         }
     }
 
@@ -875,18 +973,56 @@ mod tests {
     fn port_triples_are_distinct_and_bounded() {
         let mut all = Vec::new();
         for leg in 0..LEGS.len() {
-            for impl_index in 0..2 {
-                let (m, o, s) = ports(leg, impl_index);
-                all.push((m, o, s));
+            for round in 0..SERVER_INBOUND_ROUNDS {
+                for impl_index in 0..2 {
+                    let (m, o, s) = ports(leg, round, impl_index);
+                    all.push((m, o, s));
+                }
             }
         }
         assert_eq!(all.first().copied(), Some((17900, 17901, 17902)));
-        assert_eq!(all.last().copied(), Some((17927, 17928, 17929)));
+        assert_eq!(all.last().copied(), Some((17987, 17988, 17989)));
         let mut flat: Vec<u16> = all.iter().flat_map(|&(m, o, s)| [m, o, s]).collect();
         flat.sort_unstable();
         let len_before = flat.len();
+        assert_eq!(len_before, LEGS.len() * SERVER_INBOUND_ROUNDS * 2 * 3);
         flat.dedup();
-        assert_eq!(flat.len(), len_before, "all thirty ports must be distinct");
+        assert_eq!(flat.len(), len_before, "all ninety ports must be distinct");
+    }
+
+    #[test]
+    fn round_impl_order_alternates_start_implementation() {
+        assert_eq!(round_impl_order(0), [0, 1]);
+        assert_eq!(round_impl_order(1), [1, 0]);
+        assert_eq!(round_impl_order(2), [0, 1]);
+    }
+
+    #[test]
+    fn aggregate_leg_rounds_picks_median_throughput_and_pools_latency_samples() {
+        let make_tp = |elapsed: f64| ThroughputResult {
+            label: crate::bench_throughput::BULK_LABEL.to_string(),
+            total_bytes: 2 * crate::bench_throughput::BULK_SIZE as u64,
+            elapsed_secs: elapsed,
+            gbps: (2 * crate::bench_throughput::BULK_SIZE as u64) as f64 * 8.0 / elapsed / 1e9,
+        };
+        let throughputs = vec![make_tp(0.40), make_tp(0.10), make_tp(0.20)];
+        let total_lat = SERVER_INBOUND_ROUNDS * LATENCY_ITERATIONS;
+        let latencies: Vec<f64> = (1..=total_lat).map(|n| n as f64).collect();
+
+        let aggregated = aggregate_leg_rounds(throughputs, latencies).unwrap();
+        assert_eq!(aggregated.throughput[0].elapsed_secs, 0.20);
+        assert_eq!(aggregated.latency.iterations, total_lat);
+        assert_eq!(aggregated.latency.min_us, 1.0);
+        assert_eq!(aggregated.latency.max_us, total_lat as f64);
+        assert!(aggregated.latency.min_us <= aggregated.latency.p50_us);
+        assert!(aggregated.latency.p50_us <= aggregated.latency.p95_us);
+        assert!(aggregated.latency.p95_us <= aggregated.latency.p99_us);
+        assert!(aggregated.latency.p99_us <= aggregated.latency.max_us);
+
+        assert!(aggregate_leg_rounds(vec![make_tp(0.20)], vec![1.0; total_lat]).is_err());
+        assert!(
+            aggregate_leg_rounds(vec![make_tp(0.2); SERVER_INBOUND_ROUNDS], vec![1.0; 10]).is_err()
+        );
     }
 
     #[test]
@@ -1170,7 +1306,12 @@ mod tests {
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            bench_bulk_sample(proxy, "127.0.0.1:9".parse().unwrap()),
+            bench_bulk_sample_with_rounds(
+                proxy,
+                "127.0.0.1:9".parse().unwrap(),
+                PAIR_BULK_WARMUP,
+                PAIR_BULK_SAMPLES,
+            ),
         )
         .await
         .expect("truncated bulk echo should finish promptly");
@@ -1194,7 +1335,7 @@ mod tests {
         // child is ever spawned. The end-to-end half (nonzero exit, no
         // JSON written, children gone) is the CLI integration test and
         // the live negative smoke.
-        let (m, o, s) = ports(0, 0);
+        let (m, o, s) = ports(0, 0, 0);
         for port in [m, o, s] {
             let squatter = std::net::TcpListener::bind(loopback(port)).unwrap();
             let result = ensure_port_free(loopback(port), "squatter-test");

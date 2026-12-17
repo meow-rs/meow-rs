@@ -13,11 +13,17 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 /// Per-round-trip bound for the small-message loop.
 const MSG_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The single bulk sample shared by the throughput suite's last case and
-/// the server-inbound matrix's W1: 64 MiB uploaded and echoed
-/// concurrently, 134,217,728 total bytes on the wire.
+/// The bulk sample shared by the throughput suite's last case and the
+/// server-inbound matrix's W1: 64 MiB uploaded and echoed concurrently,
+/// 134,217,728 total bytes on the wire per transfer.
 pub const BULK_LABEL: &str = "64 MB x 1";
 pub const BULK_SIZE: usize = 64 * 1024 * 1024;
+/// Untimed full-duplex transfer run before measurement so allocators,
+/// slab pools, and kernel TCP buffers reach steady state.
+pub const BULK_WARMUP_ROUNDS: usize = 1;
+/// Default measured repetitions for the direct/proxied bulk sample; odd
+/// count so the reported result is an exact observed median sample.
+pub const BULK_MEASURE_ROUNDS: usize = 5;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ThroughputResult {
@@ -27,7 +33,7 @@ pub struct ThroughputResult {
     pub gbps: f64,
 }
 
-type TransferWriteHalf = tokio::io::WriteHalf<tokio::net::TcpStream>;
+type TransferWriteHalf = tokio::net::tcp::OwnedWriteHalf;
 
 /// Which full-duplex worker a joined `JoinSet` result belongs to. The
 /// write side returns its half on success so socket teardown stays outside
@@ -82,7 +88,9 @@ async fn run_large_transfer(
         .await
         .with_context(|| format!("large transfer connect to {echo}"))?;
     sync_tunnel_ready(&mut stream, echo).await?;
-    let (rd, wr) = tokio::io::split(stream);
+    // Lock-free split avoids `tokio::io::split`'s `BiLock` contention between
+    // the concurrent writer and reader tasks on high-throughput loopback runs.
+    let (rd, wr) = stream.into_split();
 
     let start = Instant::now();
 
@@ -205,32 +213,95 @@ async fn run_small_messages(
     Ok((total_bytes, elapsed))
 }
 
-/// The `64 MB x 1` bulk sample as a labeled result — the one large-transfer
-/// measurement the throughput suite's last case and the server-inbound
-/// matrix's W1 share. The timer starts after the SOCKS5 connect, covers
-/// full read and write completion, and the score is bidirectional Gbps.
-pub async fn bench_bulk_sample(
-    proxy: SocketAddr,
-    echo: SocketAddr,
+/// Select the median sample by `gbps`, returning the actual observed
+/// [`ThroughputResult`] so `total_bytes`, `elapsed_secs`, and `gbps` stay
+/// mutually consistent.
+pub(crate) fn select_median_throughput(
+    mut samples: Vec<ThroughputResult>,
 ) -> anyhow::Result<ThroughputResult> {
-    let (total_bytes, elapsed) = run_large_transfer(proxy, echo, BULK_SIZE).await?;
-    let gbps = (total_bytes as f64 * 8.0) / elapsed / 1e9;
-    eprintln!("  throughput {BULK_LABEL}: {gbps:.2} Gbps");
-    Ok(ThroughputResult {
-        label: BULK_LABEL.to_string(),
-        total_bytes,
-        elapsed_secs: elapsed,
-        gbps,
-    })
+    anyhow::ensure!(
+        !samples.is_empty(),
+        "throughput median requires at least 1 sample"
+    );
+    for sample in &samples {
+        anyhow::ensure!(
+            sample.gbps.is_finite() && sample.gbps > 0.0,
+            "throughput sample has non-positive or non-finite gbps: {}",
+            sample.gbps
+        );
+    }
+    samples.sort_by(|a, b| a.gbps.total_cmp(&b.gbps));
+    Ok(samples.remove(samples.len() / 2))
 }
 
-pub async fn bench_throughput(
+async fn bench_bulk_sized(
     proxy: SocketAddr,
     echo: SocketAddr,
+    size: usize,
+    warmup: usize,
+    samples: usize,
+) -> anyhow::Result<ThroughputResult> {
+    anyhow::ensure!(samples > 0, "bulk throughput requires at least 1 sample");
+    for round in 1..=warmup {
+        run_large_transfer(proxy, echo, size)
+            .await
+            .with_context(|| format!("bulk warmup round {round}/{warmup}"))?;
+    }
+
+    let mut measured = Vec::with_capacity(samples);
+    let mut min_gbps = f64::INFINITY;
+    let mut max_gbps = 0.0f64;
+    for round in 1..=samples {
+        let (total_bytes, elapsed) = run_large_transfer(proxy, echo, size)
+            .await
+            .with_context(|| format!("bulk sample {round}/{samples}"))?;
+        let gbps = (total_bytes as f64 * 8.0) / elapsed / 1e9;
+        anyhow::ensure!(
+            gbps.is_finite() && gbps > 0.0,
+            "bulk sample {round}/{samples} produced non-positive or non-finite gbps ({gbps})"
+        );
+        min_gbps = min_gbps.min(gbps);
+        max_gbps = max_gbps.max(gbps);
+        measured.push(ThroughputResult {
+            label: BULK_LABEL.to_string(),
+            total_bytes,
+            elapsed_secs: elapsed,
+            gbps,
+        });
+    }
+
+    let median = select_median_throughput(measured)?;
+    if samples > 1 {
+        eprintln!(
+            "  throughput {BULK_LABEL}: {:.2} Gbps (median of {samples}, range {min_gbps:.2}..{max_gbps:.2})",
+            median.gbps
+        );
+    } else {
+        eprintln!("  throughput {BULK_LABEL}: {:.2} Gbps", median.gbps);
+    }
+    Ok(median)
+}
+
+/// The `64 MB x 1` bulk sample with explicit warmup and repetition counts.
+/// Runs `warmup` untimed transfers (propagating any error) followed by
+/// `samples` timed transfers and returns the median observed sample.
+pub async fn bench_bulk_sample_with_rounds(
+    proxy: SocketAddr,
+    echo: SocketAddr,
+    warmup: usize,
+    samples: usize,
+) -> anyhow::Result<ThroughputResult> {
+    bench_bulk_sized(proxy, echo, BULK_SIZE, warmup, samples).await
+}
+
+pub async fn bench_throughput_with_bulk(
+    proxy: SocketAddr,
+    echo: SocketAddr,
+    bulk_warmup: usize,
+    bulk_samples: usize,
 ) -> anyhow::Result<Vec<ThroughputResult>> {
     let mut results = Vec::new();
 
-    // Small messages: single connection, many round-trips
     {
         let label = "4 KB x 10000";
         let (total_bytes, elapsed) = run_small_messages(proxy, echo, 4 * 1024, 10_000).await?;
@@ -244,7 +315,6 @@ pub async fn bench_throughput(
         });
     }
 
-    // Medium transfers: multiple connections
     {
         let label = "1 MB x 10";
         let mut total_bytes = 0u64;
@@ -264,8 +334,7 @@ pub async fn bench_throughput(
         });
     }
 
-    // Large single transfer
-    results.push(bench_bulk_sample(proxy, echo).await?);
+    results.push(bench_bulk_sample_with_rounds(proxy, echo, bulk_warmup, bulk_samples).await?);
 
     Ok(results)
 }
@@ -360,5 +429,100 @@ mod tests {
             "120 ms lazy handshake must not be billed into transfer elapsed: {elapsed:.4}s"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn select_median_throughput_picks_exact_middle_sample_and_rejects_invalid() {
+        let make = |elapsed: f64| ThroughputResult {
+            label: BULK_LABEL.to_string(),
+            total_bytes: 2 * BULK_SIZE as u64,
+            elapsed_secs: elapsed,
+            gbps: (2 * BULK_SIZE as u64) as f64 * 8.0 / elapsed / 1e9,
+        };
+        let samples = vec![make(0.50), make(0.10), make(0.25), make(0.40), make(0.20)];
+        let median = select_median_throughput(samples).unwrap();
+        assert_eq!(median.elapsed_secs, 0.25);
+        assert_eq!(median.total_bytes, 2 * BULK_SIZE as u64);
+
+        assert!(select_median_throughput(vec![]).is_err());
+        let mut bad = make(0.25);
+        bad.gbps = f64::NAN;
+        assert!(select_median_throughput(vec![make(0.2), bad]).is_err());
+    }
+
+    #[tokio::test]
+    async fn bench_bulk_sized_discards_warmup_and_returns_median_sample() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        // Delays per connection: warmup (250ms, must be discarded), then 3
+        // measured samples (150ms, 5ms, 60ms) whose median is the 60ms sample.
+        let delays_ms = [250u64, 150, 5, 60];
+        let server = tokio::spawn(async move {
+            for delay in delays_ms {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).await.unwrap();
+                stream.write_all(&[5, 0]).await.unwrap();
+                let mut request = [0; 10];
+                stream.read_exact(&mut request).await.unwrap();
+                stream
+                    .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+                let mut sync = [0u8; 1];
+                stream.read_exact(&mut sync).await.unwrap();
+                stream.write_all(&sync).await.unwrap();
+                let mut payload = vec![0u8; 4096];
+                stream.read_exact(&mut payload).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                stream.write_all(&payload).await.unwrap();
+            }
+        });
+
+        let result = bench_bulk_sized(proxy, "127.0.0.1:9".parse().unwrap(), 4096, 1, 3)
+            .await
+            .unwrap();
+        assert_eq!(result.label, BULK_LABEL);
+        assert_eq!(result.total_bytes, 8192);
+        assert!(
+            result.elapsed_secs >= 0.05 && result.elapsed_secs < 0.13,
+            "expected median 60ms sample (warmup 250ms discarded), got {:.4}s",
+            result.elapsed_secs
+        );
+        let expected_gbps = (result.total_bytes as f64 * 8.0) / result.elapsed_secs / 1e9;
+        assert!((result.gbps - expected_gbps).abs() < 1e-12);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bench_bulk_sized_propagates_warmup_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            stream
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut sync = [0u8; 1];
+            stream.read_exact(&mut sync).await.unwrap();
+            stream.write_all(&sync).await.unwrap();
+            // Drop without echoing payload during warmup.
+        });
+
+        let err = bench_bulk_sized(proxy, "127.0.0.1:9".parse().unwrap(), 4096, 1, 3)
+            .await
+            .expect_err("warmup failure must abort bulk benchmark");
+        assert!(
+            format!("{err:#}").contains("warmup round 1/1"),
+            "error should report warmup context, got: {err:#}"
+        );
+        server.abort();
+        let _ = server.await;
     }
 }
