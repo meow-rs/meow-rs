@@ -9,6 +9,7 @@ Owner: engineer-a
 > `bench/compare.py` gates regressions with 5-run rolling medians and VM-normalized
 > Rust/Go SKU drift detection, and crate-level Criterion benchmarks live in
 > `meow-trie`, `meow-rules`, and `meow-tunnel`.
+
 Tracks roadmap item: **M2** (benchmark harness)
 Lane: engineer-a (perf measurement chain)
 ADR: [`docs/adr/0006-m2-benchmark-methodology.md`](../adr/0006-m2-benchmark-methodology.md) — workload definitions, hardware record format, comparison thresholds
