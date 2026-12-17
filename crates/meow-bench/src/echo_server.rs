@@ -33,7 +33,8 @@ pub async fn start_echo_server_on(
                 continue;
             }
             tokio::spawn(async move {
-                let (mut rd, mut wr) = tokio::io::split(stream);
+                let mut stream = stream;
+                let (mut rd, mut wr) = stream.split();
                 let _ = tokio::io::copy(&mut rd, &mut wr).await;
             });
         }

@@ -1,6 +1,7 @@
 //! Compare two or three already-running SOCKS proxies using the normal throughput
 //! workloads. Keeping them warm and rotating order reduces startup/load bias.
 
+#[allow(dead_code)]
 #[path = "../src/bench_throughput.rs"]
 mod bench_throughput;
 #[path = "../src/echo_server.rs"]
@@ -43,14 +44,15 @@ async fn main() -> anyhow::Result<()> {
 
     // Exercise the same path before recording any variant's samples.
     for &proxy in &args.proxies {
-        bench_throughput::bench_throughput(proxy, echo).await?;
+        bench_throughput::bench_throughput_with_bulk(proxy, echo, 0, 1).await?;
     }
 
     let mut samples = Vec::new();
     for round in 0..args.rounds {
         for &variant in orders[round as usize % orders.len()] {
             let throughput =
-                bench_throughput::bench_throughput(args.proxies[variant], echo).await?;
+                bench_throughput::bench_throughput_with_bulk(args.proxies[variant], echo, 0, 1)
+                    .await?;
             samples.push(serde_json::json!({
                 "round": round,
                 "variant": variant,
