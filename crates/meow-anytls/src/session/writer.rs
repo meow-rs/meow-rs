@@ -808,11 +808,15 @@ impl StreamWriter {
             ));
         }
         let permit_count = 2 + u32::from(payload.is_some());
-        let mut permits = self
-            .budget
-            .acquire_many_owned(permit_count)
-            .await
-            .map_err(|_| AnyTlsError::SessionClosed)?;
+        let mut permits = match self.budget.try_acquire_many_owned(permit_count) {
+            Ok(permits) => permits,
+            Err(TryAcquireError::Closed) => return Err(AnyTlsError::SessionClosed),
+            Err(TryAcquireError::NoPermits) => self
+                .budget
+                .acquire_many_owned(permit_count)
+                .await
+                .map_err(|_| AnyTlsError::SessionClosed)?,
+        };
         let syn_permit = permits.split(1).expect("syn permit");
         let (addr_permit, payload_permit) = if payload.is_some() {
             let addr_permit = permits.split(1).expect("addr permit");
@@ -883,6 +887,37 @@ impl StreamWriter {
         self.enqueue_frame_owned(frame, None).await
     }
 
+    /// Non-blocking fire-and-forget admission with an owner token. Returns
+    /// `Ok(Some(frame))` when the writer budget is full so the caller can fall
+    /// back to the bounded async path without paying a timer registration on
+    /// the common uncontended case.
+    pub(crate) fn try_enqueue_frame_owned(
+        &self,
+        frame: Frame,
+        owner: Option<std::sync::Weak<crate::session::stream::Stream>>,
+    ) -> Result<Option<Frame>> {
+        if frame.data.len() > frame_payload_cap(frame.cmd) {
+            return Err(AnyTlsError::Protocol(
+                "frame payload exceeds u16 length".into(),
+            ));
+        }
+        let permit = match self.budget.try_acquire_many_owned(1) {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => return Err(AnyTlsError::SessionClosed),
+            Err(TryAcquireError::NoPermits) => return Ok(Some(frame)),
+        };
+        self.enqueue(WriteRequest::Frame {
+            frame,
+            _permit: Some(permit),
+            _control: None,
+            completion: None,
+            owner,
+            abandoned: None,
+            fin_commit: None,
+        })?;
+        Ok(None)
+    }
+
     /// Fire-and-forget admission with an owner token — see
     /// [`WriteRequest::Frame::owner`] (used for server `SynAck` so it stays
     /// strictly ordered ahead of subsequent `Push`/`Fin` frames without
@@ -897,11 +932,15 @@ impl StreamWriter {
                 "frame payload exceeds u16 length".into(),
             ));
         }
-        let permit = self
-            .budget
-            .acquire_owned()
-            .await
-            .map_err(|_| AnyTlsError::SessionClosed)?;
+        let permit = match self.budget.try_acquire_many_owned(1) {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => return Err(AnyTlsError::SessionClosed),
+            Err(TryAcquireError::NoPermits) => self
+                .budget
+                .acquire_owned()
+                .await
+                .map_err(|_| AnyTlsError::SessionClosed)?,
+        };
         self.enqueue(WriteRequest::Frame {
             frame,
             _permit: Some(permit),

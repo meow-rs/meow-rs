@@ -529,6 +529,39 @@ impl StreamReader {
         n
     }
 
+    /// Synchronously parse a complete SOCKS5 destination address from the
+    /// already-queued server frame without entering the async `read_exact`
+    /// loop. Leaves buffered bytes untouched on `Ok(None)` so the caller can
+    /// fall back to `uot::read_socks_addr`.
+    pub(crate) fn try_read_server_socks_addr(
+        &mut self,
+    ) -> crate::util::Result<Option<crate::uot::UotAddr>> {
+        let ReaderBackend::Server { rx } = &mut self.backend else {
+            return Ok(None);
+        };
+        if self.reader_buffer.is_none() && !self.eof {
+            match rx.try_recv() {
+                Ok(data) => self.reader_buffer = Some((data, 0)),
+                Err(mpsc::error::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.eof = true;
+                    return Ok(None);
+                }
+            }
+        }
+        let Some((b, off)) = self.reader_buffer.as_mut() else {
+            return Ok(None);
+        };
+        let Some((addr, consumed)) = crate::uot::parse_socks_addr_prefix(&b[*off..])? else {
+            return Ok(None);
+        };
+        *off += consumed;
+        if *off == b.len() {
+            self.reader_buffer = None;
+        }
+        Ok(Some(addr))
+    }
+
     async fn read_server(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.eof && self.server_buffered_len() == 0 {
             return Ok(0);

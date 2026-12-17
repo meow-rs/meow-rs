@@ -340,61 +340,43 @@ impl AnytlsListener {
             }
         };
 
-        let (session, mut stream_rx) = Session::new_inbound(io, Arc::clone(&self.padding));
-        let runner = {
-            let session = Arc::clone(&session);
-            tokio::spawn(async move { session.run_server().await })
-        };
         let inner = Arc::clone(self.tunnel.inner());
-        let in_name = self.name.clone();
-        let route_override = self.route_override.clone();
-        let user: SmolStr = user.into();
-        let session_end = Arc::clone(&session);
-        let dispatch = tokio::spawn(async move {
-            // Every per-stream task the session spawns lives in ONE
-            // supervision set: when the session dies, `JoinSet::abort_all`
-            // retires the handlers (they drop their `Arc<Stream>` and
-            // unblock) instead of leaking dials past connection teardown.
-            let mut children = tokio::task::JoinSet::new();
-            loop {
-                while children.try_join_next().is_some() {}
-                tokio::select! {
-                    biased;
-                    // Reap ahead of admission and cap live JoinSet tasks at
-                    // `STREAM_ACCEPT_QUEUE` so rapid SYN/FIN churn cannot
-                    // outrun reaping and grow `children` past the 128 cap (N02).
-                    _ = children.join_next(), if !children.is_empty() => {}
-                    stream = stream_rx.recv(), if children.len() < Session::STREAM_ACCEPT_QUEUE => match stream {
-                        Some(stream) => {
-                            let session = Arc::clone(&session);
-                            let inner = Arc::clone(&inner);
-                            let ctx = FlowCtx {
-                                peer,
-                                in_name: in_name.clone(),
-                                in_port,
-                                user: user.clone(),
-                                route_override: route_override.clone(),
-                            };
-                            children.spawn(async move {
-                                handle_stream(stream, session, inner, ctx).await;
-                            });
-                        }
-                        None => break,
-                    },
-                }
-            }
-            // Admission closed (session teardown dropped its sender):
-            // cancel every in-flight handler and WAIT for the cleanup —
-            // dropping a JoinSet only *requests* cancellation.
-            children.abort_all();
-            while children.join_next().await.is_some() {}
+        let flow_ctx = Arc::new(FlowCtx {
+            peer,
+            in_name: self.name.clone(),
+            in_port,
+            user: user.into(),
+            route_override: self.route_override.clone(),
         });
-        // Await the session's death; `run_server`'s teardown drops the
-        // accept sender, ending the dispatch loop above — so JOIN it
-        // rather than abort: its exit is what retires the children.
-        let _ = runner.await;
-        let _ = session_end.close().await;
-        let _ = dispatch.await;
+        // Bounded per-session stream concurrency (N02): `recv_loop` acquires a
+        // permit synchronously and spawns `handle_stream` directly after the
+        // current TLS read batch finishes decoding, eliminating the extra
+        // `mpsc` + dispatcher task hop while preserving exact teardown draining.
+        let stream_slots = Arc::new(Semaphore::new(Session::STREAM_ACCEPT_QUEUE));
+        let session = Session::new_inbound_with_spawner(
+            io,
+            Arc::clone(&self.padding),
+            Arc::clone(&stream_slots),
+            move |stream, weak_session, permit| {
+                let Some(session) = weak_session.upgrade() else {
+                    return;
+                };
+                let inner = Arc::clone(&inner);
+                let ctx = Arc::clone(&flow_ctx);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    handle_stream(stream, session, inner, ctx).await;
+                });
+            },
+        );
+        // Drive the session until teardown, then close (which evicts all live
+        // streams and triggers every handler's `died` arm) and wait for all
+        // in-flight handlers to release their concurrency permits.
+        session.run_server().await;
+        let _ = session.close().await;
+        let _ = stream_slots
+            .acquire_many(Session::STREAM_ACCEPT_QUEUE as u32)
+            .await;
     }
 }
 
@@ -431,7 +413,7 @@ async fn handle_stream(
     stream: Arc<anytls_rs::session::Stream>,
     session: Arc<Session>,
     inner: Arc<meow_tunnel::TunnelInner>,
-    ctx: FlowCtx,
+    ctx: Arc<FlowCtx>,
 ) {
     let _owner = StreamOwner(Arc::clone(&stream));
     let stream_id = stream.id();
@@ -467,7 +449,7 @@ async fn handle_stream_inner(
     stream: Arc<anytls_rs::session::Stream>,
     session: Arc<Session>,
     inner: Arc<meow_tunnel::TunnelInner>,
-    ctx: FlowCtx,
+    ctx: Arc<FlowCtx>,
 ) {
     let FlowCtx {
         peer,
@@ -475,21 +457,32 @@ async fn handle_stream_inner(
         in_port,
         user,
         route_override,
-    } = &ctx;
+    } = &*ctx;
     let stream_id = stream.id();
     let mut io = StreamIo::new(Arc::clone(&stream));
-    let dest = match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, uot::read_socks_addr(&mut io))
-        .await
-    {
-        Ok(Ok(d)) => d,
-        Ok(Err(e)) => {
+    let dest = match io.try_read_socks_addr() {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, uot::read_socks_addr(&mut io))
+                .await
+            {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => {
+                    if !uot::is_eof(&e) {
+                        debug!("anytls stream {stream_id}: bad destination: {e}");
+                    }
+                    return;
+                }
+                Err(_) => {
+                    debug!("anytls stream {stream_id}: destination read timed out");
+                    return;
+                }
+            }
+        }
+        Err(e) => {
             if !uot::is_eof(&e) {
                 debug!("anytls stream {stream_id}: bad destination: {e}");
             }
-            return;
-        }
-        Err(_) => {
-            debug!("anytls stream {stream_id}: destination read timed out");
             return;
         }
     };

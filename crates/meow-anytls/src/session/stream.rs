@@ -535,10 +535,25 @@ impl ReadCoordinatorInner {
     }
 
     fn release_logical(&self, owner: Option<ReadOwnerId>) -> ReadWakeBatch {
+        self.release_logical_inner(owner, false)
+    }
+
+    fn release_logical_with_poll_reset(&self, owner: ReadOwnerId) -> ReadWakeBatch {
+        self.release_logical_inner(Some(owner), true)
+    }
+
+    fn release_logical_inner(
+        &self,
+        owner: Option<ReadOwnerId>,
+        reset_physical_poll: bool,
+    ) -> ReadWakeBatch {
         let mut batch = ReadWakeBatch::default();
         let mut removed_owner = None;
         {
             let mut state = self.state.lock().unwrap();
+            if reset_physical_poll {
+                state.physical_poll_active = false;
+            }
             let Some(owner_id) = owner else {
                 return batch;
             };
@@ -614,6 +629,78 @@ struct ReadPermitRegistration {
 impl ReadPermitRegistration {
     fn new(inner: Arc<ReadCoordinatorInner>) -> Self {
         Self { inner, id: None }
+    }
+
+    /// Non-blocking logical-exclusion entry for synchronous peek helpers.
+    /// Returns `None` without registering any waiter when another reader owns
+    /// exclusion.
+    fn try_begin_sync_poll(&mut self) -> Option<(ReadOwnerId, u64)> {
+        let mut replaced = None;
+        let acquired = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.owner.is_none() {
+                let owner = state.next_owner_id();
+                state.owner = Some(owner);
+                debug_assert!(
+                    !state.physical_poll_active,
+                    "logical read exclusion must prevent nested physical polls"
+                );
+                state.physical_poll_active = true;
+                let epoch = state.readiness_epoch;
+                if let Some(id) = self.id.take() {
+                    replaced = state.permit_waiters.remove(&id);
+                }
+                Some((owner, epoch))
+            } else {
+                None
+            }
+        };
+        drop(replaced);
+        acquired
+    }
+
+    /// Acquire logical exclusion and enter the physical poll interval under a
+    /// single coordinator lock, avoiding `Arc::clone` and `Waker::clone` on the
+    /// uncontended hot path. Only clones `cx.waker()` (outside the lock) when
+    /// another consumer currently holds logical exclusion.
+    fn try_begin_borrowed_poll(&mut self, cx: &Context<'_>) -> Option<(ReadOwnerId, u64)> {
+        if let Some(fast) = self.try_begin_sync_poll() {
+            return Some(fast);
+        }
+
+        // Contended path: clone user waker outside the coordinator lock.
+        let waker = cx.waker().clone();
+        let mut replaced = None;
+        let acquired = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.owner.is_none() {
+                let owner = state.next_owner_id();
+                state.owner = Some(owner);
+                debug_assert!(
+                    !state.physical_poll_active,
+                    "logical read exclusion must prevent nested physical polls"
+                );
+                state.physical_poll_active = true;
+                let epoch = state.readiness_epoch;
+                if let Some(id) = self.id.take() {
+                    replaced = state.permit_waiters.remove(&id);
+                }
+                Some((owner, epoch))
+            } else {
+                let id = match self.id {
+                    Some(id) => id,
+                    None => {
+                        let id = state.next_id();
+                        self.id = Some(id);
+                        id
+                    }
+                };
+                replaced = state.permit_waiters.insert(id, waker);
+                None
+            }
+        };
+        drop(replaced);
+        acquired
     }
 
     /// Try to win logical exclusion. A busy state records only interest;
@@ -713,6 +800,50 @@ impl ReadDataRegistration {
         Self { inner, id: None }
     }
 
+    /// Close a non-pending synchronous read interval and release borrowed
+    /// exclusion without touching any `Context`/`Waker`.
+    fn finish_sync_poll(
+        &mut self,
+        epoch: u64,
+        readiness_available: bool,
+        release_owner: Option<ReadOwnerId>,
+    ) -> ReadWakeBatch {
+        let mut replaced = None;
+        let mut batch = ReadWakeBatch::default();
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.physical_poll_active = false;
+            let epoch_changed = state.readiness_epoch != epoch;
+            state.deferred_readiness = readiness_available || epoch_changed;
+            if let Some(id) = self.id.take() {
+                replaced = state.data_waiters.remove(&id);
+                if state.owner_data_waiter == Some(id) {
+                    state.owner_data_waiter = None;
+                }
+            }
+            if let Some(owner_id) = release_owner
+                && state.owner == Some(owner_id)
+            {
+                state.owner = None;
+                if !state.permit_waiters.is_empty() {
+                    batch.permit_waiters = std::mem::take(&mut state.permit_waiters)
+                        .into_values()
+                        .collect();
+                }
+                if state.deferred_readiness {
+                    state.deferred_readiness = false;
+                    if !state.data_waiters.is_empty() {
+                        batch.data_waiters = std::mem::take(&mut state.data_waiters)
+                            .into_values()
+                            .collect();
+                    }
+                }
+            }
+        }
+        drop(replaced);
+        batch
+    }
+
     /// Close one physical poll interval. Data-interest registration,
     /// interval completion and (for borrowed reads) logical-permit release
     /// are one coordinator critical section; every wakeup is returned inert
@@ -722,9 +853,12 @@ impl ReadDataRegistration {
         epoch: u64,
         pending: bool,
         readiness_available: bool,
-        waker: Waker,
-        release_permit: Option<&mut LogicalReadPermit>,
+        cx: &Context<'_>,
+        release_owner: Option<ReadOwnerId>,
     ) -> ReadWakeBatch {
+        // Clone the caller's waker outside the lock, and only when the poll
+        // actually pended — ready reads never store a waker.
+        let waker = pending.then(|| cx.waker().clone());
         let mut replaced = None;
         let mut batch = ReadWakeBatch::default();
         {
@@ -739,7 +873,7 @@ impl ReadDataRegistration {
             let data_ready = readiness_available || epoch_changed;
             state.deferred_readiness = data_ready;
 
-            if pending {
+            if let Some(waker) = waker {
                 if epoch_changed {
                     if let Some(id) = self.id.take() {
                         replaced = state.data_waiters.remove(&id);
@@ -758,7 +892,7 @@ impl ReadDataRegistration {
                         }
                     };
                     replaced = state.data_waiters.insert(id, waker);
-                    if release_permit.is_none() {
+                    if release_owner.is_none() {
                         state.owner_data_waiter = Some(id);
                     }
                 }
@@ -769,19 +903,18 @@ impl ReadDataRegistration {
                 }
             }
 
-            if let Some(permit) = release_permit {
-                // Consumption is deliberate even when the token is stale: the
-                // old permit becomes inert here and its later Drop cannot
-                // evict an owner that won exclusion after this operation.
-                if let Some(owner_id) = permit.owner.take()
-                    && state.owner == Some(owner_id)
-                {
-                    state.owner = None;
+            if let Some(owner_id) = release_owner
+                && state.owner == Some(owner_id)
+            {
+                state.owner = None;
+                if !state.permit_waiters.is_empty() {
                     batch.permit_waiters = std::mem::take(&mut state.permit_waiters)
                         .into_values()
                         .collect();
-                    if state.deferred_readiness {
-                        state.deferred_readiness = false;
+                }
+                if state.deferred_readiness {
+                    state.deferred_readiness = false;
+                    if !state.data_waiters.is_empty() {
                         batch.data_waiters = std::mem::take(&mut state.data_waiters)
                             .into_values()
                             .collect();
@@ -835,6 +968,7 @@ pub struct Stream {
     self_weak: Mutex<std::sync::Weak<Stream>>,
     reader: Arc<Mutex<StreamReader>>,
     readiness: Arc<ReadCoordinatorInner>,
+    readiness_waker: Waker,
     writer: StreamWriter,
     // Only synchronous admission and close operations run under this lock.
     // In particular, no network I/O or await occurs while it is held.
@@ -867,35 +1001,50 @@ impl Stream {
         writer: StreamWriter,
     ) -> (Self, oneshot::Receiver<Result<()>>) {
         let (synack_tx, synack_rx) = oneshot::channel();
-        let client_recv_slot = reader.client_recv_slot();
-        let readiness = Arc::new(ReadCoordinatorInner::new());
         (
-            Self {
-                id,
-                self_weak: Mutex::new(std::sync::Weak::new()),
-                reader: Arc::new(Mutex::new(reader)),
-                readiness: Arc::clone(&readiness),
-                writer,
-                write_state: Arc::new(Mutex::new(WriteState {
-                    close: WriteClose::Open,
-                    acquire_generation: 0,
-                    acquisitions: BTreeMap::new(),
-                    next_acquisition: 1,
-                })),
-                close_notify: Notify::new(),
-                synack_tx: Mutex::new(Some(synack_tx)),
-                close_error: Mutex::new(None),
-                read: ReadHandleState::new(Arc::clone(&readiness)),
-                write: WriteHandleState::default(),
-                flush: FlushHandleState::default(),
-                shutdown: ShutdownHandleState::default(),
-                owner_end: Mutex::new(None),
-                client_recv_slot,
-                #[cfg(test)]
-                close_error_revoke_hold: Mutex::new(None),
-            },
+            Self::new_inner(id, reader, writer, Some(synack_tx)),
             synack_rx,
         )
+    }
+
+    pub(crate) fn new_without_synack(id: u32, reader: StreamReader, writer: StreamWriter) -> Self {
+        Self::new_inner(id, reader, writer, None)
+    }
+
+    fn new_inner(
+        id: u32,
+        reader: StreamReader,
+        writer: StreamWriter,
+        synack_tx: Option<oneshot::Sender<Result<()>>>,
+    ) -> Self {
+        let client_recv_slot = reader.client_recv_slot();
+        let readiness = Arc::new(ReadCoordinatorInner::new());
+        let readiness_waker = Waker::from(Arc::clone(&readiness));
+        Self {
+            id,
+            self_weak: Mutex::new(std::sync::Weak::new()),
+            reader: Arc::new(Mutex::new(reader)),
+            readiness: Arc::clone(&readiness),
+            readiness_waker,
+            writer,
+            write_state: Arc::new(Mutex::new(WriteState {
+                close: WriteClose::Open,
+                acquire_generation: 0,
+                acquisitions: BTreeMap::new(),
+                next_acquisition: 1,
+            })),
+            close_notify: Notify::new(),
+            synack_tx: Mutex::new(synack_tx),
+            close_error: Mutex::new(None),
+            read: ReadHandleState::new(Arc::clone(&readiness)),
+            write: WriteHandleState::default(),
+            flush: FlushHandleState::default(),
+            shutdown: ShutdownHandleState::default(),
+            owner_end: Mutex::new(None),
+            client_recv_slot,
+            #[cfg(test)]
+            close_error_revoke_hold: Mutex::new(None),
+        }
     }
 
     /// Resolve the stream's synack-waiter once; subsequent calls no-op.
@@ -1113,6 +1262,7 @@ impl Stream {
             match poll_borrowed_read(
                 &self.reader,
                 &self.readiness,
+                &self.readiness_waker,
                 cx,
                 &mut read_buf,
                 &mut handle,
@@ -1580,12 +1730,7 @@ fn poll_borrowed_write_with<T>(
 ) -> Poll<std::io::Result<T>> {
     let mut submit = Some(submit);
     let count32 = count as u32;
-    let waker = cx.waker().clone();
     loop {
-        if write_state.lock().unwrap().is_closed() {
-            handle.clear();
-            return Poll::Ready(Err(write_closed()));
-        }
         if handle.observer.is_some() && handle.observer_count != count32 {
             handle.clear();
         }
@@ -1613,11 +1758,15 @@ fn poll_borrowed_write_with<T>(
                 return Poll::Ready(Err(write_closed()));
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => {
+                if write_state.lock().unwrap().is_closed() {
+                    handle.clear();
+                    return Poll::Ready(Err(write_closed()));
+                }
                 match writer.budget.register_observer(
                     epoch,
                     count32,
                     owner_key,
-                    waker.clone(),
+                    cx.waker().clone(),
                     &mut handle.observer,
                 ) {
                     WriteObserverRegister::Registered(_) => {
@@ -1751,16 +1900,34 @@ struct PhysicalRead {
     completion: Option<ClientReadCompletion>,
 }
 
-fn poll_physical_readbuf(
+/// Stack-borrowed rollback guard for `poll_borrowed_read`: normally consumed
+/// by `finish_physical_poll` with zero drop work; releases exclusion and
+/// clears `physical_poll_active` only if a panic unwinds mid-poll.
+struct BorrowedPollGuard<'a> {
+    inner: &'a ReadCoordinatorInner,
+    owner: Option<ReadOwnerId>,
+}
+
+impl Drop for BorrowedPollGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            self.inner
+                .release_logical_with_poll_reset(owner)
+                .dispatch(None);
+        }
+    }
+}
+
+fn poll_physical_readbuf_in_epoch(
     reader: &Arc<Mutex<StreamReader>>,
-    readiness: &Arc<ReadCoordinatorInner>,
+    #[cfg_attr(not(test), allow(unused_variables))] readiness: &Arc<ReadCoordinatorInner>,
+    readiness_waker: &Waker,
+    epoch: u64,
     buf: &mut ReadBuf<'_>,
 ) -> PhysicalRead {
-    let epoch = readiness.begin_physical_poll();
     // The receive channel sees only this stable internal waker. External
     // operation wakers live in the coordinator's interest registry instead.
-    let readiness_waker = Waker::from(Arc::clone(readiness));
-    let mut readiness_cx = Context::from_waker(&readiness_waker);
+    let mut readiness_cx = Context::from_waker(readiness_waker);
     let mut guard = reader.lock().unwrap();
     let (result, completion) = guard.poll_read_with_completion(&mut readiness_cx, buf);
     #[cfg(test)]
@@ -1785,20 +1952,20 @@ fn poll_physical_readbuf(
 fn poll_read_readbuf_with_permit(
     reader: &Arc<Mutex<StreamReader>>,
     readiness: &Arc<ReadCoordinatorInner>,
+    readiness_waker: &Waker,
     cx: &mut Context<'_>,
     buf: &mut ReadBuf<'_>,
     registration: &mut ReadDataRegistration,
-    release_permit: Option<&mut LogicalReadPermit>,
 ) -> Poll<std::io::Result<()>> {
-    let physical = poll_physical_readbuf(reader, readiness, buf);
+    let epoch = readiness.begin_physical_poll();
+    let physical = poll_physical_readbuf_in_epoch(reader, readiness, readiness_waker, epoch, buf);
     let pending = physical.result.is_pending();
-    let waker = cx.waker().clone();
     let wake = registration.finish_physical_poll(
         physical.epoch,
         pending,
         physical.readiness_available,
-        waker,
-        release_permit,
+        cx,
+        None,
     );
     wake.dispatch(physical.completion);
     physical.result
@@ -1807,10 +1974,10 @@ fn poll_read_readbuf_with_permit(
 fn poll_read_slice_with_permit(
     reader: &Arc<Mutex<StreamReader>>,
     readiness: &Arc<ReadCoordinatorInner>,
+    readiness_waker: &Waker,
     cx: &mut Context<'_>,
     buf: &mut [u8],
     registration: &mut ReadDataRegistration,
-    release_permit: Option<&mut LogicalReadPermit>,
 ) -> Poll<std::io::Result<usize>> {
     if buf.is_empty() {
         registration.clear();
@@ -1820,10 +1987,10 @@ fn poll_read_slice_with_permit(
     match poll_read_readbuf_with_permit(
         reader,
         readiness,
+        readiness_waker,
         cx,
         &mut read_buf,
         registration,
-        release_permit,
     ) {
         Poll::Ready(Ok(())) => {
             let len = read_buf.filled().len();
@@ -1837,6 +2004,7 @@ fn poll_read_slice_with_permit(
 fn poll_borrowed_read(
     reader: &Arc<Mutex<StreamReader>>,
     readiness: &Arc<ReadCoordinatorInner>,
+    readiness_waker: &Waker,
     cx: &mut Context<'_>,
     buf: &mut ReadBuf<'_>,
     handle: &mut ReadHandleState,
@@ -1845,27 +2013,28 @@ fn poll_borrowed_read(
         handle.data.clear();
         return Poll::Ready(Ok(()));
     }
-    let waker = cx.waker().clone();
-    let Some(mut permit) = handle.permit.poll_acquire(waker) else {
+    let Some((owner, epoch)) = handle.permit.try_begin_borrowed_poll(cx) else {
         // The operation cannot inspect data while another consumer owns the
         // byte stream. Keep only permit interest; a stale data interest would
         // be a useless extra wake.
         handle.data.clear();
         return Poll::Pending;
     };
-    let result = poll_read_readbuf_with_permit(
-        reader,
-        readiness,
+    let mut owner_guard = BorrowedPollGuard {
+        inner: readiness,
+        owner: Some(owner),
+    };
+    let physical = poll_physical_readbuf_in_epoch(reader, readiness, readiness_waker, epoch, buf);
+    let pending = physical.result.is_pending();
+    let wake = handle.data.finish_physical_poll(
+        physical.epoch,
+        pending,
+        physical.readiness_available,
         cx,
-        buf,
-        &mut handle.data,
-        Some(&mut permit),
+        owner_guard.owner.take(),
     );
-    // Borrowed reads never carry logical exclusion across Pending: the
-    // coordinated close above consumed this permit's owner token before any
-    // wakeup was dispatched, so this Drop is intentionally inert.
-    drop(permit);
-    result
+    wake.dispatch(physical.completion);
+    physical.result
 }
 
 /// Logical stream-reader guard for framed parsers. Methods delegate to the
@@ -1888,10 +2057,10 @@ impl StreamReadGuard<'_> {
             poll_read_slice_with_permit(
                 &stream.reader,
                 &stream.readiness,
+                &stream.readiness_waker,
                 cx,
                 buf,
                 &mut registration,
-                None,
             )
         })
         .await
@@ -1927,10 +2096,10 @@ impl AsyncRead for StreamReadGuard<'_> {
         poll_read_readbuf_with_permit(
             &this.stream.reader,
             &this.stream.readiness,
+            &this.stream.readiness_waker,
             cx,
             buf,
             &mut this.trait_data,
-            None,
         )
     }
 }
@@ -1942,7 +2111,14 @@ impl AsyncRead for Stream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        poll_borrowed_read(&this.reader, &this.readiness, cx, buf, &mut this.read)
+        poll_borrowed_read(
+            &this.reader,
+            &this.readiness,
+            &this.readiness_waker,
+            cx,
+            buf,
+            &mut this.read,
+        )
     }
 }
 
@@ -2058,6 +2234,32 @@ impl StreamIo {
         &self.stream
     }
 
+    /// Synchronous fast path for reading the stream's leading SOCKS5
+    /// destination address when `[SYN, addr]` already arrived in one batch.
+    /// Returns `Ok(None)` without consuming bytes when incomplete or contended,
+    /// letting callers fall back to `uot::read_socks_addr`.
+    pub fn try_read_socks_addr(&mut self) -> Result<Option<crate::uot::UotAddr>> {
+        let Some((owner, epoch)) = self.read.permit.try_begin_sync_poll() else {
+            return Ok(None);
+        };
+        let mut owner_guard = BorrowedPollGuard {
+            inner: &self.stream.readiness,
+            owner: Some(owner),
+        };
+        let (result, readiness_available) = {
+            let mut guard = self.stream.reader.lock().unwrap();
+            let res = guard.try_read_server_socks_addr();
+            let avail = guard.readiness_available();
+            (res, avail)
+        };
+        let wake =
+            self.read
+                .data
+                .finish_sync_poll(epoch, readiness_available, owner_guard.owner.take());
+        wake.dispatch(None);
+        result
+    }
+
     /// State-handle write poll: registrations belong to this `StreamIo`
     /// clone, never to the shared stream or to another clone.
     pub fn poll_write_data(
@@ -2122,6 +2324,7 @@ impl AsyncRead for StreamIo {
         poll_borrowed_read(
             &this.stream.reader,
             &this.stream.readiness,
+            &this.stream.readiness_waker,
             cx,
             buf,
             &mut this.read,
@@ -2197,6 +2400,7 @@ impl AsyncRead for StreamReadHalf {
         poll_borrowed_read(
             &this.stream.reader,
             &this.stream.readiness,
+            &this.stream.readiness_waker,
             cx,
             buf,
             &mut this.read,
@@ -3661,5 +3865,66 @@ mod tests {
 
         write_task.await.unwrap();
         assert_eq!(&read_task.await.unwrap(), b"reply-split");
+    }
+
+    #[tokio::test]
+    async fn try_read_socks_addr_fast_path_preserves_trailing_payload_and_falls_back_on_split() {
+        use tokio::io::AsyncReadExt;
+
+        // 1. Coalesced destination + payload in one frame.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (writer, _wrx) = StreamWriter::channel();
+        let stream = Arc::new(Stream::new_without_synack(
+            1,
+            StreamReader::new(1, rx),
+            writer,
+        ));
+        let mut io = StreamIo::new(stream);
+        assert!(io.try_read_socks_addr().unwrap().is_none());
+
+        tx.send(Bytes::from_static(&[0x01, 127, 0, 0, 1, 0x01, 0xbb, b'o', b'k']).into())
+            .unwrap();
+        drop(tx);
+        let addr = io.try_read_socks_addr().unwrap().expect("coalesced addr");
+        assert!(matches!(
+            addr,
+            crate::uot::UotAddr::Ip(sa) if sa == "127.0.0.1:443".parse().unwrap()
+        ));
+        let mut rest = Vec::new();
+        io.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"ok");
+
+        // 2. Split address across two frames leaves bytes intact for async fallback.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (writer, _wrx) = StreamWriter::channel();
+        let stream = Arc::new(Stream::new_without_synack(
+            2,
+            StreamReader::new(2, rx),
+            writer,
+        ));
+        let mut io = StreamIo::new(stream);
+        tx.send(Bytes::from_static(&[0x03, 0x04, b'e', b'x']).into())
+            .unwrap();
+        tx.send(Bytes::from_static(&[b'a', b'm', 0x00, 0x50, b'!']).into())
+            .unwrap();
+        drop(tx);
+        assert!(io.try_read_socks_addr().unwrap().is_none());
+        let addr = crate::uot::read_socks_addr(&mut io).await.unwrap();
+        assert!(matches!(addr, crate::uot::UotAddr::Domain(ref h, 80) if h == "exam"));
+        let mut tail = Vec::new();
+        io.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"!");
+
+        // 3. Malformed ATYP surfaces as Err immediately.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (writer, _wrx) = StreamWriter::channel();
+        let stream = Arc::new(Stream::new_without_synack(
+            3,
+            StreamReader::new(3, rx),
+            writer,
+        ));
+        let mut io = StreamIo::new(stream);
+        tx.send(Bytes::from_static(&[0x7f, 0x00]).into()).unwrap();
+        assert!(io.try_read_socks_addr().is_err());
     }
 }
