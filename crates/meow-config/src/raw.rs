@@ -983,17 +983,16 @@ pub struct RawConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<RawTls>,
     /// Path to a directory of static files for a third-party web dashboard
-    /// (e.g. metacubexd, yacd). When set, it is served at `/ui` instead of the
-    /// built-in panel (issue #223, mihomo-compatible).
+    /// (e.g. metacubexd, yacd), mounted at `/ui/` instead of the built-in panel.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_ui: Option<String>,
-    /// Optional sub-directory under `external-ui` that actually holds the UI
-    /// files. Mirrors mihomo's `external-ui-name`; the served directory is
-    /// `external-ui/external-ui-name` when set.
+    /// Optional sub-directory under `external-ui` holding a named dashboard
+    /// (e.g. `metacubexd`). Used as the `external-ui-url` extraction target and
+    /// default `/ui/` redirect target when `<external-ui>/index.html` is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_ui_name: Option<String>,
-    /// URL the UI archive can be downloaded from. Recorded for compatibility;
-    /// auto-download is not performed (see issue #223 notes).
+    /// Zip archive URL for auto-downloading a dashboard into `external-ui`
+    /// (or `external-ui/external-ui-name`) when the target directory is absent or empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_ui_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1,9 +1,9 @@
 //! Optional auto-download for a third-party web dashboard (issue #223).
 //!
-//! Compiled only with the `external-ui-download` feature. Fetches the zip named
-//! by `external-ui-url` and extracts it into the `external-ui` directory, so the
-//! API server can then serve it at `/ui`. Kept behind a feature because the
-//! `zip` dependency grows the binary against the ADR-0007 size caps.
+//! Compiled with the `external-ui-download` feature (included in `full`,
+//! excluded from `minimal` per ADR-0007 size caps). Fetches the zip named by
+//! `external-ui-url` and extracts it into the target UI directory so the API
+//! server can serve it at `/ui/`.
 
 use anyhow::Context;
 use std::io::{Cursor, Read};

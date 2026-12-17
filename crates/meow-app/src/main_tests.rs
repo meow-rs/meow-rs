@@ -114,6 +114,7 @@ fn empty_ext_ctl_overrides_keep_yaml_endpoints() {
         cors: Default::default(),
         secret: None,
         external_ui: None,
+        external_ui_name: None,
         external_ui_url: None,
     };
     apply_ext_controller_overrides(
@@ -173,6 +174,7 @@ fn servable_gate_applies_the_api_tls_build_flag() {
         cors: Default::default(),
         secret: None,
         external_ui: None,
+        external_ui_name: None,
         external_ui_url: None,
     };
     let mut api = meow_config::ApiConfig {
@@ -193,6 +195,23 @@ fn servable_gate_applies_the_api_tls_build_flag() {
     assert_eq!(api_endpoint_servable(&api), cfg!(unix));
     api.external_controller_pipe = Some(r"\\.\pipe\meow".into());
     assert_eq!(api_endpoint_servable(&api), cfg!(any(unix, windows)));
+}
+
+#[test]
+fn external_ui_needs_download_handles_missing_empty_populated_and_file() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(external_ui_needs_download(&dir.path().join("missing")));
+
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert!(external_ui_needs_download(&empty));
+
+    std::fs::write(empty.join("index.html"), "<html>ok</html>").unwrap();
+    assert!(!external_ui_needs_download(&empty));
+
+    let regular_file = dir.path().join("not-a-dir");
+    std::fs::write(&regular_file, "x").unwrap();
+    assert!(!external_ui_needs_download(&regular_file));
 }
 
 // Upstream `MRS\x01` fixture writers — the same shapes the

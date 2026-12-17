@@ -6792,8 +6792,39 @@ async fn external_ui_name_rejects_absolute_and_traversal() {
             "load_config_from_str must reject external-ui-name {bad:?}"
         );
     }
-    for good in [None, Some(""), Some("xd"), Some("sub/xd")] {
+    for good in [None, Some(""), Some("xd"), Some("sub/xd"), Some("xd/")] {
         meow_config::validate_external_ui_name(good)
             .unwrap_or_else(|e| panic!("expected external-ui-name {good:?} to pass: {e}"));
     }
+}
+
+#[tokio::test]
+async fn external_ui_resolves_against_cache_dir_without_fusing_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw: meow_config::raw::RawConfig = serde_saphyr::from_str(
+        "external-ui: ui\nexternal-ui-name: metacubexd/\nexternal-ui-url: https://example.com/ui.zip\n",
+    )
+    .unwrap();
+    let cfg = meow_config::build_config(raw, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(cfg.api.external_ui, Some(dir.path().join("ui")));
+    assert_eq!(cfg.api.external_ui_name.as_deref(), Some("metacubexd"));
+    assert_eq!(
+        cfg.api.external_ui_url.as_deref(),
+        Some("https://example.com/ui.zip")
+    );
+
+    // Absolute `external-ui` is preserved verbatim.
+    let abs = dir.path().join("custom-ui");
+    let raw_abs: meow_config::raw::RawConfig = serde_saphyr::from_str(&format!(
+        "external-ui: {}\nexternal-ui-name: yacd\n",
+        abs.display()
+    ))
+    .unwrap();
+    let cfg_abs = meow_config::build_config(raw_abs, Some(dir.path()))
+        .await
+        .unwrap();
+    assert_eq!(cfg_abs.api.external_ui, Some(abs));
+    assert_eq!(cfg_abs.api.external_ui_name.as_deref(), Some("yacd"));
 }

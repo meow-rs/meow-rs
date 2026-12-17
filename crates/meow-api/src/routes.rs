@@ -33,7 +33,6 @@ use tracing::{debug, info, warn};
 use meow_listener::TunListener;
 
 use crate::log_stream::{parse_log_level, LogMessage};
-use crate::ui;
 use crate::{
     preinstall_global_route_binding, OutboundBinding, PreinstallScope, PreinstalledBinding,
 };
@@ -213,9 +212,9 @@ pub struct AppState {
         Arc<meow_config::proxy_provider_refresh::ProxyProviderRefreshSupervisor>,
     /// Snapshot of active named listeners (read-only, startup-time only in M1).
     pub listeners: Vec<NamedListener>,
-    /// Validated directory for a third-party web UI. When `Some`, it is served
-    /// at `/ui`; when `None`, the built-in panel is served (issue #223).
-    pub external_ui: Option<std::path::PathBuf>,
+    /// Validated external Web UI root mounted at `/ui/`. `None` serves the
+    /// built-in single-page panel.
+    pub external_ui: Option<crate::ExternalUiConfig>,
     /// Shared on-demand traffic sampler. No timer runs until a client
     /// subscribes to `/traffic`.
     pub traffic_feed: TrafficFeed,
@@ -737,21 +736,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
     };
 
     // Web UI is intentionally unauthenticated so dashboards can load and then
-    // present a token prompt; this matches upstream mihomo behaviour.
-    //
-    // When `external-ui` is configured (issue #223) the static directory is
-    // served at `/ui` via tower-http's `ServeDir`; otherwise the built-in
-    // single-page panel is served.
-    let router = if let Some(dir) = state.external_ui.clone() {
-        // `ServeDir` resolves `index.html` for the directory root and serves
-        // any nested asset; `nest_service("/ui", …)` strips the `/ui` prefix so
-        // both `/ui` and `/ui/<asset>` resolve. Dashboards (metacubexd, yacd)
-        // use hash routing, so no server-side SPA fallback is required.
-        api.nest_service("/ui", tower_http::services::ServeDir::new(dir))
-    } else {
-        api.route("/ui", get(ui::serve_ui))
-            .route("/ui/{*rest}", get(ui::serve_ui))
-    };
+    // present a token prompt, matching upstream mihomo.
+    let router = crate::external_ui::mount_routes(api, state.external_ui.clone());
 
     let router = router.layer(middleware::map_request(assume_json_body));
     // CORS answers preflights outside Bearer auth on every transport —
