@@ -1543,7 +1543,7 @@ pub(crate) fn stream_write_bytes(
     None
 }
 
-#[cfg(any(test, feature = "ss"))]
+#[cfg(feature = "ss")]
 pub(crate) fn can_split_dialed_stream(stream: &dyn meow_transport::Stream) -> bool {
     let any = stream.as_any();
     if let Some(conn) = any.downcast_ref::<ConnStream>() {
@@ -1555,7 +1555,7 @@ pub(crate) fn can_split_dialed_stream(stream: &dyn meow_transport::Stream) -> bo
     meow_transport::can_split_stream(stream)
 }
 
-#[cfg(any(test, feature = "ss"))]
+#[cfg(feature = "ss")]
 pub(crate) fn try_split_dialed_stream(
     stream: Box<dyn meow_transport::Stream>,
 ) -> Option<meow_common::SplitConn> {
@@ -2311,12 +2311,12 @@ impl TcpDialer for NamedProxyDialer {
 pub struct ConnStream(pub Box<dyn ProxyConn>);
 
 impl ConnStream {
-    #[cfg(any(test, feature = "ss"))]
+    #[cfg(feature = "ss")]
     pub(crate) fn can_split(&self) -> bool {
         self.0.can_split()
     }
 
-    #[cfg(any(test, feature = "ss"))]
+    #[cfg(feature = "ss")]
     pub(crate) fn into_split(self) -> Option<meow_common::SplitConn> {
         self.0.into_split()
     }
