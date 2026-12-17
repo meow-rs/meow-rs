@@ -1160,7 +1160,7 @@ async fn external_ui_root_index_beats_default_subdir_and_lists_dirs_when_absent(
     std::fs::create_dir_all(dir2.path().join("yacd")).unwrap();
     std::fs::create_dir_all(dir2.path().join("metacubexd")).unwrap();
     std::fs::create_dir_all(dir2.path().join(".hidden")).unwrap();
-    std::fs::create_dir_all(dir2.path().join("a<b>&\"c")).unwrap();
+    std::fs::create_dir_all(dir2.path().join("a&b 'c")).unwrap();
 
     let app2 = create_router(test_state_with_external_ui(
         dir2.path().to_path_buf(),
@@ -1188,7 +1188,7 @@ async fn external_ui_root_index_beats_default_subdir_and_lists_dirs_when_absent(
     );
     assert!(body.contains("<a href=\"yacd/\">yacd/</a>"), "{body}");
     assert!(
-        body.contains("<a href=\"a%3Cb%3E%26%22c/\">a&lt;b&gt;&amp;&quot;c/</a>"),
+        body.contains("<a href=\"a%26b%20%27c/\">a&amp;b &#39;c/</a>"),
         "{body}"
     );
     assert!(!body.contains(".hidden"), "{body}");

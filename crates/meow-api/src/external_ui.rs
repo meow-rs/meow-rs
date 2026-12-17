@@ -261,3 +261,15 @@ fn escape_html(input: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_html_and_encodes_path_segments() {
+        assert_eq!(escape_html("a<b>&\"'c"), "a&lt;b&gt;&amp;&quot;&#39;c");
+        assert_eq!(encode_path_segment("a<b>&\" 'c"), "a%3Cb%3E%26%22%20%27c");
+        assert_eq!(encode_relative_path("/sub/my panel/"), "sub/my%20panel");
+    }
+}
