@@ -1245,6 +1245,8 @@ impl Session {
         let mut codec = FrameCodec;
         let mut buffer = BytesMut::with_capacity(RECV_BUF_CHUNK);
         let mut spare_slabs: Vec<BytesMut> = Vec::new();
+        let mut spare_sleep: Option<std::pin::Pin<Box<time::Sleep>>> = None;
+        let mut recv_active = false;
         let mut client_deliveries = VecDeque::new();
         let mut iteration = 0u64;
         let mut total_bytes_in: usize = 0;
@@ -1276,12 +1278,46 @@ impl Session {
 
             prepare_recv_buffer(&mut buffer, &mut spare_slabs);
 
+            if !spare_slabs.is_empty()
+                && spare_sleep.is_none()
+                && self
+                    .time_driver_proven
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                spare_sleep = Some(Box::pin(time::sleep(POOL_RETENTION_COOLDOWN)));
+                recv_active = false;
+            }
+
             // Race the read against session closure: a writer-side fatal
             // (backpressure, control-write deadline) must not leave the
             // read half parked on a peer that never speaks again.
+            // `read_buf` is biased ahead of `spare_sleep` so ready bulk reads
+            // never poll the idle-trim timer.
             let n = match tokio::select! {
-                n = reader.read_buf(&mut buffer) => Some(n),
+                biased;
                 _ = &mut closed => None,
+                n = reader.read_buf(&mut buffer) => Some(n),
+                _ = async {
+                    if let Some(sleep) = spare_sleep.as_mut() {
+                        sleep.as_mut().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if recv_active {
+                        recv_active = false;
+                        if let Some(sleep) = spare_sleep.as_mut() {
+                            sleep
+                                .as_mut()
+                                .reset(Instant::now() + POOL_RETENTION_COOLDOWN);
+                        }
+                    } else {
+                        spare_slabs.clear();
+                        spare_slabs.shrink_to_fit();
+                        spare_sleep = None;
+                    }
+                    continue;
+                }
             } {
                 Some(Ok(n)) => n,
                 None => {
@@ -1329,6 +1365,7 @@ impl Session {
                 let _ = self.close().await;
                 break;
             }
+            recv_active = true;
 
             tracing::trace!(
                 session_id = session_id,
@@ -3848,6 +3885,7 @@ fn park_recv_slab(spare_slabs: &mut Vec<BytesMut>, slab: BytesMut) {
 /// queues hold multiple frames on prior slabs, `spare_slabs` recycles up to
 /// `RECV_SPARE_SLABS` slabs across pipelined bulk reads without heap churn.
 fn prepare_recv_buffer(buffer: &mut BytesMut, spare_slabs: &mut Vec<BytesMut>) {
+    debug_assert!(spare_slabs.iter().all(BytesMut::is_empty));
     let len = buffer.len();
     if len < HEADER_OVERHEAD_SIZE {
         let need_full = RECV_BUF_CHUNK.saturating_sub(len);
@@ -4841,7 +4879,7 @@ mod tests {
         let burst = require_scratch_report(&mut scratch_rx).await;
         assert!(
             burst.0 >= FULL_BURST_WIRE,
-            "64 maximum-size frames must grow scratch to the full batch: {burst:?}"
+            "{QUEUED_FRAMES} maximum-size frames must grow scratch to the full batch: {burst:?}"
         );
 
         submit_small_write(&session).await;
@@ -7847,6 +7885,19 @@ mod server_protocol_tests {
             "shared slab must reclaim once final slice writes"
         );
 
+        // Requesting a larger capacity must not discard smaller warm slabs.
+        assert!(
+            session
+                .stream_data_tx
+                .take_write_buf(WIRE_SLAB_MIN_CAP + 1)
+                .is_none()
+        );
+        assert_eq!(
+            session.stream_data_tx.pooled_write_buf_count(),
+            1,
+            "oversized take_write_buf miss must leave warm 64 KiB slabs intact"
+        );
+
         // Closing the session drops pooled slabs immediately.
         session.initiate_close();
         assert_eq!(session.stream_data_tx.pooled_write_buf_count(), 0);
@@ -7856,6 +7907,62 @@ mod server_protocol_tests {
                 .take_write_buf(WIRE_SLAB_MIN_CAP)
                 .is_none()
         );
+        let _ = task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_buf_pool_drops_slabs_after_idle_cooldown() {
+        let (io, mut peer) = duplex(1 << 20);
+        let (reader, writer) = tokio::io::split(io);
+        let session = Arc::new(Session::new_server(reader, writer, test_padding()));
+        session
+            .time_driver_proven
+            .store(true, std::sync::atomic::Ordering::Release);
+        let worker = Arc::clone(&session);
+        let task = tokio::spawn(async move { worker.process_stream_data().await });
+
+        let mut slab = BytesMut::with_capacity(WIRE_SLAB_MIN_CAP);
+        let payload_len = WIRE_SLAB_MIN_CAP - HEADER_OVERHEAD_SIZE;
+        slab.extend_from_slice(&[Command::Push as u8, 0, 0, 0, 3]);
+        slab.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        slab.resize(WIRE_SLAB_MIN_CAP, 0x5A);
+
+        let (tx, rx) = oneshot::channel();
+        let wake = session
+            .stream_data_tx
+            .submit(WriteRequest::Wire {
+                wire: slab,
+                _permit: None,
+                completion: Some(tx),
+            })
+            .ok()
+            .unwrap();
+        session.stream_data_tx.dispatch(wake);
+        let _ = read_frame(&mut peer).await;
+        rx.await.unwrap().unwrap();
+
+        for _ in 0..100 {
+            if session.stream_data_tx.pooled_write_buf_count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(session.stream_data_tx.pooled_write_buf_count(), 1);
+
+        time::advance(POOL_RETENTION_COOLDOWN + Duration::from_millis(1)).await;
+        for _ in 0..100 {
+            if session.stream_data_tx.pooled_write_buf_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            session.stream_data_tx.pooled_write_buf_count(),
+            0,
+            "idle session must drop pooled write slabs after cooldown"
+        );
+
+        session.initiate_close();
         let _ = task.await;
     }
 

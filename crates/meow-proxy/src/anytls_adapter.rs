@@ -1581,9 +1581,22 @@ mod tests {
         let id = stream.id();
         assert_eq!(wire_frame(&mut peer).await.0, Command::Syn);
         // Fill the session budget while the first frame blocks on the wire.
-        for _ in 0..64 {
-            stream.send_data(Bytes::from(vec![42; 512])).await.unwrap();
+        let mut filled = 0usize;
+        loop {
+            let mut send = Box::pin(stream.send_data(Bytes::from(vec![42; 512])));
+            match futures::poll!(&mut send) {
+                std::task::Poll::Ready(res) => {
+                    res.unwrap();
+                    filled += 1;
+                    assert!(filled <= 256, "session write budget must be bounded");
+                }
+                std::task::Poll::Pending => break,
+            }
         }
+        assert!(
+            filled > 0,
+            "must admit at least one frame before saturating"
+        );
         let conn = AnytlsPacketConn::new(stream, Arc::clone(&session), None);
         let destination: SocketAddr = "192.0.2.2:53".parse().unwrap();
         let mut write = Box::pin(conn.write_packet(b"cancelled", &destination));
@@ -1594,7 +1607,7 @@ mod tests {
         assert!(futures::poll!(&mut write).is_pending());
         conn.close().unwrap();
         assert!(write.await.is_err(), "close must wake blocked admission");
-        for _ in 0..64 {
+        for _ in 0..filled {
             assert_eq!(
                 wire_frame(&mut peer).await,
                 (Command::Push, id, vec![42; 512])

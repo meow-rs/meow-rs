@@ -745,9 +745,11 @@ fn poll_encrypt<S: AsyncWrite + Unpin>(
     };
 
     if enc.wb_headroom.is_some() {
-        enc.pending_wb = if enc.wb_recycles {
-            // Move `out_buf` whole so it stays uniquely owned (no Arc promotion)
-            // and the downstream WriteBytes pool can recycle the 64 KiB slab.
+        enc.pending_wb = if enc.wb_recycles && enc.out_buf.capacity() >= SS_WB_SLAB_CAP {
+            // Move pool-eligible slabs whole so refcount stays 1 (no Arc
+            // promotion) and the downstream pool can recycle them. Smaller
+            // `<= LAZY_BULK_WRITE_THRESHOLD` slabs are not pool-eligible, so
+            // `split()` keeps the handle for in-place `try_reclaim`.
             Some(std::mem::take(&mut enc.out_buf))
         } else {
             Some(enc.out_buf.split())
@@ -3845,7 +3847,7 @@ mod tests {
         let ptr_a = f1.as_ptr();
         wire.extend_from_slice(&f1[7..]);
 
-        // Hold f1 while writing f2 -> allocates slab B and drops empty handle to A.
+        // Hold f1 while writing f2 -> pool is empty so f2 allocates slab B.
         assert!(matches!(
             Pin::new(&mut stream).poll_write(&mut cx, &bulk),
             Poll::Ready(Ok(n)) if n == SS_PREFERRED_BULK_WRITE
@@ -3869,6 +3871,30 @@ mod tests {
         drop(f2);
         drop(f3);
 
+        // Small writes (<= LAZY_BULK_WRITE_THRESHOLD) keep `out_buf` via `split()`
+        // so consecutive small packets reclaim in place without churning the pool.
+        let small = b"small rpc payload";
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, small),
+            Poll::Ready(Ok(n)) if n == small.len()
+        ));
+        let s1 = stream.inner.received.pop().unwrap();
+        let small_ptr = s1.as_ptr();
+        wire.extend_from_slice(&s1[7..]);
+        drop(s1);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, small),
+            Poll::Ready(Ok(n)) if n == small.len()
+        ));
+        let s2 = stream.inner.received.pop().unwrap();
+        assert_eq!(
+            s2.as_ptr(),
+            small_ptr,
+            "small writes must reclaim in place instead of moving unpoolable slabs"
+        );
+        wire.extend_from_slice(&s2[7..]);
+        drop(s2);
+
         assert!(matches!(
             Pin::new(&mut stream).poll_shutdown(&mut cx),
             Poll::Ready(Ok(()))
@@ -3883,6 +3909,8 @@ mod tests {
         expected.extend_from_slice(&bulk);
         expected.extend_from_slice(&bulk);
         expected.extend_from_slice(&bulk);
+        expected.extend_from_slice(small);
+        expected.extend_from_slice(small);
         assert_eq!(decoded.concat(), expected);
     }
 }

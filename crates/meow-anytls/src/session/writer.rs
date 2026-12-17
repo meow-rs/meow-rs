@@ -587,12 +587,14 @@ impl StreamWriter {
         if state.closed {
             return None;
         }
-        while let Some(buf) = state.write_buf_pool.pop() {
-            if buf.capacity() >= min_cap {
-                return Some(buf);
-            }
-        }
-        None
+        // Scan from the tail (LIFO cache-hot slab) without discarding smaller
+        // pooled slabs when a caller requests >64 KiB (e.g. an initial SS batch
+        // with salt + address header).
+        let idx = state
+            .write_buf_pool
+            .iter()
+            .rposition(|buf| buf.capacity() >= min_cap)?;
+        Some(state.write_buf_pool.swap_remove(idx))
     }
 
     /// Return reclaimed write slabs to the session pool, dropping any excess

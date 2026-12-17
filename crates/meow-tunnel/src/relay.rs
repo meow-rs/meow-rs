@@ -3160,7 +3160,7 @@ mod tests {
         let mut f1 = sink.received.pop().unwrap();
         let ptr_a = f1.as_ptr();
 
-        // Fill 2 while f1 is held -> allocates slab B and drops empty handle to A.
+        // Fill 2 while f1 is held -> pool is empty so fill 2 allocates slab B.
         assert!(matches!(
             hc.poll_cycle(
                 &mut cx,
