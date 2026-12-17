@@ -37,7 +37,8 @@ These always exist and need no definition:
 | `dialer-proxy` | string | — | Reach this server *through* another proxy/group (chained dialing). UDP-capable transports (e.g. kcptun's KCP sessions) tunnel their datagrams over the front proxy's UDP association too. Static-config cycles are rejected at load; a cycle that only forms through dynamic provider group membership fails the dial with a named error at 16 hops. Also honoured on provider-sourced nodes and via `override.dialer-proxy` on the provider; the value must name a top-level `proxies:`/`proxy-groups:` entry — provider node names are not valid targets |
 
 Several protocols are gated behind Cargo features (`ss`, `trojan`, `vless`, `vmess`,
-`hysteria2`, `snell`, `anytls`, `masque`). Default builds enable the common set.
+`hysteria2`, `snell`, `anytls`, `wireguard`, `masque`, plus opt-in `trusttunnel` /
+`trusttunnel-h3`). Default (`full`) builds enable all of them except TrustTunnel.
 
 ---
 
@@ -274,7 +275,7 @@ The most feature-rich protocol: TLS, REALITY, XTLS-Vision flow, and five transpo
 | `network` | string | | `tcp` | `tcp` · `ws` · `grpc` · `h2` · `httpupgrade` |
 | `client-fingerprint` | string | | — | uTLS profile (required for REALITY, where it shapes the ClientHello — see below). Omitted = inherit `global-client-fingerprint` |
 | `flow` | string | | — | `xtls-rprx-vision` (needs `network: tcp` + TLS or REALITY, and the `vless-vision` feature) |
-| `encryption` | string | | `none` | Must be `none`/empty |
+| `encryption` | string | | `none` | `none`/empty, or post-quantum `mlkem768x25519plus…` (requires `vless-encryption`, in `full`) |
 | `reality-opts` | map | | — | REALITY config (see below) |
 | `ech-opts` | map | | — | Encrypted Client Hello (see below) |
 
@@ -401,10 +402,11 @@ Server-side / unsupported options (`certificate`, `private-key`, `ech-opts`, `cw
 | `server` | string | ✓ | — | |
 | `port` | u16 | ✓ | — | |
 | `psk` | string | ✓ | — | Pre-shared key |
-| `version` | u64 \| string | | `4` | `3`, `4`, or `5` (`v3`/`v4`/`v5` accepted) |
+| `version` | u64 \| string | | `4` | `3`, `4`, `5`, or `6` (`v3`–`v6` accepted) |
 | `udp` | bool | | `false` | UDP-over-TCP |
-| `reuse` | bool | | `false` | Connection pool (v4/v5) |
-| `obfs-opts` | map | | — | `mode`: `off`/`http`/`tls`; `host` (default server addr) |
+| `reuse` | bool | | `false` | Connection pool (v4–v6) |
+| `mode` | string | | `default` | Snell v6 only: `default`, `unshaped`, or `unsafe-raw` (must match the server) |
+| `obfs-opts` | map | | — | v3–v5 only: `mode`: `off`/`http`/`tls`; `host` (default server addr) |
 
 ---
 
@@ -483,6 +485,44 @@ in [`docs/masque.md`](https://github.com/meow-rs/meow-rs/blob/main/docs/masque.m
 
 ---
 
+## WireGuard — `wireguard`
+
+Userspace WireGuard client (vendored `boringtun` Noise over `smoltcp`; requires the
+`wireguard` feature, in `full`, not `minimal`). Supports standard WireGuard and
+Cloudflare WARP `reserved`, plus UDP-capable `dialer-proxy` chaining.
+
+| Field | Type | Required | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `server` | string | ✓ | — | Endpoint host or IP |
+| `port` | u16 | ✓ | — | Endpoint UDP port |
+| `private-key` | base64 | ✓ | — | 32-byte X25519 private key |
+| `public-key` | base64 | ✓ | — | 32-byte peer X25519 public key |
+| `ip` / `ipv6` | string | | — | Tunnel IPv4 / IPv6 interface address or CIDR |
+| `allowed-ips` | list | | `["0.0.0.0/0", "::/0"]` | Routed CIDRs |
+| `pre-shared-key` | base64 | | — | Optional 32-byte PSK |
+| `reserved` | list \| base64 | | — | 3-byte Cloudflare WARP client identifier |
+| `persistent-keepalive` | u16 | | `0` | Keepalive seconds (`0` disables) |
+| `mtu` | u16 | | `1420` | Outer MTU (640–9000; inner MTU = `mtu - 64`) |
+| `udp` | bool | | `true` | Carry UDP flows through the tunnel |
+| `remote-dns-resolve` | bool | | `true` | Resolve destination domains inside the tunnel |
+
+Per-node `dns` is currently ignored with a warning; `amnezia-wg-option` is a hard error.
+See [`docs/wireguard.md`](https://github.com/meow-rs/meow-rs/blob/main/docs/wireguard.md)
+for the complete reference.
+
+---
+
+## TrustTunnel — `trusttunnel`
+
+Opt-in HTTP/2 (`--features trusttunnel`) and HTTP/3 (`--features trusttunnel-h3`,
+`quic: true`) client outbound — not included in `full` or `minimal` by default.
+Supports `username`/`password`, `sni`, `udp`, `quic`, `skip-cert-verify`, pool sizing
+(`max-connections`, `min-streams`, `max-streams`), `platform`/`app-name`, and custom
+`headers`. See
+[`docs/specs/proxy-trusttunnel.md`](https://github.com/meow-rs/meow-rs/blob/main/docs/specs/proxy-trusttunnel.md).
+
+---
+
 ## HTTP — `http`
 
 HTTP CONNECT outbound, optionally over TLS with basic auth.
@@ -543,6 +583,17 @@ is no connection to carry it.
   target-rematch-name: stage1
   target-sub-rule: second-pass
 ```
+
+---
+
+## DNS — `dns`
+
+In-process resolver leaf (upstream `C.Dns`): carries no `server`/`port` and never opens
+an upstream transport socket. Flows routed to a `type: dns` node (e.g. `DST-PORT,53,dns-out`)
+are answered directly by meow's internal DNS resolver (RFC 1035 length-prefixed over TCP,
+single datagram over UDP). Works in both `proxies:` and `proxy-providers:`; `dialer-proxy`
+and transport keys are ignored with warnings. See
+[`docs/specs/dns-outbound.md`](https://github.com/meow-rs/meow-rs/blob/main/docs/specs/dns-outbound.md).
 
 ---
 

@@ -32,7 +32,7 @@ proxy-groups:
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `type` | string | — | **Required.** `http` or `file` |
+| `type` | string | — | **Required.** `http`, `file`, or `inline` |
 | `filter` | regex | — | Keep only proxies whose name matches |
 | `exclude-filter` | regex | — | Drop proxies whose name matches |
 | `exclude-type` | string \| list | `[]` | Drop proxy types, e.g. `[ss]` |
@@ -86,6 +86,30 @@ is reported as the provider's `subscriptionInfo` in
 | --- | --- | --- | --- |
 | `path` | string | — | **Required.** Local YAML file of proxies |
 | `interval` | u64 | `0` | Refresh period in seconds — the file is re-read on each tick; `0` disables the timer |
+
+### `type: inline`
+
+Embed static proxy maps directly in `proxy-providers:` while keeping provider-level
+`filter`, `exclude-filter`, `exclude-type`, `override`, `dialer-proxy`, and `health-check`
+semantics (upstream mihomo v1.19.1+ parity):
+
+```yaml
+proxy-providers:
+  inline-nodes:
+    type: inline
+    payload:
+      - name: mode-a
+        type: rematch
+        target-rematch-name: stage1
+```
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `payload` | list of maps | — | **Required.** Proxy objects (scalar share-link strings are rejected at parse) |
+| `interval` | u64 | `0` | Must be `0`/omitted — non-zero `interval` is rejected (nothing to refresh) |
+
+`GET /providers/proxies` reports `vehicleType: "Inline"`; `PUT /providers/proxies/{name}`
+is a `204` no-op. Stray `url` / `path` / `proxy` keys warn and are ignored.
 
 ### Health check
 

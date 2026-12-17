@@ -48,7 +48,7 @@ listeners:
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `name` | string | ✓ | — | Unique; appears in logs, the API, and `IN-NAME` rules |
-| `type` | string | ✓ | — | `mixed` · `http` · `socks5` · `tproxy` · `redir` · `shadowsocks` · `anytls` · `vless` |
+| `type` | string | ✓ | — | `mixed` · `http` · `socks5` · `tproxy` · `redir` · `shadowsocks` · `wireguard` · `anytls` · `vless` · `tun` |
 | `port` | u16 | | — | Unique across listeners; omit or `0` to let the OS assign an ephemeral port |
 | `listen` | string | | per type | Bind IP literal, or `host:port` (e.g. `127.0.0.1:0`); `anytls` and `vless` also accept a comma-separated list of them |
 | `tproxy-sni` | bool | | global | (tproxy) deprecated SNI shorthand — prefer [`sniffer`](./sniffer) |
@@ -183,8 +183,17 @@ own OS-assigned port.
   and the [migration guide](https://github.com/meow-rs/meow-rs/blob/main/docs/migration-from-go-mihomo.md#vless-vision-server-inbound-listeners-type-vless)
   for traps such as `reality-config` versus `reality-opts`, empty short IDs,
   `target`/`xver`, and GlobalID.
-- **`tun:`** (top-level, not in this array) — L3 TUN inbound. On Windows this is a
-  Wintun adapter and is the transparent-proxy path. See [Transparent Proxy](./transparent-proxy).
+- **`wireguard`** — static multi-peer WireGuard responder inbound (one UDP
+  socket per listener, inner TCP/UDP routed through the normal rules engine,
+  `allowed-ips` inner-source ACL). Behind the `listener-wireguard` cargo feature
+  (`full`, not `minimal`). See
+  [docs/specs/proxy-wireguard-server.md](https://github.com/meow-rs/meow-rs/blob/main/docs/specs/proxy-wireguard-server.md).
+- **`tun`** (either top-level `tun:` or a flat-form `listeners:` `type: tun`
+  entry, at most one effective TUN per config) — L3 TUN inbound behind the
+  `listener-tun` cargo feature (`full`, not `minimal`). On Windows this is a
+  Wintun adapter and is the transparent-proxy path. See
+  [Transparent Proxy](./transparent-proxy) and
+  [docs/tun.md](https://github.com/meow-rs/meow-rs/blob/main/docs/tun.md#named-listeners-type-tun-entries).
 
 ## Inbound authentication
 

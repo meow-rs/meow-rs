@@ -19,18 +19,19 @@ meow-rs is the engine of the meow apps:
 ## Features
 
 ### Proxy Protocols
-- **Shadowsocks** -- TCP and UDP relay, AEAD and stream ciphers (aes-256-gcm, chacha20-ietf-poly1305, etc.)
+- **Shadowsocks** -- TCP and UDP relay, AEAD, AEAD-2022 and stream ciphers, plus built-in SIP003 plugins (`simple-obfs`, `v2ray-plugin`, `gost-plugin`, `shadow-tls`, `restls`, `jls`, `kcptun`, `ech-tls-tunnel`)
 - **Trojan** -- TLS 1.2/1.3 (BoringSSL), raw TCP and WebSocket (WSS) transports, native UDP relay, SNI, optional skip-cert-verify
-- **Hysteria2** -- QUIC-based TCP and UDP relay, Salamander obfs, port hopping, down bandwidth auth hint, SNI, skip-cert-verify, and certificate pinning
-- **VLESS** -- Plain VLESS and XTLS-Vision splice; TLS, WebSocket, gRPC, H2, HTTPUpgrade transports
+- **Hysteria2** -- QUIC-based TCP and UDP relay, Salamander and Gecko obfs, port hopping, down bandwidth auth hint, SNI, skip-cert-verify, and certificate pinning
+- **VLESS** -- Plain VLESS, XTLS-Vision, REALITY, and post-quantum Encryption (`mlkem768x25519plus`); TLS, WebSocket, gRPC, H2, and HTTPUpgrade transports
 - **VMess** -- AEAD VMess outbound with TCP/WebSocket transports
 - **HTTP** -- HTTP CONNECT outbound proxy with optional TLS and basic auth
-- **SOCKS5** -- SOCKS5 outbound proxy with optional TLS and auth
+- **SOCKS5** -- SOCKS5 outbound proxy (TCP CONNECT and UDP ASSOCIATE) with optional TLS and auth
 - **Snell** -- v3/v4/v5/v6 TCP, UDP-over-TCP, optional HTTP/TLS obfs (v3–v5); v4–v6 connection reuse; v6 `default` / `unshaped` / `unsafe-raw` modes
 - **AnyTLS** -- AnyTLS outbound plus `listeners: type: anytls` server inbound (v1/v2 sessions, multi-user, multi-address bind, UDP-over-TCP v2; `anytls`/`listener-anytls` features, both in the `full` bundle, so the release binaries include them)
+- **WireGuard** -- Userspace WireGuard client (vendored `boringtun` Noise over `smoltcp`, Cloudflare WARP `reserved`, TCP and UDP, plus `listeners: type: wireguard` server inbound; `wireguard`/`listener-wireguard` features, in `full`, not `minimal`)
 - **Cloudflare WARP MASQUE** -- `type: masque` outbound: HTTP/3 `cf-connect-ip`, QUIC DATAGRAM inner IP carriage, mutual-TLS client key plus server SPKI pin, TCP and optional UDP through the embedded smoltcp stack (`masque` feature, in `full`, not `minimal`)
-- **Direct** -- Direct connection to destination
-- **Reject** -- Drop connections (with configurable behavior)
+- **TrustTunnel** -- Opt-in HTTP/2 (`trusttunnel`) and HTTP/3 (`trusttunnel-h3`) client outbound (not in `full` or `minimal` by default; see [docs/specs/proxy-trusttunnel.md](docs/specs/proxy-trusttunnel.md))
+- **Direct / Reject / Rematch / DNS** -- Direct dial, connection drop (`REJECT` / `REJECT-DROP`), `type: rematch` multi-pass rule routing, and `type: dns` in-process resolver leaf
 
 ### TLS & Privacy
 - **ECH (Encrypted Client Hello)** -- DNS-based ECH config fetching from HTTPS/SVCB records; BoringSSL backend (`boring-tls` feature)
@@ -102,16 +103,18 @@ On by default in the release binaries (the `full` build); `logbook: {enable: fal
 | DOMAIN-KEYWORD | `DOMAIN-KEYWORD,google,Proxy` | Substring match |
 | DOMAIN-REGEX | `DOMAIN-REGEX,^ads?\.,Proxy` | Regex pattern |
 | DOMAIN-WILDCARD | `DOMAIN-WILDCARD,*.example.com,Proxy` | Wildcard domain pattern |
-| IP-CIDR | `IP-CIDR,10.0.0.0/8,DIRECT,no-resolve` | Destination IP range |
+| IP-CIDR / IP-CIDR6 | `IP-CIDR,10.0.0.0/8,DIRECT,no-resolve` | Destination IP range |
 | IP-SUFFIX | `IP-SUFFIX,0.0.0.1/8,Proxy` | Destination IP suffix bits |
 | SRC-IP-CIDR | `SRC-IP-CIDR,192.168.0.0/16,DIRECT` | Source IP range |
+| SRC-IP-SUFFIX | `SRC-IP-SUFFIX,0.0.0.1/8,DIRECT` | Source IP suffix bits |
 | SRC-GEOIP | `SRC-GEOIP,CN,DIRECT` | Source GeoIP lookup |
 | IP-ASN | `IP-ASN,15169,Proxy` | Destination ASN lookup |
+| SRC-IP-ASN | `SRC-IP-ASN,15169,DIRECT` | Source ASN lookup |
 | DST-PORT | `DST-PORT,80,443,8080,Proxy` | Destination port(s) |
 | SRC-PORT | `SRC-PORT,1234,DIRECT` | Source port(s) |
 | NETWORK | `NETWORK,udp,Proxy` | TCP or UDP |
-| PROCESS-NAME | `PROCESS-NAME,curl,DIRECT` | Process name |
-| PROCESS-PATH | `PROCESS-PATH,/usr/bin/curl,DIRECT` | Process path |
+| PROCESS-NAME | `PROCESS-NAME,curl,DIRECT` | Process name (plus `PROCESS-NAME-REGEX`, `PROCESS-NAME-WILDCARD`) |
+| PROCESS-PATH | `PROCESS-PATH,/usr/bin/curl,DIRECT` | Process path (plus `PROCESS-PATH-REGEX`, `PROCESS-PATH-WILDCARD`) |
 | GEOIP | `GEOIP,CN,DIRECT,no-resolve` | MaxMind GeoIP lookup |
 | GEOSITE | `GEOSITE,cn,DIRECT` | MetaCubeX `.mrs` geosite database |
 | RULE-SET | `RULE-SET,ads,REJECT` | Rule provider lookup |
@@ -122,23 +125,30 @@ On by default in the release binaries (the `full` build); `logbook: {enable: fal
 | IN-USER | `IN-USER,alice,Proxy` | Authenticated inbound user |
 | UID | `UID,1000,DIRECT` | Process UID (Linux) |
 | SUB-RULE | `SUB-RULE,LOCAL-BYPASS` | Named rule subset |
+| REMATCH-NAME | `REMATCH-NAME,stage1,Proxy` | Marker stamped by `type: rematch` outbound |
 | MATCH | `MATCH,Proxy` | Catch-all fallback |
 
-Logic composition rules (AND, OR, NOT) are also supported for combining conditions.
+Logic composition rules (`AND`, `OR`, `NOT`) are also supported for combining conditions (36 rule types total).
 
 ### DNS
-- UDP DNS server with configurable listen address
-- Main + fallback nameserver groups
+- UDP and TCP DNS server with configurable listen address
+- Main, fallback (`fallback-filter`), `default-nameserver`, `proxy-server-nameserver`, and `direct-nameserver` groups
+- Encrypted and system upstreams: UDP, TCP, DoT (`tls://`), DoH (`https://`, HTTP/2 and HTTP/3 via `prefer-h3`/`?h3=`), DoQ (`quic://`), and OS `system` resolvers
+- Per-domain `nameserver-policy`, `hosts` / `use-system-hosts`, `respect-rules`, and ordered local `response-rules`
+- **FakeIP** (`enhanced-mode: fake-ip`) with `fake-ip-filter` (including `rule-set:` / `geosite:` imports) and persistence
+- **DNS snooping** (`redir-host`) -- reverse IP→domain lookup table for transparent proxy hostname recovery
 - Response caching and in-flight request deduplication
-- **DNS snooping** -- reverse IP→domain lookup table for transparent proxy hostname recovery
 
 ### Inbound Listeners
 - **Mixed** -- Auto-detects HTTP or SOCKS5 on a single port
 - **HTTP Proxy** -- HTTP CONNECT and plain HTTP forwarding
-- **SOCKS5** -- SOCKS5 with optional authentication
-- **Transparent Proxy (TProxy)** -- Kernel-level traffic interception via nftables (Linux) or pf (macOS)
+- **SOCKS5** -- SOCKS5 (TCP and UDP ASSOCIATE) with optional authentication
+- **Transparent Proxy (TProxy) & Redir** -- Kernel-level traffic interception via nftables (Linux) or pf (macOS), plus deployer-managed `redir` and UDP TPROXY on Linux
+- **TUN / Wintun** -- L3 inbound (top-level `tun:` or named `listeners: type: tun`). On Windows this is a [Wintun](https://www.wintun.net/) adapter and is the transparent-proxy path; official Windows zips ship `wintun.dll` beside `meow.exe`, and the binary also embeds a copy to extract if the sidecar is missing
+- **Shadowsocks** -- `listeners: type: shadowsocks` server inbound (TCP and UDP; `listener-shadowsocks` feature, in `full`, not `minimal`). See [docs/ss-listener.md](docs/ss-listener.md)
+- **WireGuard** -- `listeners: type: wireguard` multi-peer responder inbound (`listener-wireguard` feature, in `full`, not `minimal`). See [docs/specs/proxy-wireguard-server.md](docs/specs/proxy-wireguard-server.md)
 - **AnyTLS** -- mihomo-compatible `type: anytls` server inbound (TLS via BoringSSL or explicit `allow-insecure` plaintext opt-in, multi-user `users:`, comma-separated multi-address `listen`, UDP-over-TCP v2 through the rules engine). See [docs/specs/listener-anytls.md](docs/specs/listener-anytls.md)
-- **TUN / Wintun** -- L3 inbound (`tun:`). On Windows this is a [Wintun](https://www.wintun.net/) adapter and is the transparent-proxy path; official Windows zips ship `wintun.dll` beside `meow.exe`, and the binary also embeds a copy to extract if the sidecar is missing
+- **VLESS Vision** -- `listeners: type: vless` server inbound terminating `xtls-rprx-vision` (TCP + XUDP) over TLS 1.3 or REALITY v2 (`listener-vless` feature, in `full`, not `minimal`). See [docs/specs/listener-vless.md](docs/specs/listener-vless.md)
 
 ### Transparent Proxy
 Intercept local traffic without per-app proxy configuration.
@@ -177,17 +187,22 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 | `/proxies` | GET | List all proxies |
 | `/proxies/{name}` | GET/PUT/DELETE | Get, switch, or unfix proxy |
 | `/proxies/{name}/delay` | GET | Run an on-demand delay probe |
+| `/proxies/{name}/chain-health` | GET | Probe a proxy chained through each member of a dialer group |
 | `/group` | GET | List proxy groups |
 | `/group/{name}` | GET | Get group detail |
 | `/group/{name}/delay` | GET | Run a group delay probe |
 | `/rules` | GET/POST/PUT | List, replace, or update rules |
+| `/rules/append` | POST | Append a single rule |
+| `/rules/disable` | PATCH | Enable or disable rules by index |
 | `/rules/{index}` | DELETE | Delete rule at index |
 | `/rules/reorder` | POST | Reorder rules |
-| `/connections` | GET/DELETE | Active connections (GET also supports WS upgrade) |
+| `/connections` | GET/DELETE | Active TCP and UDP connections (GET also supports WS upgrade) |
 | `/connections/{id}` | GET/DELETE | Get a connection with its notes, or close it |
-| `/configs` | GET/PATCH/PUT | Get config, patch mode, or reload config |
+| `/configs` | GET/PATCH/PUT | Get config, patch live settings, or reload config |
 | `/traffic` | GET | Upload/download statistics (also supports WS upgrade) |
+| `/traffic/ledger` | GET/DELETE | Persistent per-day traffic totals by host, policy, and interface (or clear) |
 | `/statistics` | GET | Upload/download totals since start, per proxy |
+| `/storage/{key}` | GET/PUT/DELETE | Dashboard JSON key-value store (`ui-storage.json`) |
 | `/logs` | GET | Runtime log stream (HTTP streaming or WS upgrade) |
 | `/logbook` | GET/DELETE | Persistent event record (`?level=`, `?kind=`, `?subject=`, `?before=`, `?since=`, `?limit=`), or clear it |
 | `/memory` | GET | Runtime memory stream (HTTP streaming or WS upgrade) |
@@ -245,32 +260,37 @@ The [#746 throughput follow-up](docs/benchmarks/tcp-throughput-746.md) fixes tra
 
 ```mermaid
 flowchart TD
-    inbound["Inbound listeners<br/>Mixed / HTTP / SOCKS5 / TProxy / AnyTLS"] --> tunnel["Tunnel<br/>routing, relay, connection stats"]
+    inbound["Inbound listeners<br/>Mixed / HTTP / SOCKS5 / TProxy / Redir / TUN / SS / WG / AnyTLS / VLESS"] --> tunnel["Tunnel<br/>routing, relay, connection stats"]
     api["REST API + Web UI<br/>Axum"] --> tunnel
     api --> runtime["Runtime state<br/>config, subscriptions, proxy groups, rules"]
     runtime --> tunnel
     tunnel <--> dns["DNS resolver<br/>cache, fake-IP, policy, snooping"]
     tunnel --> rules["Rule engine<br/>linear / indexed / IR matchers"]
-    rules --> outbounds["Proxy adapters and groups<br/>SS, Trojan, VLESS, VMess, Snell, Hysteria2, Direct, Reject"]
+    rules --> outbounds["Proxy adapters and groups<br/>SS, Trojan, VLESS, VMess, Snell, Hysteria2, AnyTLS, WG, MASQUE, Direct, Reject"]
     outbounds --> remote["Remote server / DIRECT"]
 ```
 
-11 workspace crates with clear separation of concerns:
+17 workspace crates with clear separation of concerns:
 
 | Crate | Purpose |
 |-------|---------|
-| `meow-common` | Core traits and types (ProxyAdapter, Rule, Metadata) |
+| `meow-common` | Core traits and types (`ProxyAdapter`, `Rule`, `Metadata`, `ConnContext`), logbook, traffic ledger |
 | `meow-trie` | Domain trie for efficient pattern matching |
-| `meow-transport` | TLS (BoringSSL), WebSocket, gRPC, H2, HTTPUpgrade layers |
+| `meow-anytls` | Vendored `anytls-rs` fork with `Stream::close()` support |
+| `meow-lwip` | Vendored lwIP stack bindings for TUN TCP/UDP handling |
+| `meow-wireguard` | Vendored `boringtun` Noise handshake and WireGuard packet framing over RustCrypto / BoringSSL |
+| `meow-wgstack` | Shared `smoltcp`/Tokio plumbing for WireGuard and MASQUE |
+| `meow-transport` | Composable stream transports — BoringSSL TLS (ECH + uTLS), REALITY, WebSocket, gRPC, H2, HTTPUpgrade |
 | `meow-proxy` | Proxy protocol implementations and groups |
 | `meow-rules` | Rule matching engine and parser |
-| `meow-dns` | DNS resolver, cache, DNS snooping, server |
-| `meow-tunnel` | Core routing, TCP/UDP relay, statistics |
-| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/AnyTLS) |
-| `meow-config` | YAML configuration parsing, subscription fetcher, config persistence |
+| `meow-dns` | DNS resolver, cache, DNS snooping, FakeIP, DoH/DoT/DoQ, UDP/TCP server |
+| `meow-tunnel` | Core routing, TCP/UDP relay, compiled rule IR dispatch, statistics |
+| `meow-listener` | Inbound protocol handlers (Mixed/HTTP/SOCKS5/TProxy/Redir/TUN + feature-gated SS/WireGuard/AnyTLS/VLESS) |
+| `meow-config` | YAML configuration parsing, providers, subscription fetcher, config persistence |
 | `meow-api` | REST API (Axum) + embedded web UI |
-| `meow-app` | CLI entry point |
-| `meow-cli` | `meow-cli`: controls a running meow over the REST API |
+| `meow-app` | Daemon CLI entry point (`meow`) |
+| `meow-bench` | Standalone benchmark harness against Go mihomo |
+| `meow-cli` | Companion CLI (`meow-cli`) controlling a running meow over its REST API |
 
 ## Quick Start
 
@@ -552,10 +572,10 @@ node --test crates/meow-api/tests/ui_test.cjs
 # All unit tests
 cargo test --lib
 
-# Rules tests (78 tests covering all rule types)
+# Rules tests
 cargo test --test rules_test
 
-# API and config persistence tests (54 tests)
+# API and config persistence tests
 cargo test --test api_test
 cargo test --test config_persistence_test
 

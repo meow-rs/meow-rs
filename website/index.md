@@ -22,19 +22,19 @@ hero:
 features:
   - icon: 🧭
     title: Proxy protocols
-    details: Shadowsocks, Trojan, VLESS (REALITY / XTLS-Vision), VMess, Hysteria2, Snell, AnyTLS, HTTP & SOCKS5 — TCP and UDP relay.
+    details: Shadowsocks, Trojan, VLESS (REALITY / XTLS-Vision / PQ Encryption), VMess, Hysteria2, Snell, AnyTLS, WireGuard, MASQUE, HTTP & SOCKS5 — TCP and UDP relay.
     link: /guide/proxies
   - icon: 📋
     title: Rule engine
-    details: 30 rule types — domain, IP-CIDR, GeoIP, GeoSite, ASN, port, process, and AND/OR/NOT logic. First match wins.
+    details: 36 rule types — domain, IP-CIDR, GeoIP, GeoSite, ASN, port, process, rematch, and AND/OR/NOT logic. First match wins.
     link: /guide/rules
   - icon: 🔭
     title: DNS & snooping
-    details: Caching resolver with FakeIP, redir-host snooping, nameserver policies, DoT/DoH upstreams, and a reverse IP→domain table.
+    details: Caching resolver with FakeIP, redir-host snooping, nameserver policies, response rules, DoT/DoH/DoQ/DoH3 upstreams, and a reverse IP→domain table.
     link: /guide/dns
   - icon: 🛡️
     title: Transparent proxy
-    details: Kernel-level interception via nftables (Linux) or pf (macOS), SNI sniffing, and SO_MARK loop avoidance.
+    details: Wintun TUN on Windows, TUN or kernel interception via nftables (Linux) / pf (macOS), SNI sniffing, and SO_MARK loop avoidance.
     link: /guide/transparent-proxy
   - icon: 🧶
     title: Proxy groups

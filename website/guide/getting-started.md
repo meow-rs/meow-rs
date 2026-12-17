@@ -18,8 +18,9 @@ cd meow-rs
 cargo build --release
 ```
 
-The binary lands at `./target/release/meow`. It is a single static-ish executable of
-roughly 6 MiB; you can copy it to any matching host and run it directly.
+The binary lands at `./target/release/meow` — a single self-contained executable you can
+copy to any matching host and run directly (use `--no-default-features --features minimal`
+for a compact router build under the 8.5 MiB aarch64-musl cap).
 
 ::: tip Prebuilt binaries
 If you don't want to compile, grab a build from the
