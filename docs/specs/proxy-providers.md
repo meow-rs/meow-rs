@@ -33,7 +33,8 @@ The gap is two-sided:
 In scope:
 
 1. Parse `proxy-providers:` top-level YAML key. Provider types:
-   `http` (fetch from URL) and `file` (read from disk). Same two
+   `http` (fetch from URL), `file` (read from disk), and `inline`
+   (node list embedded in the config via `payload:`). Same three
    types as rule-providers.
 2. Fetch proxy list on startup; write fetched YAML to a local cache
    path so offline restarts can fall back to the cached copy.
@@ -66,9 +67,6 @@ In scope:
 
 Out of scope:
 
-- **`inline` provider type** — upstream-only feature not used by any
-  real subscription. Deferred to M1.D-5 / rule-provider-upgrade spec
-  (same pattern, can be shared).
 - **`mrs` binary format** — proxy providers only use YAML/text; MRS is
   a rule-provider-only format. Not applicable here.
 - **`include-all-providers:`** — upstream providers-only alias for
@@ -153,10 +151,11 @@ proxy-groups:
 
 | Field | Type | Required | Default | Meaning |
 |-------|------|:-------:|---------|---------|
-| `type` | `http\|file` | yes | — | Source type. |
-| `url` | string | if `http` | — | Subscription URL. |
-| `path` | string | yes | — | Local cache path. For `http`: write fetched YAML here. For `file`: read from here. Relative paths resolved from the config file's directory. |
-| `interval` | integer | no | `0` | Refresh interval in seconds, scheduled by the refresh supervisor on every config commit. `0` or absent = no background refresh (manual `PUT /providers/proxies/{name}` still works). `file` providers re-read their file each tick — upstream instead fs-watchers file providers, so an un-`interval`ed `file` provider does not auto-reload here (divergence #2). |
+| `type` | `http\|file\|inline` | yes | — | Source type. |
+| `url` | string | if `http` | — | Subscription URL (ignored with a warning on `inline`). |
+| `path` | string | if `file` | — | Local cache path. For `http`: write fetched YAML here (defaults to `provider_<name>.yaml`). For `file`: read from here. Relative paths resolved from the config file's directory. Ignored on `inline`. |
+| `payload` | list of maps | if `inline` | — | Inline proxy node mappings (required for `type: inline`; ignored with a warning on `http`/`file`). |
+| `interval` | integer | no | `0` | Refresh interval in seconds, scheduled by the refresh supervisor on every config commit. `0` or absent = no background refresh (manual `PUT /providers/proxies/{name}` still works). `file` providers re-read their file each tick — upstream instead fs-watchers file providers, so an un-`interval`ed `file` provider does not auto-reload here (divergence #2). Rejected (`> 0`) on `inline` providers (ADR-0002 Class A, matching `rule-providers`). |
 | `health-check.enable` | bool | no | `false` | Enable periodic health-check probes. A `health-check:` block with `enable` absent or not `true` runs no sweep but is still kept — the manual `GET .../healthcheck` endpoint and the `testUrl`/`expectedStatus` API echo honour it — and logs a `warn!` naming the provider (upstream likewise builds `HealthCheck` unconditionally; `Enable` only zeroes the ticker interval). |
 | `health-check.url` | string | no | `""` | URL used for reachability probes, stored trimmed (upstream `strings.TrimSpace`s it in `execute()`/`registerHealthCheckTask`) — no gstatic default. Empty, whitespace-only or absent means **no probes**: upstream's `NewHealthCheck` zeroes the interval on an empty url, so no sweep runs and the manual endpoint skips too (204). `enable: true` with no url additionally logs a `warn!` naming the provider. |
 | `health-check.interval` | integer | no | `300` | Health-check sweep interval in seconds, run by the refresh supervisor; `0` maps to the default `300`, never to "every tick" (mihomo). Applies only when `enable` and a non-empty `url` both hold. |

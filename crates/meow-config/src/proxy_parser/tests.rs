@@ -3147,6 +3147,7 @@ async fn file_provider_named(
         header: None,
         allow_external_plugin: None,
         override_: None,
+        payload: None,
         proxy: None,
         dialer_proxy: None,
         extra: Default::default(),

@@ -4108,7 +4108,14 @@ fn materialize_proxy_providers(
     for (name, def) in raw_map {
         let mut inherited: Option<String> = None;
         if let Some(provider) = live.get(name) {
-            if provider.matches_def(def, ipv6, global_fp) {
+            // Escalating `strict: false` -> `strict: true` on `PUT /configs`
+            // must not reuse a local (`inline` / `file`) provider that was
+            // only ingested leniently — otherwise malformed nodes warn-skipped
+            // during lenient load would commit under `strict: true` even though
+            // the next boot and `-t` reject them.
+            let strict_reuse_ok =
+                !strict || !provider.is_local_vehicle() || provider.is_strictly_validated();
+            if strict_reuse_ok && provider.matches_def(def, ipv6, global_fp) {
                 out.insert(name.clone(), Arc::clone(provider));
                 continue;
             }
@@ -4146,7 +4153,7 @@ fn materialize_proxy_providers(
                 // the commit's detached acquisition retries the read.
                 // Reused providers above are never reloaded; remote
                 // providers never load on this path.
-                if provider.is_file_vehicle() {
+                if provider.is_local_vehicle() {
                     provider.initial_load_blocking(strict)?;
                 } else if let Some(content) = inherited {
                     // Remote bytes degrade rather than reject — the same
@@ -5169,6 +5176,24 @@ fn rebuild_from_raw_impl(
                     node.get("name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("<unnamed>")
+                );
+            }
+        }
+    }
+    for (provider_name, provider) in &candidate_providers {
+        if !provider.is_local_vehicle() {
+            continue;
+        }
+        for proxy in provider.proxies() {
+            let Some(block) = proxy.rematch_action().and_then(|a| a.sub_rule) else {
+                continue;
+            };
+            if !block.is_empty() && !sub_rules.contains_key(block) {
+                warn!(
+                    provider = %provider_name,
+                    "rematch '{}': target-sub-rule '{block}' is not a declared \
+                     sub-rules block — flows selecting it fall back to the main rules",
+                    proxy.name()
                 );
             }
         }
