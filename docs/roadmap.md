@@ -1,5 +1,12 @@
 # meow-rs Roadmap
 
+> **Historical planning record (M0–M2, last audited 2026-05-13).**
+> Many items listed as deferred, dropped, or open below have since shipped on `main`
+> (including VMess, Hysteria2, REALITY, WireGuard, MASQUE, Snell v3–v6, DoQ/DoH3,
+> `redir`, `/metrics`, Linux mimalloc v2 + `no_thp`, and multi-platform release CI).
+> For current feature status and compatibility, see [`README.md`](../README.md),
+> [`CHANGELOG.md`](../CHANGELOG.md), and [`docs/migration-from-go-mihomo.md`](migration-from-go-mihomo.md).
+
 Owner: pm
 Last updated: 2026-05-13 (audit — reconcile M2 item 6 [release CI, done via release.yml] and M1.H-2 [Prometheus /metrics, dropped 2026-04-19]; cite primary landing commits where the prior audit only cited follow-ups. Still open: M1.E-6, M1.F-4/5, the Go-vs-Rust shared-hw benchmark publication, and M3.)
 Source inputs: `docs/vision.md`, `docs/gap-analysis.md`, `docs/ci-status.md`.

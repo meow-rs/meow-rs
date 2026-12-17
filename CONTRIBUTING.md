@@ -64,20 +64,32 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy -p meow-common --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo test -p meow-listener --all-features --lib udp_port_53
 
 # Mirrors the "Unit + integration tests (default features)" CI step.
-cargo test --lib --bin meow --bin meow-bench \
-  --test socks5_udp_user --test socket_factory_snapshot --test linux_dns_reply \
-  --test common_test --test dns_cache_test --test dns_response_rules --test config_test \
-  --test statistics_test --test rules_test --test api_test \
-  --test raii_guard_test --test http_connection_close \
+cargo test --lib --bin meow --bin meow-bench --bin meow-cli \
+  --test direct_udp_binding --test common_test --test socks5_udp_user \
+  --test host_validation --test ss_listener_integration \
+  --test dns_cache_test --test dns_response_rules --test proxy_routed_dns \
+  --test socket_factory_snapshot --test linux_dns_reply \
+  --test config_test --test tun_config_test --test sniffer_config_test \
+  --test dialer_proxy_group --test statistics_test \
+  --test rule_target_missing_falls_back_visibly --test rules_test \
+  --test api_test --test api_endpoint_test --test api_logs_ws_test \
+  --test meow_cli_test --test raii_guard_test --test http_connection_close \
   --test config_persistence_test --test systemd_config_test \
-  --test trojan_integration --test vless_config_test --test vless_integration \
-  --test v2ray_plugin_integration --test pre_resolve_test \
-  --test tls_test --test boring_tls_test --test ws_test --test crate_invariants_test \
-  --test crate_publish_metadata_test --test yaml_backend_test
+  --test launchd_config_test --test trojan_integration \
+  --test vless_config_test --test vless_integration \
+  --test v2ray_plugin_integration --test gost_plugin_integration \
+  --test shadow_tls_test --test restls_e2e --test jls_e2e --test kcptun_e2e \
+  --test pre_resolve_test --test offline_config_test \
+  --test subscription_refresh_test --test tls_test --test boring_tls_test \
+  --test ws_test --test crate_invariants_test \
+  --test crate_publish_metadata_test --test yaml_backend_test \
+  --test yaml_boundary_test --test smux_singbox_integration
+cargo test -p meow-api --test api_test
 ```
 
 Notes:

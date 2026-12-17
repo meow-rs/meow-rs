@@ -23,7 +23,7 @@ cargo build --release
 cargo test --lib
 
 # Run specific integration/test suites
-cargo test --test rules_test           # 78 rule matching tests
+cargo test --test rules_test           # rule matching tests
 cargo test --test trojan_integration   # embedded mock server, no external deps
 cargo test --test shadowsocks_integration  # requires ssserver (see below)
 cargo test -p meow-proxy --features snell --test snell_server_docker_integration  # requires Docker; real Snell v3 + v6 servers
