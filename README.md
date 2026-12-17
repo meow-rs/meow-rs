@@ -235,11 +235,11 @@ Built-in web UI served at `http://<api-addr>/ui` with:
 
 ## Benchmarks
 
-Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm64, macOS 15.8.3, loopback `127.0.0.1`). Both binaries use the same direct-mode benchmark config with a mixed listener on port 17890; the DNS workload uses the matching fake-IP config on UDP port 15353. Direct and proxied tables report the median of three runs from commit `fc409e84` (`meow-rs` 0.31.3); the server-inbound table reports three alternating rounds (`meow→mihomo` / `mihomo→meow`, 1,500 latency iterations per row). Reproduce with `bash bench.sh` (auto-downloads the latest Go mihomo release).
+Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm64, macOS 15.8.3, loopback `127.0.0.1`). Both binaries use the same direct-mode benchmark config with a mixed listener on port 17890; the DNS workload uses the matching fake-IP config on UDP port 15353. Direct and proxied tables report the median of three runs from commit `fc409e84` (`meow-rs` 0.32.0); the server-inbound table reports three alternating rounds (`meow→mihomo` / `mihomo→meow`, 1,500 latency iterations per row). Reproduce with `bash bench.sh` (auto-downloads the latest Go mihomo release).
 
 ### Direct (`mode: direct`) and DNS
 
-| Metric | mihomo (Go) v1.19.35 | meow-rs v0.31.3 | Delta |
+| Metric | mihomo (Go) v1.19.35 | meow-rs v0.32.0 | Delta |
 |--------|----------------------|-----------------|-------|
 | Binary size (stripped) | 54.1 MB | **12.3 MB** | **−77%** |
 | RSS idle | 30.7 MB | **12.0 MB** | **−61%** |
@@ -256,7 +256,7 @@ Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm6
 
 ### Proxied outbound (`SOCKS5 → VLESS → sing-box 1.13.13`)
 
-| Metric | mihomo (Go) v1.19.35 | meow-rs v0.31.3 | Delta |
+| Metric | mihomo (Go) v1.19.35 | meow-rs v0.32.0 | Delta |
 |--------|----------------------|-----------------|-------|
 | RSS idle | 30.0 MB | **12.3 MB** | **−59%** |
 | RSS under load (peak) | 44.5 MB | **24.1 MB** | **−46%** |
@@ -270,7 +270,7 @@ Side-by-side against upstream Go mihomo v1.19.35 on the same host (Apple M4 arm6
 
 ### Server inbound (`meow→meow` vs `mihomo→mihomo`)
 
-| Protocol | Metric | mihomo (Go) v1.19.35 | meow-rs v0.31.3 | Delta |
+| Protocol | Metric | mihomo (Go) v1.19.35 | meow-rs v0.32.0 | Delta |
 |----------|--------|----------------------|-----------------|-------|
 | AnyTLS | Throughput (64 MB×1) | 21.66 Gbps | **27.76 Gbps** | **+28%** |
 | AnyTLS | Latency p50 / p99 | 199 µs / 355 µs | **199 µs / 241 µs** | 0% / **−32%** |
